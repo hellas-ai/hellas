@@ -427,31 +427,37 @@ module work_payment {
     tick(delta),
   }
 
-  val valueConserved = all {
+  pure def valueConservedIn(state: State): bool = all {
     Channels.forall(id => {
-      val p = s.payments.get(id)
+      val p = state.payments.get(id)
       val locked = if (p.life == Live) Funding else 0
       p.clientCoins >= 0 and p.providerCoins >= 0
         and p.clientCoins + p.providerCoins + p.fees + locked == Funding
     }),
-    s.bond.providerCoins + s.bond.clientAwardCoins + s.bond.remainderCoins
-      + s.bond.locked + s.bond.fees == Stake,
-    implies(s.bond.life == Slashed, all {
-      s.bond.clientAwardCoins == s.bond.route.clientAward,
-      s.bond.awardOwner == s.bond.route.awardTo,
-      s.bond.remainderCoins == s.bond.route.remainder,
-      s.bond.remainderOwner == s.bond.route.remainderTo,
+    state.bond.providerCoins + state.bond.clientAwardCoins + state.bond.remainderCoins
+      + state.bond.locked + state.bond.fees == Stake,
+    implies(state.bond.life == Slashed, all {
+      state.bond.clientAwardCoins == state.bond.route.clientAward,
+      state.bond.awardOwner == state.bond.route.awardTo,
+      state.bond.remainderCoins == state.bond.route.remainder,
+      state.bond.remainderOwner == state.bond.route.remainderTo,
     }),
   }
 
-  val leaseExclusive = all {
-    Channels.filter(id => s.payments.get(id).terms.bonded).size() <= 1,
-    Channels.forall(id => s.payments.get(id).terms.bonded == (s.bond.coveredChannel == id)),
-    s.bond.lease == (if (s.bond.life == BondLive) s.bond.coveredChannel else 0),
+  val valueConserved = valueConservedIn(s)
+
+  pure def leaseExclusiveIn(state: State): bool = all {
+    Channels.filter(id => state.payments.get(id).terms.bonded).size() <= 1,
+    Channels.forall(id => state.payments.get(id).terms.bonded == (state.bond.coveredChannel == id)),
+    state.bond.lease == (if (state.bond.life == BondLive) state.bond.coveredChannel else 0),
   }
 
-  val stakeConsumedOnce =
-    s.bond.dispositions == (if (s.bond.life == Slashed or s.bond.life == Recovered) 1 else 0)
+  val leaseExclusive = leaseExclusiveIn(s)
+
+  pure def stakeConsumedOnceIn(state: State): bool =
+    state.bond.dispositions == (if (state.bond.life == Slashed or state.bond.life == Recovered) 1 else 0)
+
+  val stakeConsumedOnce = stakeConsumedOnceIn(s)
 
   val slashHasProof = if (s.bond.life == Slashed) validWitness(s, s.bond.proof) else true
 
@@ -461,15 +467,19 @@ module work_payment {
     s.payments.get(s.bond.proof.channel).terms.bonded
   } else true
 
-  val oneContestAndResponse = Channels.forall(id => {
-    val c = s.payments.get(id).contest
+  pure def oneContestAndResponseIn(state: State): bool = Channels.forall(id => {
+    val c = state.payments.get(id).contest
     0 <= c.responses and c.responses <= c.starts and c.starts <= 1
   })
 
-  val scalarMonotone = Channels.forall(id => {
-    val c = s.payments.get(id).contest
-    c.scalar >= s.previousScalar.get(id) and c.scalar >= c.claim and c.scalar >= c.answer
+  val oneContestAndResponse = oneContestAndResponseIn(s)
+
+  pure def scalarMonotoneIn(state: State): bool = Channels.forall(id => {
+    val c = state.payments.get(id).contest
+    c.scalar >= state.previousScalar.get(id) and c.scalar >= c.claim and c.scalar >= c.answer
   })
+
+  val scalarMonotone = scalarMonotoneIn(s)
 
   val preservesAnsweredEarnings = Channels.forall(id => {
     val p = s.payments.get(id)

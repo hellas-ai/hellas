@@ -105,6 +105,7 @@ jobs:
   kernel-models-nightly:
     name: Kernel models nightly (${{ matrix.check }})
     needs: kernel-models-nightly-matrix
+    if: github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +123,7 @@ jobs:
         run: nix build --accept-flake-config --print-build-logs --no-link ".#checks.x86_64-linux.$PROOF"
 
   kernel-models-induction:
-    name: Kernel model induction attempts
+    name: Kernel model induction
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -131,12 +132,9 @@ jobs:
         with:
           ref: master
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
-      # A counterexample to induction is evidence that the proposed premise
-      # needs strengthening. Keep it visible without calling it a proof.
-      - name: Attempt unbounded induction
-        continue-on-error: true
+      - name: Verify base case and transition preservation
         run: >-
-          nix build --accept-flake-config --max-jobs 2 --keep-going --print-build-logs --no-link
+          nix build --accept-flake-config --print-build-logs --no-link
           .#checks.x86_64-linux.kernel-model-induction
 
   workspace-regressions:

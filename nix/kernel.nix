@@ -13,6 +13,8 @@ let
     "work_payment.qnt"
   ];
 
+  inductionModel = "work_payment_induction.qnt";
+
   workPaymentInvariants = [
     "valueConserved"
     "leaseExclusive"
@@ -178,10 +180,14 @@ let
   invariantFlags = invariants: lib.concatMapStringsSep " " (name: "--invariants=${name}") invariants;
   invariantArgs = invariants: lib.concatStringsSep " " invariants;
 
-  testCommand = lib.concatMapStringsSep "\n" (model: ''
-    quint typecheck ${modelPath model}
-    quint test ${modelPath model} --verbosity=2
-  '') modelTestModules;
+  testCommand =
+    lib.concatMapStringsSep "\n" (model: ''
+      quint typecheck ${modelPath model}
+      quint test ${modelPath model} --verbosity=2
+    '') modelTestModules
+    + ''
+      quint typecheck ${modelPath inductionModel}
+    '';
 
   simulationCommand = lib.concatMapStringsSep "\n" (spec: ''
     quint run ${modelPath spec.model} --max-samples=${toString spec.maxSamples} --max-steps=${toString spec.maxSteps} ${invariantFlags spec.invariants} --verbosity=1
@@ -298,21 +304,13 @@ let
     ''
   );
 
-  inductiveInvariants =
-    lib.genAttrs
-      [
-        "valueConserved"
-        "leaseExclusive"
-        "stakeConsumedOnce"
-        "oneContestAndResponse"
-        "scalarMonotone"
-      ]
-      (
-        invariant:
-        verifyModels "hellas-work-payment-induction-${invariant}" ''
-          quint verify ${modelPath "work_payment.qnt"} --inductive-invariant=${invariant} --invariants ${invariant} --verbosity=2
-        ''
-      );
+  # The standalone Quint flag cannot assign the symbolic State record before
+  # evaluating the invariant. Check the same base and closure obligations
+  # with an explicit symbolic initializer.
+  modelInduction = verifyModels "hellas-work-payment-induction" ''
+    quint verify ${modelPath inductionModel} --max-steps=0 --invariants inductionCandidate --verbosity=1
+    quint verify ${modelPath inductionModel} --init=inductionInit --max-steps=1 --invariants inductionCandidate --verbosity=1
+  '';
 
   collectVerification =
     name: proofs:
@@ -391,7 +389,7 @@ in
     lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       kernel-model-verify = modelVerifyResult;
       kernel-model-verify-nightly = collectVerification "hellas-work-payment-depth8" nightlyInvariants;
-      kernel-model-induction = collectVerification "hellas-work-payment-induction" inductiveInvariants;
+      kernel-model-induction = modelInduction;
     }
     // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
       lib.mapAttrs' (invariant: lib.nameValuePair "kernel-model-depth8-${invariant}") nightlyInvariants
