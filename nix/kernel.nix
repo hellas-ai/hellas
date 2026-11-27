@@ -10,9 +10,30 @@ let
     "l1.qnt"
     "l1_fees.qnt"
     "delegation.qnt"
+    "work_payment.qnt"
+  ];
+
+  workPaymentInvariants = [
+    "valueConserved"
+    "leaseExclusive"
+    "stakeConsumedOnce"
+    "slashHasProof"
+    "honestNeverSlashed"
+    "unbondedCannotBeSlashed"
+    "oneContestAndResponse"
+    "scalarMonotone"
+    "preservesAnsweredEarnings"
+    "omissionByUnderstater"
+    "slashCommutesWithPayment"
   ];
 
   runSpecs = [
+    {
+      model = "work_payment.qnt";
+      maxSamples = 1000;
+      maxSteps = 16;
+      invariants = workPaymentInvariants;
+    }
     {
       model = "delegation.qnt";
       maxSamples = 500;
@@ -81,6 +102,11 @@ let
   ];
 
   verifySpecs = [
+    {
+      model = "work_payment.qnt";
+      maxSteps = 8;
+      invariants = workPaymentInvariants;
+    }
     {
       model = "delegation.qnt";
       maxSteps = 5;

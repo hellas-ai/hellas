@@ -1,10 +1,9 @@
-# Registry state is not modelled
+# Registry correspondence
 
-Every `.qnt` module in this directory models coins and edges. None of
-them models the kernel's third live object kind, the registry chunk.
-This file records that gap deliberately, because the alternative — a
-reader assuming "the kernel is model-checked" covers all of its state —
-is how a false correspondence claim gets made.
+Quint models here abstract over coins and edges. The
+[`work_payment.qnt`](work_payment.qnt) successor model also tracks logical
+contests and exclusive leases. The concrete registry chunks, their codecs,
+and their Rust transition correspondence remain outside that model.
 
 ## What exists in Rust and not here
 
@@ -16,31 +15,18 @@ is how a false correspondence claim gets made.
 | `ApplyOutcome::registry` | that diff, returned to the host for durable replay | none |
 | `ApplyOutcome::public_event` being `Option` | an operation may commit state and announce nothing | `lastEvent = NoEvent`, which the models emit only for `init` / `tick` / rejected input |
 | `View::registry_chunks` / `registry_value` | the live chunk set and its reassembly | none |
-| `BondLease` | the two-chunk exclusive lease one payment channel holds over one tag-4 bond | none |
+| `PendingPaymentClose` | one live contest per payment edge | logical contest in `work_payment.qnt` |
+| `BondLease` | the two-chunk exclusive lease one payment channel holds over one tag-4 bond | logical lease in `work_payment.qnt` |
 
-## Why it is not modelled yet
+## Payment-close and lease correspondence
 
-The substrate landed before any transition used it, and at that point
-there was nothing to model: a Quint var holding a chunk set would have
-been a var every action left empty. That is no longer the situation.
-**The payment-close slice writes registry state**, and it is unmodelled.
-
-`Tx::Move` (`StartPaymentClose`, `RespondPaymentClose`), `Proof::Freeze`,
-and `Proof::Adjudicated` create, advance, read, and delete one
-`PendingPaymentClose` record per payment edge. No `.qnt` module has an
-action for any of them, no trace carries one, and no invariant covers
-the amounts they move. Section 10.3 item 16 of the design requires
-`types.qnt`, `l1.qnt`, `verifier.qnt`, and the ITF schemas to gain those
-actions before activation; until they do, the correspondence claim in
-`lib.rs` is retracted for them there, and this file is where the cost is
-written down.
-
-**The bond lease is unmodelled too.** A work-payment open now creates a
-two-chunk `BondLease` over the tag-4 bond it names, and a tag-4 timeout
-reads it and deletes it — at the horizon while its payment edge is live, at
-once when that edge is gone. No `.qnt` action opens a
-payment edge, so nothing abstract says a bond backs at most one channel,
-and nothing abstract distinguishes an unleased bond from a leased one.
+The Rust payment-close moves and proofs read and write a
+`PendingPaymentClose` record. Payment open creates a two-chunk
+`BondLease` and bond timeout may remove it. `work_payment.qnt` models the
+successor transitions, including committed timing, optional stake, direct
+violation proofs, and stake recovery. Its tests are run directly by Quint.
+Section 10.3 item 16 requires trace correspondence before activation,
+which still awaits ITF exports and replay against the Rust transitions.
 
 **The unleased tag-4 bond is modelled by `delegation.qnt`.** Its traces
 cover delegated funding, value conservation, immediate unsigned timeout and
@@ -82,20 +68,17 @@ These properties are **not** established by any abstract model today:
 
 ## What that costs for the payment close, precisely
 
-These properties of the landed payment close are **not** established by
-any abstract model:
+The successor model checks the logical scalar, omission bond, contest and
+lease rules. The following Rust paths still lack ITF replay:
 
-5. **The settlement scalar's monotonicity is Rust-side only.** That a
-   contest's `final_cumulative` never decreases — a start sets it, one
-   response may only raise it, and a freeze may not settle below it — is
-   checked in `tests/channel/work.rs` and nowhere abstract.
-6. **The omission bond's conservation is Rust-side only.** That
+5. **Settlement scalar monotonicity.** `tests/channel/work.rs` checks
+   that `final_cumulative` never decreases across start, response, and freeze.
+6. **Omission bond conservation.** That
    `provider + client` equals exactly what the close distributes, and
    that the bond moves only on a proved understatement, rests on
    `Edge::closes` plus the derived split in `tx/work.rs`.
-7. **The one-contest and one-response rules are Rust-side only.** No
-   abstract state says a payment edge has at most one live contest or
-   that a contest admits at most one response.
+7. **One contest and one response.** Rust guards these rules in
+   `tx/work.rs`.
 8. **Absence-versus-fault has no abstract counterpart.** The rule that a
    present-but-unreadable pending slot is an invalid transaction rather
    than "no contest is live" is a Rust-side property of
@@ -107,16 +90,15 @@ any abstract model:
    parsers are public, and the endpoint readiness gate calls them rather
    than restating the shape rules, so an endpoint and a close cannot
    disagree about what a slot holds.
-9. **Bond exclusivity is Rust-side only.** That a live tag-4 bond backs
+9. **Bond exclusivity.** That a live tag-4 bond backs
    at most one payment channel, that a payment open refuses an absent,
    spent, or already-leased bond, and that the edge and its lease commit
    as one change, rest on `tx/work.rs::open_bond_lease` and on the chain
-   replaying one `ApplyOutcome` into one batch. No abstract state holds
-   a lease.
+   replaying one `ApplyOutcome` into one batch.
 
-## What stands in for a model meanwhile
+## Existing Rust replay
 
-Not silence. Every harness that replays or explores the transitions the
+Every harness that replays or explores the transitions the
 models *do* cover — opens and closes of basic, stake-bond, and
 work-stake-bond edges — asserts that they write **no** registry state at
 all:
@@ -144,8 +126,8 @@ exactly the two lease writes.
 
 ## What the directory holds now, and what it dropped
 
-Three executable roots and their shared vocabulary. `l1.qnt`,
-`l1_fees.qnt` and `delegation.qnt` are the roots: typechecked, `quint test`ed, `quint run`
+Three executable roots have Rust replay. `l1.qnt`,
+`l1_fees.qnt` and `delegation.qnt` are typechecked, `quint test`ed, `quint run`
 with named invariants, `quint verify`ed by Apalache, and — this is the
 part that makes them evidence rather than decoration — exported as ITF
 traces and replayed against the kernel by `tests/itf.rs`, which compares
@@ -212,10 +194,9 @@ can make nonzero is a domain a reader will believe the kernel has.
 
 ## When this file should be deleted
 
-When the v2 transitions land, this note is replaced by real modules and
-real fixtures: registry state in `types.qnt`, the record-mutating
-actions in `l1.qnt`, and ITF traces carrying the record fields, with
-every field asserted against the kernel in `tests/itf.rs`. A trace field
+Update the correspondence inventory when the successor transitions gain
+ITF traces carrying the registry record fields, with every field asserted
+against the kernel in `tests/itf.rs`. A trace field
 that is deserialized and never compared is worse than an unmodelled
 one; it has already happened here once, on a bond-terms field the
 replay read and never asserted.
