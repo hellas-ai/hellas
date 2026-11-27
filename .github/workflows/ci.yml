@@ -71,6 +71,74 @@ jobs:
       - name: Unit tests + coverage
         run: nix build --accept-flake-config --print-build-logs --no-link .#checks.x86_64-linux.unit
 
+  kernel-models:
+    name: Kernel models
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Typecheck, test, simulate and verify
+        run: >-
+          nix build --accept-flake-config --print-build-logs --no-link
+          .#checks.x86_64-linux.{kernel-models,kernel-model-run,kernel-model-verify}
+
+  kernel-models-nightly-matrix:
+    name: Select nightly kernel proofs
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      checks: ${{ steps.proofs.outputs.checks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - id: proofs
+        run: |
+          checks=$(nix eval --accept-flake-config --json .#checks.x86_64-linux --apply \
+            'checks: builtins.filter (name: builtins.match "kernel-model-depth8-.+" name != null) (builtins.attrNames checks)')
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+
+  kernel-models-nightly:
+    name: Kernel models nightly (${{ matrix.check }})
+    needs: kernel-models-nightly-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.kernel-models-nightly-matrix.outputs.checks) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Verify at depth 8
+        env:
+          PROOF: ${{ matrix.check }}
+        run: nix build --accept-flake-config --print-build-logs --no-link ".#checks.x86_64-linux.$PROOF"
+
+  kernel-models-induction:
+    name: Kernel model induction attempts
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      # A counterexample to induction is evidence that the proposed premise
+      # needs strengthening. Keep it visible without calling it a proof.
+      - name: Attempt unbounded induction
+        continue-on-error: true
+        run: >-
+          nix build --accept-flake-config --max-jobs 2 --keep-going --print-build-logs --no-link
+          .#checks.x86_64-linux.kernel-model-induction
+
   workspace-regressions:
     name: Workspace regressions
     if: github.event_name == 'schedule' || inputs.workspace_regressions

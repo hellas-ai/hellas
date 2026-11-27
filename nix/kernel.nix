@@ -24,13 +24,16 @@ let
     "scalarMonotone"
     "preservesAnsweredEarnings"
     "omissionByUnderstater"
-    "slashCommutesWithPayment"
+    "committedWindow"
+    "committedJobTiming"
+    "stakeDispositionPreservesPayments"
+    "paymentClosePreservesBond"
   ];
 
   runSpecs = [
     {
       model = "work_payment.qnt";
-      maxSamples = 1000;
+      maxSamples = 50000;
       maxSteps = 16;
       invariants = workPaymentInvariants;
     }
@@ -104,7 +107,7 @@ let
   verifySpecs = [
     {
       model = "work_payment.qnt";
-      maxSteps = 8;
+      maxSteps = 5;
       invariants = workPaymentInvariants;
     }
     {
@@ -267,8 +270,9 @@ let
     fileset = lib.fileset.fileFilter (file: file.hasExt "qnt") ../crates/kernel/models;
   };
 
-  modelVerifyResult =
-    pkgs.runCommand "hellas-kernel-model-verification"
+  verifyModels =
+    name: command:
+    pkgs.runCommand name
       {
         src = modelSource;
         nativeBuildInputs = modelRuntimePackages;
@@ -280,10 +284,46 @@ let
         export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:''${LD_LIBRARY_PATH}}"
         mkdir -p "$out"
         {
-          ${verificationCommand}
+          set -e
+          ${command}
         } 2>&1 | tee "$out/verification.log"
-        touch "$out/passed"
       '';
+
+  modelVerifyResult = verifyModels "hellas-kernel-model-verification" verificationCommand;
+
+  nightlyInvariants = lib.genAttrs workPaymentInvariants (
+    invariant:
+    verifyModels "hellas-work-payment-depth8-${invariant}" ''
+      quint verify ${modelPath "work_payment.qnt"} --max-steps=8 --invariants ${invariant} --verbosity=1
+    ''
+  );
+
+  inductiveInvariants =
+    lib.genAttrs
+      [
+        "valueConserved"
+        "leaseExclusive"
+        "stakeConsumedOnce"
+        "oneContestAndResponse"
+        "scalarMonotone"
+      ]
+      (
+        invariant:
+        verifyModels "hellas-work-payment-induction-${invariant}" ''
+          quint verify ${modelPath "work_payment.qnt"} --inductive-invariant=${invariant} --invariants ${invariant} --verbosity=2
+        ''
+      );
+
+  collectVerification =
+    name: proofs:
+    pkgs.runCommand name { } ''
+      mkdir -p "$out"
+      ${lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (
+          invariant: proof: "cp ${proof}/verification.log \"$out/${invariant}.log\""
+        ) proofs
+      )}
+    '';
 
   # Referencing the result forces the actual verification build, rather than
   # merely building an executable that would still share the runner's port.
@@ -347,9 +387,15 @@ let
   };
 in
 {
-  buildChecks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-    kernel-model-verify = modelVerifyResult;
-  };
+  buildChecks =
+    lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      kernel-model-verify = modelVerifyResult;
+      kernel-model-verify-nightly = collectVerification "hellas-work-payment-depth8" nightlyInvariants;
+      kernel-model-induction = collectVerification "hellas-work-payment-induction" inductiveInvariants;
+    }
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+      lib.mapAttrs' (invariant: lib.nameValuePair "kernel-model-depth8-${invariant}") nightlyInvariants
+    );
 
   devShell = pkgs.mkShell {
     packages = devShellPackages;

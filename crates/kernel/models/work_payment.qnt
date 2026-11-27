@@ -6,36 +6,40 @@ module work_payment {
   type BondLife = BondUnopened | BondLive | Slashed | Recovered
   type Role = Client | Provider | Stranger
   type Sink = ClientSink | ProviderSink | OtherSink
-  type Result = Finished | OtherFinish | Failed | WrongRequest | WrongRoute | WrongContract | Oversize
+  type Result = Finished | OtherFinish | Failed | Nonconforming
   type ProofKind = Equivocation | TermsViolation | ReservedCatena
   type SignedResult = { channel: int, workId: int, body: Result }
   type Witness = { channel: int, kind: ProofKind, first: SignedResult, second: SignedResult }
   type Route = { clientAward: int, awardTo: Sink, remainder: int, remainderTo: Sink }
-  type Terms = { window: int, horizon: int, bonded: bool }
+  type Margins = { admission: int, dispatch: int, delivery: int, oracleGrace: int }
+  type Terms = { window: int, horizon: int, bonded: bool, evidenceMargin: int, margins: Margins }
+  type Deadlines = { anchor: int, acceptance: int, dispatch: int, terminal: int, payment: int }
+  type Job = { deadlines: Deadlines, results: Set[Result] }
   type Contest = {
-    starts: int, responses: int, opener: Role, startId: int, deadline: int,
-    claim: int, scalar: int, answer: int, omissionProved: bool
+    starts: int, responses: int, opener: Role, startId: int, startTime: int, deadline: int,
+    claim: int, scalar: int, answer: int, knownAtResponse: Set[int], omissionProved: bool
   }
   type Payment = {
     life: Life, terms: Terms, contest: Contest, certificates: Set[int],
-    workId: int, results: Set[Result],
+    jobs: int -> Job,
     clientCoins: int, providerCoins: int, paidScalar: int, paidPenalty: int, fees: int
   }
   type Bond = {
-    life: BondLife, lease: int, coveredChannel: int, route: Route, locked: int, providerCoins: int,
+    life: BondLife, lease: int, coveredChannel: int, horizon: int, cutoff: int, route: Route, locked: int, providerCoins: int,
     clientAwardCoins: int, awardOwner: Sink, remainderCoins: int, remainderOwner: Sink,
     fees: int, dispositions: int, proof: Witness
   }
+  type Frame = NoFrame | StakeDisposition(int -> Payment) | PaymentClose(Bond)
   type State = {
     height: int, time: int, honest: bool, payments: int -> Payment, bond: Bond,
-    previousScalar: int -> int, slashCommuted: bool
+    previousScalar: int -> int, frame: Frame
   }
 
   var s: State
 
   pure val Channels = Set(1, 2)
   pure val Windows = Set(2, 3)
-  pure val Results = Set(Finished, OtherFinish, Failed, WrongRequest, WrongRoute, WrongContract, Oversize)
+  pure val Results = Set(Finished, OtherFinish, Failed, Nonconforming)
   pure val FreezeAmounts = Set(0, 1, 2, 3, 4)
   pure val ClaimAmounts = Set(0, 1, 2)
   pure val Funding = 5
@@ -45,11 +49,19 @@ module work_payment {
   pure val FreezeFee = 1
   pure val AdjudicateFee = 0
   pure val Capacity = Funding - FreezeFee - Omission
-  pure val BondHorizon = 4
-  pure val UnbondedHorizon = 5
-  pure val EvidenceMargin = 2
-  pure val FilingCutoff = BondHorizon + EvidenceMargin
-  pure val JobSpan = 2
+  pure val Nonces = Set(1, 2)
+  pure val Horizons = Set(6, 7)
+  pure val EvidenceMargins = Set(1, 2)
+  pure val ShortMargins = { admission: 1, dispatch: 1, delivery: 1, oracleGrace: 1 }
+  pure val LongMargins = { admission: 2, dispatch: 1, delivery: 1, oracleGrace: 1 }
+  pure val BlockMargins = Set(
+    ShortMargins, LongMargins, { ...ShortMargins, dispatch: 2 },
+    { ...ShortMargins, delivery: 2 }, { ...ShortMargins, oracleGrace: 2 }
+  )
+  // The pair (channel, work slot) abstracts the channel-bound canonical work ID.
+  // Each payment indexes its jobs by the work slot.
+
+  pure def filingCutoff(terms: Terms): int = terms.horizon + terms.evidenceMargin
   pure def signed(id: int, workId: int, body: Result): SignedResult =
     { channel: id, workId: workId, body: body }
 
@@ -59,16 +71,20 @@ module work_payment {
   pure val ProviderRoute = { clientAward: 2, awardTo: OtherSink, remainder: 2, remainderTo: ProviderSink }
   pure val OtherRoute = { clientAward: 3, awardTo: ClientSink, remainder: 1, remainderTo: OtherSink }
   pure val EmptyContest = {
-    starts: 0, responses: 0, opener: Stranger, startId: 0, deadline: 0,
-    claim: 0, scalar: 0, answer: 0, omissionProved: false
+    starts: 0, responses: 0, opener: Stranger, startId: 0, startTime: 0, deadline: 0,
+    claim: 0, scalar: 0, answer: 0, knownAtResponse: Set(), omissionProved: false
+  }
+  pure val EmptyJob = {
+    deadlines: { anchor: 0, acceptance: 0, dispatch: 0, terminal: 0, payment: 0 },
+    results: Set(),
   }
   pure val EmptyPayment = {
-    life: Unopened, terms: { window: 0, horizon: 0, bonded: false },
-    contest: EmptyContest, certificates: Set(), workId: 0, results: Set(),
+    life: Unopened, terms: { window: 0, horizon: 0, bonded: false, evidenceMargin: 0, margins: ShortMargins },
+    contest: EmptyContest, certificates: Set(), jobs: Nonces.mapBy(_ => EmptyJob),
     clientCoins: Funding, providerCoins: 0, paidScalar: 0, paidPenalty: 0, fees: 0
   }
   pure val EmptyBond = {
-    life: BondUnopened, lease: 0, coveredChannel: 0, route: OtherRoute, locked: 0, providerCoins: Stake,
+    life: BondUnopened, lease: 0, coveredChannel: 0, horizon: 0, cutoff: 0, route: OtherRoute, locked: 0, providerCoins: Stake,
     clientAwardCoins: 0, awardOwner: ClientSink, remainderCoins: 0, remainderOwner: OtherSink,
     fees: 0, dispositions: 0, proof: NoWitness
   }
@@ -76,7 +92,7 @@ module work_payment {
   action initialize(honest: bool): bool = s' = {
     height: 1, time: 0, honest: honest,
     payments: Channels.mapBy(_ => EmptyPayment), bond: EmptyBond,
-    previousScalar: Channels.mapBy(_ => 0), slashCommuted: true
+    previousScalar: Channels.mapBy(_ => 0), frame: NoFrame
   }
 
   action init = {
@@ -90,80 +106,98 @@ module work_payment {
     route.clientAward + route.remainder == Stake - StakeFee,
   }
 
-  action openBond(route: Route): bool = all {
+  action openBond(route: Route, horizon: int): bool = all {
     s.bond.life == BondUnopened,
-    s.height < BondHorizon,
+    Horizons.contains(horizon) and s.height < horizon,
     validRoute(route),
-    s' = { ...s, bond: {
-      ...s.bond, life: BondLive, route: route, locked: Stake, providerCoins: 0
+    s' = { ...s, frame: NoFrame, bond: {
+      ...s.bond, life: BondLive, horizon: horizon, route: route, locked: Stake, providerCoins: 0
     } },
   }
 
-  pure def termsFor(bonded: bool, window: int): Terms = {
-    window: window, horizon: if (bonded) BondHorizon else UnbondedHorizon, bonded: bonded
+  pure def termsFor(bonded: bool, window: int, horizon: int, evidenceMargin: int, margins: Margins): Terms = {
+    window: window, horizon: horizon, bonded: bonded,
+    evidenceMargin: if (bonded) evidenceMargin else 0, margins: margins,
+  }
+
+  pure def deadlinesAt(anchor: int, terms: Terms): Deadlines = {
+    val acceptance = anchor + terms.margins.admission
+    val dispatch = acceptance + terms.margins.dispatch
+    val terminal = dispatch + terms.margins.delivery
+    { anchor: anchor, acceptance: acceptance, dispatch: dispatch, terminal: terminal,
+      payment: terminal + terms.margins.oracleGrace }
   }
 
   def canOpen(id: int, terms: Terms): bool = all {
     s.payments.get(id).life == Unopened,
     Windows.contains(terms.window),
-    s.height + JobSpan < terms.horizon,
-    implies(terms.bonded, s.bond.life == BondLive and s.bond.lease == 0),
+    Horizons.contains(terms.horizon),
+    BlockMargins.contains(terms.margins),
+    deadlinesAt(s.height, terms).payment < terms.horizon,
+    if (terms.bonded)
+      s.bond.life == BondLive and s.bond.lease == 0 and terms.horizon == s.bond.horizon
+        and EvidenceMargins.contains(terms.evidenceMargin)
+    else terms.evidenceMargin == 0,
   }
 
-  action openPayment(id: int, bonded: bool, window: int): bool = {
-    val terms = termsFor(bonded, window)
-    all {
-      canOpen(id, terms),
-      s' = {
-        ...s,
-        payments: s.payments.set(id, {
-          ...EmptyPayment, life: Live, terms: terms, clientCoins: 0
-        }),
-        bond: if (bonded) { ...s.bond, lease: id, coveredChannel: id } else s.bond,
-      },
-    }
+  action openPayment(id: int, terms: Terms): bool = all {
+    canOpen(id, terms),
+    s' = {
+      ...s, frame: NoFrame,
+      payments: s.payments.set(id, {
+        ...EmptyPayment, life: Live, terms: terms, clientCoins: 0
+      }),
+      bond: if (terms.bonded) {
+        ...s.bond, lease: id, coveredChannel: id, cutoff: filingCutoff(terms)
+      } else s.bond,
+    },
   }
 
   pure def setPayment(state: State, id: int, payment: Payment): State =
     {
-      ...state, payments: state.payments.set(id, payment),
+      ...state, frame: NoFrame,
+      payments: state.payments.set(id, payment),
       previousScalar: state.previousScalar.set(id, state.payments.get(id).contest.scalar)
     }
 
   action authorizeJob(id: int, nonce: int): bool = {
     val p = s.payments.get(id)
+    val deadlines = deadlinesAt(s.height, p.terms)
     all {
       p.life == Live,
       p.contest.starts == 0,
-      p.workId == 0,
-      s.height + JobSpan < p.terms.horizon,
+      p.jobs.get(nonce).deadlines.anchor == 0,
+      deadlines.payment < p.terms.horizon,
       implies(p.terms.bonded, s.bond.life == BondLive and s.bond.lease == id),
-      // One co-signed, covered job per channel in this finite universe.
-      s' = setPayment(s, id, { ...p, workId: id * 10 + nonce }),
+      s' = setPayment(s, id, { ...p, jobs: p.jobs.set(nonce, { ...EmptyJob, deadlines: deadlines }) }),
     }
   }
 
   pure def conforms(result: Result): bool = result == Finished or result == OtherFinish or result == Failed
 
-  action signResult(id: int, result: Result): bool = {
+  action signResult(id: int, nonce: int, result: Result): bool = {
     val p = s.payments.get(id)
+    val record = p.jobs.get(nonce)
     all {
-      p.workId != 0,
-      not(p.results.contains(result)),
-      implies(s.honest, conforms(result) and p.results.size() == 0),
-      s' = setPayment(s, id, { ...p, results: p.results.union(Set(result)) }),
+      record.deadlines.anchor > 0,
+      not(record.results.contains(result)),
+      implies(s.honest, conforms(result) and record.results.size() == 0),
+      s' = setPayment(s, id, { ...p, jobs: p.jobs.set(nonce, {
+        ...record, results: record.results.union(Set(result))
+      }) }),
     }
   }
 
-  // Certificate knowledge is bounded independently of the proof-result
-  // alphabet. An accepted certificate increases only the off-chain floor.
+  // Observing a durable certificate does not issue a new signature. The
+  // certificate can become known after the contest has begun.
   action certify(id: int, amount: int): bool = {
     val p = s.payments.get(id)
     all {
       p.life == Live,
-      p.contest.starts == 0,
-      p.workId != 0,
-      p.results.contains(Finished) or p.results.contains(OtherFinish),
+      Nonces.exists(job => {
+        val results = p.jobs.get(job).results
+        results.contains(Finished) or results.contains(OtherFinish)
+      }),
       amount > 0 and amount <= Capacity,
       p.certificates.forall(old => old < amount),
       s' = setPayment(s, id, { ...p, certificates: p.certificates.union(Set(amount)) }),
@@ -185,7 +219,8 @@ module work_payment {
     all {
       canStart(id, opener, amount),
       s' = setPayment(s, id, { ...p, contest: {
-        ...EmptyContest, starts: 1, opener: opener, startId: id * 10 + s.height,
+        ...EmptyContest, starts: p.contest.starts + 1, responses: p.contest.responses,
+        opener: opener, startId: id * 10 + s.height, startTime: s.time,
         deadline: s.time + p.terms.window,
         claim: amount, scalar: amount
       } }),
@@ -212,7 +247,8 @@ module work_payment {
     all {
       canRespond(id, asRole, startId, amount),
       s' = setPayment(s, id, { ...p, contest: {
-        ...c, responses: 1, scalar: amount, answer: amount, omissionProved: c.opener == Client
+        ...c, responses: c.responses + 1, scalar: amount, answer: amount,
+        knownAtResponse: p.certificates, omissionProved: c.opener == Client
       } }),
     }
   }
@@ -248,7 +284,8 @@ module work_payment {
   action freeze(id: int, clientSigned: bool, providerSigned: bool, earned: int): bool =
     all {
       canFreeze(id, clientSigned, providerSigned, earned),
-      s' = settled(s, id, earned, freezePenalty(s.payments.get(id), earned), FreezeFee),
+      s' = { ...settled(s, id, earned, freezePenalty(s.payments.get(id), earned), FreezeFee),
+        frame: PaymentClose(s.bond) },
     }
 
   pure def adjudicable(state: State, id: int): bool = {
@@ -270,20 +307,23 @@ module work_payment {
 
   action adjudicate(id: int, expected: Contest): bool = all {
     canAdjudicate(id, expected),
-    s' = adjudicated(s, id),
+    s' = { ...adjudicated(s, id), frame: PaymentClose(s.bond) },
   }
+
+  pure def actuallySigned(state: State, result: SignedResult): bool =
+    state.payments.get(result.channel).jobs.get(result.workId).results.contains(result.body)
 
   pure def validWitness(state: State, witness: Witness): bool = {
     val p = state.payments.get(witness.channel)
     all {
-      p.terms.bonded and p.workId != 0,
+      p.terms.bonded,
       state.bond.coveredChannel == witness.channel,
-      witness.first.channel == witness.channel and witness.first.workId == p.workId,
-      p.results.contains(witness.first.body),
+      witness.first.channel == witness.channel,
+      actuallySigned(state, witness.first),
       match witness.kind {
         | Equivocation => all {
-          witness.second.channel == witness.channel and witness.second.workId == p.workId,
-          p.results.contains(witness.second.body),
+          witness.second.channel == witness.channel and witness.second.workId == witness.first.workId,
+          actuallySigned(state, witness.second),
           witness.first.body != witness.second.body,
         }
         | TermsViolation => witness.second == NoResult and not(conforms(witness.first.body))
@@ -294,7 +334,7 @@ module work_payment {
 
   pure def slashable(state: State, witness: Witness): bool = all {
     state.bond.life == BondLive and state.bond.lease == witness.channel,
-    state.height < FilingCutoff,
+    state.height < state.bond.cutoff,
     validWitness(state, witness),
   }
 
@@ -313,35 +353,41 @@ module work_payment {
 
   action violate(witness: Witness, outputs: Route): bool = all {
     canViolate(witness, outputs),
-    s' = { ...slashed(s, witness), slashCommuted: commutes(s, witness) },
+    s' = { ...slashed(s, witness), frame: StakeDisposition(s.payments) },
   }
 
   def canRecover: bool =
-    s.bond.life == BondLive and (s.bond.lease == 0 or s.height >= FilingCutoff)
+    s.bond.life == BondLive and (s.bond.lease == 0 or s.height >= s.bond.cutoff)
 
   action recover = all {
     canRecover,
-    s' = { ...s, bond: {
+    s' = { ...s, frame: StakeDisposition(s.payments), bond: {
       ...s.bond, life: Recovered, lease: 0, locked: 0, providerCoins: Stake - StakeFee,
       fees: StakeFee, dispositions: s.bond.dispositions + 1
     } },
   }
 
   action tick(delta: int): bool =
-    s' = { ...s, height: s.height + 1, time: s.time + delta }
+    s' = { ...s, frame: NoFrame, height: s.height + 1, time: s.time + delta }
 
   action step = any {
     nondet route = Set(ClientRoute, ProviderRoute, OtherRoute).oneOf()
-    openBond(route),
+    nondet horizon = Horizons.oneOf()
+    openBond(route, horizon),
     nondet id = Channels.oneOf()
     nondet bonded = Set(false, true).oneOf()
     nondet window = Windows.oneOf()
-    openPayment(id, bonded, window),
+    nondet horizon = Horizons.oneOf()
+    nondet evidenceMargin = EvidenceMargins.oneOf()
+    nondet margins = BlockMargins.oneOf()
+    openPayment(id, termsFor(bonded, window, horizon, evidenceMargin, margins)),
     nondet id = Channels.oneOf()
-    authorizeJob(id, 1),
+    nondet nonce = Nonces.oneOf()
+    authorizeJob(id, nonce),
     nondet id = Channels.oneOf()
+    nondet nonce = Nonces.oneOf()
     nondet result = Results.oneOf()
-    signResult(id, result),
+    signResult(id, nonce, result),
     nondet id = Channels.oneOf()
     nondet amount = ClaimAmounts.oneOf()
     certify(id, amount),
@@ -366,10 +412,14 @@ module work_payment {
     nondet kind = Set(Equivocation, TermsViolation, ReservedCatena).oneOf()
     nondet first = Results.oneOf()
     nondet second = Results.oneOf()
-    val workId = s.payments.get(id).workId
+    nondet firstChannel = Channels.oneOf()
+    nondet secondChannel = Channels.oneOf()
+    nondet firstNonce = Nonces.oneOf()
+    nondet secondNonce = Nonces.oneOf()
     val witness = {
-      channel: id, kind: kind, first: signed(id, workId, first),
-      second: if (kind == TermsViolation) NoResult else signed(id, workId, second)
+      channel: id, kind: kind, first: signed(firstChannel, firstNonce, first),
+      second: if (kind == Equivocation) signed(secondChannel, secondNonce, second)
+        else NoResult
     }
     violate(witness, s.bond.route),
     recover,
@@ -425,8 +475,8 @@ module work_payment {
     val p = s.payments.get(id)
     all {
       implies(p.life == Closed, p.paidScalar >= p.contest.answer),
-      implies(s.honest and p.life == Closed and p.contest.responses == 1,
-        p.certificates.forall(amount => p.paidScalar >= amount)),
+      implies(s.honest and p.contest.responses == 1,
+        p.contest.knownAtResponse.forall(amount => p.contest.answer >= amount)),
     }
   })
 
@@ -440,41 +490,59 @@ module work_payment {
     }
   })
 
-  // The violation action records the commutation check for the particular
-  // valid witness it consumes. Every selectable witness is checked.
-  val slashCommutesWithPayment = s.slashCommuted
+  val committedWindow = Channels.forall(id => {
+    val p = s.payments.get(id)
+    val c = p.contest
+    implies(c.starts > 0, c.deadline == c.startTime + p.terms.window)
+  })
 
-  pure def commutes(state: State, witness: Witness): bool = {
-    val id = witness.channel
-    val p = state.payments.get(id)
-    val slashFirst = slashed(state, witness)
-    implies(slashable(state, witness), all {
-      implies(adjudicable(state, id), all {
-        adjudicable(slashFirst, id),
-        slashable(adjudicated(state, id), witness),
-        slashed(adjudicated(state, id), witness) == adjudicated(slashFirst, id),
+  val committedJobTiming = Channels.forall(id => {
+    val p = s.payments.get(id)
+    val terms = p.terms
+    all {
+      implies(p.life != Unopened, all {
+        BlockMargins.contains(terms.margins),
+        Horizons.contains(terms.horizon),
+        if (terms.bonded)
+          terms.horizon == s.bond.horizon and EvidenceMargins.contains(terms.evidenceMargin)
+            and s.bond.cutoff == terms.horizon + terms.evidenceMargin
+        else terms.evidenceMargin == 0,
       }),
-      FreezeAmounts.forall(earned => implies(freezeAllowed(state, id, earned), {
-        val penalty = freezePenalty(p, earned)
-        val freezeFirst = settled(state, id, earned, penalty, FreezeFee)
-        freezeAllowed(slashFirst, id, earned) and slashable(freezeFirst, witness)
-          and slashed(freezeFirst, witness) == settled(slashFirst, id, earned, penalty, FreezeFee)
-      })),
-    })
+      Nonces.forall(job => {
+        val d = p.jobs.get(job).deadlines
+        implies(d.anchor > 0, all {
+          d.acceptance == d.anchor + terms.margins.admission,
+          d.dispatch == d.acceptance + terms.margins.dispatch,
+          d.terminal == d.dispatch + terms.margins.delivery,
+          d.payment == d.terminal + terms.margins.oracleGrace,
+          d.acceptance < d.terminal and d.terminal < d.payment and d.payment < terms.horizon,
+        })
+      }),
+    }
+  })
+
+  val stakeDispositionPreservesPayments = match s.frame {
+    | StakeDisposition(payments) => s.payments == payments
+    | _ => true
+  }
+
+  val paymentClosePreservesBond = match s.frame {
+    | PaymentClose(bond) => s.bond == bond
+    | _ => true
   }
 
   pure val DoubleResult = {
-    channel: 1, kind: Equivocation, first: signed(1, 11, Finished), second: signed(1, 11, OtherFinish)
+    channel: 1, kind: Equivocation, first: signed(1, 1, Finished), second: signed(1, 1, OtherFinish)
   }
-  pure val BadRoute = {
-    channel: 1, kind: TermsViolation, first: signed(1, 11, WrongRoute), second: NoResult
+  pure val BadTerms = {
+    channel: 1, kind: TermsViolation, first: signed(1, 1, Nonconforming), second: NoResult
   }
 
   run timedResponseTest =
     initialize(true)
-      .then(openPayment(1, false, 3))
+      .then(openPayment(1, termsFor(false, 3, 6, 2, ShortMargins)))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, Finished))
+      .then(signResult(1, 1, Finished))
       .then(certify(1, 1))
       .then(certify(1, 2))
       .then(start(1, Client, 0))
@@ -494,9 +562,9 @@ module work_payment {
 
   run expiryBoundaryTest =
     initialize(true)
-      .then(openPayment(1, false, 2))
+      .then(openPayment(1, termsFor(false, 2, 6, 2, ShortMargins)))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, Finished))
+      .then(signResult(1, 1, Finished))
       .then(certify(1, 2))
       .then(start(1, Provider, 0))
       .then(tick(2))
@@ -507,7 +575,7 @@ module work_payment {
 
   run freezeProvesUnderstatementTest =
     initialize(true)
-      .then(openPayment(1, false, 2))
+      .then(openPayment(1, termsFor(false, 2, 6, 2, ShortMargins)))
       .then(start(1, Client, 0))
       .expect(not(canFreeze(1, true, false, 2)))
       .then(freeze(1, true, true, 2))
@@ -515,70 +583,110 @@ module work_payment {
 
   run unbondedHasNoSlashPathTest =
     initialize(false)
-      .then(openPayment(1, false, 2))
+      .then(openPayment(1, termsFor(false, 2, 6, 2, ShortMargins)))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, Finished))
-      .then(signResult(1, OtherFinish))
+      .then(signResult(1, 1, Finished))
+      .then(signResult(1, 1, OtherFinish))
       .expect(not(slashable(s, DoubleResult)) and s.bond.lease == 0 and leaseExclusive)
       .then(freeze(1, true, true, 4))
       .expect(s.payments.get(1).providerCoins == 4 and valueConserved)
 
   run equivocationThenPaymentTest =
     initialize(false)
-      .then(openBond(ProviderRoute))
-      .then(openPayment(1, true, 2))
-      .expect(not(canOpen(2, termsFor(true, 2))))
+      .then(openBond(ProviderRoute, 6))
+      .then(openPayment(1, termsFor(true, 2, 6, 2, ShortMargins)))
+      .expect(not(canOpen(2, termsFor(true, 2, 6, 2, ShortMargins))))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, Finished))
-      .expect(not(slashable(s, { ...DoubleResult, second: signed(1, 11, Finished) }))
+      .then(signResult(1, 1, Finished))
+      .expect(not(slashable(s, { ...DoubleResult, second: signed(1, 1, Finished) }))
         and not(slashable(s, { ...DoubleResult, kind: ReservedCatena })))
-      .then(signResult(1, OtherFinish))
-      .expect(not(slashable(s, { ...DoubleResult, second: signed(1, 12, OtherFinish) }))
-        and not(slashable(s, { ...DoubleResult, second: signed(2, 21, OtherFinish) }))
+      .then(signResult(1, 1, OtherFinish))
+      .expect(not(slashable(s, { ...DoubleResult, second: signed(1, 2, OtherFinish) }))
+        and not(slashable(s, { ...DoubleResult, second: signed(2, 1, OtherFinish) }))
         and not(canViolate(DoubleResult, { ...ProviderRoute, awardTo: ProviderSink }))
         and not(canViolate(DoubleResult, { ...ProviderRoute, remainderTo: ClientSink })))
       .then(certify(1, 2))
       .then(start(1, Client, 0))
       .then(respond(1, Provider, 11, 2))
-      .expect(slashable(s, DoubleResult) and adjudicable(s, 1) and commutes(s, DoubleResult))
+      .expect(slashable(s, DoubleResult) and adjudicable(s, 1))
       .then(violate(DoubleResult, ProviderRoute))
       .expect(not(slashable(s, DoubleResult)) and not(canRecover)
         and s.bond.lease == 0 and s.bond.remainderOwner == ProviderSink
-        and s.bond.awardOwner == OtherSink)
+        and s.bond.awardOwner == OtherSink and stakeDispositionPreservesPayments)
       .then(adjudicate(1, s.payments.get(1).contest))
       .expect(slashHasProof and stakeConsumedOnce and s.payments.get(1).providerCoins == 4
-        and valueConserved and slashCommutesWithPayment)
+        and valueConserved and paymentClosePreservesBond)
+
+  run differentJobsAreNotEquivocationTest =
+    initialize(true)
+      .then(openBond(OtherRoute, 6))
+      .then(openPayment(1, termsFor(true, 2, 6, 2, ShortMargins)))
+      .then(openPayment(2, termsFor(false, 2, 6, 2, ShortMargins)))
+      .then(authorizeJob(1, 1))
+      .then(authorizeJob(1, 2))
+      .then(authorizeJob(2, 1))
+      .then(signResult(1, 1, Finished))
+      .then(signResult(1, 2, OtherFinish))
+      .then(signResult(2, 1, OtherFinish))
+      .expect({
+        val otherJob = signed(1, 2, OtherFinish)
+        val otherChannel = signed(2, 1, OtherFinish)
+        all {
+          actuallySigned(s, otherJob) and actuallySigned(s, otherChannel),
+          not(slashable(s, { ...DoubleResult, second: otherJob })),
+          not(slashable(s, { ...DoubleResult, second: otherChannel })),
+        }
+      })
 
   run paymentThenTermsViolationTest =
     initialize(false)
-      .then(openBond(ClientRoute))
-      .then(openPayment(1, true, 3))
+      .then(openBond(ClientRoute, 6))
+      .then(openPayment(1, termsFor(true, 3, 6, 2, ShortMargins)))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, WrongRoute))
+      .then(signResult(1, 1, Nonconforming))
       .then(freeze(1, true, true, 0))
       .then(tick(0))
       .then(tick(0))
       .then(tick(0))
       .then(tick(0))
-      .expect(s.height == FilingCutoff - 1 and not(canRecover))
-      .then(violate(BadRoute, ClientRoute))
+      .then(tick(0))
+      .then(tick(0))
+      .expect(s.height == filingCutoff(s.payments.get(1).terms) - 1 and not(canRecover))
+      .then(violate(BadTerms, ClientRoute))
       .expect(slashHasProof and s.bond.clientAwardCoins == 1
         and s.bond.remainderOwner == ClientSink and valueConserved)
 
   run recoveryWithLivePaymentTest =
     initialize(false)
-      .then(openBond(OtherRoute))
-      .then(openPayment(1, true, 2))
+      .then(openBond(OtherRoute, 6))
+      .then(openPayment(1, termsFor(true, 2, 6, 2, ShortMargins)))
       .then(authorizeJob(1, 1))
-      .then(signResult(1, WrongRoute))
+      .then(signResult(1, 1, Nonconforming))
       .then(tick(0))
       .then(tick(0))
       .then(tick(0))
       .then(tick(0))
-      .expect(slashable(s, BadRoute) and not(canRecover))
       .then(tick(0))
-      .expect(s.height == FilingCutoff and not(slashable(s, BadRoute)))
+      .then(tick(0))
+      .expect(slashable(s, BadTerms) and not(canRecover))
+      .then(tick(0))
+      .expect(s.height == filingCutoff(s.payments.get(1).terms) and not(slashable(s, BadTerms)))
       .then(recover)
       .expect(s.payments.get(1).life == Live and s.bond.providerCoins == Stake - StakeFee
-        and s.bond.lease == 0 and stakeConsumedOnce and valueConserved)
+        and s.bond.lease == 0 and stakeConsumedOnce and valueConserved and stakeDispositionPreservesPayments)
+  run lateCertificateAfterResponseTest =
+    initialize(true)
+      .then(openPayment(1, termsFor(false, 3, 7, 2, LongMargins)))
+      .then(authorizeJob(1, 1))
+      .expect(committedJobTiming and s.payments.get(1).jobs.get(1).deadlines.payment == 6)
+      .then(signResult(1, 1, Finished))
+      .then(certify(1, 1))
+      .then(start(1, Client, 0))
+      .then(respond(1, Provider, 11, 1))
+      .then(certify(1, 2))
+      .expect(s.time < s.payments.get(1).contest.deadline
+        and not(canRespond(1, Provider, 11, 2)))
+      .then(adjudicate(1, s.payments.get(1).contest))
+      .expect(preservesAnsweredEarnings and s.payments.get(1).paidScalar == 1)
+
 }
