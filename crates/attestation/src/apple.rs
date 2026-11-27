@@ -241,7 +241,14 @@ impl ApplePolicy {
             .iter()
             .any(|id| apple_app_id_hash(&id.0) == registered.rp_id_hash)
         {
-            return Err(AttestationError::Credential);
+            return Err(AttestationError::AppleAppIdMismatch {
+                rp_id_hash: registered.rp_id_hash,
+                required: self
+                    .require_apple_app_id
+                    .iter()
+                    .map(|id| id.0.clone())
+                    .collect(),
+            });
         }
         Ok(registered)
     }
@@ -266,7 +273,7 @@ impl ApplePolicy {
             .as_ref()
             .is_some_and(|hashes| !hashes.contains(&AppleCdHash(claims.cd_hash)))
         {
-            return Err(AttestationError::Credential);
+            return Err(AttestationError::AppleCdHashMismatch(claims.cd_hash));
         }
         Ok(claims)
     }

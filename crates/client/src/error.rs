@@ -12,13 +12,13 @@ pub enum ClientError {
     FundingRequired,
     #[error("{0}")]
     Protocol(String),
-    #[error("{context}: {source}")]
+    #[error("{context}")]
     Source {
         context: String,
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
-    #[error("{context}: {source}")]
+    #[error("{context}")]
     Wire {
         context: String,
         #[source]
@@ -26,12 +26,12 @@ pub enum ClientError {
     },
     #[error(transparent)]
     External(Box<dyn StdError + Send + Sync + 'static>),
-    #[error("fetch stream envelope decode failed: {source}")]
+    #[error("fetch stream envelope decode failed")]
     FetchStreamEnvelope {
         #[source]
         source: hellas_rpc::stream::StreamEnvelopeError,
     },
-    #[error("fetch transcript verification failed: {source}")]
+    #[error("fetch transcript verification failed")]
     FetchTranscript {
         #[source]
         source: FetchProtocolError,

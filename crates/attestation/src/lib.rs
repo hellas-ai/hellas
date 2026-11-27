@@ -63,6 +63,19 @@ pub enum AttestationError {
     #[error("Apple attestation state is unavailable")]
     State,
     #[cfg(feature = "apple-app-attest")]
+    #[error(
+        "the provider's app (RP-ID hash {}) is none of the required Apple app IDs: {}",
+        hex::encode(rp_id_hash),
+        required.join(", ")
+    )]
+    AppleAppIdMismatch {
+        rp_id_hash: [u8; 32],
+        required: Vec<String>,
+    },
+    #[cfg(feature = "apple-app-attest")]
+    #[error("CDHash {} is not a required Apple build", hex::encode(.0))]
+    AppleCdHashMismatch([u8; 32]),
+    #[cfg(feature = "apple-app-attest")]
     #[error("Apple App Attest omitted required CDHash evidence")]
     AppleCdHashMissing,
     #[error("platform attestation failed: {0}")]

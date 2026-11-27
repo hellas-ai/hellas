@@ -193,7 +193,10 @@ fn real_attestation_registers_against_apple_chain() {
             apple_app_attest_root_ca(),
             AnchorTime(FIXTURE_VALIDATION_TIME),
         ),
-        Err(AttestationError::Credential)
+        Err(AttestationError::AppleAppIdMismatch {
+            rp_id_hash: apple_app_id_hash(APP_ID),
+            required: vec![hellas_attestation::DEFAULT_APP_ID.into()],
+        })
     );
     let mut changed = credential;
     changed.client_data_hash[0] ^= 1;
@@ -236,7 +239,7 @@ fn real_assertion_verifies_with_app_rp_id_and_direct_cd_hash_allowlist() {
     .unwrap();
     assert_eq!(
         hashed_cd_policy.verify_assertion(&assertion, &client_data_hash, &registered),
-        Err(AttestationError::Credential)
+        Err(AttestationError::AppleCdHashMismatch(REAL_CD_HASH))
     );
     let mut changed = client_data_hash;
     changed[0] ^= 1;
@@ -339,7 +342,7 @@ fn rejects_wrong_app_rp_id_and_cd_hash_outside_allowlist() {
     );
     assert_eq!(
         policy.verify_assertion(&denied_build, &client_data_hash, &registered),
-        Err(AttestationError::Credential)
+        Err(AttestationError::AppleCdHashMismatch(denied_cd_hash))
     );
 }
 

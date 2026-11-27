@@ -354,7 +354,10 @@ fn default_policy_rejects_the_recorded_spike_app() {
     let trust = recorded_trust(ApplePolicy::default(), Arc::default());
     assert_attestation_error(
         trust.verify_enrollment(&device::enrollment()).unwrap_err(),
-        hellas_attestation::AttestationError::Credential,
+        hellas_attestation::AttestationError::AppleAppIdMismatch {
+            rp_id_hash: apple_app_id_hash(SPIKE_APP_ID),
+            required: vec![hellas_attestation::DEFAULT_APP_ID.into()],
+        },
     );
 }
 
@@ -370,7 +373,9 @@ fn different_cdhash_rejects_recorded_open_before_counter_advances() {
     let (peer, response, exporter, nonce) = recorded_open();
     assert_attestation_error(
         verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response).unwrap_err(),
-        hellas_attestation::AttestationError::Credential,
+        hellas_attestation::AttestationError::AppleCdHashMismatch(recorded_bytes(
+            "320cb97347ecf28369401a21ba85553008c8d8009ae6f3bffa159a0dede1eab6",
+        )),
     );
     assert!(counters.counters.lock().unwrap().is_empty());
 }
