@@ -210,6 +210,7 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
+        let mut losses = 0_u64;
         for signed in self.funding.result_witnesses.values() {
             let job = self
                 .book
@@ -240,6 +241,12 @@ impl Channel<PaymentFunding> {
                     step: "replaying a checkpoint with a job still open",
                     outcome: terminal.outcome.name(),
                 });
+            }
+            if let TerminalOutcome::ClientDefaulted { price, .. } = &terminal.outcome {
+                if terminal.phase != JobPhase::Delivered {
+                    return Err(ChannelStateError::Malformed);
+                }
+                losses = losses.saturating_add(*price);
             }
             if let TerminalOutcome::Certified {
                 signed_result,
@@ -285,6 +292,10 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
+        if losses != self.ledger.defaulted() {
+            return Err(ChannelStateError::Malformed);
+        }
+
         if let Some(start) = &self.funding.close_prepared {
             self.check_close_start(start)?;
         }
@@ -1638,6 +1649,28 @@ impl Channel<PaymentFunding> {
         Ok(Applied::Changed)
     }
 
+    /// The default terminal for a job whose payment deadline a timely
+    /// observation at `height` passed, if it owes payment: its payable
+    /// result was released, and no close superseded the deadline.
+    pub(crate) fn default_at(
+        &self,
+        job: &JobState,
+        height: u64,
+        payload: [u8; 32],
+    ) -> Option<TerminalOutcome> {
+        let (result, _) = job.result.as_ref()?;
+        (self.role == Role::Provider
+            && !self.is_closing()
+            && job.phase == JobPhase::Delivered
+            && result.outcome == WorkResultOutcome::Finished
+            && !result.violates(&job.authorization))
+        .then_some(TerminalOutcome::ClientDefaulted {
+            height,
+            payload,
+            price: job.authorization.price,
+        })
+    }
+
     fn apply_plaintext(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
         self.require_role("releasing plaintext", Role::Provider)?;
         let job = self.book.open_job(work_id, "releasing plaintext")?;
@@ -1733,6 +1766,24 @@ impl Channel<PaymentFunding> {
                 self.rest_unpaid(&job, outcome.clone());
                 Ok(Applied::Changed)
             }
+            TerminalOutcome::ClientDefaulted {
+                height,
+                payload,
+                price,
+            } => {
+                self.anchoring(*height, payload)?;
+                let payment = self.channel().deadlines(&job.authorization)?.payment.get();
+                if *height <= payment
+                    || self.default_at(&job, *height, *payload).as_ref() != Some(outcome)
+                {
+                    return Err(ChannelStateError::WrongChannel {
+                        field: "proved client default",
+                    });
+                }
+                self.ledger.charge_default(*price);
+                self.rest_unpaid(&job, outcome.clone());
+                Ok(Applied::Changed)
+            }
             TerminalOutcome::Expired { .. }
             | TerminalOutcome::Failed { .. }
             | TerminalOutcome::Indeterminate => {
@@ -1742,15 +1793,8 @@ impl Channel<PaymentFunding> {
         }
     }
 
-    /// Rests a job at an unpaid terminal and moves its reservation to the
-    /// loss totals: compute once it was co-signed, delivery once its
-    /// plaintext left. Nothing it held stays reserved.
+    /// Removes the open reservation at an unpaid terminal.
     fn rest_unpaid(&mut self, job: &JobState, outcome: TerminalOutcome) {
-        self.ledger.lose(
-            job.authorization.price,
-            job.provider_signature.is_some(),
-            job.phase.delivered(),
-        );
         self.book.rest_at(JobTerminal {
             work_id: job.work_id,
             phase: job.phase,
@@ -1883,25 +1927,19 @@ impl Channel<PaymentFunding> {
     }
 
     /// Reserves this job's price against the compute credit: what was lost
-    /// to unpaid jobs plus what the open jobs hold.
+    /// to client defaults plus what the open jobs hold.
     fn check_compute_limit(&self, price: u64) -> Result<(), ChannelStateError> {
         let limit = self.funding.channel.channel_policy().compute_credit_limit;
-        let lost = self.ledger.lost_compute();
+        let lost = self.ledger.defaulted();
         reserve("compute", lost, self.reserved(|_| true), price, limit)
     }
 
     /// Reserves this job's price against the delivery credit: what was lost
-    /// to unpaid deliveries plus what the open delivered jobs hold.
+    /// to client defaults plus what the open delivered jobs hold.
     fn check_delivery_limit(&self, price: u64) -> Result<(), ChannelStateError> {
         let limit = self.funding.channel.channel_policy().delivery_credit_limit;
         let reserved = self.reserved(|job| job.phase.delivered());
-        reserve(
-            "delivery",
-            self.ledger.lost_delivery(),
-            reserved,
-            price,
-            limit,
-        )
+        reserve("delivery", self.ledger.defaulted(), reserved, price, limit)
     }
 
     /// The summed price of the open jobs `held` selects.

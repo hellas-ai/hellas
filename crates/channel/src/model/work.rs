@@ -985,63 +985,40 @@ pub fn next_payment(
 ///
 /// Every open job holds its price against the channel's limits until its
 /// terminal, and the terminal moves that reservation to exactly one of two
-/// places: a payment adds it to the credited cumulative, which its
-/// certificate must settle; any other ending of an accepted job adds it to
-/// the lost compute — and, if plaintext had left, the lost delivery. A
-/// loss is never given back, so a channel's credit limits bound what the
-/// provider can lose over the channel's life rather than at one time.
+/// places. A payment increases the credited cumulative. A proven
+/// client default consumes the same price against both credit limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreditLedger {
     credited_cumulative: u64,
-    lost_compute: u64,
-    lost_delivery: u64,
+    defaulted: u64,
 }
 
 impl CreditLedger {
-    /// A channel that has credited nothing.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Restores checkpointed totals.
-    ///
-    /// A journal checkpoint carries these across a rotation. The store
-    /// validates the credited total against its retained payment terminals
-    /// before it is trusted; this constructor only restores the numbers.
+    /// Restores totals checked against the retained terminals.
     #[must_use]
-    pub const fn restore(credited_cumulative: u64, lost_compute: u64, lost_delivery: u64) -> Self {
+    pub const fn restore(credited_cumulative: u64, defaulted: u64) -> Self {
         Self {
             credited_cumulative,
-            lost_compute,
-            lost_delivery,
+            defaulted,
         }
     }
 
-    /// Returns the cumulative amount already credited.
     pub const fn credited_cumulative(&self) -> u64 {
         self.credited_cumulative
     }
 
-    /// Returns the summed price of accepted jobs that ended unpaid.
-    pub const fn lost_compute(&self) -> u64 {
-        self.lost_compute
+    /// Amount lost to provable client nonpayment.
+    pub const fn defaulted(&self) -> u64 {
+        self.defaulted
     }
 
-    /// Returns the summed price of jobs whose plaintext left unpaid.
-    pub const fn lost_delivery(&self) -> u64 {
-        self.lost_delivery
-    }
-
-    /// Records one job that ended without payment. Compute is lost once the
-    /// provider co-signed it, delivery once its plaintext left.
-    pub const fn lose(&mut self, price: u64, accepted: bool, delivered: bool) {
-        if accepted {
-            self.lost_compute = self.lost_compute.saturating_add(price);
-        }
-        if delivered {
-            self.lost_delivery = self.lost_delivery.saturating_add(price);
-        }
+    pub(crate) const fn charge_default(&mut self, price: u64) {
+        self.defaulted = self.defaulted.saturating_add(price);
     }
 
     /// Checks that a certificate and its binding pay for exactly this

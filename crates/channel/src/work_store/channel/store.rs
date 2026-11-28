@@ -222,9 +222,12 @@ impl ChannelStore {
         // land between the cursor record and the expiry, and a process from
         // before a conclusive rule existed may have advanced past a deadline
         // it never applied. The cursor block is the last finalized height
-        // this endpoint read, so it is what says the job is over now.
+        // this endpoint read, so it is what says the job is over now. That
+        // read's timeliness is not retained, so it releases credit.
         let (height, payload) = store.state().cursor();
-        for (work_id, outcome) in crate::work_close::expiry_at(store.state(), height, payload)? {
+        for (work_id, outcome) in
+            crate::work_close::expiry_at(store.state(), height, payload, false)?
+        {
             store
                 .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
                 .await?;

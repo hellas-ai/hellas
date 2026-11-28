@@ -321,6 +321,16 @@ pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
             put_u64(out, *height);
             out.extend_from_slice(payload);
         }
+        TerminalOutcome::ClientDefaulted {
+            height,
+            payload,
+            price,
+        } => {
+            out.push(outcome_code::CLIENT_DEFAULTED);
+            put_u64(out, *height);
+            out.extend_from_slice(payload);
+            put_u64(out, *price);
+        }
         TerminalOutcome::Failed { code } => {
             out.push(outcome_code::FAILED);
             out.extend_from_slice(&code.to_be_bytes());
@@ -347,6 +357,11 @@ pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, C
             deadline: cursor.u64().ok_or(ChannelStateError::Malformed)?,
             height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
             payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
+        },
+        outcome_code::CLIENT_DEFAULTED => TerminalOutcome::ClientDefaulted {
+            height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            payload: cursor.array().ok_or(ChannelStateError::Malformed)?,
+            price: cursor.u64().ok_or(ChannelStateError::Malformed)?,
         },
         outcome_code::FAILED => TerminalOutcome::Failed {
             code: u32::from_be_bytes(cursor.array::<4>().ok_or(ChannelStateError::Malformed)?),
@@ -490,8 +505,7 @@ impl Channel<PaymentFunding> {
         put_u64(&mut out, settlement.omission_bond());
         out.push(role_code(*role));
         put_u64(&mut out, ledger.credited_cumulative());
-        put_u64(&mut out, ledger.lost_compute());
-        put_u64(&mut out, ledger.lost_delivery());
+        put_u64(&mut out, ledger.defaulted());
         put_u64(&mut out, jobs.len() as u64);
         for job in jobs.values() {
             let JobState {
@@ -633,8 +647,7 @@ impl Channel<PaymentFunding> {
             });
         }
         let credited = cursor.u64().ok_or(ChannelStateError::Malformed)?;
-        let lost_compute = cursor.u64().ok_or(ChannelStateError::Malformed)?;
-        let lost_delivery = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let defaulted = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let jobs_len = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut jobs = BTreeMap::new();
         for _ in 0..jobs_len {
@@ -780,7 +793,7 @@ impl Channel<PaymentFunding> {
                 violation,
             },
             role,
-            ledger: CreditLedger::restore(credited, lost_compute, lost_delivery),
+            ledger: CreditLedger::restore(credited, defaulted),
             book: JobBook {
                 pending_proposal,
                 jobs,

@@ -326,6 +326,16 @@ pub enum TerminalOutcome {
         /// That block's payload digest.
         payload: [u8; 32],
     },
+    /// A payable result was released in time, and a timely observation
+    /// passed its payment deadline unpaid.
+    ClientDefaulted {
+        /// The live channel observation that crossed the deadline.
+        height: u64,
+        /// That block's payload digest.
+        payload: [u8; 32],
+        /// The unpaid price, charged against the channel's credit.
+        price: u64,
+    },
     /// Execution or validation failed, with the backend's code.
     Failed {
         /// A code naming the failure.
@@ -345,6 +355,7 @@ impl TerminalOutcome {
             Self::Certified { .. } => "certified",
             Self::Rejected { .. } => "rejected",
             Self::Expired { .. } => "expired",
+            Self::ClientDefaulted { .. } => "client defaulted",
             Self::Failed { .. } => "failed",
             Self::Indeterminate => "indeterminate",
         }
@@ -371,6 +382,7 @@ mod outcome_code {
     pub(super) const EXPIRED: u8 = 2;
     pub(super) const FAILED: u8 = 3;
     pub(super) const INDETERMINATE: u8 = 4;
+    pub(super) const CLIENT_DEFAULTED: u8 = 5;
 }
 
 /// One durable step of a channel's life.

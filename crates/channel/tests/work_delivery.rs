@@ -478,14 +478,14 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
             (
                 s.jobs().len(),
                 s.terminal_by_id(id).map(|t| t.outcome.clone()),
-                (s.ledger().lost_compute(), s.ledger().lost_delivery()),
+                s.ledger().defaulted(),
             )
         })
         .await
         .unwrap();
     assert_eq!(open, 0, "nothing stays reserved");
     assert_eq!(terminal, Some(TerminalOutcome::Failed { code: 2 }));
-    assert_eq!(lost, (PRICE, PRICE));
+    assert_eq!(lost, 0);
     close_client(endpoint).await;
     close_service(&service).await;
 }

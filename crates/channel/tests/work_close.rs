@@ -488,7 +488,7 @@ async fn a_jump_expires_the_jobs_whose_deadlines_it_crossed() {
     assert_eq!(open, 0);
     assert!(matches!(
         terminal,
-        Some(TerminalOutcome::Expired { height, .. }) if height == past
+        Some(TerminalOutcome::ClientDefaulted { height, .. }) if height == past
     ));
 }
 

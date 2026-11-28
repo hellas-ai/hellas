@@ -1240,14 +1240,7 @@ impl ProviderEndpoint {
 
     /// Ends the open job as this provider's own failure.
     ///
-    /// There is no reason to pass, and that is the point: a backend that
-    /// faulted, or a transcript that is not this job's, is the provider's
-    /// side going wrong, and the client is never asked to pay for it. Like
-    /// every unpaid ending of an accepted job, its price moves from the
-    /// open reservation to the channel's lost compute. The ending a client
-    /// could have prevented — a deadline it signed and let pass — is
-    /// decided from finalized heights by `work_close::observe` and nowhere
-    /// else.
+    /// A provider or backend failure releases the job's reservation.
     ///
     /// # Errors
     ///

@@ -585,13 +585,9 @@ async fn a_payment_is_exactly_the_bytes_the_service_defines() {
 /// A defaulted job and a paid job are the same job, and exactly one of
 /// the two terminals is written.
 ///
-/// Both orders, over the one file that decides them. Expiring first: the
-/// provider's watcher reaches finalized blocks past the height this
-/// client signed to pay by, and the job rests at a permanent expired
-/// terminal — the provider bears whatever it spent, there being no
-/// client charge to move. A payment then is refused *and not banked*,
-/// because the one job is already over. Paying first: the payment rests
-/// the job at a certified terminal, and there is nothing left to expire.
+/// After the payable result was released, finalized progress beyond the
+/// payment deadline makes the job defaulted. A later payment is refused. A
+/// payment admitted first rests the job at a certified terminal.
 #[tokio::test]
 async fn a_defaulted_job_is_not_paid_for_as_well() {
     let mut fixture = checked_job().await;
@@ -607,20 +603,20 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
             hellas_kernel::PendingSlot::Absent,
         )
         .await;
-        let (open_job, expired) = provider
+        let (open_job, defaulted) = provider
             .with_state(|state| {
                 (
                     state.jobs().next().is_some(),
                     matches!(
                         state.terminals().next().map(|t| &t.outcome),
-                        Some(hellas_channel::work_store::TerminalOutcome::Expired { .. })
+                        Some(hellas_channel::work_store::TerminalOutcome::ClientDefaulted { .. })
                     ),
                 )
             })
             .await
             .expect("the endpoint is reachable");
-        assert!(!open_job, "the expired job is closed");
-        assert!(expired, "and rests at an expired terminal");
+        assert!(!open_job, "the defaulted job is closed");
+        assert!(defaulted, "and rests at a client-default terminal");
     }
 
     let paid = pay_over_wire(&fixture.service, &mut fixture.client, id).await;

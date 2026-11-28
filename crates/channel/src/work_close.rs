@@ -554,7 +554,10 @@ pub async fn observe<V: SigVerifier>(
         .response_window_ms
         .get();
     let previous = store.state().certified_at_ms();
-    if previous != 0 && observed.certified_at_ms.saturating_sub(previous) >= window {
+    // After a gap of a whole window the client may have been unable to pay
+    // an unreachable provider, so a deadline crossed in it proves no default.
+    let timely = previous == 0 || observed.certified_at_ms.saturating_sub(previous) < window;
+    if !timely {
         tracing::warn!(
             target: TARGET,
             edge = %hex(store.state().channel().payment_edge().to_bytes()),
@@ -563,17 +566,18 @@ pub async fn observe<V: SigVerifier>(
             "monitoring gap exceeded the response window",
         );
     }
-    for (work_id, outcome) in expiry_at(store.state(), height, payload)? {
-        store
-            .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
-            .await?;
-    }
     let contest = pending.filter(|_| {
         store.state().close_opened().is_none() && store.state().close_settled().is_none()
     });
     let settled = observed.payment.is_none() && store.state().close_settled().is_none();
     if contest.is_some() || settled {
         end_open_jobs(store, height, payload, verifier).await?;
+    } else if observed.payment.is_some() && pending.is_none() {
+        for (work_id, outcome) in expiry_at(store.state(), height, payload, timely)? {
+            store
+                .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
+                .await?;
+        }
     }
     if let Some(record) = contest {
         store
@@ -684,6 +688,7 @@ pub(crate) fn expiry_at(
     state: &crate::work_store::Channel,
     height: u64,
     payload: [u8; 32],
+    timely: bool,
 ) -> Result<Vec<(hellas_auth::Digest, TerminalOutcome)>, WorkStoreError> {
     let mut expired = Vec::new();
     for job in state.jobs() {
@@ -694,6 +699,11 @@ pub(crate) fn expiry_at(
         let deadline = match state.role() {
             Role::Provider => {
                 if height > deadlines.payment.get() {
+                    if let Some(default) = state.default_at(job, height, payload).filter(|_| timely)
+                    {
+                        expired.push((job.work_id(), default));
+                        continue;
+                    }
                     deadlines.payment.get()
                 } else if height > deadlines.terminal.get() && job.result().is_none() {
                     deadlines.terminal.get()

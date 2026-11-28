@@ -1492,47 +1492,16 @@ async fn compute_credit_bounds_what_may_be_co_signed() {
     }
 }
 
-/// A reservation leaves "reserved" exactly once: payment credits it, and
-/// every other ending of an accepted job loses it. Lost compute and lost
-/// delivery count against their limits for the channel's life, through a
-/// checkpoint rotation and a replay, so unpaid work never refills them.
-/// A proposal the provider never co-signed loses nothing.
+/// Only a released payable result left unpaid past its payment deadline
+/// consumes lifetime credit, and the charge survives restart.
 #[tokio::test]
-async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
+async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
     let verifier = Secp256k1Verifier::new();
     let dir = temp();
-    let channel = channel_with(EdgeId::from_bytes([0xe7; 32]), limits(2 * PRICE, 2 * PRICE));
+    let channel = channel_with(EdgeId::from_bytes([0xe7; 32]), limits(2 * PRICE, PRICE));
     let mut store = open_on(dir.path(), channel.clone(), Role::Provider).await;
-    let ledger = |store: &ChannelStore| {
-        let ledger = store.state().ledger();
-        (ledger.lost_compute(), ledger.lost_delivery())
-    };
 
-    // Delivered, then never paid: compute and delivery are both lost.
-    let delivered = job_at(&channel, 1, 0);
-    commit_all(
-        &mut store,
-        &provider_sequence(&channel, &delivered).await[..5],
-    )
-    .await;
-    let expired = |job: &Job| ChannelRecord::JobTerminated {
-        work_id: job.work_id,
-        outcome: TerminalOutcome::Expired {
-            deadline: channel.deadlines(&job.authorization).unwrap().payment.get(),
-            height: channel.deadlines(&job.authorization).unwrap().payment.get() + 1,
-            payload: payload_at(channel.deadlines(&job.authorization).unwrap().payment.get() + 1),
-        },
-    };
-    commit_all(&mut store, &[expired(&delivered)]).await;
-    assert_eq!(ledger(&store), (PRICE, PRICE));
-
-    // Never co-signed: nothing was spent, so nothing is lost.
-    let unsigned = job_at(&channel, 2, 0);
-    commit_all(&mut store, &[unsigned.proposed(), expired(&unsigned)]).await;
-    assert_eq!(ledger(&store), (PRICE, PRICE));
-
-    // Accepted and ended by the provider's own failure: compute is lost.
-    let failed = job_at(&channel, 3, 0);
+    let failed = job_at(&channel, 1, 0);
     commit_all(
         &mut store,
         &[
@@ -1540,47 +1509,62 @@ async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
             failed.accepted(),
             ChannelRecord::JobTerminated {
                 work_id: failed.work_id,
-                outcome: TerminalOutcome::Failed { code: 2 },
+                outcome: TerminalOutcome::Failed { code: 1 },
             },
         ],
     )
     .await;
-    assert_eq!(ledger(&store), (2 * PRICE, PRICE));
-    assert_eq!(store.state().jobs().len(), 0, "nothing stays reserved");
+    let unreleased = job_at(&channel, 2, 0);
+    commit_all(
+        &mut store,
+        &provider_sequence(&channel, &unreleased).await[..4],
+    )
+    .await;
+    let delivered = job_at(&channel, 3, 0);
+    commit_all(
+        &mut store,
+        &provider_sequence(&channel, &delivered).await[..5],
+    )
+    .await;
+    let height = channel
+        .deadlines(&delivered.authorization)
+        .unwrap()
+        .payment
+        .get()
+        + 1;
 
-    let refused = |error: &WorkStoreError| {
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::OverCredit {
-                ledger: "compute",
-                used,
-                reserved: 0,
-                price: PRICE,
-                limit,
-            }) if *used == 2 * PRICE && *limit == 2 * PRICE
-        )
+    store.rotate().await.unwrap();
+    store.content_store().close().await;
+    drop(store);
+    let mut store = open_on(dir.path(), channel.clone(), Role::Provider).await;
+    let payment = fixture::payment_object();
+    let observed = hellas_channel::model::setup::ObservedChannel {
+        height,
+        payload: payload_at(height),
+        certified_at_ms: height * 1_000,
+        bond: None,
+        payment: Some(&payment),
+        lease: Ok(None),
+        pending: hellas_kernel::PendingSlot::Absent,
     };
-    let next = job_at(&channel, 4, 0);
-    let error = commit_with_content(&mut store, next.proposed(), &verifier)
+    hellas_channel::work_close::observe(&mut store, &observed, &verifier)
         .await
-        .expect_err("lost compute fills the limit");
-    assert!(refused(&error), "unexpected error: {error}");
+        .unwrap();
+    assert_eq!(store.state().jobs().len(), 0);
+    assert_eq!(store.state().ledger().defaulted(), PRICE);
+    assert!(matches!(
+        store
+            .state()
+            .terminal_by_id(unreleased.work_id)
+            .unwrap()
+            .outcome,
+        TerminalOutcome::Expired { .. }
+    ));
 
-    // A replay of the records reaches the same totals, and so does a
-    // checkpoint that carries them across a rotation.
-    for rotate in [false, true] {
-        if rotate {
-            store.rotate().await.unwrap();
-        }
-        store.content_store().close().await;
-        drop(store);
-        store = open_on(dir.path(), channel.clone(), Role::Provider).await;
-        assert_eq!(ledger(&store), (2 * PRICE, PRICE));
-        let error = commit_with_content(&mut store, next.proposed(), &verifier)
-            .await
-            .expect_err("a restart does not refill the limit");
-        assert!(refused(&error), "unexpected error: {error}");
-    }
+    store.content_store().close().await;
+    drop(store);
+    let store = open_on(dir.path(), channel.clone(), Role::Provider).await;
+    assert_eq!(store.state().ledger().defaulted(), PRICE);
 }
 
 /// Every open job holds its price against the funded capacity from the
