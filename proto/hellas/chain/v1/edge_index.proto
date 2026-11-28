@@ -154,9 +154,9 @@ message EdgeIndexAbsentObject {
 }
 
 message EdgeIndexPublicPayout {
- optional bytes delegate = 3;
  bytes owner = 1;
  uint64 value = 2;
+ optional bytes delegate = 3;
 }
 
 message EdgeIndexBasicTerms {
@@ -177,25 +177,28 @@ message EdgeIndexWorkStakeBondTerms {
  EdgeIndexPublicPayout remainder = 7;
 }
 
+message EdgeIndexPaymentBond {
+ string edge_id = 1;
+ bytes canonical_terms = 2;
+ EdgeIndexWorkStakeBondTerms terms = 3;
+ string terms_hash = 4;
+ uint64 evidence_blocks = 5;
+}
+
 message EdgeIndexWorkPaymentTerms {
- string bond_edge_id = 1;
- bytes canonical_bond_terms = 2;
- EdgeIndexWorkStakeBondTerms bond_terms = 3;
- string bond_terms_hash = 4;
- bytes maker = 5;
- bytes taker = 6;
- uint64 admission_horizon = 7;
- string private_policy_commitment = 8;
- uint64 omission_bond = 9;
- reserved 10;
- uint64 start_validity_blocks = 11;
- repeated string allowed_close_kinds = 12;
- uint64 admission_blocks = 13;
- uint64 dispatch_blocks = 14;
- uint64 delivery_blocks = 15;
- uint64 oracle_grace_blocks = 16;
- uint64 evidence_blocks = 17;
- uint64 response_window_ms = 18;
+ optional EdgeIndexPaymentBond bond = 1;
+ bytes maker = 2;
+ bytes taker = 3;
+ uint64 admission_horizon = 4;
+ string private_policy_commitment = 5;
+ uint64 omission_bond = 6;
+ uint64 start_validity_blocks = 7;
+ repeated string allowed_close_kinds = 8;
+ uint64 admission_blocks = 9;
+ uint64 dispatch_blocks = 10;
+ uint64 delivery_blocks = 11;
+ uint64 oracle_grace_blocks = 12;
+ uint64 response_window_ms = 13;
 }
 
 message EdgeIndexOpening {

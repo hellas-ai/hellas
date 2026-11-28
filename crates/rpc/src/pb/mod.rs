@@ -209,13 +209,13 @@ mod id_pins {
         };
         // Committed timing and slash terms rotate the detail and
         // channel methods. List and event descriptors stay unchanged.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x70986df3);
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0xb879ad6c);
         assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x8bc7cf02);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x3630542d);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x8fce075b);
         assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0x267677a5
+            0xb83a01a9
         );
     }
 

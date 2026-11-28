@@ -23,7 +23,10 @@ transitions against Rust registry records.
 
 The Rust payment-close moves and proofs read and write a
 `PendingPaymentClose` record. A bonded payment open creates a two-chunk
-`BondLease`. Stake recovery and a successful Violation remove it.
+`BondLease`. Stake recovery and a successful Violation remove it. The prepaid
+lifetime charge ends at the admission horizon. The remaining evidence window
+through the filing cutoff is rent-free and counts toward the maximum edge
+lifetime.
 `work_payment.qnt` models committed timing, optional stake, direct
 violation proofs, and stake recovery. Its deterministic replay fixtures
 cover the concrete correspondence required by section 10.3 item 16.

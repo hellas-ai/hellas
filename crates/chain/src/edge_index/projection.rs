@@ -208,12 +208,39 @@ mod tests {
         assert_eq!(payment.admission_horizon, 100);
         assert_eq!(payment.maker, vec![2; kernel::Key::LENGTH]);
         assert_eq!(payment.taker, vec![1; kernel::Key::LENGTH]);
-        let bond: kernel::Terms = decode_canonical(&payment.canonical_bond_terms).unwrap();
-        assert_eq!(hex::encode(bond.hash().as_bytes()), payment.bond_terms_hash);
+        let bond = payment.bond.unwrap();
+        assert_eq!(bond.edge_id, "03".repeat(32));
+        let decoded: kernel::Terms = decode_canonical(&bond.canonical_terms).unwrap();
+        assert_eq!(hex::encode(decoded.hash().as_bytes()), bond.terms_hash);
+        assert_eq!(bond.evidence_blocks, 1);
         assert_eq!(payment.allowed_close_kinds, ["freeze", "adjudicated"]);
         assert_eq!(admission_at(99, &terms), "before_horizon");
         assert_eq!(admission_at(100, &terms), "ended");
         assert_eq!(admission_at(101, &terms), "ended");
+
+        let TermsProfile::WorkPayment(terms) = terms.profile() else {
+            panic!("work payment")
+        };
+        let mut unbonded = terms.clone();
+        unbonded.stake = kernel::WorkPaymentStake::Unbonded {
+            parties: terms.parties(),
+            horizon: terms.admission_horizon(),
+        };
+        unbonded.timing.evidence_blocks = 0;
+        let Some(TermsKind::WorkPayment(unbonded)) =
+            public_terms(&kernel::Terms::work_payment(unbonded))
+                .unwrap()
+                .terms
+        else {
+            panic!("work payment")
+        };
+        assert!(unbonded.bond.is_none());
+        assert!(
+            serde_json::to_value(unbonded)
+                .unwrap()
+                .get("bond")
+                .is_none()
+        );
     }
     #[test]
     fn basic_protocol_is_decoded_without_reclassifying_unsupported_terms() {
@@ -663,24 +690,17 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
         }
         TermsProfile::WorkStakeBond(bond) => TermsKind::WorkStakeBond(bond_terms(bond)),
         TermsProfile::WorkPayment(payment) => TermsKind::WorkPayment(Box::new(WorkPaymentTerms {
-            bond_edge_id: payment
-                .bond()
-                .map(|(e, _)| hex::encode(e.as_bytes()))
-                .unwrap_or_default(),
-            canonical_bond_terms: payment
-                .bond()
-                .map(|(_, b)| encode_kernel(&kernel::Terms::work_stake_bond(b.clone())))
-                .unwrap_or_default(),
-            bond_terms: payment.bond().map(|(_, b)| bond_terms(b)),
-            bond_terms_hash: payment
-                .bond()
-                .map(|(_, b)| hex::encode(b.hash().as_bytes()))
-                .unwrap_or_default(),
+            bond: payment.bond().map(|(edge, bond)| PaymentBond {
+                edge_id: hex::encode(edge.as_bytes()),
+                canonical_terms: encode_kernel(&kernel::Terms::work_stake_bond(bond.clone())),
+                terms: Some(bond_terms(bond)),
+                terms_hash: hex::encode(bond.hash().as_bytes()),
+                evidence_blocks: payment.timing.evidence_blocks,
+            }),
             admission_blocks: payment.timing.admission_blocks,
             dispatch_blocks: payment.timing.dispatch_blocks,
             delivery_blocks: payment.timing.delivery_blocks,
             oracle_grace_blocks: payment.timing.oracle_grace_blocks,
-            evidence_blocks: payment.timing.evidence_blocks,
             response_window_ms: payment.timing.response_window_ms,
             maker: payment.parties().maker().owner().as_bytes().to_vec(),
             taker: payment.parties().taker().owner().as_bytes().to_vec(),
