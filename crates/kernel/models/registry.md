@@ -2,8 +2,9 @@
 
 Quint models here abstract over coins and edges. The
 [`work_payment.qnt`](work_payment.qnt) successor model also tracks logical
-contests and exclusive leases. The concrete registry chunks, their codecs,
-and their Rust transition correspondence remain outside that model.
+contests and exclusive leases. The deterministic schedules in
+[`work_payment_traces.qnt`](work_payment_traces.qnt) replay those logical
+transitions against Rust registry records.
 
 ## What exists in Rust and not here
 
@@ -13,7 +14,7 @@ and their Rust transition correspondence remain outside that model.
 | `RegistryChunkId` | derived slot name, domain-separated from coin/edge ids | none |
 | `RegistryDiff` / `RegistryMutation` | the bounded slot writes one operation makes | none |
 | `ApplyOutcome::registry` | that diff, returned to the host for durable replay | none |
-| `ApplyOutcome::public_event` being `Option` | an operation may commit state and announce nothing | `lastEvent = NoEvent`, which the models emit only for `init` / `tick` / rejected input |
+| `ApplyOutcome::public_event` being `Option` | an operation may commit state and announce nothing | registry-only work payment start and response, and `NoEvent` in the registry-free models |
 | `View::registry_chunks` / `registry_value` | the live chunk set and its reassembly | none |
 | `PendingPaymentClose` | one live contest per payment edge | logical contest in `work_payment.qnt` |
 | `BondLease` | the two-chunk exclusive lease one payment channel holds over one tag-4 bond | logical lease in `work_payment.qnt` |
@@ -21,12 +22,11 @@ and their Rust transition correspondence remain outside that model.
 ## Payment-close and lease correspondence
 
 The Rust payment-close moves and proofs read and write a
-`PendingPaymentClose` record. Payment open creates a two-chunk
-`BondLease` and bond timeout may remove it. `work_payment.qnt` models the
-successor transitions, including committed timing, optional stake, direct
-violation proofs, and stake recovery. Its tests are run directly by Quint.
-Section 10.3 item 16 requires trace correspondence before activation,
-which still awaits ITF exports and replay against the Rust transitions.
+`PendingPaymentClose` record. A bonded payment open creates a two-chunk
+`BondLease`. Stake recovery and a successful Violation remove it.
+`work_payment.qnt` models committed timing, optional stake, direct
+violation proofs, and stake recovery. Its deterministic replay fixtures
+cover the concrete correspondence required by section 10.3 item 16.
 
 **The unleased tag-4 bond is modelled by `delegation.qnt`.** Its traces
 cover delegated funding, value conservation, immediate unsigned timeout and
@@ -55,10 +55,9 @@ These properties are **not** established by any abstract model today:
    "the chunk write and the edge effect commit together" is a Rust-side
    property, checked in `crates/chain/src/execution/kernel.rs` where
    both halves are replayed into one QMDB batch.
-3. **`public_event = None` has no modelled meaning.** The models' `NoEvent`
-   means "no operation ran". The kernel's `None` will also mean "an
-   operation ran, committed consensus state, and announced nothing".
-   Nothing abstract distinguishes them.
+3. **The core payment model tracks logical changes.** The ITF schedule
+   identifies the producing input. Replay checks that start and response
+   write the contest slot without emitting a public event.
 4. **A chunk swapped between two same-shaped values is undetectable.**
    A chunk body carries its namespace, record kind, index, count, and
    length, but not the logical key its slot id was derived from, so
@@ -66,67 +65,30 @@ These properties are **not** established by any abstract model today:
    shape in the same namespace. `tests/view.rs` pins this blind spot
    explicitly. Binding it is a record-body concern, not a substrate one.
 
-## What that costs for the payment close, precisely
+## Payment and stake replay
 
-The successor model checks the logical scalar, omission bond, contest and
-lease rules. The following Rust paths still lack ITF replay:
+`tests/support/itf_work_payment.rs` binds symbolic channels and contests to
+their concrete IDs. After each step it compares the exact public event,
+ordered registry mutations, decoded lease and contest fields, live edges and
+coins, and payout values, owners and fees. It checks the full store snapshot
+after each refused transaction. Authorization and result steps carry test
+signatures into the concrete proof verifier. The traces include both
+settlement orders, rejections for cross-job and cross-channel evidence,
+lease collisions, unbonded payment and recovery at the filing cutoff.
 
-5. **Settlement scalar monotonicity.** `tests/channel/work.rs` checks
-   that `final_cumulative` never decreases across start, response, and freeze.
-6. **Omission bond conservation.** That
-   `provider + client` equals exactly what the close distributes, and
-   that the bond moves only on a proved understatement, rests on
-   `Edge::closes` plus the derived split in `tx/work.rs`.
-7. **One contest and one response.** Rust guards these rules in
-   `tx/work.rs`.
-8. **Absence-versus-fault has no abstract counterpart.** The rule that a
-   present-but-unreadable pending slot is an invalid transaction rather
-   than "no contest is live" is a Rust-side property of
-   `parse_pending_close`, mutation-tested in `tests/channel/work.rs` on
-   the apply path and in `src/work.rs` on the classification itself. The
-   same rule over the lease's *two* slots — where absence additionally
-   means "this bond may be timed out at once" — is a Rust-side property
-   of `parse_bond_lease`, mutation-tested in the same two places. Both
-   parsers are public, and the endpoint readiness gate calls them rather
-   than restating the shape rules, so an endpoint and a close cannot
-   disagree about what a slot holds.
-9. **Bond exclusivity.** That a live tag-4 bond backs
-   at most one payment channel, that a payment open refuses an absent,
-   spent, or already-leased bond, and that the edge and its lease commit
-   as one change, rest on `tx/work.rs::open_bond_lease` and on the chain
-   replaying one `ApplyOutcome` into one batch.
+A malformed or partial registry record is a Rust concern. The dedicated
+tests in `tests/channel/work.rs` exercise the difference between an absent
+slot and an unreadable pending contest or lease. The chain execution tests
+also verify that registry and public object changes persist in one QMDB
+batch.
 
-## Existing Rust replay
-
-Every harness that replays or explores the transitions the
-models *do* cover — opens and closes of basic, stake-bond, and
-work-stake-bond edges — asserts that they write **no** registry state at
-all:
-
-- `tests/itf.rs` — every ITF replay checks `view.registry_len() == 0`
-  after each step, in all three runners.
-- `tests/stateright.rs` — an always-property over the explored state
-  space, on a store that *declares* registry slots so the write would
-  succeed and be caught rather than be refused by the store.
-- `tests/sequence.rs` and `tests/channel.rs` — every applied operation's
-  `ApplyOutcome` must announce itself and carry an empty registry diff.
-- `tests/state_machine.rs` — the map-backed store accepts any slot id, so
-  the count check catches a write to a derived id too.
-
-These are falsifiable: making a *modelled* open stage one mutation fails
-all of them. They are also exactly as strong as they claim — they prove
-that the modelled transitions are registry-free, and say nothing about
-the registry-writing transitions no harness in this list replays: the
-payment-close moves and proofs, and the work-payment open, which leases
-its bond in the same change as its edge. `Change::open` is no longer
-registry-free for every profile, and the assertion above has moved with
-it: `tests/channel.rs` fails any *ordinary* open or close that writes a
-chunk, while a payment open is applied through a helper that requires
-exactly the two lease writes.
+The L1, fee and delegation ITF runners assert that every step leaves the
+registry empty. The Stateright, sequence and state-machine tests make the
+same assertion for the registry-free operations they exercise.
 
 ## What the directory holds now, and what it dropped
 
-Three executable roots have Rust replay. `l1.qnt`,
+Three registry-free roots have Rust replay. `l1.qnt`,
 `l1_fees.qnt` and `delegation.qnt` are typechecked, `quint test`ed, `quint run`
 with named invariants, `quint verify`ed by Apalache, and — this is the
 part that makes them evidence rather than decoration — exported as ITF

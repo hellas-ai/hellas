@@ -28,6 +28,8 @@
 #[path = "support/itf_delegation.rs"]
 mod delegation;
 mod support;
+#[path = "support/itf_work_payment.rs"]
+mod work_payment;
 
 use std::fs;
 use std::path::PathBuf;
@@ -781,9 +783,8 @@ fn fixtures_dir() -> PathBuf {
         .join("traces")
 }
 
-fn load_fixtures() -> Vec<(PathBuf, String)> {
-    let dir = fixtures_dir();
-    let mut entries: Vec<_> = fs::read_dir(&dir)
+fn load_fixtures(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()))
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
@@ -800,7 +801,7 @@ fn load_fixtures() -> Vec<(PathBuf, String)> {
 
 #[test]
 fn replays_all_itf_fixtures() {
-    let fixtures = load_fixtures();
+    let fixtures = load_fixtures(&fixtures_dir());
     assert!(!fixtures.is_empty(), "no ITF fixtures found");
 
     for (path, json) in fixtures {
@@ -830,5 +831,18 @@ fn replays_all_itf_fixtures() {
                     .unwrap_or_else(|err| panic!("fixture {name} replay failed: {err:?}"));
             }
         }
+    }
+}
+
+#[test]
+fn replays_work_payment_itf_fixtures() {
+    let fixtures = load_fixtures(&fixtures_dir().join("work_payment"));
+    assert!(!fixtures.is_empty(), "no work-payment ITF fixtures found");
+    for (path, json) in fixtures {
+        let trace: itf::Trace<work_payment::State> = itf::trace_from_str(&json)
+            .unwrap_or_else(|err| panic!("invalid ITF fixture {}: {err}", path.display()));
+        trace
+            .run_on(work_payment::Runner)
+            .unwrap_or_else(|err| panic!("fixture {} replay failed: {err:?}", path.display()));
     }
 }
