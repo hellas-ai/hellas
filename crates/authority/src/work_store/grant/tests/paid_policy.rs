@@ -66,6 +66,52 @@ fn default_ten_jobs_and_offer_bounds_are_checked_before_storage() {
     }
 }
 
+#[test]
+fn only_owner_configuration_may_omit_the_response_window() {
+    let original = paid();
+    let mut json = serde_json::to_value(&original).unwrap();
+    json["timing"]
+        .as_object_mut()
+        .unwrap()
+        .remove("response_window_ms");
+    assert!(serde_json::from_value::<PaidPolicy>(json.clone()).is_err());
+
+    let mut offer = serde_json::to_value(
+        hellas_channel::model::paid_policy::StoredPaidPolicy {
+            enabled: true,
+            revision: Revision(1),
+            policy_salt: [0x42; 32],
+            policy: original,
+        }
+        .provider_policy(network()),
+    )
+    .unwrap();
+    offer["timing"]
+        .as_object_mut()
+        .unwrap()
+        .remove("response_window_ms");
+    assert!(
+        serde_json::from_value::<hellas_channel::model::setup::ProviderChannelPolicy>(offer)
+            .is_err()
+    );
+
+    let command: WorkControlCommand = serde_json::from_value(serde_json::json!({
+        "SetPaidPolicy": {
+            "expected_revision": 0,
+            "policy": json,
+        }
+    }))
+    .unwrap();
+    let WorkControlCommand::SetPaidPolicy { policy, .. } = command else {
+        panic!("the owner configured the policy");
+    };
+    assert_eq!(policy.timing.response_window_ms.get(), 600_000);
+    assert_eq!(
+        serde_json::to_value(policy).unwrap()["timing"]["response_window_ms"],
+        600_000
+    );
+}
+
 #[tokio::test]
 async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_checkpoint() {
     let dir = tempfile::tempdir().unwrap();

@@ -108,44 +108,65 @@ impl StoredPaidPolicy {
     }
 }
 
+/// Applies the response window default to owner configuration input.
+pub fn deserialize_owner_config<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PaidPolicy, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(remote = "PaidPolicy", deny_unknown_fields)]
+    struct OwnerConfig {
+        channel_policy: PaidChannelPolicyV1,
+        invocation_policy: InvocationPolicy,
+        fixed_price: u64,
+        #[serde(deserialize_with = "timing::deserialize_owner")]
+        timing: WorkPaymentTiming,
+        #[serde(with = "edge_values")]
+        expected_payment_values: EdgeValues,
+        #[serde(default = "default_jobs_per_channel")]
+        jobs_per_channel: u64,
+        offers: OfferPolicy,
+    }
+    OwnerConfig::deserialize(deserializer)
+}
+
 pub(crate) mod timing {
     use super::*;
 
     #[derive(Serialize, Deserialize)]
-    #[serde(remote = "WorkPaymentTiming", deny_unknown_fields)]
+    #[serde(deny_unknown_fields)]
     struct Timing {
         admission_blocks: u64,
         dispatch_blocks: u64,
         delivery_blocks: u64,
         oracle_grace_blocks: u64,
-        #[serde(default = "default_response_window", with = "response_window")]
-        response_window_ms: ResponseWindow,
+        #[serde(default, deserialize_with = "read_present_window")]
+        response_window_ms: Option<u64>,
     }
 
-    const fn default_response_window() -> ResponseWindow {
-        const WINDOW: ResponseWindow = match ResponseWindow::new(600_000) {
-            Some(window) => window,
-            None => panic!("invalid default response window"),
-        };
-        WINDOW
+    fn read_present_window<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        u64::deserialize(deserializer).map(Some)
     }
 
-    mod response_window {
-        use super::*;
-
-        pub fn serialize<S: serde::Serializer>(
-            window: &ResponseWindow,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            serializer.serialize_u64(window.get())
-        }
-
-        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<ResponseWindow, D::Error> {
-            let ms = u64::deserialize(deserializer)?;
-            ResponseWindow::new(ms)
-                .ok_or_else(|| serde::de::Error::custom("response window outside consensus bounds"))
+    impl Timing {
+        fn validated<E: serde::de::Error>(
+            self,
+            default_window_ms: Option<u64>,
+        ) -> Result<WorkPaymentTiming, E> {
+            let window_ms = self
+                .response_window_ms
+                .or(default_window_ms)
+                .ok_or_else(|| E::missing_field("response_window_ms"))?;
+            let response_window_ms = ResponseWindow::new(window_ms)
+                .ok_or_else(|| E::custom("response window outside consensus bounds"))?;
+            Ok(WorkPaymentTiming {
+                admission_blocks: self.admission_blocks,
+                dispatch_blocks: self.dispatch_blocks,
+                delivery_blocks: self.delivery_blocks,
+                oracle_grace_blocks: self.oracle_grace_blocks,
+                response_window_ms,
+            })
         }
     }
 
@@ -153,13 +174,29 @@ pub(crate) mod timing {
         timing: &WorkPaymentTiming,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        Timing::serialize(timing, serializer)
+        Timing {
+            admission_blocks: timing.admission_blocks,
+            dispatch_blocks: timing.dispatch_blocks,
+            delivery_blocks: timing.delivery_blocks,
+            oracle_grace_blocks: timing.oracle_grace_blocks,
+            response_window_ms: Some(timing.response_window_ms.get()),
+        }
+        .serialize(serializer)
     }
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<WorkPaymentTiming, D::Error> {
-        Timing::deserialize(deserializer)
+        Timing::deserialize(deserializer)?.validated(None)
+    }
+
+    /// Close response window an owner's configuration gets when it names none.
+    const OWNER_DEFAULT_WINDOW_MS: u64 = 600_000;
+
+    pub(super) fn deserialize_owner<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<WorkPaymentTiming, D::Error> {
+        Timing::deserialize(deserializer)?.validated(Some(OWNER_DEFAULT_WINDOW_MS))
     }
 }
 
