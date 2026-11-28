@@ -375,7 +375,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
     assert_eq!(result.work_id.as_bytes(), &accepted.commitment_id);
     assert_eq!(
         hellas_rpc::ContentRef::for_bytes(transcript),
-        result.transcript_content
+        hellas_channel::model::work::rpc_content(result.transcript_content)
     );
     drop(session);
     fixture.shutdown().await;

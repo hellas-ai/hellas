@@ -14,7 +14,6 @@ use hellas_admission::{Ask, Book, Discharged};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
 use hellas_auth::authority::{ResourceId, Revision, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
-use hellas_channel::model::grant::grant_result_digest;
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{
     Applied, Channel, JobBook, JobPhase, JobState, JobTerminal, Role,
@@ -915,7 +914,7 @@ impl State {
             verify(
                 provider_key,
                 r.signature,
-                grant_result_digest(self.network, channel.0, &r.result),
+                r.result.digest(self.network, channel.0),
             )?;
         } else if outcome == GrantOutcome::Finished {
             return Err(NodeStoreError::Malformed);
@@ -1244,7 +1243,7 @@ impl State {
                     verify(
                         grant_producer(state.provider()?)?,
                         r.signature,
-                        grant_result_digest(state.network, id.0, &r.result),
+                        r.result.digest(state.network, id.0),
                     )?;
                 }
                 if book.jobs.contains_key(&work)

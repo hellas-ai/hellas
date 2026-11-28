@@ -51,8 +51,8 @@ use {
     hellas_authority::model::grant::records::SignedOffer,
     hellas_authority::model::grant::standing::Standing,
     hellas_authority::model::grant::standing::StandingLocator,
-    hellas_channel::model::grant::GrantResult, hellas_channel::model::grant::grant_result_digest,
-    hellas_channel::model::work::PrivateRecord, hellas_channel::model::work::decode_transcript,
+    hellas_channel::model::work::PrivateRecord, hellas_channel::model::work::WorkResult,
+    hellas_channel::model::work::decode_transcript,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -626,7 +626,7 @@ pub struct GrantWorkResult {
     pub work_id: Digest,
     /// Provider co-signature over the accepted work identity.
     pub acceptance_signature: Signature,
-    pub result: GrantResult,
+    pub result: WorkResult,
     /// The verified signed transcript; `result.transcript_content` names
     /// its canonical encoding.
     pub events: Vec<OutputEventEnvelope>,
@@ -1387,7 +1387,7 @@ impl GrantDelivery {
                             verifier.push(event)?;
                         }
                         let signed = SignedResult {
-                            result: GrantResult::decode(&terminal.result)
+                            result: WorkResult::decode(&terminal.result)
                                 .map_err(GrantClientError::from)?,
                             signature: Signature::Secp256k1(
                                 terminal
@@ -1478,7 +1478,7 @@ fn refusal_error(
             return Err(GrantProtocolError::TerminalMetadata.into());
         }
         if !terminal.result.is_empty() {
-            let result = GrantResult::decode(&terminal.result).map_err(GrantClientError::from)?;
+            let result = WorkResult::decode(&terminal.result).map_err(GrantClientError::from)?;
             if result.work_id != id {
                 return Err(GrantProtocolError::TerminalIdentity.into());
             }
@@ -1492,7 +1492,7 @@ fn refusal_error(
             hellas_auth::signature::verify_digest_signature(
                 &PublicKey::Secp256k1(grant_producer(&target.provider)?.to_bytes()),
                 &signature,
-                grant_result_digest(target.network, channel.0, &result),
+                result.digest(target.network, channel.0),
             )
             .map_err(GrantClientError::from)?;
         }

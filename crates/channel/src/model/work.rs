@@ -78,7 +78,6 @@ const FORMAT_VERSION: u8 = 1;
 pub(crate) mod tag {
     // Tags 1, 2 and 5 are reserved.
     pub(crate) const PAID_CHANNEL_POLICY: u8 = 0;
-    pub(crate) const GRANT_WORK_RESULT: u8 = 3;
     pub(crate) const PAYMENT_BINDING: u8 = 4;
     pub(crate) const GRANT_JOB_AUTHORIZATION_V1: u8 = 10;
 }
@@ -496,8 +495,8 @@ const WIDEST_RECORD: usize = {
     let widths = [
         PaidChannelPolicyV1::ENCODED_SIZE,
         WorkAuthorization::ENCODED_SIZE,
+        WorkResult::ENCODED_SIZE,
         crate::model::grant::GrantJobAuthorizationV1::ENCODED_SIZE,
-        crate::model::grant::GrantResult::ENCODED_SIZE,
         PaymentBindingV1::ENCODED_SIZE,
     ];
     let mut max = 0;
@@ -512,7 +511,6 @@ const LONGEST_DOMAIN: usize = {
     let domains = [
         PAID_CHANNEL_POLICY,
         crate::model::grant::GRANT_JOB_AUTHORIZE,
-        crate::model::grant::GRANT_RESULT_DOMAIN,
         PAYMENT_BINDING,
     ];
     let mut max = 0;

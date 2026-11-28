@@ -1,5 +1,5 @@
 //! Invocation binding shared by paid and granted jobs.
-use crate::model::grant::{GrantJobAuthorizationV1, GrantResult};
+use crate::model::grant::GrantJobAuthorizationV1;
 use crate::model::work::{
     EncodedNetwork, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization, WorkResult,
     WorkResultOutcome, check_authorization_core, rpc_content, work_content, work_id, xfh,
@@ -282,19 +282,14 @@ pub(crate) fn job_facts(
     Ok((policy, facts))
 }
 
-fn verified_terminal<'a>(
+fn terminal_result(
     context: &WorkContext,
+    work: Digest,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
-    events: &'a [OutputEventEnvelope],
-) -> Result<
-    (
-        &'a OutputEventEnvelope,
-        hellas_rpc::protocol::invocation::VerifiedOutput,
-        WorkResultOutcome,
-    ),
-    PaidWorkError,
-> {
+    events: &[OutputEventEnvelope],
+    facts: AdmissionFacts,
+) -> Result<WorkResult, PaidWorkError> {
     let verified = input.verify_output(
         policy,
         &PublicKey::Secp256k1(context.client.to_bytes()),
@@ -304,47 +299,14 @@ fn verified_terminal<'a>(
     let terminal = events
         .last()
         .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
+    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
     let outcome = if verified.output.is_success() {
         WorkResultOutcome::Finished
     } else {
         WorkResultOutcome::Failed
     };
-    Ok((terminal, verified, outcome))
-}
-
-/// Builds the grant's own result from its authenticated invocation.
-pub fn grant_terminal_result(
-    context: &WorkContext,
-    work: Digest,
-    binding: &JobInputBinding,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<GrantResult, PaidWorkError> {
-    check_input(context, binding, policy, input)?;
-    let (terminal, verified, outcome) = verified_terminal(context, policy, input, events)?;
-    Ok(GrantResult {
-        work_id: work,
-        terminal_transcript_commitment: terminal.event_commitment(),
-        canonical_output_digest: verified.output_id.digest(),
-        outcome,
-        transcript_content: verified.transcript,
-    })
-}
-
-/// Builds the paid result directly in the kernel's signed evidence format.
-pub fn paid_terminal_result(
-    channel: &PaidChannel,
-    a: &WorkAuthorization,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<WorkResult, PaidWorkError> {
-    let facts = check_paid_input(channel, a, policy, input)?;
-    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
-    let (terminal, verified, outcome) = verified_terminal(&channel.into(), policy, input, events)?;
     Ok(WorkResult {
-        work_id: work_id(channel, a),
+        work_id: work,
         terminal_transcript_commitment: terminal.event_commitment().digest(),
         canonical_output_digest: verified.output_id.digest(),
         outcome,
@@ -356,6 +318,38 @@ pub fn paid_terminal_result(
     })
 }
 
+/// Builds a grant result in the kernel's signed work format.
+pub fn grant_terminal_result(
+    context: &WorkContext,
+    work: Digest,
+    binding: &JobInputBinding,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_input(context, binding, policy, input)?;
+    terminal_result(context, work, policy, input, events, facts)
+}
+
+/// Builds a paid result in the kernel's signed work format.
+pub fn paid_terminal_result(
+    channel: &PaidChannel,
+    a: &WorkAuthorization,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_paid_input(channel, a, policy, input)?;
+    terminal_result(
+        &channel.into(),
+        work_id(channel, a),
+        policy,
+        input,
+        events,
+        facts,
+    )
+}
+
 pub fn check_grant_result(
     context: &WorkContext,
     work: Digest,
@@ -363,7 +357,7 @@ pub fn check_grant_result(
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-    result: &GrantResult,
+    result: &WorkResult,
 ) -> Result<(), PaidWorkError> {
     if grant_terminal_result(context, work, binding, policy, input, events)? != *result {
         return Err(PaidWorkError::Mismatch {

@@ -84,7 +84,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
             .unwrap();
             signed = Some(SignedResult {
                 signature: key
-                    .sign_digest(grant_result_digest(network(), a.channel_id.0, &result))
+                    .sign_digest(result.digest(network(), a.channel_id.0))
                     .unwrap(),
                 result,
             });

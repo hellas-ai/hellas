@@ -32,7 +32,7 @@ pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
 mod tests;
 
 // Includes a maximum-depth dispatch audit record and terminal/accounting growth.
-pub(super) const TERMINAL_HEADROOM: usize = 5120;
+pub(super) const TERMINAL_HEADROOM: usize = 5376;
 pub(crate) const MAX_OPEN_JOBS: usize = ledger::MAX_CONCURRENT as usize;
 // Every admitted job can still require Dispatch + Terminal, plus the frame
 // crossing the soft boundary. These metadata records fit the common byte tail.

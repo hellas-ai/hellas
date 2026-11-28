@@ -8,85 +8,12 @@ use hellas_auth::authority::{
     AuthenticatedCaller, CallerRecord, CredentialHolder, GrantId, NodeKey, PrincipalId, ResourceId,
     Revision, UnixMillis,
 };
-use hellas_kernel::{Encode, NetworkId, WorkResultOutcome};
-use hellas_rpc::{ContentId, EventCommitment, RequestCommitment};
+use hellas_kernel::{Encode, NetworkId};
+use hellas_rpc::{ContentId, RequestCommitment};
 use hellas_xet::MIN_CHUNK_SIZE;
 use serde::{Deserialize, Serialize};
 
 pub mod records;
-
-pub(crate) const GRANT_RESULT_DOMAIN: &[u8] = b"hellas.work.paid-job-result.v1";
-
-/// Provider-signed evidence for one grant invocation. The outcome and exact transcript
-/// reference remain available during metadata-only replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GrantResult {
-    /// The authorization digest this result answers.
-    pub work_id: Digest,
-    /// Event commitment of the one valid terminal envelope, exactly as
-    /// the verified transcript produced it.
-    pub terminal_transcript_commitment: EventCommitment,
-    /// Digest of the authenticated normalized invocation output.
-    pub canonical_output_digest: Digest,
-    /// Whether the authenticated terminal completed successfully.
-    pub outcome: WorkResultOutcome,
-    /// Exact canonical signed envelopes, independently of normalized output.
-    pub transcript_content: hellas_rpc::ContentRef,
-}
-
-impl FixedPrivateRecord for GrantResult {
-    const TAG: u8 = tag::GRANT_WORK_RESULT;
-    const BODY_SIZE: usize = 3 * 32 + 1 + 40;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.work_id.as_bytes());
-        out.extend_from_slice(self.terminal_transcript_commitment.as_bytes());
-        out.extend_from_slice(self.canonical_output_digest.as_bytes());
-        out.push(match self.outcome {
-            WorkResultOutcome::Finished => 0,
-            WorkResultOutcome::Failed => 1,
-        });
-        out.extend_from_slice(&hellas_rpc::protocol::content::encode_reference(
-            self.transcript_content,
-        ));
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            work_id: Digest::from_bytes(reader.bytes32()?),
-            terminal_transcript_commitment: EventCommitment::from_digest(Digest::from_bytes(
-                reader.bytes32()?,
-            )),
-            canonical_output_digest: Digest::from_bytes(reader.bytes32()?),
-            outcome: match reader.take::<1>()?[0] {
-                0 => WorkResultOutcome::Finished,
-                1 => WorkResultOutcome::Failed,
-                _ => {
-                    return Err(PaidWorkError::Mismatch {
-                        field: "result outcome",
-                    });
-                }
-            },
-            transcript_content: hellas_rpc::ContentRef::new(
-                ContentId::from_bytes(reader.bytes32()?),
-                reader.u64()?,
-            ),
-        })
-    }
-}
-
-/// The provider signature digest for a grant invocation result.
-pub fn grant_result_digest(network: NetworkId, channel: Digest, result: &GrantResult) -> Digest {
-    let network_bytes = EncodedNetwork::new(network);
-    xh(
-        GRANT_RESULT_DOMAIN,
-        &[
-            network_bytes.as_slice(),
-            channel.as_bytes(),
-            &result.encode(),
-        ],
-    )
-}
 
 /// Standalone Work namespace shared by CLI providers and managed workers.
 /// It names no financial chain and does not require a chain client.

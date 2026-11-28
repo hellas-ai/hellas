@@ -10,7 +10,7 @@ use crate::model::grant::{
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::grant::grant_result_digest;
+
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::journal::{
     Journal, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Replay,
@@ -528,7 +528,9 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    grant_result_digest(self.context.network, self.context.channel, &signed.result),
+                    signed
+                        .result
+                        .digest(self.context.network, self.context.channel),
                 )?;
                 if let Some(old) = state.book.job_by_id(*work).and_then(|j| j.result()) {
                     if old != &(signed.result, signed.signature) {
@@ -579,7 +581,9 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    grant_result_digest(self.context.network, self.context.channel, &signed.result),
+                    signed
+                        .result
+                        .digest(self.context.network, self.context.channel),
                 )?;
             }
             let phase = if j.result.is_some() {
@@ -703,7 +707,7 @@ mod tests {
     /// rotation must reach exactly the live state.
     #[tokio::test]
     async fn checkpoint_bound_covers_every_client_commit_and_replay_matches_live_state() {
-        use hellas_channel::model::grant::GrantResult;
+        use hellas_channel::model::work::WorkResult;
         use hellas_channel::model::work::WorkResultOutcome;
         let directory = tempfile::tempdir().unwrap();
         let (provider, _) = setup(&directory.path().join("provider")).await;
@@ -769,16 +773,20 @@ mod tests {
                         .map(|j| j.work_id)
                         .collect::<Vec<_>>();
                     let work = accepted[next(accepted.len() as u64) as usize];
-                    let result = GrantResult {
+                    let result = WorkResult {
                         work_id: work,
-                        terminal_transcript_commitment: hellas_rpc::EventCommitment::from_digest(
-                            Digest::hash(b"terminal"),
-                        ),
+                        terminal_transcript_commitment: Digest::hash(b"terminal"),
                         canonical_output_digest: Digest::hash(b"output"),
                         outcome: WorkResultOutcome::Finished,
-                        transcript_content: hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                        transcript_content: hellas_channel::model::work::work_content(
+                            hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                        ),
+                        request_commitment: Digest::hash(b"request"),
+                        environment_commitment: Digest::hash(b"environment"),
+                        route_commitment: Digest::hash(b"route"),
+                        contract_commitment: Digest::hash(b"contract"),
                     };
-                    let digest = grant_result_digest(network(), store.context.channel, &result);
+                    let digest = result.digest(network(), store.context.channel);
                     let signed = SignedResult {
                         result,
                         signature: provider_sign(digest),

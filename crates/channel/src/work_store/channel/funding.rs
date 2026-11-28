@@ -1,7 +1,7 @@
 //! Funding types bind a job's authorization, clock and terminal obligations.
 
 use super::{PaymentState, TerminalOutcome};
-use crate::model::grant::GrantResult;
+use crate::model::work::WorkResult;
 use crate::model::work::{CreditLedger, WorkAuthorization};
 use hellas_kernel::Sig;
 use std::fmt::{self, Debug};
@@ -133,7 +133,7 @@ impl Funding for GrantFunding {
     type State = crate::work_store::grant::GrantChannelState;
     // Shared ancestor accounting is owned once by the provider journal.
     type Ledger = ();
-    type Result = GrantResult;
+    type Result = WorkResult;
     type Signature = hellas_auth::Signature;
     type Terminal = crate::work_store::grant::GrantTerminal;
 }

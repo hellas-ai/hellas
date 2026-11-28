@@ -13,7 +13,7 @@ use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::grant::grant_result_digest;
+
 use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
 use hellas_channel::work::{BackendFault, PaidProgress, PaidResultStream, WorkBackend};
@@ -936,11 +936,9 @@ impl GrantService {
             input,
             &events,
         )?;
-        let signature = self.signer.sign_digest(grant_result_digest(
-            context.network,
-            context.channel,
-            &result,
-        ))?;
+        let signature = self
+            .signer
+            .sign_digest(result.digest(context.network, context.channel))?;
         let verified = input
             .verify_output(
                 &live.policy.invocation_policy,
