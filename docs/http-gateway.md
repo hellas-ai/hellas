@@ -258,6 +258,9 @@ signed Fetch envelope and transcript limits as well as the granted or paid
 policy. Bodies that exceed those limits fail as incomplete rather than being
 silently truncated into a successful result.
 
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
+
 Generic HTTP Fetch admits up to 8 MiB of raw response bytes. Its default policy
 sizes event JSON, artifact framing, signed envelopes and retained memory
 separately; the raw allowance is not the transcript spool allowance. The signed

@@ -137,7 +137,8 @@ presents any other enrollment, before anything is signed or funded.
 Paid jobs act for the home's principal key, `<home>/principal.key`, created on
 first use; `--passkey FILE` points at a key held outside the home. `hellas
 faucet [--amount N]` pays it devnet coins from a random public faucet account
-and waits until the payment is final. The default chain is the shipped devnet. Select a compiled chain with
+and waits until the payment is final. The signed channel terms determine job deadlines from the finalized proposal
+height. The default chain is the shipped devnet. Select a compiled chain with
 `--chain devnet`, or pass one authenticated JSON profile with `--chain-config FILE`.
 The profile contains the exact `genesis_json` bytes as a JSON string, `trust`,
 and a nonempty `validators` URL list. `--timeout 90s` bounds the whole operation;
@@ -477,13 +478,15 @@ If payment succeeded but output was lost before reporting, retry prints
 `already paid (work …, price …), result lost` and refuses another charge.
 `--buy-again` explicitly buys another result. It preserves the identity of an
 unfinished unpaid purchase. `transact --settle --provider ENROLLMENT_ID@NODE_ID` still closes
-the original channel. After finalized payment closure, whichever party sees it
-first returns the provider's bond stake by its Timeout, freeing the per-client
-allowance for another channel. While that reclaim is still pending, a fresh
-channel is refused before another owner funding approval. A payment interrupted before acknowledgement is resolved
-against the existing signed channel journal.
+the original channel. If it was bonded, the lease survives payment closure
+until the evidence filing cutoff. At the cutoff the stake becomes
+recoverable. A payment interrupted before acknowledgement is resolved against
+the existing signed channel journal.
 
-Fetch request/response bodies stay in memory in channel/provider journals.
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
+
+Request and response bodies stay in memory during paid Fetch.
 An explicitly saved job folder retains caller-owned input, and selected output
 files retain the caller's result. A paid Fetch result lost with the process
 cannot be replayed from those journals.

@@ -68,7 +68,11 @@ resource. The node generates the policy salt and retains the original terms
 with each signed offer; changing the standing policy does not alter open channels.
 Use `hellas admin work docs/examples/faucet-provider.json` for the first approval;
 its `SetPaidPolicy.expected_revision` is 0. Keep the returned revision for the
-next edit. The [paid work guide](paid-gateway.md#sell) explains the complete JSON
+next edit. The policy's `timing` record supplies the block margins for
+admission, dispatch, delivery and payment, plus the close response window in
+milliseconds and the evidence margin in blocks. A signer-only daemon's
+automatic offers use zero stake and a zero evidence margin. The
+[paid work guide](paid-gateway.md#sell) explains the complete JSON
 policy, evaluator selection and funding amounts. The provider runs each Catena job in a
 separate worker process. That isolation is crash/timeout containment, not a
 sandbox, and there is no memory metering. Requesters pay only for a result

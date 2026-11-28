@@ -21,10 +21,14 @@
         }
       },
       "payment_policy": {
-        "fixed_price": 20,
-        "dispatch_margin_blocks": 4,
-        "delivery_margin_blocks": 2,
-        "oracle_grace_blocks": 6
+        "fixed_price": 20
+      },
+      "timing": {
+        "admission_blocks": 300,
+        "dispatch_blocks": 4,
+        "delivery_blocks": 2996,
+        "oracle_grace_blocks": 600,
+        "response_window_ms": 600000
       },
       "expected_payment_values": {
         "value": 401,
@@ -36,18 +40,10 @@
           "lifetime": 0
         }
       },
-      "timing": {
-        "admission_blocks": 300,
-        "dispatch_blocks": 4,
-        "delivery_blocks": 2,
-        "oracle_grace_blocks": 6,
-        "evidence_blocks": 0,
-        "response_window_ms": 600000
-      },
       "jobs_per_channel": 10,
       "offers": {
         "max_open_offers": 3,
-        "bond_lifetime_blocks": 10000,
+        "channel_lifetime_blocks": 10000,
         "omission_bond": 201,
         "redelegate_payout": true
       }

@@ -3,8 +3,13 @@
 Paid Fetch shares the existing channel authorization, execution gate, delivery,
 payment certificate, and settlement flow with Compute. A Fetch channel's
 `InvocationPolicy` admits Fetch; the admission commits to its route, contract and
-resource limits. Separate `JobPaymentPolicyV2` terms bind the price and block margins.
-Both profiles use version-4 close descriptors and SQLite channel journals.
+resource limits. The payment policy binds the price. The signed payment terms
+commit the block margins for each job, the response window for closing the
+channel, and any evidence filing window for provider stake. Both profiles use
+SQLite channel journals.
+
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](../../docs/paid-gateway.md#buy)).
 
 Canonical paid-work and grant records, prepared inputs, and usage accounting live in
 `hellas_channel::model` and `hellas_authority::model`. RPC owns generated messages and signed-transcript codecs.
@@ -42,8 +47,9 @@ controls.
 | Paid | Payment and settlement recovery continue from durable metadata |
 
 Existing deadline and close rules still apply to jobs whose bodies were lost.
-Provider failure is not turned into a paid result. The client must not assume
-that retrying delivery after a provider restart can recover its response.
+The records release reserved credit at every terminal. Credit is charged only
+when the provider released a payable result in time and a timely observation
+then passed its payment deadline unpaid.
 
 The journal records its kind (setup, channel or grant) and role. Opening a
 journal as another kind fails.
@@ -100,7 +106,8 @@ provider's quote. Software providers require the provider address
 `ENROLLMENT_ID@NODE_ID`. Apple-attested
 providers also require an independently approved `--trust-store` and `--trust-policy`
 with app IDs and release CDHashes; see the [paid gateway guide](../../docs/paid-gateway.md).
-The signed offer carries the provider enrollment and channel policy. Every paid
+The signed offer carries the provider enrollment, channel policy, timing terms
+and stake commitment. Every paid
 Work and WorkSetup connection verifies a fresh Open proof before sending its
 request. The proof binds the TLS exporter, nonce, service ALPN, enrollment and
 producer key; the producer must also be the payment channel's provider.

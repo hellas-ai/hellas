@@ -51,18 +51,22 @@ An evaluator-only rule also admits arbitrary programs on that evaluator.
 Only a rule pinning a program or model can declare `pure_setup_entries`.
 Fetch has its own admission in the same policy.
 
-`payment_policy` sets price and block margins; `channel_policy` limits credit;
-`offers` bounds automatic funding. At price 20 and 10 jobs per channel, capacity
-is 200. The example adds omission collateral 201 and uses zero close fees, so
-`expected_payment_values.value` is 401 and `reserve` is 0. Keep these amounts
-consistent when changing the price or channel size. Existing channels retain
-their signed terms.
+`payment_policy.fixed_price` sets the price per completed job.
+`channel_policy` limits credit and `offers` bounds automatic funding. The signed
+`timing` record commits the admission, dispatch, delivery and oracle-grace
+margins in finalized blocks and the close response window. New offers default to a 600,000 ms response window. Consensus accepts a
+window from 120,000 through 3,600,000 ms. Existing channels retain their
+committed terms.
 
-Stake must belong to the authority owner and be delegated to the daemon's
-settlement key. Use `chain delegate --coin COIN_ID --node SETTLEMENT_KEY
---split AMOUNT` with the owner's key and independently pinned chain. Check
-finalized coin state before relying on funding. Retain the daemon's home and
-all channel journals across restarts.
+At price 20 and ten jobs per channel, capacity is 200. The client funds a 201
+omission bond in the same payment edge, making the example's
+`expected_payment_values.value` 401 with zero fees and reserve. Keep these
+amounts consistent when changing the price or channel size.
+
+Automatic offers open without provider stake, because leasing a bond needs the
+provider owner's authorization on the payment Open, and the automatic path holds
+only the signer. A bonded setup also carries a positive evidence margin. Retain
+the daemon's home and channel journals across restarts.
 
 The provider address combines its enrollment ID and transport node ID. Buyers
 pin that enrollment; native programs run with the provider user's permissions.
@@ -98,12 +102,12 @@ and later jobs reuse it; `transact --settle` closes it and returns the unspent
 part. This saves the rendered job before submission, uses the existing
 transaction and payment journals, and prints decoded text.
 
-Paid CLI jobs default to 300 admission blocks, 3000 execution/delivery blocks,
-and 600 payment blocks. Override these with `--acceptance-blocks`,
-`--terminal-blocks`, and `--payment-blocks`; they count finalized blocks, not
-seconds. The provider's
-bond lifetime must cover all three windows plus channel setup. `--timeout`
-separately limits the caller's wall-clock wait; it does not extend signed deadlines.
+Each paid job derives its acceptance, dispatch, delivery and payment deadlines
+from its finalized proposal height and the channel's signed timing margins.
+Payment must fall strictly before the channel admission horizon. The provider's
+`channel_lifetime_blocks` sets the span to that horizon on new offers. The
+`--timeout` flag limits the caller's wall-clock wait independently of the
+signed deadlines.
 
 Execution limits are A's: a job over the upload limit is refused before it
 runs, and a job that exceeds `execution_timeout_ms` is killed with its worker
@@ -138,15 +142,25 @@ undelegated to the same owner. The wallet records the signed reshape before
 submission and shares reservations across jobs and gateways. Later jobs reuse
 the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
 
-A request without funding coins returns a quote and writes no paid journal. The
-quote states the canonical channel policy, omission collateral and exact funding.
-A funded request proves live coins owned by the client's principal and delegated
-to its settlement key. Their sum must match the quote exactly. The provider
-reserves its own owner-delegated stake within `max_stake_per_client` and
-`max_open_offers`, and creates one live offer per client principal and key.
-The original signed offer, policy and authenticated peer are durable together;
-retries return the same offer and restart requires no route configuration.
-Unanswered offers expire at their bond timeout.
+A request without funding coins returns a quote and writes no paid journal.
+The quote states the canonical channel policy, timing, omission bond, stake and
+exact client funding. A funded request proves live coins owned by the client's
+principal and delegated to its settlement key. Their sum must match the quote.
+The provider records one live offer per client principal and key, subject to
+`max_open_offers`. The original signed offer, policy and authenticated peer
+are durable together. Repeated requests return that offer. Unanswered offers
+expire at the channel admission horizon.
+
+A bonded payment Open creates an exclusive lease in one authenticated
+registry chunk. Before the evidence cutoff, a valid proof of two different
+provider results for one job or a result contradicting its signed
+authorization can claim the committed slash payouts. The bond commits to
+a positive remainder and may also specify a positive client award. The
+cutoff is the admission horizon plus the bonded `evidence_blocks`. At and
+after that height, the provider can recover the stake. A payment close
+leaves the lease live through the evidence window. The prepaid lifetime
+ends at the admission horizon. The evidence tail is rent-free and counts
+toward the maximum edge lifetime.
 
 `--provider` takes the address `hellas serve` prints: the content ID of the
 provider's enrollment bundle and the node ID it binds. Each live Open checks
@@ -181,11 +195,14 @@ hellas --chain-config ./chain.json chain sweep --rpc ws://127.0.0.1:8788 \
 
 `--split VALUE` creates up to three delegated coins of that value and returns the
 remainder undelegated to the owner. The node cannot authorize that owner action.
-`--node` uses base58 settlement keys; coin IDs are hex. Returned provider stake
-stays delegated by default; `offers.redelegate_payout = false` keeps it with the
-owner without delegation. Client payouts remain delegated to their own node.
+`--node` uses base58 settlement keys and coin IDs use hex. Automatic offers
+delegate the provider's payment payout to its node by default. Set
+`offers.redelegate_payout = false` to keep that payout undelegated with the
+owner. Client payouts remain delegated to their own node. Bonded channels
+recover stake to the destinations committed in the bond terms.
 
-The omission bond must exceed the payment capacity. At price 20 and ten jobs,
+The client-funded omission bond must exceed the payment capacity. A proved
+client understatement forfeits it to the provider. At price 20 and ten jobs,
 a capacity of 200 and omission collateral of 201 require 401 units with zero fees
 and reserve. The client checks
 this before signing setup terms or creating a journal.
@@ -203,7 +220,14 @@ only the channel negotiation, and collection and settlement remain owned by
 each job. The stateless CLI exposes local models, grants and upstreams.
 
 HTTP Fetch routes use the same paid channels. The provider's paid policy must select the HTTP Fetch manifest and a
-matching Fetch route policy; see [HTTP routing](http-gateway.md).
+matching Fetch route policy. See [HTTP routing](http-gateway.md).
+
+For paid HTTP Fetch, a complete response that verifies against the signed job
+terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.
+Signed execution failures and incomplete responses are unpaid. Producer-signed
+mode authenticates the producer and the transcript it signed. A provider can
+fabricate the status or body, so the signature alone cannot establish what the
+origin sent.
 
 Each text job fixes the rendered program, the GGUF weights, the prompt tokens
 and the token budget (`max_tokens`, else the presentation default), cut to what
@@ -235,20 +259,20 @@ generic HTTP route preserves those trailing bytes. Separate funded channels
 execute independently.
 
 Both endpoints follow a channel by proof-checked reads of its current state:
-the payment edge, the bond and its lease, and the pending-close slot, at one
-certified block. Each read moves the channel journal's cursor to that block;
+the payment edge and pending-close slot at one certified block, along with the
+bond and its lease when present. Each read moves the channel journal's cursor to that block;
 nothing between reads is replayed. Admission, delivery and new certificates
 stop when the latest read is older than the certified-age bound, measured from
 the block's own timestamp. Results may still be retained during an observation
 outage; existing payment certificates remain safe to retransmit.
 
-This is an online channel: its observer must detect unilateral closes and
-answer them before the response deadline, which is the inclusion block's time
-plus `RESPONSE_WINDOW_MS` (two minutes). The provider reads every channel at an
-interval derived from that window, and faster while a contest is live or a
-transaction it sent is waiting to land. The certified-age bound is derived from
-the same window, so a reachable watcher answers in time; an observer cut off
-from every validator for longer than the window can lose an answer.
+The response deadline is the certified timestamp of the contest's start block
+plus the channel's committed response window. The watcher must detect the contest
+and include its answer strictly before that deadline. A channel's normal poll
+interval is one sixteenth of its window, and its maximum certified-read age is
+one eighth. The provider answers with its highest durable certificate. The first
+accepted response fixes the scalar for adjudication. A chain halt or an extended
+loss of validator connectivity can consume the window.
 
 Keep gateway and provider identities and journals across service restarts,
 including when the operating system's store is ephemeral. Startup recovers
