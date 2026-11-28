@@ -31,10 +31,7 @@ fn options(root: &Path) -> ProvisionOptions {
             List::empty(CoinId::from_bytes([0; 32])),
         ),
         policy: ProviderChannelPolicy {
-            timing: hellas_kernel::WorkPaymentTiming {
-                evidence_blocks: 0,
-                ..hellas_channel::test_support::channel::TEST_TIMING
-            },
+            timing: hellas_channel::test_support::channel::TEST_TIMING,
             network: NetworkId::new("test-network").unwrap(),
             policy_salt: [9; 32],
             channel_policy: PaidChannelPolicyV1 {

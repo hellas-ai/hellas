@@ -1,9 +1,9 @@
 //! Invocation binding shared by paid and granted jobs.
-use crate::model::grant::GrantJobAuthorizationV1;
+use crate::model::grant::{GrantJobAuthorizationV1, GrantResult};
 use crate::model::work::{
-    EncodedNetwork, JobPaymentPolicy, PaidChannel, PaidJobResultV1, PaidWorkError, ResultOutcome,
-    WorkAnchor, WorkAuthorization, WorkResult, WorkResultOutcome, check_authorization_core,
-    job_payment_policy_digest, rpc_content, work_content, work_id, xfh,
+    EncodedNetwork, JobPaymentPolicy, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization,
+    WorkResult, WorkResultOutcome, check_authorization_core, job_payment_policy_digest,
+    rpc_content, work_content, work_id, xfh,
 };
 use hellas_auth::{Digest, PublicKey};
 use hellas_kernel::{Key, NetworkId, WorkRetention};
@@ -284,16 +284,19 @@ pub(crate) fn job_facts(
     Ok((policy, facts))
 }
 
-/// The only invocation-to-receipt conversion, used for both funding models.
-pub fn terminal_result(
+fn verified_terminal<'a>(
     context: &WorkContext,
-    work: Digest,
-    binding: &JobInputBinding,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
-    check_input(context, binding, policy, input)?;
+    events: &'a [OutputEventEnvelope],
+) -> Result<
+    (
+        &'a OutputEventEnvelope,
+        hellas_rpc::protocol::invocation::VerifiedOutput,
+        WorkResultOutcome,
+    ),
+    PaidWorkError,
+> {
     let verified = input.verify_output(
         policy,
         &PublicKey::Secp256k1(context.client.to_bytes()),
@@ -303,19 +306,35 @@ pub fn terminal_result(
     let terminal = events
         .last()
         .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
-    Ok(PaidJobResultV1 {
+    let outcome = if verified.output.is_success() {
+        WorkResultOutcome::Finished
+    } else {
+        WorkResultOutcome::Failed
+    };
+    Ok((terminal, verified, outcome))
+}
+
+/// Builds the grant's own result from its authenticated invocation.
+pub fn grant_terminal_result(
+    context: &WorkContext,
+    work: Digest,
+    binding: &JobInputBinding,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+) -> Result<GrantResult, PaidWorkError> {
+    check_input(context, binding, policy, input)?;
+    let (terminal, verified, outcome) = verified_terminal(context, policy, input, events)?;
+    Ok(GrantResult {
         work_id: work,
         terminal_transcript_commitment: terminal.event_commitment(),
-        canonical_output_digest: Digest::from_bytes(*verified.output_id.as_bytes()),
-        outcome: if verified.output.is_success() {
-            ResultOutcome::Finished
-        } else {
-            ResultOutcome::Failed
-        },
+        canonical_output_digest: verified.output_id.digest(),
+        outcome,
         transcript_content: verified.transcript,
     })
 }
 
+/// Builds the paid result directly in the kernel's signed evidence format.
 pub fn paid_terminal_result(
     channel: &PaidChannel,
     a: &WorkAuthorization,
@@ -325,26 +344,13 @@ pub fn paid_terminal_result(
 ) -> Result<WorkResult, PaidWorkError> {
     let facts = check_paid_input(channel, a, policy, input)?;
     let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
-    let result = terminal_result(
-        &channel.into(),
-        work_id(channel, a),
-        &a.into(),
-        policy,
-        input,
-        events,
-    )?;
-    let terminal = events
-        .last()
-        .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
+    let (terminal, verified, outcome) = verified_terminal(&channel.into(), policy, input, events)?;
     Ok(WorkResult {
-        work_id: result.work_id,
-        terminal_transcript_commitment: result.terminal_transcript_commitment.digest(),
-        canonical_output_digest: result.canonical_output_digest,
-        outcome: match result.outcome {
-            ResultOutcome::Finished => WorkResultOutcome::Finished,
-            ResultOutcome::Failed => WorkResultOutcome::Failed,
-        },
-        transcript_content: work_content(result.transcript_content),
+        work_id: work_id(channel, a),
+        terminal_transcript_commitment: terminal.event_commitment().digest(),
+        canonical_output_digest: verified.output_id.digest(),
+        outcome,
+        transcript_content: work_content(verified.transcript),
         request_commitment: terminal.event().body().input().digest(),
         environment_commitment: input.request.execution_environment.digest(),
         route_commitment,
@@ -352,16 +358,16 @@ pub fn paid_terminal_result(
     })
 }
 
-pub fn check_result(
+pub fn check_grant_result(
     context: &WorkContext,
     work: Digest,
     binding: &JobInputBinding,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-    result: &PaidJobResultV1,
+    result: &GrantResult,
 ) -> Result<(), PaidWorkError> {
-    if terminal_result(context, work, binding, policy, input, events)? != *result {
+    if grant_terminal_result(context, work, binding, policy, input, events)? != *result {
         return Err(PaidWorkError::Mismatch {
             field: "result against its transcript",
         });

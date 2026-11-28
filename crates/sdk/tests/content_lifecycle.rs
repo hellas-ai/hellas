@@ -65,7 +65,7 @@ async fn child(root: &Path, phase: &str) -> ! {
         }
     }
     if phase == "terminal-checkpoint" {
-        fixture::advance(&mut provider, fixture::deadlines().terminal + 1).await;
+        fixture::advance(&mut provider, fixture::deadlines().terminal.get() + 1).await;
         provider.rotate().await.unwrap();
         assert!(provider.state().job_by_id(work).is_none());
         assert!(!provider.state().retained_roots().is_empty());

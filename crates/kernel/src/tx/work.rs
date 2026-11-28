@@ -484,7 +484,8 @@ pub(super) fn open_bond_lease<B: Batch>(
         payment.admission_horizon().get(),
         payment
             .filing_cutoff()
-            .ok_or_else(|| reject(InvalidOpenReason::WorkTimingOutOfRange))?,
+            .ok_or_else(|| reject(InvalidOpenReason::WorkTimingOutOfRange))?
+            .get(),
     );
     // `None` is unreachable for this fixed-width record; it is a
     // rejection rather than a panic because this runs on the apply path.

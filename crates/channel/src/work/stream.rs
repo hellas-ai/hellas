@@ -1453,7 +1453,7 @@ mod tests {
         );
 
         let height = if matches!(after, AfterPause::Expire) {
-            fixture::deadlines().terminal - 1
+            fixture::deadlines().terminal.get() - 1
         } else {
             fixture::CURSOR + 1
         };

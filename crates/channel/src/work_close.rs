@@ -196,7 +196,7 @@ pub fn due_violation(
         || lease.bond_edge() != bond_edge
         || lease.payment_edge() != channel.payment_edge()
         || lease.payment_terms_hash() != channel.payment_terms_hash()
-        || observed.height >= terms.filing_cutoff()?
+        || observed.height >= terms.filing_cutoff()?.get()
     {
         return None;
     }
@@ -221,7 +221,8 @@ pub fn due_bond_timeout(
     };
     let cutoff = payment_terms
         .filing_cutoff()
-        .ok_or(CloseError::BondTimeoutUnavailable)?;
+        .ok_or(CloseError::BondTimeoutUnavailable)?
+        .get();
     if observed.bond.is_none() || observed.height < cutoff {
         return Ok(None);
     }
@@ -550,7 +551,8 @@ pub async fn observe<V: SigVerifier>(
         .channel()
         .payment_terms()
         .timing
-        .response_window_ms;
+        .response_window_ms
+        .get();
     let previous = store.state().certified_at_ms();
     if previous != 0 && observed.certified_at_ms.saturating_sub(previous) >= window {
         tracing::warn!(

@@ -237,10 +237,7 @@ impl itf::Runner for Runner {
                         timeout: BlockHeight::new(2),
                         timeout_outputs,
                         slash_route: hellas_kernel::WorkSlashRoute {
-                            client_award: hellas_kernel::Payout::new(
-                                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                                0,
-                            ),
+                            client_award: None,
                             remainder: parties.maker().payout(10, false),
                         },
                         max_job_price: 1,

@@ -78,6 +78,7 @@ fn proposed() -> WorkChannelSetupBundleV3 {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
     ) {
         Ok(bundle) => bundle,
@@ -275,6 +276,7 @@ fn an_import_that_rewrote_the_previous_revision_is_refused() {
         network(),
         other_bond_funding,
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(other_hash))),
     ) else {
         panic!("the alternative bond proposes");
@@ -300,6 +302,7 @@ fn a_payment_over_another_bond_is_refused() {
     // A payment naming the right bond terms but the wrong bond edge.
     let mut wrong_edge = payment_terms(one.bond_edge().unwrap());
     wrong_edge.stake = hellas_kernel::WorkPaymentStake::Bonded {
+        evidence_blocks: 1,
         bond_edge: EdgeId::from_bytes([0x99; EdgeId::LENGTH]),
         bond_terms: bond_terms(),
     };
@@ -331,6 +334,7 @@ fn a_payment_over_another_bond_is_refused() {
     let derived = Tx::edge_id_of(&bond_funding(), &Terms::work_stake_bond(other_bond.clone()));
     let mut wrong_witness = payment_terms(derived);
     wrong_witness.stake = hellas_kernel::WorkPaymentStake::Bonded {
+        evidence_blocks: 1,
         bond_edge: derived,
         bond_terms: other_bond,
     };
@@ -369,6 +373,7 @@ fn a_coin_may_fund_only_one_input_of_the_setup() {
             network(),
             duplicated,
             bond_terms(),
+            1,
             hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash)))
         ),
         Err(SetupBundleError::DuplicateFunding { coin: repeated }),
@@ -423,6 +428,7 @@ fn each_signature_is_checked_against_its_own_party_and_hash() {
             network(),
             bond_funding(),
             split_terms.clone(),
+            1,
             auth,
         )
         .unwrap();
@@ -442,6 +448,7 @@ fn each_signature_is_checked_against_its_own_party_and_hash() {
             network(),
             bond_funding(),
             split_terms.clone(),
+            1,
             auth,
         )
         .unwrap()
@@ -461,6 +468,7 @@ fn each_signature_is_checked_against_its_own_party_and_hash() {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(client().sign(bond_hash))),
     ) else {
         panic!("the bundle builds without verifying");
@@ -479,6 +487,7 @@ fn each_signature_is_checked_against_its_own_party_and_hash() {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(payment_hash))),
     ) else {
         panic!("the bundle builds without verifying");

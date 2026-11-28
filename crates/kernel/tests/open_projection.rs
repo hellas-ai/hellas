@@ -353,10 +353,7 @@ fn projected_numbers_match_independently_computed_vectors() {
         timeout: BlockHeight::new(5),
         timeout_outputs: payouts_summing_to(79, 1, CLIENT),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(CLIENT, 79),
         },
         max_job_price: 4,
@@ -385,10 +382,7 @@ fn projected_numbers_match_independently_computed_vectors() {
             timeout: BlockHeight::new(6),
             timeout_outputs: payouts_summing_to(1, 1, PROVIDER),
             slash_route: hellas_kernel::WorkSlashRoute {
-                client_award: hellas_kernel::Payout::new(
-                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                    0,
-                ),
+                client_award: None,
                 remainder: hellas_kernel::Payout::new(PROVIDER, 1),
             },
             max_job_price: 4,
@@ -492,26 +486,43 @@ fn basic_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
 /// A tag-4 bond, whose payouts must return the whole stake to the
 /// provider and to nobody else.
 fn bond_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
-    let body = |outputs, slash| {
-        Terms::work_stake_bond(WorkStakeBondTerms {
-            parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
-            timeout: HORIZON,
-            timeout_outputs: outputs,
-            slash_route: hellas_kernel::WorkSlashRoute {
-                client_award: Payout::new(CLIENT, slash),
-                remainder: Payout::new(PROVIDER, 0),
-            },
-            max_job_price: 4,
-        })
+    let mut bond = WorkStakeBondTerms {
+        parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
+        timeout: HORIZON,
+        timeout_outputs: payouts_summing_to(0, payouts, PROVIDER),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: None,
+            remainder: Payout::new(CLIENT, 1),
+        },
+        max_job_price: 4,
     };
-    let draft = body(payouts_summing_to(0, payouts, PROVIDER), 0);
-    let required = required_payout(fees, funding, &draft);
-    let Some(slash) =
-        hellas_kernel::WorkSlashRoute::distributable(project(fees, funding, &draft).values(), 1)
-    else {
-        panic!("one funded Violation payout")
+    let Ok((required, values)) = bond.payout_values(HEIGHT, fees, funding) else {
+        panic!("funded stake bond");
     };
-    body(payouts_summing_to(required, payouts, PROVIDER), slash)
+    let Some(slash) = hellas_kernel::WorkSlashRoute::distributable(values, 1) else {
+        panic!("one funded Violation payout");
+    };
+    bond.timeout_outputs = payouts_summing_to(required, payouts, PROVIDER);
+    bond.slash_route.remainder = Payout::new(CLIENT, slash);
+    Terms::work_stake_bond(bond)
+}
+
+#[test]
+fn projection_rejects_a_short_slash_route() {
+    let funding = funding_of(&[500], &[]);
+    let fees = Fees::new(1, 3, 1, 2);
+    let valid = bond_terms(fees, &funding, 1);
+    assert!(open_projection(HEIGHT, fees, &funding, &valid).is_ok());
+    let TermsProfile::WorkStakeBond(bond) = valid.profile() else {
+        unreachable!()
+    };
+    let mut bond = bond.clone();
+    bond.slash_route.remainder = Payout::new(CLIENT, bond.slash_route.remainder.value() - 1);
+    let terms = Terms::work_stake_bond(bond);
+    assert_eq!(
+        open_projection(HEIGHT, fees, &funding, &terms),
+        Err(InvalidOpenReason::TermsValueMismatch)
+    );
 }
 
 /// The payment edge insured by `bond`, whose complete body it embeds.
@@ -520,15 +531,9 @@ fn payment_terms(bond_edge: EdgeId, bond: &Terms) -> Terms {
         panic!("a payment is insured by a bond");
     };
     Terms::work_payment(WorkPaymentTerms {
-        timing: hellas_kernel::WorkPaymentTiming {
-            admission_blocks: 1,
-            dispatch_blocks: 1,
-            delivery_blocks: 1,
-            oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
-        },
+        timing: support::TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge,
             bond_terms: body.clone(),
         },

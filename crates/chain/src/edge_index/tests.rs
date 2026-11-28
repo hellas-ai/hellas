@@ -867,10 +867,7 @@ fn work_pair(
         timeout: BlockHeight::new(8),
         timeout_outputs: List::take([Payout::new(provider.party_key(), 12); MAX_EDGE_OUTPUTS], 1),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(provider.party_key(), 12),
         },
         max_job_price: 4,
@@ -886,15 +883,9 @@ fn work_pair(
         &client,
     );
     let terms = Terms::work_payment(hellas_kernel::WorkPaymentTerms {
-        timing: hellas_kernel::WorkPaymentTiming {
-            admission_blocks: 1,
-            dispatch_blocks: 1,
-            delivery_blocks: 1,
-            oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
-        },
+        timing: hellas_channel::test_support::channel::TEST_MIN_TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: bond,
             bond_terms: body,
         },

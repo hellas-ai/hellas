@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::indexing_slicing)] // tests may index; the panic-freedom lock targets src
 
+mod support;
+
 use hellas_kernel::{
     Auth, Authority, BOND_LEASE_CHUNKS, BlockHeight, BondLease, BufferWriter, Coin, CoinId, Decode,
     DecodeError, EarnedCertificate, EdgeId, Encode, Fees, Funding, Key, List, MAX_EDGE_INPUTS,
@@ -649,21 +651,15 @@ const fn widest_work_payment() -> WorkPaymentTerms {
             [Payout::delegated(provider, Some(provider_node), 10); MAX_EDGE_OUTPUTS],
         ),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::delegated(client, Some(client_node), 0),
-            remainder: hellas_kernel::Payout::delegated(provider, Some(provider_node), 40),
+            client_award: Some(Payout::delegated(client, Some(client_node), 1)),
+            remainder: Payout::delegated(provider, Some(provider_node), 39),
         },
         max_job_price: 6,
     };
     WorkPaymentTerms {
-        timing: hellas_kernel::WorkPaymentTiming {
-            admission_blocks: 1,
-            dispatch_blocks: 1,
-            delivery_blocks: 1,
-            oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
-        },
+        timing: support::TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: EdgeId::from_bytes([0x54; EdgeId::LENGTH]),
             bond_terms: bond,
         },
@@ -693,11 +689,10 @@ fn owned_terms_and_transaction_maxima_are_pinned() {
 /// signer and an optional payout delegate (67 to 100 bytes a side), each
 /// payout an optional delegate, and each party witness an authority
 /// byte inside its own envelope. The widest transaction is still the
-/// open, now carrying two maximal `WebAuthn` party witnesses. Both fell by
-/// eight bytes when the response window left the payment terms for the
-/// kernel's one block-time constant.
-const TERMS_MAX: usize = 825;
-const TX_MAX: usize = 5_486;
+/// open, carrying two maximal `WebAuthn` party witnesses. Work-payment terms
+/// commit their own response window and a bonded payment can name a slash award.
+const TERMS_MAX: usize = 826;
+const TX_MAX: usize = 5_487;
 
 /// `Terms::decode` recomputes the terms commitment, and a work payment
 /// recomputes its embedded bond's commitment too. `SingleChunkHasher`
@@ -884,11 +879,11 @@ fn payment_close_wire_widths_are_pinned() {
     )));
     // Each native party witness is 70 bytes: its envelope, the
     // authority byte, and the 67-byte native `Auth`.
-    assert_eq!(present.encoded_size(), 1_093);
+    assert_eq!(present.encoded_size(), 1_094);
     // The maximum carries two maximal `WebAuthn` witnesses instead.
-    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_337);
+    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_338);
     // Absence encodes neither conditional field: 75 + 70 bytes shorter.
-    assert_eq!(golden_start(None).encoded_size(), 1_093 - 75 - 70);
+    assert_eq!(golden_start(None).encoded_size(), 1_094 - 75 - 70);
 
     let response = golden_response();
     assert_eq!(response.encoded_size(), 283);
@@ -898,7 +893,7 @@ fn payment_close_wire_widths_are_pinned() {
     // byte, and nothing else: the action's own tag is what selects it.
     let start_tx = Tx::move_action(Move::StartPaymentClose(present));
     let response_tx = Tx::move_action(Move::RespondPaymentClose(response));
-    assert_eq!(start_tx.encoded_size(), 1_096);
+    assert_eq!(start_tx.encoded_size(), 1_097);
     assert_eq!(response_tx.encoded_size(), 286);
 
     let freeze = Proof::freeze(
@@ -995,14 +990,14 @@ fn an_unassigned_move_tag_is_rejected() {
 /// changed domain is a consensus break rather than a refactor.
 #[test]
 fn payment_close_digests_are_pinned() {
-    const EARNED: &str = "51a1547aebfcc6efdd3adcf2f76cc666ccd9321b52cfc63a002169b8043a497a";
-    const NO_EARNED: &str = "6b46e34f21cb617f53314bdbfc3c63c6ca42cb4261a856d6f076e8ccff07fe35";
-    const SETTLEMENT: &str = "79a3e3de815bfcf84cffb13a36c954eead6792fd75f9fc235faf3f29e9782699";
-    const START: &str = "d1883792003fc884c2cf34c2ee5ab0cb034fcbe28e529e005e92313d522b746c";
-    const START_ID: &str = "e173a74b8b32cd3fb74dec67ddeb98f05b7de6aa44e0a2cd70f3b4eed0eb4606";
-    const RESPONSE: &str = "3a06ef66f48ac0c8b8d21a9fe600b32106fd4bf7e413e7bf2bef2be79822956b";
-    const FREEZE: &str = "29759dc96160e63316899c5a0647ccdbb54dd6190585772b462b995e0fd9659f";
-    const CONTEST: &str = "a21a98218cd83952f9780d73d2b8a68702aac1e3d9edcfbfececf3c1fa235e16";
+    const EARNED: &str = "a82c64006a8a21472b3931b340d802048e222a76fecc9cd89b99bfc3136f6aa8";
+    const NO_EARNED: &str = "58100ebb8bf978d61092d09ab60fd4f6c43911d6040fbf07f27da656380b5120";
+    const SETTLEMENT: &str = "a7b4f3ea9b01a58a9194225107ae897eee2da2e08004768647d9a0869b68a45f";
+    const START: &str = "b71a0e185f749985e375c14eead17157d5719e605b240d977e7a8c5ca5e88a18";
+    const START_ID: &str = "a6cd1da042bfc257458246dc0d4a0112265a74beee1bef7b400aafad4df0f7bb";
+    const RESPONSE: &str = "039e9176112bcaceb60329038ff95dae8b20b9ab8eb2ce4e4009c9fc9f17777c";
+    const FREEZE: &str = "717a16404ba338a47da27b96d938c324a2fa170f293eabf50e36805094d42adf";
+    const CONTEST: &str = "00131ae4f7070f0e169143e75bf81b89fa663b3491f1033916bc41563203b349";
 
     let edge = golden_edge();
     let terms = golden_terms_hash();
@@ -1281,11 +1276,11 @@ fn work_terms_hashes_are_pinned() {
     let payment = widest_work_payment();
     assert_hex(
         &Terms::work_payment(payment.clone()).hash().to_bytes(),
-        "05bfddedcf3e75adc63f1422606a2bcd0976e1228ad3ca9684718273238ba2fd",
+        "37297493a71fc4cbb07eab82cbccd6bdb174780e2da5dc42e7b630eab3706e9a",
     );
     assert_hex(
         &payment.bond().expect("bonded fixture").1.hash().to_bytes(),
-        "b0edb13eea236e06dfe55b115e5afb2e74fc758842e6d91673230f3ebf74ae78",
+        "c7c93b65dc0b4b44a8942b705cf8247fd39a5b9189afaca21c9e5dc91d98633c",
     );
 }
 

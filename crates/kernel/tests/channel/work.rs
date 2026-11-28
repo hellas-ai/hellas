@@ -26,10 +26,7 @@ fn bond() -> WorkStakeBondTerms {
         timeout: WORK_HORIZON,
         timeout_outputs: list(&[Payout::new(MAKER, STAKE)]),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(MAKER, STAKE),
         },
         max_job_price: 4,
@@ -133,15 +130,9 @@ fn bond_timeout_tx() -> Tx {
 /// roles: the payment maker is the bond's taker.
 fn payment_of(mutate: impl FnOnce(&mut WorkPaymentTerms)) -> Terms {
     let mut payment = WorkPaymentTerms {
-        timing: hellas_kernel::WorkPaymentTiming {
-            admission_blocks: 1,
-            dispatch_blocks: 1,
-            delivery_blocks: 1,
-            oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
-        },
+        timing: support::TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: payment_bond_edge(),
             bond_terms: payment_bond(),
         },
@@ -157,6 +148,13 @@ fn payment_terms() -> Terms {
     payment_of(|_| {})
 }
 
+fn bond_terms_mut(payment: &mut WorkPaymentTerms) -> &mut WorkStakeBondTerms {
+    let hellas_kernel::WorkPaymentStake::Bonded { bond_terms, .. } = &mut payment.stake else {
+        panic!("bonded fixture");
+    };
+    bond_terms
+}
+
 fn payment_funding() -> Funding {
     Funding::new(list(&[MAKER_COIN]), empty_party())
 }
@@ -164,22 +162,27 @@ fn payment_funding() -> Funding {
 #[test]
 fn committed_window_bounds_and_deadline_overflow() {
     use hellas_kernel::{
-        OpenFunding, PaymentCloseStart, PendingPaymentClose, WorkPaymentTiming, open_projection,
+        Decode, DecodeError, OpenFunding, PaymentCloseStart, PendingPaymentClose, ResponseWindow,
+        open_projection,
     };
     let maker = list(&[(MAKER_COIN, 10)]);
     let funding = OpenFunding::new(maker, list(&[]));
-    for (window, valid) in [
-        (WorkPaymentTiming::MIN_WINDOW_MS - 1, false),
-        (WorkPaymentTiming::MIN_WINDOW_MS, true),
-        (WorkPaymentTiming::MAX_WINDOW_MS, true),
-        (WorkPaymentTiming::MAX_WINDOW_MS + 1, false),
-    ] {
+    for raw in [ResponseWindow::MIN.get() - 1, ResponseWindow::MAX.get() + 1] {
+        assert_eq!(ResponseWindow::new(raw), None);
+        assert_eq!(
+            ResponseWindow::decode_exact(&raw.to_be_bytes()),
+            Err(DecodeError::NonCanonical {
+                field: "response_window_ms"
+            })
+        );
+    }
+    for window in [ResponseWindow::MIN, ResponseWindow::MAX] {
+        assert_eq!(
+            ResponseWindow::decode_exact(&window.get().to_be_bytes()),
+            Ok(window)
+        );
         let terms = payment_of(|p| p.timing.response_window_ms = window);
         let open = open_projection(CONTEXT.block_height(), Fees::ZERO, &funding, &terms);
-        if !valid {
-            assert_eq!(open, Err(InvalidOpenReason::WorkTimingOutOfRange));
-            continue;
-        }
         assert!(open.is_ok());
         let start = PaymentCloseStart::new(
             payment_edge_id(),
@@ -193,9 +196,9 @@ fn committed_window_bounds_and_deadline_overflow() {
             |time| PendingPaymentClose::from_accepted_start(support::NETWORK, 1, time, &start);
         assert_eq!(
             accepted(13).map(|record| record.response_deadline_ms()),
-            Some(13 + window)
+            Some(13 + window.get())
         );
-        assert!(accepted(u64::MAX - window + 1).is_none());
+        assert!(accepted(u64::MAX - window.get() + 1).is_none());
     }
 }
 
@@ -238,6 +241,16 @@ fn work_bond_open_checks_every_conjunct_of_its_policy() {
                 ..bond()
             }),
             InvalidOpenReason::WorkStakeReturnRouting,
+        ),
+        (
+            work_terms_of(WorkStakeBondTerms {
+                slash_route: hellas_kernel::WorkSlashRoute {
+                    client_award: None,
+                    remainder: Payout::new(MAKER, STAKE - 1),
+                },
+                ..bond()
+            }),
+            InvalidOpenReason::TermsValueMismatch,
         ),
     ];
 
@@ -355,11 +368,7 @@ fn work_payment_open_rejects_a_bond_it_does_not_match() {
     let cases = [
         (
             payment_of(|payment| {
-                let hellas_kernel::WorkPaymentStake::Bonded { bond_terms, .. } = &mut payment.stake
-                else {
-                    panic!("bonded fixture")
-                };
-                bond_terms.max_job_price = 0;
+                bond_terms_mut(payment).max_job_price = 0;
             }),
             InvalidOpenReason::JobPriceCapZero,
         ),
@@ -367,11 +376,7 @@ fn work_payment_open_rejects_a_bond_it_does_not_match() {
         // provider's stake.
         (
             payment_of(|payment| {
-                let hellas_kernel::WorkPaymentStake::Bonded { bond_terms, .. } = &mut payment.stake
-                else {
-                    panic!("bonded fixture")
-                };
-                bond_terms.timeout_outputs = list(&[Payout::new(OUTSIDER, STAKE)]);
+                bond_terms_mut(payment).timeout_outputs = list(&[Payout::new(OUTSIDER, STAKE)]);
             }),
             InvalidOpenReason::WorkStakeReturnRouting,
         ),
@@ -401,6 +406,49 @@ fn work_payment_open_rejects_a_bond_it_does_not_match() {
     }
 }
 
+#[test]
+fn opening_a_bonded_payment_requires_an_evidence_margin() {
+    use hellas_kernel::{TermsProfile, WorkPaymentStake};
+
+    let bonded = payment_of(|payment| {
+        let WorkPaymentStake::Bonded {
+            evidence_blocks, ..
+        } = &mut payment.stake
+        else {
+            unreachable!();
+        };
+        *evidence_blocks = 0;
+    });
+    let funding = payment_funding();
+    let output = Tx::edge_id_of(&funding, &bonded);
+    let mut state = bonded_state_for(output);
+    let before = *state.store();
+    assert_eq!(
+        state.apply(CONTEXT, &FAKE_VERIFIER, &open_tx(funding.clone(), bonded)),
+        Err(ApplyError::InvalidOpen {
+            output,
+            reason: InvalidOpenReason::WorkTimingOutOfRange
+        }),
+    );
+    assert_eq!(*state.store(), before);
+
+    let unbonded = payment_of(|payment| {
+        payment.stake = WorkPaymentStake::Unbonded {
+            parties: PARTIES,
+            horizon: WORK_HORIZON,
+        };
+    });
+    let TermsProfile::WorkPayment(terms) = unbonded.profile() else {
+        unreachable!()
+    };
+    assert_eq!(terms.filing_cutoff(), None);
+    let mut state = support::map_store::map_state([MAKER_SEED]);
+    let Ok(result) = state.apply(CONTEXT, &FAKE_VERIFIER, &open_tx(funding, unbonded)) else {
+        panic!("unbonded payments need no evidence margin");
+    };
+    assert!(result.registry().is_empty());
+}
+
 // ── The payment close ─────────────────────────────────────────────────
 //
 // One scalar is contested and one scalar is paid. The fixtures below
@@ -426,7 +474,7 @@ const OMISSION_BOND: u64 = 2;
 const PAYMENT_CAPACITY: u64 = PAYMENT_VALUE - OMISSION_BOND;
 /// Blocks the response window spans: fixtures stamp each block one
 /// second after the last (`at`).
-const RESPONSE_WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
+const RESPONSE_WINDOW: u64 = hellas_kernel::ResponseWindow::MIN.get() / 1_000;
 /// Height every fixture opens and starts at.
 const START_HEIGHT: u64 = 1;
 /// Height the response window shuts at.
@@ -556,6 +604,176 @@ fn open_payment_state() -> State<PaymentStore> {
         "an open writes no contest, and exactly the lease it takes",
     );
     state
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViolationCase {
+    OtherTerms,
+    Future,
+    Deadlines,
+    ZeroPrice,
+    OverPrice,
+    ClientSignature,
+    ProviderSignature,
+    ResultSignature,
+    ResultJob,
+    AuthorizationChannel,
+    Network,
+    Conforming,
+    Size,
+    Request,
+    Environment,
+    Route,
+    Contract,
+}
+
+fn signed_violation(
+    case: ViolationCase,
+    channel: hellas_xet::XetHash,
+    max_price: u64,
+) -> (Context, hellas_kernel::WorkViolation) {
+    use ViolationCase::*;
+    use hellas_kernel::{
+        NetworkId, SignedWorkResult, WorkAuthorization, WorkResultOutcome, WorkViolation,
+        WorkViolationKind,
+    };
+    use hellas_xet::XetHash;
+
+    let (height, anchor) = match case {
+        Future => (2, 3),
+        Deadlines => (6, 6),
+        _ => (1, 1),
+    };
+    let price = match case {
+        ZeroPrice => 0,
+        OverPrice => max_price + 1,
+        _ => 1,
+    };
+    let wrong_digest = XetHash::from_bytes([14; 32]);
+    let mut authorization =
+        support::work_authorization(channel, 1, BlockHeight::new(anchor), price);
+    if matches!(case, AuthorizationChannel) {
+        authorization.channel_id = wrong_digest;
+    }
+    let work_id = if matches!(case, ResultJob) {
+        WorkAuthorization {
+            proposal_nonce: 2,
+            ..authorization
+        }
+    } else {
+        authorization
+    }
+    .work_id(support::NETWORK, channel);
+    let mut result = support::work_result(&authorization, work_id, 11, WorkResultOutcome::Finished);
+    // Each observed-field row changes only that field. The conforming row
+    // is the negative control for every observed-field comparison.
+    match case {
+        Conforming => {}
+        Request => result.request_commitment = wrong_digest,
+        Environment => result.environment_commitment = wrong_digest,
+        Route => result.route_commitment = wrong_digest,
+        Contract => result.contract_commitment = wrong_digest,
+        _ => result.transcript_content.bytes = 2,
+    }
+    let Some(foreign) = NetworkId::new("foreign-work-test") else {
+        unreachable!()
+    };
+    let network = if matches!(case, Network) {
+        foreign
+    } else {
+        support::NETWORK
+    };
+    let sign =
+        |key, hash: XetHash| Sig::placeholder(key, PayloadHash::from_bytes(hash.into_bytes()));
+    let signed_work = authorization.work_id(network, channel);
+    let signer = |party, failure| if case == failure { OUTSIDER } else { party };
+    (
+        at(height),
+        WorkViolation {
+            authorization,
+            client_signature: sign(signer(MAKER, ClientSignature), signed_work),
+            provider_signature: sign(signer(TAKER, ProviderSignature), signed_work),
+            first: SignedWorkResult {
+                result,
+                signature: sign(
+                    signer(TAKER, ResultSignature),
+                    result.digest(support::NETWORK, channel),
+                ),
+            },
+            kind: WorkViolationKind::TermsViolation,
+        },
+    )
+}
+
+#[test]
+fn violation_requires_a_covered_job_and_bound_signatures() {
+    use InvalidProofReason::{BadSignature, InvalidViolation, TermsMismatch};
+    use ViolationCase::*;
+    use hellas_kernel::{ResponseWindow, TermsProfile};
+
+    let payment = payment_terms();
+    let TermsProfile::WorkPayment(terms) = payment.profile() else {
+        unreachable!()
+    };
+    let channel = terms.channel_id(support::NETWORK, payment_edge_id());
+    let bond = payment_bond();
+    for (case, reason) in [
+        (OtherTerms, Some(TermsMismatch)),
+        (Future, Some(InvalidViolation)),
+        (Deadlines, Some(InvalidViolation)),
+        (ZeroPrice, Some(InvalidViolation)),
+        (OverPrice, Some(InvalidViolation)),
+        (ClientSignature, Some(BadSignature)),
+        (ProviderSignature, Some(BadSignature)),
+        (ResultSignature, Some(BadSignature)),
+        (ResultJob, Some(InvalidViolation)),
+        (AuthorizationChannel, Some(InvalidViolation)),
+        (Network, Some(BadSignature)),
+        (Conforming, Some(InvalidViolation)),
+        (Size, None),
+        (Request, None),
+        (Environment, None),
+        (Route, None),
+        (Contract, None),
+    ] {
+        let mut state = support::map_store::map_state([MAKER_SEED, BOND_SEED]);
+        assert!(
+            state
+                .apply(CONTEXT, &FAKE_VERIFIER, &payment_bond_open())
+                .is_ok()
+        );
+        let open = open_tx(payment_funding(), payment.clone());
+        assert!(state.apply(CONTEXT, &FAKE_VERIFIER, &open).is_ok());
+        let (context, evidence) = signed_violation(case, channel, bond.max_job_price);
+        let mut payment_terms = terms.clone();
+        if matches!(case, OtherTerms) {
+            payment_terms.timing.response_window_ms = ResponseWindow::MAX;
+        }
+        let input = payment_bond_edge();
+        let tx = Tx::close(
+            input,
+            Proof::Violation {
+                payment_terms,
+                evidence,
+            },
+            bond.slash_route.outputs(),
+        );
+        let before = state.store().clone();
+        let applied = state.apply(context, &FAKE_VERIFIER, &tx);
+        if let Some(reason) = reason {
+            assert_eq!(
+                applied,
+                Err(ApplyError::InvalidProof { input, reason }),
+                "{case:?}"
+            );
+            assert_eq!(state.store(), &before, "{case:?}");
+        } else {
+            assert!(
+                applied.is_ok(),
+                "{case:?}: signed mismatch rejected: {applied:?}"
+            );
+        }
+    }
 }
 
 fn certificate(amount: u64) -> EarnedCertificate {
@@ -2275,7 +2493,7 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
     let terms = Terms::work_stake_bond(WorkStakeBondTerms {
         timeout: TIMEOUT,
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: Payout::new(MAKER, 0),
+            client_award: None,
             remainder: Payout::new(TAKER, RETURNED),
         },
         parties: Parties::new(PartyKeys::sole(TAKER), PartyKeys::sole(MAKER)),
@@ -2378,7 +2596,7 @@ fn the_response_window_is_measured_in_block_time() {
     let deadline = record.response_deadline_ms();
     assert_eq!(
         deadline,
-        CONTEXT.block_time_ms() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS
+        CONTEXT.block_time_ms() + hellas_kernel::ResponseWindow::MIN.get()
     );
     // A thousand blocks later, one millisecond early: still open.
     let height = START_HEIGHT + 1_000;
@@ -2468,7 +2686,7 @@ fn a_start_too_close_to_the_time_ceiling_is_refused() {
     let late = Context::new(
         support::NETWORK,
         BlockHeight::new(START_HEIGHT),
-        u64::MAX - hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS + 1,
+        u64::MAX - hellas_kernel::ResponseWindow::MIN.get() + 1,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
     );
 

@@ -14,7 +14,7 @@ use hellas_admission::{Ask, Book, Discharged};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
 use hellas_auth::authority::{ResourceId, Revision, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
-use hellas_channel::model::work::bound_result_digest;
+use hellas_channel::model::grant::grant_result_digest;
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{
     Applied, Channel, JobBook, JobPhase, JobState, JobTerminal, Role,
@@ -903,7 +903,7 @@ impl State {
         }
         if let Some(r) = &result {
             if r.result.work_id != work
-                || (r.result.outcome == hellas_channel::model::work::ResultOutcome::Finished)
+                || (r.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished)
                     != (outcome == GrantOutcome::Finished)
                 || matches!(
                     outcome,
@@ -915,7 +915,7 @@ impl State {
             verify(
                 provider_key,
                 r.signature,
-                bound_result_digest(self.network, channel.0, &r.result),
+                grant_result_digest(self.network, channel.0, &r.result),
             )?;
         } else if outcome == GrantOutcome::Finished {
             return Err(NodeStoreError::Malformed);
@@ -1244,7 +1244,7 @@ impl State {
                     verify(
                         grant_producer(state.provider()?)?,
                         r.signature,
-                        bound_result_digest(state.network, id.0, &r.result),
+                        grant_result_digest(state.network, id.0, &r.result),
                     )?;
                 }
                 if book.jobs.contains_key(&work)
@@ -1381,14 +1381,14 @@ impl State {
                         matches!(terminal.phase, JobPhase::Running | JobPhase::Streaming)
                             && t.result.as_ref().is_some_and(|r| {
                                 r.result.outcome
-                                    == hellas_channel::model::work::ResultOutcome::Finished
+                                    == hellas_channel::model::work::WorkResultOutcome::Finished
                             })
                     }
                     GrantOutcome::Failed => {
                         matches!(terminal.phase, JobPhase::Running | JobPhase::Streaming)
                             && t.result.as_ref().is_none_or(|r| {
                                 r.result.outcome
-                                    == hellas_channel::model::work::ResultOutcome::Failed
+                                    == hellas_channel::model::work::WorkResultOutcome::Failed
                             })
                     }
                 };

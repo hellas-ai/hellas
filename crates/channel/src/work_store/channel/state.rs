@@ -1560,12 +1560,14 @@ impl Channel<PaymentFunding> {
 
     fn valid_violation<V: SigVerifier>(&self, evidence: &WorkViolation, verifier: &V) -> bool {
         self.channel().payment_terms().bond().is_some()
-            && evidence.verifies(
-                verifier,
-                self.network(),
-                self.channel().id(),
-                self.channel().payment_terms().parties(),
-            )
+            && evidence
+                .verify(
+                    verifier,
+                    self.network(),
+                    self.channel().id(),
+                    self.channel().payment_terms().parties(),
+                )
+                .is_ok()
     }
 
     fn check_result_witness<V: SigVerifier>(

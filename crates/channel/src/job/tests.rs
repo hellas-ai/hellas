@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::grant::ChannelId;
-use crate::model::work::{PrivateRecord, next_payment};
+use crate::model::work::next_payment;
 use crate::test_support::channel as fixture;
 use hellas_auth::authority::{GrantId, ResourceId, Revision, UnixMillis};
 use hellas_rpc::JsonBytes;
@@ -238,7 +238,6 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
     let result =
         paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events).unwrap();
     assert_eq!(result.outcome, WorkResultOutcome::Failed);
-    assert_eq!(WorkResult::decode(&result.encode()).unwrap(), result);
     assert!(
         next_payment(
             ready.channel(),
@@ -249,9 +248,6 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
         )
         .is_err()
     );
-    let mut unknown = result.encode();
-    unknown[2 + 3 * 32] = 2;
-    assert!(WorkResult::decode(&unknown).is_err());
 }
 #[test]
 fn verification_accepts_signed_declared_shapes_without_reexecuting_the_program() {

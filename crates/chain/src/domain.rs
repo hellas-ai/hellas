@@ -853,24 +853,15 @@ mod tests {
                 [KernelPayout::new(taker, 3); hellas_kernel::MAX_EDGE_OUTPUTS],
             ),
             slash_route: hellas_kernel::WorkSlashRoute {
-                client_award: hellas_kernel::Payout::new(
-                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                    0,
-                ),
+                client_award: Some(KernelPayout::new(maker, 1)),
                 remainder: hellas_kernel::Payout::new(taker, 3),
             },
             max_job_price: 4,
         };
         let terms = KernelTerms::work_payment(WorkPaymentTerms {
-            timing: hellas_kernel::WorkPaymentTiming {
-                admission_blocks: 1,
-                dispatch_blocks: 1,
-                delivery_blocks: 1,
-                oracle_grace_blocks: 1,
-                evidence_blocks: 1,
-                response_window_ms: 120_000,
-            },
+            timing: hellas_channel::test_support::channel::TEST_MIN_TIMING,
             stake: hellas_kernel::WorkPaymentStake::Bonded {
+                evidence_blocks: 1,
                 bond_edge: hellas_kernel::EdgeId::from_bytes([0x44; 32]),
                 bond_terms: bond,
             },
@@ -952,7 +943,7 @@ mod tests {
     #[test]
     fn the_payment_close_chain_wrapper_is_three_bytes() {
         for (kernel_tx, kernel_len, chain_len) in [
-            (payment_close_start_tx(), 832, 835),
+            (payment_close_start_tx(), 833, 836),
             (payment_close_response_tx(), 286, 289),
         ] {
             assert_eq!(kernel_tx.encoded_size(), kernel_len);

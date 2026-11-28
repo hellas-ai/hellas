@@ -15,7 +15,7 @@
 //! cumulative rather than incremental, and what the cutoff obliges an
 //! endpoint to do before it signs.
 //!
-//! The channel is insured as well as funded. [`WorkPaymentTerms`] names a
+//! A bonded channel’s [`WorkPaymentTerms`] names a
 //! tag-4 [`WorkStakeBondTerms`] bond the provider staked earlier, and the
 //! payment open takes an exclusive [`BondLease`] over that bond in the
 //! same atomic change that creates the edge. Exclusivity is the point: a
@@ -214,7 +214,7 @@ mod work;
 mod work_evidence;
 mod work_timing;
 mod work_violation;
-pub use work_timing::{WorkJobDeadlines, WorkPaymentTiming};
+pub use work_timing::{ResponseWindow, WorkJobDeadlines, WorkPaymentTiming};
 pub use work_violation::{SignedWorkResult, WorkViolation, WorkViolationKind};
 
 pub use block::Block;

@@ -958,7 +958,7 @@ async fn an_unanswered_submission_fails_the_source_instead_of_stalling_the_clock
     let source = UnansweredSubmissions(Chain::routed([
         first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
         second.channel_snapshot(
-            second.payment_terms().filing_cutoff().unwrap(),
+            second.payment_terms().filing_cutoff().unwrap().get(),
             Some(second.live_bond()),
             None,
         ),
@@ -991,7 +991,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     let source = Chain::routed([
         first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
         second.channel_snapshot(
-            second.payment_terms().filing_cutoff().unwrap(),
+            second.payment_terms().filing_cutoff().unwrap().get(),
             Some(second.live_bond()),
             None,
         ),
@@ -1012,7 +1012,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
         Some(pending_contest(true)),
     ));
     source.set_snapshot(second.channel_snapshot(
-        second.payment_terms().filing_cutoff().unwrap(),
+        second.payment_terms().filing_cutoff().unwrap().get(),
         None,
         None,
     ));
@@ -1165,7 +1165,7 @@ fn contest_time_ms() -> u64 {
 
 /// Block time at which the fixture contest's response window shuts.
 fn response_deadline_ms() -> u64 {
-    contest_time_ms() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS
+    contest_time_ms() + hellas_kernel::ResponseWindow::MIN.get()
 }
 
 fn network() -> NetworkId {
@@ -1316,6 +1316,7 @@ fn proposed() -> WorkChannelSetupBundleV3 {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
     ) {
         Ok(bundle) => bundle,
@@ -1810,7 +1811,7 @@ fn live_lease_slots() -> [Option<RegistryChunk>; 2] {
     value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
     value.extend_from_slice(&terms.private_policy_commitment);
     value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
-    value.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
+    value.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
     let slots = [0, 1].map(|index| {
         RegistryChunk::split(
             RegistryNamespace::BondLease,
@@ -2390,6 +2391,7 @@ impl OfferFixture {
             network(),
             self.bond_funding(),
             self.bond_terms(),
+            1,
             hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
         ) {
             Ok(bundle) => bundle,
@@ -2617,7 +2619,7 @@ impl OfferFixture {
         value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
         value.extend_from_slice(&terms.private_policy_commitment);
         value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
-        value.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
+        value.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
         let slots = [0, 1].map(|index| {
             RegistryChunk::split(
                 RegistryNamespace::BondLease,
@@ -3454,7 +3456,7 @@ async fn the_paid_work_clock_returns_the_completed_bond_at_its_filing_cutoff() {
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
     let chain = Chain::single();
     chain.set_snapshot(channel_snapshot(
-        payment_terms().filing_cutoff().unwrap(),
+        payment_terms().filing_cutoff().unwrap().get(),
         Some(live_bond()),
         None,
     ));

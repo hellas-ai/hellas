@@ -93,19 +93,19 @@ impl Encode for WorkAuthorization {
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::WORK_AUTHORIZATION);
-        writer.write(self.channel_id.as_bytes());
-        writer.write(self.work_policy_digest.as_bytes());
-        writer.write(self.payment_policy_digest.as_bytes());
-        writer.write(self.input_content.id.as_bytes());
+        self.channel_id.encode_to(writer);
+        self.work_policy_digest.encode_to(writer);
+        self.payment_policy_digest.encode_to(writer);
+        self.input_content.id.encode_to(writer);
         self.input_content.bytes.encode_to(writer);
-        writer.write(self.prepared_input_digest.as_bytes());
+        self.prepared_input_digest.encode_to(writer);
         self.proposal_nonce.encode_to(writer);
         self.anchor.height.get().encode_to(writer);
         self.anchor.payload.encode_to(writer);
-        writer.write(self.request_commitment.as_bytes());
-        writer.write(self.environment_commitment.as_bytes());
-        writer.write(self.route_commitment.as_bytes());
-        writer.write(self.contract_commitment.as_bytes());
+        self.request_commitment.encode_to(writer);
+        self.environment_commitment.encode_to(writer);
+        self.route_commitment.encode_to(writer);
+        self.contract_commitment.encode_to(writer);
         self.max_transcript_bytes.encode_to(writer);
         self.price.encode_to(writer);
         writer.write(&[match self.retention {
@@ -119,23 +119,23 @@ impl Decode for WorkAuthorization {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut offset = decode_envelope(buf, tag::WORK_AUTHORIZATION)?;
         let authorization = Self {
-            channel_id: decode_digest(buf, &mut offset)?,
-            work_policy_digest: decode_digest(buf, &mut offset)?,
-            payment_policy_digest: decode_digest(buf, &mut offset)?,
+            channel_id: decode_field(buf, &mut offset)?,
+            work_policy_digest: decode_field(buf, &mut offset)?,
+            payment_policy_digest: decode_field(buf, &mut offset)?,
             input_content: WorkContentRef {
-                id: decode_digest(buf, &mut offset)?,
+                id: decode_field(buf, &mut offset)?,
                 bytes: decode_field(buf, &mut offset)?,
             },
-            prepared_input_digest: decode_digest(buf, &mut offset)?,
+            prepared_input_digest: decode_field(buf, &mut offset)?,
             proposal_nonce: decode_field(buf, &mut offset)?,
             anchor: WorkAnchor {
                 height: BlockHeight::new(decode_field(buf, &mut offset)?),
                 payload: decode_field(buf, &mut offset)?,
             },
-            request_commitment: decode_digest(buf, &mut offset)?,
-            environment_commitment: decode_digest(buf, &mut offset)?,
-            route_commitment: decode_digest(buf, &mut offset)?,
-            contract_commitment: decode_digest(buf, &mut offset)?,
+            request_commitment: decode_field(buf, &mut offset)?,
+            environment_commitment: decode_field(buf, &mut offset)?,
+            route_commitment: decode_field(buf, &mut offset)?,
+            contract_commitment: decode_field(buf, &mut offset)?,
             max_transcript_bytes: decode_field(buf, &mut offset)?,
             price: decode_field(buf, &mut offset)?,
             retention: match decode_field::<u8>(buf, &mut offset)? {
@@ -210,19 +210,19 @@ impl Encode for WorkResult {
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::WORK_RESULT);
-        writer.write(self.work_id.as_bytes());
-        writer.write(self.terminal_transcript_commitment.as_bytes());
-        writer.write(self.canonical_output_digest.as_bytes());
+        self.work_id.encode_to(writer);
+        self.terminal_transcript_commitment.encode_to(writer);
+        self.canonical_output_digest.encode_to(writer);
         writer.write(&[match self.outcome {
             WorkResultOutcome::Finished => 0,
             WorkResultOutcome::Failed => 1,
         }]);
-        writer.write(self.transcript_content.id.as_bytes());
+        self.transcript_content.id.encode_to(writer);
         self.transcript_content.bytes.encode_to(writer);
-        writer.write(self.request_commitment.as_bytes());
-        writer.write(self.environment_commitment.as_bytes());
-        writer.write(self.route_commitment.as_bytes());
-        writer.write(self.contract_commitment.as_bytes());
+        self.request_commitment.encode_to(writer);
+        self.environment_commitment.encode_to(writer);
+        self.route_commitment.encode_to(writer);
+        self.contract_commitment.encode_to(writer);
     }
 }
 
@@ -230,29 +230,25 @@ impl Decode for WorkResult {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut offset = decode_envelope(buf, tag::WORK_RESULT)?;
         let result = Self {
-            work_id: decode_digest(buf, &mut offset)?,
-            terminal_transcript_commitment: decode_digest(buf, &mut offset)?,
-            canonical_output_digest: decode_digest(buf, &mut offset)?,
+            work_id: decode_field(buf, &mut offset)?,
+            terminal_transcript_commitment: decode_field(buf, &mut offset)?,
+            canonical_output_digest: decode_field(buf, &mut offset)?,
             outcome: match decode_field::<u8>(buf, &mut offset)? {
                 0 => WorkResultOutcome::Finished,
                 1 => WorkResultOutcome::Failed,
                 tag => return Err(DecodeError::InvalidTag { tag }),
             },
             transcript_content: WorkContentRef {
-                id: decode_digest(buf, &mut offset)?,
+                id: decode_field(buf, &mut offset)?,
                 bytes: decode_field(buf, &mut offset)?,
             },
-            request_commitment: decode_digest(buf, &mut offset)?,
-            environment_commitment: decode_digest(buf, &mut offset)?,
-            route_commitment: decode_digest(buf, &mut offset)?,
-            contract_commitment: decode_digest(buf, &mut offset)?,
+            request_commitment: decode_field(buf, &mut offset)?,
+            environment_commitment: decode_field(buf, &mut offset)?,
+            route_commitment: decode_field(buf, &mut offset)?,
+            contract_commitment: decode_field(buf, &mut offset)?,
         };
         Ok((result, offset))
     }
-}
-
-fn decode_digest(buf: &[u8], offset: &mut usize) -> Result<XetHash, DecodeError> {
-    decode_field::<PayloadHash>(buf, offset).map(|hash| XetHash::from_bytes(hash.to_bytes()))
 }
 
 const _: () = {

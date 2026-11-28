@@ -492,7 +492,7 @@ fn close_cost(outputs: usize, proof: &Proof) -> Cost {
         Proof::Violation { .. }
         | Proof::Mutual { .. }
         | Proof::Freeze { .. }
-        | Proof::Adjudicated { .. } => kind_close_cost(outputs, proof.kind()),
+        | Proof::Adjudicated { .. } => proof.kind().close_cost(outputs),
     }
 }
 
@@ -518,20 +518,15 @@ fn timeout_close_cost(outputs: usize, work_bond: bool) -> Cost {
     )
 }
 
-impl crate::WorkSlashRoute {
-    /// Stake plus unused reserve after paying for a Violation close.
-    #[must_use]
-    pub fn distributable(values: crate::EdgeValues, output_count: usize) -> Option<u64> {
-        values.close_value(kind_close_cost(output_count, crate::CloseKind::Violation))
-    }
-}
-
-fn kind_close_cost(outputs: usize, kind: CloseKind) -> Cost {
-    match kind {
-        CloseKind::Violation => Cost::new(1, 3 + units(outputs), kind.proofs()),
-        CloseKind::Freeze | CloseKind::Adjudicated => work_payment_close_cost(kind),
-        CloseKind::Mutual | CloseKind::Timeout => {
-            Cost::new(1, units(outputs).saturating_add(1), kind.proofs())
+impl CloseKind {
+    /// Resource cost of the selected close and its output count.
+    pub(crate) fn close_cost(self, outputs: usize) -> Cost {
+        match self {
+            Self::Violation => Cost::new(1, units(outputs).saturating_add(3), self.proofs()),
+            Self::Freeze | Self::Adjudicated => work_payment_close_cost(self),
+            Self::Mutual | Self::Timeout => {
+                Cost::new(1, units(outputs).saturating_add(1), self.proofs())
+            }
         }
     }
 }
@@ -588,15 +583,6 @@ where
         terms,
     )
     .map_err(|reason| invalid_open(output, reason))?;
-    if let TermsProfile::WorkStakeBond(bond) = terms.profile() {
-        let outputs = bond.slash_route.outputs();
-        let total = outputs
-            .checked_sum(|p| p.value())
-            .ok_or_else(|| invalid_open(output, InvalidOpenReason::TermsValueMismatch))?;
-        if edge.close_value(kind_close_cost(outputs.len(), CloseKind::Violation)) != Some(total) {
-            return Err(invalid_open(output, InvalidOpenReason::TermsValueMismatch));
-        }
-    }
     // Before the verifier, like every other structural check: a payment
     // naming a bond that is absent, wrong, or already leased must not
     // also pay for signature verification.
@@ -804,24 +790,21 @@ fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
     verifier: &V,
     batch: &B,
 ) -> Result<StagedCloseRegistry, InvalidProofReason> {
-    let work::CloseSubject {
-        input,
-        edge,
-        outputs,
-        ..
-    } = close;
+    let input = close.input;
     let lease = crate::lease::read_bond_lease(batch, context.network(), input)
         .map_err(|fault| InvalidProofReason::BondLeaseFault { fault })?
         .ok_or(InvalidProofReason::InvalidViolation)?;
-    let (bond_edge, bond) = payment_terms
+    let terms_hash = Terms::work_payment(payment_terms.clone()).hash();
+    if terms_hash != lease.payment_terms_hash() {
+        return Err(InvalidProofReason::TermsMismatch);
+    }
+    if context.block_height().get() >= lease.filing_cutoff() {
+        return Err(InvalidProofReason::ProofExpired);
+    }
+    let (_, bond) = payment_terms
         .bond()
-        .ok_or(InvalidProofReason::InvalidViolation)?;
-    let covered_terms = bond.hash();
-    if bond_edge != input
-        || covered_terms != edge.terms()
-        || Terms::work_payment(payment_terms.clone()).hash() != lease.payment_terms_hash()
-        || context.block_height().get() >= lease.filing_cutoff()
-        || evidence.authorization.anchor.height > context.block_height()
+        .ok_or(InvalidProofReason::TermsMismatch)?;
+    if evidence.authorization.anchor.height > context.block_height()
         || payment_terms
             .timing
             .deadlines(
@@ -834,18 +817,17 @@ fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
     {
         return Err(InvalidProofReason::InvalidViolation);
     }
-    if *outputs != bond.slash_route.outputs() {
+    if *close.outputs != bond.slash_route.outputs() {
         return Err(InvalidProofReason::PayoutMismatch);
     }
-    let channel = payment_terms.channel_id(context.network(), lease.payment_edge());
-    if !evidence.verifies(
+    let channel =
+        payment_terms.channel_id_with_hash(context.network(), lease.payment_edge(), terms_hash);
+    evidence.verify(
         verifier,
         context.network(),
         channel,
         payment_terms.parties(),
-    ) {
-        return Err(InvalidProofReason::InvalidViolation);
-    }
+    )?;
     Ok(crate::lease::delete_mutations(context.network(), input).map(Some))
 }
 
@@ -1122,7 +1104,7 @@ mod tests {
         let profiles = [
             (
                 CloseKindSet::BASIC,
-                kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual),
+                CloseKind::Mutual.close_cost(MAX_EDGE_OUTPUTS),
                 false,
             ),
             (
@@ -1146,7 +1128,7 @@ mod tests {
                     let cost = if matches!(kind, CloseKind::Timeout) {
                         timeout_close_cost(outputs, work_bond)
                     } else {
-                        kind_close_cost(outputs, kind)
+                        kind.close_cost(outputs)
                     };
                     assert!(
                         cost.fits(reserve),
@@ -1175,7 +1157,7 @@ mod tests {
     /// bond its lease-reading timeout.
     #[test]
     fn each_profile_reserves_its_own_worst_close() {
-        let generic = kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual);
+        let generic = CloseKind::Mutual.close_cost(MAX_EDGE_OUTPUTS);
         assert_eq!(generic, Cost::new(1, 5, 2));
         assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 7, 4));
         assert_eq!(crate::work::work_payment_reserve_cost(), Cost::new(1, 4, 2));
@@ -1193,10 +1175,7 @@ mod tests {
             timeout: crate::context::BlockHeight::new(10),
             timeout_outputs: List::take([Payout::default(); MAX_EDGE_OUTPUTS], 0),
             slash_route: crate::WorkSlashRoute {
-                client_award: crate::Payout::new(
-                    crate::Key::from_bytes([0; crate::Key::LENGTH]),
-                    0,
-                ),
+                client_award: None,
                 remainder: crate::Payout::new(crate::Key::from_bytes([0; crate::Key::LENGTH]), 0),
             },
             max_job_price: 1,

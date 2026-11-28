@@ -1020,7 +1020,8 @@ pub(crate) async fn run_grant(
         .await?
         .map_err(committed)?;
     drop(held);
-    let finished = result.result.outcome == hellas_channel::model::work::ResultOutcome::Finished;
+    let finished =
+        result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
     let completed = grant_completed(result)?;
     if let Some(attempt) = attempt {
         attempt
@@ -1444,7 +1445,7 @@ impl<'a> ExecutionSession<'a> {
                         }
                         if let Some(outcome) = terminal {
                             facts.terminal = if outcome
-                                == hellas_channel::model::work::ResultOutcome::Finished
+                                == hellas_channel::model::work::WorkResultOutcome::Finished
                             {
                                 Terminal::Verified
                             } else {
@@ -1544,7 +1545,7 @@ impl ExecutionAttempt {
             }
             if let Some(result) = observed.result {
                 facts.terminal = if result.result.outcome
-                    == hellas_channel::model::work::ResultOutcome::Finished
+                    == hellas_channel::model::work::WorkResultOutcome::Finished
                 {
                     Terminal::Verified
                 } else {

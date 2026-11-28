@@ -206,6 +206,30 @@ pub fn open_projection(
     })
 }
 
+impl WorkStakeBondTerms {
+    /// Computes the timeout payout and edge values used to allocate the slash route.
+    /// Only the number of timeout outputs affects this quote.
+    ///
+    /// # Errors
+    ///
+    /// Returns the funding or fee error if the proposed bond cannot cover its costs.
+    pub fn payout_values(
+        &self,
+        height: BlockHeight,
+        fees: Fees,
+        funding: &OpenFunding,
+    ) -> Result<(u64, EdgeValues), InvalidOpenReason> {
+        let terms = Terms::work_stake_bond(self.clone());
+        let debits = open_debits(height, fees, funding.len(), funding.total(), &terms)?;
+        Ok((
+            debits
+                .timeout_payout
+                .ok_or(InvalidOpenReason::TermsValueMismatch)?,
+            debits.edge.values(),
+        ))
+    }
+}
+
 /// The three debits an open charges, the edge they leave behind, and the
 /// timeout payout that edge requires.
 pub(super) struct OpenDebits {
@@ -296,7 +320,7 @@ pub(super) fn open_reserve_cost(terms: &Terms) -> Cost {
         ),
         // The close kind with the most proof units, at the maximum
         // payout fanout.
-        TermsProfile::Basic => super::kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual),
+        TermsProfile::Basic => CloseKind::Mutual.close_cost(MAX_EDGE_OUTPUTS),
     }
 }
 
@@ -430,10 +454,16 @@ pub(super) fn check_work_profile_open(
             // contribution would be handed to the provider by the
             // permissionless timeout an unleased bond admits.
             if funding.taker {
-                Err(InvalidOpenReason::WorkStakeTakerFunded)
-            } else {
-                Ok(())
+                return Err(InvalidOpenReason::WorkStakeTakerFunded);
             }
+            let outputs = bond.slash_route.outputs();
+            let total = payout_total(&outputs).ok_or(InvalidOpenReason::TermsValueMismatch)?;
+            if outputs.iter().any(|payout| payout.value() == 0)
+                || crate::WorkSlashRoute::distributable(edge.values(), outputs.len()) != Some(total)
+            {
+                return Err(InvalidOpenReason::TermsValueMismatch);
+            }
+            Ok(())
         }
         TermsProfile::WorkPayment(payment) => {
             check_work_payment_terms(height, payment)?;
@@ -484,21 +514,17 @@ fn check_work_payment_terms(
     payment: &WorkPaymentTerms,
 ) -> Result<(), InvalidOpenReason> {
     let timing = payment.timing;
-    if !(crate::WorkPaymentTiming::MIN_WINDOW_MS..=crate::WorkPaymentTiming::MAX_WINDOW_MS)
-        .contains(&timing.response_window_ms)
-        || timing
-            .deadlines(height, payment.admission_horizon())
-            .is_none()
+    if timing
+        .deadlines(height, payment.admission_horizon())
+        .is_none()
     {
         return Err(InvalidOpenReason::WorkTimingOutOfRange);
     }
     if let Some((_, terms)) = payment.bond() {
         check_work_bond_policy(terms)?;
-        if timing.evidence_blocks == 0 || payment.filing_cutoff().is_none() {
+        if payment.filing_cutoff().is_none() {
             return Err(InvalidOpenReason::WorkTimingOutOfRange);
         }
-    } else if timing.evidence_blocks != 0 {
-        return Err(InvalidOpenReason::WorkTimingOutOfRange);
     }
     if payment.start_validity_blocks == 0
         || payment.start_validity_blocks > crate::consts::MAX_START_VALIDITY_BLOCKS

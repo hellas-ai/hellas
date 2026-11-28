@@ -340,7 +340,7 @@ fn spawn_observer(
                                 .channel()
                                 .payment_terms()
                                 .filing_cutoff()
-                                .is_none_or(|cutoff| state.cursor().0 >= cutoff))
+                                .is_none_or(|cutoff| state.cursor().0 >= cutoff.get()))
                 })
                 .await
                 .unwrap_or(false)
@@ -1512,7 +1512,7 @@ async fn file_retained_violation(
                 && channel
                     .payment_terms()
                     .filing_cutoff()
-                    .is_some_and(|cutoff| height < cutoff);
+                    .is_some_and(|cutoff| height < cutoff.get());
             eligible.then_some(height)
         })
         .await?;

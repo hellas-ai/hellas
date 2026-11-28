@@ -263,6 +263,7 @@ impl SetupEndpoint {
         network: NetworkId,
         bond_funding: Funding,
         bond_terms: WorkStakeBondTerms,
+        evidence_blocks: u64,
     ) -> Result<&SetupState, SetupExchangeError> {
         // The kernel's own open hash, which is the same function
         // `WorkChannelSetupBundleV3::bond_open_hash` calls. It is
@@ -279,9 +280,14 @@ impl SetupEndpoint {
             "bond open",
             "the provider",
         )?;
-        let bundle =
-            WorkChannelSetupBundleV3::propose_bond(network, bond_funding, bond_terms, auth)
-                .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
+        let bundle = WorkChannelSetupBundleV3::propose_bond(
+            network,
+            bond_funding,
+            bond_terms,
+            evidence_blocks,
+            auth,
+        )
+        .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
         self.commit(&bundle).await
     }
 
@@ -436,9 +442,7 @@ impl SetupEndpoint {
             let auth = self
                 .authorize(party, hash, "payment open", "the provider")
                 .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;
-            // `countersign_payment` refuses every stage but the second,
-            // and the filter above is that stage. Mapped so the match
-            // is total; no test reaches it, and none claims to.
+            // A bonded proposal also needs the provider owner's authorization.
             let next = bundle
                 .countersign_payment(auth)
                 .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;

@@ -251,7 +251,7 @@ struct Tip {
 /// halted chain. A block at most a quarter of that poll old at each read
 /// leaves the rest of the bound for the read and the seal on a loaded host.
 const HEARTBEAT: std::time::Duration =
-    std::time::Duration::from_millis(hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 64);
+    std::time::Duration::from_millis(hellas_kernel::ResponseWindow::MIN.get() / 64);
 
 impl Devnet {
     pub fn start(

@@ -972,7 +972,7 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
                 "deadline" => {
                     hellas_channel::test_support::channel::observe_service(
                         &service,
-                        deadlines().acceptance + 1,
+                        deadlines().acceptance.get() + 1,
                         hellas_kernel::PendingSlot::Absent,
                     )
                     .await;

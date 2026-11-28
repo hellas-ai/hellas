@@ -312,10 +312,7 @@ fn a_passkey_owner_delegates_to_a_native_node_that_stakes_under_it() {
         timeout: TIMEOUT,
         timeout_outputs: list(&[maker.payout(10, false)]),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: maker.payout(10, false),
         },
         max_job_price: 1,

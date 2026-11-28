@@ -101,10 +101,7 @@ fn payment_terms() -> WorkPaymentTerms {
             1,
         ),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(provider().party_key(), 900),
         },
         max_job_price: 500,
@@ -115,10 +112,10 @@ fn payment_terms() -> WorkPaymentTerms {
             dispatch_blocks: 1,
             delivery_blocks: 1,
             oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
+            response_window_ms: hellas_kernel::ResponseWindow::MIN,
         },
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: EdgeId::from_bytes([0xb0; 32]),
             bond_terms: bond,
         },
@@ -362,14 +359,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "807d13de63078a2312e82a490fa4d880282fef8aa27023a0b8e829ffdff0549f",
-        "7d3c462e1b7a3408949e8ca2a9d0a8436dea7e18bcdf20c68872a4cf172d5781",
+        "b5f2ef72744380fc2fcf5c506f865c311d6e2e8f21894de692a7b7f14adb7f6f",
+        "d38a375cab6f0be6e3564f46af450639211ce734d5f18b3a6e4c5b27d50a6142",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "90f9c3be0f727a98be4ef0a2a42f54bb0ddc21e84c14e9c08f46ca27b5c298a4",
+        "453c7e693bdec4434a36c15ffdf40574a7aab1f69b0fc5582f78b52393972d85",
         "bccf5d4dd97b81660d9c0296f4039922ae875fa067a21b0e6940b5fccc679297",
         "413bc901a9367bc949f5d53dfbe151e10aa0d9b7da9d748436496b576bc4c368",
         "6e223dd82ad6548d1fa38373aaec2b6dc9baf3e856b1910f17e8c776ddcec1f0",
-        "6fc3a30b3043bdb527ee5710835a524aa35ea881392923e46925d04e6c990232",
+        "7313f132e14d728b907e64366f05854ab2c8a92d106b83f25f89db9eb52deae9",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

@@ -312,6 +312,22 @@ impl PayloadHash {
     }
 }
 
+impl Encode for XetHash {
+    const MAX_ENCODED_SIZE: usize = Self::LEN;
+    fn encoded_size(&self) -> usize {
+        Self::LEN
+    }
+    fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
+        writer.write(self.as_bytes());
+    }
+}
+
+impl Decode for XetHash {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
+        decode_fixed::<{ Self::LEN }>(buf).map(|(bytes, n)| (Self::from_bytes(bytes), n))
+    }
+}
+
 impl Encode for PayloadHash {
     const MAX_ENCODED_SIZE: usize = Self::LENGTH;
     fn encoded_size(&self) -> usize {

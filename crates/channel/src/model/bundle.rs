@@ -77,6 +77,12 @@ pub enum SetupBundleError {
     UnbondedTermsMismatch,
     #[error("the client stake signature must match the offer's stake shape")]
     BondAuthorizationMismatch,
+    /// The offered filing window must be positive and fit at the horizon.
+    #[error("the bond evidence window is invalid")]
+    InvalidEvidenceWindow,
+    /// The payment cannot replace the bond's offered filing window.
+    #[error("the payment terms change the bond evidence window")]
+    EvidenceWindowMismatch,
     /// Only the provider owner may bind the bond to a payment.
     #[error("the provider owner must authorize a bonded payment open")]
     BondLeaseRequiresOwner,
@@ -136,6 +142,7 @@ enum SetupStake {
     Bonded {
         funding: Funding,
         terms: Box<WorkStakeBondTerms>,
+        evidence_blocks: u64,
         provider_auth: Box<PartyAuth>,
     },
     Unbonded {
@@ -152,10 +159,9 @@ enum SetupStake {
 /// bundle as large as a revision-3 one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SetupStage {
-    /// Revision 1: the provider has signed the bond.
+    /// Revision 1: the provider offers a payment, with an optional signed bond.
     Offered,
-    /// Revision 2: the client has countersigned the bond and signed a
-    /// payment open over it.
+    /// Revision 2: the client has signed the payment and any offered bond.
     PaymentProposed(Box<PaymentLeg>),
     /// Revision 3: the provider has countersigned that payment.
     Complete(Box<PaymentLeg>, Box<PartyAuth>),
@@ -197,14 +203,25 @@ impl WorkChannelSetupBundleV3 {
         network: NetworkId,
         bond_funding: Funding,
         bond_terms: WorkStakeBondTerms,
+        evidence_blocks: u64,
         provider_bond_auth: PartyAuth,
     ) -> Result<Self, SetupBundleError> {
         check_funding_disjoint(Some(&bond_funding), None)?;
+        if evidence_blocks == 0
+            || bond_terms
+                .timeout
+                .get()
+                .checked_add(evidence_blocks)
+                .is_none()
+        {
+            return Err(SetupBundleError::InvalidEvidenceWindow);
+        }
         Ok(Self {
             network,
             stake: SetupStake::Bonded {
                 funding: bond_funding,
                 terms: Box::new(bond_terms),
+                evidence_blocks,
                 provider_auth: Box::new(provider_bond_auth),
             },
             stage: SetupStage::Offered,
@@ -333,8 +350,18 @@ impl WorkChannelSetupBundleV3 {
     /// Returns the signed stake terms when the offer is staked.
     #[must_use]
     pub fn bond_terms(&self) -> Option<&WorkStakeBondTerms> {
+        self.bond_parameters().map(|(terms, _)| terms)
+    }
+
+    /// Returns the committed bond terms and its evidence margin.
+    #[must_use]
+    pub fn bond_parameters(&self) -> Option<(&WorkStakeBondTerms, u64)> {
         match &self.stake {
-            SetupStake::Bonded { terms, .. } => Some(terms),
+            SetupStake::Bonded {
+                terms,
+                evidence_blocks,
+                ..
+            } => Some((terms, *evidence_blocks)),
             SetupStake::Unbonded { .. } => None,
         }
     }
@@ -384,9 +411,15 @@ impl WorkChannelSetupBundleV3 {
     #[must_use]
     pub fn payment_stake(&self) -> WorkPaymentStake {
         match &self.stake {
-            SetupStake::Bonded { funding, terms, .. } => WorkPaymentStake::Bonded {
+            SetupStake::Bonded {
+                funding,
+                terms,
+                evidence_blocks,
+                ..
+            } => WorkPaymentStake::Bonded {
                 bond_edge: Tx::edge_id_of(funding, &Terms::work_stake_bond(terms.as_ref().clone())),
                 bond_terms: terms.as_ref().clone(),
+                evidence_blocks: *evidence_blocks,
             },
             SetupStake::Unbonded {
                 parties, horizon, ..
@@ -469,6 +502,7 @@ impl WorkChannelSetupBundleV3 {
             funding,
             terms,
             provider_auth,
+            ..
         } = &self.stake
         else {
             return None;
@@ -509,6 +543,7 @@ impl WorkChannelSetupBundleV3 {
             funding,
             terms,
             provider_auth,
+            ..
         } = &self.stake
         {
             let hash = Tx::open_hash(
@@ -576,8 +611,9 @@ impl WorkChannelSetupBundleV3 {
             SetupStake::Bonded {
                 funding,
                 terms: bond,
+                evidence_blocks,
                 ..
-            } => check_payment_over_bond(funding, bond, terms),
+            } => check_payment_over_bond(funding, bond, *evidence_blocks, terms),
             SetupStake::Unbonded { .. } if terms.stake == self.payment_stake() => Ok(()),
             SetupStake::Unbonded { .. } => Err(SetupBundleError::UnbondedTermsMismatch),
         }
@@ -651,11 +687,13 @@ impl WorkChannelSetupBundleV3 {
             SetupStake::Bonded {
                 funding,
                 terms,
+                evidence_blocks,
                 provider_auth,
             } => {
                 out.push(1);
                 push(&mut out, funding);
                 push(&mut out, &Terms::work_stake_bond(terms.as_ref().clone()));
+                out.extend_from_slice(&evidence_blocks.to_be_bytes());
                 push(&mut out, provider_auth.as_ref());
             }
             SetupStake::Unbonded {
@@ -712,8 +750,9 @@ impl WorkChannelSetupBundleV3 {
                         });
                     }
                 };
+                let evidence_blocks = cursor.u64().ok_or(SetupBundleError::Malformed)?;
                 let auth: PartyAuth = cursor.field().ok_or(SetupBundleError::Malformed)?;
-                Self::propose_bond(network, funding, terms, auth)?
+                Self::propose_bond(network, funding, terms, evidence_blocks, auth)?
             }
             0 => Self::propose_unbonded(
                 network,
@@ -796,17 +835,29 @@ impl WorkChannelSetupBundleV3 {
 fn check_payment_over_bond(
     bond_funding: &Funding,
     bond_terms: &WorkStakeBondTerms,
+    evidence_blocks: u64,
     payment_terms: &WorkPaymentTerms,
 ) -> Result<(), SetupBundleError> {
-    let Some((named, witness)) = payment_terms.bond() else {
+    let WorkPaymentStake::Bonded {
+        bond_edge: named,
+        bond_terms: witness,
+        evidence_blocks: margin,
+    } = &payment_terms.stake
+    else {
         return Err(SetupBundleError::BondWitnessMismatch);
     };
+    if *margin != evidence_blocks {
+        return Err(SetupBundleError::EvidenceWindowMismatch);
+    }
     if witness != bond_terms {
         return Err(SetupBundleError::BondWitnessMismatch);
     }
     let derived = Tx::edge_id_of(bond_funding, &Terms::work_stake_bond(bond_terms.clone()));
-    if named != derived {
-        return Err(SetupBundleError::BondEdgeMismatch { named, derived });
+    if *named != derived {
+        return Err(SetupBundleError::BondEdgeMismatch {
+            named: *named,
+            derived,
+        });
     }
     Ok(())
 }

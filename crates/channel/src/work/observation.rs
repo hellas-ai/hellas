@@ -2,7 +2,7 @@
 
 use super::EndpointError;
 use hellas_auth::authority::UnixMillis;
-use hellas_kernel::{MAX_BLOCK_TIME_LEAD_MS, WorkPaymentTiming};
+use hellas_kernel::{MAX_BLOCK_TIME_LEAD_MS, ResponseWindow};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -20,7 +20,8 @@ pub struct ObservationTiming {
 impl ObservationTiming {
     /// Derives watcher intervals from the close response window in milliseconds.
     #[must_use]
-    pub const fn new(window_ms: u64) -> Self {
+    pub const fn new(window: ResponseWindow) -> Self {
+        let window_ms = window.get();
         Self {
             poll: Duration::from_millis(window_ms / 16),
             setup_poll: Duration::from_millis(window_ms / 256),
@@ -29,13 +30,13 @@ impl ObservationTiming {
     }
 
     /// Bounds reads made before an offer has supplied its committed timing.
-    pub const BEFORE_OFFER: Self = Self::new(WorkPaymentTiming::MIN_WINDOW_MS);
+    pub const BEFORE_OFFER: Self = Self::new(ResponseWindow::MIN);
 }
 
 // Detection must leave at least half the window for inclusion. Checking the
 // minimum covers larger windows as the timestamp lead stays fixed.
 const _: () = {
-    let window = WorkPaymentTiming::MIN_WINDOW_MS;
+    let window = ResponseWindow::MIN.get();
     assert!(window / 16 + window / 8 + MAX_BLOCK_TIME_LEAD_MS <= window / 2);
 };
 
@@ -174,7 +175,7 @@ mod tests {
     use super::*;
 
     const WINDOW: u64 = 600_000;
-    const TIMING: ObservationTiming = ObservationTiming::new(WINDOW);
+    const TIMING: ObservationTiming = ObservationTiming::new(ResponseWindow::new(WINDOW).unwrap());
 
     fn now_ms() -> u64 {
         UnixMillis::now().unwrap().0

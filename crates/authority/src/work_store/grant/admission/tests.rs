@@ -19,7 +19,7 @@ const CHILD: GrantId = GrantId([236; 16]);
 #[tokio::test]
 async fn reserved_checkpoint_space_covers_maximum_metadata() {
     use crate::work_store::grant::{GrantTerminal, SignedResult};
-    use hellas_channel::model::work::PaidJobResultV1;
+    use hellas_channel::model::grant::GrantResult;
     use hellas_rpc::{EventCommitment, protocol::value::canonical_dag_cbor};
     let dir = tempfile::tempdir().unwrap();
     let (store, application) = setup(dir.path()).await;
@@ -46,13 +46,13 @@ async fn reserved_checkpoint_space_covers_maximum_metadata() {
         client_signature: signature,
         provider_signature: signature,
         result: Some(SignedResult {
-            result: PaidJobResultV1 {
+            result: GrantResult {
                 work_id: grant_work_id(network(), &a),
                 terminal_transcript_commitment: EventCommitment::from_digest(Digest::hash(
                     b"terminal",
                 )),
                 canonical_output_digest: Digest::hash(b"output"),
-                outcome: hellas_channel::model::work::ResultOutcome::Finished,
+                outcome: hellas_channel::model::work::WorkResultOutcome::Finished,
                 transcript_content: hellas_rpc::ContentRef::for_bytes(b"transcript"),
             },
             signature,

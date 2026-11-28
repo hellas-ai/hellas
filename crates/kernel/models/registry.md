@@ -73,11 +73,14 @@ These properties are **not** established by any abstract model today:
 `tests/support/itf_work_payment.rs` binds symbolic channels and contests to
 their concrete IDs. After each step it compares the exact public event,
 ordered registry mutations, decoded lease and contest fields, live edges and
-coins, and payout values, owners and fees. It checks the full store snapshot
-after each refused transaction. Authorization and result steps carry test
+coins, and payout values, owners and fees. It checks the concrete rejection
+reason and the full store snapshot after each refused transaction.
+Authorization and result steps carry test
 signatures into the concrete proof verifier. The traces include both
 settlement orders, rejections for cross-job and cross-channel evidence,
-lease collisions, unbonded payment and recovery at the filing cutoff.
+equivocation between a finished result and a failure, a lease that stays
+exclusive after payment closes, and recovery before any lease or at its
+filing cutoff. Unbonded payment has a separate trace.
 
 A malformed or partial registry record is a Rust concern. The dedicated
 tests in `tests/channel/work.rs` exercise the difference between an absent

@@ -181,7 +181,7 @@ async fn endpoint(
 async fn proposing_provider(root: &std::path::Path) -> SetupEndpoint {
     let mut endpoint = endpoint(root, Role::Provider, provider(), admits()).await;
     if let Err(error) = endpoint
-        .propose_bond(network(), bond_funding(), bond_terms())
+        .propose_bond(network(), bond_funding(), bond_terms(), 1)
         .await
     {
         panic!("the fixture provider proposes its bond: {error}");
@@ -429,7 +429,7 @@ async fn a_proposing_endpoint_declines_to_countersign_admissible_terms() {
     let root = tempfile::tempdir().expect("a temp dir");
     let mut proposer = endpoint(root.path(), Role::Provider, provider(), proposes()).await;
     if let Err(error) = proposer
-        .propose_bond(network(), bond_funding(), bond_terms())
+        .propose_bond(network(), bond_funding(), bond_terms(), 1)
         .await
     {
         panic!("the fixture provider proposes its bond: {error}");
@@ -930,6 +930,7 @@ fn revision_two_signed_by(
         network(),
         bond_funding(),
         terms.clone(),
+        1,
         hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(provider().sign(bond_hash))),
     ) {
         Ok(bundle) => bundle,
@@ -937,6 +938,7 @@ fn revision_two_signed_by(
     };
     let payment = WorkPaymentTerms {
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: bundle.bond_edge().unwrap(),
             bond_terms: terms,
         },

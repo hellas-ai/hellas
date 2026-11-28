@@ -97,21 +97,27 @@ pub struct WorkStakeBondTerms {
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub struct WorkSlashRoute {
     /// Negotiated client award, including the payout destination.
-    pub client_award: Payout,
+    pub client_award: Option<Payout>,
     /// Destination of the remaining distributable stake.
     pub remainder: Payout,
 }
 
 impl WorkSlashRoute {
-    /// Payouts in committed order. Zero allocations create no coins.
+    /// Stake plus unused reserve after paying for a Violation close.
+    #[must_use]
+    pub fn distributable(values: crate::EdgeValues, output_count: usize) -> Option<u64> {
+        values.close_value(crate::CloseKind::Violation.close_cost(output_count))
+    }
+
+    /// The client award, when present, precedes the remainder.
     #[must_use]
     pub fn outputs(&self) -> List<Payout, MAX_EDGE_OUTPUTS> {
         let mut outputs = [Payout::default(); MAX_EDGE_OUTPUTS];
         let mut count = 0;
         for (slot, payout) in outputs.iter_mut().zip(
-            [self.client_award, self.remainder]
+            self.client_award
                 .into_iter()
-                .filter(|p| p.value() != 0),
+                .chain(core::iter::once(self.remainder)),
         ) {
             *slot = payout;
             count += 1;
@@ -134,6 +140,8 @@ pub enum WorkPaymentStake {
         bond_edge: EdgeId,
         /// Canonical terms of that edge.
         bond_terms: WorkStakeBondTerms,
+        /// Blocks after the horizon during which evidence may be filed.
+        evidence_blocks: u64,
     },
     /// The parties accept work without provider stake.
     Unbonded {
@@ -164,13 +172,18 @@ pub struct WorkPaymentTerms {
 impl WorkPaymentTerms {
     /// First height at which a leased stake can be recovered.
     #[must_use]
-    pub const fn filing_cutoff(&self) -> Option<u64> {
+    pub fn filing_cutoff(&self) -> Option<BlockHeight> {
         match &self.stake {
-            WorkPaymentStake::Bonded { bond_terms, .. } => bond_terms
+            WorkPaymentStake::Bonded {
+                bond_terms,
+                evidence_blocks,
+                ..
+            } if *evidence_blocks > 0 => bond_terms
                 .timeout
                 .get()
-                .checked_add(self.timing.evidence_blocks),
-            WorkPaymentStake::Unbonded { .. } => None,
+                .checked_add(*evidence_blocks)
+                .map(BlockHeight::new),
+            _ => None,
         }
     }
 
@@ -181,6 +194,7 @@ impl WorkPaymentTerms {
             WorkPaymentStake::Bonded {
                 bond_edge,
                 bond_terms,
+                ..
             } => Some((*bond_edge, bond_terms)),
             WorkPaymentStake::Unbonded { .. } => None,
         }
@@ -209,11 +223,30 @@ impl WorkPaymentTerms {
     /// Signing domain shared by a channel's job authorizations and results.
     #[must_use]
     pub fn channel_id(&self, network: crate::NetworkId, edge: EdgeId) -> hellas_xet::XetHash {
+        self.channel_id_with_hash(network, edge, Terms::work_payment(self.clone()).hash())
+    }
+
+    pub(crate) fn channel_id_with_hash(
+        &self,
+        network: crate::NetworkId,
+        edge: EdgeId,
+        terms: TermsHash,
+    ) -> hellas_xet::XetHash {
+        const DOMAIN: &[u8] = b"hellas.work.channel.v3";
+        const {
+            assert!(
+                DOMAIN.len()
+                    + crate::NetworkId::MAX_ENCODED_SIZE
+                    + 4 * HASH_LENGTH
+                    + u8::MAX_ENCODED_SIZE
+                    <= hellas_xet::MIN_CHUNK_SIZE
+            );
+        }
         let mut hash = hellas_xet::SingleChunkHasher::new();
-        hash.update(b"hellas.work.channel.v3");
+        hash.update(DOMAIN);
         network.encode_to(&mut hash);
         hash.update(edge.as_bytes());
-        hash.update(Terms::work_payment(self.clone()).hash().as_bytes());
+        hash.update(terms.as_bytes());
         if let Some((bond_edge, terms)) = self.bond() {
             hash.update(&[1]);
             hash.update(bond_edge.as_bytes());
@@ -452,7 +485,8 @@ impl Encode for WorkStakeBondTerms {
         + BlockHeight::MAX_ENCODED_SIZE
         + <List<Payout, MAX_EDGE_OUTPUTS> as Encode>::MAX_ENCODED_SIZE
         + u64::MAX_ENCODED_SIZE
-        + 2 * Payout::MAX_ENCODED_SIZE;
+        + Option::<Payout>::MAX_ENCODED_SIZE
+        + Payout::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
         self.parties.encoded_size()
@@ -500,6 +534,7 @@ impl Encode for WorkPaymentTerms {
     const MAX_ENCODED_SIZE: usize = 1
         + EdgeId::MAX_ENCODED_SIZE
         + WORK_STAKE_BOND_WITNESS_MAX_SIZE
+        + u64::MAX_ENCODED_SIZE
         + HASH_LENGTH
         + crate::WorkPaymentTiming::MAX_ENCODED_SIZE
         + 2 * u64::MAX_ENCODED_SIZE;
@@ -507,7 +542,9 @@ impl Encode for WorkPaymentTerms {
     fn encoded_size(&self) -> usize {
         let stake_size = match &self.stake {
             WorkPaymentStake::Bonded { bond_terms, .. } => {
-                EdgeId::MAX_ENCODED_SIZE + work_stake_bond_witness_size(bond_terms)
+                EdgeId::MAX_ENCODED_SIZE
+                    + work_stake_bond_witness_size(bond_terms)
+                    + u64::MAX_ENCODED_SIZE
             }
             WorkPaymentStake::Unbonded { parties, horizon } => {
                 parties.encoded_size() + horizon.encoded_size()
@@ -525,10 +562,12 @@ impl Encode for WorkPaymentTerms {
             WorkPaymentStake::Bonded {
                 bond_edge,
                 bond_terms,
+                evidence_blocks,
             } => {
                 1u8.encode_to(writer);
                 bond_edge.encode_to(writer);
                 encode_work_stake_bond_witness(writer, bond_terms);
+                evidence_blocks.encode_to(writer);
             }
             WorkPaymentStake::Unbonded { parties, horizon } => {
                 0u8.encode_to(writer);
@@ -562,6 +601,7 @@ impl Decode for WorkPaymentTerms {
                 WorkPaymentStake::Bonded {
                     bond_edge,
                     bond_terms,
+                    evidence_blocks: decode_field(buf, &mut consumed)?,
                 }
             }
             tag => return Err(DecodeError::InvalidTag { tag }),
@@ -698,10 +738,7 @@ mod tests {
             timeout: BlockHeight::new(77),
             timeout_outputs: List::take(outputs, 1),
             slash_route: crate::WorkSlashRoute {
-                client_award: crate::Payout::new(
-                    crate::Key::from_bytes([0; crate::Key::LENGTH]),
-                    0,
-                ),
+                client_award: None,
                 remainder: crate::Payout::new(provider, 12),
             },
             max_job_price: 4,
@@ -715,12 +752,12 @@ mod tests {
                 dispatch_blocks: 1,
                 delivery_blocks: 1,
                 oracle_grace_blocks: 1,
-                evidence_blocks: 1,
-                response_window_ms: 120_000,
+                response_window_ms: crate::ResponseWindow::MIN,
             },
             stake: crate::WorkPaymentStake::Bonded {
                 bond_edge: EdgeId::from_bytes([5; EdgeId::LENGTH]),
                 bond_terms: sample_work_bond(),
+                evidence_blocks: 1,
             },
             private_policy_commitment: [6; HASH_LENGTH],
             start_validity_blocks: 8,
@@ -946,7 +983,8 @@ mod tests {
                 + BlockHeight::MAX_ENCODED_SIZE
                 + <List<Payout, MAX_EDGE_OUTPUTS> as Encode>::MAX_ENCODED_SIZE
                 + u64::MAX_ENCODED_SIZE
-                + 2 * Payout::MAX_ENCODED_SIZE,
+                + Option::<Payout>::MAX_ENCODED_SIZE
+                + Payout::MAX_ENCODED_SIZE,
             WorkStakeBondTerms::MAX_ENCODED_SIZE,
         );
         assert_eq!(
@@ -961,7 +999,7 @@ mod tests {
             panic!("bonded fixture")
         };
         bond_terms.slash_route = WorkSlashRoute {
-            client_award: Payout::delegated(maker, delegate, 1),
+            client_award: Some(Payout::delegated(maker, delegate, 1)),
             remainder: Payout::delegated(maker, delegate, 2),
         };
         bond_terms.parties = Parties::new(

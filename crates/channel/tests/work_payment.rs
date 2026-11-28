@@ -603,7 +603,7 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
         // pay by. No local call can ask for it.
         hellas_channel::test_support::channel::observe_service(
             provider,
-            deadlines().payment + 1,
+            deadlines().payment.get() + 1,
             hellas_kernel::PendingSlot::Absent,
         )
         .await;
@@ -789,7 +789,7 @@ async fn provider_payment_is_revalidated_after_finalized_expiry() {
     let mut paying = Box::pin(credit(&fixture.service, request));
     assert!(futures::poll!(&mut paying).is_pending());
 
-    let expired_at = deadlines().payment + 1;
+    let expired_at = deadlines().payment.get() + 1;
     observe_service(
         &fixture.service,
         expired_at,

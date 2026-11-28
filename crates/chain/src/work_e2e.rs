@@ -71,9 +71,9 @@ const TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTimin
     dispatch_blocks: 4,
     delivery_blocks: 2,
     oracle_grace_blocks: 6,
-    evidence_blocks: 1,
-    response_window_ms: hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS,
+    response_window_ms: hellas_kernel::ResponseWindow::MIN,
 };
+const EVIDENCE_BLOCKS: u64 = 1;
 const SALT: [u8; 32] = [0x5a; 32];
 const CREDIT_LIMIT: u64 = 40;
 /// Which node the provider reads and submits at.
@@ -438,6 +438,7 @@ async fn authorized_setup(
         TEST_NETWORK,
         funding,
         terms,
+        EVIDENCE_BLOCKS,
         PartyAuth::owner(owner.authorize(bond_hash)),
     )
     .expect("the provider owner authorizes the bond");
@@ -918,7 +919,8 @@ async fn return_the_stake(devnet: &mut WorkDevnet, service: &WorkService) -> Coi
     let allocations = devnet.allocations.clone();
     let cutoff = payment_terms(&allocations)
         .filing_cutoff()
-        .expect("bond filing cutoff");
+        .expect("bond filing cutoff")
+        .get();
     assert!(devnet.height() < cutoff);
     assert_eq!(
         provider_clock(devnet, service).await.bond_timeout,

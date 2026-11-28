@@ -666,6 +666,7 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             fixture.config.network(),
             funding.clone(),
             bond_terms,
+            1,
             PartyAuth::owner(Auth::native(provider.sign(hash))),
         )
         .unwrap();

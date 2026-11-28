@@ -49,7 +49,7 @@ async fn close_client(mut endpoint: impl hellas_channel::work::ClientChannel) {
     content.close().await;
 }
 const EXPORTER: [u8; 32] = [0x5e; 32];
-const LAST_RELEASE: u64 = deadlines().terminal - 2;
+const LAST_RELEASE: u64 = deadlines().terminal.get() - 2;
 fn ready_at(height: u64) -> ReadyChannel {
     ready_of(&descriptor(), height)
 }

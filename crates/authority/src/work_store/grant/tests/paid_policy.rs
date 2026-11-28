@@ -17,8 +17,7 @@ fn paid() -> PaidPolicy {
             dispatch_blocks: 4,
             delivery_blocks: 2,
             oracle_grace_blocks: 6,
-            evidence_blocks: 0,
-            response_window_ms: 600_000,
+            response_window_ms: hellas_kernel::ResponseWindow::new(600_000).unwrap(),
         },
         channel_policy: PaidChannelPolicyV1 {
             compute_credit_limit: 40,

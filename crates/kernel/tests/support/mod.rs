@@ -28,6 +28,70 @@ pub(crate) const NETWORK: NetworkId = match NetworkId::new("hellas-kernel-test")
     None => panic!("literal is a legal network id"),
 };
 
+pub(crate) const TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
+    admission_blocks: 1,
+    dispatch_blocks: 1,
+    delivery_blocks: 1,
+    oracle_grace_blocks: 1,
+    response_window_ms: hellas_kernel::ResponseWindow::MIN,
+};
+
+pub(crate) fn work_authorization(
+    channel_id: hellas_xet::XetHash,
+    proposal_nonce: u64,
+    height: BlockHeight,
+    price: u64,
+) -> hellas_kernel::WorkAuthorization {
+    use hellas_kernel::{WorkAnchor, WorkAuthorization, WorkContentRef, WorkRetention};
+    let digest = |byte| hellas_xet::XetHash::from_bytes([byte; 32]);
+    WorkAuthorization {
+        channel_id,
+        work_policy_digest: digest(1),
+        payment_policy_digest: digest(2),
+        input_content: WorkContentRef {
+            id: digest(3),
+            bytes: 1,
+        },
+        prepared_input_digest: digest(4),
+        proposal_nonce,
+        anchor: WorkAnchor {
+            height,
+            payload: PayloadHash::from_bytes([5; 32]),
+        },
+        request_commitment: digest(6),
+        environment_commitment: digest(7),
+        route_commitment: digest(8),
+        contract_commitment: digest(9),
+        max_transcript_bytes: 1,
+        price,
+        retention: WorkRetention::Ephemeral,
+    }
+}
+
+pub(crate) const fn work_result(
+    authorization: &hellas_kernel::WorkAuthorization,
+    work_id: hellas_xet::XetHash,
+    variant: u8,
+    outcome: hellas_kernel::WorkResultOutcome,
+) -> hellas_kernel::WorkResult {
+    use hellas_kernel::{WorkContentRef, WorkResult};
+    let content = hellas_xet::XetHash::from_bytes([variant; 32]);
+    WorkResult {
+        work_id,
+        terminal_transcript_commitment: content,
+        canonical_output_digest: content,
+        outcome,
+        transcript_content: WorkContentRef {
+            id: content,
+            bytes: 1,
+        },
+        request_commitment: authorization.request_commitment,
+        environment_commitment: authorization.environment_commitment,
+        route_commitment: authorization.route_commitment,
+        contract_commitment: authorization.contract_commitment,
+    }
+}
+
 /// Forgeable verifier used by every test in this crate. Accepts the
 /// deterministic shapes produced by [`Sig::placeholder`] in place of
 /// real cryptography. Production callers must wire verifiers backed by

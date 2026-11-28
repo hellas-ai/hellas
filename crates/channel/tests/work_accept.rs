@@ -833,7 +833,7 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     let changed = ready_with_descriptor(descriptor_with_policy(policy));
     let reopened = at_height(
         store(root.path(), Role::Client).await,
-        deadlines().acceptance + 1,
+        deadlines().acceptance.get() + 1,
     )
     .await;
     let mut endpoint = ClientEndpoint::new(changed, reopened, client()).unwrap();
@@ -1493,7 +1493,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
     // while the client still has only its own signature.
     let late = at_height(
         store(root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        deadlines().acceptance.get() + 1,
     )
     .await;
     let service = WorkService::close_only(CloseEndpoint::new(late, provider()).unwrap());
@@ -1643,7 +1643,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
     let provider_root = temp();
     let late = at_height(
         store(provider_root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        deadlines().acceptance.get() + 1,
     )
     .await;
     let service = WorkService::new(ProviderEndpoint::new(ready(), late, provider()).unwrap());
@@ -1773,7 +1773,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     let root = temp();
     let late = at_height(
         store(root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        deadlines().acceptance.get() + 1,
     )
     .await;
     let Ok(endpoint) = ProviderEndpoint::new(ready(), late, provider()) else {

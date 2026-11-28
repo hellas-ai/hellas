@@ -13,7 +13,8 @@ use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::{PrivateRecord, bound_result_digest, encode_transcript};
+use hellas_channel::model::grant::grant_result_digest;
+use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
 use hellas_channel::work::{BackendFault, PaidProgress, PaidResultStream, WorkBackend};
 use hellas_rpc::OutputEventEnvelope;
@@ -851,7 +852,7 @@ impl GrantService {
                     id,
                     if completion.as_ref().is_some_and(|(_, signed, _)| {
                         signed.result.outcome
-                            == hellas_channel::model::work::ResultOutcome::Finished
+                            == hellas_channel::model::work::WorkResultOutcome::Finished
                     }) {
                         GrantOutcome::Finished
                     } else {
@@ -927,7 +928,7 @@ impl GrantService {
                     .map_err(|_| CompletionError::ProviderUnavailable)?,
             )?,
         };
-        let result = hellas_channel::job::terminal_result(
+        let result = hellas_channel::job::grant_terminal_result(
             &context,
             id,
             &a.into(),
@@ -935,7 +936,7 @@ impl GrantService {
             input,
             &events,
         )?;
-        let signature = self.signer.sign_digest(bound_result_digest(
+        let signature = self.signer.sign_digest(grant_result_digest(
             context.network,
             context.channel,
             &result,

@@ -15,7 +15,7 @@ pub struct SignedWorkResult {
     pub signature: Sig,
 }
 
-/// Rule alleged to have been violated.
+/// Rule alleged to have been violated. Wire tag 2 is reserved for Catena evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(
     clippy::large_enum_variant,
@@ -26,8 +26,11 @@ pub enum WorkViolationKind {
     Equivocation(SignedWorkResult),
     /// The result contradicts the authorized execution envelope.
     TermsViolation,
-    /// Reserved until Catena evidence has a consensus verifier.
-    ReservedCatena,
+}
+
+impl WorkViolationKind {
+    /// Reserved discriminant for Catena evidence. Decoding this value fails.
+    pub const RESERVED_CATENA_TAG: u8 = 2;
 }
 
 /// Canonical records and signatures submitted against a leased bond.
@@ -46,42 +49,52 @@ pub struct WorkViolation {
 }
 
 impl WorkViolation {
-    /// Verifies signatures and the asserted violation against the covered channel.
-    #[must_use]
-    pub fn verifies<V: SigVerifier + ?Sized>(
+    /// Verifies both authorizations and the signed violation against the covered channel.
+    ///
+    /// # Errors
+    /// Returns the proof rejection reason for unauthenticated or non-violating evidence.
+    pub fn verify<V: SigVerifier + ?Sized>(
         &self,
         verifier: &V,
         network: NetworkId,
         channel: XetHash,
         parties: Parties,
-    ) -> bool {
+    ) -> Result<(), crate::InvalidProofReason> {
+        use crate::InvalidProofReason::{BadSignature, InvalidViolation};
         let work_id = self.authorization.work_id(network, channel);
         let authorized = PayloadHash::from_bytes(work_id.into_bytes());
-        let signed = |record: &SignedWorkResult| {
-            record.result.work_id == work_id
-                && verifier.verify_sig(
-                    record.signature,
-                    parties.taker().signer(),
-                    PayloadHash::from_bytes(record.result.digest(network, channel).into_bytes()),
-                )
-        };
-        self.authorization.channel_id == channel
-            && match &self.kind {
-                WorkViolationKind::Equivocation(second) => {
-                    self.first.result != second.result && signed(second)
-                }
-                WorkViolationKind::TermsViolation => {
-                    self.first.result.violates(&self.authorization)
-                }
-                WorkViolationKind::ReservedCatena => false,
+        if self.authorization.channel_id != channel {
+            return Err(InvalidViolation);
+        }
+        let verify_result = |record: &SignedWorkResult| {
+            if record.result.work_id != work_id {
+                return Err(InvalidViolation);
             }
-            && signed(&self.first)
-            && verifier.verify_sig(self.client_signature, parties.maker().signer(), authorized)
-            && verifier.verify_sig(
+            let digest =
+                PayloadHash::from_bytes(record.result.digest(network, channel).into_bytes());
+            verifier
+                .verify_sig(record.signature, parties.taker().signer(), digest)
+                .then_some(())
+                .ok_or(BadSignature)
+        };
+        if !verifier.verify_sig(self.client_signature, parties.maker().signer(), authorized)
+            || !verifier.verify_sig(
                 self.provider_signature,
                 parties.taker().signer(),
                 authorized,
             )
+        {
+            return Err(BadSignature);
+        }
+        verify_result(&self.first)?;
+        let established = match &self.kind {
+            WorkViolationKind::Equivocation(second) => {
+                verify_result(second)?;
+                self.first.result != second.result
+            }
+            WorkViolationKind::TermsViolation => self.first.result.violates(&self.authorization),
+        };
+        established.then_some(()).ok_or(InvalidViolation)
     }
 }
 
@@ -117,7 +130,7 @@ impl Encode for WorkViolation {
             + SignedWorkResult::MAX_ENCODED_SIZE
             + match self.kind {
                 WorkViolationKind::Equivocation(_) => SignedWorkResult::MAX_ENCODED_SIZE,
-                WorkViolationKind::TermsViolation | WorkViolationKind::ReservedCatena => 0,
+                WorkViolationKind::TermsViolation => 0,
             }
     }
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
@@ -131,7 +144,6 @@ impl Encode for WorkViolation {
                 second.encode_to(writer);
             }
             WorkViolationKind::TermsViolation => 1u8.encode_to(writer),
-            WorkViolationKind::ReservedCatena => 2u8.encode_to(writer),
         }
     }
 }
@@ -146,7 +158,6 @@ impl Decode for WorkViolation {
         let kind = match decode_field(buf, &mut offset)? {
             0 => WorkViolationKind::Equivocation(decode_field(buf, &mut offset)?),
             1 => WorkViolationKind::TermsViolation,
-            2 => WorkViolationKind::ReservedCatena,
             tag => return Err(DecodeError::InvalidTag { tag }),
         };
         Ok((

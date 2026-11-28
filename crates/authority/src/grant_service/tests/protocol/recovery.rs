@@ -64,7 +64,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                 .unwrap()
                 .sign(&input.request, &key, 1024)
                 .unwrap();
-            let result = hellas_channel::job::terminal_result(
+            let result = hellas_channel::job::grant_terminal_result(
                 &WorkContext {
                     network: network(),
                     channel: a.channel_id.0,
@@ -84,7 +84,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
             .unwrap();
             signed = Some(SignedResult {
                 signature: key
-                    .sign_digest(bound_result_digest(network(), a.channel_id.0, &result))
+                    .sign_digest(grant_result_digest(network(), a.channel_id.0, &result))
                     .unwrap(),
                 result,
             });

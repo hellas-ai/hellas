@@ -160,15 +160,9 @@ mod tests {
     use super::*;
     fn payment_terms() -> kernel::Terms {
         kernel::Terms::work_payment(kernel::WorkPaymentTerms {
-            timing: hellas_kernel::WorkPaymentTiming {
-                admission_blocks: 1,
-                dispatch_blocks: 1,
-                delivery_blocks: 1,
-                oracle_grace_blocks: 1,
-                evidence_blocks: 1,
-                response_window_ms: 120_000,
-            },
+            timing: hellas_channel::test_support::channel::TEST_MIN_TIMING,
             stake: hellas_kernel::WorkPaymentStake::Bonded {
+                evidence_blocks: 1,
                 bond_edge: kernel::EdgeId::from_bytes([3; 32]),
                 bond_terms: kernel::WorkStakeBondTerms {
                     parties: kernel::Parties::new(
@@ -181,10 +175,7 @@ mod tests {
                         0,
                     ),
                     slash_route: hellas_kernel::WorkSlashRoute {
-                        client_award: hellas_kernel::Payout::new(
-                            hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                            0,
-                        ),
+                        client_award: None,
                         remainder: hellas_kernel::Payout::new(
                             hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
                             0,
@@ -226,7 +217,7 @@ mod tests {
             parties: terms.parties(),
             horizon: terms.admission_horizon(),
         };
-        unbonded.timing.evidence_blocks = 0;
+
         let Some(TermsKind::WorkPayment(unbonded)) =
             public_terms(&kernel::Terms::work_payment(unbonded))
                 .unwrap()
@@ -667,7 +658,7 @@ fn bond_terms(bond: &kernel::WorkStakeBondTerms) -> WorkStakeBondTerms {
         timeout: bond.timeout.get(),
         timeout_payouts: payouts(bond.timeout_outputs.as_slice()),
         max_job_price: bond.max_job_price,
-        client_award: Some(payout(bond.slash_route.client_award)),
+        client_award: bond.slash_route.client_award.map(payout),
         remainder: Some(payout(bond.slash_route.remainder)),
     }
 }
@@ -690,18 +681,25 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
         }
         TermsProfile::WorkStakeBond(bond) => TermsKind::WorkStakeBond(bond_terms(bond)),
         TermsProfile::WorkPayment(payment) => TermsKind::WorkPayment(Box::new(WorkPaymentTerms {
-            bond: payment.bond().map(|(edge, bond)| PaymentBond {
-                edge_id: hex::encode(edge.as_bytes()),
-                canonical_terms: encode_kernel(&kernel::Terms::work_stake_bond(bond.clone())),
-                terms: Some(bond_terms(bond)),
-                terms_hash: hex::encode(bond.hash().as_bytes()),
-                evidence_blocks: payment.timing.evidence_blocks,
-            }),
+            bond: match &payment.stake {
+                kernel::WorkPaymentStake::Bonded {
+                    bond_edge,
+                    bond_terms: bond,
+                    evidence_blocks,
+                } => Some(PaymentBond {
+                    edge_id: hex::encode(bond_edge.as_bytes()),
+                    canonical_terms: encode_kernel(&kernel::Terms::work_stake_bond(bond.clone())),
+                    terms: Some(bond_terms(bond)),
+                    terms_hash: hex::encode(bond.hash().as_bytes()),
+                    evidence_blocks: *evidence_blocks,
+                }),
+                kernel::WorkPaymentStake::Unbonded { .. } => None,
+            },
             admission_blocks: payment.timing.admission_blocks,
             dispatch_blocks: payment.timing.dispatch_blocks,
             delivery_blocks: payment.timing.delivery_blocks,
             oracle_grace_blocks: payment.timing.oracle_grace_blocks,
-            response_window_ms: payment.timing.response_window_ms,
+            response_window_ms: payment.timing.response_window_ms.get(),
             maker: payment.parties().maker().owner().as_bytes().to_vec(),
             taker: payment.parties().taker().owner().as_bytes().to_vec(),
             admission_horizon: payment.admission_horizon().get(),
@@ -808,7 +806,8 @@ pub(crate) fn lease_projection(
                 TermsProfile::WorkPayment(payment) => {
                     lease.payment_edge() == payment_edge
                         && payment.bond().is_some_and(|(edge, _)| edge == bond_edge)
-                        && payment.filing_cutoff() == Some(lease.filing_cutoff())
+                        && payment.filing_cutoff().map(kernel::BlockHeight::get)
+                            == Some(lease.filing_cutoff())
                         && lease.payment_terms_hash() == payment_terms.hash()
                         && lease.private_policy_commitment() == payment.private_policy_commitment
                         && lease.admission_horizon() == payment.admission_horizon().get()

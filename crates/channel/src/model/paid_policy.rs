@@ -1,7 +1,9 @@
 //! Owner-approved terms for automatic paid-channel offers.
 use super::{setup::ProviderChannelPolicy, work::*};
 use hellas_auth::authority::Revision;
-use hellas_kernel::{EdgeValues, Fees, NetworkId, WorkPaymentTiming, work_payment_settlement};
+use hellas_kernel::{
+    EdgeValues, Fees, NetworkId, ResponseWindow, WorkPaymentTiming, work_payment_settlement,
+};
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 use serde::{Deserialize, Serialize};
 
@@ -50,16 +52,13 @@ impl PaidPolicy {
     pub fn check(&self) -> Result<(), PaidWorkError> {
         self.invocation_policy.validate()?;
         self.payment_policy.check()?;
-        let timing = self.timing;
-        if !(WorkPaymentTiming::MIN_WINDOW_MS..=WorkPaymentTiming::MAX_WINDOW_MS)
-            .contains(&timing.response_window_ms)
-            || timing.evidence_blocks != 0
-            || timing
-                .deadlines(
-                    hellas_kernel::BlockHeight::new(0),
-                    hellas_kernel::BlockHeight::new(self.offers.channel_lifetime_blocks),
-                )
-                .is_none()
+        if self
+            .timing
+            .deadlines(
+                hellas_kernel::BlockHeight::new(0),
+                hellas_kernel::BlockHeight::new(self.offers.channel_lifetime_blocks),
+            )
+            .is_none()
         {
             return Err(PaidWorkError::Mismatch {
                 field: "payment timing",
@@ -119,13 +118,35 @@ pub(crate) mod timing {
         dispatch_blocks: u64,
         delivery_blocks: u64,
         oracle_grace_blocks: u64,
-        evidence_blocks: u64,
-        #[serde(default = "default_response_window")]
-        response_window_ms: u64,
+        #[serde(default = "default_response_window", with = "response_window")]
+        response_window_ms: ResponseWindow,
     }
 
-    const fn default_response_window() -> u64 {
-        600_000
+    const fn default_response_window() -> ResponseWindow {
+        const WINDOW: ResponseWindow = match ResponseWindow::new(600_000) {
+            Some(window) => window,
+            None => panic!("invalid default response window"),
+        };
+        WINDOW
+    }
+
+    mod response_window {
+        use super::*;
+
+        pub fn serialize<S: serde::Serializer>(
+            window: &ResponseWindow,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_u64(window.get())
+        }
+
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<ResponseWindow, D::Error> {
+            let ms = u64::deserialize(deserializer)?;
+            ResponseWindow::new(ms)
+                .ok_or_else(|| serde::de::Error::custom("response window outside consensus bounds"))
+        }
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(

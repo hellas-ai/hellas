@@ -5,13 +5,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hellas_kernel::{
-    ApplyOutcome, Authority, BlockHash, BlockHeight, Coin, CoinId, Context, EarnedCertificate,
-    Edge, EdgeId, EventKind, Fees, Funding, Genesis, Key, LeaseSlots, List, MAX_EDGE_OUTPUTS, Move,
-    Parties, Party, PartyAuth, PartyKeys, PaymentCloseResponse, PaymentCloseStart, Payout,
-    PendingPaymentClose, PendingSlot, Proof, RegistryChunk, RegistryChunkId, StartId,
+    ApplyError, ApplyOutcome, Authority, BlockHash, BlockHeight, CoinId, Context,
+    EarnedCertificate, EdgeId, EventKind, Fees, Funding, Genesis, Key, LeaseSlots, List,
+    MAX_EDGE_OUTPUTS, Move, Parties, Party, PartyAuth, PartyKeys, PaymentCloseResponse,
+    PaymentCloseStart, Payout, PendingPaymentClose, PendingSlot, Proof, RegistryChunkId, StartId,
     State as KernelState, Terms, Tx, WorkPaymentStake, WorkPaymentTerms, WorkPaymentTiming,
     WorkStakeBondTerms, bond_lease_slots, freeze_digest, no_earned_digest, parse_bond_lease,
     parse_pending_close, pending_payment_close_slot, response_digest, start_digest, start_id,
+};
+use hellas_kernel::{
+    BufferWriter, Decode, DecodeError, Encode, InvalidMoveReason, InvalidOpenReason,
+    InvalidProofReason, ResponseWindow,
 };
 use itf::de::{As, Integer, Same};
 use serde::Deserialize;
@@ -138,12 +142,14 @@ struct SignedResult {
 struct Witness {
     #[serde(with = "As::<Integer>")]
     channel: u8,
+    #[serde(rename = "workId", with = "As::<Integer>")]
+    work_id: u64,
     kind: ProofKind,
     first: SignedResult,
     second: SignedResult,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Route {
     #[serde(with = "As::<Integer>")]
@@ -196,7 +202,6 @@ impl ModelTerms {
             dispatch_blocks: self.margins.dispatch,
             delivery_blocks: self.margins.delivery,
             oracle_grace_blocks: self.margins.oracle_grace,
-            evidence_blocks: self.evidence_margin,
             response_window_ms: window_ms(self.window),
         }
     }
@@ -274,6 +279,7 @@ impl Payment {
 #[serde(rename_all = "camelCase")]
 struct Bond {
     life: BondLife,
+    route: Route,
     #[serde(with = "As::<Integer>")]
     lease: u8,
     #[serde(with = "As::<Integer>")]
@@ -292,6 +298,28 @@ struct Bond {
     remainder_owner: Sink,
     #[serde(with = "As::<Integer>")]
     fees: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Rejection {
+    MissingEdge,
+    OutputExists,
+    Open(InvalidOpenReason),
+    Move(InvalidMoveReason),
+    Proof(InvalidProofReason),
+}
+
+impl Rejection {
+    const fn from_error(error: &ApplyError) -> Option<Self> {
+        match error {
+            ApplyError::MissingEdge { .. } => Some(Self::MissingEdge),
+            ApplyError::OutputExists { .. } => Some(Self::OutputExists),
+            ApplyError::InvalidOpen { reason, .. } => Some(Self::Open(*reason)),
+            ApplyError::InvalidMove { reason, .. } => Some(Self::Move(*reason)),
+            ApplyError::InvalidProof { reason, .. } => Some(Self::Proof(*reason)),
+            _ => None,
+        }
+    }
 }
 
 impl Bond {
@@ -459,25 +487,21 @@ impl itf::Runner for Runner {
     }
 }
 
-const fn window_ms(window: u64) -> u64 {
+const fn window_ms(window: u64) -> ResponseWindow {
     // A model tick of 2 reaches a two-unit window exactly and is one
     // millisecond before a three-unit window.
-    120_000 + (window - 2)
+    ResponseWindow::new(120_000 + (window - 2)).expect("bounded model response window")
 }
 
-fn time_ms(time: u64) -> u64 {
-    match time {
-        0 => 0,
-        2 => 120_000,
-        _ => panic!("unmapped model timestamp {time}"),
-    }
+const fn time_ms(time: u64) -> u64 {
+    time * 60_000
 }
 
 fn signature(signer: Key, digest: hellas_kernel::PayloadHash) -> PartyAuth {
     witness(PartyKeys::sole(signer), Authority::Owner, digest)
 }
 
-fn context(model: &Model, fees: Fees) -> Context {
+const fn context(model: &Model, fees: Fees) -> Context {
     Context::with_fees(
         NETWORK,
         BlockHeight::new(model.height),
@@ -513,20 +537,6 @@ fn close_event(edge: EdgeId, outputs: &List<Payout, MAX_EDGE_OUTPUTS>) -> EventK
     }
 }
 
-type Snapshot = (
-    BTreeMap<CoinId, Coin>,
-    BTreeMap<EdgeId, Edge>,
-    BTreeMap<RegistryChunkId, RegistryChunk>,
-);
-
-fn snapshot(store: &MapStore) -> Snapshot {
-    (
-        store.coins().collect(),
-        store.edges().collect(),
-        store.registry_chunks().collect(),
-    )
-}
-
 fn exact<T: std::fmt::Debug + PartialEq + ?Sized>(
     actual: &T,
     expected: &T,
@@ -551,7 +561,7 @@ fn bond_open(route: Route, horizon: u64) -> (BoundEdge, Tx, EventKind) {
         timeout_outputs: recovery_payouts(),
         max_job_price: STAKE - UNIT,
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: *slash_outputs.iter().next().expect("award"),
+            client_award: slash_outputs.iter().next().copied(),
             remainder: *slash_outputs.iter().nth(1).expect("remainder"),
         },
     });
@@ -585,6 +595,7 @@ impl Replay {
             WorkPaymentStake::Bonded {
                 bond_edge: bond.id,
                 bond_terms: terms.clone(),
+                evidence_blocks: model.evidence_margin,
             }
         } else {
             WorkPaymentStake::Unbonded {
@@ -889,16 +900,21 @@ impl Replay {
         event: Option<&EventKind>,
         slots: &[(RegistryChunkId, bool)],
     ) -> Result<(), String> {
-        let before = (!trace.accepted).then(|| snapshot(self.kernel.store()));
+        let before = (!trace.accepted).then(|| self.kernel.store().clone());
         let result = self
             .kernel
             .apply(context(&trace.s, fees), &FAKE_VERIFIER, tx);
         if let Some(before) = before {
-            if result.is_ok() {
-                return Err(format!("kernel accepted rejected {:?}", trace.last_input));
-            }
+            let error = result
+                .err()
+                .ok_or_else(|| format!("kernel accepted rejected {:?}", trace.last_input))?;
+            exact(
+                &Rejection::from_error(&error),
+                &Some(self.expected_rejection(trace)),
+                &format!("rejection for {:?}: {error:?}", trace.last_input),
+            )?;
             return exact(
-                &snapshot(self.kernel.store()),
+                &self.kernel.store().clone(),
                 &before,
                 "rejected step snapshot",
             );
@@ -906,6 +922,66 @@ impl Replay {
         let outcome =
             result.map_err(|error| format!("kernel rejected {:?}: {error:?}", trace.last_input))?;
         self.check_outcome(&outcome, event, slots)
+    }
+
+    fn expected_rejection(&self, trace: &State) -> Rejection {
+        use InvalidMoveReason as M;
+        use InvalidOpenReason as O;
+        use InvalidProofReason as P;
+        use Rejection::{MissingEdge, Move, Open, OutputExists, Proof};
+
+        let bond = &self.model.bond;
+        match trace.last_input {
+            Input::OpenPayment { terms, .. } if terms.bonded && bond.life != BondLife::BondLive => {
+                MissingEdge
+            }
+            Input::OpenPayment { terms, .. } if terms.bonded && bond.lease != 0 => {
+                Open(O::WorkBondAlreadyLeased)
+            }
+            Input::OpenPayment { .. } => Open(O::WorkTimingOutOfRange),
+            Input::Start { .. } => Move(M::ClosePending),
+            Input::Respond {
+                id,
+                role,
+                start_id,
+                amount,
+            } => {
+                let contest = self.model.payments[&id].contest;
+                Move(match () {
+                    () if start_id != contest.start_id => M::StartIdMismatch,
+                    () if role == Role::Client => M::ResponderNotBeneficiary,
+                    () if contest.responses != 0 => M::AlreadyResponded,
+                    () if trace.s.time >= contest.deadline => M::ResponseWindowClosed,
+                    () if amount <= contest.scalar => M::CertificateNotIncreasing,
+                    () => M::BadSignature,
+                })
+            }
+            Input::Freeze { id, earned, .. } => {
+                if earned < self.model.payments[&id].contest.scalar {
+                    Proof(P::FreezeBelowSettled)
+                } else {
+                    Proof(P::BadSignature)
+                }
+            }
+            Input::Adjudicate { id, .. } => {
+                let contest = self.model.payments[&id].contest;
+                if contest.responses == 0 && trace.s.time < contest.deadline {
+                    Proof(P::ResponseWindowOpen)
+                } else {
+                    Proof(P::ContestMismatch)
+                }
+            }
+            Input::Violate { .. } if bond.life == BondLife::Slashed => OutputExists,
+            Input::Recover if bond.life == BondLife::Recovered => OutputExists,
+            Input::Violate { .. } | Input::Recover if bond.life != BondLife::BondLive => {
+                MissingEdge
+            }
+            Input::Violate { .. } if trace.s.height >= bond.cutoff => Proof(P::ProofExpired),
+            Input::Violate { route, .. } if route != bond.route => Proof(P::PayoutMismatch),
+            Input::Violate { .. } => Proof(P::InvalidViolation),
+            Input::Recover => Proof(P::TimeoutNotReached),
+            input => panic!("no transaction rejection for {input:?}"),
+        }
     }
 
     fn check_outcome(
@@ -947,29 +1023,12 @@ impl Replay {
 
     fn authorization(&self, id: u8, nonce: u64) -> hellas_kernel::WorkAuthorization {
         let (edge, terms) = self.work_terms(id);
-        let digest = |value| hellas_xet::XetHash::from_bytes([value; 32]);
-        hellas_kernel::WorkAuthorization {
-            channel_id: terms.channel_id(NETWORK, edge.id),
-            work_policy_digest: digest(1),
-            payment_policy_digest: digest(2),
-            input_content: hellas_kernel::WorkContentRef {
-                id: digest(3),
-                bytes: 1,
-            },
-            prepared_input_digest: digest(4),
-            proposal_nonce: nonce,
-            anchor: hellas_kernel::WorkAnchor {
-                height: BlockHeight::new(self.jobs[&(id, nonce)].anchor),
-                payload: hellas_kernel::PayloadHash::from_bytes([5; 32]),
-            },
-            request_commitment: digest(6),
-            environment_commitment: digest(7),
-            route_commitment: digest(8),
-            contract_commitment: digest(9),
-            max_transcript_bytes: 1,
-            price: UNIT,
-            retention: hellas_kernel::WorkRetention::Ephemeral,
-        }
+        crate::support::work_authorization(
+            terms.channel_id(NETWORK, edge.id),
+            nonce,
+            BlockHeight::new(self.jobs[&(id, nonce)].anchor),
+            UNIT,
+        )
     }
 
     fn signed_result(&self, result: SignedResult) -> hellas_kernel::SignedWorkResult {
@@ -978,31 +1037,24 @@ impl Replay {
                 .contains(&(result.channel, result.work_id, result.body))
         );
         let auth = self.authorization(result.channel, result.work_id);
-        let digest = |byte| hellas_xet::XetHash::from_bytes([byte; 32]);
         let variant = match result.body {
             ResultTag::Finished => 10,
             ResultTag::OtherFinish => 11,
             ResultTag::Failed => 12,
             ResultTag::Nonconforming => 13,
         };
-        let record = hellas_kernel::WorkResult {
-            work_id: auth.work_id(NETWORK, auth.channel_id),
-            terminal_transcript_commitment: digest(variant),
-            canonical_output_digest: digest(variant),
-            outcome: if result.body == ResultTag::Failed {
-                hellas_kernel::WorkResultOutcome::Failed
-            } else {
-                hellas_kernel::WorkResultOutcome::Finished
-            },
-            transcript_content: hellas_kernel::WorkContentRef {
-                id: digest(variant),
-                bytes: 1 + u64::from(result.body == ResultTag::Nonconforming),
-            },
-            request_commitment: auth.request_commitment,
-            environment_commitment: auth.environment_commitment,
-            route_commitment: auth.route_commitment,
-            contract_commitment: auth.contract_commitment,
+        let outcome = if result.body == ResultTag::Failed {
+            hellas_kernel::WorkResultOutcome::Failed
+        } else {
+            hellas_kernel::WorkResultOutcome::Finished
         };
+        let mut record = crate::support::work_result(
+            &auth,
+            auth.work_id(NETWORK, auth.channel_id),
+            variant,
+            outcome,
+        );
+        record.transcript_content.bytes += u64::from(result.body == ResultTag::Nonconforming);
         let hash = hellas_kernel::PayloadHash::from_bytes(
             record.digest(NETWORK, auth.channel_id).into_bytes(),
         );
@@ -1015,7 +1067,7 @@ impl Replay {
     fn violate(&mut self, trace: &State, witness: Witness, route: Route) -> Result<(), String> {
         use hellas_kernel::{PayloadHash, Sig, WorkViolation, WorkViolationKind};
 
-        let authorization = self.authorization(witness.first.channel, witness.first.work_id);
+        let authorization = self.authorization(witness.channel, witness.work_id);
         let work_id = PayloadHash::from_bytes(
             authorization
                 .work_id(NETWORK, authorization.channel_id)
@@ -1030,8 +1082,9 @@ impl Replay {
                 ProofKind::Equivocation => {
                     WorkViolationKind::Equivocation(self.signed_result(witness.second))
                 }
-                ProofKind::TermsViolation => WorkViolationKind::TermsViolation,
-                ProofKind::ReservedCatena => WorkViolationKind::ReservedCatena,
+                ProofKind::TermsViolation | ProofKind::ReservedCatena => {
+                    WorkViolationKind::TermsViolation
+                }
             },
         };
         let (_, payment_terms) = self.work_terms(witness.channel);
@@ -1039,6 +1092,20 @@ impl Replay {
             payment_terms: payment_terms.clone(),
             evidence,
         };
+        if matches!(witness.kind, ProofKind::ReservedCatena) {
+            assert!(!trace.accepted, "the model reserves the Catena proof tag");
+            let mut bytes = vec![0; proof.encoded_size()];
+            proof.encode_to(&mut BufferWriter::new(&mut bytes));
+            *bytes.last_mut().expect("terms-violation proof kind") =
+                WorkViolationKind::RESERVED_CATENA_TAG;
+            return exact(
+                &Proof::decode_exact(&bytes),
+                &Err(DecodeError::InvalidTag {
+                    tag: WorkViolationKind::RESERVED_CATENA_TAG,
+                }),
+                "reserved Catena proof decoding",
+            );
+        }
         let bond = self
             .bond
             .as_ref()
@@ -1173,27 +1240,24 @@ impl Replay {
         };
         let id = expected.bond.lease;
         let payment = &self.payments[&id];
-        exact(&lease.bond_edge(), &edge.id, "lease bond edge")?;
-        exact(&lease.payment_edge(), &payment.id, "lease payment edge")?;
         exact(
-            &lease.payment_terms_hash(),
-            &payment.terms.hash(),
-            "lease payment terms",
-        )?;
-        exact(
-            &lease.private_policy_commitment(),
-            &[id; 32],
-            "lease policy commitment",
-        )?;
-        exact(
-            &lease.admission_horizon(),
-            &expected.bond.horizon,
-            "lease admission horizon",
-        )?;
-        exact(
-            &lease.filing_cutoff(),
-            &expected.bond.cutoff,
-            "lease filing cutoff",
+            &(
+                lease.bond_edge(),
+                lease.payment_edge(),
+                lease.payment_terms_hash(),
+                lease.private_policy_commitment(),
+                lease.admission_horizon(),
+                lease.filing_cutoff(),
+            ),
+            &(
+                edge.id,
+                payment.id,
+                payment.terms.hash(),
+                [id; 32],
+                expected.bond.horizon,
+                expected.bond.cutoff,
+            ),
+            "bond lease (bond, payment, terms hash, policy, horizon, cutoff)",
         )
     }
 
@@ -1210,47 +1274,32 @@ impl Replay {
             contest.opener == Role::Client,
             contest.opener == Role::Provider || contest.responses != 0,
         ];
-        exact(&record.payment_edge(), &edge.id, "contest payment edge")?;
         exact(
-            &record.opener_role(),
-            &contest.opener.party(),
-            "contest opener",
-        )?;
-        exact(
-            &record.start_id(),
-            &self.starts[&contest.start_id],
-            "contest start id",
-        )?;
-        exact(
-            &record.response_deadline_ms(),
-            &(start_time + window_ms(window)),
-            "contest deadline",
-        )?;
-        exact(
-            &record.start_cumulative(),
-            &(contest.claim * UNIT),
-            "contest opening scalar",
-        )?;
-        exact(
-            &record.final_cumulative(),
-            &(contest.scalar * UNIT),
-            "contest current scalar",
-        )?;
-        exact(
-            &record.responded(),
-            &(contest.responses != 0),
-            "contest response accepted",
-        )?;
-        exact(
-            &record.penalty_due(),
-            &contest.omission_proved,
-            "contest penalty proved",
-        )?;
-        exact(&record.penalty_amount(), &OMISSION, "contest omission bond")?;
-        exact(
-            &record.owner_signed(),
-            &owner_signed,
-            "contest owner signatures",
+            &(
+                record.payment_edge(),
+                record.opener_role(),
+                record.start_id(),
+                record.response_deadline_ms(),
+                record.start_cumulative(),
+                record.final_cumulative(),
+                record.responded(),
+                record.penalty_due(),
+                record.penalty_amount(),
+                record.owner_signed(),
+            ),
+            &(
+                edge.id,
+                contest.opener.party(),
+                self.starts[&contest.start_id],
+                start_time + window_ms(window).get(),
+                contest.claim * UNIT,
+                contest.scalar * UNIT,
+                contest.responses != 0,
+                contest.omission_proved,
+                OMISSION,
+                owner_signed,
+            ),
+            "contest (edge, opener, start id, deadline, opening and current scalars, response, penalty proof and amount, owner signatures)",
         )
     }
 }

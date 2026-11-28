@@ -63,6 +63,7 @@ pub enum OfferedViolation {
 #[serde(deny_unknown_fields)]
 pub struct OfferedStake {
     pub amount: u64,
+    pub evidence_blocks: u64,
     pub proof_kinds: [OfferedViolation; 2],
 }
 
@@ -71,16 +72,21 @@ impl OfferedStake {
         proposal: &WorkChannelSetupBundleV3,
     ) -> Result<Option<Self>, PaidOfferError> {
         proposal
-            .bond_terms()
-            .map(|bond| {
-                let amount = bond
-                    .slash_route
+            .bond_parameters()
+            .map(|(bond, evidence_blocks)| {
+                let route = &bond.slash_route;
+                let remainder = route.remainder.value();
+                if remainder == 0 || route.client_award.is_some_and(|award| award.value() == 0) {
+                    return Err(PaidOfferError::Malformed);
+                }
+                let amount = route
                     .client_award
-                    .value()
-                    .checked_add(bond.slash_route.remainder.value())
+                    .map_or(0, hellas_kernel::Payout::value)
+                    .checked_add(remainder)
                     .ok_or(PaidOfferError::Malformed)?;
                 Ok(Self {
                     amount,
+                    evidence_blocks,
                     proof_kinds: [
                         OfferedViolation::Equivocation,
                         OfferedViolation::TermsViolation,
@@ -146,7 +152,6 @@ impl PaidOffer {
                 .proposal
                 .bond_terms()
                 .is_some_and(|terms| self.policy.payment_policy.fixed_price > terms.max_job_price)
-            || self.proposal.bond_terms().is_some() != (self.policy.timing.evidence_blocks > 0)
         {
             return Err(PaidOfferError::Malformed);
         }

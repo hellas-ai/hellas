@@ -279,7 +279,7 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
             "expired" => {
                 fixture::observe_service(
                     &service,
-                    fixture::deadlines().acceptance + 1,
+                    fixture::deadlines().acceptance.get() + 1,
                     hellas_kernel::PendingSlot::Absent,
                 )
                 .await

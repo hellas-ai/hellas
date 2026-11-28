@@ -96,10 +96,7 @@ fn response_fixture_inputs(contest_count: usize) -> ResponseFixtureInputs {
             timeout: BlockHeight::new(HORIZON),
             timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
             slash_route: hellas_kernel::WorkSlashRoute {
-                client_award: hellas_kernel::Payout::new(
-                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                    0,
-                ),
+                client_award: None,
                 remainder: hellas_kernel::Payout::new(provider_key, STAKE),
             },
             max_job_price: 4,
@@ -125,15 +122,9 @@ fn response_fixture_inputs(contest_count: usize) -> ResponseFixtureInputs {
         );
 
         let terms = Terms::work_payment(WorkPaymentTerms {
-            timing: hellas_kernel::WorkPaymentTiming {
-                admission_blocks: 1,
-                dispatch_blocks: 1,
-                delivery_blocks: 1,
-                oracle_grace_blocks: 1,
-                evidence_blocks: 1,
-                response_window_ms: 120_000,
-            },
+            timing: hellas_channel::test_support::channel::TEST_MIN_TIMING,
             stake: hellas_kernel::WorkPaymentStake::Bonded {
+                evidence_blocks: 1,
                 bond_edge,
                 bond_terms: bond,
             },
@@ -356,7 +347,7 @@ fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
         chain::{SubmitTxOutcome as ProtoOutcome, SubmitWorkResponseRequest},
         services::light_client::LightClientHandler,
     };
-    let deadline = 2_000 + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS;
+    let deadline = 2_000 + hellas_kernel::ResponseWindow::MIN.get();
     for (stamp, admitted) in [(deadline - 1, true), (deadline, false)] {
         run_qmdb(move |runtime| async move {
             let fixture = response_fixture_at(runtime, "response_block_time", 1, Some(stamp)).await;
@@ -792,10 +783,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         timeout: BlockHeight::new(HORIZON),
         timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(provider_key, STAKE),
         },
         max_job_price: 4,
@@ -821,15 +809,9 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
     );
 
     let payment_terms = KernelTerms::work_payment(WorkPaymentTerms {
-        timing: hellas_kernel::WorkPaymentTiming {
-            admission_blocks: 1,
-            dispatch_blocks: 1,
-            delivery_blocks: 1,
-            oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
-        },
+        timing: hellas_channel::test_support::channel::TEST_MIN_TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge,
             bond_terms: bond,
         },

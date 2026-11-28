@@ -220,13 +220,20 @@ pub fn bond_terms() -> WorkStakeBondTerms {
     )
 }
 
+pub const TEST_MIN_TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
+    admission_blocks: 1,
+    dispatch_blocks: 1,
+    delivery_blocks: 1,
+    oracle_grace_blocks: 1,
+    response_window_ms: hellas_kernel::ResponseWindow::MIN,
+};
+
 pub const TEST_TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
     admission_blocks: 40,
     dispatch_blocks: 48,
     delivery_blocks: 2,
     oracle_grace_blocks: 100,
-    evidence_blocks: 1,
-    response_window_ms: 120_000,
+    response_window_ms: hellas_kernel::ResponseWindow::MIN,
 };
 
 pub fn payment_terms() -> WorkPaymentTerms {
@@ -327,18 +334,12 @@ pub fn anchor_at(height: u64) -> hellas_kernel::WorkAnchor {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct JobDeadlines {
-    pub acceptance: u64,
-    pub terminal: u64,
-    pub payment: u64,
-}
-
-pub const fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 50,
-        terminal: 100,
-        payment: 200,
+pub const fn deadlines() -> hellas_kernel::WorkJobDeadlines {
+    hellas_kernel::WorkJobDeadlines {
+        acceptance: BlockHeight::new(50),
+        dispatch: BlockHeight::new(98),
+        terminal: BlockHeight::new(100),
+        payment: BlockHeight::new(200),
     }
 }
 
@@ -990,10 +991,7 @@ pub fn bond_terms_for(
         timeout,
         timeout_outputs: List::take([payout; MAX_EDGE_OUTPUTS], 1),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: payout,
         },
         max_job_price,
@@ -1010,6 +1008,7 @@ pub fn payment_terms_for(
     WorkPaymentTerms {
         timing: TEST_TIMING,
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge,
             bond_terms,
         },

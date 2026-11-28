@@ -158,10 +158,7 @@ impl PaidFixture {
                 1,
             ),
             slash_route: hellas_kernel::WorkSlashRoute {
-                client_award: hellas_kernel::Payout::new(
-                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                    0,
-                ),
+                client_award: None,
                 remainder: hellas_kernel::Payout::new(signer(2).party_key(), 64),
             },
             max_job_price: 40,
@@ -182,6 +179,7 @@ impl PaidFixture {
             network,
             funding,
             bond_terms.clone(),
+            1,
             hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(signer(2).sign(hash))),
         )
         .unwrap();
@@ -193,6 +191,7 @@ impl PaidFixture {
         let terms = WorkPaymentTerms {
             timing,
             stake: hellas_kernel::WorkPaymentStake::Bonded {
+                evidence_blocks: 1,
                 bond_edge: bond_id,
                 bond_terms: bond_terms.clone(),
             },
@@ -237,7 +236,7 @@ impl PaidFixture {
         lease.extend_from_slice(payment_terms_hash(terms.clone()).as_bytes());
         lease.extend_from_slice(&terms.private_policy_commitment);
         lease.extend_from_slice(&HORIZON.to_be_bytes());
-        lease.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
+        lease.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
         let lease = hellas_kernel::parse_bond_lease(
             [0, 1].map(|index| {
                 RegistryChunk::split(

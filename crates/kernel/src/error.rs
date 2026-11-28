@@ -392,7 +392,7 @@ pub enum InvalidMoveReason {
     /// The edge's reserve does not price its close routes, so no
     /// capacity can be derived.
     ReserveTooSmall,
-    /// Adding the committed response window to the current height
+    /// Adding the committed response window to certified block time
     /// overflowed. The work profile is disabled this close to the height
     /// ceiling rather than wrapping a deadline into the past.
     DeadlineOverflow,

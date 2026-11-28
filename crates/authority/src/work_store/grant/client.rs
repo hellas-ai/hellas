@@ -10,7 +10,7 @@ use crate::model::grant::{
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::bound_result_digest;
+use hellas_channel::model::grant::grant_result_digest;
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::journal::{
     Journal, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Replay,
@@ -360,7 +360,7 @@ impl GrantClientStore {
         let a = job.authorization();
         if hellas_channel::job::policy_digest(self.context.network, self.context.channel, policy)?
             != a.work_policy_digest
-            || hellas_channel::job::terminal_result(
+            || hellas_channel::job::grant_terminal_result(
                 &self.context,
                 work,
                 &a.into(),
@@ -528,7 +528,7 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    bound_result_digest(self.context.network, self.context.channel, &signed.result),
+                    grant_result_digest(self.context.network, self.context.channel, &signed.result),
                 )?;
                 if let Some(old) = state.book.job_by_id(*work).and_then(|j| j.result()) {
                     if old != &(signed.result, signed.signature) {
@@ -579,7 +579,7 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    bound_result_digest(self.context.network, self.context.channel, &signed.result),
+                    grant_result_digest(self.context.network, self.context.channel, &signed.result),
                 )?;
             }
             let phase = if j.result.is_some() {
@@ -703,7 +703,8 @@ mod tests {
     /// rotation must reach exactly the live state.
     #[tokio::test]
     async fn checkpoint_bound_covers_every_client_commit_and_replay_matches_live_state() {
-        use hellas_channel::model::work::{PaidJobResultV1, ResultOutcome};
+        use hellas_channel::model::grant::GrantResult;
+        use hellas_channel::model::work::WorkResultOutcome;
         let directory = tempfile::tempdir().unwrap();
         let (provider, _) = setup(&directory.path().join("provider")).await;
         let (template, _, _) = proposal(&provider, 1);
@@ -768,16 +769,16 @@ mod tests {
                         .map(|j| j.work_id)
                         .collect::<Vec<_>>();
                     let work = accepted[next(accepted.len() as u64) as usize];
-                    let result = PaidJobResultV1 {
+                    let result = GrantResult {
                         work_id: work,
                         terminal_transcript_commitment: hellas_rpc::EventCommitment::from_digest(
                             Digest::hash(b"terminal"),
                         ),
                         canonical_output_digest: Digest::hash(b"output"),
-                        outcome: ResultOutcome::Finished,
+                        outcome: WorkResultOutcome::Finished,
                         transcript_content: hellas_rpc::ContentRef::for_bytes(b"transcript"),
                     };
-                    let digest = bound_result_digest(network(), store.context.channel, &result);
+                    let digest = grant_result_digest(network(), store.context.channel, &result);
                     let signed = SignedResult {
                         result,
                         signature: provider_sign(digest),

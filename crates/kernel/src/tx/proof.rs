@@ -29,11 +29,11 @@ use crate::{
 // were the external-violation and work-stake-mutual closes; both are
 // deleted, and both bytes are ordinary rejections with no promise
 // attached.
-const VIOLATION_TAG: u8 = 6;
 const MUTUAL_TAG: u8 = 0;
 const TIMEOUT_TAG: u8 = 1;
 const FREEZE_TAG: u8 = 3;
 const ADJUDICATED_TAG: u8 = 4;
+const VIOLATION_TAG: u8 = 6;
 
 /// Universal close witness kind.
 ///
@@ -113,9 +113,7 @@ impl CloseKindSet {
         .with(CloseKind::Mutual)
         .with(CloseKind::Timeout);
 
-    /// Work-stake bond: `Timeout` alone. There is no cooperative exit,
-    /// so the provider cannot co-sign its way out from under a lease,
-    /// and no terminal bond proof exists to admit anything else.
+    /// Stake recovers by timeout or pays the committed route on a proven violation.
     pub(crate) const WORK_STAKE_BOND: Self = Self::empty()
         .with(CloseKind::Timeout)
         .with(CloseKind::Violation);

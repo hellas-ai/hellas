@@ -233,4 +233,41 @@ module work_payment_traces {
       .then(certificate(1, 2))
       .then(answer(1, Provider, 11, 2, false))
       .then(finish(1, 1, true))
+
+  run closedPaymentRetainsLeaseReplayTest =
+    begin(true)
+      .then(putBond(ProviderRoute))
+      .then(putPayment(1, Bonded, true))
+      .then(mutual(1, true, true, 0, true))
+      .then(putPayment(2, Bonded, false))
+
+  run unleasedStakeRecoveryReplayTest =
+    begin(true)
+      .then(putBond(ProviderRoute))
+      .then(returnStake(true))
+      .then(putPayment(1, Bonded, false))
+
+  run unrelatedTermsViolationReplayTest =
+    begin(false)
+      .then(putBond(ClientRoute))
+      .then(putPayment(1, Bonded, true))
+      .then(putPayment(2, UnbondedShort, true))
+      .then(job(1, 1))
+      .then(job(1, 2))
+      .then(job(2, 1))
+      .then(result(1, 2, Nonconforming))
+      .then(result(2, 1, Nonconforming))
+      .then(slash({ ...BadTerms, first: signed(1, 2, Nonconforming) }, ClientRoute, false))
+      .then(slash({ ...BadTerms, first: signed(2, 1, Nonconforming) }, ClientRoute, false))
+
+  run finishedAndFailedEquivocationReplayTest =
+    begin(false)
+      .then(putBond(ProviderRoute))
+      .then(putPayment(1, Bonded, true))
+      .then(job(1, 1))
+      .then(result(1, 1, Finished))
+      .then(result(1, 1, Failed))
+      .then(advance(1))
+      .then(advance(2))
+      .then(slash({ ...DoubleResult, second: signed(1, 1, Failed) }, ProviderRoute, true))
 }

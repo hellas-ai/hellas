@@ -627,9 +627,9 @@ fn check_open(context: KernelContext, tx: &KernelTx) -> Result<(), ExecutionErro
                     blocks: u64::MAX,
                     max: MAX_EDGE_LIFETIME_BLOCKS,
                 })?,
-            _ => terms.timeout().get(),
+            _ => terms.timeout(),
         };
-    let blocks = horizon.saturating_sub(context.block_height().get());
+    let blocks = horizon.get().saturating_sub(context.block_height().get());
     if blocks > MAX_EDGE_LIFETIME_BLOCKS {
         return Err(ExecutionError::EdgeLifetimeExceeded {
             blocks,

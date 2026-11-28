@@ -525,7 +525,7 @@ mod tests {
             PaymentAdmission::Admits(Box::new(provider_policy())),
         );
         if let Err(error) = proposer
-            .propose_bond(TEST_NETWORK, bond_funding(), bond_terms())
+            .propose_bond(TEST_NETWORK, bond_funding(), bond_terms(), 1)
             .await
         {
             panic!("the provider proposes its bond: {error}");

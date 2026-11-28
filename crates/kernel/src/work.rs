@@ -1074,7 +1074,7 @@ impl PendingPaymentClose {
             start.payment_edge(),
             start.opener_role(),
             start_id(start.digest(network), height),
-            block_time_ms.checked_add(payment.timing.response_window_ms)?,
+            block_time_ms.checked_add(payment.timing.response_window_ms.get())?,
             (
                 start
                     .certificate()

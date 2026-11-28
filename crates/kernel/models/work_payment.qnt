@@ -9,7 +9,7 @@ module work_payment {
   type Result = Finished | OtherFinish | Failed | Nonconforming
   type ProofKind = Equivocation | TermsViolation | ReservedCatena
   type SignedResult = { channel: int, workId: int, body: Result }
-  type Witness = { channel: int, kind: ProofKind, first: SignedResult, second: SignedResult }
+  type Witness = { channel: int, workId: int, kind: ProofKind, first: SignedResult, second: SignedResult }
   type Route = { clientAward: int, awardTo: Sink, remainder: int, remainderTo: Sink }
   type Margins = { admission: int, dispatch: int, delivery: int, oracleGrace: int }
   type Terms = { window: int, horizon: int, bonded: bool, evidenceMargin: int, margins: Margins }
@@ -66,7 +66,7 @@ module work_payment {
     { channel: id, workId: workId, body: body }
 
   pure val NoResult = signed(0, 0, Finished)
-  pure val NoWitness = { channel: 0, kind: ReservedCatena, first: NoResult, second: NoResult }
+  pure val NoWitness = { channel: 0, workId: 0, kind: ReservedCatena, first: NoResult, second: NoResult }
   pure val ClientRoute = { clientAward: 1, awardTo: ClientSink, remainder: 3, remainderTo: ClientSink }
   pure val ProviderRoute = { clientAward: 2, awardTo: OtherSink, remainder: 2, remainderTo: ProviderSink }
   pure val OtherRoute = { clientAward: 3, awardTo: ClientSink, remainder: 1, remainderTo: OtherSink }
@@ -318,7 +318,7 @@ module work_payment {
     all {
       p.terms.bonded,
       state.bond.coveredChannel == witness.channel,
-      witness.first.channel == witness.channel,
+      witness.first.channel == witness.channel and witness.first.workId == witness.workId,
       actuallySigned(state, witness.first),
       match witness.kind {
         | Equivocation => all {
@@ -416,8 +416,9 @@ module work_payment {
     nondet secondChannel = Channels.oneOf()
     nondet firstNonce = Nonces.oneOf()
     nondet secondNonce = Nonces.oneOf()
+    nondet authorizedNonce = Nonces.oneOf()
     val witness = {
-      channel: id, kind: kind, first: signed(firstChannel, firstNonce, first),
+      channel: id, workId: authorizedNonce, kind: kind, first: signed(firstChannel, firstNonce, first),
       second: if (kind == Equivocation) signed(secondChannel, secondNonce, second)
         else NoResult
     }
@@ -542,10 +543,10 @@ module work_payment {
   }
 
   pure val DoubleResult = {
-    channel: 1, kind: Equivocation, first: signed(1, 1, Finished), second: signed(1, 1, OtherFinish)
+    channel: 1, workId: 1, kind: Equivocation, first: signed(1, 1, Finished), second: signed(1, 1, OtherFinish)
   }
   pure val BadTerms = {
-    channel: 1, kind: TermsViolation, first: signed(1, 1, Nonconforming), second: NoResult
+    channel: 1, workId: 1, kind: TermsViolation, first: signed(1, 1, Nonconforming), second: NoResult
   }
 
   run timedResponseTest =

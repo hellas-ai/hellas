@@ -367,8 +367,7 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
             dispatch_blocks: 4,
             delivery_blocks: 60,
             oracle_grace_blocks: 32,
-            evidence_blocks: 0,
-            response_window_ms: hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS,
+            response_window_ms: hellas_kernel::ResponseWindow::MIN,
         },
         channel_policy: PaidChannelPolicyV1 {
             compute_credit_limit: 40,

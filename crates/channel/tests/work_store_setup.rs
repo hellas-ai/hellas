@@ -130,6 +130,7 @@ fn proposed_over(funding: Funding) -> WorkChannelSetupBundleV3 {
         network(),
         funding,
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
     ) {
         Ok(bundle) => bundle,
@@ -614,6 +615,7 @@ async fn an_unverified_revision_is_not_journaled() {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(client().sign(hash))),
     ) else {
         panic!("the bundle assembles");
@@ -2121,6 +2123,7 @@ async fn replay_checks_the_signatures_again() {
         network(),
         bond_funding(),
         bond_terms(),
+        1,
         hellas_kernel::PartyAuth::signer(Auth::native(client().sign(hash))),
     ) else {
         panic!("the bundle assembles");

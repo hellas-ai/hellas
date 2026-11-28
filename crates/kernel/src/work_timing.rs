@@ -5,6 +5,54 @@ use crate::{
     canonical::{Decode, DecodeError, Encode, Writer, decode_field},
 };
 
+/// A certified-time response window in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResponseWindow(u64);
+
+impl ResponseWindow {
+    /// Minimum response time accepted by consensus.
+    pub const MIN: Self = Self(120_000);
+    /// Maximum response time accepted by consensus.
+    pub const MAX: Self = Self(3_600_000);
+
+    /// Constructs a consensus-valid response window.
+    #[must_use]
+    pub const fn new(ms: u64) -> Option<Self> {
+        if ms >= Self::MIN.0 && ms <= Self::MAX.0 {
+            Some(Self(ms))
+        } else {
+            None
+        }
+    }
+
+    /// Certified milliseconds available to answer a contest.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Encode for ResponseWindow {
+    const MAX_ENCODED_SIZE: usize = u64::MAX_ENCODED_SIZE;
+    fn encoded_size(&self) -> usize {
+        Self::MAX_ENCODED_SIZE
+    }
+    fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
+        self.0.encode_to(writer);
+    }
+}
+
+impl Decode for ResponseWindow {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
+        let (ms, consumed) = u64::decode(buf)?;
+        Self::new(ms)
+            .map(|window| (window, consumed))
+            .ok_or(DecodeError::NonCanonical {
+                field: "response_window_ms",
+            })
+    }
+}
+
 /// Block margins and certified-time response window for a work channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkPaymentTiming {
@@ -16,10 +64,8 @@ pub struct WorkPaymentTiming {
     pub delivery_blocks: u64,
     /// Blocks from delivery to payment expiry.
     pub oracle_grace_blocks: u64,
-    /// Blocks after the bonded admission horizon during which evidence can be filed.
-    pub evidence_blocks: u64,
     /// Time to respond to a close start, in certified milliseconds.
-    pub response_window_ms: u64,
+    pub response_window_ms: ResponseWindow,
 }
 
 /// Absolute deadlines for a job admitted under the channel terms.
@@ -36,11 +82,6 @@ pub struct WorkJobDeadlines {
 }
 
 impl WorkPaymentTiming {
-    /// Smallest response window accepted by consensus, in milliseconds.
-    pub const MIN_WINDOW_MS: u64 = 120_000;
-    /// Largest response window accepted by consensus, in milliseconds.
-    pub const MAX_WINDOW_MS: u64 = 3_600_000;
-
     /// Derives all deadlines from the proposal anchor. Each interval must
     /// advance height, and payment must precede the admission horizon.
     #[must_use]
@@ -66,7 +107,7 @@ impl WorkPaymentTiming {
 }
 
 impl Encode for WorkPaymentTiming {
-    const MAX_ENCODED_SIZE: usize = 6 * u64::MAX_ENCODED_SIZE;
+    const MAX_ENCODED_SIZE: usize = 5 * u64::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
         Self::MAX_ENCODED_SIZE
@@ -77,7 +118,6 @@ impl Encode for WorkPaymentTiming {
         self.dispatch_blocks.encode_to(writer);
         self.delivery_blocks.encode_to(writer);
         self.oracle_grace_blocks.encode_to(writer);
-        self.evidence_blocks.encode_to(writer);
         self.response_window_ms.encode_to(writer);
     }
 }
@@ -90,7 +130,6 @@ impl Decode for WorkPaymentTiming {
             dispatch_blocks: decode_field(buf, &mut consumed)?,
             delivery_blocks: decode_field(buf, &mut consumed)?,
             oracle_grace_blocks: decode_field(buf, &mut consumed)?,
-            evidence_blocks: decode_field(buf, &mut consumed)?,
             response_window_ms: decode_field(buf, &mut consumed)?,
         };
         Ok((timing, consumed))

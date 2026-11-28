@@ -95,10 +95,7 @@ fn payment_terms() -> WorkPaymentTerms {
             1,
         ),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: hellas_kernel::Payout::new(provider().party_key(), 900),
         },
         max_job_price: 500,
@@ -109,10 +106,10 @@ fn payment_terms() -> WorkPaymentTerms {
             dispatch_blocks: 25,
             delivery_blocks: 25,
             oracle_grace_blocks: 50,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
+            response_window_ms: hellas_kernel::ResponseWindow::MIN,
         },
         stake: hellas_kernel::WorkPaymentStake::Bonded {
+            evidence_blocks: 1,
             bond_edge: EdgeId::from_bytes([0xb0; 32]),
             bond_terms: bond,
         },
@@ -302,72 +299,6 @@ fn golden_record_encodings_are_pinned() {
             "01",
         )
     );
-}
-
-/// Maximum-value bodies still encode to their fixed width.
-#[test]
-fn maximum_value_bodies_stay_fixed_width() {
-    let mut authorization = authorization();
-    authorization.proposal_nonce = u64::MAX;
-    authorization.input_content.bytes = u64::MAX;
-    authorization.anchor.height = BlockHeight::new(u64::MAX);
-    authorization.price = u64::MAX;
-    authorization.max_transcript_bytes = u64::MAX;
-    let bytes = authorization.encode();
-    assert_eq!(bytes.len(), WorkAuthorization::ENCODED_SIZE);
-    assert_eq!(WorkAuthorization::decode(&bytes), Ok(authorization));
-}
-
-/// Wrong tag, wrong version, truncation, and a trailing byte all reject.
-#[test]
-fn envelope_and_length_mutations_reject() {
-    let bytes = job_result(Digest::from_bytes([0x30; 32])).encode();
-    assert!(WorkResult::decode(&bytes).is_ok());
-    for (offset, invalid) in [(0, 2), (1, 3), (98, 2)] {
-        let mut malformed = bytes.clone();
-        malformed[offset] = invalid;
-        assert!(WorkResult::decode(&malformed).is_err());
-    }
-    assert!(WorkResult::decode(&bytes[..bytes.len() - 1]).is_err());
-    let mut trailing = bytes;
-    trailing.push(0);
-    assert!(WorkResult::decode(&trailing).is_err());
-}
-
-/// A paid-work body must not decode as another paid-work record.
-///
-/// Two rules do this between them, and which one fires depends on the
-/// pair. Four of the five records have lengths no other record shares,
-/// so a body offered as one of those never reaches the tag rule: the
-/// length refuses it first, whether or not the tag byte was changed with
-/// it. The fifth pair — a result and a payment binding, both three
-/// digests — is the same width, and there the envelope tag is the whole
-/// of what separates them.
-///
-/// Which means a result body whose tag byte is *rewritten* does decode
-/// as a binding, and that is asserted below rather than glossed. What
-/// stops it mattering is not the codec: the two are signed by different
-/// parties under different domains, and the ledger checks every field of
-/// a binding against the job it is offered for. A relabelled result
-/// carries a transcript commitment where a result digest belongs, which
-/// is not the digest of anything.
-#[test]
-fn a_body_cannot_be_reinterpreted_under_another_record() {
-    let sizes = [
-        PaidChannelPolicyV1::ENCODED_SIZE,
-        WorkAuthorization::ENCODED_SIZE,
-        WorkResult::ENCODED_SIZE,
-        PaymentBindingV1::ENCODED_SIZE,
-    ];
-    for (i, size) in sizes.iter().enumerate() {
-        for other in &sizes[i + 1..] {
-            assert_ne!(size, other);
-        }
-    }
-    let mut result = job_result(Digest::from_bytes([0x30; 32])).encode();
-    assert!(PaymentBindingV1::decode(&result).is_err());
-    result[1] = 4;
-    assert!(PaymentBindingV1::decode(&result).is_err());
 }
 
 // ── Golden digests ────────────────────────────────────────────────────

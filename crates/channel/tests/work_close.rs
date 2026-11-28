@@ -36,8 +36,10 @@ use hellas_rpc::services::work::WorkClientImpl;
 mod support;
 use support::temp;
 
-const WINDOW_MS: u64 = hellas_channel::test_support::channel::TEST_TIMING.response_window_ms;
-const WATCH: ObservationTiming = ObservationTiming::new(WINDOW_MS);
+const WINDOW: hellas_kernel::ResponseWindow =
+    hellas_channel::test_support::channel::TEST_TIMING.response_window_ms;
+const WINDOW_MS: u64 = WINDOW.get();
+const WATCH: ObservationTiming = ObservationTiming::new(WINDOW);
 const POLL_MS: u64 = WATCH.poll.as_millis() as u64;
 const MAX_AGE_MS: u64 = WATCH.max_age.as_millis() as u64;
 
@@ -394,7 +396,9 @@ async fn a_client_closes_over_an_accepted_job_whose_result_never_came() {
     assert_eq!(
         state.terminal_by_id(id).map(|t| t.outcome.clone()),
         Some(TerminalOutcome::Expired {
-            deadline: hellas_channel::test_support::channel::deadlines().payment,
+            deadline: hellas_channel::test_support::channel::deadlines()
+                .payment
+                .get(),
             height: CURSOR,
             payload: payload_at(CURSOR),
         })
@@ -465,7 +469,7 @@ async fn a_jump_expires_the_jobs_whose_deadlines_it_crossed() {
     let fixture = checked_job().await;
     let chain = Chain::new();
     let deadlines = hellas_channel::test_support::channel::deadlines();
-    let past = deadlines.payment + 100;
+    let past = deadlines.payment.get() + 100;
     fixture
         .service
         .advance_close(&chain.read(past, now_ms(), None, true), &Mempool::default())

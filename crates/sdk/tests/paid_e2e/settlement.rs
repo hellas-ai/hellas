@@ -1235,7 +1235,7 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
                 .await
                 .unwrap();
             let opened = case.devnet.seal().await;
-            let deadline = opened.timestamp() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS;
+            let deadline = opened.timestamp() + hellas_kernel::ResponseWindow::MIN.get();
 
             // Blocks keep coming, one second of block time apiece, until the
             // provider's answer is in the slot. Nothing here answers for it.

@@ -206,10 +206,7 @@ let
 
   fixtureCommand = ''
     rm -f models/traces/*.itf.json
-    if [ -d models/traces/work_payment ]; then
-      rm -f models/traces/work_payment/*.itf.json
-    fi
-    mkdir -p models/traces
+    rm -rf models/traces/work_payment
     quint test models/l1.qnt --out-itf 'models/traces/l1_{test}.itf.json' --verbosity=0
     quint test models/l1_fees.qnt --out-itf 'models/traces/l1_fees_{test}.itf.json' --verbosity=0
     quint test models/delegation.qnt --out-itf 'models/traces/delegation_{test}.itf.json' --verbosity=0

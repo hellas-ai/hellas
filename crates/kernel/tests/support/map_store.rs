@@ -26,7 +26,7 @@ use hellas_kernel::{
 /// Two-phase staged transaction: writes go to a side `working` map; on
 /// `commit`, the working map is swapped into the parent. A dropped
 /// transaction discards staged writes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct MapStore {
     coins: BTreeMap<CoinId, Coin>,
     edges: BTreeMap<EdgeId, Edge>,

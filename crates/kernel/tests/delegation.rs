@@ -51,7 +51,7 @@ const VALUE: u64 = 100;
 const HORIZON: BlockHeight = BlockHeight::new(1_000);
 const OMISSION_BOND: u64 = 2;
 /// Blocks the response window spans: `at` stamps one block per second.
-const RESPONSE_WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
+const RESPONSE_WINDOW: u64 = hellas_kernel::ResponseWindow::MIN.get() / 1_000;
 
 const fn at(height: u64) -> Context {
     Context::new(
@@ -184,10 +184,7 @@ fn bond_terms(maker: PartyKeys, taker: PartyKeys, stake: u64) -> WorkStakeBondTe
         timeout: HORIZON,
         timeout_outputs: payouts(&[maker.payout(stake, false)]),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: hellas_kernel::Payout::new(
-                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
-                0,
-            ),
+            client_award: None,
             remainder: maker.payout(stake, false),
         },
         max_job_price: 1,
@@ -201,12 +198,12 @@ fn payment_terms(bond_edge: EdgeId, bond: WorkStakeBondTerms) -> Terms {
             dispatch_blocks: 1,
             delivery_blocks: 1,
             oracle_grace_blocks: 1,
-            evidence_blocks: 1,
-            response_window_ms: 120_000,
+            response_window_ms: hellas_kernel::ResponseWindow::MIN,
         },
         stake: hellas_kernel::WorkPaymentStake::Bonded {
             bond_edge,
             bond_terms: bond,
+            evidence_blocks: 1,
         },
         private_policy_commitment: [7; 32],
         start_validity_blocks: 8,
@@ -1213,8 +1210,8 @@ fn assigning_a_slash_award_requires_the_stake_owner() {
     let mut state = genesis();
     let funding = delegate(&mut state, O_COIN, N);
     let mut terms = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE);
-    terms.slash_route.client_award = Payout::new(K, VALUE);
-    terms.slash_route.remainder = O_VIA_N.payout(0, false);
+    terms.slash_route.client_award = Some(Payout::new(K, VALUE - 1));
+    terms.slash_route.remainder = O_VIA_N.payout(1, false);
     let bond = Terms::work_stake_bond(terms);
     let unsigned = |authority| open(&[funding], &[], &bond, (authority, Authority::Owner));
     let edge = edge_of(&[funding], &[], &bond);

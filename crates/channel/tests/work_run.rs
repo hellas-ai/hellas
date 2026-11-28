@@ -40,7 +40,7 @@ mod support;
 
 /// The last height at which the signed margins still fit before the
 /// terminal deadline.
-const LAST_DISPATCH: u64 = deadlines().terminal - 2;
+const LAST_DISPATCH: u64 = deadlines().terminal.get() - 2;
 
 fn producer(byte: u8) -> ProducerSigningKey {
     let Ok(key) = ProducerSigningKey::from_secret_bytes([byte; 32]) else {

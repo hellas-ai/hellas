@@ -25,7 +25,7 @@ use hellas_xet::{MIN_CHUNK_SIZE, SingleChunkHasher, XetFileHasher};
 
 use hellas_auth::Digest;
 use hellas_rpc::protocol::value::{CanonicalDecodeError, canonical_dag_cbor, decode_dag_cbor};
-use hellas_rpc::{ContentId, EventCommitment, OutputEventEnvelope};
+use hellas_rpc::{ContentId, OutputEventEnvelope};
 
 /// Converts an invocation content reference to its fixed-width signed form.
 pub const fn work_content(reference: hellas_rpc::ContentRef) -> WorkContentRef {
@@ -64,7 +64,6 @@ const PAID_CHANNEL_POLICY: &[u8] = b"hellas.work.paid-channel-policy.v1";
 /// The job authorization, whose digest is the `work_id`.
 const JOB_PAYMENT_POLICY: &[u8] = b"hellas.work.job-payment-policy.v3";
 /// The provider's signed result.
-const PAID_JOB_RESULT: &[u8] = b"hellas.work.paid-job-result.v1";
 /// The client's binding of one certificate to one job's result.
 const PAYMENT_BINDING: &[u8] = b"hellas.work.payment-binding.v1";
 /// The client's request that one job's plaintext be released to it, on
@@ -80,7 +79,7 @@ const FORMAT_VERSION: u8 = 1;
 pub(crate) mod tag {
     // Tags 1, 2 and 5 are reserved.
     pub(crate) const PAID_CHANNEL_POLICY: u8 = 0;
-    pub(crate) const PAID_JOB_RESULT: u8 = 3;
+    pub(crate) const GRANT_WORK_RESULT: u8 = 3;
     pub(crate) const PAYMENT_BINDING: u8 = 4;
     pub(crate) const JOB_PAYMENT_POLICY: u8 = 11;
     pub(crate) const GRANT_JOB_AUTHORIZATION_V1: u8 = 10;
@@ -333,72 +332,6 @@ impl PrivateRecord for WorkResult {
     }
 }
 
-/// Classification authenticated by the invocation terminal. A failed job is
-/// never payable, including after payload-free journal replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResultOutcome {
-    Finished,
-    Failed,
-}
-
-/// Provider-signed invocation evidence. The outcome and exact transcript
-/// reference remain available during metadata-only replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaidJobResultV1 {
-    /// The authorization digest this result answers.
-    pub work_id: Digest,
-    /// Event commitment of the one valid terminal envelope, exactly as
-    /// the verified transcript produced it.
-    pub terminal_transcript_commitment: EventCommitment,
-    /// Digest of the authenticated normalized invocation output.
-    pub canonical_output_digest: Digest,
-    /// Whether the authenticated terminal completed successfully.
-    pub outcome: ResultOutcome,
-    /// Exact canonical signed envelopes, independently of normalized output.
-    pub transcript_content: hellas_rpc::ContentRef,
-}
-
-impl FixedPrivateRecord for PaidJobResultV1 {
-    const TAG: u8 = tag::PAID_JOB_RESULT;
-    const BODY_SIZE: usize = 3 * 32 + 1 + 40;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.work_id.as_bytes());
-        out.extend_from_slice(self.terminal_transcript_commitment.as_bytes());
-        out.extend_from_slice(self.canonical_output_digest.as_bytes());
-        out.push(match self.outcome {
-            ResultOutcome::Finished => 0,
-            ResultOutcome::Failed => 1,
-        });
-        out.extend_from_slice(&hellas_rpc::protocol::content::encode_reference(
-            self.transcript_content,
-        ));
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            work_id: Digest::from_bytes(reader.bytes32()?),
-            terminal_transcript_commitment: EventCommitment::from_digest(Digest::from_bytes(
-                reader.bytes32()?,
-            )),
-            canonical_output_digest: Digest::from_bytes(reader.bytes32()?),
-            outcome: match reader.take::<1>()?[0] {
-                0 => ResultOutcome::Finished,
-                1 => ResultOutcome::Failed,
-                _ => {
-                    return Err(PaidWorkError::Mismatch {
-                        field: "result outcome",
-                    });
-                }
-            },
-            transcript_content: hellas_rpc::ContentRef::new(
-                ContentId::from_bytes(reader.bytes32()?),
-                reader.u64()?,
-            ),
-        })
-    }
-}
-
 /// The client's statement of what one certificate paid for.
 ///
 /// This is the record that gives the scalar a meaning: it names the job,
@@ -567,7 +500,7 @@ const WIDEST_RECORD: usize = {
         JobPaymentPolicy::ENCODED_SIZE,
         WorkAuthorization::ENCODED_SIZE,
         crate::model::grant::GrantJobAuthorizationV1::ENCODED_SIZE,
-        PaidJobResultV1::ENCODED_SIZE,
+        crate::model::grant::GrantResult::ENCODED_SIZE,
         PaymentBindingV1::ENCODED_SIZE,
     ];
     let mut max = 0;
@@ -583,7 +516,7 @@ const LONGEST_DOMAIN: usize = {
         PAID_CHANNEL_POLICY,
         JOB_PAYMENT_POLICY,
         crate::model::grant::GRANT_JOB_AUTHORIZE,
-        PAID_JOB_RESULT,
+        crate::model::grant::GRANT_RESULT_DOMAIN,
         PAYMENT_BINDING,
     ];
     let mut max = 0;
@@ -765,23 +698,6 @@ pub fn work_id(channel: &PaidChannel, authorization: &WorkAuthorization) -> Dige
 /// Returns the digest the provider signs to deliver a result.
 pub fn result_digest(channel: &PaidChannel, result: &WorkResult) -> Digest {
     result.digest(channel.network(), channel.id())
-}
-
-/// The shared digest domain, bound to a funding-separated channel identity.
-pub fn bound_result_digest(
-    network: NetworkId,
-    channel: Digest,
-    result: &PaidJobResultV1,
-) -> Digest {
-    let network_bytes = EncodedNetwork::new(network);
-    xh(
-        PAID_JOB_RESULT,
-        &[
-            network_bytes.as_slice(),
-            channel.as_bytes(),
-            &result.encode(),
-        ],
-    )
 }
 
 /// Returns the digest the client signs beside its certificate.

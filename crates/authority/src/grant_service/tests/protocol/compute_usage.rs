@@ -60,8 +60,8 @@ async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_devi
                 transcript
                     .extend(decode_transcript(&terminal.terminal_transcript, 1 << 20).unwrap());
                 assert_eq!(
-                    PaidJobResultV1::decode(&terminal.result).unwrap().outcome,
-                    ResultOutcome::Finished
+                    GrantResult::decode(&terminal.result).unwrap().outcome,
+                    WorkResultOutcome::Finished
                 );
                 break;
             }
