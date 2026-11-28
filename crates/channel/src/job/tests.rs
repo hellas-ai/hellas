@@ -35,7 +35,7 @@ fn every_invocation_binding_is_checked_for_both_funding_forms() {
     let paid = propose(
         ready.channel(),
         &policy,
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &paid_input,
         1,
         fixture::anchor_at(fixture::CURSOR),
@@ -47,7 +47,7 @@ fn every_invocation_binding_is_checked_for_both_funding_forms() {
         &propose(
             ready.channel(),
             &policy,
-            &fixture::payment_policy(),
+            fixture::fixed_price(),
             &granted_input,
             1,
             fixture::anchor_at(fixture::CURSOR),
@@ -155,7 +155,7 @@ fn fresh_authorizations_cannot_admit_another_provider_or_owner_policy() {
         let mut authorization = propose(
             ready.channel(),
             &policy,
-            &fixture::payment_policy(),
+            fixture::fixed_price(),
             &fixture::bundle(1),
             1,
             fixture::anchor_at(fixture::CURSOR),
@@ -178,7 +178,7 @@ fn grants_override_compute_retention_and_paid_compute_cannot_bypass_it() {
     let authorization = propose(
         ready.channel(),
         &policy,
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         1,
         fixture::anchor_at(fixture::CURSOR),
@@ -198,7 +198,7 @@ fn grants_override_compute_retention_and_paid_compute_cannot_bypass_it() {
     let retained = propose(
         ready.channel(),
         &policy,
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         1,
         fixture::anchor_at(fixture::CURSOR),
@@ -222,7 +222,7 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
     let authorization = propose(
         ready.channel(),
         &policy,
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         1,
         fixture::anchor_at(fixture::CURSOR),
@@ -257,7 +257,7 @@ fn verification_accepts_signed_declared_shapes_without_reexecuting_the_program()
     let authorization = propose(
         ready.channel(),
         &policy,
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         1,
         fixture::anchor_at(fixture::CURSOR),
@@ -286,7 +286,7 @@ fn every_prepared_invocation_and_policy_field_is_bound_for_paid_and_grant_inputs
         let a = propose(
             ready.channel(),
             &policy,
-            &fixture::payment_policy(),
+            fixture::fixed_price(),
             &input,
             1,
             fixture::anchor_at(fixture::CURSOR),

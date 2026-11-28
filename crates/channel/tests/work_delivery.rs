@@ -82,7 +82,7 @@ async fn accept_input(
     let a = job::propose(
         ready.channel(),
         ready.invocation_policy(),
-        ready.payment_policy(),
+        ready.fixed_price(),
         input,
         u64::from(nonce),
         hellas_channel::test_support::channel::anchor_at(CURSOR),

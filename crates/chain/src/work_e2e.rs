@@ -239,7 +239,7 @@ fn expected_values() -> EdgeValues {
 
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         timing: TIMING,
         network: TEST_NETWORK,
         policy_salt: SALT,
@@ -251,7 +251,7 @@ fn provider_policy() -> ProviderChannelPolicy {
 
 fn descriptor(allocations: &Allocations) -> WorkChannelDescriptor {
     match WorkChannelDescriptor::open(WorkChannelConfig {
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: TEST_NETWORK,
         payment_edge: payment_edge(allocations),
         payment_terms: payment_terms(allocations),
@@ -1326,6 +1326,6 @@ fn an_understated_close_is_answered_and_pays_the_certificate() {
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: PRICE }
+fn fixed_price() -> u64 {
+    PRICE
 }

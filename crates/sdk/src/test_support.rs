@@ -204,7 +204,7 @@ impl PaidFixture {
             omission_bond: OMISSION_BOND,
         };
         let descriptor = WorkChannelDescriptor::open(WorkChannelConfig {
-            payment_policy: payment_policy(),
+            fixed_price: fixed_price(),
             network,
             payment_edge: payment_id,
             payment_terms: terms.clone(),
@@ -250,7 +250,7 @@ impl PaidFixture {
             .unwrap();
         let policy = hellas_channel::model::setup::ProviderChannelPolicy {
             timing,
-            payment_policy: payment_policy(),
+            fixed_price: fixed_price(),
             network,
             policy_salt: [9; 32],
             channel_policy,
@@ -430,8 +430,8 @@ pub(crate) fn work_policy() -> InvocationPolicy {
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: PRICE }
+fn fixed_price() -> u64 {
+    PRICE
 }
 
 use hellas_channel::test_support::test_responses_contract;

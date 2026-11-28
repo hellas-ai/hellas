@@ -378,7 +378,7 @@ mod proposal_tests {
         let authorization = crate::job::propose(
             ready.channel(),
             ready.invocation_policy(),
-            ready.payment_policy(),
+            ready.fixed_price(),
             &input,
             1,
             fixture::anchor_at(fixture::CURSOR),

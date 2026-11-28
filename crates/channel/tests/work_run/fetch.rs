@@ -875,7 +875,7 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     let mut authorization = propose_authorization(
         channel.channel(),
         &policy(),
-        channel.payment_policy(),
+        channel.fixed_price(),
         &input(Retention::Ephemeral),
         1,
         hellas_channel::test_support::channel::anchor_at(CURSOR),

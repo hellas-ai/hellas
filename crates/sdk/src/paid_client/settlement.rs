@@ -201,7 +201,7 @@ pub async fn retained_settlement_channels(
         };
         channels.push(RetainedSettlementChannel {
             setup_id: entry.setup_id,
-            price: signed.offer().policy.payment_policy.fixed_price,
+            price: signed.offer().policy.fixed_price,
             assurance,
         });
     }

@@ -179,14 +179,19 @@ pub(super) fn check_policy(
     if policy.network != args.config.network() {
         return Err(PaidClientError::InputMismatch("quoted network"));
     }
-    if policy.payment_policy.fixed_price > args.expected_price {
+    if policy.fixed_price > args.expected_price {
         return Err(PaidClientError::PriceAbove {
-            quoted: policy.payment_policy.fixed_price,
+            quoted: policy.fixed_price,
             maximum: args.expected_price,
         });
     }
     policy.invocation_policy.validate()?;
-    policy.payment_policy.check()?;
+    if policy.fixed_price == 0 {
+        return Err(hellas_channel::model::work::PaidWorkError::PolicyZero {
+            field: "fixed_price",
+        }
+        .into());
+    }
     let settlement =
         hellas_kernel::work_payment_settlement(policy.expected_payment_values, omission_bond)
             .ok_or(hellas_channel::model::setup::WorkSetupError::Unsettleable)?;

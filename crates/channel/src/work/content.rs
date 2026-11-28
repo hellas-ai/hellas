@@ -378,7 +378,7 @@ impl ProviderEndpoint {
                 ready.channel(),
                 authorization,
                 ready.invocation_policy(),
-                ready.payment_policy(),
+                ready.fixed_price(),
                 self.state().cursor().0,
             )
             .map_err(|_| Error::Denied)?;

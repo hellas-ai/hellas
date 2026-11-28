@@ -23,8 +23,8 @@ use hellas_channel::test_support::channel::accept_uploaded_service;
 use hellas_channel::test_support::channel::{
     CURSOR, OMISSION_BOND, PAYMENT_RESERVE, PAYMENT_VALUE, PRICE, SALT, advance, bundle,
     bundle_bytes, channel_policy, client, deadlines, descriptor,
-    descriptor_with as descriptor_with_policy, invocation_request, manifest, network, origin,
-    payload_at, payment_policy, payment_terms, provider, settlement, signer, work_policy,
+    descriptor_with as descriptor_with_policy, fixed_price, invocation_request, manifest, network,
+    origin, payload_at, payment_terms, provider, settlement, signer, work_policy,
 };
 use hellas_channel::work::{
     ClientChannel as _, ClientEndpoint, ClientService, CloseEndpoint, EndpointError, JobProposal,
@@ -202,7 +202,7 @@ fn authorization(nonce: u8, proposal_nonce: u64) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         proposal_nonce,
         hellas_channel::test_support::channel::anchor_at(CURSOR),
@@ -242,7 +242,7 @@ fn signed_request_with(nonce: u8, proposal_nonce: u64, anchor: WorkAnchor) -> Ac
     let authorization = match propose_authorization(
         ready().channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         proposal_nonce,
         anchor,
@@ -2168,7 +2168,7 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
         built.environment_commitment,
         manifest().content_id().digest()
     );
-    assert_eq!(built.price, payment_policy().fixed_price);
+    assert_eq!(built.price, fixed_price());
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::common_node::{NoBackend, WorkAdmin};
-use hellas_channel::model::work::{JobPaymentPolicy, PaidChannelPolicyV1};
+use hellas_channel::model::work::PaidChannelPolicyV1;
 use hellas_kernel::{EdgeValues, Fees};
 use hellas_private::StoreLocation;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ fn paid() -> PaidPolicy {
             delivery_credit_limit: 40,
         },
         invocation_policy: policy().invocation_policy,
-        payment_policy: JobPaymentPolicy { fixed_price: 10 },
+        fixed_price: 10,
         expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
         jobs_per_channel: 10,
         offers: OfferPolicy {

@@ -112,7 +112,7 @@ fn work_policy() -> InvocationPolicy {
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
         timing: hellas_channel::test_support::channel::TEST_TIMING,
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -2321,8 +2321,8 @@ async fn a_rotated_setup_is_still_discovered() {
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+fn fixed_price() -> u64 {
+    10
 }
 
 /// A spend nothing this journal saw explains is a fault on the first read

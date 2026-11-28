@@ -20,9 +20,7 @@
           "execution_timeout_ms": 90000
         }
       },
-      "payment_policy": {
-        "fixed_price": 20
-      },
+      "fixed_price": 20,
       "timing": {
         "admission_blocks": 300,
         "dispatch_blocks": 4,

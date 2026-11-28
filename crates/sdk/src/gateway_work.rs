@@ -491,7 +491,7 @@ impl PaidBackend {
                 let quote = self.quote().await?;
                 Ok((
                     quote.policy.invocation_policy.clone(),
-                    quote.policy.payment_policy.fixed_price,
+                    quote.policy.fixed_price,
                 ))
             }
         }
@@ -631,7 +631,7 @@ impl Backend {
             return Ok(0);
         };
         let quote = paid.quote().await?.clone();
-        paid.options.expected_price = quote.policy.payment_policy.fixed_price;
+        paid.options.expected_price = quote.policy.fixed_price;
         paid.policy = Some(quote.policy.invocation_policy);
         Ok(paid.options.expected_price)
     }
@@ -1211,7 +1211,7 @@ impl Backend {
         let session = guard
             .as_mut()
             .ok_or_else(|| pre(ExecutionError::Identity))?;
-        let price = session.descriptor().payment_policy().fixed_price;
+        let price = session.descriptor().fixed_price();
         drop(guard);
         let proposed = requester.job.proposal();
         let completed = crate::execution::run_paid(

@@ -143,15 +143,13 @@ impl PaidOffer {
             .invocation_policy
             .validate()
             .map_err(|_| PaidOfferError::Malformed)?;
-        self.policy
-            .payment_policy
-            .check()
+        super::work::check_fixed_price(self.policy.fixed_price)
             .map_err(|_| PaidOfferError::Malformed)?;
         if self.policy.network != self.proposal.network()
             || self
                 .proposal
                 .bond_terms()
-                .is_some_and(|terms| self.policy.payment_policy.fixed_price > terms.max_job_price)
+                .is_some_and(|terms| self.policy.fixed_price > terms.max_job_price)
         {
             return Err(PaidOfferError::Malformed);
         }

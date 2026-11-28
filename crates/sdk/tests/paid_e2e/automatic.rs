@@ -1662,7 +1662,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             execution_timeout_ms: 10_000,
         },
     };
-    policy.payment_policy.fixed_price = JOB_PRICE;
+    policy.fixed_price = JOB_PRICE;
     policy.expected_payment_values = EdgeValues::new(FUNDING, 0, Fees::ZERO);
     policy.offers.omission_bond = 201;
     policy.offers.max_open_offers = 2;

@@ -18,11 +18,10 @@ use hellas_channel::test_support::channel as fixture;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, FixedPrivateRecord, JobPaymentPolicy, PaidChannel, PaidChannelPolicyV1,
-        PaidWorkError, PaymentBindingV1, PrivateRecord, WorkAuthorization, WorkResult,
-        WorkResultOutcome, check_payment_policy_binding, check_result, decode_transcript,
-        encode_transcript, next_payment, payment_binding_digest, private_policy_commitment,
-        result_digest, work_id,
+        CreditLedger, FixedPrivateRecord, PaidChannel, PaidChannelPolicyV1, PaidWorkError,
+        PaymentBindingV1, PrivateRecord, WorkAuthorization, WorkResult, WorkResultOutcome,
+        check_result, decode_transcript, encode_transcript, next_payment, payment_binding_digest,
+        private_policy_commitment, result_digest, work_id,
     },
 };
 use hellas_kernel::{
@@ -167,7 +166,7 @@ fn authorization() -> WorkAuthorization {
     job::propose(
         &channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(),
         0x0102_0304_0506_0708,
         fixture::anchor_at(900),
@@ -201,7 +200,7 @@ fn job_result(work_id: Digest) -> WorkResult {
 fn golden_record_encodings_are_pinned() {
     assert_eq!(PaidChannelPolicyV1::BODY_SIZE, 16);
     assert_eq!(PaidChannelPolicyV1::ENCODED_SIZE, 18);
-    assert_eq!(WorkAuthorization::ENCODED_SIZE, 363);
+    assert_eq!(WorkAuthorization::ENCODED_SIZE, 331);
     assert_eq!(WorkResult::ENCODED_SIZE, 267);
     assert_eq!(PaymentBindingV1::BODY_SIZE, 96);
     assert_eq!(PaymentBindingV1::ENCODED_SIZE, 98);
@@ -258,7 +257,6 @@ fn golden_record_encodings_are_pinned() {
     let authorization = WorkAuthorization {
         channel_id: Digest::from_bytes([0x50; 32]),
         work_policy_digest: Digest::from_bytes([0x55; 32]),
-        payment_policy_digest: Digest::from_bytes([0x59; 32]),
         input_content: WorkContentRef {
             id: Digest::from_bytes([0x5a; 32]),
             bytes: 123,
@@ -283,7 +281,6 @@ fn golden_record_encodings_are_pinned() {
             "0121",
             "5050505050505050505050505050505050505050505050505050505050505050",
             "5555555555555555555555555555555555555555555555555555555555555555",
-            "5959595959595959595959595959595959595959595959595959595959595959",
             "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
             "000000000000007b",
             "5656565656565656565656565656565656565656565656565656565656565656",
@@ -375,13 +372,7 @@ fn records_do_not_cross_channels() {
         );
         // MUTATION: replay this channel's authorization on another one.
         assert_eq!(
-            check_authorization(
-                other,
-                &authorization,
-                &work_policy(),
-                &payment_policy(),
-                900
-            ),
+            check_authorization(other, &authorization, &work_policy(), fixed_price(), 900),
             Err(PaidWorkError::Mismatch {
                 field: "channel_id"
             }),
@@ -429,14 +420,8 @@ fn streaming_hash_matches_one_shot_under_every_segmentation() {
 fn both_parties_sign_one_authorization_digest() {
     let channel = channel();
     let authorization = authorization();
-    let work_id = check_authorization(
-        &channel,
-        &authorization,
-        &work_policy(),
-        &payment_policy(),
-        900,
-    )
-    .expect("a legal authorization");
+    let work_id = check_authorization(&channel, &authorization, &work_policy(), fixed_price(), 900)
+        .expect("a legal authorization");
     check_prepared_input(&channel, &authorization, &work_policy(), &bundle())
         .expect("a legal bundle");
 
@@ -482,11 +467,6 @@ fn every_authorization_field_moves_the_work_id() {
             m.work_policy_digest = Digest::from_bytes([0; 32]);
             m
         }),
-        ("payment_policy_digest", {
-            let mut m = base;
-            m.payment_policy_digest = Digest::from_bytes([0; 32]);
-            m
-        }),
         ("input_content.id", {
             let mut m = base;
             m.input_content = WorkContentRef {
@@ -510,7 +490,7 @@ fn every_authorization_field_moves_the_work_id() {
             m.proposal_nonce ^= 1;
             m
         }),
-        ("acceptance_deadline", {
+        ("anchor.height", {
             let mut m = base;
             m.anchor.height = BlockHeight::new(m.anchor.height.get() + 1);
             m
@@ -530,12 +510,22 @@ fn every_authorization_field_moves_the_work_id() {
             m.price += 1;
             m
         }),
-        ("terminal_deadline", {
+        ("anchor.payload", {
             let mut m = base;
             m.anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x42; 32]);
             m
         }),
-        ("payment_deadline", {
+        ("route_commitment", {
+            let mut m = base;
+            m.route_commitment = Digest::from_bytes([0x42; 32]);
+            m
+        }),
+        ("contract_commitment", {
+            let mut m = base;
+            m.contract_commitment = Digest::from_bytes([0x42; 32]);
+            m
+        }),
+        ("max_transcript_bytes", {
             let mut m = base;
             m.max_transcript_bytes += 1;
             m
@@ -546,7 +536,7 @@ fn every_authorization_field_moves_the_work_id() {
             m
         }),
     ];
-    assert_eq!(mutations.len(), 14, "every field must be mutated");
+    assert_eq!(mutations.len(), 15, "every field must be mutated");
     for (field, mutated) in mutations {
         assert_ne!(
             work_id(&channel, &mutated),
@@ -563,37 +553,26 @@ fn authorization_rules_reject_their_violations() {
     let channel = channel();
     let policy = work_policy();
     let base = authorization();
-    assert!(check_authorization(&channel, &base, &policy, &payment_policy(), 900).is_ok());
+    assert!(check_authorization(&channel, &base, &policy, fixed_price(), 900).is_ok());
 
     // MUTATION: a free job.
     let mut zero_price = base;
     zero_price.price = 0;
-    let mut zero_policy = payment_policy();
-    zero_policy.fixed_price = 0;
-    zero_price.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &zero_policy,
-    );
+    let zero_policy = 0;
     assert_eq!(
-        check_authorization(&channel, &zero_price, &work_policy(), &zero_policy, 900),
-        Err(PaidWorkError::PolicyZero {
-            field: "fixed_price"
+        check_authorization(&channel, &zero_price, &work_policy(), zero_policy, 900),
+        Err(PaidWorkError::PriceOutOfRange {
+            price: 0,
+            max_job_price: 500,
         })
     );
 
     // MUTATION: a price the bond does not cover.
     let mut over_bond = base;
     over_bond.price = 501;
-    let mut over_policy = payment_policy();
-    over_policy.fixed_price = 501;
-    over_bond.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &over_policy,
-    );
+    let over_policy = 501;
     assert_eq!(
-        check_authorization(&channel, &over_bond, &work_policy(), &over_policy, 900),
+        check_authorization(&channel, &over_bond, &work_policy(), over_policy, 900),
         Err(PaidWorkError::PriceOutOfRange {
             price: 501,
             max_job_price: 500
@@ -604,13 +583,13 @@ fn authorization_rules_reject_their_violations() {
     let mut mispriced = base;
     mispriced.price = 249;
     assert_eq!(
-        check_authorization(&channel, &mispriced, &policy, &payment_policy(), 900),
+        check_authorization(&channel, &mispriced, &policy, fixed_price(), 900),
         Err(PaidWorkError::Mismatch { field: "price" })
     );
 
     // MUTATION: signing after the acceptance window closed.
     assert_eq!(
-        check_authorization(&channel, &base, &policy, &payment_policy(), 1_001),
+        check_authorization(&channel, &base, &policy, fixed_price(), 1_001),
         Err(PaidWorkError::AcceptanceExpired {
             height: 1_001,
             deadline: 1_000
@@ -619,9 +598,7 @@ fn authorization_rules_reject_their_violations() {
 
     let mut beyond_horizon = base;
     beyond_horizon.anchor = fixture::anchor_at(4_900);
-    assert!(
-        check_authorization(&channel, &beyond_horizon, &policy, &payment_policy(), 4_900).is_err()
-    );
+    assert!(check_authorization(&channel, &beyond_horizon, &policy, fixed_price(), 4_900).is_err());
 }
 
 /// The channel opens its own credit commitment, so a policy the terms do
@@ -672,7 +649,7 @@ fn a_channel_cannot_be_built_on_an_uncommitted_credit_policy() {
 fn a_price_above_the_channel_credit_limits_is_refused() {
     let policy = work_policy();
     let base = authorization();
-    assert!(check_authorization(&channel(), &base, &policy, &payment_policy(), 900).is_ok());
+    assert!(check_authorization(&channel(), &base, &policy, fixed_price(), 900).is_ok());
 
     // A second execution policy on the same channel, priced above the
     // compute credit limit and still inside `max_job_price`. The channel
@@ -694,16 +671,10 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     )
     .expect("terms that commit to this credit policy");
 
-    let mut dear = payment_policy();
-    dear.fixed_price = 500;
+    let dear = 500;
     let mut authorization = authorization();
     authorization.channel_id = channel.id();
     authorization.price = 500;
-    authorization.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &dear,
-    );
     authorization.work_policy_digest = work_policy_digest(&channel, &work_policy());
     authorization.input_content = hellas_channel::model::work::work_content(
         hellas_rpc::ContentRef::for_bytes(&bundle().canonical_bytes().unwrap()),
@@ -711,7 +682,7 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     authorization.prepared_input_digest = input_digest(&channel, &bundle());
 
     assert_eq!(
-        check_authorization(&channel, &authorization, &work_policy(), &dear, 900),
+        check_authorization(&channel, &authorization, &work_policy(), dear, 900),
         Err(PaidWorkError::OverEnvelope {
             field: "price against compute_credit_limit",
             actual: 500,
@@ -738,14 +709,9 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     )
     .expect("terms that commit to this credit policy");
     authorization.channel_id = channel.id();
-    authorization.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &dear,
-    );
     authorization.work_policy_digest = work_policy_digest(&channel, &work_policy());
     assert_eq!(
-        check_authorization(&channel, &authorization, &work_policy(), &dear, 900),
+        check_authorization(&channel, &authorization, &work_policy(), dear, 900),
         Err(PaidWorkError::OverEnvelope {
             field: "price against delivery_credit_limit",
             actual: 500,
@@ -1305,36 +1271,6 @@ fn a_spooled_transcript_decodes_to_the_events_that_were_spooled() {
 
 // ── What one finished execution produced ──────────────────────────────
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 250 }
-}
-
-#[test]
-fn every_payment_term_is_committed_and_checked_separately() {
-    let channel = channel();
-    let policy = work_policy();
-    let base = payment_policy();
-    let authorization = authorization();
-    let mutations = [JobPaymentPolicy {
-        fixed_price: base.fixed_price + 1,
-    }];
-    for changed in mutations {
-        assert_eq!(
-            check_authorization(&channel, &authorization, &policy, &changed, 900),
-            Err(PaidWorkError::Mismatch {
-                field: "payment_policy_digest"
-            })
-        );
-        assert_eq!(
-            check_payment_policy_binding(&channel, &authorization, &changed),
-            Err(PaidWorkError::Mismatch {
-                field: "payment_policy_digest"
-            })
-        );
-    }
-    // Recovery after the acceptance deadline checks the retained terms only.
-    assert_eq!(
-        check_payment_policy_binding(&channel, &authorization, &base),
-        Ok(())
-    );
+fn fixed_price() -> u64 {
+    250
 }

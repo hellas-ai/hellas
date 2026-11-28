@@ -329,7 +329,7 @@ mod tests {
 
     fn provider_policy() -> ProviderChannelPolicy {
         ProviderChannelPolicy {
-            payment_policy: payment_policy(),
+            fixed_price: fixed_price(),
             timing: hellas_channel::test_support::channel::TEST_TIMING,
             network: TEST_NETWORK,
             policy_salt: SALT,
@@ -739,7 +739,7 @@ mod tests {
             assert_eq!(funded.capacity(), FUNDING - OMISSION_BOND);
             drop(recovered);
             let descriptor = match WorkChannelDescriptor::open(WorkChannelConfig {
-                payment_policy: payment_policy(),
+                fixed_price: fixed_price(),
                 network: TEST_NETWORK,
                 payment_edge,
                 payment_terms: payment_terms(),
@@ -1117,7 +1117,7 @@ mod tests {
             .expect("the read answers the setup's query")
     }
 
-    fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-        hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+    fn fixed_price() -> u64 {
+        10
     }
 }

@@ -180,11 +180,6 @@ impl ProviderEndpoint {
         if self.state().job_is_indeterminate(work_id) {
             return Err(DeliverError::NoSuchJob);
         }
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
         let terminal_deadline = self
             .state()
             .channel()

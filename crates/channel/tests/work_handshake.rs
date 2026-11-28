@@ -127,7 +127,7 @@ fn work_policy() -> InvocationPolicy {
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
         timing: hellas_channel::test_support::channel::TEST_TIMING,
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -962,8 +962,8 @@ fn revision_two_signed_by(
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+fn fixed_price() -> u64 {
+    10
 }
 
 async fn stop(serving: tokio::task::JoinHandle<()>, service: SetupService) {

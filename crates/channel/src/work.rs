@@ -727,7 +727,7 @@ impl ProviderEndpoint {
             ready.channel(),
             &authorization,
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             cursor_height,
         )?;
         let reference = decode_reference(&request.prepared_input)
@@ -902,17 +902,12 @@ impl ProviderEndpoint {
 
         bind(ready, &self.close.store, &self.close.signer, Role::Provider)?;
         if ready.invocation_policy() != self.admitting()?.invocation_policy()
-            || ready.payment_policy() != self.admitting()?.payment_policy()
+            || ready.fixed_price() != self.admitting()?.fixed_price()
         {
             return Err(RunError::Policy);
         }
         let (cursor_height, _) = self.state().cursor();
         let authorization = *job.authorization();
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            &authorization,
-            ready.payment_policy(),
-        )?;
         // The same arithmetic the co-signature was made under, asked
         // again at the height dispatch is happening at. It is the same
         // question both times — can the measured dispatch and delivery
@@ -1103,11 +1098,6 @@ impl ProviderEndpoint {
         if job.result().is_none() {
             return Err(DeliverError::NoResult { phase: job.phase() });
         }
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
         let terminal_deadline = ready
             .channel()
             .deadlines(job.authorization())?
@@ -3169,7 +3159,7 @@ impl ClientEndpoint {
             let rebuilt = crate::job::propose(
                 self.state().channel(),
                 policy,
-                ready.payment_policy(),
+                ready.fixed_price(),
                 &proposal.prepared_input,
                 retained.proposal_nonce,
                 retained.anchor,
@@ -3199,7 +3189,7 @@ impl ClientEndpoint {
         let authorization = crate::job::propose(
             self.state().channel(),
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             &proposal.prepared_input,
             proposal_nonce,
             WorkAnchor {
@@ -3211,7 +3201,7 @@ impl ClientEndpoint {
             self.state().channel(),
             &authorization,
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             cursor_height,
         )?;
         crate::job::check_paid_input(
@@ -3550,15 +3540,9 @@ impl ClientEndpoint {
         input: &PreparedInvocation,
     ) -> Result<Delivery, DeliverError> {
         bind(ready, &self.store, &self.signer, Role::Client)?;
-        let job = self
-            .state()
+        self.state()
             .job_by_id(work_id)
             .ok_or(DeliverError::NoSuchJob)?;
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
         if ready.invocation_policy()
             != self
                 .ready

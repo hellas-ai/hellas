@@ -17,7 +17,7 @@ use hellas_kernel::{
 };
 
 use crate::model::work::{
-    JobPaymentPolicy, PaidChannel, PaidChannelPolicyV1, PaidWorkError, PrivateRecord,
+    PaidChannel, PaidChannelPolicyV1, PaidWorkError, PrivateRecord, check_fixed_price,
 };
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 
@@ -186,8 +186,8 @@ pub struct WorkChannelConfig {
     pub channel_policy: PaidChannelPolicyV1,
     /// The execution policy in force on this channel.
     pub invocation_policy: InvocationPolicy,
-    /// Per-job payment terms, separate from execution limits.
-    pub payment_policy: JobPaymentPolicy,
+    /// Quoted price of a payable job.
+    pub fixed_price: u64,
     /// The payment edge's value, reserve, and close fees as the
     /// operator expects them to be funded.
     pub expected_payment_values: EdgeValues,
@@ -216,8 +216,8 @@ pub struct ProviderChannelPolicy {
     pub channel_policy: PaidChannelPolicyV1,
     /// The execution policy this provider will run jobs under.
     pub invocation_policy: InvocationPolicy,
-    /// Per-job payment terms, separate from execution limits.
-    pub payment_policy: JobPaymentPolicy,
+    /// Quoted price of a payable job.
+    pub fixed_price: u64,
     /// Timing committed at payment open.
     #[serde(with = "crate::model::paid_policy::timing")]
     pub timing: WorkPaymentTiming,
@@ -258,7 +258,7 @@ impl ProviderChannelPolicy {
         self.invocation_policy
             .validate()
             .map_err(PaidWorkError::from)?;
-        self.payment_policy.check()?;
+        check_fixed_price(self.fixed_price)?;
         if work_payment_settlement(
             self.expected_payment_values,
             channel.payment_terms().omission_bond,
@@ -271,7 +271,7 @@ impl ProviderChannelPolicy {
             channel,
             policy_salt: self.policy_salt,
             invocation_policy: self.invocation_policy.clone(),
-            payment_policy: self.payment_policy,
+            fixed_price: self.fixed_price,
             expected_payment_values: self.expected_payment_values,
         })
     }
@@ -324,7 +324,7 @@ impl ProviderChannelPolicy {
             policy_salt: self.policy_salt,
             channel_policy: self.channel_policy,
             invocation_policy: self.invocation_policy.clone(),
-            payment_policy: self.payment_policy,
+            fixed_price: self.fixed_price,
             expected_payment_values: self.expected_payment_values,
         })
     }
@@ -342,8 +342,8 @@ pub struct WorkChannelDescriptor {
     channel: PaidChannel,
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
-    /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicy,
+    /// Quoted price of a payable job.
+    fixed_price: u64,
     expected_payment_values: EdgeValues,
 }
 
@@ -383,7 +383,7 @@ impl WorkChannelDescriptor {
             .invocation_policy
             .validate()
             .map_err(PaidWorkError::from)?;
-        config.payment_policy.check()?;
+        check_fixed_price(config.fixed_price)?;
 
         let settlement = work_payment_settlement(config.expected_payment_values, omission_bond)
             .ok_or(WorkSetupError::Unsettleable)?;
@@ -393,7 +393,7 @@ impl WorkChannelDescriptor {
             channel,
             policy_salt: config.policy_salt,
             invocation_policy: config.invocation_policy,
-            payment_policy: config.payment_policy,
+            fixed_price: config.fixed_price,
             expected_payment_values: config.expected_payment_values,
         })
     }
@@ -413,9 +413,9 @@ impl WorkChannelDescriptor {
         &self.invocation_policy
     }
 
-    /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
-        &self.payment_policy
+    /// Returns the quoted price of a payable job.
+    pub const fn fixed_price(&self) -> u64 {
+        self.fixed_price
     }
 
     /// Returns the height at and after which the channel admits no work.
@@ -431,7 +431,7 @@ impl WorkChannelDescriptor {
             channel: self.channel.clone(),
             policy_salt: self.policy_salt,
             invocation_policy: self.invocation_policy.clone(),
-            payment_policy: self.payment_policy,
+            fixed_price: self.fixed_price,
             expected_payment_values: self.expected_payment_values,
         }
     }
@@ -535,7 +535,7 @@ impl WorkChannelDescriptor {
         Ok(ReadyChannel {
             channel: self.channel.clone(),
             invocation_policy: self.invocation_policy.clone(),
-            payment_policy: self.payment_policy,
+            fixed_price: self.fixed_price,
             settlement,
             finalized_height: observed.height,
             admission_horizon: horizon,
@@ -564,13 +564,13 @@ pub struct CloseDescriptor {
     channel: PaidChannel,
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
-    /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicy,
+    /// Quoted price of a payable job.
+    fixed_price: u64,
     expected_payment_values: EdgeValues,
 }
 
 /// The only close-descriptor version this binary encodes and decodes.
-const CLOSE_DESCRIPTOR_VERSION: u8 = 4;
+const CLOSE_DESCRIPTOR_VERSION: u8 = 5;
 
 impl CloseDescriptor {
     /// Returns the payment channel, including both complete terms bodies and
@@ -592,9 +592,9 @@ impl CloseDescriptor {
         &self.invocation_policy
     }
 
-    /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
-        &self.payment_policy
+    /// Returns the quoted price of a payable job.
+    pub const fn fixed_price(&self) -> u64 {
+        self.fixed_price
     }
 
     /// Returns what the provider expected the configured payment funding to
@@ -650,9 +650,8 @@ impl CloseDescriptor {
             .map_err(PaidWorkError::from)?;
         out.extend_from_slice(&(policy_bytes.len() as u64).to_be_bytes());
         out.extend_from_slice(&policy_bytes);
-        let payment_bytes = self.payment_policy.encode();
-        out.extend_from_slice(&(payment_bytes.len() as u64).to_be_bytes());
-        out.extend_from_slice(&payment_bytes);
+
+        out.extend_from_slice(&self.fixed_price.to_be_bytes());
         out.extend_from_slice(&self.expected_payment_values.value().to_be_bytes());
         out.extend_from_slice(&self.expected_payment_values.reserve().to_be_bytes());
         push_kernel(&mut out, &self.expected_payment_values.close_fees());
@@ -700,15 +699,8 @@ impl CloseDescriptor {
                 .ok_or(WorkSetupError::DescriptorMalformed)?,
         )
         .map_err(|_| WorkSetupError::DescriptorMalformed)?;
-        let payment_len = usize::try_from(cursor.u64().ok_or(WorkSetupError::DescriptorMalformed)?)
-            .map_err(|_| WorkSetupError::DescriptorMalformed)?;
-        let payment_policy = JobPaymentPolicy::decode(
-            cursor
-                .take(payment_len)
-                .ok_or(WorkSetupError::DescriptorMalformed)?,
-        )
-        .map_err(|_| WorkSetupError::DescriptorMalformed)?;
-        payment_policy.check()?;
+        let fixed_price = cursor.u64().ok_or(WorkSetupError::DescriptorMalformed)?;
+        check_fixed_price(fixed_price)?;
         let expected_payment_values = EdgeValues::new(
             cursor.u64().ok_or(WorkSetupError::DescriptorMalformed)?,
             cursor.u64().ok_or(WorkSetupError::DescriptorMalformed)?,
@@ -740,7 +732,7 @@ impl CloseDescriptor {
             channel,
             policy_salt,
             invocation_policy,
-            payment_policy,
+            fixed_price,
             expected_payment_values,
         })
     }
@@ -802,8 +794,8 @@ pub struct ObservedChannel<'a> {
 pub struct ReadyChannel {
     channel: PaidChannel,
     invocation_policy: InvocationPolicy,
-    /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicy,
+    /// Quoted price of a payable job.
+    fixed_price: u64,
     settlement: WorkPaymentSettlement,
     finalized_height: u64,
     admission_horizon: u64,
@@ -829,9 +821,9 @@ impl ReadyChannel {
         &self.invocation_policy
     }
 
-    /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
-        &self.payment_policy
+    /// Returns the quoted price of a payable job.
+    pub const fn fixed_price(&self) -> u64 {
+        self.fixed_price
     }
 
     /// Returns the finalized height this readiness was decided at.

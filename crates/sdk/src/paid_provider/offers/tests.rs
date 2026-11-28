@@ -1,7 +1,7 @@
 use super::*;
 use hellas_auth::ProducerSigningKey;
 use hellas_auth::test_support::actors::{FRIEND, ROOT};
-use hellas_channel::model::work::{JobPaymentPolicy, PaidChannelPolicyV1};
+use hellas_channel::model::work::PaidChannelPolicyV1;
 use hellas_channel::work_store::discover_setups;
 use hellas_kernel::{EdgeValues, Fees, List};
 use hellas_private::StoreLocation;
@@ -39,7 +39,7 @@ fn options(root: &Path) -> ProvisionOptions {
                 delivery_credit_limit: 40,
             },
             invocation_policy: hellas_channel::test_support::channel::work_policy(),
-            payment_policy: JobPaymentPolicy { fixed_price: 10 },
+            fixed_price: 10,
             expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
         },
     }
@@ -162,7 +162,7 @@ async fn signed_offer_rejects_changed_policy_funding_enrollment_and_addresses() 
     ] {
         let mut changed = original.clone();
         match field {
-            "policy" => changed["offer"][field]["payment_policy"]["fixed_price"] = 9.into(),
+            "policy" => changed["offer"][field]["fixed_price"] = 9.into(),
             "omission_bond" => changed["offer"][field] = 102.into(),
             "addresses" => changed["offer"][field] = serde_json::json!(["127.0.0.1:9001"]),
             _ => {

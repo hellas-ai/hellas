@@ -5,7 +5,7 @@ use hellas_xet::{MIN_CHUNK_SIZE, SingleChunkHasher, XetHash};
 use crate::canonical::{ENVELOPE_SIZE, decode_envelope, decode_field, encode_envelope, tag};
 use crate::{BlockHeight, Decode, DecodeError, Encode, NetworkId, PayloadHash, Writer};
 
-const AUTHORIZE_DOMAIN: &[u8] = b"hellas.work.paid-job-authorize.v3";
+const AUTHORIZE_DOMAIN: &[u8] = b"hellas.work.paid-job-authorize.v4";
 const RESULT_DOMAIN: &[u8] = b"hellas.work.paid-job-result.v2";
 
 /// Finalized block anchoring a proposal's deadlines.
@@ -50,8 +50,6 @@ pub struct WorkAuthorization {
     pub channel_id: XetHash,
     /// Execution policy digest.
     pub work_policy_digest: XetHash,
-    /// Price policy digest.
-    pub payment_policy_digest: XetHash,
     /// Exact prepared-input bytes.
     pub input_content: WorkContentRef,
     /// Digest binding the prepared input to the channel.
@@ -85,7 +83,7 @@ impl WorkAuthorization {
 }
 
 impl Encode for WorkAuthorization {
-    const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE + 10 * 32 + 5 * 8 + 1;
+    const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE + 9 * 32 + 5 * 8 + 1;
 
     fn encoded_size(&self) -> usize {
         Self::MAX_ENCODED_SIZE
@@ -95,7 +93,6 @@ impl Encode for WorkAuthorization {
         encode_envelope(writer, tag::WORK_AUTHORIZATION);
         self.channel_id.encode_to(writer);
         self.work_policy_digest.encode_to(writer);
-        self.payment_policy_digest.encode_to(writer);
         self.input_content.id.encode_to(writer);
         self.input_content.bytes.encode_to(writer);
         self.prepared_input_digest.encode_to(writer);
@@ -121,7 +118,6 @@ impl Decode for WorkAuthorization {
         let authorization = Self {
             channel_id: decode_field(buf, &mut offset)?,
             work_policy_digest: decode_field(buf, &mut offset)?,
-            payment_policy_digest: decode_field(buf, &mut offset)?,
             input_content: WorkContentRef {
                 id: decode_field(buf, &mut offset)?,
                 bytes: decode_field(buf, &mut offset)?,

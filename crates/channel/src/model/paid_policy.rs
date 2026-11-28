@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub struct PaidPolicy {
     pub channel_policy: PaidChannelPolicyV1,
     pub invocation_policy: InvocationPolicy,
-    pub payment_policy: JobPaymentPolicy,
+    pub fixed_price: u64,
     #[serde(with = "timing")]
     pub timing: WorkPaymentTiming,
     #[serde(with = "edge_values")]
@@ -51,7 +51,7 @@ pub struct StoredPaidPolicy {
 impl PaidPolicy {
     pub fn check(&self) -> Result<(), PaidWorkError> {
         self.invocation_policy.validate()?;
-        self.payment_policy.check()?;
+        check_fixed_price(self.fixed_price)?;
         if self
             .timing
             .deadlines(
@@ -66,7 +66,7 @@ impl PaidPolicy {
         }
         let capacity = self
             .jobs_per_channel
-            .checked_mul(self.payment_policy.fixed_price)
+            .checked_mul(self.fixed_price)
             .filter(|n| *n > 0)
             .ok_or(PaidWorkError::Mismatch {
                 field: "jobs_per_channel",
@@ -81,8 +81,8 @@ impl PaidPolicy {
                 field: "channel capacity or omission collateral",
             });
         }
-        if self.channel_policy.compute_credit_limit < self.payment_policy.fixed_price
-            || self.channel_policy.delivery_credit_limit < self.payment_policy.fixed_price
+        if self.channel_policy.compute_credit_limit < self.fixed_price
+            || self.channel_policy.delivery_credit_limit < self.fixed_price
             || self.offers.max_open_offers == 0
             || !(1..=1_000_000).contains(&self.offers.channel_lifetime_blocks)
         {
@@ -101,7 +101,7 @@ impl StoredPaidPolicy {
             policy_salt: self.policy_salt,
             channel_policy: self.policy.channel_policy,
             invocation_policy: self.policy.invocation_policy.clone(),
-            payment_policy: self.policy.payment_policy,
+            fixed_price: self.policy.fixed_price,
             timing: self.policy.timing,
             expected_payment_values: self.policy.expected_payment_values,
         }

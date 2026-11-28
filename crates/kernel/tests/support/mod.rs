@@ -47,7 +47,6 @@ pub(crate) fn work_authorization(
     WorkAuthorization {
         channel_id,
         work_policy_digest: digest(1),
-        payment_policy_digest: digest(2),
         input_content: WorkContentRef {
             id: digest(3),
             bytes: 1,

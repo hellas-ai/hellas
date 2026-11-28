@@ -1075,7 +1075,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         let authorization = hellas_channel::job::propose(
             ready.channel(),
             &fixture::work_policy(),
-            &fixture::payment_policy(),
+            fixture::fixed_price(),
             &prepared,
             nonce.into(),
             fixture::anchor_at(fixture::CURSOR),

@@ -62,7 +62,6 @@ pub fn encode_kernel<E: Encode>(value: &E) -> Vec<u8> {
 const PAID_CHANNEL_POLICY: &[u8] = b"hellas.work.paid-channel-policy.v1";
 
 /// The job authorization, whose digest is the `work_id`.
-const JOB_PAYMENT_POLICY: &[u8] = b"hellas.work.job-payment-policy.v3";
 /// The provider's signed result.
 /// The client's binding of one certificate to one job's result.
 const PAYMENT_BINDING: &[u8] = b"hellas.work.payment-binding.v1";
@@ -81,7 +80,6 @@ pub(crate) mod tag {
     pub(crate) const PAID_CHANNEL_POLICY: u8 = 0;
     pub(crate) const GRANT_WORK_RESULT: u8 = 3;
     pub(crate) const PAYMENT_BINDING: u8 = 4;
-    pub(crate) const JOB_PAYMENT_POLICY: u8 = 11;
     pub(crate) const GRANT_JOB_AUTHORIZATION_V1: u8 = 10;
 }
 
@@ -497,7 +495,6 @@ const fn wider(a: usize, b: usize) -> usize {
 const WIDEST_RECORD: usize = {
     let widths = [
         PaidChannelPolicyV1::ENCODED_SIZE,
-        JobPaymentPolicy::ENCODED_SIZE,
         WorkAuthorization::ENCODED_SIZE,
         crate::model::grant::GrantJobAuthorizationV1::ENCODED_SIZE,
         crate::model::grant::GrantResult::ENCODED_SIZE,
@@ -514,7 +511,6 @@ const WIDEST_RECORD: usize = {
 const LONGEST_DOMAIN: usize = {
     let domains = [
         PAID_CHANNEL_POLICY,
-        JOB_PAYMENT_POLICY,
         crate::model::grant::GRANT_JOB_AUTHORIZE,
         crate::model::grant::GRANT_RESULT_DOMAIN,
         PAYMENT_BINDING,
@@ -775,10 +771,9 @@ pub(crate) fn check_authorization_core(
     channel: &PaidChannel,
     authorization: &WorkAuthorization,
     policy_digest: Digest,
-    payment: &JobPaymentPolicy,
+    fixed_price: u64,
     finalized_height: u64,
 ) -> Result<Digest, PaidWorkError> {
-    payment.check()?;
     let terms = channel.payment_terms();
     let expected = [
         (
@@ -788,11 +783,6 @@ pub(crate) fn check_authorization_core(
         (
             "work_policy_digest",
             authorization.work_policy_digest.as_bytes() == policy_digest.as_bytes(),
-        ),
-        (
-            "payment_policy_digest",
-            authorization.payment_policy_digest
-                == job_payment_policy_digest(channel.network(), channel.id(), payment),
         ),
     ];
     for (field, holds) in expected {
@@ -810,18 +800,10 @@ pub(crate) fn check_authorization_core(
             max_job_price,
         });
     }
-    if authorization.price != payment.fixed_price {
+    if authorization.price != fixed_price {
         return Err(PaidWorkError::Mismatch { field: "price" });
     }
 
-    // The policy is per-authorization and only its digest is
-    // signed, so a channel may see many of them. The credit limits are
-    // per-channel and are opened once, at construction. That is why the
-    // two are compared here, against this job's price, rather than once
-    // at setup against whichever policy happened to be in hand: a
-    // defaulting client's gain is bounded by these two limits, so a
-    // limit below one job's price is a job's worth of value the ledger
-    // never accounted for.
     let credit = channel.channel_policy();
     for (field, limit) in [
         (
@@ -1102,70 +1084,15 @@ impl CreditLedger {
         Ok(())
     }
 }
-
-/// The price of one successfully completed job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobPaymentPolicy {
-    pub fixed_price: u64,
-}
-
-impl FixedPrivateRecord for JobPaymentPolicy {
-    const TAG: u8 = tag::JOB_PAYMENT_POLICY;
-    const BODY_SIZE: usize = 8;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        put_u64(out, self.fixed_price);
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            fixed_price: reader.u64()?,
-        })
-    }
-}
-
-impl JobPaymentPolicy {
-    /// Rejects a zero price.
-    pub fn check(&self) -> Result<(), PaidWorkError> {
-        if self.fixed_price == 0 {
-            return Err(PaidWorkError::PolicyZero {
-                field: "fixed_price",
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Network- and channel-bound payment terms digest.
-pub fn job_payment_policy_digest(
-    network: NetworkId,
-    channel: Digest,
-    policy: &JobPaymentPolicy,
-) -> Digest {
-    versioned_record_digest(JOB_PAYMENT_POLICY, network, channel, &policy.encode())
-}
-
-/// Checks the payment terms retained for an accepted job, without reapplying
-/// its acceptance deadline during execution or delivery.
-pub fn check_payment_policy_binding(
-    channel: &PaidChannel,
-    authorization: &WorkAuthorization,
-    payment: &JobPaymentPolicy,
-) -> Result<(), PaidWorkError> {
-    payment.check()?;
-    if authorization.payment_policy_digest
-        != job_payment_policy_digest(channel.network(), channel.id(), payment)
-    {
-        return Err(PaidWorkError::Mismatch {
-            field: "payment_policy_digest",
+pub(crate) fn check_fixed_price(price: u64) -> Result<(), PaidWorkError> {
+    if price == 0 {
+        return Err(PaidWorkError::PolicyZero {
+            field: "fixed_price",
         });
-    }
-    if authorization.price != payment.fixed_price {
-        return Err(PaidWorkError::Mismatch { field: "price" });
     }
     Ok(())
 }
+
 pub(crate) fn versioned_record_digest(
     domain: &[u8],
     network: NetworkId,

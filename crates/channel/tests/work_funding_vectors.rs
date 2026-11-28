@@ -3,9 +3,7 @@ use hellas_auth::Digest;
 use hellas_auth::authority::{GrantId, NodeKey, PrincipalId, ResourceId, Revision, UnixMillis};
 use hellas_channel::job;
 use hellas_channel::model::grant::*;
-use hellas_channel::model::work::{
-    JobPaymentPolicy, PrivateRecord, WorkAuthorization, job_payment_policy_digest,
-};
+use hellas_channel::model::work::{PrivateRecord, WorkAuthorization};
 use hellas_kernel::{
     BlockHeight, NetworkId, PayloadHash, WorkAnchor, WorkContentRef, WorkRetention,
 };
@@ -33,8 +31,7 @@ fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 const INVOCATION: &str = "82781b68656c6c61732e696e766f636174696f6e2e706f6c6963792e7632a2666c696d697473a4696d61785f73746570731a090a0b0c706d61785f6f75747075745f62797465731a05060708706d61785f75706c6f61645f62797465731a0102030474657865637574696f6e5f74696d656f75745f6d731a111213146a61646d697373696f6e7381a2646b696e6467636f6d70757465696576616c7561746f72781a68656c6c61732f636174656e612d646661643837343338303138";
-const PAYMENT: &str = "010b0102030405060708";
-const PAID: &str = "0121010101010101010101010101010101010101010101010101010101010101010106060606060606060606060606060606060606060606060606060606060606060707070707070707070707070707070707070707070707070707070707070707606060606060606060606060606060606060606060606060606060606060606061626364656667680808080808080808080808080808080808080808080808080808080808080808010203040506070811121314151617180b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b09090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d3132333435363738212223242526272801";
+const PAID: &str = "012101010101010101010101010101010101010101010101010101010101010101010606060606060606060606060606060606060606060606060606060606060606606060606060606060606060606060606060606060606060606060606060606061626364656667680808080808080808080808080808080808080808080808080808080808080808010203040506070811121314151617180b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b09090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d3132333435363738212223242526272801";
 const GRANT: &str = "010a01010101010101010101010101010101010101010101010101010101010101010f0f0f0f0f0f0f0f0202020202020202020202020202020203030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d04040404040404040e0e0e0e0e0e0e0e05050505050505050505050505050505050505050505050505050505050505056060606060606060606060606060606060606060606060606060606060606060616263646566676806060606060606060606060606060606060606060606060606060606060606060707070707070707080808080808080809090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c";
 
 fn invocation() -> InvocationPolicy {
@@ -48,16 +45,10 @@ fn invocation() -> InvocationPolicy {
         },
     }
 }
-fn payment() -> JobPaymentPolicy {
-    JobPaymentPolicy {
-        fixed_price: 0x0102030405060708,
-    }
-}
 fn paid() -> WorkAuthorization {
     WorkAuthorization {
         channel_id: d(1),
         work_policy_digest: d(6),
-        payment_policy_digest: d(7),
         input_content: WorkContentRef {
             id: d(0x60),
             bytes: 0x6162636465666768,
@@ -123,13 +114,12 @@ fn record<R: PrivateRecord + std::fmt::Debug + PartialEq>(value: R, expected: &s
 #[test]
 fn record_bytes_and_all_envelopes_are_pinned() {
     assert_eq!(hex(&invocation().canonical_bytes().unwrap()), INVOCATION);
-    record(payment(), PAYMENT, 10);
-    record(paid(), PAID, 363);
+    record(paid(), PAID, 331);
     record(grant(), GRANT, 314);
 }
 #[test]
 fn obsolete_authorization_widths_and_policy_tags_are_refused() {
-    for size in [330, 402] {
+    for size in [330, 363, 402] {
         let mut old = bytes(PAID);
         old.resize(size, 0);
         assert!(WorkAuthorization::decode(&old).is_err());
@@ -151,15 +141,8 @@ fn independent_preimages_match_the_versioned_digest_domains() {
             job::policy_digest(network(), channel(), &invocation()).unwrap(),
         ),
         (
-            "payment",
-            "hellas.work.job-payment-policy.v3",
-            PAYMENT,
-            channel(),
-            job_payment_policy_digest(network(), channel(), &payment()),
-        ),
-        (
             "paid",
-            "hellas.work.paid-job-authorize.v3",
+            "hellas.work.paid-job-authorize.v4",
             PAID,
             channel(),
             paid().work_id(network(), channel()),
@@ -242,16 +225,10 @@ fn grant_channel_separates_every_identity_and_generation() {
     );
 }
 #[test]
-fn a_zero_payment_term_is_rejected_independently_of_application_bounds() {
-    payment().check().unwrap();
-    assert!(JobPaymentPolicy { fixed_price: 0 }.check().is_err());
-}
-
-#[test]
-fn payment_and_work_policy_commitments_are_independent_signed_fields() {
+fn price_and_work_policy_commitment_are_independent_signed_fields() {
     let first = paid().work_id(network(), channel());
     let mut changed = paid();
-    changed.payment_policy_digest = d(80);
+    changed.price += 1;
     assert_ne!(first, changed.work_id(network(), channel()));
     changed = paid();
     changed.work_policy_digest = d(80);

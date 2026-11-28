@@ -51,7 +51,7 @@ An evaluator-only rule also admits arbitrary programs on that evaluator.
 Only a rule pinning a program or model can declare `pure_setup_entries`.
 Fetch has its own admission in the same policy.
 
-`payment_policy.fixed_price` sets the price per completed job.
+`fixed_price` sets the price per completed job.
 `channel_policy` limits credit and `offers` bounds automatic funding. The signed
 `timing` record commits the admission, dispatch, delivery and oracle-grace
 margins in finalized blocks and the close response window. New offers default to a 600,000 ms response window. Consensus accepts a

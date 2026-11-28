@@ -54,7 +54,7 @@ use hellas_chain::test_support::devnet::{
     Devnet, DevnetConfig, GenesisOwner, OwnerKind, delegate_allocation, run,
 };
 use hellas_chain::{FinalizedWorkView as _, LightClient as _};
-use hellas_channel::model::work::{JobPaymentPolicy, PaidChannelPolicyV1};
+use hellas_channel::model::work::PaidChannelPolicyV1;
 use hellas_channel::test_support::{HANG_GUARD, enrollment, test_responses_contract};
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -374,7 +374,7 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
             delivery_credit_limit: 40,
         },
         invocation_policy: work_policy(),
-        payment_policy: JobPaymentPolicy { fixed_price: PRICE },
+        fixed_price: PRICE,
         expected_payment_values: EdgeValues::new(CLIENT_FUNDING, 0, Fees::ZERO),
         jobs_per_channel: 10,
         offers: hellas_channel::model::paid_policy::OfferPolicy {

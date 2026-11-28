@@ -298,7 +298,7 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
         provider_addrs: vec![],
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
-        expected_price: policy.payment_policy.fixed_price,
+        expected_price: policy.fixed_price,
         timeout: Some(Duration::from_secs(30)),
     };
     assert!(matches!(
@@ -312,7 +312,7 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
     ));
     // The requested price is a ceiling: a cheaper quote passes this check,
     // a dearer one is refused before anything is signed.
-    let price = policy.payment_policy.fixed_price;
+    let price = policy.fixed_price;
     let higher = PaidWorkOptions {
         expected_price: price + 1,
         ..args.clone()
@@ -542,7 +542,7 @@ fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvoca
     .unwrap();
     let policy = ProviderChannelPolicy {
         timing: hellas_channel::test_support::channel::TEST_TIMING,
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: hellas_kernel::NetworkId::new("paid-client-test").unwrap(),
         policy_salt: [8; 32],
         channel_policy: PaidChannelPolicyV1 {
@@ -607,8 +607,8 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+fn fixed_price() -> u64 {
+    10
 }
 
 use hellas_channel::test_support::test_responses_contract;
@@ -796,7 +796,7 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         provider_addrs: server.bound_sockets().to_vec(),
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
-        expected_price: policy.payment_policy.fixed_price,
+        expected_price: policy.fixed_price,
         timeout: None,
     };
     let settlement = crate::test_support::signer(1);

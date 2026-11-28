@@ -1264,7 +1264,7 @@ fn payment_terms() -> WorkPaymentTerms {
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
         timing: hellas_channel::test_support::channel::TEST_TIMING,
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -1415,7 +1415,7 @@ fn authorization() -> WorkAuthorization {
     match hellas_channel::job::propose(
         descriptor().channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(),
         1,
         anchor(ORIGIN),
@@ -1731,11 +1731,7 @@ fn pending_contest(responded: bool) -> RegistryChunk {
     value.extend_from_slice(&contest_start_id().to_bytes());
     value.extend_from_slice(&response_deadline_ms().to_be_bytes());
     value.extend_from_slice(&0_u64.to_be_bytes());
-    let final_cumulative = if responded {
-        payment_policy().fixed_price
-    } else {
-        0
-    };
+    let final_cumulative = if responded { fixed_price() } else { 0 };
     value.extend_from_slice(&final_cumulative.to_be_bytes());
     value.push(u8::from(responded));
     value.push(u8::from(responded));
@@ -2532,7 +2528,7 @@ impl OfferFixture {
         match hellas_channel::job::propose(
             self.descriptor().channel(),
             &work_policy(),
-            &payment_policy(),
+            fixed_price(),
             &self.prepared_bundle(),
             1,
             anchor(ORIGIN),
@@ -4123,8 +4119,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+fn fixed_price() -> u64 {
+    10
 }
 
 #[tokio::test]

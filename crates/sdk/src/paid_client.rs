@@ -824,7 +824,7 @@ impl PaidWorkSession {
         if let Some(purchase) = purchase.as_deref() {
             purchase.ensure_chain(self)?;
         }
-        let quoted = self.descriptor.payment_policy().fixed_price;
+        let quoted = self.descriptor.fixed_price();
         if quoted != job.price() {
             return Err(crate::transact::TransactError::Price {
                 quoted,
@@ -1479,13 +1479,21 @@ impl PaidDelivery {
             return Err(PaidClientError::InvocationFailed { work_id, reason });
         }
         client.client().await?.verified(work_id, &prepared).await?;
+        let job_price = client
+            .with_state(|state| {
+                state
+                    .job_by_id(work_id)
+                    .map(|job| job.authorization().price)
+            })
+            .await?
+            .ok_or(PaidClientError::MissingState("accepted job price"))?;
         Ok(PaidWorkResult {
             setup_id,
             payment_edge: ready.channel().payment_edge(),
             channel_id: ready.channel().id(),
             work_id,
             acceptance_signature,
-            job_price: ready.payment_policy().fixed_price,
+            job_price,
             credited_cumulative: 0,
             transcript,
             output,

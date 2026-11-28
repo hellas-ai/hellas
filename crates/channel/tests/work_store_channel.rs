@@ -237,17 +237,15 @@ fn job_at(channel: &PaidChannel, nonce: u64, credited: u64) -> Job {
 }
 
 fn authorization_for(channel: &PaidChannel, nonce: u64) -> WorkAuthorization {
-    let mut authorization = hellas_channel::job::propose(
+    hellas_channel::job::propose(
         channel,
         &fixture::work_policy(),
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &bundle(nonce),
         nonce,
         fixture::anchor_at(0),
     )
-    .unwrap();
-    authorization.payment_policy_digest = Digest::from_bytes([0xec; 32]);
-    authorization
+    .unwrap()
 }
 
 fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
@@ -256,7 +254,7 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
     let authorization = hellas_channel::job::propose(
         channel,
         &fixture::fetch_policy(),
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         u64::from(nonce),
         fixture::anchor_at(0),

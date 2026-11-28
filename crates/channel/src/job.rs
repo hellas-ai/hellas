@@ -1,9 +1,8 @@
 //! Invocation binding shared by paid and granted jobs.
 use crate::model::grant::{GrantJobAuthorizationV1, GrantResult};
 use crate::model::work::{
-    EncodedNetwork, JobPaymentPolicy, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization,
-    WorkResult, WorkResultOutcome, check_authorization_core, job_payment_policy_digest,
-    rpc_content, work_content, work_id, xfh,
+    EncodedNetwork, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization, WorkResult,
+    WorkResultOutcome, check_authorization_core, rpc_content, work_content, work_id, xfh,
 };
 use hellas_auth::{Digest, PublicKey};
 use hellas_kernel::{Key, NetworkId, WorkRetention};
@@ -109,7 +108,7 @@ pub fn prepared_input_digest(
 pub fn propose(
     channel: &PaidChannel,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicy,
+    fixed_price: u64,
     input: &PreparedInvocation,
     proposal_nonce: u64,
     anchor: WorkAnchor,
@@ -122,7 +121,6 @@ pub fn propose(
     Ok(WorkAuthorization {
         channel_id: channel.id(),
         work_policy_digest: policy_digest(channel.network(), channel.id(), policy)?,
-        payment_policy_digest: job_payment_policy_digest(channel.network(), channel.id(), payment),
         input_content: work_content(ContentRef::for_bytes(&input.canonical_bytes()?)),
         prepared_input_digest: prepared_input_digest(channel, input)?,
         proposal_nonce,
@@ -132,7 +130,7 @@ pub fn propose(
         route_commitment,
         contract_commitment,
         max_transcript_bytes: facts.max_spool_bytes,
-        price: payment.fixed_price,
+        price: fixed_price,
         retention: if facts.retention.should_retain() {
             WorkRetention::Retain
         } else {
@@ -145,14 +143,14 @@ pub fn check_authorization(
     channel: &PaidChannel,
     a: &WorkAuthorization,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicy,
+    fixed_price: u64,
     height: u64,
 ) -> Result<Digest, PaidWorkError> {
     check_authorization_core(
         channel,
         a,
         policy_digest(channel.network(), channel.id(), policy)?,
-        payment,
+        fixed_price,
         height,
     )
 }

@@ -232,8 +232,8 @@ fn terminal_payload() -> Vec<u8> {
     .expect("a legal terminal payload")
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 250 }
+fn fixed_price() -> u64 {
+    250
 }
 
 fn fetch_policy() -> InvocationPolicy {
@@ -280,7 +280,7 @@ fn propose(
     let mut authorization = job::propose(
         channel,
         &fetch_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(),
         PROPOSAL_NONCE,
         anchor(),
@@ -362,11 +362,11 @@ fn golden_fetch_invocation_digests_are_pinned() {
         "b5f2ef72744380fc2fcf5c506f865c311d6e2e8f21894de692a7b7f14adb7f6f",
         "d38a375cab6f0be6e3564f46af450639211ce734d5f18b3a6e4c5b27d50a6142",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "453c7e693bdec4434a36c15ffdf40574a7aab1f69b0fc5582f78b52393972d85",
+        "8e780543a93d7feb18fe9c06544e575e62e85b939ccca5ff2f9cba223a2a26b5",
         "bccf5d4dd97b81660d9c0296f4039922ae875fa067a21b0e6940b5fccc679297",
         "413bc901a9367bc949f5d53dfbe151e10aa0d9b7da9d748436496b576bc4c368",
         "6e223dd82ad6548d1fa38373aaec2b6dc9baf3e856b1910f17e8c776ddcec1f0",
-        "7313f132e14d728b907e64366f05854ab2c8a92d106b83f25f89db9eb52deae9",
+        "00da570a9d02cbe33a7ed1b2d461797a9ac2dc7628f1d9ac85e057bc49d39d60",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
@@ -441,7 +441,7 @@ fn policy_fields_and_route_are_bound_to_owner_authorization() {
             job::policy_digest(network(), channel().id(), &policy).unwrap(),
             a.work_policy_digest
         );
-        assert!(job::check_authorization(&channel(), &a, &policy, &payment_policy(), 900).is_err());
+        assert!(job::check_authorization(&channel(), &a, &policy, fixed_price(), 900).is_err());
     }
 }
 
@@ -582,9 +582,7 @@ fn records_do_not_cross_channels_or_networks() {
     ] {
         assert_ne!(work_id(&here, &a), work_id(&other, &a));
         assert_ne!(result_digest(&here, &r), result_digest(&other, &r));
-        assert!(
-            job::check_authorization(&other, &a, &fetch_policy(), &payment_policy(), 900).is_err()
-        );
+        assert!(job::check_authorization(&other, &a, &fetch_policy(), fixed_price(), 900).is_err());
         assert!(job::check_paid_input(&other, &a, &fetch_policy(), &input).is_err());
     }
 }
@@ -714,7 +712,7 @@ fn the_real_input_constructor_passes_the_whole_pipeline() {
         &channel(),
         &a,
         &fetch_policy(),
-        &payment_policy(),
+        fixed_price(),
         anchor().height.get(),
     )
     .unwrap();

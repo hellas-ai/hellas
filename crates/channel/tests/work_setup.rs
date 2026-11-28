@@ -88,7 +88,7 @@ fn payment_values() -> EdgeValues {
 
 fn config() -> WorkChannelConfig {
     WorkChannelConfig {
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
         payment_edge: payment_edge(),
         payment_terms: payment_terms(),
@@ -356,7 +356,7 @@ fn a_descriptor_opens_only_against_its_own_committed_policy() {
     );
 
     let mut zero_price = config();
-    zero_price.payment_policy.fixed_price = 0;
+    zero_price.fixed_price = 0;
     assert_eq!(
         WorkChannelDescriptor::open(zero_price),
         Err(WorkSetupError::Record(PaidWorkError::PolicyZero {
@@ -639,8 +639,8 @@ fn readiness_reprices_the_economics_against_the_funded_edge() {
 fn close_descriptor_round_trips_without_new_work_policy() {
     let armed = descriptor().close_descriptor();
     let bytes = armed.encode().unwrap();
-    assert_eq!(bytes[0], 4);
-    for version in [1, 2, 3] {
+    assert_eq!(bytes[0], 5);
+    for version in [1, 2, 3, 4] {
         let mut legacy = bytes.clone();
         legacy[0] = version;
         assert_eq!(
@@ -674,6 +674,6 @@ fn close_descriptor_round_trips_without_new_work_policy() {
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
-    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
+fn fixed_price() -> u64 {
+    10
 }

@@ -165,7 +165,7 @@ async fn transact_inner(
     if let Some(purchase) = options.purchase.as_deref() {
         purchase.ensure_chain(session)?;
     }
-    let quoted = session.descriptor().payment_policy().fixed_price;
+    let quoted = session.descriptor().fixed_price();
     if quoted != job.price() {
         return Err(TransactError::Price {
             quoted,

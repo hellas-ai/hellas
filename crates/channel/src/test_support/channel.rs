@@ -265,8 +265,8 @@ pub fn settlement() -> WorkPaymentSettlement {
     settlement
 }
 
-pub fn payment_policy() -> crate::model::work::JobPaymentPolicy {
-    crate::model::work::JobPaymentPolicy { fixed_price: PRICE }
+pub fn fixed_price() -> u64 {
+    PRICE
 }
 
 pub fn environment() -> compute::Environment {
@@ -715,7 +715,7 @@ pub fn descriptor() -> WorkChannelDescriptor {
 
 pub fn descriptor_with(policy: InvocationPolicy) -> WorkChannelDescriptor {
     let config = WorkChannelConfig {
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
         payment_edge: payment_edge(),
         payment_terms: payment_terms(),
@@ -766,7 +766,7 @@ pub fn authorization() -> WorkAuthorization {
     match crate::job::propose(
         ready().channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(NONCE),
         u64::from(NONCE),
         anchor_at(CURSOR),

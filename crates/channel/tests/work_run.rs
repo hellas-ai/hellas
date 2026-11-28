@@ -17,7 +17,7 @@ use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{WorkAuthorization, result_digest, signing_hash, work_id};
 use hellas_channel::test_support::channel::{
     CURSOR, PRICE, PROMPT_TOKENS, advance, bundle, bundle_bytes, client, commit, deadlines,
-    descriptor, descriptor_with, invocation_request, manifest, origin, payment_policy, provider,
+    descriptor, descriptor_with, fixed_price, invocation_request, manifest, origin, provider,
     provider_producer, settlement, work_policy,
 };
 use hellas_channel::work::{
@@ -103,7 +103,7 @@ fn authorization(nonce: u8) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         u64::from(nonce),
         hellas_channel::test_support::channel::anchor_at(CURSOR),

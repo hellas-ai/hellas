@@ -1170,7 +1170,7 @@ async fn record_unsigned_proposal(
     let authorization = hellas_channel::job::propose(
         descriptor.channel(),
         descriptor.invocation_policy(),
-        descriptor.payment_policy(),
+        descriptor.fixed_price(),
         &input,
         nonce,
         hellas_kernel::WorkAnchor {
