@@ -177,6 +177,39 @@ pub enum CloseError {
     BondTimeoutUnavailable,
 }
 
+/// Builds a permissionless slash from a retained signed witness and live lease.
+pub fn due_violation(
+    state: &crate::work_store::Channel,
+    observed: &ObservedChannel<'_>,
+) -> Option<Tx> {
+    let channel = state.channel();
+    let terms = channel.payment_terms();
+    let (bond_edge, bond_terms) = terms.bond()?;
+    let evidence = state.violation()?;
+    let hellas_kernel::LeaseSlots::Present(lease) = observed.lease else {
+        return None;
+    };
+    let live_bond = observed
+        .bond
+        .filter(|edge| edge.terms() == bond_terms.hash());
+    if live_bond.is_none()
+        || lease.bond_edge() != bond_edge
+        || lease.payment_edge() != channel.payment_edge()
+        || lease.payment_terms_hash() != channel.payment_terms_hash()
+        || observed.height >= terms.filing_cutoff()?
+    {
+        return None;
+    }
+    Some(Tx::close(
+        bond_edge,
+        hellas_kernel::Proof::Violation {
+            payment_terms: terms.clone(),
+            evidence: *evidence,
+        },
+        bond_terms.slash_route.outputs(),
+    ))
+}
+
 /// Builds the stake recovery transaction after the evidence filing cutoff.
 pub fn due_bond_timeout(
     state: &crate::work_store::Channel,
@@ -773,59 +806,67 @@ where
     T: TxSink + ?Sized,
     V: SigVerifier,
 {
-    let step = 'borrow: {
+    let (step, violation) = {
         let mut store = channel.store().await?;
         observe(&mut store, observed, verifier).await?;
-        let state = store.state();
-        if state.close_settled().is_some() {
-            break 'borrow CloseStep::Reached(CloseProgress::Settled);
-        }
-        if let Some((start_id, _)) = state.close_opened() {
-            break 'borrow CloseStep::Reached(CloseProgress::Opened { start_id });
-        }
-        let Some(start) = state.includable_close_start(state.cursor().0) else {
-            break 'borrow CloseStep::Reached(CloseProgress::Nothing);
+        let violation = due_violation(store.state(), observed);
+        let step = 'borrow: {
+            let state = store.state();
+            if state.close_settled().is_some() {
+                break 'borrow CloseStep::Reached(CloseProgress::Settled);
+            }
+            if let Some((start_id, _)) = state.close_opened() {
+                break 'borrow CloseStep::Reached(CloseProgress::Opened { start_id });
+            }
+            let Some(start) = state.includable_close_start(state.cursor().0) else {
+                break 'borrow CloseStep::Reached(CloseProgress::Nothing);
+            };
+            CloseStep::Start {
+                valid_through: start.valid_through_height(),
+                tx: Box::new(Tx::move_action(hellas_kernel::Move::StartPaymentClose(
+                    start.clone(),
+                ))),
+            }
         };
-        CloseStep::Start {
-            valid_through: start.valid_through_height(),
-            tx: Box::new(Tx::move_action(hellas_kernel::Move::StartPaymentClose(
-                start.clone(),
-            ))),
-        }
+        (step, violation)
     };
-    match step {
-        // The answer, in the order a crash has to survive: the record
-        // is fixed under one borrow, and the bytes are offered while
-        // nothing is borrowed.
+    let progress = match step {
         CloseStep::Reached(CloseProgress::Opened { start_id }) => {
             if let Some(response) = channel.fix_answer(start_id).await? {
                 sink.submit(response).await?;
-                return Ok(CloseProgress::Opened { start_id });
+                CloseProgress::Opened { start_id }
+            } else {
+                let PendingSlot::Present(pending) = observed.pending else {
+                    return Err(CloseError::NoContest.into());
+                };
+                if pending.responded() || observed.certified_at_ms >= pending.response_deadline_ms()
+                {
+                    let (descriptor, settlement) = {
+                        let store = channel.store().await?;
+                        (store.state().channel().clone(), store.state().settlement())
+                    };
+                    let outcome = sink
+                        .submit(adjudicated_close(&descriptor, settlement, &pending)?)
+                        .await?;
+                    CloseProgress::AdjudicationSubmitted { start_id, outcome }
+                } else {
+                    CloseProgress::Opened { start_id }
+                }
             }
-            let (descriptor, settlement) = {
-                let store = channel.store().await?;
-                (store.state().channel().clone(), store.state().settlement())
-            };
-            let PendingSlot::Present(pending) = observed.pending else {
-                return Err(CloseError::NoContest.into());
-            };
-            if pending.responded() || observed.certified_at_ms >= pending.response_deadline_ms() {
-                let outcome = sink
-                    .submit(adjudicated_close(&descriptor, settlement, &pending)?)
-                    .await?;
-                return Ok(CloseProgress::AdjudicationSubmitted { start_id, outcome });
-            }
-            Ok(CloseProgress::Opened { start_id })
         }
-        CloseStep::Reached(progress) => Ok(progress),
+        CloseStep::Reached(progress) => progress,
         CloseStep::Start { valid_through, tx } => {
             let outcome = sink.submit(*tx).await?;
-            Ok(CloseProgress::Submitted {
+            CloseProgress::Submitted {
                 valid_through,
                 outcome,
-            })
+            }
         }
+    };
+    if let Some(tx) = violation {
+        sink.submit(tx).await?;
     }
+    Ok(progress)
 }
 
 /// What one close step decided under its borrow, and must now do

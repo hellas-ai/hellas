@@ -11,6 +11,100 @@ use hellas_rpc::{Assurance, ProviderEnrollmentBundle};
 use hellas_wire::{MethodMarker, StreamTransport, WireStatus};
 
 #[tokio::test]
+async fn immediate_filing_offers_retained_proof_and_keeps_it_on_submission_error() {
+    use hellas_channel::model::work::{result_digest, signing_hash, work_id};
+    use hellas_channel::test_support::channel as fixture;
+    use hellas_channel::work_close::{BlockSourceError, TxSink};
+    use hellas_channel::work_store::ChannelRecord;
+    use hellas_kernel::{Proof, SignedWorkResult, Tx, WorkViolation, WorkViolationKind};
+
+    let root = tempfile::tempdir().unwrap();
+    let ready = fixture::ready();
+    let channel = ready.channel();
+    let authorization = fixture::authorization();
+    let checked = fixture::checked_job().await;
+    let mut result = checked
+        .client
+        .state()
+        .job_by_id(checked.id)
+        .unwrap()
+        .result()
+        .unwrap()
+        .0;
+    result.transcript_content.bytes = authorization.max_transcript_bytes + 1;
+    let id = work_id(channel, &authorization);
+    let evidence = WorkViolation {
+        authorization,
+        client_signature: fixture::client().sign(signing_hash(id)),
+        provider_signature: fixture::provider().sign(signing_hash(id)),
+        first: SignedWorkResult {
+            result,
+            signature: fixture::provider().sign(signing_hash(result_digest(channel, &result))),
+        },
+        kind: WorkViolationKind::TermsViolation,
+    };
+
+    let mut store = fixture::store_at(root.path(), &ready, Role::Client, fixture::CURSOR).await;
+    fixture::accept(&mut [&mut store]).await;
+    store
+        .commit(
+            ChannelRecord::ResultWitnessed {
+                signed: evidence.first,
+            },
+            &Secp256k1Verifier::new(),
+        )
+        .await
+        .unwrap();
+    let client =
+        ClientService::new(ClientEndpoint::new(ready.clone(), store, fixture::client()).unwrap());
+
+    #[derive(Default)]
+    struct FullMempool(std::sync::Mutex<Option<Tx>>);
+    impl TxSink for FullMempool {
+        async fn submit(
+            &self,
+            tx: Tx,
+        ) -> std::result::Result<hellas_rpc::SubmitTxOutcome, BlockSourceError> {
+            *self.0.lock().unwrap() = Some(tx);
+            Ok(hellas_rpc::SubmitTxOutcome::Full)
+        }
+    }
+    let sink = FullMempool::default();
+    let bond = fixture::bond_object();
+    let payment = fixture::payment_object();
+    let observed = fixture::observed_at(
+        fixture::CURSOR,
+        &bond,
+        &payment,
+        hellas_kernel::PendingSlot::Absent,
+    );
+    let error = submit_retained_violation(&client, &observed, &sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PaidClientError::CatchUp(_)));
+    assert!(error.to_string().contains("mempool full"));
+    let (edge, terms) = channel.payment_terms().bond().unwrap();
+    assert_eq!(
+        sink.0.into_inner().unwrap(),
+        Some(Tx::close(
+            edge,
+            Proof::Violation {
+                payment_terms: channel.payment_terms().clone(),
+                evidence
+            },
+            terms.slash_route.outputs(),
+        ))
+    );
+    assert_eq!(
+        client
+            .with_state(|state| state.violation().copied())
+            .await
+            .unwrap(),
+        Some(evidence)
+    );
+}
+
+#[tokio::test]
 async fn paid_image_burst_is_verified_and_delivered() {
     use crate::gateway_work::{GatewayEvent as _, Requester};
     use hellas_channel::test_support::channel as fixture;

@@ -88,6 +88,8 @@ impl Channel<PaymentFunding> {
                 close_responded: None,
                 close_settled: None,
                 retained_roots: BTreeMap::new(),
+                result_witnesses: BTreeMap::new(),
+                violation: None,
             },
             role,
             ledger: CreditLedger::new(),
@@ -207,6 +209,23 @@ impl Channel<PaymentFunding> {
                     });
                 }
             }
+        }
+        for signed in self.funding.result_witnesses.values() {
+            let job = self
+                .book
+                .open_job(signed.result.work_id, "restoring signed result evidence")?;
+            if job.provider_signature.is_none() {
+                return Err(ChannelStateError::WrongPhase {
+                    step: "restoring signed result evidence",
+                    phase: job.phase.name(),
+                });
+            }
+            self.check_result_witness(signed, verifier)?;
+        }
+        if let Some(evidence) = &self.funding.violation
+            && !self.valid_violation(evidence, verifier)
+        {
+            return Err(ChannelStateError::Malformed);
         }
         if (self.funding.close_settled.is_some() && !self.funding.retained_roots.is_empty())
             || self.funding.retained_roots.values().any(|root| {
@@ -829,6 +848,9 @@ impl Channel<PaymentFunding> {
                 Ok(self.record_root(*work_id, *retained_tree, applied))
             }
             ChannelRecord::PlaintextReleased { work_id } => self.apply_plaintext(*work_id),
+            ChannelRecord::ResultWitnessed { signed } => {
+                self.apply_result_witness(*signed, verifier)
+            }
             ChannelRecord::ResultVerified { work_id } => {
                 self.apply_verified(*work_id, metadata_only, supplied)
             }
@@ -839,6 +861,7 @@ impl Channel<PaymentFunding> {
                     .get(work_id)
                     .is_some_and(|job| job.provider_signature.is_none());
                 let applied = self.apply_terminated(*work_id, outcome, verifier)?;
+                self.funding.result_witnesses.remove(work_id);
                 if unaccepted {
                     self.funding.retained_roots.remove(work_id);
                 }
@@ -1529,6 +1552,90 @@ impl Channel<PaymentFunding> {
         self.book.mark_verified(work_id)
     }
 
+    /// Returns evidence retained until the stake filing cutoff.
+    #[must_use]
+    pub fn violation(&self) -> Option<&WorkViolation> {
+        self.funding.violation.as_deref()
+    }
+
+    fn valid_violation<V: SigVerifier>(&self, evidence: &WorkViolation, verifier: &V) -> bool {
+        self.channel().payment_terms().bond().is_some()
+            && evidence.verifies(
+                verifier,
+                self.network(),
+                self.channel().id(),
+                self.channel().payment_terms().parties(),
+            )
+    }
+
+    fn check_result_witness<V: SigVerifier>(
+        &self,
+        signed: &SignedWorkResult,
+        verifier: &V,
+    ) -> Result<(), ChannelStateError> {
+        self.require_role("recording signed result evidence", Role::Client)?;
+        if self.channel().payment_terms().bond().is_none() {
+            return Err(ChannelStateError::WrongChannel {
+                field: "stake evidence",
+            });
+        }
+        if !verifier.verify_sig(
+            signed.signature,
+            self.provider_key(),
+            signing_hash(result_digest(self.channel(), &signed.result)),
+        ) {
+            return Err(ChannelStateError::BadSignature {
+                slot: "result evidence",
+                party: "the provider",
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_result_witness<V: SigVerifier>(
+        &mut self,
+        signed: SignedWorkResult,
+        verifier: &V,
+    ) -> Result<Applied, ChannelStateError> {
+        self.check_result_witness(&signed, verifier)?;
+        let job = self
+            .book
+            .open_job(signed.result.work_id, "recording signed result evidence")?;
+        let provider_signature = job
+            .provider_signature
+            .ok_or(ChannelStateError::WrongPhase {
+                step: "recording signed result evidence",
+                phase: job.phase.name(),
+            })?;
+        if self.funding.violation.is_some() {
+            return Ok(Applied::Redundant);
+        }
+        let earlier = self.funding.result_witnesses.get(&job.work_id);
+        let kind = if signed.result.violates(&job.authorization) {
+            hellas_kernel::WorkViolationKind::TermsViolation
+        } else if let Some(earlier) = earlier {
+            if earlier.result == signed.result {
+                return Ok(Applied::Redundant);
+            }
+            hellas_kernel::WorkViolationKind::Equivocation(*earlier)
+        } else {
+            self.funding.result_witnesses.insert(job.work_id, signed);
+            return Ok(Applied::Changed);
+        };
+        let evidence = WorkViolation {
+            authorization: job.authorization,
+            client_signature: job.client_signature,
+            provider_signature,
+            first: signed,
+            kind,
+        };
+        if !self.valid_violation(&evidence, verifier) {
+            return Err(ChannelStateError::Malformed);
+        }
+        self.funding.violation = Some(Box::new(evidence));
+        Ok(Applied::Changed)
+    }
+
     fn apply_plaintext(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
         self.require_role("releasing plaintext", Role::Provider)?;
         let job = self.book.open_job(work_id, "releasing plaintext")?;
@@ -1915,6 +2022,37 @@ mod tests {
         assert_eq!(endpoint.state().ledger().credited_cumulative(), 0);
         assert!(endpoint.state().payment(id).is_none());
     }
+    #[tokio::test]
+    async fn checkpoint_rejects_a_witness_for_a_different_job() {
+        let checked = fixture::checked_job().await;
+        let mut state = checked.client.state().clone();
+        let ready = checked.ready;
+        let verifier = hellas_kernel::Secp256k1Verifier::new();
+        let restore = |state: &Channel| {
+            Channel::from_checkpoint(
+                &state.checkpoint_for_storage(),
+                ready.channel().clone(),
+                fixture::settlement(),
+                Role::Client,
+                &verifier,
+            )
+        };
+        assert!(restore(&state).is_ok());
+
+        let signed = state.funding.result_witnesses.get_mut(&checked.id).unwrap();
+        signed.result.work_id = Digest::from_bytes([0xd7; 32]);
+        signed.signature =
+            fixture::provider().sign(signing_hash(result_digest(ready.channel(), &signed.result)));
+
+        assert!(matches!(
+            restore(&state),
+            Err(ChannelStateError::WrongPhase {
+                step: "restoring signed result evidence",
+                phase: "none",
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn certified_checkpoint_rechecks_the_provider_signed_success_receipt() {
         let checked = fixture::checked_job().await;

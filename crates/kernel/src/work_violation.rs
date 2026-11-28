@@ -46,7 +46,9 @@ pub struct WorkViolation {
 }
 
 impl WorkViolation {
-    pub(crate) fn verifies<V: SigVerifier + ?Sized>(
+    /// Verifies signatures and the asserted violation against the covered channel.
+    #[must_use]
+    pub fn verifies<V: SigVerifier + ?Sized>(
         &self,
         verifier: &V,
         network: NetworkId,

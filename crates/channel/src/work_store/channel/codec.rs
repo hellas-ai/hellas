@@ -16,6 +16,7 @@ impl ChannelRecord {
             Self::ProposalExchange { .. }
             | Self::JobAccepted { .. }
             | Self::JobResult { .. }
+            | Self::ResultWitnessed { .. }
             | Self::JobTerminated { .. }
             | Self::ClosePrepared { .. }
             | Self::CloseResponded { .. } => Some(0),
@@ -124,6 +125,10 @@ impl ChannelRecord {
                 out.push(tag::PLAINTEXT);
                 out.extend_from_slice(work_id.as_bytes());
             }
+            Self::ResultWitnessed { signed } => {
+                out.push(tag::RESULT_WITNESSED);
+                out.extend_from_slice(&encode_kernel(signed));
+            }
             Self::ResultVerified { work_id } => {
                 out.push(tag::VERIFIED);
                 out.extend_from_slice(work_id.as_bytes());
@@ -225,6 +230,9 @@ impl ChannelRecord {
             },
             tag::PLAINTEXT => Self::PlaintextReleased {
                 work_id: digest(&mut cursor)?,
+            },
+            tag::RESULT_WITNESSED => Self::ResultWitnessed {
+                signed: cursor.field().ok_or(ChannelStateError::Malformed)?,
             },
             tag::VERIFIED => Self::ResultVerified {
                 work_id: digest(&mut cursor)?,
@@ -459,6 +467,8 @@ impl Channel<PaymentFunding> {
                     close_responded,
                     close_settled,
                     retained_roots,
+                    result_witnesses,
+                    violation,
                 },
             role,
             ledger,
@@ -553,6 +563,13 @@ impl Channel<PaymentFunding> {
             out.extend_from_slice(work.as_bytes());
             put_content(&mut out, root);
         }
+        put_u64(&mut out, result_witnesses.len() as u64);
+        for signed in result_witnesses.values() {
+            out.extend_from_slice(&encode_kernel(signed));
+        }
+        put_option(&mut out, violation.as_deref(), |out, evidence| {
+            out.extend_from_slice(&encode_kernel(evidence));
+        });
         out
     }
 
@@ -730,6 +747,23 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::Malformed);
             }
         }
+        let witness_count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let mut result_witnesses = BTreeMap::new();
+        for _ in 0..witness_count {
+            let signed: SignedWorkResult = cursor.field().ok_or(ChannelStateError::Malformed)?;
+            if result_witnesses
+                .insert(signed.result.work_id, signed)
+                .is_some()
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        }
+        let violation = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
+            cursor
+                .field()
+                .map(Box::new)
+                .ok_or(ChannelStateError::Malformed)
+        })?;
         let state = Self {
             funding: PaymentState {
                 channel,
@@ -742,6 +776,8 @@ impl Channel<PaymentFunding> {
                 close_responded,
                 close_settled,
                 retained_roots,
+                result_witnesses,
+                violation,
             },
             role,
             ledger: CreditLedger::restore(credited, lost_compute, lost_delivery),

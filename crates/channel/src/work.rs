@@ -3519,6 +3519,35 @@ impl ClientEndpoint {
         advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
     }
 
+    async fn witness_result(
+        &mut self,
+        work_id: Digest,
+        result: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(), DeliverError> {
+        if self.state().channel().payment_terms().bond().is_none() {
+            return Ok(());
+        }
+        let record = <WorkResult as PrivateRecord>::decode(result)?;
+        if record.work_id != work_id {
+            return Err(DeliverError::Malformed("signed result work ID"));
+        }
+        let signature =
+            signature(signature_bytes).ok_or(DeliverError::Malformed("provider signature"))?;
+        self.store
+            .commit(
+                ChannelRecord::ResultWitnessed {
+                    signed: hellas_kernel::SignedWorkResult {
+                        result: record,
+                        signature,
+                    },
+                },
+                &Secp256k1Verifier::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Accepts a complete stream only after its EOF, trailer and signed result verify.
     async fn receive_stream(
         &mut self,

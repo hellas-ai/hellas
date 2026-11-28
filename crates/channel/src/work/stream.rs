@@ -425,6 +425,11 @@ where
         let (bytes, terminal) = match frame.outcome {
             Some(work_stream_event::Outcome::Prefix(bytes)) => (bytes, None),
             Some(work_stream_event::Outcome::Terminal(terminal)) => {
+                endpoint
+                    .client()
+                    .await?
+                    .witness_result(work_id, &terminal.result, &terminal.provider_signature)
+                    .await?;
                 (terminal.terminal_transcript.clone(), Some(terminal))
             }
             Some(work_stream_event::Outcome::Refused(refused)) => {

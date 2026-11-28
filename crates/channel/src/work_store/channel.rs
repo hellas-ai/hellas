@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hellas_kernel::{
     Decode, EarnedCertificate, Key, NetworkId, Party, PayloadHash, PaymentCloseStart,
-    PendingPaymentClose, Sig, SigVerifier, StartId, WorkPaymentSettlement,
+    PendingPaymentClose, Sig, SigVerifier, SignedWorkResult, StartId, WorkPaymentSettlement,
+    WorkViolation,
 };
 use hellas_xet::XetFileHasher;
 
@@ -464,6 +465,11 @@ pub enum ChannelRecord {
         /// Job whose result the client authenticated.
         work_id: Digest,
     },
+    /// One authenticated signed result seen on a staked channel.
+    ResultWitnessed {
+        /// The canonical result and the provider's signature.
+        signed: SignedWorkResult,
+    },
     /// The named job reaches its permanent terminal.
     ///
     /// A certified outcome stores the payment and completion together in
@@ -568,6 +574,7 @@ mod tag {
     pub(super) const CLOSE_OPENED: u8 = 9;
     pub(super) const CLOSE_SETTLED: u8 = 10;
     pub(super) const CLOSE_RESPONDED: u8 = 11;
+    pub(super) const RESULT_WITNESSED: u8 = 13;
 }
 
 /// What one job can still add to a checkpoint after it is proposed.
@@ -585,7 +592,10 @@ const JOB_TAIL_BYTES: usize = 2 * (WorkResult::ENCODED_SIZE + Sig::LENGTH)
     + 64
     + 33
     + 2 * std::mem::size_of::<[u8; 32]>()
-    + std::mem::size_of::<u64>();
+    + std::mem::size_of::<u64>()
+    + <SignedWorkResult as hellas_kernel::Encode>::MAX_ENCODED_SIZE
+    + <WorkViolation as hellas_kernel::Encode>::MAX_ENCODED_SIZE
+    + 32;
 
 /// One active job on a channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -715,6 +725,8 @@ pub struct PaymentState {
     close_responded: Option<RespondedContest>,
     close_settled: Option<CloseSettlement>,
     retained_roots: BTreeMap<Digest, ContentRef>,
+    result_witnesses: BTreeMap<Digest, SignedWorkResult>,
+    violation: Option<Box<WorkViolation>>,
 }
 
 /// A finalized close contest on this channel's payment edge, and

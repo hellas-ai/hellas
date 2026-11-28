@@ -333,7 +333,15 @@ fn spawn_observer(
         );
         loop {
             if client
-                .with_state(|state| state.close_settled().is_some())
+                .with_state(|state| {
+                    state.close_settled().is_some()
+                        && (state.violation().is_none()
+                            || state
+                                .channel()
+                                .payment_terms()
+                                .filing_cutoff()
+                                .is_none_or(|cutoff| state.cursor().0 >= cutoff))
+                })
                 .await
                 .unwrap_or(false)
             {
@@ -846,6 +854,7 @@ impl PaidWorkSession {
             prepared,
             &job.content(),
             &self.dialer,
+            &self.args.config,
             &mut self.client,
             &ready,
             JobLookup::New,
@@ -1101,6 +1110,7 @@ impl PaidWorkSession {
                     pending,
                     &job_content,
                     dialer,
+                    &args.config,
                     client,
                     &ready,
                     None,
@@ -1145,6 +1155,7 @@ impl PaidWorkSession {
                     prepared,
                     content,
                     dialer,
+                    &args.config,
                     client,
                     &ready,
                     progress.as_ref(),
@@ -1241,6 +1252,7 @@ async fn execute_paid_job(
     prepared: PreparedInvocation,
     content: &(LocalStore, Scope),
     dialer: &Arc<ProviderDialer>,
+    chain_config: &WorkConfig,
     client: &mut ClientService,
     ready: &hellas_channel::model::setup::ReadyChannel,
     progress: Option<&hellas_channel::work::PaidProgress>,
@@ -1250,7 +1262,15 @@ async fn execute_paid_job(
     purchase: Option<&mut crate::transact::Purchase>,
 ) -> Result<PaidWorkResult> {
     let delivery = propose_paid_job(
-        setup_id, prepared, content, dialer, client, ready, lookup, proposed,
+        setup_id,
+        prepared,
+        content,
+        dialer,
+        chain_config,
+        client,
+        ready,
+        lookup,
+        proposed,
     )
     .await?;
     let mut purchase = purchase;
@@ -1270,6 +1290,7 @@ async fn propose_paid_job(
     prepared: PreparedInvocation,
     content: &(LocalStore, Scope),
     dialer: &Arc<ProviderDialer>,
+    chain_config: &WorkConfig,
     client: &mut ClientService,
     ready: &hellas_channel::model::setup::ReadyChannel,
     lookup: JobLookup,
@@ -1355,6 +1376,7 @@ async fn propose_paid_job(
         setup_id,
         client: client.clone(),
         dialer: dialer.clone(),
+        chain_config: chain_config.clone(),
         ready: ready.clone(),
         prepared: proposal.prepared_input,
         work_id,
@@ -1367,6 +1389,7 @@ pub(crate) struct PaidDelivery {
     setup_id: SetupId,
     client: ClientService,
     dialer: Arc<ProviderDialer>,
+    chain_config: WorkConfig,
     ready: hellas_channel::model::setup::ReadyChannel,
     prepared: PreparedInvocation,
     work_id: hellas_auth::Digest,
@@ -1384,6 +1407,7 @@ impl PaidDelivery {
             setup_id,
             mut client,
             dialer,
+            chain_config,
             ready,
             prepared,
             work_id,
@@ -1425,6 +1449,12 @@ impl PaidDelivery {
                 },
             )
             .await;
+            if ready.channel().payment_terms().bond().is_some()
+                && let Err(error) =
+                    file_retained_violation(client, &chain_config, ready.channel(), work_id).await
+            {
+                tracing::warn!(%work_id, %error, "paid violation evidence remains available for filing");
+            }
             let delivery = delivery?;
             check_payment_window(client, work_id).await?;
             delivery.transcript.to_vec()
@@ -1465,6 +1495,70 @@ impl PaidDelivery {
             input: prepared.request.input_commitment()?,
         })
     }
+}
+
+async fn file_retained_violation(
+    client: &ClientService,
+    config: &WorkConfig,
+    channel: &hellas_channel::model::work::PaidChannel,
+    work_id: hellas_auth::Digest,
+) -> Result<()> {
+    let floor = client
+        .with_state(|state| {
+            let (height, _) = state.cursor();
+            let eligible = state
+                .violation()
+                .is_some_and(|evidence| evidence.first.result.work_id == work_id)
+                && channel
+                    .payment_terms()
+                    .filing_cutoff()
+                    .is_some_and(|cutoff| height < cutoff);
+            eligible.then_some(height)
+        })
+        .await?;
+    let Some(floor) = floor else {
+        return Ok(());
+    };
+    let bound = ObservationTiming::new(channel.payment_terms().timing.response_window_ms).max_age;
+    tokio::time::timeout(bound, async {
+        let remote = crate::client_chain::connect_at(config, bound, floor).await?;
+        let chain = WorkBlocks::new(remote).with_min_height(floor);
+        let snapshot = settlement::channel_read(&chain, channel).await?;
+        hellas_channel::work::check_certified_age(snapshot.certified_at_ms(), bound)?;
+        submit_retained_violation(client, &snapshot.observed_channel(), &chain).await
+    })
+    .await
+    .unwrap_or(Err(PaidClientError::Timeout {
+        stage: "violation filing",
+    }))
+}
+
+async fn submit_retained_violation(
+    client: &ClientService,
+    observed: &hellas_channel::model::setup::ObservedChannel<'_>,
+    sink: &impl hellas_channel::work_close::TxSink,
+) -> Result<()> {
+    use hellas_channel::work_close::{BlockSourceError, CatchUpError};
+    use hellas_rpc::SubmitTxOutcome;
+
+    let tx = client
+        .with_state(|state| {
+            if observed.height < state.cursor().0 {
+                return None;
+            }
+            hellas_channel::work_close::due_violation(state, observed)
+        })
+        .await?;
+    if let Some(tx) = tx {
+        let outcome = sink.submit(tx).await.map_err(CatchUpError::from)?;
+        if matches!(
+            outcome,
+            SubmitTxOutcome::Full | SubmitTxOutcome::ValidationRejected
+        ) {
+            return Err(CatchUpError::from(BlockSourceError::new(outcome.to_string())).into());
+        }
+    }
+    Ok(())
 }
 
 fn verify_transcript(
