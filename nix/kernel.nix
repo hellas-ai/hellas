@@ -199,13 +199,22 @@ let
     } --invariants ${invariantArgs spec.invariants} --verbosity=1
   '') verifySpecs;
 
+  exportWorkPaymentFixtures = target: ''
+    mkdir -p "${target}/work_payment"
+    quint test models/work_payment_traces.qnt --match 'ReplayTest$' --out-itf "${target}/work_payment/{test}.itf.json" --verbosity=0
+  '';
+
   fixtureCommand = ''
     rm -f models/traces/*.itf.json
+    if [ -d models/traces/work_payment ]; then
+      rm -f models/traces/work_payment/*.itf.json
+    fi
     mkdir -p models/traces
     quint test models/l1.qnt --out-itf 'models/traces/l1_{test}.itf.json' --verbosity=0
     quint test models/l1_fees.qnt --out-itf 'models/traces/l1_fees_{test}.itf.json' --verbosity=0
     quint test models/delegation.qnt --out-itf 'models/traces/delegation_{test}.itf.json' --verbosity=0
-  '';
+  ''
+  + exportWorkPaymentFixtures "models/traces";
 
   modelRuntimePackages = with pkgs; [
     quint
@@ -354,15 +363,16 @@ let
     regenerated="$scratch/traces"
     mkdir -p "$regenerated"
     canon() {
-      for f in "$1"/*.itf.json; do
-        printf '== %s\n' "$(basename "$f")"
-        jq -S 'del(."#meta")' "$f"
+      find "$1" -type f -name '*.itf.json' -printf '%P\n' | sort | while IFS= read -r f; do
+        printf '== %s\n' "$f"
+        jq -S 'del(."#meta")' "$1/$f"
       done
     }
     canon "$committed" > "$scratch/committed.txt"
     ${lib.concatMapStringsSep "\n" (m: ''
       quint test models/${m}.qnt --out-itf "$regenerated/${m}_{test}.itf.json" --verbosity=0
     '') models}
+    ${lib.optionalString (crate == "kernel") (exportWorkPaymentFixtures "$regenerated")}
     canon "$regenerated" > "$scratch/regenerated.txt"
     if ! diff -u "$scratch/committed.txt" "$scratch/regenerated.txt"; then
       echo "ITF traces are stale: regenerate with 'nix run .#update-${crate}-model-fixtures'" >&2
