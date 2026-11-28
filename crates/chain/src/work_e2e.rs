@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use commonware_cryptography::Digestible as _;
+use hellas_channel::model::bundle::WorkChannelSetupBundleV3;
 use hellas_channel::model::setup::{
     ProviderChannelPolicy, ReadyChannel, WorkChannelConfig, WorkChannelDescriptor,
 };
@@ -24,12 +25,12 @@ use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupServi
 use hellas_channel::work_open::{
     FinalizedSetup, SetupAdvance, SetupProgress, SetupStep, advance_setup, setup_query,
 };
-use hellas_channel::work_store::{Role, SetupOrigin, SetupStore};
+use hellas_channel::work_store::{Role, SetupOrigin, SetupRecord, SetupStore};
 use hellas_client::work::payment::pay_for_result;
 use hellas_client::work::{CollectResultOutcome, CollectedResult, collect_result};
 use hellas_kernel::{
     BlockHeight, CoinId, EdgeId, EdgeValues, Fees, Funding, List, MAX_PARTY_INPUTS, Move, Parties,
-    Party, PartyKeys, Payout, PendingSlot, Secp256k1Signer, Secp256k1Verifier,
+    Party, PartyAuth, PartyKeys, Payout, PendingSlot, Secp256k1Signer, Secp256k1Verifier,
     Terms as KernelTerms, Tx as KernelTx, WorkPaymentTerms, WorkStakeBondTerms,
 };
 use hellas_store::content::DiskStore;
@@ -417,69 +418,83 @@ async fn open_setup(
     store
 }
 
-/// The provider's live setup service after a real three-revision
-/// handshake.
-///
-/// Only the provider's half stays alive, because only the provider's
-/// half is a runner's: the client's endpoint is dropped so its journal
-/// reaches the disk, and everything asserted about the client below is
-/// read back out of those files by a fresh `SetupStore::open`.
-struct Handshake {
-    provider: SetupService,
-}
-
-/// Runs the handshake and leaves the provider's half alive, exactly as
-/// the runner holds it: behind the [`SetupService`] that answered.
-async fn shake_hands(
+/// Journals the three owner-authorized setup revisions before either open is submitted.
+async fn authorized_setup(
     provider_root: &std::path::Path,
     client_root: &std::path::Path,
     client_content: &DiskStore,
     allocations: &Allocations,
-) -> Handshake {
+) -> SetupService {
     let bond = bond_edge(allocations);
-    let mut proposer = SetupEndpoint::new(
-        open_setup(
-            provider_root,
-            &content(provider_root).await,
-            bond,
-            Role::Provider,
-        )
-        .await,
-        provider(),
-        PaymentAdmission::Admits(Box::new(provider_policy())),
+    let funding = bond_funding(allocations);
+    let terms = bond_terms(allocations);
+    let owner = allocations.provider_owner();
+    let bond_hash = KernelTx::open_hash(
+        TEST_NETWORK,
+        &funding,
+        &KernelTerms::work_stake_bond(terms.clone()),
     );
-    if let Err(error) = proposer
-        .propose_bond(
-            TEST_NETWORK,
-            bond_funding(allocations),
-            bond_terms(allocations),
-        )
-        .await
-    {
-        panic!("the provider proposes its bond: {error}");
-    }
-    let service = SetupService::new(proposer);
+    let offered = WorkChannelSetupBundleV3::propose_bond(
+        TEST_NETWORK,
+        funding,
+        terms,
+        PartyAuth::owner(owner.authorize(bond_hash)),
+    )
+    .expect("the provider owner authorizes the bond");
 
     let mut caller = SetupEndpoint::new(
         open_setup(client_root, client_content, bond, Role::Client).await,
         client(),
         PaymentAdmission::Proposes(Box::new(provider_policy())),
     );
-    hellas_channel::test_support::channel::finish_setup(
-        &service,
-        &mut caller,
-        bond_edge(allocations),
-        payment_funding(allocations),
-        payment_terms(allocations),
+    caller.import(&offered.encode()).await.unwrap();
+    caller
+        .propose_payment(payment_funding(allocations), payment_terms(allocations))
+        .await
+        .unwrap();
+    let proposed = caller
+        .state()
+        .bundle()
+        .expect("the client proposed payment")
+        .clone();
+    let payment_hash = proposed
+        .payment_open_hash()
+        .expect("the proposal names the payment");
+    let mut provider_store = open_setup(
+        provider_root,
+        &content(provider_root).await,
+        bond,
+        Role::Provider,
     )
     .await;
-    assert_eq!(
-        caller.state().revision(),
-        Some(3),
-        "both halves hold the fully countersigned setup",
-    );
-    drop(caller);
-    Handshake { provider: service }
+    for bundle in [offered.encode(), proposed.encode()] {
+        provider_store
+            .commit(SetupRecord::Bundle { bundle }, &Secp256k1Verifier::new())
+            .await
+            .unwrap();
+    }
+    let completed = proposed
+        .countersign_payment(PartyAuth::owner(owner.authorize(payment_hash)))
+        .expect("the provider owner authorizes the lease")
+        .encode();
+    caller.import(&completed).await.unwrap();
+    assert_eq!(caller.state().revision(), Some(3));
+
+    provider_store
+        .commit(
+            SetupRecord::ArmedBundle {
+                bundle: completed,
+                close_descriptor: Box::new(descriptor(allocations).close_descriptor()),
+            },
+            &Secp256k1Verifier::new(),
+        )
+        .await
+        .unwrap();
+    SetupService::new(SetupEndpoint::new(
+        provider_store,
+        provider(),
+        PaymentAdmission::Admits(Box::new(provider_policy())),
+    ))
 }
 
 /// One certified read of what a setup journal asks now.
@@ -607,13 +622,11 @@ async fn open_channel(
     }
     devnet.seal().await;
     let client_content = content(client_root).await;
-    let handshake = shake_hands(provider_root, client_root, &client_content, &allocations).await;
+    let setup = authorized_setup(provider_root, client_root, &client_content, &allocations).await;
 
     // The bond, submitted by the driver and finalized by consensus.
     assert_eq!(
-        provider_step(&handshake.provider, &provider_blocks)
-            .await
-            .progress,
+        provider_step(&setup, &provider_blocks).await.progress,
         SetupProgress::Submitted {
             step: SetupStep::Bond,
             outcome: crate::SubmitTxOutcome::Enqueued,
@@ -624,9 +637,7 @@ async fn open_channel(
 
     // Then the payment, which takes the bond's lease.
     assert_eq!(
-        provider_step(&handshake.provider, &provider_blocks)
-            .await
-            .progress,
+        provider_step(&setup, &provider_blocks).await.progress,
         SetupProgress::Submitted {
             step: SetupStep::Payment,
             outcome: crate::SubmitTxOutcome::Enqueued,
@@ -635,7 +646,7 @@ async fn open_channel(
     let origin_block = devnet.seal().await;
     assert_eq!(origin_block.txs().len(), 1, "one payment Open, finalized");
 
-    let advance = provider_step(&handshake.provider, &provider_blocks).await;
+    let advance = provider_step(&setup, &provider_blocks).await;
     let SetupProgress::Complete(origin) = advance.progress else {
         panic!("the provider completes its setup: {:?}", advance.progress);
     };

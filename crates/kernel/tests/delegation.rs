@@ -682,7 +682,7 @@ impl Channel {
                 &[coin],
                 &[],
                 &payment,
-                (Authority::Signer, Authority::Signer),
+                (Authority::Signer, Authority::Owner),
             ),
         );
         let edge = edge_of(&[coin], &[], &payment);
@@ -1120,12 +1120,11 @@ fn the_omission_penalty_is_keyed_to_role_not_key() {
     }
 }
 
-/// The owner can settle a delegated payment while the evidence lease remains live.
+/// C4: delegating a coin does not authorize its signer to lock the bond.
 #[test]
-fn closing_the_payment_preserves_the_bond_until_the_filing_cutoff() {
+fn leasing_a_bond_requires_its_owner() {
     let mut state = genesis();
     let coin = delegate(&mut state, O_COIN, N);
-    // The thief stakes as provider, O's coin, O's destination with N.
     let bond_body = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE);
     let bond = Terms::work_stake_bond(bond_body.clone());
     apply(
@@ -1134,18 +1133,23 @@ fn closing_the_payment_preserves_the_bond_until_the_filing_cutoff() {
         &open(&[coin], &[], &bond, (Authority::Signer, Authority::Owner)),
     );
     let bond_edge = edge_of(&[coin], &[], &bond);
-    // And leases it to a channel the thief funds with one dust coin.
     let payment = payment_terms(bond_edge, bond_body);
-    apply(
+    let lease = |provider| open(&[K_COIN], &[], &payment, (Authority::Owner, provider));
+    refuse(
         &mut state,
         at(1),
-        &open(
-            &[K_COIN],
-            &[],
-            &payment,
-            (Authority::Owner, Authority::Signer),
+        &lease(Authority::Signer),
+        invalid_open(
+            edge_of(&[K_COIN], &[], &payment),
+            InvalidOpenReason::BondLeaseRequiresOwner,
         ),
     );
+    assert!(
+        bond_lease_slots(NETWORK, bond_edge)
+            .iter()
+            .all(|slot| state.store().registry_chunk(*slot).is_none())
+    );
+    apply(&mut state, at(1), &lease(Authority::Owner));
     let payment_edge = edge_of(&[K_COIN], &[], &payment);
     let mut channel = Channel {
         state,
@@ -1438,7 +1442,7 @@ fn both_owner_curves_delegate_and_reclaim_through_the_same_auth_path() {
                     funding,
                     payment.clone(),
                     PartyAuth::owner(taker.sign(hash)),
-                    PartyAuth::signer(node.sign(hash)),
+                    PartyAuth::owner(authorize(hash)),
                 ),
             )
             .unwrap();

@@ -77,6 +77,9 @@ pub enum SetupBundleError {
     UnbondedTermsMismatch,
     #[error("the client stake signature must match the offer's stake shape")]
     BondAuthorizationMismatch,
+    /// Only the provider owner may bind the bond to a payment.
+    #[error("the provider owner must authorize a bonded payment open")]
+    BondLeaseRequiresOwner,
     /// The payment terms name a different bond edge than the signed
     /// bond funding and terms produce.
     #[error("the payment terms name bond edge {named:?}, not the derived {derived:?}")]
@@ -261,6 +264,9 @@ impl WorkChannelSetupBundleV3 {
         mut self,
         provider_payment_auth: PartyAuth,
     ) -> Result<Self, SetupBundleError> {
+        if matches!(self.stage, SetupStage::PaymentProposed(_)) {
+            self.check_provider_payment_authority(&provider_payment_auth)?;
+        }
         self.stage = match self.stage {
             SetupStage::PaymentProposed(payment) => {
                 SetupStage::Complete(payment, Box::new(provider_payment_auth))
@@ -539,13 +545,21 @@ impl WorkChannelSetupBundleV3 {
                 party: "the client",
             });
         }
-        if let Some(provider_auth) = self.provider_payment_auth()
-            && !verify_party(verifier, provider_auth, provider, payment_hash)
-        {
-            return Err(SetupBundleError::BadAuthorization {
-                slot: "payment open",
-                party: "the provider",
-            });
+        if let Some(provider_auth) = self.provider_payment_auth() {
+            self.check_provider_payment_authority(provider_auth)?;
+            if !verify_party(verifier, provider_auth, provider, payment_hash) {
+                return Err(SetupBundleError::BadAuthorization {
+                    slot: "payment open",
+                    party: "the provider",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_provider_payment_authority(&self, auth: &PartyAuth) -> Result<(), SetupBundleError> {
+        if self.bond_terms().is_some() && !auth.is_owner() {
+            return Err(SetupBundleError::BondLeaseRequiresOwner);
         }
         Ok(())
     }

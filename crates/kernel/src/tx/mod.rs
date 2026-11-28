@@ -642,9 +642,8 @@ fn check_funding_ownership(
 /// A basic edge admits owners only. Its committed timeout outputs pay
 /// with no signature at all, so a delegate able to open one could park
 /// its owner's coins until a height of its choosing with no exit the
-/// owner controls; every work shape, by contrast, leaves the owner a
-/// bounded exit (a payment's contest, a bond's timeout once its channel
-/// is gone).
+/// owner controls. Leasing a work bond likewise requires its owner's signature,
+/// since settlement leaves that bond locked through the evidence window.
 ///
 /// A signer-authorized party may spend only coins delegated to that
 /// signer, and may commit only itself or nobody as its payout delegate.
@@ -662,6 +661,12 @@ fn check_open_authority(
         && !(maker_auth.is_owner() && taker_auth.is_owner())
     {
         return Err(InvalidOpenReason::BasicAuthNotOwner);
+    }
+    if let TermsProfile::WorkPayment(payment) = terms.profile()
+        && payment.bond().is_some()
+        && !taker_auth.is_owner()
+    {
+        return Err(InvalidOpenReason::BondLeaseRequiresOwner);
     }
     let parties = terms.parties();
     let (maker_coins, taker_coins) = coins.as_slice().split_at(maker_len.min(coins.len()));

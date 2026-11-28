@@ -2421,7 +2421,7 @@ impl OfferFixture {
         let Some(hash) = bundle.payment_open_hash() else {
             panic!("the routed payment has an open hash");
         };
-        match bundle.countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
+        match bundle.countersign_payment(hellas_kernel::PartyAuth::owner(Auth::native(
             provider().sign(hash),
         ))) {
             Ok(bundle) => bundle,

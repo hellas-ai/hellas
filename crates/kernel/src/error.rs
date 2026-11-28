@@ -231,6 +231,8 @@ pub enum InvalidOpenReason {
     PayoutDelegateNotSigner,
     /// Only a stake owner can authorize a slash payout to another principal or delegate.
     SlashRouteRequiresOwner,
+    /// Only the provider owner can lease its stake through the evidence cutoff.
+    BondLeaseRequiresOwner,
     /// A basic open carries a signer-authorized party. A basic edge
     /// pays its committed timeout outputs with no signature at all, so a
     /// delegate that could open one could park its owner's coins until a

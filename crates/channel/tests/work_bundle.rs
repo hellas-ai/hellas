@@ -112,7 +112,7 @@ fn completed(bundle: WorkChannelSetupBundleV3) -> WorkChannelSetupBundleV3 {
     let Some(hash) = bundle.payment_open_hash() else {
         panic!("a proposed payment has an open hash");
     };
-    match bundle.countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
+    match bundle.countersign_payment(hellas_kernel::PartyAuth::owner(Auth::native(
         provider().sign(hash),
     ))) {
         Ok(bundle) => bundle,
@@ -206,7 +206,7 @@ fn a_step_from_the_wrong_revision_is_refused() {
 
     assert_eq!(
         one.clone()
-            .countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
+            .countersign_payment(hellas_kernel::PartyAuth::owner(Auth::native(
                 provider().sign(one.bond_open_hash().unwrap())
             ))),
         Err(SetupBundleError::WrongStage { actual: 1 }),
@@ -226,7 +226,7 @@ fn a_step_from_the_wrong_revision_is_refused() {
     assert_eq!(
         three
             .clone()
-            .countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
+            .countersign_payment(hellas_kernel::PartyAuth::owner(Auth::native(
                 provider().sign(bond_hash)
             ))),
         Err(SetupBundleError::WrongStage { actual: 3 }),
@@ -536,9 +536,15 @@ fn each_signature_is_checked_against_its_own_party_and_hash() {
         }),
     );
 
-    // The provider's payment countersignature made by the client.
     let two = countersigned(proposed());
-    let Ok(bad_complete) = two.countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
+    let delegated = hellas_kernel::PartyAuth::signer(provider().sign(payment_hash));
+    assert_eq!(
+        two.clone().countersign_payment(delegated),
+        Err(SetupBundleError::BondLeaseRequiresOwner)
+    );
+
+    // The provider's payment countersignature made by the client.
+    let Ok(bad_complete) = two.countersign_payment(hellas_kernel::PartyAuth::owner(Auth::native(
         client().sign(payment_hash),
     ))) else {
         panic!("the bundle builds without verifying");

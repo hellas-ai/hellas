@@ -909,7 +909,7 @@ fn complete_revision_three() -> Vec<u8> {
     let Some(hash) = two.payment_open_hash() else {
         panic!("a proposed payment has an open hash");
     };
-    match two.countersign_payment(hellas_kernel::PartyAuth::signer(
+    match two.countersign_payment(hellas_kernel::PartyAuth::owner(
         hellas_kernel::Auth::native(provider().sign(hash)),
     )) {
         Ok(bundle) => bundle.encode(),
