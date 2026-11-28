@@ -17,12 +17,12 @@ transitions against Rust registry records.
 | `ApplyOutcome::public_event` being `Option` | an operation may commit state and announce nothing | registry-only work payment start and response, and `NoEvent` in the registry-free models |
 | `View::registry_chunks` / `registry_value` | the live chunk set and its reassembly | none |
 | `PendingPaymentClose` | one live contest per payment edge | logical contest in `work_payment.qnt` |
-| `BondLease` | the two-chunk exclusive lease one payment channel holds over one tag-4 bond | logical lease in `work_payment.qnt` |
+| `BondLease` | the exclusive one-slot lease of a payment channel over one tag-4 bond | logical lease in `work_payment.qnt` |
 
 ## Payment-close and lease correspondence
 
 The Rust payment-close moves and proofs read and write a
-`PendingPaymentClose` record. A bonded payment open creates a two-chunk
+`PendingPaymentClose` record. A bonded payment open creates a single-chunk
 `BondLease`. Stake recovery and a successful Violation remove it. The prepaid
 lifetime charge ends at the admission horizon. The remaining evidence window
 through the filing cutoff is rent-free and counts toward the maximum edge
@@ -33,8 +33,8 @@ cover the concrete correspondence required by section 10.3 item 16.
 
 **The unleased tag-4 bond is modelled by `delegation.qnt`.** Its traces
 cover delegated funding, value conservation, immediate unsigned timeout and
-owner-signed undelegated recovery. Payment leases, horizon expiry under a live
-lease and stale-lease deletion are checked by concrete Rust transaction tests;
+owner-signed undelegated recovery. Payment leases, recovery at the filing cutoff, and deletion of the lease slot
+are checked by concrete Rust transaction tests;
 the delegation model has no lease state.
 
 There are no other registry records. The challenge bitmap, the
@@ -82,9 +82,10 @@ equivocation between a finished result and a failure, a lease that stays
 exclusive after payment closes, and recovery before any lease or at its
 filing cutoff. Unbonded payment has a separate trace.
 
-A malformed or partial registry record is a Rust concern. The dedicated
-tests in `tests/channel/work.rs` exercise the difference between an absent
-slot and an unreadable pending contest or lease. The chain execution tests
+The Rust tests in `tests/channel/work.rs` distinguish an empty lease or
+contest slot from a malformed record. The replay compares the occupied
+lease slot and its four fields. It checks that the slot is empty before
+leasing and after stake disposition. The chain execution tests
 also verify that registry and public object changes persist in one QMDB
 batch.
 

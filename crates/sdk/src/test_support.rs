@@ -65,7 +65,7 @@ use hellas_channel::work::{
 };
 use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, LeaseSlots, List,
+    BlockHeight, BondLease, BondLeaseFault, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, List,
     MAX_EDGE_OUTPUTS, NetworkId, Parties, PartyKeys, Payout, PendingSlot, RegistryChunk,
     RegistryNamespace, RegistryRecordTag, Secp256k1Signer, Secp256k1Verifier, Terms, TermsHash,
     WorkPaymentTerms, WorkStakeBondTerms, work_payment_settlement,
@@ -122,7 +122,7 @@ pub(crate) struct PaidFixture {
     /// read shows them.
     pub bond: Edge,
     pub payment: Edge,
-    pub lease: LeaseSlots,
+    pub lease: Result<Option<BondLease>, BondLeaseFault>,
     pub descriptor: WorkChannelDescriptor,
     pub config: WorkConfig,
     pub policy: hellas_channel::model::setup::ProviderChannelPolicy,
@@ -230,25 +230,21 @@ impl PaidFixture {
             payment_terms_hash(terms.clone()),
             0b11000,
         );
-        let mut lease = vec![1, 31, 3];
+        let mut lease = vec![1, 31, 4];
         lease.extend_from_slice(&bond_id.to_bytes());
         lease.extend_from_slice(&payment_id.to_bytes());
         lease.extend_from_slice(payment_terms_hash(terms.clone()).as_bytes());
-        lease.extend_from_slice(&terms.private_policy_commitment);
-        lease.extend_from_slice(&HORIZON.to_be_bytes());
         lease.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
         let lease = hellas_kernel::parse_bond_lease(
-            [0, 1].map(|index| {
-                RegistryChunk::split(
-                    RegistryNamespace::BondLease,
-                    RegistryRecordTag::BondLease,
-                    &lease,
-                    index,
-                )
-            }),
+            RegistryChunk::split(
+                RegistryNamespace::BondLease,
+                RegistryRecordTag::BondLease,
+                &lease,
+                0,
+            ),
             bond_id,
         );
-        assert!(matches!(lease, LeaseSlots::Present(_)));
+        assert!(matches!(lease, Ok(Some(_))));
         let ready = descriptor
             .check_ready(&observed(1, &bond, &payment, lease, PendingSlot::Absent))
             .unwrap();
@@ -374,7 +370,7 @@ fn observed<'a>(
     height: u64,
     bond: &'a Edge,
     payment: &'a Edge,
-    lease: LeaseSlots,
+    lease: Result<Option<BondLease>, BondLeaseFault>,
     pending: PendingSlot,
 ) -> ObservedChannel<'a> {
     ObservedChannel {

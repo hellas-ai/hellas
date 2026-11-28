@@ -211,7 +211,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
             0,
             None,
             None,
-            [None; 2],
+            None,
             None,
             live,
         )

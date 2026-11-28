@@ -7,11 +7,11 @@
 mod support;
 
 use hellas_kernel::{
-    Auth, Authority, BOND_LEASE_CHUNKS, BlockHeight, BondLease, BufferWriter, Coin, CoinId, Decode,
-    DecodeError, EarnedCertificate, EdgeId, Encode, Fees, Funding, Key, List, MAX_EDGE_INPUTS,
-    MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, MAX_WEBAUTHN_DATA_LENGTH, Move, Parties, Party, PartyAuth,
-    PartyKeys, PayloadHash, PaymentCloseResponse, PaymentCloseStart, PaymentContestCommitment,
-    Payout, PendingPaymentClose, Proof, ProtocolCode, Reshape, Sig, StartId, Terms, TermsHash, Tx,
+    Auth, Authority, BlockHeight, BondLease, BufferWriter, Coin, CoinId, Decode, DecodeError,
+    EarnedCertificate, EdgeId, Encode, Fees, Funding, Key, List, MAX_EDGE_INPUTS, MAX_EDGE_OUTPUTS,
+    MAX_PARTY_INPUTS, MAX_WEBAUTHN_DATA_LENGTH, Move, Parties, Party, PartyAuth, PartyKeys,
+    PayloadHash, PaymentCloseResponse, PaymentCloseStart, PaymentContestCommitment, Payout,
+    PendingPaymentClose, Proof, ProtocolCode, Reshape, Sig, StartId, Terms, TermsHash, Tx,
     WebAuthnAssertion, WebAuthnData, WorkPaymentTerms, WorkStakeBondTerms, Writer, freeze_digest,
     no_earned_digest, response_digest, settlement_commitment, start_digest, start_id,
 };
@@ -1054,7 +1054,7 @@ fn payment_close_digests_are_pinned() {
 /// changed places moves an assertion below. The round trip alone could
 /// not: an encoder and a decoder that swapped the same two fields agree
 /// with each other perfectly and disagree with every node that did not.
-const GOLDEN_BOND_LEASE: &str = "011f03111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333444444444444444444444444444444444444444444444444444444444444444400000000000010920000000000001093";
+const GOLDEN_BOND_LEASE: &str = "011f041111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222233333333333333333333333333333333333333333333333333333333333333330000000000001093";
 
 /// The lease those bytes spell.
 ///
@@ -1072,8 +1072,8 @@ fn golden_lease() -> BondLease {
 
 /// The lease is consensus state under the authenticated registry root,
 /// and it is what decides whether a bond may be timed out at once or
-/// must wait for its horizon. Two nodes disagreeing about which eight
-/// bytes are that horizon would fork.
+/// must wait for its filing cutoff. Both nodes read that cutoff from
+/// the same fixed eight bytes.
 #[test]
 fn bond_lease_record_bytes_are_pinned() {
     let lease = golden_lease();
@@ -1090,8 +1090,6 @@ fn bond_lease_record_bytes_are_pinned() {
         lease.payment_terms_hash(),
         TermsHash::from_bytes([0x33; TermsHash::LENGTH]),
     );
-    assert_eq!(lease.private_policy_commitment(), [0x44; 32]);
-    assert_eq!(lease.admission_horizon(), 4_242);
     assert_eq!(lease.filing_cutoff(), 4_243);
 
     // And the encoder puts them back exactly where they were found.
@@ -1101,16 +1099,13 @@ fn bond_lease_record_bytes_are_pinned() {
     assert_hex(&buf[..written], GOLDEN_BOND_LEASE);
 }
 
-/// The widths the design fixes for the lease: 147 canonical bytes over
-/// two registry chunks. Both numbers are consensus — the first decides
-/// what a reassembled value must measure, the second how many slots
-/// every reader consults before it may answer "unleased".
+/// One 107-byte consensus lease fits in one registry chunk.
 #[test]
 fn bond_lease_wire_width_is_pinned() {
-    assert_eq!(BondLease::ENCODED_SIZE, 147);
-    assert_eq!(BondLease::MAX_ENCODED_SIZE, 147);
-    assert_eq!(golden_lease().encoded_size(), 147);
-    assert_eq!(BOND_LEASE_CHUNKS, 2);
+    assert_eq!(BondLease::ENCODED_SIZE, 107);
+    assert_eq!(BondLease::MAX_ENCODED_SIZE, 107);
+    assert_eq!(golden_lease().encoded_size(), 107);
+    assert_eq!(hellas_kernel::MAX_REGISTRY_MUTATIONS, 1);
 }
 
 /// A record's own version byte and envelope tag are what stop a future
@@ -1128,10 +1123,10 @@ fn a_lease_decodes_only_under_its_own_tag_and_version() {
     );
 
     let mut wrong_version = bytes;
-    wrong_version[2] = 4;
+    wrong_version[2] = 3;
     assert_eq!(
         BondLease::decode_exact(&wrong_version),
-        Err(DecodeError::InvalidTag { tag: 4 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 
     assert_eq!(

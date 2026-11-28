@@ -9,7 +9,9 @@
 
 use std::collections::BTreeSet;
 
-use hellas_kernel::{CoinId, Edge, EdgeId, LeaseSlots, PendingSlot, SigVerifier, Terms, Tx};
+use hellas_kernel::{
+    BondLease, BondLeaseFault, CoinId, Edge, EdgeId, PendingSlot, SigVerifier, Terms, Tx,
+};
 
 use crate::model::setup::ObservedChannel;
 use crate::work_close::{BlockSourceError, TxSink, observe};
@@ -57,8 +59,8 @@ pub struct FinalizedSetup {
     pub bond: Option<Edge>,
     /// The payment edge, or its absence.
     pub payment: Option<Edge>,
-    /// What the bond's lease slots held.
-    pub lease: LeaseSlots,
+    /// What the bond's lease slot held.
+    pub lease: Result<Option<BondLease>, BondLeaseFault>,
     /// What the payment edge's pending-close slot held.
     pub pending: PendingSlot,
     /// Which of the query's coins are still live.

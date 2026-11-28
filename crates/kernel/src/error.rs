@@ -1,7 +1,7 @@
 //! Kernel error vocabulary.
 
 use crate::primitive::{CoinId, EdgeId};
-use crate::registry::{RegistryChunkId, RegistryDiffError};
+use crate::registry::RegistryChunkId;
 
 /// Public kernel result type.
 pub type KernelResult<T, E = ApplyError> = core::result::Result<T, E>;
@@ -159,16 +159,6 @@ pub enum ApplyError {
         reason: InvalidReshapeReason,
     },
 
-    /// A transition produced a registry diff its own bound refuses.
-    ///
-    /// A transition bug, not user input: an operation decides which slots
-    /// it writes before it writes any of them, so neither a duplicate nor
-    /// an overflow is reachable from a payload.
-    RegistryDiffRejected {
-        /// Reason the mutation could not join the diff.
-        reason: RegistryDiffError,
-    },
-
     /// The backing store rejected a coin insertion.
     CoinInsertRejected {
         /// Coin id that could not be inserted.
@@ -294,31 +284,23 @@ pub enum InvalidOpenReason {
     /// channel at a time: a second channel would be priced against
     /// stake the first can still consume.
     WorkBondAlreadyLeased,
-    /// The named bond's lease slots hold something that is not a lease.
+    /// The named bond's registry slot holds an unreadable lease.
     WorkBondLeaseFault {
         /// How the stored value failed to be a lease.
         fault: BondLeaseFault,
     },
 }
 
-/// Why a present bond-lease registry slot pair is not a readable lease.
-///
-/// Every variant is an invalid transaction, never absence. Absence is a
-/// permission — it lets a payment open take the lease and lets a bond
-/// take its immediate timeout — so anything that could be mistaken for
-/// it has to be refused.
+/// Why a present registry slot is not a readable lease for this bond.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum BondLeaseFault {
-    /// Exactly one of the two derived slots is occupied. A lease is
-    /// written whole, so this is state no kernel transition produced.
-    Partial,
-    /// A stored chunk is not its half of a whole lease: wrong
+    /// A stored chunk is not a complete lease: wrong
     /// namespace, wrong record kind, wrong chunk count or index, or a
     /// value length that is not this record's width.
     Shape,
-    /// The reassembled bytes are not a canonical lease record.
+    /// The stored bytes are not a canonical lease record.
     Body,
-    /// The lease names a different bond than the slots it was read
+    /// The lease names a different bond than the slot it was read
     /// from.
     Edge,
 }
@@ -467,7 +449,7 @@ pub enum InvalidProofReason {
     /// A freeze settles below the amount its edge's live contest has
     /// already reached.
     FreezeBelowSettled,
-    /// A tag-4 bond close read lease slots holding something that is
+    /// A tag-4 bond close read a lease slot holding something that is
     /// not a lease. Never read as "unleased": that answer is what
     /// decides whether the immediate timeout exit is open.
     BondLeaseFault {

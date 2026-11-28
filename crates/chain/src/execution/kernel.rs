@@ -12,7 +12,7 @@ use hellas_kernel::InvalidProofReason;
 use hellas_kernel::{
     ApplyError, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext, EdgeId, Event,
     EventKind, Move as KernelMove, Proof as KernelProof, RegistryChunkId, RegistryDiff, Reshape,
-    State, TermsProfile, Tx as KernelTx, bond_lease_slots, pending_payment_close_slot,
+    State, TermsProfile, Tx as KernelTx, bond_lease_slot, pending_payment_close_slot,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -306,19 +306,17 @@ where
                 load_coin_slot(batches, &mut working, *id).await?;
             }
             load_edge_slot(batches, &mut working, KernelTx::edge_id_of(funding, terms)).await?;
-            // A work-payment open leases the bond it names, which means
-            // it reads that edge and writes both chunks of the lease.
-            // All three have to be declared: an undeclared read is
-            // reported as absence, which would let a live bond look
-            // missing, and an undeclared write cannot be replayed at
-            // all.
+            // A bonded payment open reads the bond and writes its lease slot.
             if let TermsProfile::WorkPayment(payment) = terms.profile()
                 && let Some((bond_edge, _)) = payment.bond()
             {
                 load_edge_slot(batches, &mut working, bond_edge).await?;
-                for slot in bond_lease_slots(context.network(), bond_edge) {
-                    load_registry_chunk_slot(batches, &mut working, slot).await?;
-                }
+                load_registry_chunk_slot(
+                    batches,
+                    &mut working,
+                    bond_lease_slot(context.network(), bond_edge),
+                )
+                .await?;
             }
         }
         KernelTx::Close {
@@ -345,9 +343,12 @@ where
             if matches!(proof, KernelProof::Violation { .. })
                 || matches!(proof, KernelProof::Timeout { terms, .. } if matches!(terms.profile(), TermsProfile::WorkStakeBond(_)))
             {
-                for slot in bond_lease_slots(context.network(), *input) {
-                    load_registry_chunk_slot(batches, &mut working, slot).await?;
-                }
+                load_registry_chunk_slot(
+                    batches,
+                    &mut working,
+                    bond_lease_slot(context.network(), *input),
+                )
+                .await?;
             }
         }
         // A move consumes nothing. It reads the edge it addresses and
@@ -413,12 +414,7 @@ fn classify_kernel_error(working: &BlockWorkingSet, source: ApplyError) -> Execu
         | ApplyError::RegistryChunkChanged { .. }
         | ApplyError::CoinInsertRejected { .. }
         | ApplyError::EdgeInsertRejected { .. }
-        | ApplyError::RegistryChunkInsertRejected { .. }
-        // A transition that overran or duplicated its own registry diff
-        // decided which slots it writes before writing any of them, so
-        // this is the kernel disagreeing with itself rather than a
-        // payload the host can blame.
-        | ApplyError::RegistryDiffRejected { .. } => {
+        | ApplyError::RegistryChunkInsertRejected { .. } => {
             ExecutionError::KernelHostContract { error: source }
         }
         ApplyError::OutputExists { .. }

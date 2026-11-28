@@ -250,9 +250,7 @@ message EdgeIndexLeaseProjection {
  string bond_edge_id = 1;
  string payment_edge_id = 2;
  string payment_terms_hash = 3;
- string private_policy_commitment = 4;
- uint64 admission_horizon = 5;
- uint64 filing_cutoff = 6;
+ uint64 filing_cutoff = 4;
 }
 
 message EdgeIndexPendingProjection {
@@ -280,7 +278,7 @@ message EdgeIndexWorkChannelDetail {
  EdgeIndexEdgeDetail bond = 2;
  repeated string funding_query = 3;
  repeated string live_funding = 4;
- repeated EdgeIndexRegistrySlot lease_slots = 5;
+ EdgeIndexRegistrySlot lease_slot = 5;
  EdgeIndexRegistrySlot pending_slot = 6;
  EdgeIndexLeaseAnswer lease = 7;
  EdgeIndexPendingAnswer pending = 8;

@@ -27,7 +27,7 @@ use crate::{
         KernelResult, PendingCloseFault,
     },
     event::Change,
-    lease::{BondLease, create_mutations as create_lease, read_bond_lease},
+    lease::{BondLease, create_mutation as create_lease, read_bond_lease},
     object::{Edge, Parties},
     primitive::{EdgeId, Party, TermsHash},
     registry::{RegistryDiff, RegistryMutation},
@@ -153,10 +153,10 @@ where
             fault: PendingCloseFault::Body,
         })
     })?;
-    let diff = one_mutation(RegistryMutation::write(
+    let diff = RegistryDiff::from(Some(RegistryMutation::write(
         pending_payment_close_slot(context.network(), input),
         chunk,
-    ))?;
+    )));
     Ok(Change::private(&diff))
 }
 
@@ -277,10 +277,10 @@ where
             fault: PendingCloseFault::Body,
         })
     })?;
-    let diff = one_mutation(RegistryMutation::write(
+    let diff = RegistryDiff::from(Some(RegistryMutation::write(
         pending_payment_close_slot(context.network(), input),
         chunk,
-    ))?;
+    )));
     Ok(Change::private(&diff))
 }
 
@@ -480,8 +480,6 @@ pub(super) fn open_bond_lease<B: Batch>(
         bond_edge,
         output,
         terms.hash(),
-        payment.private_policy_commitment,
-        payment.admission_horizon().get(),
         payment
             .filing_cutoff()
             .ok_or_else(|| reject(InvalidOpenReason::WorkTimingOutOfRange))?
@@ -489,17 +487,12 @@ pub(super) fn open_bond_lease<B: Batch>(
     );
     // `None` is unreachable for this fixed-width record; it is a
     // rejection rather than a panic because this runs on the apply path.
-    let mutations = create_lease(context.network(), lease).ok_or_else(|| {
+    let mutation = create_lease(context.network(), lease).ok_or_else(|| {
         reject(InvalidOpenReason::WorkBondLeaseFault {
             fault: BondLeaseFault::Body,
         })
     })?;
-    let mut diff = RegistryDiff::empty();
-    for mutation in mutations {
-        diff.push(mutation)
-            .map_err(|reason| ApplyError::RegistryDiffRejected { reason })?;
-    }
-    Ok(diff)
+    Ok(RegistryDiff::from(Some(mutation)))
 }
 
 /// Rules a work-payment open adds once its edge exists.
@@ -632,11 +625,4 @@ fn check_split(
     } else {
         Err(InvalidProofReason::PayoutMismatch)
     }
-}
-
-fn one_mutation(mutation: RegistryMutation) -> KernelResult<RegistryDiff> {
-    let mut diff = RegistryDiff::empty();
-    diff.push(mutation)
-        .map_err(|reason| ApplyError::RegistryDiffRejected { reason })?;
-    Ok(diff)
 }

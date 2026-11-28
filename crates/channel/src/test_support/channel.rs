@@ -24,7 +24,7 @@ use crate::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use crate::work_store::{ChannelRecord, ChannelStore, Role, SetupOrigin};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, LeaseSlots, List,
+    BlockHeight, BondLease, BondLeaseFault, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, List,
     MAX_EDGE_OUTPUTS, NetworkId, Parties, PartyKeys, Payout, Secp256k1Signer, Secp256k1Verifier,
     Terms, TermsHash, WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms,
     work_payment_settlement,
@@ -367,27 +367,23 @@ pub fn payment_object() -> Edge {
     .build()
 }
 
-pub fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
+pub fn lease_over(bond: EdgeId, payment: EdgeId) -> Result<Option<BondLease>, BondLeaseFault> {
     use hellas_kernel::{RegistryChunk, RegistryNamespace, RegistryRecordTag};
 
-    let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE, 3];
+    let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE, 4];
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(payment_terms_hash(payment_terms()).as_bytes());
-    value.extend_from_slice(&payment_terms().private_policy_commitment);
-    value.extend_from_slice(&HORIZON.to_be_bytes());
     value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
-    let parsed = hellas_kernel::parse_bond_lease(slots, bond);
+    let chunk = RegistryChunk::split(
+        RegistryNamespace::BondLease,
+        RegistryRecordTag::BondLease,
+        &value,
+        0,
+    );
+    let parsed = hellas_kernel::parse_bond_lease(chunk, bond);
     assert!(
-        matches!(parsed, hellas_kernel::LeaseSlots::Present(_)),
+        matches!(parsed, Ok(Some(_))),
         "the hand-written lease is readable, got {parsed:?}",
     );
     parsed

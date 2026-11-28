@@ -83,6 +83,7 @@ module work_payment {
     contest: EmptyContest, certificates: Set(), jobs: Nonces.mapBy(_ => EmptyJob),
     clientCoins: Funding, providerCoins: 0, paidScalar: 0, paidPenalty: 0, fees: 0
   }
+  // The lease is one slot. Zero is empty; a nonzero value names its payment.
   pure val EmptyBond = {
     life: BondUnopened, lease: 0, coveredChannel: 0, horizon: 0, cutoff: 0, route: OtherRoute, locked: 0, providerCoins: Stake,
     clientAwardCoins: 0, awardOwner: ClientSink, remainderCoins: 0, remainderOwner: OtherSink,

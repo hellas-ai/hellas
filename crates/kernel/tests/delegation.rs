@@ -26,7 +26,7 @@ use hellas_kernel::{
     InvalidOpenReason, InvalidProofReason, InvalidReshapeReason, Key, List, MAX_EDGE_INPUTS,
     MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Move, Parties, Party, PartyAuth, PartyKeys,
     PaymentCloseResponse, PaymentCloseStart, Payout, PendingPaymentClose, Proof, ProtocolCode,
-    Reshape, Sig, State, Terms, Tx, WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slots,
+    Reshape, Sig, State, Terms, Tx, WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slot,
     freeze_digest, no_earned_digest, parse_pending_close, pending_payment_close_slot,
     response_digest, start_digest, start_id,
 };
@@ -1141,11 +1141,8 @@ fn leasing_a_bond_requires_its_owner() {
             InvalidOpenReason::BondLeaseRequiresOwner,
         ),
     );
-    assert!(
-        bond_lease_slots(NETWORK, bond_edge)
-            .iter()
-            .all(|slot| state.store().registry_chunk(*slot).is_none())
-    );
+    let slot = bond_lease_slot(NETWORK, bond_edge);
+    assert!(state.store().registry_chunk(slot).is_none());
     apply(&mut state, at(1), &lease(Authority::Owner));
     let payment_edge = edge_of(&[K_COIN], &[], &payment);
     let mut channel = Channel {
@@ -1170,12 +1167,7 @@ fn leasing_a_bond_requires_its_owner() {
     let (close, _) = channel.adjudicated([false, true]);
     channel.apply(after_window(), &close);
     assert_eq!(channel.state.store().edge(payment_edge), None);
-    let lease_slots = bond_lease_slots(NETWORK, bond_edge);
-    assert!(
-        lease_slots
-            .iter()
-            .all(|slot| channel.state.store().registry_chunk(*slot).is_some())
-    );
+    assert!(channel.state.store().registry_chunk(slot).is_some());
 
     channel.refuse(
         at(HORIZON.get()),
@@ -1186,13 +1178,9 @@ fn leasing_a_bond_requires_its_owner() {
         },
     );
     let outcome = channel.apply(at(HORIZON.get() + 1), &timeout);
-    assert_eq!(outcome.registry().len(), 2, "both lease chunks deleted");
+    assert_eq!(outcome.registry().len(), 1, "lease deleted");
     assert_eq!(channel.state.store().edge(bond_edge), None);
-    assert!(
-        lease_slots
-            .iter()
-            .all(|slot| channel.state.store().registry_chunk(*slot).is_none())
-    );
+    assert!(channel.state.store().registry_chunk(slot).is_none());
     let ids = Tx::close_output_ids(bond_edge, bond.timeout_outputs().expect("committed"));
     assert_eq!(
         channel

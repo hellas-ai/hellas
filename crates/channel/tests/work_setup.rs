@@ -13,9 +13,9 @@ use hellas_channel::model::setup::{
 };
 use hellas_channel::model::work::{PaidChannelPolicyV1, PaidWorkError, private_policy_commitment};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, LeaseSlots, NetworkId, Parties,
-    PartyKeys, Payout, PendingSlot, RegistryChunk, RegistryNamespace, RegistryRecordTag, Terms,
-    TermsHash, WorkPaymentTerms, WorkStakeBondTerms,
+    BlockHeight, BondLease, BondLeaseFault, Decode as _, Edge, EdgeId, EdgeValues, Fees, NetworkId,
+    Parties, PartyKeys, Payout, PendingSlot, RegistryChunk, RegistryNamespace, RegistryRecordTag,
+    Terms, TermsHash, WorkPaymentTerms, WorkStakeBondTerms,
 };
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 
@@ -191,35 +191,30 @@ fn payment_object() -> Edge {
 }
 
 /// The canonical bytes of one bond lease, written out field by field.
-fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
+fn lease_over(bond: EdgeId, payment: EdgeId) -> Result<Option<BondLease>, BondLeaseFault> {
     let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE];
     // body version
-    value.push(3);
+    value.push(4);
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(payment_terms_hash(payment_terms()).as_bytes());
-    value.extend_from_slice(&payment_terms().private_policy_commitment);
-    value.extend_from_slice(&HORIZON.to_be_bytes());
     value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
 
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
-    assert!(slots.iter().all(Option::is_some), "the lease splits");
-    let parsed = hellas_kernel::parse_bond_lease(slots, bond);
+    let chunk = RegistryChunk::split(
+        RegistryNamespace::BondLease,
+        RegistryRecordTag::BondLease,
+        &value,
+        0,
+    );
+    let parsed = hellas_kernel::parse_bond_lease(chunk, bond);
     assert!(
-        matches!(parsed, LeaseSlots::Present(_)),
+        matches!(parsed, Ok(Some(_))),
         "the hand-written lease is readable, got {parsed:?}",
     );
     parsed
 }
 
-fn faulty_lease() -> LeaseSlots {
+fn faulty_lease() -> Result<Option<BondLease>, BondLeaseFault> {
     let Some(chunk) = RegistryChunk::split(
         RegistryNamespace::BondLease,
         RegistryRecordTag::BondLease,
@@ -228,8 +223,8 @@ fn faulty_lease() -> LeaseSlots {
     ) else {
         panic!("a short value splits into one chunk");
     };
-    let parsed = hellas_kernel::parse_bond_lease([Some(chunk), Some(chunk)], bond_edge());
-    assert!(matches!(parsed, LeaseSlots::Faulty(_)));
+    let parsed = hellas_kernel::parse_bond_lease(Some(chunk), bond_edge());
+    assert_eq!(parsed, Err(BondLeaseFault::Shape));
     parsed
 }
 
@@ -519,7 +514,7 @@ fn readiness_refuses_each_missing_fact_on_its_own() {
     // The three lease answers that are not this channel's lease.
     assert_eq!(
         descriptor.check_ready(&ObservedChannel {
-            lease: LeaseSlots::Absent,
+            lease: Ok(None),
             ..good
         }),
         Err(WorkSetupError::Lease {

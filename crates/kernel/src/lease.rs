@@ -1,24 +1,15 @@
 #![allow(clippy::redundant_pub_crate)]
 
-//! A provider bond can back one payment channel. Opening a bonded payment
-//! creates its lease in two registry chunks. Payment settlement preserves
-//! both chunks. A valid Violation or stake recovery consumes the bond and
-//! deletes both chunks atomically.
-//!
-//! The lease binds evidence to the payment edge and its terms even after
-//! that edge closes. Before the filing cutoff a live lease admits evidence.
-//! At and after the cutoff, recovery pays the bond's committed outputs.
-//! An unleased bond can be recovered immediately.
-//!
-//! The two slots must contain one complete record or both be absent.
-//! A partial or malformed record rejects the transition.
+//! A bonded payment holds the provider's stake through the evidence filing cutoff.
+//! Its lease occupies one registry slot and survives payment settlement.
+//! A proven violation or stake recovery consumes the bond and clears that slot.
 
 use crate::{
     canonical::{
         Decode, DecodeError, ENVELOPE_SIZE, Encode, Writer, decode_envelope, decode_field,
         encode_envelope, tag,
     },
-    consts::HASH_LENGTH,
+    consts::REGISTRY_CHUNK_DATA_CAPACITY,
     error::BondLeaseFault,
     network::NetworkId,
     primitive::{EdgeId, TermsHash},
@@ -30,39 +21,16 @@ use crate::{
 
 /// Body version every bond-lease record carries. Decode rejects any
 /// other value, so one body shape has exactly one meaning.
-const BOND_LEASE_VERSION: u8 = 3;
+const BOND_LEASE_VERSION: u8 = 4;
 
-/// Chunks one lease value occupies.
-///
-/// Derived from the record's fixed width by the same rule
-/// [`RegistryChunk::split`] applies, and asserted below rather than
-/// trusted: the count decides how many slots a reader consults, and a
-/// count that disagreed with the encoding would make a complete lease
-/// look partial.
-pub const BOND_LEASE_CHUNKS: u8 = 2;
+const _: () = assert!(BondLease::ENCODED_SIZE <= REGISTRY_CHUNK_DATA_CAPACITY);
 
-/// A payment open writes every chunk of the lease in one diff, and a
-/// leased bond's timeout deletes every chunk of it in one diff. That
-/// makes this record the widest registry write the kernel makes, and
-/// [`crate::MAX_REGISTRY_MUTATIONS`] is set to it rather than beside it.
-const _: () = assert!(
-    BOND_LEASE_CHUNKS as usize <= crate::consts::MAX_REGISTRY_MUTATIONS,
-    "a lease must fit one registry diff"
-);
-
-/// The exclusive lease one payment channel holds over one work-stake
-/// bond.
-///
-/// Created whole by the payment open and never partially written: the
-/// two chunks are one atomic registry diff, so no block can commit a
-/// lease that only half exists.
+/// The payment edge, terms commitment and filing deadline for a leased bond.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub struct BondLease {
     bond_edge: EdgeId,
     payment_edge: EdgeId,
     payment_terms_hash: TermsHash,
-    private_policy_commitment: [u8; HASH_LENGTH],
-    admission_horizon: u64,
     filing_cutoff: u64,
 }
 
@@ -72,30 +40,20 @@ impl BondLease {
         + u8::MAX_ENCODED_SIZE
         + 2 * EdgeId::MAX_ENCODED_SIZE
         + TermsHash::MAX_ENCODED_SIZE
-        + HASH_LENGTH
-        + 2 * u64::MAX_ENCODED_SIZE;
+        + u64::MAX_ENCODED_SIZE;
 
     /// Creates the lease a payment open takes out over `bond_edge`.
-    ///
-    /// Every field is fixed here and never written again: the record has
-    /// no mutable part, so the only transitions over a lease are the
-    /// open that creates it whole and the bond timeout that deletes it
-    /// whole.
     #[must_use]
     pub(crate) const fn opened(
         bond_edge: EdgeId,
         payment_edge: EdgeId,
         payment_terms_hash: TermsHash,
-        private_policy_commitment: [u8; HASH_LENGTH],
-        admission_horizon: u64,
         filing_cutoff: u64,
     ) -> Self {
         Self {
             bond_edge,
             payment_edge,
             payment_terms_hash,
-            private_policy_commitment,
-            admission_horizon,
             filing_cutoff,
         }
     }
@@ -118,216 +76,78 @@ impl BondLease {
         self.payment_terms_hash
     }
 
-    /// Returns the channel's salted private-policy commitment.
-    #[must_use]
-    pub const fn private_policy_commitment(&self) -> [u8; HASH_LENGTH] {
-        self.private_policy_commitment
-    }
-
-    /// Returns the height at and after which no further job is admitted.
-    #[must_use]
-    pub const fn admission_horizon(&self) -> u64 {
-        self.admission_horizon
-    }
-
     /// Finalized height at which recovery replaces the right to file evidence.
     #[must_use]
     pub const fn filing_cutoff(&self) -> u64 {
         self.filing_cutoff
     }
 
-    /// Returns this record packed into its chunks, in slot order.
-    ///
-    /// `None` is unreachable for a record of this fixed width — the
-    /// encoding is 147 bytes and two chunks carry 240 — and is kept a
-    /// rejection rather than a panic because this runs on the apply
-    /// path.
-    #[must_use]
-    pub(crate) fn to_chunks(self) -> Option<[RegistryChunk; BOND_LEASE_CHUNKS as usize]> {
-        let mut buf = [0_u8; Self::ENCODED_SIZE];
-        let written = self.write_to(&mut buf);
-        let value = buf.get(..written)?;
-        Some([
-            RegistryChunk::split(
-                RegistryNamespace::BondLease,
-                RegistryRecordTag::BondLease,
-                value,
-                0,
-            )?,
-            RegistryChunk::split(
-                RegistryNamespace::BondLease,
-                RegistryRecordTag::BondLease,
-                value,
-                1,
-            )?,
-        ])
-    }
-
-    /// Reads the record the two stored chunks hold.
-    ///
-    /// Every way a present pair can fail to be this bond's lease is a
-    /// fault, never absence: reassembly is refused unless both chunks
-    /// agree on the record they belong to, occupy their own index, and
-    /// carry exactly this record's width.
-    fn from_chunks(
-        chunks: [RegistryChunk; BOND_LEASE_CHUNKS as usize],
-        bond_edge: EdgeId,
-    ) -> Result<Self, BondLeaseFault> {
-        let mut buf = [0_u8; Self::ENCODED_SIZE];
-        let mut written = 0_usize;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let expected_index = u8::try_from(index).map_err(|_| BondLeaseFault::Shape)?;
-            if chunk.namespace() != RegistryNamespace::BondLease
-                || chunk.record_tag() != RegistryRecordTag::BondLease
-                || chunk.chunk_count() != BOND_LEASE_CHUNKS
-                || chunk.chunk_index() != expected_index
-                || usize::from(chunk.value_len()) != Self::ENCODED_SIZE
-            {
-                return Err(BondLeaseFault::Shape);
-            }
-            let data = chunk.data();
-            let end = written
-                .checked_add(data.len())
-                .ok_or(BondLeaseFault::Shape)?;
-            buf.get_mut(written..end)
-                .ok_or(BondLeaseFault::Shape)?
-                .copy_from_slice(data);
-            written = end;
-        }
-        // Reassembly consumes exactly `value_len` bytes: the per-chunk
-        // `data_len` rule already fixes each chunk's live width for its
-        // index, so a pair that passed the checks above spans the
-        // record exactly. The equality is spelled out because the
-        // decoder below is handed this slice and would otherwise
-        // silently accept a shorter one as "insufficient bytes".
-        if written != Self::ENCODED_SIZE {
-            return Err(BondLeaseFault::Shape);
-        }
-        let lease = buf
-            .get(..written)
-            .ok_or(BondLeaseFault::Shape)
-            .and_then(|value| Self::decode_exact(value).map_err(|_| BondLeaseFault::Body))?;
-        if lease.bond_edge != bond_edge {
-            return Err(BondLeaseFault::Edge);
-        }
-        if lease.filing_cutoff <= lease.admission_horizon {
-            return Err(BondLeaseFault::Body);
-        }
-        Ok(lease)
+    fn to_chunk(self) -> Option<RegistryChunk> {
+        let mut bytes = [0; Self::ENCODED_SIZE];
+        self.write_to(&mut bytes);
+        RegistryChunk::split(
+            RegistryNamespace::BondLease,
+            RegistryRecordTag::BondLease,
+            &bytes,
+            0,
+        )
     }
 }
 
-/// Returns the registry slot holding chunk `chunk_index` of the lease on
-/// `bond_edge`.
-///
-/// One derivation, used by the kernel transitions and by the host that
-/// preloads the slots for them. A host that derived its own would
-/// preload a slot the kernel never reads.
+/// Registry slot holding the lease over `bond_edge`.
 #[must_use]
-pub fn bond_lease_slot(network: NetworkId, bond_edge: EdgeId, chunk_index: u8) -> RegistryChunkId {
+pub fn bond_lease_slot(network: NetworkId, bond_edge: EdgeId) -> RegistryChunkId {
     RegistryChunkId::derive(
         network,
         RegistryNamespace::BondLease,
         bond_edge.to_bytes(),
-        chunk_index,
+        0,
     )
 }
 
-/// Returns both registry slots the lease on `bond_edge` occupies, in
-/// order.
-#[must_use]
-pub fn bond_lease_slots(
-    network: NetworkId,
-    bond_edge: EdgeId,
-) -> [RegistryChunkId; BOND_LEASE_CHUNKS as usize] {
-    [
-        bond_lease_slot(network, bond_edge, 0),
-        bond_lease_slot(network, bond_edge, 1),
-    ]
-}
-
-/// What was found in the two slots that hold one bond's lease.
+/// Reads a bond lease from its derived slot. An empty slot means the bond is unleased.
 ///
-/// Three states, not two. A present pair that is not this bond's whole
-/// lease is its own answer precisely because reading it as absence is
-/// the mistake this type exists to make unrepresentable: absence is a
-/// permission — it lets a payment open take the stake and lets a bond
-/// take its immediate timeout — so anything that could be mistaken for
-/// it has to be a distinct answer.
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum LeaseSlots {
-    /// Both derived slots are empty.
-    Absent,
-    /// Both derived slots together hold this bond's readable lease.
-    Present(BondLease),
-    /// The slots hold something that is not this bond's whole lease.
-    Faulty(BondLeaseFault),
-}
-
-/// Reads the lease `bond_edge` holds out of the chunks its two derived
-/// slots contain.
+/// # Errors
 ///
-/// Pure, and public, because an endpoint deciding whether a channel is
-/// usable asks exactly the question a bond timeout asks, and two answers
-/// to it is one answer too many. Callers off the apply path supply the
-/// slots from wherever they read them; [`bond_lease_slots`] is the one
-/// derivation of which slots those are.
-#[must_use]
+/// A present chunk must contain the complete canonical lease for the requested bond.
 pub fn parse_bond_lease(
-    slots: [Option<RegistryChunk>; BOND_LEASE_CHUNKS as usize],
+    chunk: Option<RegistryChunk>,
     bond_edge: EdgeId,
-) -> LeaseSlots {
-    match slots {
-        [None, None] => LeaseSlots::Absent,
-        [Some(first), Some(second)] => match BondLease::from_chunks([first, second], bond_edge) {
-            Ok(lease) => LeaseSlots::Present(lease),
-            Err(fault) => LeaseSlots::Faulty(fault),
-        },
-        // A lease is written whole or not at all, so one occupied slot
-        // is not a lease being built: it is state no transition of this
-        // kernel could have produced.
-        [Some(_), None] | [None, Some(_)] => LeaseSlots::Faulty(BondLeaseFault::Partial),
+) -> Result<Option<BondLease>, BondLeaseFault> {
+    let Some(chunk) = chunk else {
+        return Ok(None);
+    };
+    if chunk.namespace() != RegistryNamespace::BondLease
+        || chunk.record_tag() != RegistryRecordTag::BondLease
+        || chunk.chunk_count() != 1
+        || chunk.chunk_index() != 0
+        || usize::from(chunk.value_len()) != BondLease::ENCODED_SIZE
+    {
+        return Err(BondLeaseFault::Shape);
     }
+    let lease = BondLease::decode_exact(chunk.data()).map_err(|_| BondLeaseFault::Body)?;
+    if lease.bond_edge != bond_edge {
+        return Err(BondLeaseFault::Edge);
+    }
+    Ok(Some(lease))
 }
 
-/// Reads the lease on `bond_edge` from the staged batch.
-///
-/// Both slots are consulted on every call, and both are charged: the
-/// answer "unleased" is only sound when nothing is in either of them,
-/// so a reader that stopped at the first empty slot would be answering
-/// a different question than the one the caller asked.
 pub(crate) fn read_bond_lease<B: Batch>(
     batch: &B,
     network: NetworkId,
     bond_edge: EdgeId,
 ) -> Result<Option<BondLease>, BondLeaseFault> {
-    let stored = bond_lease_slots(network, bond_edge).map(|slot| batch.registry_chunk(slot));
-    match parse_bond_lease(stored, bond_edge) {
-        LeaseSlots::Absent => Ok(None),
-        LeaseSlots::Present(lease) => Ok(Some(lease)),
-        LeaseSlots::Faulty(fault) => Err(fault),
-    }
+    parse_bond_lease(
+        batch.registry_chunk(bond_lease_slot(network, bond_edge)),
+        bond_edge,
+    )
 }
 
-/// Returns the mutations that create the lease `lease` occupies.
-pub(crate) fn create_mutations(
-    network: NetworkId,
-    lease: BondLease,
-) -> Option<[RegistryMutation; BOND_LEASE_CHUNKS as usize]> {
-    let slots = bond_lease_slots(network, lease.bond_edge());
-    let chunks = lease.to_chunks()?;
-    Some([
-        RegistryMutation::write(slots[0], chunks[0]),
-        RegistryMutation::write(slots[1], chunks[1]),
-    ])
-}
-
-/// Returns the mutations that delete the lease on `bond_edge`.
-pub(crate) fn delete_mutations(
-    network: NetworkId,
-    bond_edge: EdgeId,
-) -> [RegistryMutation; BOND_LEASE_CHUNKS as usize] {
-    bond_lease_slots(network, bond_edge).map(RegistryMutation::delete)
+pub(crate) fn create_mutation(network: NetworkId, lease: BondLease) -> Option<RegistryMutation> {
+    Some(RegistryMutation::write(
+        bond_lease_slot(network, lease.bond_edge),
+        lease.to_chunk()?,
+    ))
 }
 
 impl Encode for BondLease {
@@ -343,10 +163,8 @@ impl Encode for BondLease {
         self.bond_edge.encode_to(writer);
         self.payment_edge.encode_to(writer);
         self.payment_terms_hash.encode_to(writer);
-        self.private_policy_commitment.encode_to(writer);
         // Raw eight bytes, not the `BlockHeight` composite: §0.1 fixes
         // every height inside a registry record as a bare `u64`.
-        self.admission_horizon.encode_to(writer);
         self.filing_cutoff.encode_to(writer);
     }
 }
@@ -361,16 +179,12 @@ impl Decode for BondLease {
         let bond_edge = decode_field(buf, &mut consumed)?;
         let payment_edge = decode_field(buf, &mut consumed)?;
         let payment_terms_hash = decode_field(buf, &mut consumed)?;
-        let private_policy_commitment = decode_field(buf, &mut consumed)?;
-        let admission_horizon = decode_field(buf, &mut consumed)?;
         let filing_cutoff = decode_field(buf, &mut consumed)?;
         Ok((
             Self {
                 bond_edge,
                 payment_edge,
                 payment_terms_hash,
-                private_policy_commitment,
-                admission_horizon,
                 filing_cutoff,
             },
             consumed,
@@ -381,110 +195,45 @@ impl Decode for BondLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::REGISTRY_CHUNK_DATA_CAPACITY;
 
-    fn bond() -> EdgeId {
-        EdgeId::from_bytes([0x11; EdgeId::LENGTH])
-    }
-
-    fn sample_lease() -> BondLease {
-        BondLease::opened(
-            bond(),
-            EdgeId::from_bytes([0x22; EdgeId::LENGTH]),
-            TermsHash::from_bytes([0x33; TermsHash::LENGTH]),
-            [0x44; HASH_LENGTH],
-            9_000,
-            9_001,
-        )
-    }
-
-    fn chunks_of(lease: BondLease) -> [RegistryChunk; BOND_LEASE_CHUNKS as usize] {
-        let Some(chunks) = lease.to_chunks() else {
-            panic!("a fixed-width lease always splits");
-        };
-        chunks
-    }
-
-    /// The one answer both a bond timeout and an endpoint's readiness
-    /// gate take, over every shape the two slots can be in.
-    ///
-    /// Each case differs from the accepted one in exactly one way, so no
-    /// case is satisfied by a neighbour's reason for failing.
     #[test]
-    fn parse_bond_lease_separates_absence_from_every_fault() {
-        let lease = sample_lease();
-        let [first, second] = chunks_of(lease);
-
-        assert_eq!(parse_bond_lease([None, None], bond()), LeaseSlots::Absent);
-        assert_eq!(
-            parse_bond_lease([Some(first), Some(second)], bond()),
-            LeaseSlots::Present(lease),
+    fn the_lease_slot_distinguishes_absence_from_malformed_state() {
+        let bond = EdgeId::from_bytes([0x11; EdgeId::LENGTH]);
+        let payment = EdgeId::from_bytes([0x22; EdgeId::LENGTH]);
+        let lease = BondLease::opened(
+            bond,
+            payment,
+            TermsHash::from_bytes([0x33; TermsHash::LENGTH]),
+            9_001,
         );
-
-        // One occupied slot: state no transition of this kernel wrote.
-        assert_eq!(
-            parse_bond_lease([Some(first), None], bond()),
-            LeaseSlots::Faulty(BondLeaseFault::Partial),
-        );
-        assert_eq!(
-            parse_bond_lease([None, Some(second)], bond()),
-            LeaseSlots::Faulty(BondLeaseFault::Partial),
-        );
-
-        // Both halves present, in the wrong slots.
-        assert_eq!(
-            parse_bond_lease([Some(second), Some(first)], bond()),
-            LeaseSlots::Faulty(BondLeaseFault::Shape),
-        );
-
-        // A whole readable lease, over another bond.
-        assert_eq!(
-            parse_bond_lease(
-                [Some(first), Some(second)],
-                EdgeId::from_bytes([0x99; EdgeId::LENGTH]),
-            ),
-            LeaseSlots::Faulty(BondLeaseFault::Edge),
-        );
-
-        // Right shape, right width, right slots: only the body's
-        // version byte moves, which is what separates `Body` from
-        // `Shape`.
-        let mut value = [0_u8; BondLease::ENCODED_SIZE];
-        let written = lease.write_to(&mut value);
-        assert_eq!(written, BondLease::ENCODED_SIZE);
-        let version = ENVELOPE_SIZE;
-        let Some(byte) = value.get_mut(version) else {
-            panic!("the version byte follows the envelope");
+        let Some(chunk) = lease.to_chunk() else {
+            panic!("lease fits one slot");
         };
-        assert_eq!(*byte, BOND_LEASE_VERSION);
-        *byte = BOND_LEASE_VERSION.wrapping_add(1);
-        let corrupt = [0, 1].map(|index| {
-            let Some(chunk) = RegistryChunk::split(
+        assert_eq!(BondLease::ENCODED_SIZE, 107);
+        assert_eq!(parse_bond_lease(None, bond), Ok(None));
+        assert_eq!(parse_bond_lease(Some(chunk), bond), Ok(Some(lease)));
+        assert_eq!(
+            parse_bond_lease(Some(chunk), payment),
+            Err(BondLeaseFault::Edge)
+        );
+        let chunk_with = |value: &[u8]| {
+            RegistryChunk::split(
                 RegistryNamespace::BondLease,
                 RegistryRecordTag::BondLease,
-                &value,
-                index,
-            ) else {
-                panic!("a fixed-width value always splits");
-            };
-            Some(chunk)
-        });
+                value,
+                0,
+            )
+        };
         assert_eq!(
-            parse_bond_lease(corrupt, bond()),
-            LeaseSlots::Faulty(BondLeaseFault::Body),
+            parse_bond_lease(chunk_with(&[0]), bond),
+            Err(BondLeaseFault::Shape)
         );
-    }
-
-    /// The record's width decides how many slots every reader consults,
-    /// so the two have to be derived from one another rather than
-    /// declared side by side.
-    #[test]
-    fn the_lease_is_exactly_two_registry_chunks() {
-        assert_eq!(BondLease::ENCODED_SIZE, 147);
+        let mut bytes = [0; BondLease::ENCODED_SIZE];
+        lease.write_to(&mut bytes);
+        bytes[ENVELOPE_SIZE] = BOND_LEASE_VERSION - 1;
         assert_eq!(
-            RegistryChunk::chunk_count_for(BondLease::ENCODED_SIZE),
-            Some(BOND_LEASE_CHUNKS),
+            parse_bond_lease(chunk_with(&bytes), bond),
+            Err(BondLeaseFault::Body)
         );
-        const { assert!(BondLease::ENCODED_SIZE > REGISTRY_CHUNK_DATA_CAPACITY) };
     }
 }

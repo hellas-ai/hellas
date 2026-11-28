@@ -1058,7 +1058,7 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
             assert!(h.check_channel(&missing).is_err(), "{path}");
         }
         let mut bad = initial.clone();
-        bad.data.as_mut().unwrap().lease_slots.pop();
+        bad.data.as_mut().unwrap().lease_slot = None;
         assert!(h.check_channel(&bad).is_err());
         let empty = h
             .index

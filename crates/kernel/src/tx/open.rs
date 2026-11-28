@@ -279,11 +279,7 @@ pub(super) fn open_debits(
 /// Physical slots an open touches, by profile.
 ///
 /// The generic open touches its funding coins and the edge it produces.
-/// A work payment touches three more, all of them consequences of the
-/// bond it names: the bond edge it reads, and the two chunks of the
-/// lease it takes out. `Cost.slots` counts every slot the transition
-/// reaches for, read-only ones included, because the host has to fetch
-/// them whether or not the answer changes anything.
+/// A bonded payment also reads the bond edge and writes its lease slot.
 ///
 /// Every profile verifies one witness per party, and is charged one
 /// proof unit for each.
@@ -291,7 +287,7 @@ pub(super) fn open_cost(coins: usize, terms: &Terms) -> Cost {
     let inputs = units(coins);
     match terms.profile() {
         TermsProfile::WorkPayment(payment) if payment.bond().is_some() => {
-            Cost::new(1, inputs.saturating_add(4), OPEN_WITNESSES)
+            Cost::new(1, inputs.saturating_add(3), OPEN_WITNESSES)
         }
         TermsProfile::WorkPayment(_) | TermsProfile::WorkStakeBond(_) | TermsProfile::Basic => {
             Cost::new(1, inputs.saturating_add(1), OPEN_WITNESSES)
@@ -315,7 +311,7 @@ pub(super) fn open_reserve_cost(terms: &Terms) -> Cost {
         // Recovery can pay four outputs. Equivocation can verify four signatures.
         TermsProfile::WorkStakeBond(_) => Cost::new(
             1,
-            units(MAX_EDGE_OUTPUTS).saturating_add(super::WORK_BOND_TIMEOUT_EXTRA_SLOTS),
+            units(MAX_EDGE_OUTPUTS).saturating_add(super::WORK_BOND_CLOSE_EXTRA_SLOTS),
             CloseKind::Violation.proofs(),
         ),
         // The close kind with the most proof units, at the maximum

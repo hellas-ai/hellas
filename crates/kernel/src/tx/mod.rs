@@ -472,8 +472,8 @@ impl Decode for Tx {
     }
 }
 
-/// Consumed edge and the two registry chunks holding its lease.
-const WORK_BOND_TIMEOUT_EXTRA_SLOTS: u64 = 3;
+/// Consumed edge and its bond lease slot.
+const WORK_BOND_CLOSE_EXTRA_SLOTS: u64 = 2;
 
 /// One slot per payout output plus one for the consumed edge — except
 /// for the work-payment exits, whose slot count is fixed by profile.
@@ -503,11 +503,11 @@ const fn is_work_bond(terms: &Terms) -> bool {
 }
 
 /// A timeout's slots: its payouts, the edge it consumes, and — for a
-/// tag-4 bond — both chunks of the lease it has to read before it can
+/// tag-4 bond — the lease slot it reads before it can
 /// know which height rule governs it.
 fn timeout_close_cost(outputs: usize, work_bond: bool) -> Cost {
     let extra = if work_bond {
-        WORK_BOND_TIMEOUT_EXTRA_SLOTS
+        WORK_BOND_CLOSE_EXTRA_SLOTS
     } else {
         1
     };
@@ -522,7 +522,11 @@ impl CloseKind {
     /// Resource cost of the selected close and its output count.
     pub(crate) fn close_cost(self, outputs: usize) -> Cost {
         match self {
-            Self::Violation => Cost::new(1, units(outputs).saturating_add(3), self.proofs()),
+            Self::Violation => Cost::new(
+                1,
+                units(outputs).saturating_add(WORK_BOND_CLOSE_EXTRA_SLOTS),
+                self.proofs(),
+            ),
             Self::Freeze | Self::Adjudicated => work_payment_close_cost(self),
             Self::Mutual | Self::Timeout => {
                 Cost::new(1, units(outputs).saturating_add(1), self.proofs())
@@ -766,21 +770,8 @@ where
     // contest they settled, and a leased bond's timeout retires the
     // lease. Anything left behind would be a record about an edge that
     // no longer exists.
-    let mut registry = RegistryDiff::empty();
-    for mutation in staged.into_iter().flatten() {
-        registry
-            .push(mutation)
-            .map_err(|reason| ApplyError::RegistryDiffRejected { reason })?;
-    }
-    Ok(Change::close(&(input, edge), &coins).with_registry(&registry))
+    Ok(Change::close(&(input, edge), &coins).with_registry(&RegistryDiff::from(staged)))
 }
-
-/// Registry writes one close stages.
-///
-/// Two is the widest any close in this kernel makes: a leased tag-4
-/// bond's timeout deletes both chunks of the lease. The work-payment
-/// exits stage one, and the rest stage none.
-type StagedCloseRegistry = [Option<RegistryMutation>; 2];
 
 fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
     close: work::CloseSubject<'_>,
@@ -789,7 +780,7 @@ fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
     context: Context,
     verifier: &V,
     batch: &B,
-) -> Result<StagedCloseRegistry, InvalidProofReason> {
+) -> Result<Option<RegistryMutation>, InvalidProofReason> {
     let input = close.input;
     let lease = crate::lease::read_bond_lease(batch, context.network(), input)
         .map_err(|fault| InvalidProofReason::BondLeaseFault { fault })?
@@ -828,7 +819,10 @@ fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
         channel,
         payment_terms.parties(),
     )?;
-    Ok(crate::lease::delete_mutations(context.network(), input).map(Some))
+    Ok(Some(RegistryMutation::delete(crate::bond_lease_slot(
+        context.network(),
+        input,
+    ))))
 }
 
 fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
@@ -838,7 +832,7 @@ fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
     context: Context,
     verifier: &V,
     batch: &B,
-) -> Result<StagedCloseRegistry, InvalidProofReason> {
+) -> Result<Option<RegistryMutation>, InvalidProofReason> {
     let work::CloseSubject {
         input,
         edge,
@@ -848,12 +842,6 @@ fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
     if terms.hash() != edge.terms() {
         return Err(InvalidProofReason::TermsMismatch);
     }
-    // Only a tag-4 bond has lease state, so only a tag-4 bond
-    // pays to read it. Both slots are consulted, and anything
-    // that is not exactly a whole lease or exactly nothing is a
-    // rejection: reading a half-written record as "unleased"
-    // would open the immediate exit under a live channel's
-    // recourse.
     let lease = if is_work_bond(terms) {
         crate::lease::read_bond_lease(batch, context.network(), input)
             .map_err(|fault| InvalidProofReason::BondLeaseFault { fault })?
@@ -902,13 +890,7 @@ fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
     {
         return Err(InvalidProofReason::PayoutMismatch);
     }
-    // A leased bond's timeout takes the lease with it, live or
-    // stale. The channel it insured keeps its own exits — a
-    // payment edge outlives the admission horizon — but nothing
-    // may still be reached through a bond that no longer exists.
-    Ok(lease.map_or(NO_STAGED_REGISTRY, |_| {
-        crate::lease::delete_mutations(context.network(), input).map(Some)
-    }))
+    Ok(lease.map(|_| RegistryMutation::delete(crate::bond_lease_slot(context.network(), input))))
 }
 
 /// Checks the close witness and returns the registry slots the close
@@ -926,7 +908,7 @@ fn check_proof<B, V>(
     context: Context,
     verifier: &V,
     batch: &B,
-) -> Result<StagedCloseRegistry, InvalidProofReason>
+) -> Result<Option<RegistryMutation>, InvalidProofReason>
 where
     B: Batch,
     V: SigVerifier + ?Sized,
@@ -967,7 +949,7 @@ where
             if verify_party(verifier, maker, parties.maker(), hash)
                 && verify_party(verifier, taker, parties.taker(), hash)
             {
-                Ok(NO_STAGED_REGISTRY)
+                Ok(None)
             } else {
                 Err(InvalidProofReason::BadSignature)
             }
@@ -996,20 +978,11 @@ where
             context,
             verifier,
             batch,
-        )
-        .map(one_staged),
+        ),
         Proof::Adjudicated { contest_commitment } => {
-            work::check_adjudicated(close, *contest_commitment, context, batch).map(one_staged)
+            work::check_adjudicated(close, *contest_commitment, context, batch)
         }
     }
-}
-
-/// A close that stages nothing.
-const NO_STAGED_REGISTRY: StagedCloseRegistry = [None, None];
-
-/// Widens the one mutation a work-payment exit stages, or none.
-const fn one_staged(mutation: Option<RegistryMutation>) -> StagedCloseRegistry {
-    [mutation, None]
 }
 
 fn open_inputs(funding: &Funding) -> List<CoinId, MAX_EDGE_INPUTS> {
@@ -1159,7 +1132,7 @@ mod tests {
     fn each_profile_reserves_its_own_worst_close() {
         let generic = CloseKind::Mutual.close_cost(MAX_EDGE_OUTPUTS);
         assert_eq!(generic, Cost::new(1, 5, 2));
-        assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 7, 4));
+        assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 6, 4));
         assert_eq!(crate::work::work_payment_reserve_cost(), Cost::new(1, 4, 2));
     }
 

@@ -306,7 +306,7 @@ mod tests {
         let bond = kernel::EdgeId::from_bytes([3; 32]);
         let payment = kernel::EdgeId::from_bytes([4; 32]);
         assert!(matches!(
-            lease_projection([None, None], bond, payment, &terms).answer,
+            lease_projection(None, bond, payment, &terms).answer,
             Some(LeaseState::Absent(_))
         ));
         assert!(matches!(
@@ -515,28 +515,21 @@ pub fn check_work_channel(
         {
             return Err(ProjectionError::Binding);
         }
-        let slots = kernel::bond_lease_slots(network, bond_id);
-        if detail.lease_slots.len() != slots.len() {
+        let slot = required(&detail.lease_slot)?;
+        if slot.object_id != hex::encode(kernel::bond_lease_slot(network, bond_id).as_bytes()) {
             return Err(ProjectionError::Binding);
         }
-        let mut chunks = [None; kernel::BOND_LEASE_CHUNKS as usize];
-        for ((slot, expected), chunk) in detail.lease_slots.iter().zip(slots).zip(chunks.iter_mut())
-        {
-            if slot.object_id != hex::encode(expected.as_bytes()) {
-                return Err(ProjectionError::Binding);
-            }
-            *chunk = slot
-                .chunk
-                .as_ref()
-                .map(|b| decode_canonical::<kernel::RegistryChunk>(b))
-                .transpose()?;
-        }
-        if detail.lease.as_ref() != Some(&lease_projection(chunks, bond_id, payment_id, &terms)) {
+        let chunk = slot
+            .chunk
+            .as_ref()
+            .map(|bytes| decode_canonical::<kernel::RegistryChunk>(bytes))
+            .transpose()?;
+        if detail.lease.as_ref() != Some(&lease_projection(chunk, bond_id, payment_id, &terms)) {
             return Err(ProjectionError::Binding);
         }
     } else if detail.bond.is_some()
         || detail.lease.is_some()
-        || !detail.lease_slots.is_empty()
+        || detail.lease_slot.is_some()
         || detail.bond_state != "unbonded"
     {
         return Err(ProjectionError::Binding);
@@ -791,17 +784,17 @@ pub(crate) fn admission_at(height: u64, terms: &kernel::Terms) -> &'static str {
     }
 }
 pub(crate) fn lease_projection(
-    slots: [Option<kernel::RegistryChunk>; kernel::BOND_LEASE_CHUNKS as usize],
+    chunk: Option<kernel::RegistryChunk>,
     bond_edge: kernel::EdgeId,
     payment_edge: kernel::EdgeId,
     payment_terms: &kernel::Terms,
 ) -> LeaseAnswer {
-    let state = match kernel::parse_bond_lease(slots, bond_edge) {
-        kernel::LeaseSlots::Absent => LeaseState::Absent(ParserAbsent {}),
-        kernel::LeaseSlots::Faulty(fault) => LeaseState::Invalid(ParserInvalid {
+    let state = match kernel::parse_bond_lease(chunk, bond_edge) {
+        Ok(None) => LeaseState::Absent(ParserAbsent {}),
+        Err(fault) => LeaseState::Invalid(ParserInvalid {
             reason: format!("{fault:?}"),
         }),
-        kernel::LeaseSlots::Present(lease) => {
+        Ok(Some(lease)) => {
             let bound = match payment_terms.profile() {
                 TermsProfile::WorkPayment(payment) => {
                     lease.payment_edge() == payment_edge
@@ -809,8 +802,6 @@ pub(crate) fn lease_projection(
                         && payment.filing_cutoff().map(kernel::BlockHeight::get)
                             == Some(lease.filing_cutoff())
                         && lease.payment_terms_hash() == payment_terms.hash()
-                        && lease.private_policy_commitment() == payment.private_policy_commitment
-                        && lease.admission_horizon() == payment.admission_horizon().get()
                 }
                 _ => false,
             };
@@ -823,8 +814,6 @@ pub(crate) fn lease_projection(
                     bond_edge_id: hex::encode(lease.bond_edge().as_bytes()),
                     payment_edge_id: hex::encode(lease.payment_edge().as_bytes()),
                     payment_terms_hash: hex::encode(lease.payment_terms_hash().as_bytes()),
-                    private_policy_commitment: hex::encode(lease.private_policy_commitment()),
-                    admission_horizon: lease.admission_horizon(),
                     filing_cutoff: lease.filing_cutoff(),
                 })
             }

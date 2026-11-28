@@ -186,7 +186,7 @@ pub fn due_violation(
     let terms = channel.payment_terms();
     let (bond_edge, bond_terms) = terms.bond()?;
     let evidence = state.violation()?;
-    let hellas_kernel::LeaseSlots::Present(lease) = observed.lease else {
+    let Ok(Some(lease)) = observed.lease else {
         return None;
     };
     let live_bond = observed

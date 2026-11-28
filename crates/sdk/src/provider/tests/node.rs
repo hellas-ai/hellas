@@ -46,9 +46,9 @@ use hellas_channel::work_store::{
 };
 use hellas_kernel::{
     Auth, BlockHeight, BufferWriter, CoinId, Decode as _, Edge, EdgeValues, Encode as _, Fees,
-    Funding, LeaseSlots, List, MAX_PARTY_INPUTS, MAX_START_VALIDITY_BLOCKS, Move, Parties, Party,
-    Payout, PendingPaymentClose, Proof, RegistryChunk, RegistryNamespace, RegistryRecordTag,
-    StartId, Terms, Tx, WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms, Writer as _,
+    Funding, List, MAX_PARTY_INPUTS, MAX_START_VALIDITY_BLOCKS, Move, Parties, Party, Payout,
+    PendingPaymentClose, Proof, RegistryChunk, RegistryNamespace, RegistryRecordTag, StartId,
+    Terms, Tx, WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms, Writer as _,
 };
 use hellas_rpc::call::WithTrailer;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
@@ -1712,7 +1712,7 @@ fn channel_snapshot(
         hellas_channel::test_support::channel::now_ms(),
         bond,
         Some(live_payment()),
-        [None, None],
+        None,
         pending,
         BTreeSet::new(),
     )
@@ -1803,31 +1803,27 @@ fn live_payment() -> Edge {
 }
 
 /// Canonical registry chunks for this payment channel's bond lease.
-fn live_lease_slots() -> [Option<RegistryChunk>; 2] {
+fn live_lease_chunk() -> Option<RegistryChunk> {
     let terms = payment_terms();
-    let mut value = vec![1, 31, 3]; // envelope, BondLease tag, body version
+    let mut value = vec![1, 31, 4]; // envelope, BondLease tag, body version
     value.extend_from_slice(&bond_edge().to_bytes());
     value.extend_from_slice(&payment_edge().to_bytes());
     value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
-    value.extend_from_slice(&terms.private_policy_commitment);
-    value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
     value.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
+    let chunk = RegistryChunk::split(
+        RegistryNamespace::BondLease,
+        RegistryRecordTag::BondLease,
+        &value,
+        0,
+    );
     assert!(
         matches!(
-            hellas_kernel::parse_bond_lease(slots, bond_edge()),
-            LeaseSlots::Present(_)
+            hellas_kernel::parse_bond_lease(chunk, bond_edge()),
+            Ok(Some(_))
         ),
         "the fixture lease is canonical",
     );
-    slots
+    chunk
 }
 
 /// A coherent readable channel, optionally with a contest opened after
@@ -1848,7 +1844,7 @@ fn ready_channel_snapshot(height: u64, pending: Option<RegistryChunk>) -> WorkCh
         hellas_channel::test_support::channel::now_ms(),
         Some(live_bond()),
         Some(live_payment()),
-        live_lease_slots(),
+        live_lease_chunk(),
         pending,
         BTreeSet::new(),
     )
@@ -1988,7 +1984,7 @@ fn unanswered_offer(query: WorkChannelQuery) -> WorkChannelSnapshot {
         hellas_channel::test_support::channel::now_ms(),
         None,
         None,
-        [None, None],
+        None,
         None,
         live,
     )
@@ -2014,7 +2010,7 @@ fn answering(
         certified_at_ms,
         snapshot.bond().copied(),
         snapshot.payment().copied(),
-        *snapshot.lease_slots(),
+        snapshot.lease_slot(),
         snapshot.pending_slot(),
         BTreeSet::new(),
     )
@@ -2113,7 +2109,7 @@ struct NodeChainState {
     stamped_at: u64,
     bond: Option<Edge>,
     payment: Option<Edge>,
-    lease_slots: [Option<RegistryChunk>; 2],
+    lease_slot: Option<RegistryChunk>,
     pending: Option<RegistryChunk>,
     live_funding: BTreeSet<CoinId>,
     opens: usize,
@@ -2133,7 +2129,7 @@ impl NodeChain {
             stamped_at: hellas_channel::test_support::channel::now_ms(),
             bond: None,
             payment: None,
-            lease_slots: [None, None],
+            lease_slot: None,
             pending: None,
             live_funding,
             opens: 0,
@@ -2190,7 +2186,7 @@ impl FinalizedWorkView for NodeChain {
                 held.stamped_at,
                 held.bond,
                 held.payment,
-                held.lease_slots,
+                held.lease_slot,
                 held.pending,
                 live_funding,
             ),
@@ -2220,7 +2216,7 @@ impl TxSink for NodeChain {
             }
             2 => {
                 held.payment = Some(live_payment());
-                held.lease_slots = live_lease_slots();
+                held.lease_slot = live_lease_chunk();
                 held.live_funding = BTreeSet::new();
             }
             other => {
@@ -2611,31 +2607,27 @@ impl OfferFixture {
         }
     }
 
-    fn live_lease_slots(self) -> [Option<RegistryChunk>; 2] {
+    fn live_lease_chunk(self) -> Option<RegistryChunk> {
         let terms = self.payment_terms();
-        let mut value = vec![1, 31, 3];
+        let mut value = vec![1, 31, 4];
         value.extend_from_slice(&self.bond_edge().to_bytes());
         value.extend_from_slice(&self.payment_edge().to_bytes());
         value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
-        value.extend_from_slice(&terms.private_policy_commitment);
-        value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
         value.extend_from_slice(&terms.filing_cutoff().unwrap().get().to_be_bytes());
-        let slots = [0, 1].map(|index| {
-            RegistryChunk::split(
-                RegistryNamespace::BondLease,
-                RegistryRecordTag::BondLease,
-                &value,
-                index,
-            )
-        });
+        let chunk = RegistryChunk::split(
+            RegistryNamespace::BondLease,
+            RegistryRecordTag::BondLease,
+            &value,
+            0,
+        );
         assert!(
             matches!(
-                hellas_kernel::parse_bond_lease(slots, self.bond_edge()),
-                LeaseSlots::Present(_)
+                hellas_kernel::parse_bond_lease(chunk, self.bond_edge()),
+                Ok(Some(_))
             ),
             "the routed lease is canonical",
         );
-        slots
+        chunk
     }
 
     fn channel_snapshot(
@@ -2659,7 +2651,7 @@ impl OfferFixture {
             hellas_channel::test_support::channel::now_ms(),
             bond,
             Some(self.live_payment()),
-            [None, None],
+            None,
             pending,
             BTreeSet::new(),
         )
@@ -2690,7 +2682,7 @@ impl OfferFixture {
             hellas_channel::test_support::channel::now_ms(),
             Some(self.live_bond()),
             Some(payment),
-            self.live_lease_slots(),
+            self.live_lease_chunk(),
             pending,
             BTreeSet::new(),
         )

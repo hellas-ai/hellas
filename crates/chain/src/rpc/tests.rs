@@ -759,8 +759,8 @@ async fn finalized_payload_indexer(
 #[test]
 fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
     use hellas_kernel::{
-        Auth, BlockHeight, CoinId, Funding, LeaseSlots, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-        Parties, Payout, PendingSlot, Secp256k1Signer, Terms as KernelTerms, Tx as KernelTx,
+        Auth, BlockHeight, CoinId, Funding, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Parties,
+        Payout, PendingSlot, Secp256k1Signer, Terms as KernelTerms, Tx as KernelTx,
         WorkPaymentTerms, WorkStakeBondTerms,
     };
 
@@ -947,12 +947,11 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
 
         // The lease the payment open wrote, read out of the slots
         // the kernel derives.
-        let LeaseSlots::Present(lease) = snapshot.lease() else {
+        let Ok(Some(lease)) = snapshot.lease() else {
             panic!("an open payment channel holds its bond's lease");
         };
         assert_eq!(lease.bond_edge(), bond_edge);
         assert_eq!(lease.payment_edge(), payment_edge);
-        assert_eq!(lease.admission_horizon(), HORIZON);
         assert_eq!(lease.filing_cutoff(), HORIZON + 1);
         assert_eq!(snapshot.pending(), PendingSlot::Absent);
 
@@ -1018,7 +1017,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         .expect("finalized state is available");
         assert!(absent.bond().is_none());
         assert!(absent.payment().is_none());
-        assert_eq!(absent.lease(), LeaseSlots::Absent);
+        assert_eq!(absent.lease(), Ok(None));
         assert_eq!(absent.pending(), PendingSlot::Absent);
         assert!(
             absent.live_funding().is_empty(),

@@ -3,7 +3,7 @@
 //! # Why one read rather than several
 //!
 //! A work channel is four pieces of consensus state: the tag-4 bond
-//! edge, the tag-2 payment edge, the bond's lease slots, and the payment
+//! edge, the tag-2 payment edge, the bond's lease slot, and the payment
 //! edge's pending-close slot. An endpoint that fetched them one at a
 //! time would be answering from up to four different states, and the
 //! combinations that produces are not hypothetical — a payment edge from
@@ -42,8 +42,8 @@ use std::collections::BTreeSet;
 
 use crate::light_client::{LatestBlock, QueryError};
 use hellas_kernel::{
-    BOND_LEASE_CHUNKS, CoinId, Edge, EdgeId, LeaseSlots, PendingSlot, RegistryChunk,
-    parse_bond_lease, parse_pending_close,
+    BondLease, BondLeaseFault, CoinId, Edge, EdgeId, PendingSlot, RegistryChunk, parse_bond_lease,
+    parse_pending_close,
 };
 
 /// Which channel a snapshot answers for, and which coins it must answer
@@ -79,11 +79,11 @@ impl WorkChannelQuery {
         network: hellas_kernel::NetworkId,
     ) -> Vec<crate::domain::ObjectKey> {
         use crate::domain::ObjectKey;
-        use hellas_kernel::{bond_lease_slots, pending_payment_close_slot};
+        use hellas_kernel::{bond_lease_slot, pending_payment_close_slot};
         let mut keys = Vec::new();
         if let Some(bond) = self.bond_edge {
             keys.push(ObjectKey::Edge(bond));
-            keys.extend(bond_lease_slots(network, bond).map(ObjectKey::RegistryChunk));
+            keys.push(ObjectKey::RegistryChunk(bond_lease_slot(network, bond)));
         }
         if let Some(payment) = self.payment_edge {
             keys.push(ObjectKey::Edge(payment));
@@ -111,7 +111,7 @@ pub struct WorkChannelSnapshot {
     certified_at_ms: u64,
     bond: Option<Edge>,
     payment: Option<Edge>,
-    lease_slots: [Option<RegistryChunk>; BOND_LEASE_CHUNKS as usize],
+    lease_slot: Option<RegistryChunk>,
     pending_slot: Option<RegistryChunk>,
     live_funding: BTreeSet<CoinId>,
 }
@@ -126,7 +126,7 @@ impl WorkChannelSnapshot {
         if snapshot.network != network {
             return Err(QueryError::Remote("object witness network differs".into()));
         }
-        use hellas_kernel::{bond_lease_slots, pending_payment_close_slot};
+        use hellas_kernel::{bond_lease_slot, pending_payment_close_slot};
         let bond = query
             .bond_edge
             .map(|id| snapshot.edge(id))
@@ -137,15 +137,11 @@ impl WorkChannelSnapshot {
             .map(|id| snapshot.edge(id))
             .transpose()?
             .flatten();
-        let leases = if let Some(id) = query.bond_edge {
-            let [first, second] = bond_lease_slots(network, id);
-            [
-                snapshot.registry_chunk(first)?,
-                snapshot.registry_chunk(second)?,
-            ]
-        } else {
-            [None; 2]
-        };
+        let lease = query
+            .bond_edge
+            .map(|id| snapshot.registry_chunk(bond_lease_slot(network, id)))
+            .transpose()?
+            .flatten();
         let pending = query
             .payment_edge
             .map(|id| snapshot.registry_chunk(pending_payment_close_slot(network, id)))
@@ -163,7 +159,7 @@ impl WorkChannelSnapshot {
             snapshot.certified_at_ms,
             bond,
             payment,
-            leases,
+            lease,
             pending,
             live,
         ))
@@ -185,7 +181,7 @@ impl WorkChannelSnapshot {
         certified_at_ms: u64,
         bond: Option<Edge>,
         payment: Option<Edge>,
-        lease_slots: [Option<RegistryChunk>; BOND_LEASE_CHUNKS as usize],
+        lease_slot: Option<RegistryChunk>,
         pending_slot: Option<RegistryChunk>,
         live_funding: BTreeSet<CoinId>,
     ) -> Self {
@@ -195,7 +191,7 @@ impl WorkChannelSnapshot {
             certified_at_ms,
             bond,
             payment,
-            lease_slots,
+            lease_slot,
             pending_slot,
             live_funding,
         }
@@ -231,14 +227,10 @@ impl WorkChannelSnapshot {
         self.payment.as_ref()
     }
 
-    /// Returns the raw contents of the bond's lease slots, in slot
-    /// order.
-    ///
-    /// Present for the wire, which has to carry them, and for tests that
-    /// mutate one slot. Decisions take [`Self::lease`].
+    /// Returns the raw registry chunk for the bond lease.
     #[must_use]
-    pub const fn lease_slots(&self) -> &[Option<RegistryChunk>; BOND_LEASE_CHUNKS as usize] {
-        &self.lease_slots
+    pub const fn lease_slot(&self) -> Option<RegistryChunk> {
+        self.lease_slot
     }
 
     /// Returns the raw contents of the payment edge's pending-close
@@ -248,13 +240,14 @@ impl WorkChannelSnapshot {
         self.pending_slot
     }
 
-    /// Returns whether this bond is leased, unleased, or holding
-    /// something that is neither.
-    #[must_use]
-    pub fn lease(&self) -> LeaseSlots {
-        self.query.bond_edge.map_or(LeaseSlots::Absent, |edge| {
-            parse_bond_lease(self.lease_slots, edge)
-        })
+    /// Returns the lease for this bond.
+    ///
+    /// # Errors
+    /// A present chunk must contain a canonical lease for this bond.
+    pub fn lease(&self) -> Result<Option<BondLease>, BondLeaseFault> {
+        self.query
+            .bond_edge
+            .map_or(Ok(None), |edge| parse_bond_lease(self.lease_slot, edge))
     }
 
     /// Returns whether this payment edge has a live contest, no
@@ -458,7 +451,7 @@ mod tests {
     use super::*;
     use crate::domain::Digest;
     use hellas_kernel::{
-        BondLease, NetworkId, RegistryNamespace, RegistryRecordTag, bond_lease_slots,
+        NetworkId, RegistryNamespace, RegistryRecordTag, bond_lease_slot,
         pending_payment_close_slot,
     };
 
@@ -488,16 +481,7 @@ mod tests {
     }
 
     fn empty(query: WorkChannelQuery) -> WorkChannelSnapshot {
-        WorkChannelSnapshot::new(
-            query,
-            block(),
-            0,
-            None,
-            None,
-            [None, None],
-            None,
-            BTreeSet::new(),
-        )
+        WorkChannelSnapshot::new(query, block(), 0, None, None, None, None, BTreeSet::new())
     }
 
     /// The canonical bytes of one bond lease, spelled out here rather
@@ -512,28 +496,13 @@ mod tests {
         // envelope: canonical format version 1, type tag 31.
         value.extend_from_slice(&[1, 31]);
         // body version.
-        value.push(3);
+        value.push(4);
         value.extend_from_slice(&[0x11; 32]); // bond_edge
         value.extend_from_slice(&[0x22; 32]); // payment_edge
         value.extend_from_slice(&[0x33; 32]); // payment_terms_hash
-        value.extend_from_slice(&[0x44; 32]); // private_policy_commitment
-        value.extend_from_slice(&9_000_u64.to_be_bytes()); // admission_horizon
         value.extend_from_slice(&9_003_u64.to_be_bytes()); // filing_cutoff
         assert_eq!(value.len(), BondLease::ENCODED_SIZE);
         value
-    }
-
-    fn lease_slots(value: &[u8]) -> [Option<RegistryChunk>; BOND_LEASE_CHUNKS as usize] {
-        let slots = [0, 1].map(|index| {
-            RegistryChunk::split(
-                RegistryNamespace::BondLease,
-                RegistryRecordTag::BondLease,
-                value,
-                index,
-            )
-        });
-        assert!(slots.iter().all(Option::is_some), "the lease splits");
-        slots
     }
 
     /// The two registry answers are taken against the snapshot's own
@@ -542,7 +511,13 @@ mod tests {
     #[test]
     fn registry_answers_are_parsed_against_this_snapshots_own_edges() {
         let value = lease_value();
-        let slots = lease_slots(&value);
+        let chunk = RegistryChunk::split(
+            RegistryNamespace::BondLease,
+            RegistryRecordTag::BondLease,
+            &value,
+            0,
+        );
+        assert!(chunk.is_some());
 
         let held = WorkChannelSnapshot::new(
             query(),
@@ -550,11 +525,11 @@ mod tests {
             0,
             None,
             None,
-            slots,
+            chunk,
             None,
             BTreeSet::new(),
         );
-        let LeaseSlots::Present(lease) = held.lease() else {
+        let Ok(Some(lease)) = held.lease() else {
             panic!(
                 "the canonical bytes are a readable lease, got {:?}",
                 held.lease()
@@ -562,9 +537,7 @@ mod tests {
         };
         assert_eq!(lease.bond_edge(), bond());
         assert_eq!(lease.payment_edge(), payment());
-        assert_eq!(lease.admission_horizon(), 9_000);
         assert_eq!(lease.filing_cutoff(), 9_003);
-        assert_eq!(lease.private_policy_commitment(), [0x44; 32]);
         assert_eq!(held.pending(), PendingSlot::Absent);
 
         // The same slot contents, under a snapshot that answers for a
@@ -575,10 +548,10 @@ mod tests {
             funding: BTreeSet::new(),
         };
         let elsewhere =
-            WorkChannelSnapshot::new(other, block(), 0, None, None, slots, None, BTreeSet::new());
-        assert!(matches!(elsewhere.lease(), LeaseSlots::Faulty(_)));
+            WorkChannelSnapshot::new(other, block(), 0, None, None, chunk, None, BTreeSet::new());
+        assert_eq!(elsewhere.lease(), Err(BondLeaseFault::Edge));
 
-        assert_eq!(empty(query()).lease(), LeaseSlots::Absent);
+        assert_eq!(empty(query()).lease(), Ok(None));
     }
 
     /// The slots a snapshot reports are the slots the kernel's own
@@ -588,10 +561,9 @@ mod tests {
         let Some(network) = NetworkId::new("hellas-test") else {
             panic!("a short ascii id is a legal network id");
         };
-        let derived = bond_lease_slots(network, bond());
-        assert_ne!(derived[0], derived[1]);
+        let derived = bond_lease_slot(network, bond());
         assert_ne!(
-            derived[0].to_bytes(),
+            derived.to_bytes(),
             pending_payment_close_slot(network, payment()).to_bytes(),
         );
     }

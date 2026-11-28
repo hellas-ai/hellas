@@ -563,20 +563,13 @@ mod tests {
         let mut diff = RegistryDiff::empty();
         diff.push(RegistryMutation::write(chunk_id(1), chunk(0xa1)))
             .expect("first slot");
-        diff.push(RegistryMutation::delete(chunk_id(2)))
-            .expect("second slot");
-
         let change = open_change().with_registry(&diff);
         let outcome = change.outcome();
 
         assert!(outcome.public_event().is_some());
         assert_eq!(
             outcome.registry().as_slice(),
-            [
-                RegistryMutation::write(chunk_id(1), chunk(0xa1)),
-                RegistryMutation::delete(chunk_id(2)),
-            ],
-            "order and contents, not just the count",
+            [RegistryMutation::write(chunk_id(1), chunk(0xa1))],
         );
 
         // The private arm is the same diff without an announcement.
@@ -600,11 +593,6 @@ mod tests {
             "a delete of an already-written slot is still a second write",
         );
 
-        // Fill the rest, then overflow by one.
-        for byte in 2..=u8::try_from(MAX_REGISTRY_MUTATIONS).expect("width fits u8") {
-            diff.push(RegistryMutation::write(chunk_id(byte), chunk(byte)))
-                .expect("a slot inside the bound");
-        }
         assert_eq!(diff.len(), MAX_REGISTRY_MUTATIONS);
         assert_eq!(
             diff.push(RegistryMutation::write(chunk_id(0xff), chunk(0xff))),

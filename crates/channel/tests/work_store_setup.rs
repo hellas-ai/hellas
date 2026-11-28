@@ -26,10 +26,11 @@ use hellas_channel::work_store::{
     discover_setups,
 };
 use hellas_kernel::{
-    Auth, BlockHeight, CoinId, Decode as _, Edge, EdgeId, EdgeValues, Fees, Funding, Key,
-    LeaseSlots, List, MAX_PARTY_INPUTS, Move, NetworkId, Parties, Party, PartyAuth, PartyKeys,
-    PaymentCloseStart, Payout, PendingSlot, RegistryChunk, RegistryNamespace, RegistryRecordTag,
-    Secp256k1Verifier, Sig, Terms, TermsHash, Tx, WorkPaymentTerms, WorkStakeBondTerms,
+    Auth, BlockHeight, BondLease, BondLeaseFault, CoinId, Decode as _, Edge, EdgeId, EdgeValues,
+    Fees, Funding, Key, List, MAX_PARTY_INPUTS, Move, NetworkId, Parties, Party, PartyAuth,
+    PartyKeys, PaymentCloseStart, Payout, PendingSlot, RegistryChunk, RegistryNamespace,
+    RegistryRecordTag, Secp256k1Verifier, Sig, Terms, TermsHash, Tx, WorkPaymentTerms,
+    WorkStakeBondTerms,
 };
 
 mod support;
@@ -345,9 +346,9 @@ fn overfunded_payment_object() -> Edge {
 }
 
 /// The canonical bytes of one bond lease, written out field by field.
-fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
+fn lease_over(bond: EdgeId, payment: EdgeId) -> Result<Option<BondLease>, BondLeaseFault> {
     let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE];
-    value.push(3); // body version
+    value.push(4); // body version
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(
@@ -355,27 +356,22 @@ fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
             .hash()
             .as_bytes(),
     );
-    value.extend_from_slice(&payment_terms(bond_edge()).private_policy_commitment);
-    value.extend_from_slice(&HORIZON.to_be_bytes());
     value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
-    assert!(slots.iter().all(Option::is_some), "the lease splits");
-    let parsed = hellas_kernel::parse_bond_lease(slots, bond);
+    let chunk = RegistryChunk::split(
+        RegistryNamespace::BondLease,
+        RegistryRecordTag::BondLease,
+        &value,
+        0,
+    );
+    let parsed = hellas_kernel::parse_bond_lease(chunk, bond);
     assert!(
-        matches!(parsed, LeaseSlots::Present(_)),
+        matches!(parsed, Ok(Some(_))),
         "the hand-written lease is readable, got {parsed:?}",
     );
     parsed
 }
 
-fn faulty_lease() -> LeaseSlots {
+fn faulty_lease() -> Result<Option<BondLease>, BondLeaseFault> {
     let Some(chunk) = RegistryChunk::split(
         RegistryNamespace::BondLease,
         RegistryRecordTag::BondLease,
@@ -384,7 +380,7 @@ fn faulty_lease() -> LeaseSlots {
     ) else {
         panic!("a short value splits into one chunk");
     };
-    hellas_kernel::parse_bond_lease([Some(chunk), Some(chunk)], bond_edge())
+    hellas_kernel::parse_bond_lease(Some(chunk), bond_edge())
 }
 
 fn all_live() -> BTreeSet<CoinId> {
@@ -404,7 +400,7 @@ struct Observed {
     height: u64,
     bond: Option<Edge>,
     payment: Option<Edge>,
-    lease: LeaseSlots,
+    lease: Result<Option<BondLease>, BondLeaseFault>,
     live: BTreeSet<CoinId>,
 }
 
@@ -417,7 +413,7 @@ impl Observed {
             height: 10,
             bond: None,
             payment: None,
-            lease: LeaseSlots::Absent,
+            lease: Ok(None),
             live: all_live(),
         }
     }
@@ -440,7 +436,7 @@ fn read(
     height: u64,
     bond: Option<Edge>,
     payment: Option<Edge>,
-    lease: LeaseSlots,
+    lease: Result<Option<BondLease>, BondLeaseFault>,
     live_funding: BTreeSet<CoinId>,
 ) -> FinalizedSetup {
     FinalizedSetup {
@@ -475,7 +471,7 @@ fn surviving_payment(state: &SetupState, height: u64, payment: Edge) -> Finalize
         height,
         None,
         Some(payment),
-        LeaseSlots::Absent,
+        Ok(None),
         BTreeSet::new(),
     )
 }
@@ -503,7 +499,7 @@ fn seen(state: &SetupState, height: u64, bond: bool, payment: bool) -> SetupReco
                 lease: if payment {
                     lease_over(self::bond_edge(), self::payment_edge())
                 } else {
-                    LeaseSlots::Absent
+                    Ok(None)
                 },
                 live_funding: &live,
             })
@@ -1938,7 +1934,7 @@ async fn a_step_refuses_a_read_of_another_question_or_an_older_state() {
         certified_at_ms: hellas_channel::test_support::channel::now_ms(),
         bond: None,
         payment: None,
-        lease: LeaseSlots::Absent,
+        lease: Ok(None),
         pending: PendingSlot::Absent,
         live_funding: without(PAYMENT_COIN),
     };
@@ -1966,7 +1962,7 @@ async fn a_step_refuses_a_read_of_another_question_or_an_older_state() {
         FLOOR + 2,
         Some(bond_object()),
         None,
-        LeaseSlots::Absent,
+        Ok(None),
         all_live(),
     );
     let advance = advance_setup(&current, &sink, &mut journal, &verifier)
@@ -1985,7 +1981,7 @@ async fn a_step_refuses_a_read_of_another_question_or_an_older_state() {
         FLOOR + 1,
         None,
         None,
-        LeaseSlots::Absent,
+        Ok(None),
         without(BOND_COIN),
     );
     let advance = advance_setup(&older, &sink, &mut journal, &verifier)
@@ -2342,7 +2338,7 @@ async fn an_unexplained_spend_faults_on_the_read_that_shows_it() {
         FLOOR + 1,
         None,
         None,
-        LeaseSlots::Absent,
+        Ok(None),
         without(BOND_COIN),
     );
     let advance = advance_setup(&spent, &NoSink, &mut journal, &verifier)

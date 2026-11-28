@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hellas_kernel::{
     ApplyError, ApplyOutcome, Authority, BlockHash, BlockHeight, CoinId, Context,
-    EarnedCertificate, EdgeId, EventKind, Fees, Funding, Genesis, Key, LeaseSlots, List,
-    MAX_EDGE_OUTPUTS, Move, Parties, Party, PartyAuth, PartyKeys, PaymentCloseResponse,
-    PaymentCloseStart, Payout, PendingPaymentClose, PendingSlot, Proof, RegistryChunkId, StartId,
-    State as KernelState, Terms, Tx, WorkPaymentStake, WorkPaymentTerms, WorkPaymentTiming,
-    WorkStakeBondTerms, bond_lease_slots, freeze_digest, no_earned_digest, parse_bond_lease,
-    parse_pending_close, pending_payment_close_slot, response_digest, start_digest, start_id,
+    EarnedCertificate, EdgeId, EventKind, Fees, Funding, Genesis, Key, List, MAX_EDGE_OUTPUTS,
+    Move, Parties, Party, PartyAuth, PartyKeys, PaymentCloseResponse, PaymentCloseStart, Payout,
+    PendingPaymentClose, PendingSlot, Proof, RegistryChunkId, StartId, State as KernelState, Terms,
+    Tx, WorkPaymentStake, WorkPaymentTerms, WorkPaymentTiming, WorkStakeBondTerms, bond_lease_slot,
+    freeze_digest, no_earned_digest, parse_bond_lease, parse_pending_close,
+    pending_payment_close_slot, response_digest, start_digest, start_id,
 };
 use hellas_kernel::{
     BufferWriter, Decode, DecodeError, Encode, InvalidMoveReason, InvalidOpenReason,
@@ -282,8 +282,6 @@ struct Bond {
     route: Route,
     #[serde(with = "As::<Integer>")]
     lease: u8,
-    #[serde(with = "As::<Integer>")]
-    horizon: u64,
     #[serde(with = "As::<Integer>")]
     cutoff: u64,
     #[serde(with = "As::<Integer>")]
@@ -651,7 +649,7 @@ impl Replay {
             Input::OpenPayment { id, terms } => {
                 let (edge, tx, event) = self.payment_open(id, terms);
                 let lease_slots = if terms.bonded {
-                    self.lease_slots(true)
+                    self.lease_mutation(true)
                 } else {
                     Vec::new()
                 };
@@ -699,7 +697,7 @@ impl Replay {
                 let slots = if self.model.bond.lease == 0 {
                     Vec::new()
                 } else {
-                    self.lease_slots(false)
+                    self.lease_mutation(false)
                 };
                 self.apply_tx(trace, BOND_FEES, &tx, Some(&event), &slots)
             }
@@ -849,12 +847,9 @@ impl Replay {
         self.apply_tx(trace, PAYMENT_FEES, &tx, Some(&event), &slots)
     }
 
-    fn lease_slots(&self, write: bool) -> Vec<(RegistryChunkId, bool)> {
+    fn lease_mutation(&self, write: bool) -> Vec<(RegistryChunkId, bool)> {
         let edge = self.bond.as_ref().expect("lease has bond").id;
-        bond_lease_slots(NETWORK, edge)
-            .into_iter()
-            .map(|id| (id, write))
-            .collect()
+        vec![(bond_lease_slot(NETWORK, edge), write)]
     }
 
     fn save_commit(&mut self, model: &Model, id: u8) -> Result<(), String> {
@@ -1116,7 +1111,7 @@ impl Replay {
         let slots = if self.model.bond.lease == 0 {
             Vec::new()
         } else {
-            self.lease_slots(false)
+            self.lease_mutation(false)
         };
         self.apply_tx(trace, BOND_FEES, &tx, Some(&event), &slots)
     }
@@ -1191,11 +1186,6 @@ impl Replay {
                 let edge = self.bond.as_ref().expect("live bond");
                 edges.insert(edge.id);
                 check_edge(store, edge, expected.bond.locked * UNIT, UNIT, BOND_FEES)?;
-                if expected.bond.lease != 0 {
-                    let slots = bond_lease_slots(NETWORK, edge.id);
-                    registry.extend(slots);
-                    self.check_lease(expected, edge, slots)?;
-                }
             }
             BondLife::Slashed | BondLife::Recovered => {
                 let edge = self.bond.as_ref().expect("settled bond");
@@ -1207,6 +1197,12 @@ impl Replay {
                     expected.bond.fees * UNIT,
                 )?;
             }
+        }
+
+        if let Some(edge) = &self.bond {
+            let slot = bond_lease_slot(NETWORK, edge.id);
+            self.check_lease(expected, edge, slot)?;
+            registry.extend((expected.bond.lease != 0).then_some(slot));
         }
 
         let actual_coins = store
@@ -1230,34 +1226,31 @@ impl Replay {
         &self,
         expected: &Model,
         edge: &BoundEdge,
-        slots: [RegistryChunkId; hellas_kernel::BOND_LEASE_CHUNKS as usize],
+        slot: RegistryChunkId,
     ) -> Result<(), String> {
-        let LeaseSlots::Present(lease) = parse_bond_lease(
-            slots.map(|slot| self.kernel.store().registry_chunk(slot)),
-            edge.id,
-        ) else {
-            return Err("bond lease is missing or corrupt".into());
-        };
+        let lease = parse_bond_lease(self.kernel.store().registry_chunk(slot), edge.id)
+            .map_err(|fault| format!("invalid bond lease slot: {fault:?}"))?;
         let id = expected.bond.lease;
-        let payment = &self.payments[&id];
-        exact(
-            &(
-                lease.bond_edge(),
-                lease.payment_edge(),
-                lease.payment_terms_hash(),
-                lease.private_policy_commitment(),
-                lease.admission_horizon(),
-                lease.filing_cutoff(),
-            ),
-            &(
+        let expected_lease = (id != 0).then(|| {
+            let payment = &self.payments[&id];
+            (
                 edge.id,
                 payment.id,
                 payment.terms.hash(),
-                [id; 32],
-                expected.bond.horizon,
                 expected.bond.cutoff,
-            ),
-            "bond lease (bond, payment, terms hash, policy, horizon, cutoff)",
+            )
+        });
+        exact(
+            &lease.map(|lease| {
+                (
+                    lease.bond_edge(),
+                    lease.payment_edge(),
+                    lease.payment_terms_hash(),
+                    lease.filing_cutoff(),
+                )
+            }),
+            &expected_lease,
+            "single bond lease slot (bond, payment, terms hash, cutoff)",
         )
     }
 

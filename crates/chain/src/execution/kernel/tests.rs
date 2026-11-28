@@ -778,7 +778,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
         InvalidMoveReason, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS as INPUTS, Move, Parties,
         Party, PaymentCloseResponse, PaymentCloseStart, Payout as KernelPayout,
         PendingPaymentClose, Proof, Secp256k1Signer, Terms as KernelTerms, WorkPaymentTerms,
-        WorkStakeBondTerms, bond_lease_slots, pending_payment_close_slot,
+        WorkStakeBondTerms, bond_lease_slot, pending_payment_close_slot,
     };
 
     const FUNDING: u64 = 100;
@@ -956,7 +956,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             (SettlementKey::from(provider_key), STAKE),
         ];
         let slot = registry_chunk_object_id(pending_payment_close_slot(network, edge));
-        let lease = bond_lease_slots(network, bond_edge).map(registry_chunk_object_id);
+        let lease = registry_chunk_object_id(bond_lease_slot(network, bond_edge));
 
         // Both in one block, in the order the design describes: `P`
         // posts the bond it holds a client-signed payment open
@@ -978,8 +978,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             ),
             "the lifted gate admits a work-payment open",
         );
-        // The channel is bonded, durably: the open's edge and the
-        // two lease chunks are one committed block.
+        // The bonded payment and its lease are committed in the same block.
         assert!(
             matches!(
                 database.read().await.get(&edge_object_id(bond_edge)).await,
@@ -987,13 +986,10 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             ),
             "the native work bond is admitted without the seal gate",
         );
-        for (index, slot) in lease.into_iter().enumerate() {
-            let Ok(Some(Object::RegistryChunk(chunk))) = database.read().await.get(&slot).await
-            else {
-                panic!("lease chunk {index} persisted");
-            };
-            assert_eq!(chunk.value_len(), 147, "the lease is its fixed width");
-        }
+        let Ok(Some(Object::RegistryChunk(chunk))) = database.read().await.get(&lease).await else {
+            panic!("the lease chunk persisted");
+        };
+        assert_eq!(chunk.value_len(), 107, "the lease is its fixed width");
 
         // Before the block that settles anything: the same start on
         // a staged batch that is never finalized, which is the only
@@ -1204,7 +1200,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
         // Closing the payment does not release the bond: the client
         // can still file evidence, so the lease outlives the payment
         // edge and remains until the filing cutoff.
-        let Ok(Some(Object::RegistryChunk(_))) = database.read().await.get(&lease[0]).await else {
+        let Ok(Some(Object::RegistryChunk(_))) = database.read().await.get(&lease).await else {
             panic!("the lease survives the payment close");
         };
         apply_and_finalize(
@@ -1221,13 +1217,11 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
                 .expect("bond read"),
             None,
         );
-        for (index, slot) in lease.into_iter().enumerate() {
-            assert_eq!(
-                read.get(&slot).await.expect("lease read"),
-                None,
-                "stake recovery retired lease chunk {index}",
-            );
-        }
+        assert_eq!(
+            read.get(&lease).await.expect("lease read"),
+            None,
+            "stake recovery retired the lease",
+        );
         let Ok(Some(Object::Coin(coin))) = read.get(&coin_object_id(stake_out)).await else {
             panic!("the stake returns to the provider");
         };
@@ -1955,11 +1949,7 @@ fn registry_chunk_slots_load_from_the_authenticated_database() {
     });
 }
 
-/// The registry half of an outcome has to reach durable storage in
-/// the same batch as its edge half. No landed transition writes a
-/// chunk yet, so the replay is driven with a diff built by hand —
-/// the exact shape `State::apply` hands back once a v2 transition
-/// produces one.
+/// Two transitions in one block may write and delete separate registry slots.
 #[test]
 fn registry_writes_and_deletes_replay_into_the_block_batch() {
     run_qmdb(|runtime| async move {
@@ -1991,14 +1981,17 @@ fn registry_writes_and_deletes_replay_into_the_block_batch() {
         working.insert_registry_chunk_slot(created, Some(chunk));
         working.insert_registry_chunk_slot(removed, None);
 
-        let mut diff = hellas_kernel::RegistryDiff::empty();
-        diff.push(hellas_kernel::RegistryMutation::write(created, chunk))
-            .expect("first slot");
-        diff.push(hellas_kernel::RegistryMutation::delete(removed))
-            .expect("second slot");
-
-        let (batches, error) = replay_kernel_registry(batches, &working, &diff);
-        assert_eq!(error, None);
+        let mut batches = batches;
+        for mutation in [
+            hellas_kernel::RegistryMutation::write(created, chunk),
+            hellas_kernel::RegistryMutation::delete(removed),
+        ] {
+            let mut diff = hellas_kernel::RegistryDiff::empty();
+            diff.push(mutation).expect("one slot per transaction");
+            let error;
+            (batches, error) = replay_kernel_registry(batches, &working, &diff);
+            assert_eq!(error, None);
+        }
         let merkleized = batches.merkleize().await.expect("block merkleizes");
         database.finalize(merkleized).await;
 

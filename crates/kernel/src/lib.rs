@@ -21,7 +21,7 @@
 //! same atomic change that creates the edge. Exclusivity is the point: a
 //! bond names no channel, so without the lease one stake could back
 //! several channels at once, each priced as if it could cover the whole
-//! of it. A second payment open naming a leased bond finds the slots
+//! of it. A second payment open naming a leased bond finds the slot
 //! occupied and is refused.
 //!
 //! A channel has two exits and no third.
@@ -53,7 +53,7 @@
 //! the certificate, the two [`Move`] bodies, the [`PendingPaymentClose`]
 //! record and every digest that binds them; `tx::work` owns the four
 //! transitions that read and write it; `lease` owns [`BondLease`] and the
-//! absence-versus-fault rule over its two slots; `registry` owns the
+//! absence-versus-fault rule for its slot; `registry` owns the
 //! chunk substrate all of that consensus state is stored in; and `terms`
 //! owns the two work shapes and the close-kind set each one fixes.
 //!
@@ -230,9 +230,7 @@ pub use error::{
     InvalidOpenReason, InvalidProofReason, InvalidReshapeReason, KernelResult, PendingCloseFault,
 };
 pub use event::{ApplyOutcome, Diff, Event, EventKind};
-pub use lease::{
-    BOND_LEASE_CHUNKS, BondLease, LeaseSlots, bond_lease_slot, bond_lease_slots, parse_bond_lease,
-};
+pub use lease::{BondLease, bond_lease_slot, parse_bond_lease};
 pub use list::List;
 pub use network::{MAX_NETWORK_ID_LENGTH, NetworkId};
 pub use object::{Coin, Edge, EdgeValues, Genesis, Parties, PartyKeys};

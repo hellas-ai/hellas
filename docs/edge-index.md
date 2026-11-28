@@ -55,7 +55,7 @@ and block is verified once per response. Opening and closing objects do not embe
 additional proofs. A bond detail that names an associated payment also includes that
 payment's opening proof: clients check its edge ID, referenced bond and embedded bond
 terms. Derived links must match those checked fields. A missing reverse association
-is an indexer-reported discovery claim. Unbonded payments have no related bond or lease slots. Bonded payments report the committed slash payouts and the evidence filing cutoff.
+is an indexer-reported discovery claim. Unbonded payments have no related bond or lease. Bonded payments report the committed slash payouts and the evidence filing cutoff.
 Both transports use the same generated message definitions and JSON
 adapters from `hellas-rpc`; no protobuf transcode sits between RPC and the index.
 The standalone block/address proof API remains schema 1; address bundles carry a

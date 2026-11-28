@@ -9,7 +9,7 @@ use hex::encode as hex;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use hellas_kernel::{CoinId, Edge, EdgeId, LeaseSlots, NetworkId, SigVerifier, Tx};
+use hellas_kernel::{BondLease, BondLeaseFault, CoinId, Edge, EdgeId, NetworkId, SigVerifier, Tx};
 use hellas_xet::XetFileHasher;
 
 use crate::model::bundle::{SetupBundleError, SetupId, WorkChannelSetupBundleV3};
@@ -138,9 +138,8 @@ pub enum SetupFault {
     /// else spent the provider's stake input.
     #[error("the bond is absent and a coin funding it has been spent")]
     BondFundingSpent,
-    /// The bond's lease slots hold something that is not a readable
-    /// lease.
-    #[error("the bond's lease slots are not a readable lease")]
+    /// The bond’s lease slot holds a malformed lease.
+    #[error("the bond's lease slot holds a malformed lease")]
     LeaseMalformed,
     /// The bond is leased to another payment edge.
     #[error("the bond is leased to another payment channel")]
@@ -195,8 +194,8 @@ pub struct ObservedSetup<'a> {
     pub bond: Option<&'a Edge>,
     /// The payment edge, or its absence.
     pub payment: Option<&'a Edge>,
-    /// What the bond's lease slots held.
-    pub lease: LeaseSlots,
+    /// What the bond's lease slot held.
+    pub lease: Result<Option<BondLease>, BondLeaseFault>,
     /// Every coin of the two Opens' funding that is still live at that
     /// snapshot. A coin absent from this set is a coin that is gone.
     pub live_funding: &'a BTreeSet<CoinId>,

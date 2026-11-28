@@ -10,10 +10,9 @@
 mod support;
 
 use hellas_kernel::{
-    BOND_LEASE_CHUNKS, Batch, Decode, DecodeError, EdgeId, Encode, InsertError,
-    MAX_NETWORK_ID_LENGTH, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_VALUE_LEN, NetworkId,
-    REGISTRY_CHUNK_DATA_CAPACITY, RegistryChunk, RegistryChunkId, RegistryNamespace,
-    RegistryRecordTag, Store, bond_lease_slot, bond_lease_slots,
+    Batch, Decode, DecodeError, EdgeId, Encode, InsertError, MAX_NETWORK_ID_LENGTH,
+    MAX_REGISTRY_CHUNKS, MAX_REGISTRY_VALUE_LEN, NetworkId, REGISTRY_CHUNK_DATA_CAPACITY,
+    RegistryChunk, RegistryChunkId, RegistryNamespace, RegistryRecordTag, Store, bond_lease_slot,
 };
 
 use support::{FixedStore, NETWORK};
@@ -368,43 +367,24 @@ fn store_slots_hold_chunks_only_where_the_host_declared_them() {
     assert_eq!(store.registry_chunk(declared), Some(chunk));
 }
 
-/// The lease's slots are derived from the bond edge under the bond-lease
-/// namespace, at index 0 and 1.
-///
-/// Rebuilt from the literal preimage rather than compared against
-/// `derive` with the same arguments: that comparison would restate the
-/// implementation, and would still pass if the derivation moved to
-/// another namespace, another logical key, or another index — all three
-/// of which silently relocate every stored lease.
+/// A bond's single lease slot uses its edge ID and index zero under the
+/// bond-lease namespace.
 #[test]
-fn lease_slots_derive_from_the_bond_edge_under_the_lease_namespace() {
+fn the_bond_edge_derives_one_lease_slot_at_index_zero() {
     let bond = EdgeId::from_bytes([0x5a; EdgeId::LENGTH]);
+    let mut preimage: Vec<u8> = Vec::new();
+    preimage.extend_from_slice(b"hellas.registry.chunk-id.v2");
+    let network = NETWORK.as_bytes();
+    preimage.push(u8::try_from(network.len()).unwrap());
+    preimage.extend_from_slice(network);
+    preimage.push(RegistryNamespace::BondLease.tag());
+    preimage.extend_from_slice(&bond.to_bytes());
+    preimage.push(0);
 
-    for index in 0..BOND_LEASE_CHUNKS {
-        let mut preimage: Vec<u8> = Vec::new();
-        preimage.extend_from_slice(b"hellas.registry.chunk-id.v2");
-        let network = NETWORK.as_bytes();
-        preimage.push(u8::try_from(network.len()).unwrap());
-        preimage.extend_from_slice(network);
-        preimage.push(RegistryNamespace::BondLease.tag());
-        preimage.extend_from_slice(&bond.to_bytes());
-        preimage.push(index);
-
-        let mut hasher = hellas_xet::SingleChunkHasher::new();
-        hasher.update(&preimage);
-        assert_eq!(
-            bond_lease_slot(NETWORK, bond, index).to_bytes(),
-            hasher.finalize().into_bytes(),
-            "lease chunk {index}",
-        );
-    }
-
-    // And the pair a caller preloads is those two slots in that order.
+    let mut hasher = hellas_xet::SingleChunkHasher::new();
+    hasher.update(&preimage);
     assert_eq!(
-        bond_lease_slots(NETWORK, bond),
-        [
-            bond_lease_slot(NETWORK, bond, 0),
-            bond_lease_slot(NETWORK, bond, 1),
-        ],
+        bond_lease_slot(NETWORK, bond).to_bytes(),
+        hasher.finalize().into_bytes(),
     );
 }

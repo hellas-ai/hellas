@@ -2,9 +2,8 @@
 
 use super::*;
 use hellas_kernel::{
-    BOND_LEASE_CHUNKS, BondLease, BondLeaseFault, PartyAuth, PartyKeys, PaymentContestCommitment,
-    SigVerifier, WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slot, bond_lease_slots,
-    check_response,
+    BondLease, BondLeaseFault, PartyAuth, PartyKeys, PaymentContestCommitment, SigVerifier,
+    WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slot, check_response,
 };
 use std::cell::Cell;
 
@@ -513,19 +512,18 @@ fn payment_payout_ids() -> List<CoinId, MAX_EDGE_OUTPUTS> {
     Tx::close_output_ids(payment_edge_id(), &payment_payouts(0, 0))
 }
 
-fn lease_slots() -> [RegistryChunkId; BOND_LEASE_CHUNKS as usize] {
-    bond_lease_slots(support::NETWORK, payment_bond_edge())
+fn lease_slot() -> RegistryChunkId {
+    bond_lease_slot(support::NETWORK, payment_bond_edge())
 }
 
 /// The whole vertical the payment tests run against: the client's
 /// funding coin and the provider's stake coin, the payment edge and the
 /// bond it leases, the three payout coins those two edges close into,
-/// and the three registry slots — one contest, two lease chunks.
-type PaymentStore = FixedStore<6, 2, 3>;
+/// and the two registry slots for its contest and bond lease.
+type PaymentStore = FixedStore<6, 2, 2>;
 
 fn payment_store() -> PaymentStore {
     let ids = payment_payout_ids();
-    let [first_lease, second_lease] = lease_slots();
     FixedStore::empty_with_registry(
         [
             MAKER_COIN,
@@ -536,7 +534,7 @@ fn payment_store() -> PaymentStore {
             bond_timeout_out(),
         ],
         [payment_edge_id(), payment_bond_edge()],
-        [pending_slot(), first_lease, second_lease],
+        [pending_slot(), lease_slot()],
     )
 }
 
@@ -561,11 +559,11 @@ fn bonded_state() -> State<PaymentStore> {
 ///
 /// The standard fixture declares [`payment_edge_id`]; a test that varies
 /// the terms produces a different edge and needs its own slot for it.
-fn bonded_state_for(payment_edge: EdgeId) -> State<FixedStore<2, 2, 2>> {
+fn bonded_state_for(payment_edge: EdgeId) -> State<FixedStore<2, 2, 1>> {
     let store = FixedStore::empty_with_registry(
         [MAKER_COIN, BOND_COIN],
         [payment_edge, payment_bond_edge()],
-        lease_slots(),
+        [lease_slot()],
     );
     let mut state = state(store, [MAKER_SEED, BOND_SEED]);
     let _event = apply(&mut state, &payment_bond_open());
@@ -587,7 +585,7 @@ fn apply_payment_open<const C: usize, const E: usize, const R: usize>(
     );
     assert_eq!(
         outcome.registry().len(),
-        usize::from(BOND_LEASE_CHUNKS),
+        1,
         "a payment open leases its bond",
     );
 }
@@ -600,7 +598,7 @@ fn open_payment_state() -> State<PaymentStore> {
     };
     assert_eq!(
         outcome.registry().len(),
-        usize::from(BOND_LEASE_CHUNKS),
+        1,
         "an open writes no contest, and exactly the lease it takes",
     );
     state
@@ -758,6 +756,7 @@ fn violation_requires_a_covered_job_and_bound_signatures() {
             },
             bond.slash_route.outputs(),
         );
+        assert_eq!(tx.cost(), Cost::new(1, 3, 4));
         let before = state.store().clone();
         let applied = state.apply(context, &FAKE_VERIFIER, &tx);
         if let Some(reason) = reason {
@@ -1781,8 +1780,8 @@ fn every_work_payload_is_bound_to_one_network() {
         "contest slot",
     );
     assert_ne!(
-        bond_lease_slot(support::NETWORK, payment_bond_edge(), 0),
-        bond_lease_slot(OTHER_NETWORK, payment_bond_edge(), 0),
+        bond_lease_slot(support::NETWORK, payment_bond_edge()),
+        bond_lease_slot(OTHER_NETWORK, payment_bond_edge()),
         "lease slot",
     );
 
@@ -2469,8 +2468,8 @@ fn payment_close_costs_are_the_assigned_vectors() {
     );
 }
 
-/// Fees make the slot count visible in the money, and the tag-4 timeout
-/// touches two slots no other timeout does.
+/// Fees make the slot count visible in the money. A tag-4 timeout
+/// reads the bond lease slot.
 ///
 /// Under the zero schedule every count is free and the whole of this
 /// arithmetic collapses to one number, so a timeout priced by the wrong
@@ -2480,12 +2479,12 @@ fn payment_close_costs_are_the_assigned_vectors() {
 /// different places, one of these two operations is refused.
 #[test]
 fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
-    /// The provider's coin: open fee 7, lifetime fee 3, reserve 25.
+    /// The provider's coin: open fee 7, lifetime fee 3, reserve 19.
     const FUNDED: u64 = 43;
     /// What the edge locks once those three are taken.
-    const STAKED: u64 = 11;
-    /// `STAKED` plus the reserve left after a 16-unit timeout close.
-    const RETURNED: u64 = 20;
+    const STAKED: u64 = 14;
+    /// `STAKED` plus the reserve left after a 10-unit timeout close.
+    const RETURNED: u64 = 23;
 
     const FEE_COIN: CoinId = coin_id(0x53);
     let seed = Genesis::coin(FEE_COIN, TAKER, FUNDED);
@@ -2518,7 +2517,7 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
     let store = FixedStore::empty_with_registry(
         [FEE_COIN, nth(&Tx::close_output_ids(edge, &outputs), 0)],
         [edge],
-        bond_lease_slots(support::NETWORK, edge),
+        [bond_lease_slot(support::NETWORK, edge)],
     );
     let mut state = state(store, [seed]);
     let _event = apply_with(&mut state, RESOURCE_CONTEXT, &open);
@@ -2526,7 +2525,7 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
         panic!("bond edge live");
     };
     assert_eq!(live.value(), STAKED);
-    assert_eq!(live.reserve(), 22);
+    assert_eq!(live.reserve(), 19);
 
     // Unleased, so it closes at once — and for exactly the committed
     // payout, which the open accepted only because both sides priced
@@ -2553,18 +2552,17 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
 ///
 /// Slots count every physical store slot a transition touches: a
 /// payment open reaches for its funding coin, the edge it creates, the
-/// bond it verifies, and both chunks of the lease it writes, and a
-/// tag-4 timeout reads both lease chunks, and the payment edge a present
-/// lease names, before it can know which height rule governs it. The
-/// generic Basic vectors are pinned beside them.
+/// bond it verifies, and the lease it writes. A tag-4 timeout reads the
+/// lease slot to choose its recovery height. Basic vectors are pinned
+/// beside them.
 #[test]
 fn work_open_and_bond_timeout_costs_are_the_assigned_vectors() {
     assert_eq!(
         open_tx(payment_funding(), payment_terms()).cost(),
-        Cost::new(1, 5, 2),
+        Cost::new(1, 4, 2),
     );
     assert_eq!(payment_bond_open().cost(), Cost::new(1, 2, 2));
-    assert_eq!(bond_timeout_tx().cost(), Cost::new(1, 4, 1));
+    assert_eq!(bond_timeout_tx().cost(), Cost::new(1, 3, 1));
 
     // Generic: one funding coin and one edge at open, one edge and one
     // payout at timeout, and one proof unit for each party's witness.
@@ -2753,23 +2751,20 @@ fn other_bond_edge() -> EdgeId {
     Tx::edge_id_of(&payment_bond_funding(), &other_bond_terms())
 }
 
-/// Reassembles the lease the store holds, exactly as a host would: two
-/// chunks, in slot order, decoded as one record.
+/// Reads the one committed lease slot and checks its physical shape.
 fn stored_lease<const C: usize, const E: usize, const R: usize>(
     state: &State<FixedStore<C, E, R>>,
 ) -> BondLease {
-    let mut bytes = Vec::new();
-    for (index, slot) in lease_slots().into_iter().enumerate() {
-        let Some(chunk) = state.store().registry_chunk(slot) else {
-            panic!("lease chunk {index} stored");
-        };
-        assert_eq!(chunk.namespace(), RegistryNamespace::BondLease);
-        assert_eq!(chunk.record_tag(), RegistryRecordTag::BondLease);
-        assert_eq!(chunk.chunk_count(), BOND_LEASE_CHUNKS);
-        assert_eq!(chunk.chunk_index(), u8::try_from(index).unwrap_or(u8::MAX));
-        bytes.extend_from_slice(chunk.data());
-    }
-    let Ok(lease) = BondLease::decode_exact(&bytes) else {
+    let chunk = state.store().registry_chunk(lease_slot());
+    let Some(chunk) = chunk else {
+        panic!("lease slot is occupied");
+    };
+    assert_eq!(chunk.namespace(), RegistryNamespace::BondLease);
+    assert_eq!(chunk.record_tag(), RegistryRecordTag::BondLease);
+    assert_eq!(chunk.chunk_count(), 1);
+    assert_eq!(chunk.chunk_index(), 0);
+    assert_eq!(chunk.data().len(), BondLease::ENCODED_SIZE);
+    let Ok(Some(lease)) = hellas_kernel::parse_bond_lease(Some(chunk), payment_bond_edge()) else {
         panic!("the stored lease decodes");
     };
     lease
@@ -2778,9 +2773,7 @@ fn stored_lease<const C: usize, const E: usize, const R: usize>(
 fn lease_is_absent<const C: usize, const E: usize, const R: usize>(
     state: &State<FixedStore<C, E, R>>,
 ) -> bool {
-    lease_slots()
-        .into_iter()
-        .all(|slot| state.store().registry_chunk(slot).is_none())
+    state.store().registry_chunk(lease_slot()).is_none()
 }
 
 /// The open half of the bond's exclusivity rule: the edge and the lease
@@ -2806,14 +2799,13 @@ fn a_payment_open_leases_the_bond_it_names() {
         .iter()
         .map(|mutation| mutation.id())
         .collect();
-    assert_eq!(slots, lease_slots().to_vec());
+    assert_eq!(slots, [lease_slot()]);
 
     let lease = stored_lease(&state);
     assert_eq!(lease.bond_edge(), payment_bond_edge());
     assert_eq!(lease.payment_edge(), payment_edge_id());
     assert_eq!(lease.payment_terms_hash(), payment_terms_hash());
-    assert_eq!(lease.private_policy_commitment(), [4; 32]);
-    assert_eq!(lease.admission_horizon(), WORK_HORIZON.get());
+    assert_eq!(lease.filing_cutoff(), WORK_HORIZON.get() + 1);
 }
 
 /// The attack, in three shapes: a payment open naming a bond that never
@@ -2855,7 +2847,7 @@ fn a_payment_open_needs_a_bond_that_is_live_and_unleased() {
     let store = FixedStore::empty_with_registry(
         [MAKER_COIN, BOND_COIN, SECOND_CLIENT_COIN],
         [payment_edge_id(), payment_bond_edge()],
-        lease_slots(),
+        [lease_slot()],
     );
     let mut leased = state(store, [MAKER_SEED, BOND_SEED, SECOND_CLIENT_SEED]);
     let _event = apply(&mut leased, &payment_bond_open());
@@ -2890,14 +2882,11 @@ fn a_payment_open_needs_the_bond_whose_terms_it_embeds() {
     let funding = payment_funding();
     let output = Tx::edge_id_of(&funding, &payment);
     let open = open_tx(funding, payment);
-    // Both bonds' lease slots are declared, so nothing but the check
-    // itself stands between this open and a lease over the wrong bond.
-    let [first, second] = lease_slots();
-    let [other_first, other_second] = bond_lease_slots(support::NETWORK, other_bond_edge());
+    let other_slot = bond_lease_slot(support::NETWORK, other_bond_edge());
     let store = FixedStore::empty_with_registry(
         [MAKER_COIN, BOND_COIN],
         [output, other_bond_edge()],
-        [first, second, other_first, other_second],
+        [lease_slot(), other_slot],
     );
     let mut state = state(store, [MAKER_SEED, BOND_SEED]);
     let _event = apply(
@@ -2927,142 +2916,84 @@ fn a_payment_open_needs_the_bond_whose_terms_it_embeds() {
     assert_eq!(*state.store(), before);
 }
 
-/// Writes `chunk` into lease slot `index`, leaving the other empty.
-///
-/// Nothing in the kernel can produce this state — a lease is created
-/// whole in one registry diff — so it is written directly, which is the
-/// only way to test that a reader refuses it rather than rounding it to
-/// "no lease".
-fn poison_lease<const C: usize, const E: usize, const R: usize>(
-    state: &mut State<FixedStore<C, E, R>>,
-    index: u8,
-    chunk: RegistryChunk,
-) {
-    let slot = bond_lease_slot(support::NETWORK, payment_bond_edge(), index);
+/// Writes an unreadable value directly into the otherwise empty lease slot.
+fn poison_lease(state: &mut State<PaymentStore>, chunk: RegistryChunk) {
     let mut store = *state.store();
     {
         let mut batch = store.begin();
-        let _ = batch.remove_registry_chunk(slot);
-        let Ok(()) = batch.insert_registry_chunk(slot, chunk) else {
-            panic!("the fixture declares both lease slots");
+        let Ok(()) = batch.insert_registry_chunk(lease_slot(), chunk) else {
+            panic!("the fixture declares its lease slot");
         };
         batch.commit();
     }
     *state = State::new(store);
 }
 
-/// One well-formed chunk of a lease-shaped value, with its partner
-/// missing.
-fn half_lease_chunk(index: u8) -> RegistryChunk {
-    let value = [0x5a_u8; BondLease::ENCODED_SIZE];
-    let Some(chunk) = RegistryChunk::split(
-        RegistryNamespace::BondLease,
-        RegistryRecordTag::BondLease,
-        &value,
-        index,
-    ) else {
-        panic!("a lease-width value splits at both indices");
-    };
-    chunk
-}
-
-/// The lease is two chunks, so "unleased" is a statement about both
-/// slots. Half of one is not the absence of one.
-#[test]
-fn a_half_written_lease_is_never_read_as_an_unleased_bond() {
-    let payment = open_tx(payment_funding(), payment_terms());
-
-    for occupied in 0..BOND_LEASE_CHUNKS {
-        let mut state = bonded_state();
-        poison_lease(&mut state, occupied, half_lease_chunk(occupied));
-        let before = *state.store();
-
-        // The open cannot take a lease over slots it cannot read...
-        assert_eq!(
-            state.apply(CONTEXT, &FAKE_VERIFIER, &payment),
-            Err(ApplyError::InvalidOpen {
-                output: payment_edge_id(),
-                reason: InvalidOpenReason::WorkBondLeaseFault {
-                    fault: BondLeaseFault::Partial,
-                },
-            }),
-        );
-        // ...and the bond cannot take the exit that only an unleased
-        // bond has.
-        assert_eq!(
-            state.apply(CONTEXT, &FAKE_VERIFIER, &bond_timeout_tx()),
-            Err(ApplyError::InvalidProof {
-                input: payment_bond_edge(),
-                reason: InvalidProofReason::BondLeaseFault {
-                    fault: BondLeaseFault::Partial,
-                },
-            }),
-        );
-        assert_eq!(*state.store(), before, "neither refusal moved anything");
-    }
-}
-
-/// Writes a whole two-chunk value into the lease slots.
-fn poison_whole_lease<const C: usize, const E: usize, const R: usize>(
-    state: &mut State<FixedStore<C, E, R>>,
-    record_tag: RegistryRecordTag,
-    value: &[u8],
-) {
-    for index in 0..BOND_LEASE_CHUNKS {
-        let Some(chunk) =
-            RegistryChunk::split(RegistryNamespace::BondLease, record_tag, value, index)
-        else {
-            panic!("a lease-width value splits at both indices");
-        };
-        poison_lease(state, index, chunk);
-    }
-}
-
 /// Absence is a permission — it is what opens the immediate exit — so
 /// every present-but-unreadable shape is refused instead of rounded to
-/// it. A bond whose lease slots hold something nobody can read is not a
-/// bond nobody has recourse against.
+/// it. A malformed slot cannot enable an immediate exit.
 #[test]
 fn a_present_but_unreadable_lease_is_never_read_as_absence() {
     let readable = {
-        let mut state = open_payment_state();
+        let state = open_payment_state();
         let mut bytes = [0_u8; BondLease::ENCODED_SIZE];
         let written = stored_lease(&state).write_to(&mut bytes);
         assert_eq!(written, BondLease::ENCODED_SIZE);
-        let _ = &mut state;
         bytes
     };
     // The bond edge is the 32 bytes after the envelope and version.
     let mut other_bond = readable;
     other_bond[3..35].copy_from_slice(&[0x2c; 32]);
+    let noncanonical = [0x5a; BondLease::ENCODED_SIZE];
+    let split_record = [0x5a; hellas_kernel::REGISTRY_CHUNK_DATA_CAPACITY + 1];
 
     let cases = [
         // A whole, well-formed value of another record kind.
         (
             RegistryRecordTag::PaymentPending,
-            readable,
+            readable.as_slice(),
             BondLeaseFault::Shape,
             "another record kind",
         ),
-        // Lease-shaped chunks whose reassembled bytes are not a lease.
+        // A lease-shaped chunk with a noncanonical body.
         (
             RegistryRecordTag::BondLease,
-            [0x5a; BondLease::ENCODED_SIZE],
+            noncanonical.as_slice(),
             BondLeaseFault::Body,
             "noncanonical body",
         ),
-        // A readable lease over some other bond, in this bond's slots.
+        // A readable lease over some other bond, in this bond's slot.
         (
             RegistryRecordTag::BondLease,
-            other_bond,
+            other_bond.as_slice(),
             BondLeaseFault::Edge,
             "another bond's lease",
+        ),
+        (
+            RegistryRecordTag::BondLease,
+            split_record.as_slice(),
+            BondLeaseFault::Shape,
+            "a chunk claiming a second slot",
         ),
     ];
 
     for (record_tag, value, fault, case) in cases {
-        let mut state = open_payment_state();
-        poison_whole_lease(&mut state, record_tag, &value);
+        let Some(chunk) = RegistryChunk::split(RegistryNamespace::BondLease, record_tag, value, 0)
+        else {
+            panic!("fixture has a first chunk");
+        };
+        let mut state = bonded_state();
+        poison_lease(&mut state, chunk);
+        let before = *state.store();
+        let open = open_tx(payment_funding(), payment_terms());
+        assert_eq!(
+            state.apply(CONTEXT, &FAKE_VERIFIER, &open),
+            Err(ApplyError::InvalidOpen {
+                output: payment_edge_id(),
+                reason: InvalidOpenReason::WorkBondLeaseFault { fault },
+            }),
+            "{case}",
+        );
         assert_eq!(
             state.apply(CONTEXT, &FAKE_VERIFIER, &bond_timeout_tx()),
             Err(ApplyError::InvalidProof {
@@ -3071,6 +3002,7 @@ fn a_present_but_unreadable_lease_is_never_read_as_absence() {
             }),
             "{case}",
         );
+        assert_eq!(*state.store(), before, "{case}");
     }
 }
 
@@ -3122,7 +3054,7 @@ fn a_leased_work_bond_waits_for_its_filing_cutoff_and_removes_the_lease() {
         .iter()
         .map(|mutation| mutation.id())
         .collect();
-    assert_eq!(slots, lease_slots().to_vec());
+    assert_eq!(slots, [lease_slot()]);
     assert!(
         outcome
             .registry()

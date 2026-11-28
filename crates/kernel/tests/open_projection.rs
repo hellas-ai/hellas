@@ -39,11 +39,11 @@
 mod support;
 
 use hellas_kernel::{
-    ApplyError, ApplyOutcome, BOND_LEASE_CHUNKS, BlockHash, BlockHeight, CoinId, Context, EdgeId,
-    EventKind, Fees, Genesis, InvalidOpenReason, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-    OpenFunding, OpenProjection, Parties, PartyKeys, Payout, ProtocolCode, RegistryChunkId, State,
-    Terms, TermsProfile, Tx, WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slots,
-    open_projection, work_payment_settlement,
+    ApplyError, ApplyOutcome, BlockHash, BlockHeight, CoinId, Context, EdgeId, EventKind, Fees,
+    Genesis, InvalidOpenReason, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, OpenFunding,
+    OpenProjection, Parties, PartyKeys, Payout, ProtocolCode, State, Terms, TermsProfile, Tx,
+    WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slot, open_projection,
+    work_payment_settlement,
 };
 use support::{FAKE_VERIFIER, FixedStore, NETWORK, coin_id, key, open, state};
 
@@ -97,8 +97,8 @@ const FANOUTS: [(&[u64], &[u64]); 5] = [
 const MAKER_FANOUTS: [&[u64]; 3] = [&[900], &[400, 500], &[100, 200, 300]];
 
 /// Six coin slots, two edges — the open's own and the bond a payment
-/// leases — and the bond's two lease chunks.
-type CaseStore = FixedStore<6, 2, { BOND_LEASE_CHUNKS as usize }>;
+/// leases — and the bond's lease slot.
+type CaseStore = FixedStore<6, 2, 1>;
 
 // ── The differential ──────────────────────────────────────────────────
 
@@ -117,8 +117,7 @@ fn projection_matches_apply_for_basic_opens() {
 }
 
 /// A tag-4 bond: provider-funded only, every payout back to the
-/// provider, and a timeout that reads both lease chunks and so costs
-/// more slots than any other shape's.
+/// provider, and a timeout that reads the bond lease.
 #[test]
 fn projection_matches_apply_for_work_stake_bonds() {
     for fees in SCHEDULES {
@@ -344,33 +343,32 @@ fn projected_numbers_match_independently_computed_vectors() {
     assert_eq!(projection.timeout_payout(), Some(26));
 
     // The same funding as a tag-4 bond at (1,3,0,3) with a horizon of 5.
-    // A bond is charged two proof units, reserves eight slots because
-    // its timeout reads both lease chunks. Open costs 10, rent costs 12,
-    // and the reserve is 1 + 3*7 = 22. One recovery payout costs 13
-    // and distributes 70 + (22 - 13) = 79.
+    // A bond reserves six slots. Open costs 10, rent costs 12, and
+    // the reserve is 1 + 3*6 = 19. One recovery payout costs 10
+    // and distributes 73 + (19 - 10) = 82.
     let terms = Terms::work_stake_bond(WorkStakeBondTerms {
         parties: parties(),
         timeout: BlockHeight::new(5),
-        timeout_outputs: payouts_summing_to(79, 1, CLIENT),
+        timeout_outputs: payouts_summing_to(82, 1, CLIENT),
         slash_route: hellas_kernel::WorkSlashRoute {
             client_award: None,
-            remainder: hellas_kernel::Payout::new(CLIENT, 79),
+            remainder: hellas_kernel::Payout::new(CLIENT, 82),
         },
         max_job_price: 4,
     });
     let projection = project(Fees::new(1, 3, 0, 3), &funding, &terms);
     assert_eq!(projection.open_fee(), 10);
     assert_eq!(projection.lifetime_fee(), 12);
-    assert_eq!(projection.values().reserve(), 22);
-    assert_eq!(projection.values().value(), 70);
-    assert_eq!(projection.timeout_payout(), Some(79));
+    assert_eq!(projection.values().reserve(), 19);
+    assert_eq!(projection.values().value(), 73);
+    assert_eq!(projection.timeout_payout(), Some(82));
 
     // A payment against a bond expiring at 5, at (2,5,7,11): its open
-    // touches four more slots than a basic one, 2 + 5*5 + 14 = 41; rent
+    // touches four slots, 2 + 5*4 + 14 = 36; rent
     // 11*4 = 55; reserve is its dearer exit {1, 4, 2} = 2 + 20 + 14 = 36.
-    // Principal 500 - 41 - 55 - 36 = 368. Freeze verifies two signatures
-    // and Adjudicated one, so the routes distribute 368 + (36 - 36) and
-    // 368 + (36 - 29); capacity is the smaller, less the bond.
+    // Principal 500 - 36 - 55 - 36 = 373. Freeze verifies two signatures
+    // and Adjudicated one, so the routes distribute 373 + (36 - 36) and
+    // 373 + (36 - 29); capacity is the smaller, less the bond.
     //
     // Projection only: no bond is posted here, because none of this
     // arithmetic reads one. The chain's live-bond and lease rules are
@@ -389,17 +387,17 @@ fn projected_numbers_match_independently_computed_vectors() {
         }),
     );
     let projection = project(Fees::new(2, 5, 7, 11), &funding_of(&[500], &[]), &terms);
-    assert_eq!(projection.open_fee(), 41);
+    assert_eq!(projection.open_fee(), 36);
     assert_eq!(projection.lifetime_fee(), 55);
     assert_eq!(projection.values().reserve(), 36);
-    assert_eq!(projection.values().value(), 368);
+    assert_eq!(projection.values().value(), 373);
     assert_eq!(projection.timeout_payout(), None);
     let Some(settlement) = work_payment_settlement(projection.values(), OMISSION_BOND) else {
         panic!("the payment vector settles");
     };
-    assert_eq!(settlement.freeze_total(), 368);
-    assert_eq!(settlement.adjudicated_total(), 375);
-    assert_eq!(settlement.capacity(), 368 - OMISSION_BOND);
+    assert_eq!(settlement.freeze_total(), 373);
+    assert_eq!(settlement.adjudicated_total(), 380);
+    assert_eq!(settlement.capacity(), 373 - OMISSION_BOND);
 }
 
 /// The id an endpoint signs against is the id the chain derives, and it
@@ -584,12 +582,8 @@ const fn unused_edge() -> EdgeId {
     EdgeId::from_bytes([0xee; EdgeId::LENGTH])
 }
 
-fn lease_slots(bond_edge: EdgeId) -> [RegistryChunkId; BOND_LEASE_CHUNKS as usize] {
-    bond_lease_slots(NETWORK, bond_edge)
-}
-
 /// The store one case runs against: its own edge, the bond it may
-/// lease, the six coins any case names, and the bond's two lease chunks.
+/// lease, the six coins any case names, and the bond's lease slot.
 ///
 /// Funding ownership follows the terms rather than a fixed table, so
 /// every shape's coins belong to the party its own body names.
@@ -610,7 +604,7 @@ fn case_state(
             BOND_COIN,
         ],
         [edge, bond_edge],
-        lease_slots(bond_edge),
+        [bond_lease_slot(NETWORK, bond_edge)],
     );
     let parties = terms.parties();
     state(

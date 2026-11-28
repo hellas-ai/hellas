@@ -443,29 +443,23 @@ impl EdgeIndex {
         let payment_id = hellas_kernel::EdgeId::from_bytes(
             hellas_auth::hex::parse(&request.payment_edge_id).map_err(EdgeIndexError::bad)?,
         );
-        let mut raw_slots = [None; hellas_kernel::BOND_LEASE_CHUNKS as usize];
-        let mut lease_slots = Vec::new();
-        for (index, id) in work
-            .bond()
-            .into_iter()
-            .flat_map(|(edge, _)| hellas_kernel::bond_lease_slots(network, edge))
-            .enumerate()
-        {
+        let (lease_slot, lease) = if let Some((bond_edge, _)) = work.bond() {
+            let id = hellas_kernel::bond_lease_slot(network, bond_edge);
             let object_id = crate::domain::registry_chunk_object_id(id);
             let chunk = registry_chunk(&read, object_id.as_ref())?;
-            raw_slots[index] = chunk;
-            lease_slots.push(RegistrySlot {
+            let slot = RegistrySlot {
                 object_id: hex::encode(object_id),
                 chunk: chunk.as_ref().map(encode_kernel),
-            });
-        }
+            };
+            let lease = lease_projection(chunk, bond_edge, payment_id, &terms);
+            (Some(slot), Some(lease))
+        } else {
+            (None, None)
+        };
         let pending_id = crate::domain::registry_chunk_object_id(
             hellas_kernel::pending_payment_close_slot(network, payment_id),
         );
         let raw_pending = registry_chunk(&read, pending_id.as_ref())?;
-        let lease = work
-            .bond()
-            .map(|(edge, _)| lease_projection(raw_slots, edge, payment_id, &terms));
         let pending = pending_projection(raw_pending, payment_id);
         let admission = admission_at(read.proof.height, &terms).into();
         let bond_state = match bond.as_ref().and_then(|detail| detail.summary.as_ref()) {
@@ -480,7 +474,7 @@ impl EdgeIndex {
             bond,
             funding_query,
             live_funding,
-            lease_slots,
+            lease_slot,
             pending_slot: Some(RegistrySlot {
                 object_id: hex::encode(pending_id),
                 chunk: raw_pending.as_ref().map(encode_kernel),

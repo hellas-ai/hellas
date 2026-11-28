@@ -11,9 +11,9 @@
 //! [`check_collateral`] checks the payment-omission bond, not fraud insurance.
 
 use hellas_kernel::{
-    BlockHeight, Edge, EdgeId, EdgeValues, Encode, Fees, LeaseSlots, MAX_START_VALIDITY_BLOCKS,
-    NetworkId, PendingSlot, Terms, TermsHash, TermsProfile, WorkPaymentSettlement,
-    WorkPaymentTerms, WorkPaymentTiming, work_payment_settlement,
+    BlockHeight, BondLease, BondLeaseFault, Edge, EdgeId, EdgeValues, Encode, Fees,
+    MAX_START_VALIDITY_BLOCKS, NetworkId, PendingSlot, Terms, TermsHash, TermsProfile,
+    WorkPaymentSettlement, WorkPaymentTerms, WorkPaymentTiming, work_payment_settlement,
 };
 
 use crate::model::work::{
@@ -49,7 +49,7 @@ pub enum WorkSetupError {
     /// The bond is not leased to this channel.
     #[error("the bond's lease is {found}, not this channel's lease")]
     Lease {
-        /// What the lease slots held.
+        /// What the lease slot held.
         found: LeaseState,
     },
     /// A contest is open, or the slot that would say so is unreadable.
@@ -122,18 +122,18 @@ pub enum WorkSetupError {
     },
 }
 
-/// What the bond's two lease slots held, without the record itself.
+/// What the bond's lease slot held, without the record itself.
 ///
 /// The lease body is not carried into the error: what a refusal needs to
 /// say is which of the three answers came back, and a `Faulty` lease has
 /// no body to report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseState {
-    /// Both slots were empty.
+    /// The slot was empty.
     Absent,
     /// A readable lease, over another payment channel.
     AnotherChannel,
-    /// The slots held something that is not a whole lease.
+    /// The slot held a malformed lease.
     Faulty,
 }
 
@@ -476,15 +476,15 @@ impl WorkChannelDescriptor {
                 });
             }
             match observed.lease {
-                LeaseSlots::Present(lease)
+                Ok(Some(lease))
                     if lease.payment_edge() == self.channel.payment_edge()
                         && lease.bond_edge() == bond_edge => {}
                 found => {
                     return Err(WorkSetupError::Lease {
                         found: match found {
-                            LeaseSlots::Present(_) => LeaseState::AnotherChannel,
-                            LeaseSlots::Absent => LeaseState::Absent,
-                            LeaseSlots::Faulty(_) => LeaseState::Faulty,
+                            Ok(Some(_)) => LeaseState::AnotherChannel,
+                            Ok(None) => LeaseState::Absent,
+                            Err(_) => LeaseState::Faulty,
                         },
                     });
                 }
@@ -775,8 +775,8 @@ pub struct ObservedChannel<'a> {
     pub bond: Option<&'a Edge>,
     /// The payment edge, or its absence.
     pub payment: Option<&'a Edge>,
-    /// What the bond's lease slots held.
-    pub lease: LeaseSlots,
+    /// What the bond's lease slot held.
+    pub lease: Result<Option<BondLease>, BondLeaseFault>,
     /// What the payment edge's pending-close slot held.
     pub pending: PendingSlot,
 }

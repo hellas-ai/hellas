@@ -307,10 +307,10 @@ impl SetupState {
         let Some(payment_edge) = self.payment_edge() else {
             if observed.bond.is_some() {
                 return match observed.lease {
-                    LeaseSlots::Absent if self.role == Role::Provider => SetupDecision::TimeoutBond,
-                    LeaseSlots::Absent => SetupDecision::AwaitingCounterparty,
-                    LeaseSlots::Present(_) => SetupDecision::Fault(SetupFault::LeasedElsewhere),
-                    LeaseSlots::Faulty(_) => SetupDecision::Fault(SetupFault::LeaseMalformed),
+                    Ok(None) if self.role == Role::Provider => SetupDecision::TimeoutBond,
+                    Ok(None) => SetupDecision::AwaitingCounterparty,
+                    Ok(Some(_)) => SetupDecision::Fault(SetupFault::LeasedElsewhere),
+                    Err(_) => SetupDecision::Fault(SetupFault::LeaseMalformed),
                 };
             }
             if self.bond_reclaimed() {
@@ -336,15 +336,15 @@ impl SetupState {
         };
 
         let leased_here = match observed.lease {
-            LeaseSlots::Present(lease) => {
+            Ok(Some(lease)) => {
                 if lease.payment_edge() == payment_edge && lease.bond_edge() == bond_edge {
                     Leased::Here
                 } else {
                     Leased::Elsewhere
                 }
             }
-            LeaseSlots::Absent => Leased::Absent,
-            LeaseSlots::Faulty(_) => Leased::Faulty,
+            Ok(None) => Leased::Absent,
+            Err(_) => Leased::Faulty,
         };
 
         match (observed.bond.is_some(), observed.payment.is_some()) {
