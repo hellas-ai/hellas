@@ -18,9 +18,9 @@ provisioned genesis and trust files. The origin remains loopback-only. It serves
 HTTP supports GET/HEAD, JSON by default, and the existing protobuf Accept types.
 Errors have the same negotiation and carry `IndexError`, including available
 current snapshot metadata. RPC errors carry that protobuf in `WireStatus.details`.
-`schema_version=2` is implicit for HTTP and required in RPC messages. Unknown or
+`schema_version=3` is implicit for HTTP and required in RPC messages. Unknown or
 repeated query fields are rejected. `funding=` explicitly requests an empty set;
-without `funding`, work detail requests the sorted union of both Opens' funding.
+without `funding`, work detail requests the sorted union of the payment open's funding and any bond open's funding.
 An explicit comma-separated funding set must be unique and sorted.
 
 The index serves **current channel state plus complete event history**. Latest
@@ -47,7 +47,7 @@ message unions use ordinary externally tagged Serde objects under `answer` or
 (including addresses) use base64. HTML displays addresses as base58 links.
 The reused schema-1 proof objects retain numeric integers and byte arrays.
 
-Schema 2 includes each canonical block proof once per response. The snapshot
+Schema 3 includes each canonical block proof once per response. The snapshot
 proof remains in `snapshot.block_proof`; `evidence` contains distinct historical
 proofs sorted by payload. Open/close references resolve against the decoded
 `VerifiedBlock` views retained by `projection::verify_metadata`; each certificate
@@ -55,7 +55,7 @@ and block is verified once per response. Opening and closing objects do not embe
 additional proofs. A bond detail that names an associated payment also includes that
 payment's opening proof: clients check its edge ID, referenced bond and embedded bond
 terms. Derived links must match those checked fields. A missing reverse association
-is still an indexer-reported discovery claim, not authenticated absence.
+is an indexer-reported discovery claim. Unbonded payments have no related bond or lease slots. Bonded payments report the committed slash payouts and the evidence filing cutoff.
 Both transports use the same generated message definitions and JSON
 adapters from `hellas-rpc`; no protobuf transcode sits between RPC and the index.
 The standalone block/address proof API remains schema 1; address bundles carry a
@@ -103,10 +103,10 @@ reported-data types: discovery, current objects and completeness remain
 **indexer-reported**. An opening certificate does not prove that its edge is still
 open. For live object membership or absence, query `LightClient.GetObjectProofs` for the exact object IDs. Its ordered Current-QMDB proofs bind every key to one certified applied root; an old payload pin is unavailable and requires a whole-query retry.
 
-For deterministic integration fixtures, run:
+Run the deterministic integration fixtures from the checkout root.
 
 ```sh
-HELLAS_EDGE_FIXTURE_DIR=/tmp/edge-fixtures cargo test -p hellas-chain \
+HELLAS_EDGE_FIXTURE_DIR="$PWD/edge-fixtures" cargo test -p hellas-chain \
   --no-default-features --features indexer-api --lib native_edge_index
 ```
 

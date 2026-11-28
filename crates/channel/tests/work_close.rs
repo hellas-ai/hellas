@@ -19,7 +19,7 @@ use hellas_channel::test_support::channel::{
 };
 use hellas_channel::test_support::transport::transport_pair;
 use hellas_channel::work::{
-    ClientEndpoint, MAX_CERTIFIED_AGE, POLL, PaymentError, WorkService, admit_payment,
+    ClientEndpoint, ObservationTiming, PaymentError, WorkService, admit_payment,
 };
 use hellas_channel::work_close::{
     BlockSourceError, CloseProgress, TxSink, adjudicated_close, close_start, observe,
@@ -28,16 +28,18 @@ use hellas_channel::work_store::{
     ChannelStateError, ChannelStore, CloseSettlement, Role, TerminalOutcome, WorkStoreError,
 };
 use hellas_kernel::{
-    Edge, MAX_BLOCK_TIME_LEAD_MS, Move, Party, PendingPaymentClose, PendingSlot,
-    RESPONSE_WINDOW_MS, Secp256k1Verifier, Tx,
+    Edge, MAX_BLOCK_TIME_LEAD_MS, Move, Party, PendingPaymentClose, PendingSlot, Secp256k1Verifier,
+    Tx,
 };
 use hellas_rpc::services::work::WorkClientImpl;
 
 mod support;
 use support::temp;
 
-const POLL_MS: u64 = POLL.as_millis() as u64;
-const MAX_AGE_MS: u64 = MAX_CERTIFIED_AGE.as_millis() as u64;
+const WINDOW_MS: u64 = hellas_channel::test_support::channel::TEST_TIMING.response_window_ms;
+const WATCH: ObservationTiming = ObservationTiming::new(WINDOW_MS);
+const POLL_MS: u64 = WATCH.poll.as_millis() as u64;
+const MAX_AGE_MS: u64 = WATCH.max_age.as_millis() as u64;
 
 // ── The chain a watcher reads ─────────────────────────────────────────
 
@@ -172,7 +174,7 @@ fn understated_start(fixture: &Checked) -> hellas_kernel::PaymentCloseStart {
 ///
 /// Real time `t0` is when the start is included, in a block stamped `t0`;
 /// every later block is stamped `MAX_BLOCK_TIME_LEAD_MS` ahead, the worst
-/// case for the deadline `t0 + RESPONSE_WINDOW_MS`. The watcher reads at
+/// case for the deadline `t0 + WINDOW_MS`. The watcher reads at
 /// `t0 + phase + k·POLL`; a read taken at real `r` with lag `lag` reports
 /// the state made at real `r − lag`, which shows the contest only from
 /// `t0` on. The answer must be offered on the first read that shows the
@@ -196,7 +198,7 @@ async fn a_client_close_below_the_certificate_is_answered_inside_the_window() {
                 let start_height = CURSOR + 1;
                 let pending = contest(&fixture, &understated_start(&fixture), start_height, t0);
                 let deadline = pending.response_deadline_ms();
-                assert_eq!(deadline, t0 + RESPONSE_WINDOW_MS);
+                assert_eq!(deadline, t0 + WINDOW_MS);
                 let mut answered_at = None;
                 for k in 0.. {
                     let real = t0 + phase + k * POLL_MS;
@@ -224,11 +226,11 @@ async fn a_client_close_below_the_certificate_is_answered_inside_the_window() {
                     "detected within one poll and one certified age (lag {lag}, phase {phase})",
                 );
                 assert!(
-                    certified < deadline - RESPONSE_WINDOW_MS / 2,
+                    certified < deadline - WINDOW_MS / 2,
                     "half the window remains for inclusion (lag {lag}, lead {lead}, phase {phase})",
                 );
                 assert!(
-                    real + MAX_BLOCK_TIME_LEAD_MS < deadline - RESPONSE_WINDOW_MS / 2,
+                    real + MAX_BLOCK_TIME_LEAD_MS < deadline - WINDOW_MS / 2,
                     "even if chain time races ahead by the skew bound",
                 );
             }
@@ -430,7 +432,7 @@ async fn the_cursor_reanchors_forward_and_refuses_older_reads() {
     let far = CURSOR + 1_000_000;
     observe(
         &mut store,
-        &chain.read(far, t0 + 10 * RESPONSE_WINDOW_MS, None, true),
+        &chain.read(far, t0 + 10 * WINDOW_MS, None, true),
         &verifier,
     )
     .await
@@ -444,7 +446,7 @@ async fn the_cursor_reanchors_forward_and_refuses_older_reads() {
             ChannelStateError::CursorBehind { .. }
         ))
     ));
-    let mut other = chain.read(far, t0 + 10 * RESPONSE_WINDOW_MS, None, true);
+    let mut other = chain.read(far, t0 + 10 * WINDOW_MS, None, true);
     other.payload = [0x99; 32];
     let forked = observe(&mut store, &other, &verifier).await;
     assert!(matches!(

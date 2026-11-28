@@ -36,6 +36,14 @@
           "lifetime": 0
         }
       },
+      "timing": {
+        "admission_blocks": 300,
+        "dispatch_blocks": 4,
+        "delivery_blocks": 2,
+        "oracle_grace_blocks": 6,
+        "evidence_blocks": 1,
+        "response_window_ms": 600000
+      },
       "jobs_per_channel": 10,
       "offers": {
         "max_stake_per_client": 12,

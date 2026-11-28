@@ -12,8 +12,8 @@ use hellas_channel::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChan
 use hellas_channel::work::admission::{BackendKey, WorkPermit};
 use hellas_channel::work::{AcceptExecution, BackendFault};
 use hellas_channel::work::{
-    CloseEndpoint, MAX_CERTIFIED_AGE, POLL, RunError, RunOutcome, SETUP_POLL, WorkBackend,
-    WorkService, check_certified_age, run_accepted_work,
+    CloseEndpoint, ObservationTiming, RunError, RunOutcome, WorkBackend, WorkService,
+    check_certified_age, run_accepted_work,
 };
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
@@ -833,6 +833,7 @@ struct SetupClock {
     driven: Driven,
     /// The last step left a contest live or a transaction in flight.
     busy: bool,
+    timing: ObservationTiming,
 }
 
 /// What one tick of one journal asks the chain.
@@ -845,7 +846,7 @@ impl Asked {
     fn query(&self) -> WorkChannelQuery {
         match self {
             Self::Setup(query) => WorkChannelQuery {
-                bond_edge: query.bond_edge,
+                bond_edge: Some(query.bond_edge),
                 payment_edge: query.payment_edge,
                 funding: query.funding.clone(),
             },
@@ -866,7 +867,7 @@ impl SetupClock {
                 .service
                 .with_state(|state| {
                     Asked::Channel(WorkChannelQuery {
-                        bond_edge: state.channel().payment_terms().bond_edge,
+                        bond_edge: state.channel().payment_terms().bond().map(|(edge, _)| edge),
                         payment_edge: Some(state.channel().payment_edge()),
                         funding: Default::default(),
                     })
@@ -892,7 +893,7 @@ impl SetupClock {
         T: TxSink + Sync,
     {
         let bond = hex::encode(self.bond_edge.to_bytes());
-        match check_certified_age(snapshot.certified_at_ms()) {
+        match check_certified_age(snapshot.certified_at_ms(), self.timing.max_age) {
             Ok(age) => debug!(
                 bond,
                 height = snapshot.block().height,
@@ -1188,6 +1189,7 @@ impl WorkRunner {
         Ok((
             SetupClock {
                 busy: false,
+                timing: ObservationTiming::new(policy.timing.response_window_ms),
                 bond_edge,
                 route_peer: Some(peer),
                 driven: Driven::Setup {
@@ -1223,10 +1225,14 @@ impl WorkRunner {
             return true;
         }
         let queries = asked.iter().map(|(_, question)| question.query()).collect();
+        let read_bound = asked
+            .iter()
+            .filter_map(|(index, _)| self.clocks.get(*index))
+            .map(|clock| clock.timing.max_age)
+            .min()
+            .unwrap_or(ObservationTiming::BEFORE_OFFER.max_age);
         let snapshots =
-            match tokio::time::timeout(MAX_CERTIFIED_AGE, source.work_channel_snapshots(queries))
-                .await
-            {
+            match tokio::time::timeout(read_bound, source.work_channel_snapshots(queries)).await {
                 Ok(Ok(snapshots)) => snapshots,
                 Ok(Err(error)) => {
                     warn!(%error, "the channels' certified read failed");
@@ -1237,32 +1243,32 @@ impl WorkRunner {
                     return false;
                 }
             };
-        for ((index, question), snapshot) in asked.iter().zip(snapshots) {
-            let Some(snapshot) = snapshot else {
-                return false;
-            };
-            let Some(clock) = self.clocks.get_mut(*index) else {
+        let mut reads = asked.into_iter().zip(snapshots).peekable();
+        let mut scheduled = Vec::new();
+        for (index, clock) in self.clocks.iter_mut().enumerate() {
+            if !reads.peek().is_some_and(|((asked, _), _)| *asked == index) {
                 continue;
-            };
-            let answered = clock
-                .tick(
-                    question,
-                    &snapshot,
-                    &BoundedSink(source),
-                    &self.signer,
-                    &self.work_mount,
-                    &self.setup_mount,
-                )
-                .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
-                .await;
-            self.work_mount.mounted_changed.send_modify(|_| {});
-            if !answered {
-                // The source failed: stop here and let the loop redial
-                // rather than wait it out once per journal.
-                return false;
             }
+            let Some(((_, question), Some(snapshot))) = reads.next() else {
+                return false;
+            };
+            let sink = BoundedSink(source, clock.timing.max_age.min(read_bound));
+            let signer = &self.signer;
+            let work_mount = &self.work_mount;
+            let setup_mount = &self.setup_mount;
+            scheduled.push(async move {
+                let answered = clock
+                    .tick(&question, &snapshot, &sink, signer, work_mount, setup_mount)
+                    .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
+                    .await;
+                work_mount.mounted_changed.send_modify(|_| {});
+                answered
+            });
         }
-        true
+        futures::future::join_all(scheduled)
+            .await
+            .into_iter()
+            .all(|answered| answered)
     }
 
     /// Suspends every channel's admission while no fresh read can arrive.
@@ -1277,9 +1283,7 @@ impl WorkRunner {
     /// Drives every journal over whatever `dial` connects to, redialling
     /// when a poll fails.
     ///
-    /// Every [`POLL`] — the interval the response window is sized for —
-    /// and every [`SETUP_POLL`] while a setup is waiting on an Open or a
-    /// channel has a contest live or a transaction in flight.
+    /// The shortest due channel interval determines the next shared poll.
     pub async fn run_over<S, D, F>(
         mut self,
         mut stop: oneshot::Receiver<()>,
@@ -1312,15 +1316,18 @@ impl WorkRunner {
                 self.suspend_all().await;
                 chain = None;
             }
-            let poll = if self
+            let poll = self
                 .clocks
                 .iter()
-                .any(|clock| clock.busy || matches!(clock.driven, Driven::Setup { .. }))
-            {
-                SETUP_POLL
-            } else {
-                POLL
-            };
+                .map(|clock| {
+                    if clock.busy || matches!(clock.driven, Driven::Setup { .. }) {
+                        clock.timing.setup_poll
+                    } else {
+                        clock.timing.poll
+                    }
+                })
+                .min()
+                .unwrap_or(ObservationTiming::BEFORE_OFFER.poll);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "inventory class B/C: the certified-read poll the response window is sized for"
@@ -1389,16 +1396,16 @@ impl WorkRunner {
 ///
 /// One loop drives every journal, so a submission the source never answers
 /// would stall every channel's watcher behind it. A source that does not
-/// answer within [`MAX_CERTIFIED_AGE`] is a failed source: the step reports
+/// answer within the certified-age bound is a failed source: the step reports
 /// it and the loop redials.
-struct BoundedSink<'a, S>(&'a S);
+struct BoundedSink<'a, S>(&'a S, std::time::Duration);
 
 impl<S: TxSink + Sync> TxSink for BoundedSink<'_, S> {
     async fn submit(
         &self,
         tx: hellas_kernel::Tx,
     ) -> Result<hellas_rpc::SubmitTxOutcome, hellas_channel::work_close::BlockSourceError> {
-        tokio::time::timeout(MAX_CERTIFIED_AGE, self.0.submit(tx))
+        tokio::time::timeout(self.1, self.0.submit(tx))
             .await
             .unwrap_or_else(|_| {
                 Err(hellas_channel::work_close::BlockSourceError::new(
@@ -1439,7 +1446,13 @@ impl ChainWorkRunner {
                     Err(error) => error.into_inner().clone(),
                 };
                 async move {
-                    match crate::client_chain::connect_at(&config, MAX_CERTIFIED_AGE, 0).await {
+                    match crate::client_chain::connect_at(
+                        &config,
+                        ObservationTiming::BEFORE_OFFER.max_age,
+                        0,
+                    )
+                    .await
+                    {
                         Ok(remote) => Some(WorkBlocks::new(remote)),
                         Err(error) => {
                             warn!(%error, "no verified chain source answered");
@@ -1904,7 +1917,10 @@ mod tests {
         }));
         assert!(poisoned.is_err());
         assert!(matches!(
-            setups.service(&context, fixture.descriptor.bond_edge()),
+            setups.service(
+                &context,
+                fixture.descriptor.bond_edge().expect("bonded fixture")
+            ),
             Err(MountError::Poisoned)
         ));
         assert!(matches!(

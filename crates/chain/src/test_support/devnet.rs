@@ -246,12 +246,12 @@ struct Tip {
 
 /// The longest [`Devnet::keep_certifying`] lets the chain sit idle.
 ///
-/// A paid watcher re-reads every `RESPONSE_WINDOW_MS / 16` and refuses a
-/// read whose block is `RESPONSE_WINDOW_MS / 8` old, as it must on a
+/// A paid watcher re-reads every one sixteenth of its response window and refuses a
+/// read whose block exceeds one eighth of that window, as it must on a
 /// halted chain. A block at most a quarter of that poll old at each read
 /// leaves the rest of the bound for the read and the seal on a loaded host.
 const HEARTBEAT: std::time::Duration =
-    std::time::Duration::from_millis(hellas_kernel::RESPONSE_WINDOW_MS / 64);
+    std::time::Duration::from_millis(hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 64);
 
 impl Devnet {
     pub fn start(

@@ -100,11 +100,28 @@ fn payment_terms() -> WorkPaymentTerms {
             ],
             1,
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider().party_key(), 900),
+        },
         max_job_price: 500,
     };
     WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([0xb0; 32]),
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: EdgeId::from_bytes([0xb0; 32]),
+            bond_terms: bond,
+        },
         private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
             network(),
             &SALT,
@@ -340,14 +357,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "8487331d1566ca77b2bb61bc860d86569e489b4c530d4717be723ef6510c0443",
-        "510a771ff76ab9140222fdfdd72dfb4e2df0e09fe88ce988ab1c6275016d4f22",
+        "807d13de63078a2312e82a490fa4d880282fef8aa27023a0b8e829ffdff0549f",
+        "7d3c462e1b7a3408949e8ca2a9d0a8436dea7e18bcdf20c68872a4cf172d5781",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "548e60a372822f9d90fc6af0c827f239b59c16c5c009c8ea137a5e664e5af8e7",
+        "26d99fa024e25cd9201f6c521974747a77fba2a97406ed4f63a1e6021ab48362",
         "bccf5d4dd97b81660d9c0296f4039922ae875fa067a21b0e6940b5fccc679297",
         "413bc901a9367bc949f5d53dfbe151e10aa0d9b7da9d748436496b576bc4c368",
         "6e223dd82ad6548d1fa38373aaec2b6dc9baf3e856b1910f17e8c776ddcec1f0",
-        "7cc063cdc25047b72e9a60f2e34a47534d2afc0ac9b44d7f6a82e68389be5a0a",
+        "71321a9f2019d1dd13f529f9fe80209a8d1697f95af1ba0fbe2141143134f82f",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

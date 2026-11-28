@@ -864,8 +864,15 @@ fn work_pair(
             PartyKeys::sole(provider.party_key()),
             PartyKeys::sole(client.party_key()),
         ),
-        timeout: BlockHeight::new(5),
+        timeout: BlockHeight::new(8),
         timeout_outputs: List::take([Payout::new(provider.party_key(), 12); MAX_EDGE_OUTPUTS], 1),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider.party_key(), 12),
+        },
         max_job_price: 4,
     };
     let bond_terms = Terms::work_stake_bond(body.clone());
@@ -879,8 +886,18 @@ fn work_pair(
         &client,
     );
     let terms = Terms::work_payment(hellas_kernel::WorkPaymentTerms {
-        bond_edge: bond,
-        bond_terms: body,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: bond,
+            bond_terms: body,
+        },
         private_policy_commitment: [7; 32],
         start_validity_blocks: 8,
         omission_bond: 2,
@@ -1293,6 +1310,10 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
                 .admission,
             "before_horizon"
         );
+        let recovery_height = a.bond_terms.timeout().get() + 1;
+        while h.head.height().get() + 1 < recovery_height {
+            h.append(Vec::new()).await;
+        }
         h.append(vec![
             Transaction::Kernel(Tx::timeout_close(a.bond, &a.bond_terms).unwrap()),
             Transaction::Kernel(Tx::timeout_close(b.bond, &b.bond_terms).unwrap()),
@@ -1328,8 +1349,10 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
             Some(LeaseState::Absent(_))
         ));
         h.export("channel-bond-consumed", &consumed);
+        let freeze_height = h.head.height().get() + 1;
+        let validity = (freeze_height, freeze_height);
         let freeze_hash =
-            hellas_kernel::freeze_digest(network, b.payment, b.terms.hash(), 60, (6, 6));
+            hellas_kernel::freeze_digest(network, b.payment, b.terms.hash(), 60, validity);
         let outputs = List::take(
             {
                 let mut values = [Payout::default(); MAX_EDGE_OUTPUTS];
@@ -1343,7 +1366,7 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
             b.payment,
             Proof::freeze(
                 60,
-                (6, 6),
+                validity,
                 PartyAuth::owner(b.client.sign(freeze_hash)),
                 PartyAuth::owner(b.provider.sign(freeze_hash)),
             ),

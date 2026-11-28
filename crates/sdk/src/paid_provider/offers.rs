@@ -48,9 +48,12 @@ impl OfferChain {
         if let Some(client) = held.1.as_ref() {
             return Ok(client.clone());
         }
-        let client =
-            crate::client_chain::connect_at(&config, hellas_channel::work::MAX_CERTIFIED_AGE, 0)
-                .await?;
+        let client = crate::client_chain::connect_at(
+            &config,
+            hellas_channel::work::ObservationTiming::BEFORE_OFFER.max_age,
+            0,
+        )
+        .await?;
         held.1 = Some(client.clone());
         Ok(client)
     }
@@ -333,7 +336,7 @@ impl OfferAllocator {
                 .ok_or_else(|| unavailable("offer journal has no proposal"))?;
             let snapshot = chain
                 .work_channel_snapshot(WorkChannelQuery {
-                    bond_edge: bundle.bond_edge(),
+                    bond_edge: Some(bundle.bond_edge()),
                     payment_edge: bundle.payment_edge(),
                     funding: state.funding_coins(),
                 })
@@ -593,6 +596,30 @@ impl BondCandidate {
                 1,
             ),
             max_job_price: options.max_job_price,
+            slash_route: hellas_kernel::WorkSlashRoute {
+                client_award: Payout::delegated(
+                    Key::from_bytes(*options.client_principal.as_bytes()),
+                    Some(options.client_node),
+                    0,
+                ),
+                remainder: Payout::delegated(
+                    Key::from_bytes(*owner.as_bytes()),
+                    options.redelegate_payout.then_some(provider),
+                    hellas_kernel::WorkSlashRoute::distributable(
+                        hellas_kernel::EdgeValues::new(
+                            options.timeout_payout,
+                            0,
+                            hellas_chain::domain::KERNEL_FEES,
+                        ),
+                        1,
+                    )
+                    .ok_or_else(|| {
+                        ProvisionError::Offer(
+                            hellas_channel::model::offer::PaidOfferError::Malformed,
+                        )
+                    })?,
+                ),
+            },
         };
         let bond_funding = Funding::new(
             staked(&options.stake_coins)?,

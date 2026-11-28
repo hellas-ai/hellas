@@ -63,8 +63,8 @@ use hellas_kernel::{
 /// protecting. A caller with no such question passes an empty set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkChannelQuery {
-    /// The tag-4 work-stake bond insuring the channel.
-    pub bond_edge: EdgeId,
+    /// The tag-4 work-stake bond, if the channel is bonded.
+    pub bond_edge: Option<EdgeId>,
     /// The tag-2 payment edge work is paid from.
     pub payment_edge: Option<EdgeId>,
     /// Coins whose liveness is to be read at the same block as the
@@ -80,8 +80,11 @@ impl WorkChannelQuery {
     ) -> Vec<crate::domain::ObjectKey> {
         use crate::domain::ObjectKey;
         use hellas_kernel::{bond_lease_slots, pending_payment_close_slot};
-        let mut keys = vec![ObjectKey::Edge(self.bond_edge)];
-        keys.extend(bond_lease_slots(network, self.bond_edge).map(ObjectKey::RegistryChunk));
+        let mut keys = Vec::new();
+        if let Some(bond) = self.bond_edge {
+            keys.push(ObjectKey::Edge(bond));
+            keys.extend(bond_lease_slots(network, bond).map(ObjectKey::RegistryChunk));
+        }
         if let Some(payment) = self.payment_edge {
             keys.push(ObjectKey::Edge(payment));
             keys.push(ObjectKey::RegistryChunk(pending_payment_close_slot(
@@ -124,17 +127,25 @@ impl WorkChannelSnapshot {
             return Err(QueryError::Remote("object witness network differs".into()));
         }
         use hellas_kernel::{bond_lease_slots, pending_payment_close_slot};
-        let bond = snapshot.edge(query.bond_edge)?;
+        let bond = query
+            .bond_edge
+            .map(|id| snapshot.edge(id))
+            .transpose()?
+            .flatten();
         let payment = query
             .payment_edge
             .map(|id| snapshot.edge(id))
             .transpose()?
             .flatten();
-        let [first, second] = bond_lease_slots(network, query.bond_edge);
-        let leases = [
-            snapshot.registry_chunk(first)?,
-            snapshot.registry_chunk(second)?,
-        ];
+        let leases = if let Some(id) = query.bond_edge {
+            let [first, second] = bond_lease_slots(network, id);
+            [
+                snapshot.registry_chunk(first)?,
+                snapshot.registry_chunk(second)?,
+            ]
+        } else {
+            [None; 2]
+        };
         let pending = query
             .payment_edge
             .map(|id| snapshot.registry_chunk(pending_payment_close_slot(network, id)))
@@ -241,7 +252,9 @@ impl WorkChannelSnapshot {
     /// something that is neither.
     #[must_use]
     pub fn lease(&self) -> LeaseSlots {
-        parse_bond_lease(self.lease_slots, self.query.bond_edge)
+        self.query.bond_edge.map_or(LeaseSlots::Absent, |edge| {
+            parse_bond_lease(self.lease_slots, edge)
+        })
     }
 
     /// Returns whether this payment edge has a live contest, no
@@ -328,7 +341,8 @@ impl WorkChannelSnapshot {
         &self,
         query: &hellas_channel::work_open::SetupQuery,
     ) -> Option<hellas_channel::work_open::FinalizedSetup> {
-        if self.query.bond_edge != query.bond_edge || self.query.payment_edge != query.payment_edge
+        if self.query.bond_edge != Some(query.bond_edge)
+            || self.query.payment_edge != query.payment_edge
         {
             return None;
         }
@@ -459,7 +473,7 @@ mod tests {
 
     fn query() -> WorkChannelQuery {
         WorkChannelQuery {
-            bond_edge: bond(),
+            bond_edge: Some(bond()),
             payment_edge: Some(payment()),
             funding: BTreeSet::new(),
         }
@@ -499,12 +513,13 @@ mod tests {
         // envelope: canonical format version 1, type tag 31.
         value.extend_from_slice(&[1, 31]);
         // body version.
-        value.push(2);
+        value.push(3);
         value.extend_from_slice(&[0x11; 32]); // bond_edge
         value.extend_from_slice(&[0x22; 32]); // payment_edge
         value.extend_from_slice(&[0x33; 32]); // payment_terms_hash
         value.extend_from_slice(&[0x44; 32]); // private_policy_commitment
         value.extend_from_slice(&9_000_u64.to_be_bytes()); // admission_horizon
+        value.extend_from_slice(&9_003_u64.to_be_bytes()); // filing_cutoff
         assert_eq!(value.len(), BondLease::ENCODED_SIZE);
         value
     }
@@ -549,13 +564,14 @@ mod tests {
         assert_eq!(lease.bond_edge(), bond());
         assert_eq!(lease.payment_edge(), payment());
         assert_eq!(lease.admission_horizon(), 9_000);
+        assert_eq!(lease.filing_cutoff(), 9_003);
         assert_eq!(lease.private_policy_commitment(), [0x44; 32]);
         assert_eq!(held.pending(), PendingSlot::Absent);
 
         // The same slot contents, under a snapshot that answers for a
         // different bond. Only the query moves.
         let other = WorkChannelQuery {
-            bond_edge: EdgeId::from_bytes([0x99; EdgeId::LENGTH]),
+            bond_edge: Some(EdgeId::from_bytes([0x99; EdgeId::LENGTH])),
             payment_edge: Some(payment()),
             funding: BTreeSet::new(),
         };

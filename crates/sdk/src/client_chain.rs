@@ -143,9 +143,10 @@ pub(crate) async fn connect_until(
         if !transient && let Some(error) = invalid_source {
             return Err(invalid(error));
         }
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + hellas_channel::work::SETUP_POLL),
-        )
+        tokio::time::sleep_until(deadline.min(
+            tokio::time::Instant::now()
+                + hellas_channel::work::ObservationTiming::BEFORE_OFFER.setup_poll,
+        ))
         .await;
     }
 }

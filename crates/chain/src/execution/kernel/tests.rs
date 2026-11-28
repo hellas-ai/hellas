@@ -534,11 +534,28 @@ fn the_native_work_profiles_reach_the_kernel_ungated() {
         parties: Parties::new(PartyKeys::sole(provider), PartyKeys::sole(client)),
         timeout: KernelHeight::new(50),
         timeout_outputs: List::take(stake_outputs, 1),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider, 1),
+        },
         max_job_price: 1,
     };
     let payment = KernelTerms::work_payment(WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([6; EdgeId::LENGTH]),
-        bond_terms: bond.clone(),
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: EdgeId::from_bytes([6; EdgeId::LENGTH]),
+            bond_terms: bond.clone(),
+        },
         private_policy_commitment: [7; 32],
         start_validity_blocks: 8,
         omission_bond: 1,
@@ -641,6 +658,13 @@ fn a_payment_open_naming_an_absent_bond_is_retained_not_settled() {
         parties: Parties::new(PartyKeys::sole(provider_key), PartyKeys::sole(client_key)),
         timeout: KernelHeight::new(500),
         timeout_outputs: List::take([KernelPayout::new(provider_key, 12); MAX_EDGE_OUTPUTS], 1),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider_key, 12),
+        },
         max_job_price: 4,
     };
     // The bond edge id of a bond nobody posted.
@@ -652,8 +676,18 @@ fn a_payment_open_naming_an_absent_bond_is_retained_not_settled() {
         KernelTx::edge_id_of(&bond_funding, &KernelTerms::work_stake_bond(bond.clone()));
 
     let terms = KernelTerms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: [0x45; 32],
         start_validity_blocks: 8,
         omission_bond: 2,
@@ -772,7 +806,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
     const OMISSION_BOND: u64 = 2;
     // `context` stamps each block one second after the last, so the
     // window spans this many blocks.
-    const WINDOW: u64 = hellas_kernel::RESPONSE_WINDOW_MS / 1_000;
+    const WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
     /// The bond's timeout, and so the channel's admission horizon.
     const HORIZON: u64 = 500;
     // The client opens at 30; the provider answers with the client's
@@ -797,6 +831,13 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             [KernelPayout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS],
             1,
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider_key, STAKE),
+        },
         max_job_price: 4,
     };
     // The bond the channel leases: the provider's whole allocation,
@@ -817,8 +858,18 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
     );
 
     let terms = KernelTerms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: [0x25; 32],
         start_validity_blocks: 8,
         omission_bond: OMISSION_BOND,
@@ -968,7 +1019,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             else {
                 panic!("lease chunk {index} persisted");
             };
-            assert_eq!(chunk.value_len(), 139, "the lease is its fixed width");
+            assert_eq!(chunk.value_len(), 147, "the lease is its fixed width");
         }
 
         // Before the block that settles anything: the same start on
@@ -1178,15 +1229,14 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
         drop(read);
 
         // Closing the payment does not release the bond: the client
-        // keeps its unexpired challenge rights, so the lease outlives
-        // the channel's edge and the stake waits for the horizon both
-        // parties committed to.
+        // can still file evidence, so the lease outlives the payment
+        // edge and remains until the filing cutoff.
         let Ok(Some(Object::RegistryChunk(_))) = database.read().await.get(&lease[0]).await else {
             panic!("the lease survives the payment close");
         };
         apply_and_finalize(
             &database,
-            context(HORIZON),
+            context(HORIZON + 1),
             &[Transaction::Kernel(bond_timeout)],
             &allocations,
         )
@@ -1202,7 +1252,7 @@ fn a_work_payment_channel_settles_end_to_end_through_consensus() {
             assert_eq!(
                 read.get(&slot).await.expect("lease read"),
                 None,
-                "the horizon close retired lease chunk {index}",
+                "stake recovery retired lease chunk {index}",
             );
         }
         let Ok(Some(Object::Coin(coin))) = read.get(&coin_object_id(stake_out)).await else {
@@ -1249,7 +1299,7 @@ fn an_endpoint_built_close_settles_on_a_real_chain() {
     const OMISSION_BOND: u64 = 2;
     // `context` stamps each block one second after the last, so the
     // window spans this many blocks.
-    const WINDOW: u64 = hellas_kernel::RESPONSE_WINDOW_MS / 1_000;
+    const WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
     const START_VALIDITY: u64 = 8;
     const HORIZON: u64 = 500;
     /// What the client signed for its one job.
@@ -1280,6 +1330,13 @@ fn an_endpoint_built_close_settles_on_a_real_chain() {
             [KernelPayout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS],
             1,
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider_key, STAKE),
+        },
         max_job_price: 4,
     };
     let bond_terms = KernelTerms::work_stake_bond(bond.clone());
@@ -1297,8 +1354,18 @@ fn an_endpoint_built_close_settles_on_a_real_chain() {
     );
 
     let payment = WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: private_policy_commitment(network, &SALT, &policy),
         start_validity_blocks: START_VALIDITY,
         omission_bond: OMISSION_BOND,
@@ -1500,6 +1567,13 @@ fn an_endpoint_built_response_forfeits_the_understaters_bond() {
             [KernelPayout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS],
             1,
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider_key, STAKE),
+        },
         max_job_price: 4,
     };
     let bond_terms = KernelTerms::work_stake_bond(bond.clone());
@@ -1517,8 +1591,18 @@ fn an_endpoint_built_response_forfeits_the_understaters_bond() {
     );
 
     let payment = WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: private_policy_commitment(network, &SALT, &policy),
         start_validity_blocks: 8,
         omission_bond: OMISSION_BOND,

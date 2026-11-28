@@ -62,7 +62,7 @@ impl ClientService {
     /// Starts sharing an already opened journal with its observer.
     #[must_use]
     pub fn new(mut endpoint: ClientEndpoint) -> Self {
-        endpoint.observation = Some(Observation::default());
+        endpoint.observation = Some(Observation::new(observation_timing(endpoint.state())));
         Self {
             observer: ClientObserver {
                 endpoint: Arc::new(EndpointLock::new(endpoint)),

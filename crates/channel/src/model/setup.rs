@@ -13,7 +13,7 @@
 use hellas_kernel::{
     BlockHeight, Edge, EdgeId, EdgeValues, Encode, Fees, LeaseSlots, MAX_START_VALIDITY_BLOCKS,
     NetworkId, PendingSlot, Terms, TermsHash, TermsProfile, WorkPaymentSettlement,
-    WorkPaymentTerms, work_payment_settlement,
+    WorkPaymentTerms, WorkPaymentTiming, work_payment_settlement,
 };
 
 use crate::model::work::{
@@ -250,6 +250,9 @@ pub struct ProviderChannelPolicy {
     pub invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
     pub payment_policy: JobPaymentPolicyV2,
+    /// Timing committed at payment open.
+    #[serde(with = "crate::model::paid_policy::timing")]
+    pub timing: WorkPaymentTiming,
     /// The payment edge's value, reserve, and close fees as the provider
     /// requires them to be funded.
     #[serde(with = "crate::model::paid_policy::edge_values")]
@@ -271,7 +274,12 @@ impl ProviderChannelPolicy {
         payment_edge: EdgeId,
         payment_terms: WorkPaymentTerms,
     ) -> Result<CloseDescriptor, WorkSetupError> {
-        let bond_edge = payment_terms.bond_edge;
+        if payment_terms.timing != self.timing {
+            return Err(PaidWorkError::Mismatch {
+                field: "payment timing",
+            }
+            .into());
+        }
         let channel = PaidChannel::new(
             self.network,
             payment_edge,
@@ -293,7 +301,6 @@ impl ProviderChannelPolicy {
         }
         Ok(CloseDescriptor {
             channel,
-            bond_edge,
             policy_salt: self.policy_salt,
             invocation_policy: self.invocation_policy.clone(),
             payment_policy: self.payment_policy,
@@ -327,6 +334,12 @@ impl ProviderChannelPolicy {
         payment_edge: EdgeId,
         payment_terms: WorkPaymentTerms,
     ) -> Result<WorkChannelDescriptor, WorkSetupError> {
+        if payment_terms.timing != self.timing {
+            return Err(PaidWorkError::Mismatch {
+                field: "payment timing",
+            }
+            .into());
+        }
         // The kernel supplies only an upper bound. This profile fixes the
         // span at that bound, so a smaller value is a different term from
         // the one the profile offers, not a tighter one.
@@ -359,8 +372,6 @@ impl ProviderChannelPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkChannelDescriptor {
     channel: PaidChannel,
-    bond_edge: EdgeId,
-    bond_terms_hash: TermsHash,
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
@@ -392,8 +403,6 @@ impl WorkChannelDescriptor {
     /// [`WorkSetupError::Undercollateralised`] when the bond does not
     /// exceed the capacity it insures.
     pub fn open(config: WorkChannelConfig) -> Result<Self, WorkSetupError> {
-        let bond_edge = config.payment_terms.bond_edge;
-        let bond_terms_hash = config.payment_terms.bond_terms_hash();
         let omission_bond = config.payment_terms.omission_bond;
         let channel = PaidChannel::new(
             config.network,
@@ -414,8 +423,6 @@ impl WorkChannelDescriptor {
 
         Ok(Self {
             channel,
-            bond_edge,
-            bond_terms_hash,
             policy_salt: config.policy_salt,
             invocation_policy: config.invocation_policy,
             payment_policy: config.payment_policy,
@@ -429,8 +436,8 @@ impl WorkChannelDescriptor {
     }
 
     /// Returns the bond edge insuring this channel.
-    pub const fn bond_edge(&self) -> EdgeId {
-        self.bond_edge
+    pub fn bond_edge(&self) -> Option<EdgeId> {
+        self.channel.payment_terms().bond().map(|(edge, _)| edge)
     }
 
     /// Returns the execution policy in force on this channel.
@@ -454,7 +461,6 @@ impl WorkChannelDescriptor {
     pub fn close_descriptor(&self) -> CloseDescriptor {
         CloseDescriptor {
             channel: self.channel.clone(),
-            bond_edge: self.bond_edge,
             policy_salt: self.policy_salt,
             invocation_policy: self.invocation_policy.clone(),
             payment_policy: self.payment_policy,
@@ -484,35 +490,42 @@ impl WorkChannelDescriptor {
     ) -> Result<ReadyChannel, WorkSetupError> {
         let terms = self.channel.payment_terms();
 
-        let bond = observed.bond.ok_or(WorkSetupError::NotLive {
-            object: "the bond edge",
-        })?;
         let payment = observed.payment.ok_or(WorkSetupError::NotLive {
             object: "the payment edge",
         })?;
-
-        // The terms body is what says who the parties are and what the
-        // bond covers, and the edge carries only a hash of it. Locally
-        // hashing the configured body is the only thing that makes the
-        // rest of these checks about this channel.
-        if bond.terms() != self.bond_terms_hash {
-            return Err(WorkSetupError::TermsMismatch {
+        if let Some((bond_edge, bond_terms)) = terms.bond() {
+            let bond = observed.bond.ok_or(WorkSetupError::NotLive {
                 object: "the bond edge",
-            });
+            })?;
+            if bond.terms() != Terms::work_stake_bond(bond_terms.clone()).hash() {
+                return Err(WorkSetupError::TermsMismatch {
+                    object: "the bond edge",
+                });
+            }
+            if bond.parties() != bond_terms.parties {
+                return Err(WorkSetupError::PartiesMismatch {
+                    object: "the bond edge",
+                });
+            }
+            match observed.lease {
+                LeaseSlots::Present(lease)
+                    if lease.payment_edge() == self.channel.payment_edge()
+                        && lease.bond_edge() == bond_edge => {}
+                found => {
+                    return Err(WorkSetupError::Lease {
+                        found: match found {
+                            LeaseSlots::Present(_) => LeaseState::AnotherChannel,
+                            LeaseSlots::Absent => LeaseState::Absent,
+                            LeaseSlots::Faulty(_) => LeaseState::Faulty,
+                        },
+                    });
+                }
+            }
         }
+
         if payment.terms() != self.channel.payment_terms_hash() {
             return Err(WorkSetupError::TermsMismatch {
                 object: "the payment edge",
-            });
-        }
-        // The kernel fixes both pairings at open, so a disagreement here
-        // is a hash collision or a wrongly assembled snapshot rather
-        // than a channel in an unexpected state. It is checked because a
-        // wrongly assembled snapshot is the reachable one: these two
-        // edges arrive as two `Option`s of the same type.
-        if bond.parties() != terms.bond_terms.parties {
-            return Err(WorkSetupError::PartiesMismatch {
-                object: "the bond edge",
             });
         }
         if payment.parties() != terms.parties() {
@@ -520,26 +533,6 @@ impl WorkChannelDescriptor {
                 object: "the payment edge",
             });
         }
-
-        match observed.lease {
-            LeaseSlots::Present(lease) if lease.payment_edge() == self.channel.payment_edge() => {}
-            LeaseSlots::Present(_) => {
-                return Err(WorkSetupError::Lease {
-                    found: LeaseState::AnotherChannel,
-                });
-            }
-            LeaseSlots::Absent => {
-                return Err(WorkSetupError::Lease {
-                    found: LeaseState::Absent,
-                });
-            }
-            LeaseSlots::Faulty(_) => {
-                return Err(WorkSetupError::Lease {
-                    found: LeaseState::Faulty,
-                });
-            }
-        }
-
         match observed.pending {
             PendingSlot::Absent => {}
             PendingSlot::Present(_) => {
@@ -601,7 +594,6 @@ impl WorkChannelDescriptor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseDescriptor {
     channel: PaidChannel,
-    bond_edge: EdgeId,
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
@@ -622,8 +614,8 @@ impl CloseDescriptor {
 
     /// Returns the bond edge the payment terms insure through.
     #[must_use]
-    pub const fn bond_edge(&self) -> EdgeId {
-        self.bond_edge
+    pub fn bond_edge(&self) -> Option<EdgeId> {
+        self.channel.payment_terms().bond().map(|(edge, _)| edge)
     }
 
     /// Returns the execution policy the armed endpoint accepted.
@@ -777,7 +769,6 @@ impl CloseDescriptor {
             return Err(WorkSetupError::Unsettleable);
         }
         Ok(Self {
-            bond_edge: channel.payment_terms().bond_edge,
             channel,
             policy_salt,
             invocation_policy,

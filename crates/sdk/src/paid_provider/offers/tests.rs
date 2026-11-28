@@ -34,6 +34,7 @@ fn options(root: &Path) -> ProvisionOptions {
             List::empty(CoinId::from_bytes([0; 32])),
         ),
         policy: ProviderChannelPolicy {
+            timing: hellas_channel::test_support::channel::TEST_TIMING,
             network: NetworkId::new("test-network").unwrap(),
             policy_salt: [9; 32],
             channel_policy: PaidChannelPolicyV1 {
@@ -238,7 +239,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
     let snapshot = |live| {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                bond_edge: state.bond_edge(),
+                bond_edge: Some(state.bond_edge()),
                 payment_edge: state.payment_edge(),
                 funding: funding.clone(),
             },

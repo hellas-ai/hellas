@@ -29,6 +29,7 @@ use crate::{
 // were the external-violation and work-stake-mutual closes; both are
 // deleted, and both bytes are ordinary rejections with no promise
 // attached.
+const VIOLATION_TAG: u8 = 6;
 const MUTUAL_TAG: u8 = 0;
 const TIMEOUT_TAG: u8 = 1;
 const FREEZE_TAG: u8 = 3;
@@ -41,6 +42,8 @@ const ADJUDICATED_TAG: u8 = 4;
 /// [`CloseKindSet`].
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum CloseKind {
+    /// Disposition of stake upon proof of a covered violation.
+    Violation,
     /// Cooperative close agreed by both parties.
     Mutual,
 
@@ -60,12 +63,19 @@ impl CloseKind {
     /// Every close kind. [`CloseKindSet`] members and the resource
     /// bounds that must hold for *every* close path enumerate this, so
     /// a kind that is absent here is a kind nothing checks.
-    pub const ALL: [Self; 4] = [Self::Mutual, Self::Timeout, Self::Freeze, Self::Adjudicated];
+    pub const ALL: [Self; 5] = [
+        Self::Mutual,
+        Self::Timeout,
+        Self::Freeze,
+        Self::Adjudicated,
+        Self::Violation,
+    ];
 
     /// Returns the canonical one-byte close witness tag.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
+            Self::Violation => VIOLATION_TAG,
             Self::Mutual => MUTUAL_TAG,
             Self::Timeout => TIMEOUT_TAG,
             Self::Freeze => FREEZE_TAG,
@@ -75,6 +85,7 @@ impl CloseKind {
 
     pub(crate) const fn proofs(self) -> u64 {
         match self {
+            Self::Violation => 4,
             Self::Timeout | Self::Adjudicated => 1,
             Self::Mutual | Self::Freeze => 2,
         }
@@ -105,7 +116,9 @@ impl CloseKindSet {
     /// Work-stake bond: `Timeout` alone. There is no cooperative exit,
     /// so the provider cannot co-sign its way out from under a lease,
     /// and no terminal bond proof exists to admit anything else.
-    pub(crate) const WORK_STAKE_BOND: Self = Self::empty().with(CloseKind::Timeout);
+    pub(crate) const WORK_STAKE_BOND: Self = Self::empty()
+        .with(CloseKind::Timeout)
+        .with(CloseKind::Violation);
 
     /// Work payment: cooperative `Freeze` or contested `Adjudicated`.
     /// Deliberately no `Timeout` — see the decoder below.
@@ -262,6 +275,13 @@ impl Decode for PaymentContestCommitment {
 )]
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub enum Proof {
+    /// Slash a leased provider bond under the channel's committed terms.
+    Violation {
+        /// Payment terms revealed against the lease.
+        payment_terms: crate::WorkPaymentTerms,
+        /// Signed records supporting a single active proof kind.
+        evidence: crate::WorkViolation,
+    },
     /// Cooperative close authorized by both edge parties. The authorized
     /// payload is `Tx::payload_hash(edge_id, Mutual, edge.terms(),
     /// payouts)`; the terms commitment is read from the edge itself, so
@@ -381,7 +401,7 @@ impl Proof {
         match self {
             Self::Freeze { maker, taker, .. } => Some(freeze_owner_signed(maker, taker, pending)),
             Self::Adjudicated { .. } => pending.map(PendingPaymentClose::owner_signed),
-            Self::Mutual { .. } | Self::Timeout { .. } => None,
+            Self::Mutual { .. } | Self::Timeout { .. } | Self::Violation { .. } => None,
         }
     }
 
@@ -389,6 +409,7 @@ impl Proof {
     #[must_use]
     pub const fn kind(&self) -> CloseKind {
         match self {
+            Self::Violation { .. } => CloseKind::Violation,
             Self::Mutual { .. } => CloseKind::Mutual,
             Self::Timeout { .. } => CloseKind::Timeout,
             Self::Freeze { .. } => CloseKind::Freeze,
@@ -406,6 +427,11 @@ impl Proof {
 /// Body bytes of the widest [`Proof`] variant.
 const MAX_PROOF_BODY: usize = {
     let mut max = 2 * PartyAuth::MAX_ENCODED_SIZE;
+    let violation =
+        crate::WorkPaymentTerms::MAX_ENCODED_SIZE + crate::WorkViolation::MAX_ENCODED_SIZE;
+    if violation > max {
+        max = violation;
+    }
     if Terms::MAX_ENCODED_SIZE + <Option<PartyAuth>>::MAX_ENCODED_SIZE > max {
         max = Terms::MAX_ENCODED_SIZE + <Option<PartyAuth>>::MAX_ENCODED_SIZE;
     }
@@ -427,6 +453,10 @@ impl Encode for Proof {
         ENVELOPE_SIZE
             + u8::MAX_ENCODED_SIZE
             + match self {
+                Self::Violation {
+                    payment_terms,
+                    evidence,
+                } => payment_terms.encoded_size() + evidence.encoded_size(),
                 Self::Mutual { maker, taker } => maker.encoded_size() + taker.encoded_size(),
                 Self::Timeout { terms, owner } => terms.encoded_size() + owner.encoded_size(),
                 Self::Freeze { maker, taker, .. } => {
@@ -439,6 +469,14 @@ impl Encode for Proof {
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::PROOF);
         match self {
+            Self::Violation {
+                payment_terms,
+                evidence,
+            } => {
+                VIOLATION_TAG.encode_to(writer);
+                payment_terms.encode_to(writer);
+                evidence.encode_to(writer);
+            }
             Self::Mutual { maker, taker } => {
                 MUTUAL_TAG.encode_to(writer);
                 maker.encode_to(writer);
@@ -476,6 +514,17 @@ impl Decode for Proof {
         let mut consumed = decode_envelope(buf, tag::PROOF)?;
         let variant = decode_field::<u8>(buf, &mut consumed)?;
         match variant {
+            VIOLATION_TAG => {
+                let payment_terms = decode_field(buf, &mut consumed)?;
+                let evidence = decode_field(buf, &mut consumed)?;
+                Ok((
+                    Self::Violation {
+                        payment_terms,
+                        evidence,
+                    },
+                    consumed,
+                ))
+            }
             MUTUAL_TAG => {
                 let maker = decode_field(buf, &mut consumed)?;
                 let taker = decode_field(buf, &mut consumed)?;
@@ -574,15 +623,21 @@ mod tests {
     fn close_kind_tags_are_the_assigned_numbers() {
         assert_eq!(
             CloseKind::ALL.map(CloseKind::tag),
-            [MUTUAL_TAG, TIMEOUT_TAG, FREEZE_TAG, ADJUDICATED_TAG],
+            [
+                MUTUAL_TAG,
+                TIMEOUT_TAG,
+                FREEZE_TAG,
+                ADJUDICATED_TAG,
+                VIOLATION_TAG
+            ],
         );
-        assert_eq!(CloseKind::ALL.map(CloseKind::tag), [0, 1, 3, 4]);
+        assert_eq!(CloseKind::ALL.map(CloseKind::tag), [0, 1, 3, 4, 6]);
     }
 
     #[test]
     fn permitted_sets_are_the_assigned_bit_patterns() {
         assert_eq!(CloseKindSet::BASIC.0, 0b000_011);
-        assert_eq!(CloseKindSet::WORK_STAKE_BOND.0, 0b000_010);
+        assert_eq!(CloseKindSet::WORK_STAKE_BOND.0, 0b100_0010);
         assert_eq!(CloseKindSet::WORK_PAYMENT.0, 0b011_000);
         // The empty pattern belongs to no shape, so the decoder refuses
         // it like any other unassigned byte.

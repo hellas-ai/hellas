@@ -361,6 +361,7 @@ fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig 
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
     hellas_channel::model::paid_policy::PaidPolicy {
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         channel_policy: PaidChannelPolicyV1 {
             compute_credit_limit: 40,
             delivery_credit_limit: 40,
@@ -1377,14 +1378,13 @@ async fn paid_finish(case: PaidScenario) {
         quote,
         mut session,
     } = case;
-    let bond = session.descriptor().bond_edge();
-    let bond_timeout = session
+    let bond = session.descriptor().bond_edge().expect("bonded channel");
+    let filing_cutoff = session
         .descriptor()
         .channel()
         .payment_terms()
-        .bond_terms
-        .timeout
-        .get();
+        .filing_cutoff()
+        .expect("bonded channel has a filing cutoff");
     assert_eq!(
         session.descriptor().invocation_policy(),
         &quote.policy.invocation_policy
@@ -1407,7 +1407,13 @@ async fn paid_finish(case: PaidScenario) {
             if session.with_state(|state| state.cursor().0).await.unwrap() >= resumed_height {
                 break;
             }
-            tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+            tokio::time::sleep(
+                hellas_channel::work::ObservationTiming::new(
+                    hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+                )
+                .setup_poll,
+            )
+            .await;
         }
     })
     .await
@@ -1503,7 +1509,10 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    assert_eq!(recovered.descriptor().bond_edge(), bond);
+    assert_eq!(
+        recovered.descriptor().bond_edge().expect("bonded channel"),
+        bond
+    );
     assert_eq!(approvals.0.lock().unwrap().len(), 1);
     // The heartbeat keeps sealing while the session reopens, so the head
     // may have moved past `offline_tip`.
@@ -1710,7 +1719,7 @@ async fn paid_finish(case: PaidScenario) {
         "retry creates no second proposal"
     );
     eprintln!("H4 paid job complete; settling");
-    let bond_edge = session.descriptor().bond_edge();
+    let bond_edge = session.descriptor().bond_edge().expect("bonded channel");
     session.shutdown().await;
     drop(session);
     let settled_provider_payout = sealing_while(
@@ -1763,12 +1772,17 @@ async fn paid_finish(case: PaidScenario) {
         "the client got back its funding less exactly the price",
     );
 
-    eprintln!("H4 settlement complete; awaiting early stake reclaim");
+    devnet.seal_through(filing_cutoff - 1).await;
+    assert_eq!(
+        holdings(&devnet, PROVIDER_OWNER.key()).await,
+        earnings,
+        "the settled payment leaves provider stake available for evidence"
+    );
     wait_for_holdings(&mut devnet, PROVIDER_OWNER.key(), |held| held.len() == 2).await;
     let held = holdings(&devnet, PROVIDER_OWNER.key()).await;
     assert!(
-        devnet.height() < bond_timeout,
-        "payment closure releases stake before the horizon"
+        devnet.height() >= filing_cutoff,
+        "stake recovery is finalized at or after the filing cutoff"
     );
     assert_eq!(
         held.len(),
@@ -1809,7 +1823,7 @@ async fn paid_finish(case: PaidScenario) {
     .await
     .unwrap();
     Box::pin(check_client_funding(&devnet, &approvals, 2)).await;
-    let second_bond = second.descriptor().bond_edge();
+    let second_bond = second.descriptor().bond_edge().expect("bonded channel");
     assert_ne!(second_bond, bond);
     second.shutdown().await;
     drop(second);
@@ -1888,7 +1902,7 @@ async fn provider_close_offline(
     devnet.seal().await;
     let source = WorkBlocks::new(local);
     let query = WorkChannelQuery {
-        bond_edge: channel.payment_terms().bond_edge,
+        bond_edge: channel.payment_terms().bond().map(|(edge, _)| edge),
         payment_edge: Some(channel.payment_edge()),
         funding: Default::default(),
     };

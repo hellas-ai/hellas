@@ -12,6 +12,14 @@ use {
 
 fn paid() -> PaidPolicy {
     PaidPolicy {
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 4,
+            delivery_blocks: 2,
+            oracle_grace_blocks: 6,
+            evidence_blocks: 1,
+            response_window_ms: 600_000,
+        },
         channel_policy: PaidChannelPolicyV1 {
             compute_credit_limit: 40,
             delivery_credit_limit: 40,

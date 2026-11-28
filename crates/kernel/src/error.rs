@@ -229,6 +229,8 @@ pub enum InvalidOpenReason {
     /// itself or none. A delegate may keep its earnings spendable by
     /// itself, but may never hand them to another key.
     PayoutDelegateNotSigner,
+    /// Only a stake owner can authorize a slash payout to another principal or delegate.
+    SlashRouteRequiresOwner,
     /// A basic open carries a signer-authorized party. A basic edge
     /// pays its committed timeout outputs with no signature at all, so a
     /// delegate that could open one could park its owner's coins until a
@@ -272,6 +274,8 @@ pub enum InvalidOpenReason {
     /// Work-payment terms commit a zero or over-long start validity
     /// window.
     WorkStartValidityOutOfRange,
+    /// A job cannot finish before the horizon or the response window is outside consensus bounds.
+    WorkTimingOutOfRange,
     /// A work-payment open locks a reserve that does not cover both of
     /// its close routes, so one of its two exits could never be taken.
     WorkPaymentReserveTooSmall,
@@ -422,6 +426,8 @@ pub enum InvalidCloseReason {
 /// structural checks.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidProofReason {
+    /// The lease, filing height, authorized job or signed results do not establish a violation.
+    InvalidViolation,
     /// The proof's terms commitment does not match the edge's `TermsHash`.
     TermsMismatch,
     /// A signature on the close payload was rejected.

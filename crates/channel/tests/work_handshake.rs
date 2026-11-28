@@ -126,6 +126,7 @@ fn work_policy() -> InvocationPolicy {
 /// What this provider will countersign a payment over.
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         payment_policy: payment_policy(),
         network: network(),
         policy_salt: SALT,
@@ -935,8 +936,10 @@ fn revision_two_signed_by(
         Err(error) => panic!("the fixture bond proposes: {error}"),
     };
     let payment = WorkPaymentTerms {
-        bond_edge: bundle.bond_edge(),
-        bond_terms: terms,
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: bundle.bond_edge(),
+            bond_terms: terms,
+        },
         ..payment_terms(bundle.bond_edge())
     };
     let payment_hash = Tx::open_hash(

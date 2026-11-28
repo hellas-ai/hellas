@@ -10,10 +10,9 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context as StorageContext;
 use hellas_kernel::InvalidProofReason;
 use hellas_kernel::{
-    ApplyError, BOND_LEASE_CHUNKS, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext,
-    EdgeId, Event, EventKind, LeaseSlots, Move as KernelMove, Proof as KernelProof,
-    RegistryChunkId, RegistryDiff, Reshape, State, TermsProfile, Tx as KernelTx, bond_lease_slots,
-    parse_bond_lease, pending_payment_close_slot,
+    ApplyError, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext, EdgeId, Event,
+    EventKind, Move as KernelMove, Proof as KernelProof, RegistryChunkId, RegistryDiff, Reshape,
+    State, TermsProfile, Tx as KernelTx, bond_lease_slots, pending_payment_close_slot,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -313,9 +312,11 @@ where
             // reported as absence, which would let a live bond look
             // missing, and an undeclared write cannot be replayed at
             // all.
-            if let TermsProfile::WorkPayment(payment) = terms.profile() {
-                load_edge_slot(batches, &mut working, payment.bond_edge).await?;
-                for slot in bond_lease_slots(context.network(), payment.bond_edge) {
+            if let TermsProfile::WorkPayment(payment) = terms.profile()
+                && let Some((bond_edge, _)) = payment.bond()
+            {
+                load_edge_slot(batches, &mut working, bond_edge).await?;
+                for slot in bond_lease_slots(context.network(), bond_edge) {
                     load_registry_chunk_slot(batches, &mut working, slot).await?;
                 }
             }
@@ -341,26 +342,11 @@ where
                 )
                 .await?;
             }
-            // A tag-4 bond's timeout is decided by its lease: unleased
-            // it may be taken at once, leased it waits for the horizon
-            // and deletes the record. Both slots are declared whichever
-            // way that goes, for the same reason the freeze route
-            // declares a slot it may find empty — the absence is the
-            // answer, so it has to be read rather than assumed.
-            if let KernelProof::Timeout { terms, .. } = proof
-                && matches!(terms.profile(), TermsProfile::WorkStakeBond(_))
+            if matches!(proof, KernelProof::Violation { .. })
+                || matches!(proof, KernelProof::Timeout { terms, .. } if matches!(terms.profile(), TermsProfile::WorkStakeBond(_)))
             {
-                let slots = bond_lease_slots(context.network(), *input);
-                for slot in slots {
+                for slot in bond_lease_slots(context.network(), *input) {
                     load_registry_chunk_slot(batches, &mut working, slot).await?;
-                }
-                // A present lease is decided by whether the payment edge
-                // it names still exists, so that edge is declared too.
-                // Its id is only knowable from the lease itself; a lease
-                // that does not parse names no edge, and the kernel
-                // refuses it on its own read.
-                if let Some(payment_edge) = leased_payment_edge(&working, input, slots) {
-                    load_edge_slot(batches, &mut working, payment_edge).await?;
                 }
             }
         }
@@ -395,18 +381,6 @@ where
         }
     }
     Ok(working)
-}
-
-/// The payment edge a bond's loaded lease names, if the lease is whole.
-fn leased_payment_edge(
-    working: &BlockWorkingSet,
-    bond: &EdgeId,
-    slots: [RegistryChunkId; BOND_LEASE_CHUNKS as usize],
-) -> Option<EdgeId> {
-    match parse_bond_lease(slots.map(|slot| working.registry_chunk(slot)), *bond) {
-        LeaseSlots::Present(lease) => Some(lease.payment_edge()),
-        LeaseSlots::Absent | LeaseSlots::Faulty(_) => None,
-    }
 }
 
 // `State::apply` uses the same MissingCoin/MissingEdge variants during its
@@ -645,10 +619,17 @@ fn check_open(context: KernelContext, tx: &KernelTx) -> Result<(), ExecutionErro
     // The cap applies to EVERY open, not just bonds: a `u64::MAX`
     // timeout on a basic edge is exactly as permanent as one on a
     // stake bond, and locks its funding just as long.
-    let blocks = terms
-        .timeout()
-        .get()
-        .saturating_sub(context.block_height().get());
+    let horizon =
+        match terms.profile() {
+            TermsProfile::WorkPayment(payment) if payment.bond().is_some() => payment
+                .filing_cutoff()
+                .ok_or(ExecutionError::EdgeLifetimeExceeded {
+                    blocks: u64::MAX,
+                    max: MAX_EDGE_LIFETIME_BLOCKS,
+                })?,
+            _ => terms.timeout().get(),
+        };
+    let blocks = horizon.saturating_sub(context.block_height().get());
     if blocks > MAX_EDGE_LIFETIME_BLOCKS {
         return Err(ExecutionError::EdgeLifetimeExceeded {
             blocks,

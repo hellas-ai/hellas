@@ -303,7 +303,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .unwrap();
-    let bond = session.descriptor().bond_edge();
+    let bond = session.descriptor().bond_edge().expect("bonded channel");
     // The setup journal stops at the height that completed the handshake;
     // the channel journal continues to observe. Seal well past that setup
     // floor so the two retained cursors separate before the restart.
@@ -368,7 +368,10 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .expect("startup selects a source that serves the retained journal");
-    assert_eq!(session.descriptor().bond_edge(), bond);
+    assert_eq!(
+        session.descriptor().bond_edge().expect("bonded channel"),
+        bond
+    );
     session.shutdown().await;
     drop(session);
 
@@ -515,7 +518,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     foreign.shutdown().await;
     assert!(FinalizedBlockView::decode(&latest).is_ok());
     let query = hellas_chain::work_view::WorkChannelQuery {
-        bond_edge: hellas_kernel::EdgeId::from_bytes([0; 32]),
+        bond_edge: Some(hellas_kernel::EdgeId::from_bytes([0; 32])),
         payment_edge: None,
         funding: Default::default(),
     };
@@ -645,7 +648,13 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     let height = case.devnet.height();
     tokio::time::timeout(HANG_GUARD, async {
         while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+            tokio::time::sleep(
+                hellas_channel::work::ObservationTiming::new(
+                    hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+                )
+                .setup_poll,
+            )
+            .await;
         }
     })
     .await

@@ -196,7 +196,7 @@ pub fn open_projection(
     terms: &Terms,
 ) -> Result<OpenProjection, InvalidOpenReason> {
     let debits = open_debits(height, fees, funding.len(), funding.total(), terms)?;
-    check_work_profile_open(&debits.edge, funding.shape(), terms)?;
+    check_work_profile_open(height, &debits.edge, funding.shape(), terms)?;
     Ok(OpenProjection {
         edge: Tx::edge_id_of(&funding.funding(), terms),
         open_fee: debits.open_fee,
@@ -266,8 +266,10 @@ pub(super) fn open_debits(
 pub(super) fn open_cost(coins: usize, terms: &Terms) -> Cost {
     let inputs = units(coins);
     match terms.profile() {
-        TermsProfile::WorkPayment(_) => Cost::new(1, inputs.saturating_add(4), OPEN_WITNESSES),
-        TermsProfile::WorkStakeBond(_) | TermsProfile::Basic => {
+        TermsProfile::WorkPayment(payment) if payment.bond().is_some() => {
+            Cost::new(1, inputs.saturating_add(4), OPEN_WITNESSES)
+        }
+        TermsProfile::WorkPayment(_) | TermsProfile::WorkStakeBond(_) | TermsProfile::Basic => {
             Cost::new(1, inputs.saturating_add(1), OPEN_WITNESSES)
         }
     }
@@ -286,15 +288,11 @@ const OPEN_WITNESSES: u64 = 2;
 pub(super) fn open_reserve_cost(terms: &Terms) -> Cost {
     match terms.profile() {
         TermsProfile::WorkPayment(_) => crate::work::work_payment_reserve_cost(),
-        // A tag-4 bond's only exit is its timeout, which reads both
-        // lease chunks on top of the maximum payout fanout. The proof
-        // axis is still charged at the dearest kind so a bond that
-        // later admits a two-signature exit cannot be stranded by a
-        // reserve fixed here.
+        // Recovery can pay four outputs. Equivocation can verify four signatures.
         TermsProfile::WorkStakeBond(_) => Cost::new(
             1,
             units(MAX_EDGE_OUTPUTS).saturating_add(super::WORK_BOND_TIMEOUT_EXTRA_SLOTS),
-            CloseKind::Mutual.proofs(),
+            CloseKind::Violation.proofs(),
         ),
         // The close kind with the most proof units, at the maximum
         // payout fanout.
@@ -410,6 +408,7 @@ impl FundingShape {
 /// The rules of a work open that are not here read the authorization
 /// witnesses, which an open being constructed does not have yet.
 pub(super) fn check_work_profile_open(
+    height: BlockHeight,
     edge: &Edge,
     funding: FundingShape,
     terms: &Terms,
@@ -437,7 +436,7 @@ pub(super) fn check_work_profile_open(
             }
         }
         TermsProfile::WorkPayment(payment) => {
-            check_work_payment_terms(payment)?;
+            check_work_payment_terms(height, payment)?;
             if funding.taker {
                 return Err(InvalidOpenReason::WorkPaymentTakerFunded);
             }
@@ -479,15 +478,28 @@ fn check_work_bond_policy(bond: &WorkStakeBondTerms) -> Result<(), InvalidOpenRe
     }
 }
 
-/// A payment edge is only as good as the bond behind it: it embeds that
-/// bond's complete terms, and those terms must describe the same two
-/// parties in mirrored roles over the same horizon.
-fn check_work_payment_terms(payment: &WorkPaymentTerms) -> Result<(), InvalidOpenReason> {
-    // The mirrored roles and the shared horizon are derivations, not
-    // checks: `parties()` reverses the bond's and `admission_horizon()`
-    // is the bond's timeout, so there is no second spelling to disagree
-    // with. What remains is the bond's own policy and this body's.
-    check_work_bond_policy(&payment.bond_terms)?;
+/// Validates the committed timing and the policy of any referenced bond.
+fn check_work_payment_terms(
+    height: BlockHeight,
+    payment: &WorkPaymentTerms,
+) -> Result<(), InvalidOpenReason> {
+    let timing = payment.timing;
+    if !(crate::WorkPaymentTiming::MIN_WINDOW_MS..=crate::WorkPaymentTiming::MAX_WINDOW_MS)
+        .contains(&timing.response_window_ms)
+        || timing
+            .deadlines(height, payment.admission_horizon())
+            .is_none()
+    {
+        return Err(InvalidOpenReason::WorkTimingOutOfRange);
+    }
+    if let Some((_, terms)) = payment.bond() {
+        check_work_bond_policy(terms)?;
+        if timing.evidence_blocks == 0 || payment.filing_cutoff().is_none() {
+            return Err(InvalidOpenReason::WorkTimingOutOfRange);
+        }
+    } else if timing.evidence_blocks != 0 {
+        return Err(InvalidOpenReason::WorkTimingOutOfRange);
+    }
     if payment.start_validity_blocks == 0
         || payment.start_validity_blocks > crate::consts::MAX_START_VALIDITY_BLOCKS
     {

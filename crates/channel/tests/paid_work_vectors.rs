@@ -96,11 +96,28 @@ fn payment_terms() -> WorkPaymentTerms {
             ],
             1,
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider().party_key(), 900),
+        },
         max_job_price: 500,
     };
     WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([0xb0; 32]),
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: EdgeId::from_bytes([0xb0; 32]),
+            bond_terms: bond,
+        },
         private_policy_commitment: private_policy_commitment(network(), &SALT, &channel_policy()),
         start_validity_blocks: 16,
         omission_bond: 100,
@@ -405,11 +422,11 @@ fn golden_digests_bind_the_encoded_network() {
     let channel = channel();
     assert_eq!(
         hex(channel.id().as_bytes()),
-        "86157817fa869a20ded85bdd6a777c63c5f8bf2d53a3cc42cdef9fc70d81538f"
+        "a350195633752196c9640cb80335c681fb4eeb97d302b0cd1e98db2628ec87cf"
     );
     assert_eq!(
         hex(&work_id(&channel, &authorization()).into_bytes()),
-        "be13110974507565fe90ca27964a5b871e401cbfeedc6d38d60c5fcb8c5c7bcb"
+        "065326e4a8a7b64a6771eb846a405b093c2ca1d108cedd5e37ff2fd443dd9b41"
     );
 
     let other = channel_on(
@@ -420,17 +437,18 @@ fn golden_digests_bind_the_encoded_network() {
     // Rebuilt by hand rather than by the module that is being pinned:
     // the domain, the one-byte length prefix, and the four commitments,
     // hashed through the crate's other entry point.
-    let mut preimage = b"hellas.work.channel.v2".to_vec();
+    let mut preimage = b"hellas.work.channel.v3".to_vec();
     preimage.push(OTHER_NETWORK.len() as u8);
     preimage.extend_from_slice(OTHER_NETWORK.as_bytes());
     preimage.extend_from_slice(other.payment_edge().as_bytes());
     preimage.extend_from_slice(other.payment_terms_hash().as_bytes());
-    preimage.extend_from_slice(other.payment_terms().bond_edge.as_bytes());
-    preimage.extend_from_slice(other.payment_terms().bond_terms_hash().as_bytes());
+    preimage.push(1);
+    preimage.extend_from_slice(other.payment_terms().bond().unwrap().0.as_bytes());
+    preimage.extend_from_slice(other.payment_terms().bond().unwrap().1.hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), other.id());
     assert_eq!(
         hex(other.id().as_bytes()),
-        "d2d98e0c45eba5c459c391eaa1f1b6a73673bde9c4d554e1a0d7932f52f90d07"
+        "b12a5e217728ae41d03e97cc0baa9c71f328f765da4ca64d5821fba6c6a899a9"
     );
 }
 
@@ -1321,15 +1339,16 @@ fn payment_binding_digest_binds_every_field() {
 fn digest_preimages_are_reproducible_by_hand() {
     let channel = channel();
 
-    let mut preimage = b"hellas.work.channel.v2".to_vec();
+    let mut preimage = b"hellas.work.channel.v3".to_vec();
     preimage.push(NETWORK.len() as u8);
     preimage.extend_from_slice(NETWORK.as_bytes());
     preimage.extend_from_slice(channel.payment_edge().as_bytes());
     preimage.extend_from_slice(channel.payment_terms_hash().as_bytes());
-    preimage.extend_from_slice(payment_terms().bond_edge.as_bytes());
-    preimage.extend_from_slice(payment_terms().bond_terms_hash().as_bytes());
+    preimage.push(1);
+    preimage.extend_from_slice(payment_terms().bond().unwrap().0.as_bytes());
+    preimage.extend_from_slice(payment_terms().bond().unwrap().1.hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), channel.id());
-    assert_eq!(preimage.len(), 22 + 1 + NETWORK.len() + 128);
+    assert_eq!(preimage.len(), 22 + 1 + NETWORK.len() + 1 + 128);
 
     let result = job_result(work_id(&channel, &authorization()));
     let mut preimage = b"hellas.work.paid-job-result.v1".to_vec();
@@ -1348,7 +1367,7 @@ fn digest_preimages_are_reproducible_by_hand() {
     assert_eq!(preimage.len(), 30 + 1 + NETWORK.len() + 32 + 139);
     assert_eq!(
         hex(&Digest::hash(&preimage).into_bytes()),
-        "6ee08069d098e087e48b68f2a0542e85b5b5890480953c770858b99d8d26a205"
+        "4bd0f5002386a6b3b481fae2a6a38080ab98bb4217a9da2137e488a10dac5e0d"
     );
 
     // The payment binding, whose three fields are all 32 bytes: a round
@@ -1374,7 +1393,7 @@ fn digest_preimages_are_reproducible_by_hand() {
     );
     assert_eq!(
         hex(&payment_binding_digest(&channel, &binding).into_bytes()),
-        "332b5181af138a1b6f068ee6353a177e6d51f64e9fc17826bd84ec855e3e3c6c"
+        "4168df664c9b7944c089d4b37a59edaf2f8e91fb618eabbbdf98d28a2d88de3f"
     );
 }
 

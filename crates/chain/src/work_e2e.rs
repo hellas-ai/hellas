@@ -64,7 +64,7 @@ const OMISSION_BOND: u64 = 51;
 const PRICE: u64 = 10;
 /// The bond's timeout, and so the channel's admission horizon. Past a
 /// whole response window: the devnet stamps at least a second per block.
-const HORIZON: u64 = 400;
+const HORIZON: u64 = 24;
 const SALT: [u8; 32] = [0x5a; 32];
 const CREDIT_LIMIT: u64 = 40;
 /// Which node the provider reads and submits at.
@@ -228,6 +228,7 @@ fn expected_values() -> EdgeValues {
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
         payment_policy: payment_policy(),
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         network: TEST_NETWORK,
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -368,7 +369,7 @@ impl WorkDevnet {
     ) -> crate::work_view::WorkChannelSnapshot {
         self.light_client(node)
             .work_channel_snapshot(WorkChannelQuery {
-                bond_edge: bond_edge(allocations),
+                bond_edge: Some(bond_edge(allocations)),
                 payment_edge: Some(payment_edge(allocations)),
                 funding: BTreeSet::new(),
             })
@@ -477,7 +478,7 @@ async fn setup_read(
 ) -> FinalizedSetup {
     source
         .work_channel_snapshot(WorkChannelQuery {
-            bond_edge: query.bond_edge,
+            bond_edge: Some(query.bond_edge),
             payment_edge: query.payment_edge,
             funding: query.funding.clone(),
         })
@@ -528,9 +529,9 @@ fn prepared_input() -> hellas_rpc::protocol::invocation::PreparedInvocation {
 
 const fn deadlines() -> JobDeadlines {
     JobDeadlines {
-        acceptance: 30,
-        terminal: 40,
-        payment: 50,
+        acceptance: 8,
+        terminal: 16,
+        payment: 22,
     }
 }
 
@@ -899,19 +900,25 @@ async fn settle_on_the_clock(devnet: &mut WorkDevnet, service: &WorkService) -> 
     block
 }
 
-/// Lets the production clock return the bond after finalized payment closure.
+/// Lets the production clock return the bond once evidence filing ends.
 async fn return_the_stake(devnet: &mut WorkDevnet, service: &WorkService) -> CoinId {
     let allocations = devnet.allocations.clone();
-    assert!(
-        devnet.height() < HORIZON,
-        "stake is reclaimed before the bond horizon"
+    let cutoff = payment_terms(&allocations)
+        .filing_cutoff()
+        .expect("bond filing cutoff");
+    assert!(devnet.height() < cutoff);
+    assert_eq!(
+        provider_clock(devnet, service).await.bond_timeout,
+        None,
+        "payment closure preserves the evidence filing window"
     );
+    devnet.seal_through(cutoff).await;
     assert!(
         matches!(
             provider_clock(devnet, service).await.bond_timeout,
             Some(crate::SubmitTxOutcome::Enqueued | crate::SubmitTxOutcome::Duplicate)
         ),
-        "the production clock submits the closed payment's bond timeout"
+        "the production clock submits stake recovery at the cutoff"
     );
     let block = devnet.seal().await;
     assert!(
@@ -1044,9 +1051,8 @@ fn one_paid_job_earns_the_price_and_returns_the_stake_separately() {
             assert_eq!(advance.close, CloseProgress::Settled);
             assert_eq!(adjudication(&advance), None, "the payment edge is gone");
             assert_eq!(
-                advance.bond_timeout,
-                Some(crate::SubmitTxOutcome::Enqueued),
-                "a finalized payment close releases its bond before the horizon"
+                advance.bond_timeout, None,
+                "the bond remains available for evidence after payment settles"
             );
 
             // ── The money ─────────────────────────────────────────────────

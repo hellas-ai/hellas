@@ -121,7 +121,7 @@ const TAG_BOND_LEASE: u8 = 31;
 /// `Freeze | Adjudicated`: close-kind tags 3 and 4.
 const WORK_PAYMENT_CLOSES: u8 = 0b0001_1000;
 /// `Timeout` alone: close-kind tag 1.
-const WORK_STAKE_CLOSES: u8 = 0b0000_0010;
+const WORK_STAKE_CLOSES: u8 = 0b0100_0010;
 
 struct EdgeBytes {
     value: u64,
@@ -194,12 +194,13 @@ fn payment_object() -> Edge {
 fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
     let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE];
     // body version
-    value.push(2);
+    value.push(3);
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(payment_terms_hash(payment_terms()).as_bytes());
     value.extend_from_slice(&payment_terms().private_policy_commitment);
     value.extend_from_slice(&HORIZON.to_be_bytes());
+    value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
 
     let slots = [0, 1].map(|index| {
         RegistryChunk::split(

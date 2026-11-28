@@ -160,18 +160,38 @@ mod tests {
     use super::*;
     fn payment_terms() -> kernel::Terms {
         kernel::Terms::work_payment(kernel::WorkPaymentTerms {
-            bond_edge: kernel::EdgeId::from_bytes([3; 32]),
-            bond_terms: kernel::WorkStakeBondTerms {
-                parties: kernel::Parties::new(
-                    kernel::PartyKeys::sole(kernel::Key::from_bytes([1; kernel::Key::LENGTH])),
-                    kernel::PartyKeys::sole(kernel::Key::from_bytes([2; kernel::Key::LENGTH])),
-                ),
-                timeout: kernel::BlockHeight::new(100),
-                timeout_outputs: kernel::List::take(
-                    [kernel::Payout::default(); kernel::MAX_EDGE_OUTPUTS],
-                    0,
-                ),
-                max_job_price: u64::MAX,
+            timing: hellas_kernel::WorkPaymentTiming {
+                admission_blocks: 1,
+                dispatch_blocks: 1,
+                delivery_blocks: 1,
+                oracle_grace_blocks: 1,
+                evidence_blocks: 1,
+                response_window_ms: 120_000,
+            },
+            stake: hellas_kernel::WorkPaymentStake::Bonded {
+                bond_edge: kernel::EdgeId::from_bytes([3; 32]),
+                bond_terms: kernel::WorkStakeBondTerms {
+                    parties: kernel::Parties::new(
+                        kernel::PartyKeys::sole(kernel::Key::from_bytes([1; kernel::Key::LENGTH])),
+                        kernel::PartyKeys::sole(kernel::Key::from_bytes([2; kernel::Key::LENGTH])),
+                    ),
+                    timeout: kernel::BlockHeight::new(100),
+                    timeout_outputs: kernel::List::take(
+                        [kernel::Payout::default(); kernel::MAX_EDGE_OUTPUTS],
+                        0,
+                    ),
+                    slash_route: hellas_kernel::WorkSlashRoute {
+                        client_award: hellas_kernel::Payout::new(
+                            hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                            0,
+                        ),
+                        remainder: hellas_kernel::Payout::new(
+                            hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                            0,
+                        ),
+                    },
+                    max_job_price: u64::MAX,
+                },
             },
             private_policy_commitment: [4; 32],
             start_validity_blocks: 8,
@@ -366,10 +386,11 @@ pub fn check_detail(
                         };
                         hex::encode(kernel::Tx::edge_id_of(funding, terms).as_bytes())
                             == *payment_id
-                            && hex::encode(payment.bond_edge.as_bytes()) == edge_id
-                            && encode_kernel(&kernel::Terms::work_stake_bond(
-                                payment.bond_terms.clone(),
-                            )) == opening.canonical_terms
+                            && payment.bond().is_some_and(|(edge, terms)| {
+                                hex::encode(edge.as_bytes()) == edge_id
+                                    && encode_kernel(&kernel::Terms::work_stake_bond(terms.clone()))
+                                        == opening.canonical_terms
+                            })
                     })
             })
         {
@@ -442,53 +463,64 @@ pub fn check_work_channel(
 ) -> Result<(), ProjectionError> {
     let height = required(&envelope.snapshot)?.height;
     let payment_detail = required(&detail.payment)?;
-    let bond_detail = required(&detail.bond)?;
     check_detail(payment_detail, envelope, blocks)?;
-    check_detail(bond_detail, envelope, blocks)?;
     let payment_summary = required(&payment_detail.summary)?;
-    let bond_summary = required(&bond_detail.summary)?;
     let payment_opening = required(&payment_detail.opening)?;
-    let bond_opening = required(&bond_detail.opening)?;
     let pending_slot = required(&detail.pending_slot)?;
     let payment_id = edge_id(&payment_summary.edge_id)?;
-    let bond_id = edge_id(&bond_summary.edge_id)?;
     let terms: kernel::Terms = decode_canonical(&payment_opening.canonical_terms)?;
     let TermsProfile::WorkPayment(payment) = terms.profile() else {
         return Err(ProjectionError::Binding);
     };
-    if payment.bond_edge != bond_id
-        || bond_summary.payment_edge_id.as_deref() != Some(payment_summary.edge_id.as_str())
-        || encode_kernel(&kernel::Terms::work_stake_bond(payment.bond_terms.clone()))
-            != bond_opening.canonical_terms
-        || detail.admission != admission_at(height, &terms)
-    {
+    if detail.admission != admission_at(height, &terms) {
         return Err(ProjectionError::Binding);
     }
-    if detail.bond_state
-        != if bond_summary.lifecycle == "open" {
-            "live"
-        } else {
-            "consumed"
-        }
-    {
-        return Err(ProjectionError::Binding);
-    }
-    let slots = kernel::bond_lease_slots(network, bond_id);
-    if detail.lease_slots.len() != slots.len() {
-        return Err(ProjectionError::Binding);
-    }
-    let mut chunks = [None; kernel::BOND_LEASE_CHUNKS as usize];
-    for ((slot, expected), chunk) in detail.lease_slots.iter().zip(slots).zip(chunks.iter_mut()) {
-        if slot.object_id != hex::encode(expected.as_bytes()) {
+    if let Some((edge, bond_terms)) = payment.bond() {
+        let bond_detail = required(&detail.bond)?;
+        check_detail(bond_detail, envelope, blocks)?;
+        let bond_summary = required(&bond_detail.summary)?;
+        let bond_opening = required(&bond_detail.opening)?;
+        let bond_id = edge_id(&bond_summary.edge_id)?;
+        if edge != bond_id
+            || bond_summary.payment_edge_id.as_deref() != Some(payment_summary.edge_id.as_str())
+            || encode_kernel(&kernel::Terms::work_stake_bond(bond_terms.clone()))
+                != bond_opening.canonical_terms
+        {
             return Err(ProjectionError::Binding);
         }
-        *chunk = slot
-            .chunk
-            .as_ref()
-            .map(|b| decode_canonical::<kernel::RegistryChunk>(b))
-            .transpose()?;
-    }
-    if detail.lease.as_ref() != Some(&lease_projection(chunks, bond_id, payment_id, &terms)) {
+        if detail.bond_state
+            != if bond_summary.lifecycle == "open" {
+                "live"
+            } else {
+                "consumed"
+            }
+        {
+            return Err(ProjectionError::Binding);
+        }
+        let slots = kernel::bond_lease_slots(network, bond_id);
+        if detail.lease_slots.len() != slots.len() {
+            return Err(ProjectionError::Binding);
+        }
+        let mut chunks = [None; kernel::BOND_LEASE_CHUNKS as usize];
+        for ((slot, expected), chunk) in detail.lease_slots.iter().zip(slots).zip(chunks.iter_mut())
+        {
+            if slot.object_id != hex::encode(expected.as_bytes()) {
+                return Err(ProjectionError::Binding);
+            }
+            *chunk = slot
+                .chunk
+                .as_ref()
+                .map(|b| decode_canonical::<kernel::RegistryChunk>(b))
+                .transpose()?;
+        }
+        if detail.lease.as_ref() != Some(&lease_projection(chunks, bond_id, payment_id, &terms)) {
+            return Err(ProjectionError::Binding);
+        }
+    } else if detail.bond.is_some()
+        || detail.lease.is_some()
+        || !detail.lease_slots.is_empty()
+        || detail.bond_state != "unbonded"
+    {
         return Err(ProjectionError::Binding);
     }
     if pending_slot.object_id
@@ -552,6 +584,7 @@ pub(crate) fn close_kinds(kinds: kernel::CloseKindSet) -> Vec<String> {
                 kernel::CloseKind::Timeout => "timeout",
                 kernel::CloseKind::Freeze => "freeze",
                 kernel::CloseKind::Adjudicated => "adjudicated",
+                kernel::CloseKind::Violation => "violation",
             }
             .to_owned()
         })
@@ -590,14 +623,15 @@ pub(crate) fn object_answer(edge: Option<&kernel::Edge>) -> ObjectAnswer {
         }),
     }
 }
+fn payout(value: kernel::Payout) -> PublicPayout {
+    PublicPayout {
+        owner: value.owner().as_bytes().to_vec(),
+        value: value.value(),
+        delegate: value.delegate().map(|key| key.as_bytes().to_vec()),
+    }
+}
 fn payouts(values: &[kernel::Payout]) -> Vec<PublicPayout> {
-    values
-        .iter()
-        .map(|v| PublicPayout {
-            owner: v.owner().as_bytes().to_vec(),
-            value: v.value(),
-        })
-        .collect()
+    values.iter().copied().map(payout).collect()
 }
 fn bond_terms(bond: &kernel::WorkStakeBondTerms) -> WorkStakeBondTerms {
     WorkStakeBondTerms {
@@ -606,6 +640,8 @@ fn bond_terms(bond: &kernel::WorkStakeBondTerms) -> WorkStakeBondTerms {
         timeout: bond.timeout.get(),
         timeout_payouts: payouts(bond.timeout_outputs.as_slice()),
         max_job_price: bond.max_job_price,
+        client_award: Some(payout(bond.slash_route.client_award)),
+        remainder: Some(payout(bond.slash_route.remainder)),
     }
 }
 pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, ProjectionError> {
@@ -626,13 +662,26 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
             })
         }
         TermsProfile::WorkStakeBond(bond) => TermsKind::WorkStakeBond(bond_terms(bond)),
-        TermsProfile::WorkPayment(payment) => TermsKind::WorkPayment(WorkPaymentTerms {
-            bond_edge_id: hex::encode(payment.bond_edge.as_bytes()),
-            canonical_bond_terms: encode_kernel(&kernel::Terms::work_stake_bond(
-                payment.bond_terms.clone(),
-            )),
-            bond_terms: Some(bond_terms(&payment.bond_terms)),
-            bond_terms_hash: hex::encode(payment.bond_terms_hash().as_bytes()),
+        TermsProfile::WorkPayment(payment) => TermsKind::WorkPayment(Box::new(WorkPaymentTerms {
+            bond_edge_id: payment
+                .bond()
+                .map(|(e, _)| hex::encode(e.as_bytes()))
+                .unwrap_or_default(),
+            canonical_bond_terms: payment
+                .bond()
+                .map(|(_, b)| encode_kernel(&kernel::Terms::work_stake_bond(b.clone())))
+                .unwrap_or_default(),
+            bond_terms: payment.bond().map(|(_, b)| bond_terms(b)),
+            bond_terms_hash: payment
+                .bond()
+                .map(|(_, b)| hex::encode(b.hash().as_bytes()))
+                .unwrap_or_default(),
+            admission_blocks: payment.timing.admission_blocks,
+            dispatch_blocks: payment.timing.dispatch_blocks,
+            delivery_blocks: payment.timing.delivery_blocks,
+            oracle_grace_blocks: payment.timing.oracle_grace_blocks,
+            evidence_blocks: payment.timing.evidence_blocks,
+            response_window_ms: payment.timing.response_window_ms,
             maker: payment.parties().maker().owner().as_bytes().to_vec(),
             taker: payment.parties().taker().owner().as_bytes().to_vec(),
             admission_horizon: payment.admission_horizon().get(),
@@ -640,7 +689,7 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
             omission_bond: payment.omission_bond,
             start_validity_blocks: payment.start_validity_blocks,
             allowed_close_kinds: close_kinds(terms.allowed_closes()),
-        }),
+        })),
     };
     Ok(PublicTerms {
         terms: Some(projection),
@@ -672,7 +721,7 @@ pub(crate) fn summary_from_open(
         TermsProfile::WorkStakeBond(_) => ("work-stake-bond", None),
         TermsProfile::WorkPayment(payment) => (
             "work-payment",
-            Some(hex::encode(payment.bond_edge.as_bytes())),
+            payment.bond().map(|(edge, _)| hex::encode(edge.as_bytes())),
         ),
     };
     let maker = terms.parties().maker().owner().as_bytes().to_vec();
@@ -738,7 +787,8 @@ pub(crate) fn lease_projection(
             let bound = match payment_terms.profile() {
                 TermsProfile::WorkPayment(payment) => {
                     lease.payment_edge() == payment_edge
-                        && payment.bond_edge == bond_edge
+                        && payment.bond().is_some_and(|(edge, _)| edge == bond_edge)
+                        && payment.filing_cutoff() == Some(lease.filing_cutoff())
                         && lease.payment_terms_hash() == payment_terms.hash()
                         && lease.private_policy_commitment() == payment.private_policy_commitment
                         && lease.admission_horizon() == payment.admission_horizon().get()
@@ -756,6 +806,7 @@ pub(crate) fn lease_projection(
                     payment_terms_hash: hex::encode(lease.payment_terms_hash().as_bytes()),
                     private_policy_commitment: hex::encode(lease.private_policy_commitment()),
                     admission_horizon: lease.admission_horizon(),
+                    filing_cutoff: lease.filing_cutoff(),
                 })
             }
         }

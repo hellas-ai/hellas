@@ -261,8 +261,10 @@ impl IndexStore {
                             payment_edge_id: None,
                         };
                         edges.insert(id.as_str(), encode(&edge)?.as_slice())?;
-                        if let TermsProfile::WorkPayment(payment) = terms.profile() {
-                            let bond_id = hex::encode(payment.bond_edge.as_bytes());
+                        if let TermsProfile::WorkPayment(payment) = terms.profile()
+                            && let Some((bond_edge, _)) = payment.bond()
+                        {
+                            let bond_id = hex::encode(bond_edge.as_bytes());
                             let mut bond: StoredEdge = decode(
                                 edges
                                     .get(bond_id.as_str())?

@@ -14,7 +14,7 @@ pub(super) async fn channel_read(
 ) -> Result<hellas_chain::WorkChannelSnapshot> {
     Ok(chain
         .work_channel_snapshot(WorkChannelQuery {
-            bond_edge: channel.payment_terms().bond_edge,
+            bond_edge: channel.payment_terms().bond().map(|(edge, _)| edge),
             payment_edge: Some(channel.payment_edge()),
             funding: Default::default(),
         })
@@ -95,8 +95,8 @@ where
 }
 
 /// One read, one close step, and a start signed and sent if none is live.
-/// Returns whether the close is settled; the read that shows it settled
-/// also submits the bond Timeout that returns the provider's stake.
+/// Returns whether the payment is settled. A later call can submit the bond
+/// timeout when the same certified read reaches the evidence filing cutoff.
 async fn close_step<C>(client: &mut C, chain: &WorkBlocks<RemoteLightClient>) -> Result<bool>
 where
     C: ClientChannel + Send,
@@ -109,8 +109,8 @@ where
         .advance_close(&snapshot.observed_channel(), chain)
         .await?;
     if endpoint.state().close_settled().is_some() {
-        // The settled channel's bond is free at once; return the provider's
-        // stake now rather than wait for its own clock to see the close.
+        // A client can recover the stake after the filing cutoff even when
+        // the provider is offline.
         let bond_timeout = hellas_channel::work_close::due_bond_timeout(
             endpoint.state(),
             &snapshot.observed_channel(),
@@ -375,7 +375,7 @@ fn checked_descriptor(
     if client.owner().to_bytes() != *owner.as_bytes()
         || client.signer() != delegate
         || client.payout_delegate() != Some(delegate)
-        || descriptor.bond_edge() != bond
+        || descriptor.bond_edge() != Some(bond)
     {
         return Err(PaidClientError::InputMismatch("settlement client identity"));
     }

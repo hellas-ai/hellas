@@ -1,11 +1,4 @@
-//! Work-channel terms: the tag-4 bond whose only exit is `Timeout`, and
-//! the payment edge whose exits are `Freeze` and `Adjudicated`.
-//!
-//! On the development filesystem this repo lives on, `cargo` has been
-//! seen to reuse a stale prebuilt binary for this target and report
-//! payment-close failures that the current source does not produce; if
-//! these fail inexplicably, `touch` a source file to force a recompile
-//! and confirm the run says "Compiling" before believing it.
+//! Work-payment settlement, bonded admission and stake recovery.
 
 use super::*;
 use hellas_kernel::{
@@ -18,6 +11,7 @@ use std::cell::Cell;
 /// A third key, party to nothing here.
 const OUTSIDER: Key = Key::from_bytes([9; Key::LENGTH]);
 const STAKE: u64 = 10;
+const WORK_HORIZON: BlockHeight = BlockHeight::new(10);
 
 /// The provider's stake coin, and the provider of a *payment* channel
 /// is its taker: a bond funded from the maker's side would be the
@@ -29,8 +23,15 @@ const BOND_SEED: Genesis = Genesis::coin(BOND_COIN, TAKER, STAKE);
 fn bond() -> WorkStakeBondTerms {
     WorkStakeBondTerms {
         parties: PARTIES,
-        timeout: TIMEOUT,
+        timeout: WORK_HORIZON,
         timeout_outputs: list(&[Payout::new(MAKER, STAKE)]),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(MAKER, STAKE),
+        },
         max_job_price: 4,
     }
 }
@@ -132,8 +133,18 @@ fn bond_timeout_tx() -> Tx {
 /// roles: the payment maker is the bond's taker.
 fn payment_of(mutate: impl FnOnce(&mut WorkPaymentTerms)) -> Terms {
     let mut payment = WorkPaymentTerms {
-        bond_edge: payment_bond_edge(),
-        bond_terms: payment_bond(),
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: payment_bond_edge(),
+            bond_terms: payment_bond(),
+        },
         private_policy_commitment: [4; 32],
         start_validity_blocks: 8,
         omission_bond: 2,
@@ -151,6 +162,44 @@ fn payment_funding() -> Funding {
 }
 
 #[test]
+fn committed_window_bounds_and_deadline_overflow() {
+    use hellas_kernel::{
+        OpenFunding, PaymentCloseStart, PendingPaymentClose, WorkPaymentTiming, open_projection,
+    };
+    let maker = list(&[(MAKER_COIN, 10)]);
+    let funding = OpenFunding::new(maker, list(&[]));
+    for (window, valid) in [
+        (WorkPaymentTiming::MIN_WINDOW_MS - 1, false),
+        (WorkPaymentTiming::MIN_WINDOW_MS, true),
+        (WorkPaymentTiming::MAX_WINDOW_MS, true),
+        (WorkPaymentTiming::MAX_WINDOW_MS + 1, false),
+    ] {
+        let terms = payment_of(|p| p.timing.response_window_ms = window);
+        let open = open_projection(CONTEXT.block_height(), Fees::ZERO, &funding, &terms);
+        if !valid {
+            assert_eq!(open, Err(InvalidOpenReason::WorkTimingOutOfRange));
+            continue;
+        }
+        assert!(open.is_ok());
+        let start = PaymentCloseStart::new(
+            payment_edge_id(),
+            terms,
+            Party::Maker,
+            (1, 1),
+            None,
+            PartyAuth::owner(Sig::from_bytes([0; Sig::LENGTH])),
+        );
+        let accepted =
+            |time| PendingPaymentClose::from_accepted_start(support::NETWORK, 1, time, &start);
+        assert_eq!(
+            accepted(13).map(|record| record.response_deadline_ms()),
+            Some(13 + window)
+        );
+        assert!(accepted(u64::MAX - window + 1).is_none());
+    }
+}
+
+#[test]
 fn work_bond_open_locks_the_stake_under_its_own_close_kinds() {
     let open = work_open();
     let mut state = funded_state_for(&open);
@@ -160,6 +209,7 @@ fn work_bond_open_locks_the_stake_under_its_own_close_kinds() {
         panic!("work bond edge live");
     };
     assert_eq!(edge.value(), STAKE);
+    assert!(edge.allows(CloseKind::Violation));
     assert!(edge.allows(CloseKind::Timeout));
     assert!(!edge.allows(CloseKind::Mutual));
     assert!(!edge.allows(CloseKind::Freeze));
@@ -304,14 +354,24 @@ fn work_payment_open_commits_freeze_and_adjudicated_only() {
 fn work_payment_open_rejects_a_bond_it_does_not_match() {
     let cases = [
         (
-            payment_of(|payment| payment.bond_terms.max_job_price = 0),
+            payment_of(|payment| {
+                let hellas_kernel::WorkPaymentStake::Bonded { bond_terms, .. } = &mut payment.stake
+                else {
+                    panic!("bonded fixture")
+                };
+                bond_terms.max_job_price = 0;
+            }),
             InvalidOpenReason::JobPriceCapZero,
         ),
         // A bond whose stake returns to a third key is not this
         // provider's stake.
         (
             payment_of(|payment| {
-                payment.bond_terms.timeout_outputs = list(&[Payout::new(OUTSIDER, STAKE)]);
+                let hellas_kernel::WorkPaymentStake::Bonded { bond_terms, .. } = &mut payment.stake
+                else {
+                    panic!("bonded fixture")
+                };
+                bond_terms.timeout_outputs = list(&[Payout::new(OUTSIDER, STAKE)]);
             }),
             InvalidOpenReason::WorkStakeReturnRouting,
         ),
@@ -366,7 +426,7 @@ const OMISSION_BOND: u64 = 2;
 const PAYMENT_CAPACITY: u64 = PAYMENT_VALUE - OMISSION_BOND;
 /// Blocks the response window spans: fixtures stamp each block one
 /// second after the last (`at`).
-const RESPONSE_WINDOW: u64 = hellas_kernel::RESPONSE_WINDOW_MS / 1_000;
+const RESPONSE_WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
 /// Height every fixture opens and starts at.
 const START_HEIGHT: u64 = 1;
 /// Height the response window shuts at.
@@ -2205,14 +2265,19 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
     /// The provider's coin: open fee 7, lifetime fee 3, reserve 25.
     const FUNDED: u64 = 43;
     /// What the edge locks once those three are taken.
-    const STAKED: u64 = 8;
+    const STAKED: u64 = 11;
     /// `STAKED` plus the reserve left after a 16-unit timeout close.
-    const RETURNED: u64 = 17;
+    const RETURNED: u64 = 20;
 
     const FEE_COIN: CoinId = coin_id(0x53);
     let seed = Genesis::coin(FEE_COIN, TAKER, FUNDED);
     let outputs = list(&[Payout::new(TAKER, RETURNED)]);
     let terms = Terms::work_stake_bond(WorkStakeBondTerms {
+        timeout: TIMEOUT,
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: Payout::new(MAKER, 0),
+            remainder: Payout::new(TAKER, RETURNED),
+        },
         parties: Parties::new(PartyKeys::sole(TAKER), PartyKeys::sole(MAKER)),
         timeout_outputs: outputs.clone(),
         ..bond()
@@ -2243,7 +2308,7 @@ fn a_work_bond_prices_its_lease_reading_timeout_under_nonzero_fees() {
         panic!("bond edge live");
     };
     assert_eq!(live.value(), STAKED);
-    assert_eq!(live.reserve(), 25);
+    assert_eq!(live.reserve(), 22);
 
     // Unleased, so it closes at once — and for exactly the committed
     // payout, which the open accepted only because both sides priced
@@ -2281,7 +2346,7 @@ fn work_open_and_bond_timeout_costs_are_the_assigned_vectors() {
         Cost::new(1, 5, 2),
     );
     assert_eq!(payment_bond_open().cost(), Cost::new(1, 2, 2));
-    assert_eq!(bond_timeout_tx().cost(), Cost::new(1, 5, 1));
+    assert_eq!(bond_timeout_tx().cost(), Cost::new(1, 4, 1));
 
     // Generic: one funding coin and one edge at open, one edge and one
     // payout at timeout, and one proof unit for each party's witness.
@@ -2313,7 +2378,7 @@ fn the_response_window_is_measured_in_block_time() {
     let deadline = record.response_deadline_ms();
     assert_eq!(
         deadline,
-        CONTEXT.block_time_ms() + hellas_kernel::RESPONSE_WINDOW_MS
+        CONTEXT.block_time_ms() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS
     );
     // A thousand blocks later, one millisecond early: still open.
     let height = START_HEIGHT + 1_000;
@@ -2372,7 +2437,7 @@ fn a_payment_open_refuses_an_unfunded_capacity() {
 fn the_payment_exits_stay_open_past_the_admission_horizon() {
     // `TIMEOUT` is the committed horizon, and every height below is
     // well past it.
-    let horizon = TIMEOUT.get();
+    let horizon = WORK_HORIZON.get();
 
     let mut state = open_payment_state();
     apply_move(&mut state, CONTEXT, &start_tx(Party::Taker, Some(5)));
@@ -2403,7 +2468,7 @@ fn a_start_too_close_to_the_time_ceiling_is_refused() {
     let late = Context::new(
         support::NETWORK,
         BlockHeight::new(START_HEIGHT),
-        u64::MAX - hellas_kernel::RESPONSE_WINDOW_MS + 1,
+        u64::MAX - hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS + 1,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
     );
 
@@ -2530,7 +2595,7 @@ fn a_payment_open_leases_the_bond_it_names() {
     assert_eq!(lease.payment_edge(), payment_edge_id());
     assert_eq!(lease.payment_terms_hash(), payment_terms_hash());
     assert_eq!(lease.private_policy_commitment(), [4; 32]);
-    assert_eq!(lease.admission_horizon(), TIMEOUT.get());
+    assert_eq!(lease.admission_horizon(), WORK_HORIZON.get());
 }
 
 /// The attack, in three shapes: a payment open naming a bond that never
@@ -2598,7 +2663,12 @@ fn a_payment_open_needs_a_bond_that_is_live_and_unleased() {
 /// the stake, the award, the horizon, and the two parties at once.
 #[test]
 fn a_payment_open_needs_the_bond_whose_terms_it_embeds() {
-    let payment = payment_of(|payment| payment.bond_edge = other_bond_edge());
+    let payment = payment_of(|payment| {
+        let hellas_kernel::WorkPaymentStake::Bonded { bond_edge, .. } = &mut payment.stake else {
+            panic!("bonded fixture")
+        };
+        *bond_edge = other_bond_edge();
+    });
     let funding = payment_funding();
     let output = Tx::edge_id_of(&funding, &payment);
     let open = open_tx(funding, payment);
@@ -2797,7 +2867,7 @@ fn an_unleased_work_bond_times_out_at_once() {
 
     // Strictly before the committed timeout — the height rule every
     // other profile is governed by would refuse this exact close.
-    assert!(CONTEXT.block_height() < TIMEOUT);
+    assert!(CONTEXT.block_height() < WORK_HORIZON);
     let _event = apply(&mut state, &bond_timeout_tx());
 
     assert_eq!(state.store().edge(payment_bond_edge()), None);
@@ -2809,10 +2879,9 @@ fn an_unleased_work_bond_times_out_at_once() {
 }
 
 /// While a live channel is leasing the bond, the provider's stake stays
-/// where the client's recourse can reach it until the horizon both sides
-/// committed to — and the lease leaves with it.
+/// available for evidence through the filing window. Recovery removes its lease.
 #[test]
-fn a_leased_work_bond_waits_for_its_horizon_and_takes_the_lease_with_it() {
+fn a_leased_work_bond_waits_for_its_filing_cutoff_and_removes_the_lease() {
     let mut state = open_payment_state();
     let timeout = bond_timeout_tx();
 
@@ -2826,10 +2895,9 @@ fn a_leased_work_bond_waits_for_its_horizon_and_takes_the_lease_with_it() {
     );
     assert_eq!(*state.store(), before, "a refused close moves nothing");
 
-    // At the horizon it goes, and the lease goes with it: a record
-    // about an edge that no longer exists is unreachable state.
-    let Ok(outcome) = state.apply(at(TIMEOUT.get()), &FAKE_VERIFIER, &timeout) else {
-        panic!("the horizon close is admitted");
+    // The evidence margin is one block.
+    let Ok(outcome) = state.apply(at(WORK_HORIZON.get() + 1), &FAKE_VERIFIER, &timeout) else {
+        panic!("the filing cutoff admits recovery");
     };
     let slots: Vec<RegistryChunkId> = outcome
         .registry()
@@ -2868,7 +2936,7 @@ fn a_payment_open_at_its_admission_horizon_is_refused() {
     let open = open_tx(payment_funding(), payment_terms());
 
     assert_eq!(
-        state.apply(at(TIMEOUT.get()), &FAKE_VERIFIER, &open),
+        state.apply(at(WORK_HORIZON.get()), &FAKE_VERIFIER, &open),
         Err(ApplyError::InvalidOpen {
             output: payment_edge_id(),
             reason: InvalidOpenReason::TimeoutNotFuture,

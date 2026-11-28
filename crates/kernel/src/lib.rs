@@ -211,13 +211,18 @@ mod view;
 #[cfg(feature = "webauthn")]
 mod webauthn;
 mod work;
+mod work_evidence;
+mod work_timing;
+mod work_violation;
+pub use work_timing::{WorkJobDeadlines, WorkPaymentTiming};
+pub use work_violation::{SignedWorkResult, WorkViolation, WorkViolationKind};
 
 pub use block::Block;
 pub use canonical::{BufferWriter, Cursor, Decode, DecodeError, Encode, Writer};
 pub use consts::{
     MAX_BLOCK_TIME_LEAD_MS, MAX_EDGE_INPUTS, MAX_EDGE_OUTPUTS, MAX_FREEZE_AUTH_BLOCKS,
     MAX_PARTY_INPUTS, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_MUTATIONS, MAX_START_VALIDITY_BLOCKS,
-    MAX_WEBAUTHN_DATA_LENGTH, REGISTRY_CHUNK_DATA_CAPACITY, RESPONSE_WINDOW_MS,
+    MAX_WEBAUTHN_DATA_LENGTH, REGISTRY_CHUNK_DATA_CAPACITY,
 };
 pub use context::{BlockHash, BlockHeight, Context, Cost, Fees};
 pub use error::{
@@ -240,7 +245,9 @@ pub use registry::{
 pub use secp256k1::{Secp256k1Signer, Secp256k1SignerError, Secp256k1Verifier};
 pub use state::State;
 pub use store::{Batch, Store};
-pub use terms::{Terms, TermsProfile, WorkPaymentTerms, WorkStakeBondTerms};
+pub use terms::{
+    Terms, TermsProfile, WorkPaymentStake, WorkPaymentTerms, WorkSlashRoute, WorkStakeBondTerms,
+};
 pub use tx::{
     Auth, Authority, CloseKind, CloseKindSet, Funding, Move, OpenFunding, OpenProjection,
     PartyAuth, PaymentContestCommitment, Payout, Proof, Reshape, Tx, WebAuthnAssertion,
@@ -259,4 +266,8 @@ pub use work::{
     StartId, WorkPaymentSettlement, adjudicated_payouts, freeze_digest, freeze_payouts,
     no_earned_digest, parse_pending_close, pending_payment_close_slot, response_digest,
     settlement_commitment, start_digest, start_id, work_payment_settlement,
+};
+
+pub use work_evidence::{
+    WorkAnchor, WorkAuthorization, WorkContentRef, WorkResult, WorkResultOutcome, WorkRetention,
 };

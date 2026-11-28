@@ -46,7 +46,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let imported = SignedPaidOffer::decode(&signed.encode().unwrap()).unwrap();
         assert_eq!(
             imported.offer().proposal.bond_edge(),
-            fixture.descriptor.bond_edge()
+            fixture.descriptor.bond_edge().unwrap()
         );
         let trust = hellas_client::ProviderTrustAnchor {
             expected_genesis: imported.offer().provider.content_id(),

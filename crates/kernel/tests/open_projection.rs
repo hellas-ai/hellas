@@ -345,30 +345,35 @@ fn projected_numbers_match_independently_computed_vectors() {
 
     // The same funding as a tag-4 bond at (1,3,0,3) with a horizon of 5.
     // A bond is charged two proof units, reserves eight slots because
-    // its timeout reads both lease chunks and the payment edge a lease
-    // names, and here commits one payout: open 1 + 3*3 = 10, rent
-    // 3*4 = 12, reserve 1 + 3*8 = 25, principal 114 - 10 - 12 - 25 = 67.
-    // Its one-payout timeout costs 1 + 3*(1+4) = 16, so it distributes
-    // 67 + (25 - 16) = 76.
+    // its timeout reads both lease chunks. Open costs 10, rent costs 12,
+    // and the reserve is 1 + 3*7 = 22. One recovery payout costs 13
+    // and distributes 70 + (22 - 13) = 79.
     let terms = Terms::work_stake_bond(WorkStakeBondTerms {
         parties: parties(),
         timeout: BlockHeight::new(5),
-        timeout_outputs: payouts_summing_to(76, 1, CLIENT),
+        timeout_outputs: payouts_summing_to(79, 1, CLIENT),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(CLIENT, 79),
+        },
         max_job_price: 4,
     });
     let projection = project(Fees::new(1, 3, 0, 3), &funding, &terms);
     assert_eq!(projection.open_fee(), 10);
     assert_eq!(projection.lifetime_fee(), 12);
-    assert_eq!(projection.values().reserve(), 25);
-    assert_eq!(projection.values().value(), 67);
-    assert_eq!(projection.timeout_payout(), Some(76));
+    assert_eq!(projection.values().reserve(), 22);
+    assert_eq!(projection.values().value(), 70);
+    assert_eq!(projection.timeout_payout(), Some(79));
 
     // A payment against a bond expiring at 5, at (2,5,7,11): its open
     // touches four more slots than a basic one, 2 + 5*5 + 14 = 41; rent
-    // 11*4 = 44; reserve is its dearer exit {1, 4, 2} = 2 + 20 + 14 = 36.
-    // Principal 500 - 41 - 44 - 36 = 379. Freeze verifies two signatures
-    // and Adjudicated one, so the routes distribute 379 + (36 - 36) and
-    // 379 + (36 - 29); capacity is the smaller, less the bond.
+    // 11*4 = 55; reserve is its dearer exit {1, 4, 2} = 2 + 20 + 14 = 36.
+    // Principal 500 - 41 - 55 - 36 = 368. Freeze verifies two signatures
+    // and Adjudicated one, so the routes distribute 368 + (36 - 36) and
+    // 368 + (36 - 29); capacity is the smaller, less the bond.
     //
     // Projection only: no bond is posted here, because none of this
     // arithmetic reads one. The chain's live-bond and lease rules are
@@ -377,23 +382,30 @@ fn projected_numbers_match_independently_computed_vectors() {
         unused_edge(),
         &Terms::work_stake_bond(WorkStakeBondTerms {
             parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
-            timeout: BlockHeight::new(5),
+            timeout: BlockHeight::new(6),
             timeout_outputs: payouts_summing_to(1, 1, PROVIDER),
+            slash_route: hellas_kernel::WorkSlashRoute {
+                client_award: hellas_kernel::Payout::new(
+                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                    0,
+                ),
+                remainder: hellas_kernel::Payout::new(PROVIDER, 1),
+            },
             max_job_price: 4,
         }),
     );
     let projection = project(Fees::new(2, 5, 7, 11), &funding_of(&[500], &[]), &terms);
     assert_eq!(projection.open_fee(), 41);
-    assert_eq!(projection.lifetime_fee(), 44);
+    assert_eq!(projection.lifetime_fee(), 55);
     assert_eq!(projection.values().reserve(), 36);
-    assert_eq!(projection.values().value(), 379);
+    assert_eq!(projection.values().value(), 368);
     assert_eq!(projection.timeout_payout(), None);
     let Some(settlement) = work_payment_settlement(projection.values(), OMISSION_BOND) else {
         panic!("the payment vector settles");
     };
-    assert_eq!(settlement.freeze_total(), 379);
-    assert_eq!(settlement.adjudicated_total(), 386);
-    assert_eq!(settlement.capacity(), 379 - OMISSION_BOND);
+    assert_eq!(settlement.freeze_total(), 368);
+    assert_eq!(settlement.adjudicated_total(), 375);
+    assert_eq!(settlement.capacity(), 368 - OMISSION_BOND);
 }
 
 /// The id an endpoint signs against is the id the chain derives, and it
@@ -480,17 +492,26 @@ fn basic_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
 /// A tag-4 bond, whose payouts must return the whole stake to the
 /// provider and to nobody else.
 fn bond_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
-    let body = |outputs| {
+    let body = |outputs, slash| {
         Terms::work_stake_bond(WorkStakeBondTerms {
             parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
             timeout: HORIZON,
             timeout_outputs: outputs,
+            slash_route: hellas_kernel::WorkSlashRoute {
+                client_award: Payout::new(CLIENT, slash),
+                remainder: Payout::new(PROVIDER, 0),
+            },
             max_job_price: 4,
         })
     };
-    let draft = body(payouts_summing_to(0, payouts, PROVIDER));
+    let draft = body(payouts_summing_to(0, payouts, PROVIDER), 0);
     let required = required_payout(fees, funding, &draft);
-    body(payouts_summing_to(required, payouts, PROVIDER))
+    let Some(slash) =
+        hellas_kernel::WorkSlashRoute::distributable(project(fees, funding, &draft).values(), 1)
+    else {
+        panic!("one funded Violation payout")
+    };
+    body(payouts_summing_to(required, payouts, PROVIDER), slash)
 }
 
 /// The payment edge insured by `bond`, whose complete body it embeds.
@@ -499,8 +520,18 @@ fn payment_terms(bond_edge: EdgeId, bond: &Terms) -> Terms {
         panic!("a payment is insured by a bond");
     };
     Terms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: body.clone(),
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: body.clone(),
+        },
         private_policy_commitment: [4; 32],
         start_validity_blocks: START_VALIDITY_BLOCKS,
         omission_bond: OMISSION_BOND,

@@ -40,8 +40,6 @@ pub fn encode_kernel<E: Encode>(value: &E) -> Vec<u8> {
 // digest computed under it, which is why they are written once here and
 // never spelled at a call site.
 
-/// Channel identity domain.
-const CHANNEL: &[u8] = b"hellas.work.channel.v2";
 /// Salted commitment to the static channel credit policy.
 const PAID_CHANNEL_POLICY: &[u8] = b"hellas.work.paid-channel-policy.v1";
 
@@ -671,13 +669,6 @@ const _: () = assert!(
     WIDEST_XH_PREIMAGE < MIN_CHUNK_SIZE,
     "a single-chunk preimage that reaches MIN_CHUNK_SIZE panics the hasher"
 );
-// `domain || network || payment_edge || payment_terms || bond_edge ||
-// bond_terms`: the channel id is derived before a channel id exists, so
-// it is the one preimage with no channel field.
-const _: () = assert!(
-    CHANNEL.len() + ENCODED_NETWORK + 4 * 32 < MIN_CHUNK_SIZE,
-    "channel id preimage must stay under MIN_CHUNK_SIZE"
-);
 
 // ── The channel ───────────────────────────────────────────────────────
 
@@ -729,18 +720,7 @@ impl PaidChannel {
             });
         }
         let payment_terms_hash = Terms::work_payment(payment_terms.clone()).hash();
-        let bond_terms_hash = payment_terms.bond_terms_hash();
-        let network_bytes = EncodedNetwork::new(network);
-        let id = xh(
-            CHANNEL,
-            &[
-                network_bytes.as_slice(),
-                payment_edge.as_bytes(),
-                payment_terms_hash.as_bytes(),
-                payment_terms.bond_edge.as_bytes(),
-                bond_terms_hash.as_bytes(),
-            ],
-        );
+        let id = payment_terms.channel_id(network, payment_edge);
         Ok(Self {
             network,
             payment_edge,
@@ -969,7 +949,9 @@ pub(crate) fn check_authorization_core(
         }
     }
 
-    let max_job_price = terms.bond_terms.max_job_price;
+    let max_job_price = terms
+        .bond()
+        .map_or(u64::MAX, |(_, bond)| bond.max_job_price);
     if authorization.price == 0 || authorization.price > max_job_price {
         return Err(PaidWorkError::PriceOutOfRange {
             price: authorization.price,

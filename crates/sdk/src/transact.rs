@@ -168,7 +168,10 @@ async fn transact_inner(
     if let Some(purchase) = options.purchase.as_deref_mut() {
         purchase.begin(
             session.descriptor().channel().id(),
-            session.descriptor().bond_edge(),
+            session
+                .descriptor()
+                .bond_edge()
+                .ok_or(PaidClientError::MissingState("funded setup bond"))?,
             nonce,
             prepared.request.commitment()?.digest(),
         )?;

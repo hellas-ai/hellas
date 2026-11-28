@@ -207,19 +207,15 @@ mod id_pins {
         use super::services::edge_index::{
             EdgeIndex, GetEdgeDetail, GetWorkChannelDetail, ListEdgeEvents, ListEdges,
         };
-        // Schema 3, after the response window became block time: the
-        // terms no longer carry `omit_response_blocks` and the pending
-        // projection reports `response_deadline_ms`, which changes the
-        // descriptor the service, detail and channel IDs are derived from.
-        // That is the point of pinning them: a wire-visible change must be a
-        // deliberate edit here, never a silent reshuffle.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x394c580c);
+        // Committed timing and slash terms rotate the detail and
+        // channel methods. List and event descriptors stay unchanged.
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x70986df3);
         assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x8bc7cf02);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x75dbc64d);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x3630542d);
         assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0x26e6be03
+            0x267677a5
         );
     }
 

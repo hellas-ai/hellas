@@ -23,8 +23,8 @@ use hellas_channel::model::work::{
 };
 use hellas_channel::test_support::channel::{CURSOR, PRICE, client, deadlines, provider, store_at};
 use hellas_channel::work::{
-    ClientEndpoint, EndpointError, MAX_CERTIFIED_AGE, PaymentError, ProviderEndpoint, RunError,
-    WorkRefusal, WorkService, admit_payment,
+    ClientEndpoint, EndpointError, PaymentError, ProviderEndpoint, RunError, WorkRefusal,
+    WorkService, admit_payment,
 };
 use hellas_channel::work_store::{JobPhase, JobState, Role};
 use hellas_kernel::{
@@ -821,10 +821,24 @@ async fn stale_provider_payment_wait_has_one_deadline() {
     tokio::time::pause();
     let mut paying = Box::pin(credit(&fixture.service, request));
     assert!(futures::poll!(&mut paying).is_pending());
-    tokio::time::advance(MAX_CERTIFIED_AGE / 2).await;
+    tokio::time::advance(
+        hellas_channel::work::ObservationTiming::new(
+            hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+        )
+        .max_age
+            / 2,
+    )
+    .await;
     fixture.service.suspend().await.unwrap();
     assert!(futures::poll!(&mut paying).is_pending());
-    tokio::time::advance(MAX_CERTIFIED_AGE / 2).await;
+    tokio::time::advance(
+        hellas_channel::work::ObservationTiming::new(
+            hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+        )
+        .max_age
+            / 2,
+    )
+    .await;
     let response = tokio::time::timeout(std::time::Duration::from_millis(10), paying)
         .await
         .expect("observer notifications must not reset the payment wait deadline");

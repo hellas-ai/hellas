@@ -52,15 +52,17 @@ async fn response_fixture_with_contests(
     response_fixture_at(runtime, partition, contest_count, None).await
 }
 
-/// The fixture, optionally with one more empty block after the contests,
-/// stamped at `cursor_stamp`: the block the response pre-admission reads
-/// its clock from.
-async fn response_fixture_at(
-    runtime: commonware_runtime::tokio::Context,
-    partition: &'static str,
-    contest_count: usize,
-    cursor_stamp: Option<u64>,
-) -> Box<ResponseFixture> {
+struct ResponseFixtureInputs {
+    allocations: Vec<(SettlementKey, u64)>,
+    transactions: Vec<Transaction>,
+    valid: PaymentCloseResponse,
+    second: PaymentCloseResponse,
+    bad_action: PaymentCloseResponse,
+    absent: PaymentCloseResponse,
+    valid_responses: Vec<PaymentCloseResponse>,
+}
+
+fn response_fixture_inputs(contest_count: usize) -> ResponseFixtureInputs {
     use hellas_kernel::{
         Auth, EarnedCertificate, Funding, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Move, Parties,
         Party, PaymentCloseStart, Payout, Secp256k1Signer, Terms, WorkPaymentTerms,
@@ -93,6 +95,13 @@ async fn response_fixture_at(
             parties: Parties::new(PartyKeys::sole(provider_key), PartyKeys::sole(client_key)),
             timeout: BlockHeight::new(HORIZON),
             timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
+            slash_route: hellas_kernel::WorkSlashRoute {
+                client_award: hellas_kernel::Payout::new(
+                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                    0,
+                ),
+                remainder: hellas_kernel::Payout::new(provider_key, STAKE),
+            },
             max_job_price: 4,
         };
         let bond_terms = Terms::work_stake_bond(bond.clone());
@@ -116,8 +125,18 @@ async fn response_fixture_at(
         );
 
         let terms = Terms::work_payment(WorkPaymentTerms {
-            bond_edge,
-            bond_terms: bond,
+            timing: hellas_kernel::WorkPaymentTiming {
+                admission_blocks: 1,
+                dispatch_blocks: 1,
+                delivery_blocks: 1,
+                oracle_grace_blocks: 1,
+                evidence_blocks: 1,
+                response_window_ms: 120_000,
+            },
+            stake: hellas_kernel::WorkPaymentStake::Bonded {
+                bond_edge,
+                bond_terms: bond,
+            },
             private_policy_commitment: [0x25; 32],
             start_validity_blocks: 64,
             omission_bond: 2,
@@ -220,6 +239,36 @@ async fn response_fixture_at(
         PartyAuth::owner(provider_signer.sign(start_digest)),
     );
 
+    ResponseFixtureInputs {
+        allocations,
+        transactions,
+        valid,
+        second,
+        bad_action,
+        absent,
+        valid_responses,
+    }
+}
+
+/// The fixture, optionally with one more empty block after the contests,
+/// stamped at `cursor_stamp`: the block the response pre-admission reads
+/// its clock from.
+async fn response_fixture_at(
+    runtime: commonware_runtime::tokio::Context,
+    partition: &'static str,
+    contest_count: usize,
+    cursor_stamp: Option<u64>,
+) -> Box<ResponseFixture> {
+    let ResponseFixtureInputs {
+        allocations,
+        transactions,
+        valid,
+        second,
+        bad_action,
+        absent,
+        valid_responses,
+    } = response_fixture_inputs(contest_count);
+    let network = crate::domain::TEST_NETWORK;
     let config = utxo_db_config(&runtime, partition, 1024, 8);
     let database =
         <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime.child("response_database"), config).await;
@@ -299,7 +348,7 @@ async fn response_fixture_at(
 /// The pre-admission clock is the cursor block's own stamp: a response
 /// already at its deadline there is refused before it reaches a mempool,
 /// and one stamp earlier is admitted. The contest is accepted at block
-/// time 2 000 ms, so its window shuts at 2 000 + `RESPONSE_WINDOW_MS`.
+/// time 2 000 ms, so its window shuts at 2 000 + the fixture window.
 #[test]
 fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
     use hellas_kernel::Encode as _;
@@ -307,7 +356,7 @@ fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
         chain::{SubmitTxOutcome as ProtoOutcome, SubmitWorkResponseRequest},
         services::light_client::LightClientHandler,
     };
-    let deadline = 2_000 + hellas_kernel::RESPONSE_WINDOW_MS;
+    let deadline = 2_000 + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS;
     for (stamp, admitted) in [(deadline - 1, true), (deadline, false)] {
         run_qmdb(move |runtime| async move {
             let fixture = response_fixture_at(runtime, "response_block_time", 1, Some(stamp)).await;
@@ -742,6 +791,13 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         parties: Parties::new(PartyKeys::sole(provider_key), PartyKeys::sole(client_key)),
         timeout: BlockHeight::new(HORIZON),
         timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: hellas_kernel::Payout::new(provider_key, STAKE),
+        },
         max_job_price: 4,
     };
     let bond_terms = KernelTerms::work_stake_bond(bond.clone());
@@ -765,8 +821,18 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
     );
 
     let payment_terms = KernelTerms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: [0x25; 32],
         start_validity_blocks: 8,
         omission_bond: 2,
@@ -801,7 +867,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         .into_iter()
         .collect();
     let query = WorkChannelQuery {
-        bond_edge,
+        bond_edge: Some(bond_edge),
         payment_edge: Some(payment_edge),
         funding: funding.clone(),
     };
@@ -905,6 +971,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         assert_eq!(lease.bond_edge(), bond_edge);
         assert_eq!(lease.payment_edge(), payment_edge);
         assert_eq!(lease.admission_horizon(), HORIZON);
+        assert_eq!(lease.filing_cutoff(), HORIZON + 1);
         assert_eq!(snapshot.pending(), PendingSlot::Absent);
 
         // The coin answer, at the same block and out of the same
@@ -957,7 +1024,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
             &chain_indexer,
             network,
             WorkChannelQuery {
-                bond_edge: hellas_kernel::EdgeId::from_bytes([0xa7; 32]),
+                bond_edge: Some(hellas_kernel::EdgeId::from_bytes([0xa7; 32])),
                 payment_edge: Some(hellas_kernel::EdgeId::from_bytes([0xa8; 32])),
                 funding: [CoinId::from_bytes([0xa9; CoinId::LENGTH])]
                     .into_iter()
@@ -987,7 +1054,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
                 &chain_indexer,
                 network,
                 WorkChannelQuery {
-                    bond_edge,
+                    bond_edge: Some(bond_edge),
                     payment_edge: Some(payment_edge),
                     funding: [CoinId::from_bytes(payment_edge.to_bytes())]
                         .into_iter()
@@ -1010,7 +1077,9 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
                 &chain_indexer,
                 network,
                 WorkChannelQuery {
-                    bond_edge: hellas_kernel::EdgeId::from_bytes(genesis_object_id(2).into()),
+                    bond_edge: Some(hellas_kernel::EdgeId::from_bytes(
+                        genesis_object_id(2).into()
+                    )),
                     payment_edge: Some(payment_edge),
                     funding: BTreeSet::new(),
                 },
@@ -1165,8 +1234,9 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
             .await
             .unwrap();
         assert_ne!(index.cursor().state_root, root);
+        let bond_edge = EdgeId::from_bytes([71; 32]);
         let query = WorkChannelQuery {
-            bond_edge: EdgeId::from_bytes([71; 32]),
+            bond_edge: Some(bond_edge),
             payment_edge: Some(EdgeId::from_bytes([72; 32])),
             funding: BTreeSet::new(),
         };
@@ -1176,10 +1246,7 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
         let (objects, held, snapshot) =
             tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
                 tokio::join!(
-                    local.get_objects(vec![
-                        ObjectKey::Coin(coin),
-                        ObjectKey::Edge(query.bond_edge)
-                    ]),
+                    local.get_objects(vec![ObjectKey::Coin(coin), ObjectKey::Edge(bond_edge)]),
                     local.get_holdings(owner, None),
                     local.work_channel_snapshot(query.clone()),
                 )
@@ -1190,7 +1257,7 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
         let objects = objects.unwrap().unwrap();
         assert_eq!(objects.block.state_root, root);
         assert_eq!(objects.coin(coin).unwrap().unwrap().value, 100);
-        assert_eq!(objects.edge(query.bond_edge).unwrap(), None);
+        assert_eq!(objects.edge(bond_edge).unwrap(), None);
         let held = held.unwrap().unwrap();
         assert_eq!(held.block.payload, next.digest());
         assert_eq!(held.block.state_root, root);

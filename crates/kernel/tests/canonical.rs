@@ -648,11 +648,25 @@ const fn widest_work_payment() -> WorkPaymentTerms {
         timeout_outputs: List::all(
             [Payout::delegated(provider, Some(provider_node), 10); MAX_EDGE_OUTPUTS],
         ),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::delegated(client, Some(client_node), 0),
+            remainder: hellas_kernel::Payout::delegated(provider, Some(provider_node), 40),
+        },
         max_job_price: 6,
     };
     WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([0x54; EdgeId::LENGTH]),
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: EdgeId::from_bytes([0x54; EdgeId::LENGTH]),
+            bond_terms: bond,
+        },
         private_policy_commitment: [0x55; 32],
         start_validity_blocks: 64,
         omission_bond: 11,
@@ -682,8 +696,8 @@ fn owned_terms_and_transaction_maxima_are_pinned() {
 /// open, now carrying two maximal `WebAuthn` party witnesses. Both fell by
 /// eight bytes when the response window left the payment terms for the
 /// kernel's one block-time constant.
-const TERMS_MAX: usize = 622;
-const TX_MAX: usize = 5_283;
+const TERMS_MAX: usize = 825;
+const TX_MAX: usize = 5_486;
 
 /// `Terms::decode` recomputes the terms commitment, and a work payment
 /// recomputes its embedded bond's commitment too. `SingleChunkHasher`
@@ -870,11 +884,11 @@ fn payment_close_wire_widths_are_pinned() {
     )));
     // Each native party witness is 70 bytes: its envelope, the
     // authority byte, and the 67-byte native `Auth`.
-    assert_eq!(present.encoded_size(), 890);
+    assert_eq!(present.encoded_size(), 1_093);
     // The maximum carries two maximal `WebAuthn` witnesses instead.
-    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_134);
+    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_337);
     // Absence encodes neither conditional field: 75 + 70 bytes shorter.
-    assert_eq!(golden_start(None).encoded_size(), 890 - 75 - 70);
+    assert_eq!(golden_start(None).encoded_size(), 1_093 - 75 - 70);
 
     let response = golden_response();
     assert_eq!(response.encoded_size(), 283);
@@ -884,7 +898,7 @@ fn payment_close_wire_widths_are_pinned() {
     // byte, and nothing else: the action's own tag is what selects it.
     let start_tx = Tx::move_action(Move::StartPaymentClose(present));
     let response_tx = Tx::move_action(Move::RespondPaymentClose(response));
-    assert_eq!(start_tx.encoded_size(), 893);
+    assert_eq!(start_tx.encoded_size(), 1_096);
     assert_eq!(response_tx.encoded_size(), 286);
 
     let freeze = Proof::freeze(
@@ -923,18 +937,19 @@ fn payment_close_bodies_round_trip_through_the_move_envelope() {
         golden_certificate(),
         PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
     );
-    let cases = [
-        Tx::move_action(Move::StartPaymentClose(golden_start(Some(certificate)))),
-        Tx::move_action(Move::StartPaymentClose(golden_start(None))),
-        Tx::move_action(Move::RespondPaymentClose(golden_response())),
-    ];
-
-    for tx in cases {
+    let round_trip = |tx: Tx| {
         let mut buf = [0; Tx::MAX_ENCODED_SIZE];
         let written = tx.write_to(&mut buf);
         assert_eq!(written, tx.encoded_size());
         assert_eq!(Tx::decode_exact(&buf[..written]), Ok(tx));
-    }
+    };
+    round_trip(Tx::move_action(Move::StartPaymentClose(golden_start(
+        Some(certificate),
+    ))));
+    round_trip(Tx::move_action(Move::StartPaymentClose(golden_start(None))));
+    round_trip(Tx::move_action(
+        Move::RespondPaymentClose(golden_response()),
+    ));
 }
 
 /// The certificate presence byte is exactly zero or one. Any other value
@@ -980,14 +995,14 @@ fn an_unassigned_move_tag_is_rejected() {
 /// changed domain is a consensus break rather than a refactor.
 #[test]
 fn payment_close_digests_are_pinned() {
-    const EARNED: &str = "55d200306df44a2d5d5f5ff5c720d079fafff6f200331f970b83dacc1c902dd3";
-    const NO_EARNED: &str = "e96cd5aae6d70014bc1e9c77bc319226c64dea6ceef0c8b96486e45dcd2d1e2b";
-    const SETTLEMENT: &str = "0129dce9afc030cdaac9c4a56de17cdccd87ca4374a866e4890d1d1736021c39";
-    const START: &str = "b5120d380975898b78a59986551903344dc15c44721ef1685e8e723f92a09aee";
-    const START_ID: &str = "c75e30d022f0c2f802ce42549f6c9be4fd598a6fc359ad32be1d1902ad217697";
-    const RESPONSE: &str = "cac40ee3a396923c00fc96e0bdc8d35945015ab28f5e4c2da6422ba84f13e689";
-    const FREEZE: &str = "4be31fb5fdee2aa895d88e5563883c93acf30ff6998e7da7df744d6fdabc4658";
-    const CONTEST: &str = "66e0d1ffa4aa15fa8b7874cfad29b25f419c48d51a0df58ce0019fb2378bf1e5";
+    const EARNED: &str = "51a1547aebfcc6efdd3adcf2f76cc666ccd9321b52cfc63a002169b8043a497a";
+    const NO_EARNED: &str = "6b46e34f21cb617f53314bdbfc3c63c6ca42cb4261a856d6f076e8ccff07fe35";
+    const SETTLEMENT: &str = "79a3e3de815bfcf84cffb13a36c954eead6792fd75f9fc235faf3f29e9782699";
+    const START: &str = "d1883792003fc884c2cf34c2ee5ab0cb034fcbe28e529e005e92313d522b746c";
+    const START_ID: &str = "e173a74b8b32cd3fb74dec67ddeb98f05b7de6aa44e0a2cd70f3b4eed0eb4606";
+    const RESPONSE: &str = "3a06ef66f48ac0c8b8d21a9fe600b32106fd4bf7e413e7bf2bef2be79822956b";
+    const FREEZE: &str = "29759dc96160e63316899c5a0647ccdbb54dd6190585772b462b995e0fd9659f";
+    const CONTEST: &str = "a21a98218cd83952f9780d73d2b8a68702aac1e3d9edcfbfececf3c1fa235e16";
 
     let edge = golden_edge();
     let terms = golden_terms_hash();
@@ -1044,7 +1059,7 @@ fn payment_close_digests_are_pinned() {
 /// changed places moves an assertion below. The round trip alone could
 /// not: an encoder and a decoder that swapped the same two fields agree
 /// with each other perfectly and disagree with every node that did not.
-const GOLDEN_BOND_LEASE: &str = "011f0211111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333344444444444444444444444444444444444444444444444444444444444444440000000000001092";
+const GOLDEN_BOND_LEASE: &str = "011f03111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333444444444444444444444444444444444444444444444444444444444444444400000000000010920000000000001093";
 
 /// The lease those bytes spell.
 ///
@@ -1082,6 +1097,7 @@ fn bond_lease_record_bytes_are_pinned() {
     );
     assert_eq!(lease.private_policy_commitment(), [0x44; 32]);
     assert_eq!(lease.admission_horizon(), 4_242);
+    assert_eq!(lease.filing_cutoff(), 4_243);
 
     // And the encoder puts them back exactly where they were found.
     let mut buf = [0; BondLease::ENCODED_SIZE];
@@ -1090,15 +1106,15 @@ fn bond_lease_record_bytes_are_pinned() {
     assert_hex(&buf[..written], GOLDEN_BOND_LEASE);
 }
 
-/// The widths the design fixes for the lease: 139 canonical bytes over
+/// The widths the design fixes for the lease: 147 canonical bytes over
 /// two registry chunks. Both numbers are consensus — the first decides
 /// what a reassembled value must measure, the second how many slots
 /// every reader consults before it may answer "unleased".
 #[test]
 fn bond_lease_wire_width_is_pinned() {
-    assert_eq!(BondLease::ENCODED_SIZE, 139);
-    assert_eq!(BondLease::MAX_ENCODED_SIZE, 139);
-    assert_eq!(golden_lease().encoded_size(), 139);
+    assert_eq!(BondLease::ENCODED_SIZE, 147);
+    assert_eq!(BondLease::MAX_ENCODED_SIZE, 147);
+    assert_eq!(golden_lease().encoded_size(), 147);
     assert_eq!(BOND_LEASE_CHUNKS, 2);
 }
 
@@ -1117,10 +1133,10 @@ fn a_lease_decodes_only_under_its_own_tag_and_version() {
     );
 
     let mut wrong_version = bytes;
-    wrong_version[2] = 3;
+    wrong_version[2] = 4;
     assert_eq!(
         BondLease::decode_exact(&wrong_version),
-        Err(DecodeError::InvalidTag { tag: 3 }),
+        Err(DecodeError::InvalidTag { tag: 4 }),
     );
 
     assert_eq!(
@@ -1265,11 +1281,11 @@ fn work_terms_hashes_are_pinned() {
     let payment = widest_work_payment();
     assert_hex(
         &Terms::work_payment(payment.clone()).hash().to_bytes(),
-        "a4cb8181e77829d51bf6275bbdeacd413eb0d182f6ae10c756c5b04908176f17",
+        "05bfddedcf3e75adc63f1422606a2bcd0976e1228ad3ca9684718273238ba2fd",
     );
     assert_hex(
-        &payment.bond_terms_hash().to_bytes(),
-        "a73c777546a3bff014c3fb3c1138acae228648b102fefdae31b1458269e7a954",
+        &payment.bond().expect("bonded fixture").1.hash().to_bytes(),
+        "b0edb13eea236e06dfe55b115e5afb2e74fc758842e6d91673230f3ebf74ae78",
     );
 }
 

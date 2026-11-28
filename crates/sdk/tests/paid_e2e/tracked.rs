@@ -261,7 +261,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
             sealing_while(
@@ -699,8 +699,8 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 .await
                 .unwrap();
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge()),
-                    session.descriptor().bond_edge()
+                    *bond.get_or_insert(session.descriptor().bond_edge().expect("bonded channel")),
+                    session.descriptor().bond_edge().expect("bonded channel")
                 );
                 let Some(ExecutionResult::Paid(result)) = execute(
                     ExecutionSession::Paid(&mut session),
@@ -814,7 +814,10 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             .await
             .expect("retained opening does not contact provider")
             .unwrap();
-            assert_eq!(Some(session.descriptor().bond_edge()), bond);
+            assert_eq!(
+                Some(session.descriptor().bond_edge().expect("bonded channel")),
+                bond
+            );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             session.shutdown().await;
             case.endpoint.close().await;
@@ -1019,7 +1022,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             );
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
             drop(attempt);

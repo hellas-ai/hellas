@@ -157,6 +157,13 @@ impl PaidFixture {
                 [Payout::new(signer(2).party_key(), 64); MAX_EDGE_OUTPUTS],
                 1,
             ),
+            slash_route: hellas_kernel::WorkSlashRoute {
+                client_award: hellas_kernel::Payout::new(
+                    hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                    0,
+                ),
+                remainder: hellas_kernel::Payout::new(signer(2).party_key(), 64),
+            },
             max_job_price: 40,
         };
         let funding = hellas_kernel::Funding::new(
@@ -180,8 +187,18 @@ impl PaidFixture {
         .unwrap();
         let bond_id = proposal.bond_edge();
         let terms = WorkPaymentTerms {
-            bond_edge: bond_id,
-            bond_terms: bond_terms.clone(),
+            timing: hellas_kernel::WorkPaymentTiming {
+                admission_blocks: 1,
+                dispatch_blocks: 1,
+                delivery_blocks: 1,
+                oracle_grace_blocks: 1,
+                evidence_blocks: 1,
+                response_window_ms: 120_000,
+            },
+            stake: hellas_kernel::WorkPaymentStake::Bonded {
+                bond_edge: bond_id,
+                bond_terms: bond_terms.clone(),
+            },
             private_policy_commitment: private_policy_commitment(
                 network,
                 &[9; 32],
@@ -207,7 +224,7 @@ impl PaidFixture {
             signer(2).party_key(),
             signer(1).party_key(),
             Terms::work_stake_bond(bond_terms).hash(),
-            0b10,
+            0b0100_0010,
         );
         let payment = edge(
             1000,
@@ -217,12 +234,13 @@ impl PaidFixture {
             payment_terms_hash(terms.clone()),
             0b11000,
         );
-        let mut lease = vec![1, 31, 2];
+        let mut lease = vec![1, 31, 3];
         lease.extend_from_slice(&bond_id.to_bytes());
         lease.extend_from_slice(&payment_id.to_bytes());
         lease.extend_from_slice(payment_terms_hash(terms.clone()).as_bytes());
         lease.extend_from_slice(&terms.private_policy_commitment);
         lease.extend_from_slice(&HORIZON.to_be_bytes());
+        lease.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
         let lease = hellas_kernel::parse_bond_lease(
             [0, 1].map(|index| {
                 RegistryChunk::split(
@@ -239,6 +257,7 @@ impl PaidFixture {
             .check_ready(&observed(1, &bond, &payment, lease, PendingSlot::Absent))
             .unwrap();
         let policy = hellas_channel::model::setup::ProviderChannelPolicy {
+            timing: hellas_channel::test_support::channel::TEST_TIMING,
             payment_policy: payment_policy(),
             network,
             policy_salt: [9; 32],

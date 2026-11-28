@@ -51,7 +51,7 @@ const VALUE: u64 = 100;
 const HORIZON: BlockHeight = BlockHeight::new(1_000);
 const OMISSION_BOND: u64 = 2;
 /// Blocks the response window spans: `at` stamps one block per second.
-const RESPONSE_WINDOW: u64 = hellas_kernel::RESPONSE_WINDOW_MS / 1_000;
+const RESPONSE_WINDOW: u64 = hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS / 1_000;
 
 const fn at(height: u64) -> Context {
     Context::new(
@@ -183,14 +183,31 @@ fn bond_terms(maker: PartyKeys, taker: PartyKeys, stake: u64) -> WorkStakeBondTe
         parties: Parties::new(maker, taker),
         timeout: HORIZON,
         timeout_outputs: payouts(&[maker.payout(stake, false)]),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: maker.payout(stake, false),
+        },
         max_job_price: 1,
     }
 }
 
 fn payment_terms(bond_edge: EdgeId, bond: WorkStakeBondTerms) -> Terms {
     Terms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
+        timing: hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 1,
+            dispatch_blocks: 1,
+            delivery_blocks: 1,
+            oracle_grace_blocks: 1,
+            evidence_blocks: 1,
+            response_window_ms: 120_000,
+        },
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms: bond,
+        },
         private_policy_commitment: [7; 32],
         start_validity_blocks: 8,
         omission_bond: OMISSION_BOND,
@@ -1103,13 +1120,9 @@ fn the_omission_penalty_is_keyed_to_role_not_key() {
     }
 }
 
-/// Finding 3 and C4: a thief holding N stakes O's delegated coins in a
-/// bond with a horizon of its choosing and leases it to a payment edge
-/// funded with its own dust. O exits the payment edge unilaterally with
-/// its own key, and then the bond — whose lease names an edge that no
-/// longer exists — times out at once instead of at the thief's horizon.
+/// The owner can settle a delegated payment while the evidence lease remains live.
 #[test]
-fn a_bond_whose_payment_edge_is_gone_times_out_at_once() {
+fn closing_the_payment_preserves_the_bond_until_the_filing_cutoff() {
     let mut state = genesis();
     let coin = delegate(&mut state, O_COIN, N);
     // The thief stakes as provider, O's coin, O's destination with N.
@@ -1163,8 +1176,15 @@ fn a_bond_whose_payment_edge_is_gone_times_out_at_once() {
             .all(|slot| channel.state.store().registry_chunk(*slot).is_some())
     );
 
-    // The lease outlived its channel, and no longer holds the bond.
-    let outcome = channel.apply(after_window(), &timeout);
+    channel.refuse(
+        at(HORIZON.get()),
+        &timeout,
+        ApplyError::InvalidProof {
+            input: bond_edge,
+            reason: InvalidProofReason::TimeoutNotReached,
+        },
+    );
+    let outcome = channel.apply(at(HORIZON.get() + 1), &timeout);
     assert_eq!(outcome.registry().len(), 2, "both lease chunks deleted");
     assert_eq!(channel.state.store().edge(bond_edge), None);
     assert!(
@@ -1181,6 +1201,26 @@ fn a_bond_whose_payment_edge_is_gone_times_out_at_once() {
             .map(|coin| (coin.owner(), coin.delegate())),
         Some((O, Some(N))),
     );
+}
+
+/// An external slash destination requires the stake owner's open signature.
+#[test]
+fn assigning_a_slash_award_requires_the_stake_owner() {
+    let mut state = genesis();
+    let funding = delegate(&mut state, O_COIN, N);
+    let mut terms = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE);
+    terms.slash_route.client_award = Payout::new(K, VALUE);
+    terms.slash_route.remainder = O_VIA_N.payout(0, false);
+    let bond = Terms::work_stake_bond(terms);
+    let unsigned = |authority| open(&[funding], &[], &bond, (authority, Authority::Owner));
+    let edge = edge_of(&[funding], &[], &bond);
+    refuse(
+        &mut state,
+        at(1),
+        &unsigned(Authority::Signer),
+        invalid_open(edge, InvalidOpenReason::SlashRouteRequiresOwner),
+    );
+    apply(&mut state, at(1), &unsigned(Authority::Owner));
 }
 
 /// A start's identifier is still bound to its digest and inclusion

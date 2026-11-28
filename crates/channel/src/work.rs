@@ -111,7 +111,7 @@ use hellas_rpc::pb::work::Refusable;
 use hex::encode as hex;
 
 use observation::Observation;
-pub use observation::{MAX_CERTIFIED_AGE, POLL, SETUP_POLL, check_certified_age};
+pub use observation::{ObservationTiming, check_certified_age};
 
 mod client_channel;
 pub use client_channel::{ClientChannel, ClientDriver, ClientObserver, ClientService};
@@ -2363,7 +2363,8 @@ impl WorkService {
 
     /// Requires a live background observer before accepting or releasing work.
     pub async fn require_observer(&self) -> Result<(), EndpointError> {
-        self.endpoint().await?.observation = Some(Observation::default());
+        let mut endpoint = self.endpoint().await?;
+        endpoint.observation = Some(Observation::new(observation_timing(endpoint.state())));
         Ok(())
     }
 
@@ -2374,7 +2375,7 @@ impl WorkService {
     ///
     /// [`EndpointError::CatchingUp`] when the decision is newer than the
     /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
-    /// is older than [`MAX_CERTIFIED_AGE`], and the binding errors.
+    /// is older than the channel's freshness bound, and the binding errors.
     pub async fn observe_ready(&self, ready: ReadyChannel) -> Result<(), EndpointError> {
         let mut endpoint = self.endpoint().await?;
         if ready.check_caught_up(endpoint.state().cursor().0).is_err() {
@@ -2383,9 +2384,10 @@ impl WorkService {
         let height = ready.finalized_height();
         let certified_at_ms = endpoint.state().certified_at_ms();
         endpoint.admit_new_work(ready)?;
+        let timing = observation_timing(endpoint.state());
         let confirmed = endpoint
             .observation
-            .get_or_insert_with(Observation::default)
+            .get_or_insert_with(|| Observation::new(timing))
             .confirm(height, certified_at_ms);
         drop(endpoint);
         self.changed.notify_waiters();
@@ -2395,10 +2397,11 @@ impl WorkService {
     /// Withdraws release permission after a coherent finalized readiness denial.
     /// The last policy remains available for recording completed upstream work.
     pub async fn observe_unavailable(&self, height: u64) -> Result<(), EndpointError> {
-        self.endpoint()
-            .await?
+        let mut endpoint = self.endpoint().await?;
+        let timing = observation_timing(endpoint.state());
+        endpoint
             .observation
-            .get_or_insert_with(Observation::default)
+            .get_or_insert_with(|| Observation::new(timing))
             .reject(height);
         self.changed.notify_waiters();
         Ok(())
@@ -2425,9 +2428,10 @@ impl WorkService {
         let mut endpoint = self.endpoint().await?;
         let height = endpoint.state().cursor().0;
         endpoint.ready = None;
+        let timing = observation_timing(endpoint.state());
         endpoint
             .observation
-            .get_or_insert_with(Observation::default)
+            .get_or_insert_with(|| Observation::new(timing))
             .reject(height);
         drop(endpoint);
         self.changed.notify_waiters();
@@ -2807,7 +2811,7 @@ impl WorkService {
     /// which is after its record is committed. Nothing on this path can
     /// acknowledge a payment the disk does not hold.
     async fn credit(&self, request: &AdmitCertificateRequest) -> AdmitCertificateResponse {
-        let deadline = tokio::time::Instant::now() + MAX_CERTIFIED_AGE;
+        let started = tokio::time::Instant::now();
         let outcome = loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -2816,6 +2820,7 @@ impl WorkService {
                 Ok(endpoint) => endpoint,
                 Err(error) => break Err(PaymentError::from(error)),
             };
+            let deadline = started + observation_timing(endpoint.state()).max_age;
             let result = endpoint.admit(request).await;
             // Only this typed refusal precedes any payment write. Retry the same
             // request against the updated journal after releasing its lock.
@@ -2907,6 +2912,10 @@ impl WorkHandler for WorkService {
     {
         Ok(self.credit(&request).await)
     }
+}
+
+fn observation_timing(state: &Channel) -> ObservationTiming {
+    ObservationTiming::new(state.channel().payment_terms().timing.response_window_ms)
 }
 
 /// Reads a `work_id` from exactly its 32 bytes.

@@ -663,15 +663,15 @@ fn check_payment_over_bond(
     bond_terms: &WorkStakeBondTerms,
     payment_terms: &WorkPaymentTerms,
 ) -> Result<(), SetupBundleError> {
-    if &payment_terms.bond_terms != bond_terms {
+    let Some((named, witness)) = payment_terms.bond() else {
+        return Err(SetupBundleError::BondWitnessMismatch);
+    };
+    if witness != bond_terms {
         return Err(SetupBundleError::BondWitnessMismatch);
     }
     let derived = Tx::edge_id_of(bond_funding, &Terms::work_stake_bond(bond_terms.clone()));
-    if payment_terms.bond_edge != derived {
-        return Err(SetupBundleError::BondEdgeMismatch {
-            named: payment_terms.bond_edge,
-            derived,
-        });
+    if named != derived {
+        return Err(SetupBundleError::BondEdgeMismatch { named, derived });
     }
     Ok(())
 }

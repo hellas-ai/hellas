@@ -23,7 +23,7 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             )
             .await
             .unwrap();
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
             let result = session
@@ -378,7 +378,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 vec![CLIENT_FUNDING, CLIENT_FUNDING]
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
             // Select another authenticated chain under the same home, then
@@ -465,7 +465,10 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             )
             .await
             .unwrap();
-            assert_eq!(retained.descriptor().bond_edge(), bond);
+            assert_eq!(
+                retained.descriptor().bond_edge().expect("bonded channel"),
+                bond
+            );
             assert_eq!(
                 *gate.amounts.lock().unwrap(),
                 vec![CLIENT_FUNDING, CLIENT_FUNDING]
@@ -806,7 +809,7 @@ fn cli_settles_paid_channel_without_provider() {
             )
             .await
             .unwrap();
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
             let result = session
@@ -821,7 +824,7 @@ fn cli_settles_paid_channel_without_provider() {
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             let query = hellas_chain::work_view::WorkChannelQuery {
-                bond_edge: bond,
+                bond_edge: Some(bond),
                 payment_edge: Some(session.descriptor().channel().payment_edge()),
                 funding: Default::default(),
             };
@@ -1055,7 +1058,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
                 .unwrap()
                 .unwrap();
             let channel = session.descriptor().channel().clone();
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
             case.provider.shutdown().await.unwrap();
@@ -1215,7 +1218,7 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             let channel = session.descriptor().channel().clone();
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
 
@@ -1235,12 +1238,12 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
                 .await
                 .unwrap();
             let opened = case.devnet.seal().await;
-            let deadline = opened.timestamp() + hellas_kernel::RESPONSE_WINDOW_MS;
+            let deadline = opened.timestamp() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS;
 
             // Blocks keep coming, one second of block time apiece, until the
             // provider's answer is in the slot. Nothing here answers for it.
             let query = hellas_chain::work_view::WorkChannelQuery {
-                bond_edge: channel.payment_terms().bond_edge,
+                bond_edge: channel.payment_terms().bond().map(|(edge, _)| edge),
                 payment_edge: Some(channel.payment_edge()),
                 funding: Default::default(),
             };

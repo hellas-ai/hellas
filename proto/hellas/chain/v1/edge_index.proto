@@ -154,6 +154,7 @@ message EdgeIndexAbsentObject {
 }
 
 message EdgeIndexPublicPayout {
+ optional bytes delegate = 3;
  bytes owner = 1;
  uint64 value = 2;
 }
@@ -172,6 +173,8 @@ message EdgeIndexWorkStakeBondTerms {
  uint64 timeout = 3;
  repeated EdgeIndexPublicPayout timeout_payouts = 4;
  uint64 max_job_price = 5;
+ EdgeIndexPublicPayout client_award = 6;
+ EdgeIndexPublicPayout remainder = 7;
 }
 
 message EdgeIndexWorkPaymentTerms {
@@ -184,9 +187,15 @@ message EdgeIndexWorkPaymentTerms {
  uint64 admission_horizon = 7;
  string private_policy_commitment = 8;
  uint64 omission_bond = 9;
- reserved 10; // The response window is the kernel const RESPONSE_WINDOW_MS.
+ reserved 10;
  uint64 start_validity_blocks = 11;
  repeated string allowed_close_kinds = 12;
+ uint64 admission_blocks = 13;
+ uint64 dispatch_blocks = 14;
+ uint64 delivery_blocks = 15;
+ uint64 oracle_grace_blocks = 16;
+ uint64 evidence_blocks = 17;
+ uint64 response_window_ms = 18;
 }
 
 message EdgeIndexOpening {
@@ -240,6 +249,7 @@ message EdgeIndexLeaseProjection {
  string payment_terms_hash = 3;
  string private_policy_commitment = 4;
  uint64 admission_horizon = 5;
+ uint64 filing_cutoff = 6;
 }
 
 message EdgeIndexPendingProjection {

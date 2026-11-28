@@ -130,7 +130,7 @@ async fn recover_funding_channels_inner(
         if client.owner().to_bytes() != *owner.principal().as_bytes()
             || client.signer() != owner.delegate()
             || client.payout_delegate() != Some(owner.delegate())
-            || descriptor.bond_edge() != setup.bond_edge
+            || descriptor.bond_edge() != Some(setup.bond_edge)
         {
             return Err(PaidClientError::InputMismatch(
                 "archived funding client identity",

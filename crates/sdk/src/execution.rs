@@ -600,7 +600,11 @@ pub async fn open_paid_session(
         session.shutdown().await;
         return Err(ExecutionError::Identity);
     };
-    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge()) {
+    let Some(bond) = descriptor.bond_edge() else {
+        session.shutdown().await;
+        return Err(ExecutionError::Identity);
+    };
+    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), bond) {
         session.shutdown().await;
         return Err(error.into());
     }
@@ -655,7 +659,10 @@ impl ExecutionAttempt {
         }
         self.newly_bound = false;
         let descriptor = session.descriptor();
-        purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge())?;
+        purchase.ensure_channel(
+            descriptor.channel().id(),
+            descriptor.bond_edge().ok_or(ExecutionError::Identity)?,
+        )?;
         Ok(purchase)
     }
 

@@ -457,36 +457,19 @@ pub(super) fn open_bond_lease<B: Batch>(
     let TermsProfile::WorkPayment(payment) = terms.profile() else {
         return Ok(RegistryDiff::empty());
     };
+    let Some((bond_edge, bond_terms)) = payment.bond() else {
+        return Ok(RegistryDiff::empty());
+    };
     let reject = |reason| ApplyError::InvalidOpen { output, reason };
 
-    // The bond has to be live *now*, in this block. A bond that has not
-    // landed yet and a bond that has already been closed are the same
-    // absent edge, and both are reported as the missing object they
-    // are: an open whose bond arrives in a later block is early, not
-    // wrong, and the host distinguishes those two for its mempool.
     let bond = batch
-        .edge(payment.bond_edge)
-        .ok_or(ApplyError::MissingEdge {
-            id: payment.bond_edge,
-        })?;
-    // The embedded witness is the bond's own canonical `Terms` bytes,
-    // so this single comparison decides everything the payment claims
-    // about the bond: its profile, its stake and award, its horizon,
-    // and its two parties. §2.1's mirrored-parties requirement is
-    // enforced by `check_work_payment_terms` against that witness and
-    // reaches the live edge through this equality — an edge carries the
-    // parties of the terms that opened it, so a second comparison here
-    // could not fail without a hash collision.
-    if bond.terms() != payment.bond_terms_hash() {
+        .edge(bond_edge)
+        .ok_or(ApplyError::MissingEdge { id: bond_edge })?;
+    // The embedded terms bind the live bond, parties, recovery and slash routing.
+    if bond.terms() != bond_terms.hash() {
         return Err(reject(InvalidOpenReason::WorkBondTermsMismatch));
     }
-    // §2.1 also requires the open height to be strictly below the
-    // admission horizon. It is not rechecked here: a payment's
-    // `Terms::timeout()` *is* its admission horizon, and
-    // `open_lifetime_fee` has already refused every open whose horizon
-    // is not strictly in the future. A copy of that rule at this site
-    // would be a branch no input could reach.
-    if read_bond_lease(batch, context.network(), payment.bond_edge)
+    if read_bond_lease(batch, context.network(), bond_edge)
         .map_err(|fault| reject(InvalidOpenReason::WorkBondLeaseFault { fault }))?
         .is_some()
     {
@@ -494,11 +477,14 @@ pub(super) fn open_bond_lease<B: Batch>(
     }
 
     let lease = BondLease::opened(
-        payment.bond_edge,
+        bond_edge,
         output,
         terms.hash(),
         payment.private_policy_commitment,
         payment.admission_horizon().get(),
+        payment
+            .filing_cutoff()
+            .ok_or_else(|| reject(InvalidOpenReason::WorkTimingOutOfRange))?,
     );
     // `None` is unreachable for this fixed-width record; it is a
     // rejection rather than a panic because this runs on the apply path.

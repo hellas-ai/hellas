@@ -450,6 +450,7 @@ fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvoca
     )
     .unwrap();
     let policy = ProviderChannelPolicy {
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         payment_policy: payment_policy(),
         network: hellas_kernel::NetworkId::new("paid-client-test").unwrap(),
         policy_salt: [8; 32],

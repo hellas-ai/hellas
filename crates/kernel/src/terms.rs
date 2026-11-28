@@ -73,14 +73,9 @@ const WORK_STAKE_BOND_TAG: u8 = 4;
 
 /// Stake a work channel leases.
 ///
-/// The maker is the provider funding the stake; the taker is the client
-/// the channel serves. The bond admits only `Timeout`, which returns the
-/// stake permissionlessly to the provider: immediately while no live
-/// payment edge leases it, and at `timeout` — also the channel's
-/// admission horizon — otherwise.
-///
-/// The stake is the edge's own locked value. There is deliberately no
-/// second `stake` scalar to disagree with it.
+/// The provider funds the bond. Timeout recovers its committed payout
+/// immediately when unleased, or at the lease's filing cutoff. A Violation
+/// consumes the leased bond under its committed slash route.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct WorkStakeBondTerms {
     /// Maker = provider (stake funder), taker = client.
@@ -94,54 +89,68 @@ pub struct WorkStakeBondTerms {
     /// Largest job price this bond may cover. At least 1 — a bond that
     /// can cover no job is not a bond.
     pub max_job_price: u64,
+    /// Award and remainder payable for a proven violation.
+    pub slash_route: WorkSlashRoute,
+}
+
+/// Ordered destinations and amounts distributed by a Violation close.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub struct WorkSlashRoute {
+    /// Negotiated client award, including the payout destination.
+    pub client_award: Payout,
+    /// Destination of the remaining distributable stake.
+    pub remainder: Payout,
+}
+
+impl WorkSlashRoute {
+    /// Payouts in committed order. Zero allocations create no coins.
+    #[must_use]
+    pub fn outputs(&self) -> List<Payout, MAX_EDGE_OUTPUTS> {
+        let mut outputs = [Payout::default(); MAX_EDGE_OUTPUTS];
+        let mut count = 0;
+        for (slot, payout) in outputs.iter_mut().zip(
+            [self.client_award, self.remainder]
+                .into_iter()
+                .filter(|p| p.value() != 0),
+        ) {
+            *slot = payout;
+            count += 1;
+        }
+        List::take(outputs, count)
+    }
+}
+
+/// Stake backing a work payment. Bonded parties and horizon come from the
+/// committed bond. Unbonded channels commit those values directly.
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bond terms are stored inline in the allocation-free kernel"
+)]
+pub enum WorkPaymentStake {
+    /// The referenced provider bond must be live and available at open.
+    Bonded {
+        /// Edge funded by the provider.
+        bond_edge: EdgeId,
+        /// Canonical terms of that edge.
+        bond_terms: WorkStakeBondTerms,
+    },
+    /// The parties accept work without provider stake.
+    Unbonded {
+        /// Client (maker) and provider (taker).
+        parties: Parties,
+        /// Exclusive upper bound for job payment deadlines.
+        horizon: BlockHeight,
+    },
 }
 
 /// Terms of the payment edge of a work channel.
-///
-/// The client is the maker and funds the capacity; the provider is the
-/// taker and earns against it off-chain. The body embeds the complete
-/// canonical bytes of the bond it names, so the kernel can bind a
-/// payment to one exact bond policy without a second state read at
-/// signing time.
-///
-/// The parties and the admission horizon are *derived* from that
-/// embedded bond, not spelled out beside it. A second spelling could
-/// only ever disagree with the first, and the rule that rejected the
-/// disagreement was carrying both spellings to justify itself.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct WorkPaymentTerms {
-    /// Edge holding the bond that insures this channel's work.
-    ///
-    /// Naming an edge id from inside terms looks circular, because an
-    /// edge id is `H(funding, terms_hash)` of the edge it names. It is
-    /// not: this is a *different* edge. The bond is opened first, by the
-    /// provider, from its own funding under its own
-    /// [`WorkStakeBondTerms`]; only then can a payment name it. The
-    /// reference points backwards in time, so the two ids form a chain,
-    /// never a cycle.
-    ///
-    /// What the field adds over [`Self::bond_terms`] is narrower than it
-    /// looks, and worth stating so nobody deletes it as redundant. The
-    /// embedded body already yields the bond's terms hash, so of the two
-    /// inputs to the bond's id — its funding and its terms hash — only
-    /// the funding is new information here. This field is therefore not
-    /// "which policy", which the body already fixes; it is "which
-    /// *instantiation* of that policy", i.e. the exact coins the
-    /// provider staked. Carrying the funding instead would be larger and
-    /// would still need the id derived at every lookup, and the id is
-    /// what the store is keyed by.
-    ///
-    /// The useful consequence: this payment's own id commits to
-    /// `bond_edge`, which commits to the bond's funding and terms, so a
-    /// payment edge transitively commits to the whole bond. It cannot be
-    /// re-pointed at a different bond without becoming a different edge.
-    /// That is why leasing the bond at open (see
-    /// `tx::work::open_bond_lease`) is enough on its own, with no
-    /// separate proof binding the two objects together.
-    pub bond_edge: EdgeId,
-    /// Complete bond terms the payment commits to. Their commitment is
-    /// derived, not carried twice: see [`Self::bond_terms_hash`].
-    pub bond_terms: WorkStakeBondTerms,
+    /// Job margins and response window committed at open.
+    pub timing: crate::WorkPaymentTiming,
+    /// Stake and admission commitment.
+    pub stake: WorkPaymentStake,
     /// Salted commitment to the bilateral risk and credit policy. The
     /// body stays private until a game reveals it.
     pub private_policy_commitment: [u8; HASH_LENGTH],
@@ -153,41 +162,66 @@ pub struct WorkPaymentTerms {
 }
 
 impl WorkPaymentTerms {
-    /// Returns the commitment to the embedded bond terms.
-    ///
-    /// Derived, not stored: the body already carries the bond's
-    /// complete canonical bytes.
+    /// First height at which a leased stake can be recovered.
     #[must_use]
-    pub fn bond_terms_hash(&self) -> TermsHash {
-        work_stake_bond_terms_hash(&self.bond_terms)
+    pub const fn filing_cutoff(&self) -> Option<u64> {
+        match &self.stake {
+            WorkPaymentStake::Bonded { bond_terms, .. } => bond_terms
+                .timeout
+                .get()
+                .checked_add(self.timing.evidence_blocks),
+            WorkPaymentStake::Unbonded { .. } => None,
+        }
     }
 
-    /// Returns the payment edge's parties: the bond's, mirrored.
-    ///
-    /// The client funds this edge and is the bond's taker; the provider
-    /// stakes the bond and earns here. One source, so the two edges
-    /// cannot describe different pairings.
+    /// Returns the bond backing this payment, when the channel is staked.
+    #[must_use]
+    pub const fn bond(&self) -> Option<(EdgeId, &WorkStakeBondTerms)> {
+        match &self.stake {
+            WorkPaymentStake::Bonded {
+                bond_edge,
+                bond_terms,
+            } => Some((*bond_edge, bond_terms)),
+            WorkPaymentStake::Unbonded { .. } => None,
+        }
+    }
+
+    /// Client and provider keys in payment order.
     #[must_use]
     pub const fn parties(&self) -> Parties {
-        let bond = self.bond_terms.parties;
-        Parties::new(bond.taker(), bond.maker())
+        match &self.stake {
+            WorkPaymentStake::Bonded { bond_terms, .. } => {
+                Parties::new(bond_terms.parties.taker(), bond_terms.parties.maker())
+            }
+            WorkPaymentStake::Unbonded { parties, .. } => *parties,
+        }
     }
 
-    /// Returns the last height at which a job may be admitted, and the
-    /// rent horizon the edge pays for.
-    ///
-    /// It is the bond's timeout, because a job admitted with no live
-    /// bond left to insure it is exactly what one horizon prevents. It
-    /// is not a refund deadline: this shape has no timeout close.
-    /// Passing this height retires the channel's capacity to admit work
-    /// and nothing else — it does not release the edge, does not pay
-    /// anyone, and does not start a clock that will. An abandoned
-    /// payment edge is settled by a co-signed `Freeze` or by the
-    /// unilateral `Adjudicated` route, and by nothing else, however long
-    /// it is left.
+    /// Exclusive upper bound for the payment deadline of any admitted job.
     #[must_use]
     pub const fn admission_horizon(&self) -> BlockHeight {
-        self.bond_terms.timeout
+        match &self.stake {
+            WorkPaymentStake::Bonded { bond_terms, .. } => bond_terms.timeout,
+            WorkPaymentStake::Unbonded { horizon, .. } => *horizon,
+        }
+    }
+
+    /// Signing domain shared by a channel's job authorizations and results.
+    #[must_use]
+    pub fn channel_id(&self, network: crate::NetworkId, edge: EdgeId) -> hellas_xet::XetHash {
+        let mut hash = hellas_xet::SingleChunkHasher::new();
+        hash.update(b"hellas.work.channel.v3");
+        network.encode_to(&mut hash);
+        hash.update(edge.as_bytes());
+        hash.update(Terms::work_payment(self.clone()).hash().as_bytes());
+        if let Some((bond_edge, terms)) = self.bond() {
+            hash.update(&[1]);
+            hash.update(bond_edge.as_bytes());
+            hash.update(terms.hash().as_bytes());
+        } else {
+            hash.update(&[0]);
+        }
+        hash.finalize()
     }
 }
 
@@ -332,6 +366,14 @@ impl Terms {
 /// The preimage is the bond's standalone `Terms` encoding, which is
 /// exactly the witness a work-payment body embeds; a payment can
 /// therefore name its bond by the same hash the bond edge stores.
+impl WorkStakeBondTerms {
+    /// Canonical terms hash carried by a bond edge.
+    #[must_use]
+    pub fn hash(&self) -> TermsHash {
+        work_stake_bond_terms_hash(self)
+    }
+}
+
 fn work_stake_bond_terms_hash(bond: &WorkStakeBondTerms) -> TermsHash {
     let mut hasher = hellas_xet::SingleChunkHasher::new();
     hasher.update(crate::consts::TERMS_WORK_STAKE_BOND);
@@ -409,13 +451,16 @@ impl Encode for WorkStakeBondTerms {
     const MAX_ENCODED_SIZE: usize = Parties::MAX_ENCODED_SIZE
         + BlockHeight::MAX_ENCODED_SIZE
         + <List<Payout, MAX_EDGE_OUTPUTS> as Encode>::MAX_ENCODED_SIZE
-        + u64::MAX_ENCODED_SIZE;
+        + u64::MAX_ENCODED_SIZE
+        + 2 * Payout::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
         self.parties.encoded_size()
             + BlockHeight::MAX_ENCODED_SIZE
             + self.timeout_outputs.encoded_size()
             + u64::MAX_ENCODED_SIZE
+            + self.slash_route.client_award.encoded_size()
+            + self.slash_route.remainder.encoded_size()
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
@@ -423,6 +468,8 @@ impl Encode for WorkStakeBondTerms {
         self.timeout.encode_to(writer);
         self.timeout_outputs.encode_to(writer);
         self.max_job_price.encode_to(writer);
+        self.slash_route.client_award.encode_to(writer);
+        self.slash_route.remainder.encode_to(writer);
     }
 }
 
@@ -439,6 +486,10 @@ impl Decode for WorkStakeBondTerms {
                 timeout,
                 timeout_outputs,
                 max_job_price,
+                slash_route: WorkSlashRoute {
+                    client_award: decode_field(buf, &mut consumed)?,
+                    remainder: decode_field(buf, &mut consumed)?,
+                },
             },
             consumed,
         ))
@@ -446,21 +497,45 @@ impl Decode for WorkStakeBondTerms {
 }
 
 impl Encode for WorkPaymentTerms {
-    const MAX_ENCODED_SIZE: usize = EdgeId::MAX_ENCODED_SIZE
+    const MAX_ENCODED_SIZE: usize = 1
+        + EdgeId::MAX_ENCODED_SIZE
         + WORK_STAKE_BOND_WITNESS_MAX_SIZE
         + HASH_LENGTH
+        + crate::WorkPaymentTiming::MAX_ENCODED_SIZE
         + 2 * u64::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        EdgeId::MAX_ENCODED_SIZE
-            + work_stake_bond_witness_size(&self.bond_terms)
+        let stake_size = match &self.stake {
+            WorkPaymentStake::Bonded { bond_terms, .. } => {
+                EdgeId::MAX_ENCODED_SIZE + work_stake_bond_witness_size(bond_terms)
+            }
+            WorkPaymentStake::Unbonded { parties, horizon } => {
+                parties.encoded_size() + horizon.encoded_size()
+            }
+        };
+        1 + stake_size
             + HASH_LENGTH
+            + crate::WorkPaymentTiming::MAX_ENCODED_SIZE
             + 2 * u64::MAX_ENCODED_SIZE
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
-        self.bond_edge.encode_to(writer);
-        encode_work_stake_bond_witness(writer, &self.bond_terms);
+        self.timing.encode_to(writer);
+        match &self.stake {
+            WorkPaymentStake::Bonded {
+                bond_edge,
+                bond_terms,
+            } => {
+                1u8.encode_to(writer);
+                bond_edge.encode_to(writer);
+                encode_work_stake_bond_witness(writer, bond_terms);
+            }
+            WorkPaymentStake::Unbonded { parties, horizon } => {
+                0u8.encode_to(writer);
+                parties.encode_to(writer);
+                horizon.encode_to(writer);
+            }
+        }
         self.private_policy_commitment.encode_to(writer);
         self.start_validity_blocks.encode_to(writer);
         self.omission_bond.encode_to(writer);
@@ -470,20 +545,34 @@ impl Encode for WorkPaymentTerms {
 impl Decode for WorkPaymentTerms {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut consumed = 0;
-        let bond_edge = decode_field(buf, &mut consumed)?;
-        let rest = buf.get(consumed..).ok_or(DecodeError::InvalidConsumption {
-            consumed,
-            available: buf.len(),
-        })?;
-        let (bond_terms, witness_size) = decode_work_stake_bond_witness(rest)?;
-        consumed += witness_size;
+        let timing = decode_field(buf, &mut consumed)?;
+        let stake = match decode_field(buf, &mut consumed)? {
+            0u8 => WorkPaymentStake::Unbonded {
+                parties: decode_field(buf, &mut consumed)?,
+                horizon: decode_field(buf, &mut consumed)?,
+            },
+            1 => {
+                let bond_edge = decode_field(buf, &mut consumed)?;
+                let rest = buf.get(consumed..).ok_or(DecodeError::InvalidConsumption {
+                    consumed,
+                    available: buf.len(),
+                })?;
+                let (bond_terms, size) = decode_work_stake_bond_witness(rest)?;
+                consumed += size;
+                WorkPaymentStake::Bonded {
+                    bond_edge,
+                    bond_terms,
+                }
+            }
+            tag => return Err(DecodeError::InvalidTag { tag }),
+        };
         let private_policy_commitment = decode_field(buf, &mut consumed)?;
         let start_validity_blocks = decode_field(buf, &mut consumed)?;
         let omission_bond = decode_field(buf, &mut consumed)?;
         Ok((
             Self {
-                bond_edge,
-                bond_terms,
+                timing,
+                stake,
                 private_policy_commitment,
                 start_validity_blocks,
                 omission_bond,
@@ -608,14 +697,31 @@ mod tests {
             parties: Parties::new(PartyKeys::sole(provider), PartyKeys::sole(client)),
             timeout: BlockHeight::new(77),
             timeout_outputs: List::take(outputs, 1),
+            slash_route: crate::WorkSlashRoute {
+                client_award: crate::Payout::new(
+                    crate::Key::from_bytes([0; crate::Key::LENGTH]),
+                    0,
+                ),
+                remainder: crate::Payout::new(provider, 12),
+            },
             max_job_price: 4,
         }
     }
 
     fn sample_payment() -> WorkPaymentTerms {
         WorkPaymentTerms {
-            bond_edge: EdgeId::from_bytes([5; EdgeId::LENGTH]),
-            bond_terms: sample_work_bond(),
+            timing: crate::WorkPaymentTiming {
+                admission_blocks: 1,
+                dispatch_blocks: 1,
+                delivery_blocks: 1,
+                oracle_grace_blocks: 1,
+                evidence_blocks: 1,
+                response_window_ms: 120_000,
+            },
+            stake: crate::WorkPaymentStake::Bonded {
+                bond_edge: EdgeId::from_bytes([5; EdgeId::LENGTH]),
+                bond_terms: sample_work_bond(),
+            },
             private_policy_commitment: [6; HASH_LENGTH],
             start_validity_blocks: 8,
             omission_bond: 3,
@@ -655,17 +761,16 @@ mod tests {
         assert_eq!(terms.hash(), expected);
         // Every one of these is derived from the embedded bond: there
         // is no second spelling to disagree with.
-        let bond = &payment.bond_terms;
+        let Some((_, bond)) = payment.bond() else {
+            panic!("bonded fixture")
+        };
         assert_eq!(
             terms.parties(),
             Parties::new(bond.parties.taker(), bond.parties.maker()),
         );
         assert_eq!(terms.timeout(), bond.timeout);
         assert_eq!(payment.admission_horizon(), bond.timeout);
-        assert_eq!(
-            payment.bond_terms_hash(),
-            Terms::work_stake_bond(bond.clone()).hash()
-        );
+        assert_eq!(bond.hash(), Terms::work_stake_bond(bond.clone()).hash());
         assert_eq!(terms.timeout_outputs(), None);
         round_trip(&terms);
     }
@@ -675,13 +780,16 @@ mod tests {
     #[test]
     fn embedded_bond_witness_hashes_as_a_standalone_bond() {
         let payment = sample_payment();
-        let standalone = Terms::work_stake_bond(payment.bond_terms.clone());
+        let Some((_, bond)) = payment.bond() else {
+            panic!("bonded fixture")
+        };
+        let standalone = Terms::work_stake_bond(bond.clone());
 
-        assert_eq!(payment.bond_terms_hash(), standalone.hash());
+        assert_eq!(bond.hash(), standalone.hash());
 
         let mut witness = [0; WORK_STAKE_BOND_WITNESS_MAX_SIZE];
         let mut writer = BufferWriter::new(&mut witness);
-        encode_work_stake_bond_witness(&mut writer, &payment.bond_terms);
+        encode_work_stake_bond_witness(&mut writer, bond);
         let written = writer.position();
         let mut standalone_bytes = [0; TermsBody::MAX_ENCODED_SIZE];
         let standalone_written = standalone.write_to(&mut standalone_bytes);
@@ -837,7 +945,8 @@ mod tests {
             Parties::MAX_ENCODED_SIZE
                 + BlockHeight::MAX_ENCODED_SIZE
                 + <List<Payout, MAX_EDGE_OUTPUTS> as Encode>::MAX_ENCODED_SIZE
-                + u64::MAX_ENCODED_SIZE,
+                + u64::MAX_ENCODED_SIZE
+                + 2 * Payout::MAX_ENCODED_SIZE,
             WorkStakeBondTerms::MAX_ENCODED_SIZE,
         );
         assert_eq!(
@@ -848,11 +957,18 @@ mod tests {
         let maker = Key::from_bytes([1; Key::LENGTH]);
         let delegate = Some(Key::from_bytes([3; Key::LENGTH]));
         let mut widest = sample_payment();
-        widest.bond_terms.parties = Parties::new(
+        let WorkPaymentStake::Bonded { bond_terms, .. } = &mut widest.stake else {
+            panic!("bonded fixture")
+        };
+        bond_terms.slash_route = WorkSlashRoute {
+            client_award: Payout::delegated(maker, delegate, 1),
+            remainder: Payout::delegated(maker, delegate, 2),
+        };
+        bond_terms.parties = Parties::new(
             PartyKeys::new(maker, Key::from_bytes([4; Key::LENGTH]), delegate),
             PartyKeys::new(Key::from_bytes([2; Key::LENGTH]), maker, delegate),
         );
-        widest.bond_terms.timeout_outputs =
+        bond_terms.timeout_outputs =
             List::all([Payout::delegated(maker, delegate, 7); MAX_EDGE_OUTPUTS]);
         let terms = Terms::work_payment(widest);
         assert_eq!(terms.encoded_size(), Terms::MAX_ENCODED_SIZE);

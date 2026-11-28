@@ -54,6 +54,7 @@ use iroh::{Endpoint, SecretKey};
 use std::sync::Arc;
 
 use crate::work_config::WorkConfig;
+use hellas_channel::work::ObservationTiming;
 
 /// Options shared by all jobs on a paid channel.
 #[derive(Clone)]
@@ -126,8 +127,8 @@ impl SessionFundingOptions {
 
 /// Chain reads keep their recovery bound even when the caller sets none.
 pub(crate) fn read_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.map_or(hellas_channel::work::MAX_CERTIFIED_AGE, |timeout| {
-        timeout.min(hellas_channel::work::MAX_CERTIFIED_AGE)
+    timeout.map_or(ObservationTiming::BEFORE_OFFER.max_age, |timeout| {
+        timeout.min(ObservationTiming::BEFORE_OFFER.max_age)
     })
 }
 
@@ -135,7 +136,7 @@ pub(crate) fn read_timeout(timeout: Option<Duration>) -> Duration {
 /// spans blocks, not one read, so the caller's deadline bounds it; without
 /// one it keeps the read bound.
 pub(crate) fn funding_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.unwrap_or(hellas_channel::work::MAX_CERTIFIED_AGE)
+    timeout.unwrap_or(ObservationTiming::BEFORE_OFFER.max_age)
 }
 
 /// The channel's readiness from a confirmation that has not lapsed, within
@@ -296,7 +297,14 @@ async fn observe_client(
     let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
     tokio::time::timeout(
-        hellas_channel::work::MAX_CERTIFIED_AGE,
+        ObservationTiming::new(
+            descriptor
+                .channel()
+                .payment_terms()
+                .timing
+                .response_window_ms,
+        )
+        .max_age,
         async {
             let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
             let observed = snapshot.observed_channel();
@@ -322,6 +330,13 @@ fn spawn_observer(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut source_config = config.clone();
+        let timing = ObservationTiming::new(
+            descriptor
+                .channel()
+                .payment_terms()
+                .timing
+                .response_window_ms,
+        );
         loop {
             if client
                 .with_state(|state| state.close_settled().is_some())
@@ -338,13 +353,7 @@ fn spawn_observer(
                 let _ = client.suspend().await;
                 tracing::debug!(%error, "paid client observation unavailable");
                 source_config.chain.rotate_validators();
-                match crate::client_chain::connect_at(
-                    &source_config,
-                    hellas_channel::work::MAX_CERTIFIED_AGE,
-                    floor,
-                )
-                .await
-                {
+                match crate::client_chain::connect_at(&source_config, timing.max_age, floor).await {
                     Ok(next) => remote = next,
                     Err(error) => {
                         tracing::debug!(%error, "waiting for a verified remote chain source");
@@ -355,9 +364,7 @@ fn spawn_observer(
             // aged block leaves less than the age bound, and waiting a whole
             // POLL after it would refuse new money while fresher blocks exist.
             let left = client.freshness().await.unwrap_or_default();
-            let next = hellas_channel::work::POLL
-                .min(left / 2)
-                .max(hellas_channel::work::SETUP_POLL);
+            let next = timing.poll.min(left / 2).max(timing.setup_poll);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "inventory class B/C: the certified-read poll the response window is sized for"
@@ -630,7 +637,13 @@ impl PaidWorkSession {
             check_client_party(&bundle, owner.principal(), &settlement_key)?;
         }
         if setup.state().revision() == Some(2) {
-            exchange_setup(&dialer, &mut setup, args.timeout).await?;
+            exchange_setup(
+                &dialer,
+                &mut setup,
+                args.timeout,
+                ObservationTiming::new(policy.timing.response_window_ms),
+            )
+            .await?;
         }
         if setup.state().revision() != Some(3) {
             return Err(PaidClientError::MissingState(
@@ -704,7 +717,7 @@ impl PaidWorkSession {
                         tracing::debug!(%error, "paid client observation unavailable");
                         source_config.chain.rotate_validators();
                         match crate::client_chain::connect_at(
-                            &source_config, hellas_channel::work::MAX_CERTIFIED_AGE, floor,
+                            &source_config, ObservationTiming::new(policy.timing.response_window_ms).max_age, floor,
                         ).await {
                             // A new source is read from its next block on, which also
                             // paces a source whose reads keep failing.
@@ -808,7 +821,9 @@ impl PaidWorkSession {
         if let Some(purchase) = purchase {
             purchase.begin(
                 self.descriptor.channel().id(),
-                self.descriptor.bond_edge(),
+                self.descriptor
+                    .bond_edge()
+                    .ok_or(PaidClientError::MissingState("funded setup bond"))?,
                 nonce,
                 prepared.request.commitment()?.digest(),
             )?;
@@ -1414,7 +1429,12 @@ impl PaidDelivery {
         }
         client.client().await?.verified(work_id, &prepared).await?;
         Ok(PaidWorkResult {
-            bond_edge: ready.channel().payment_terms().bond_edge,
+            bond_edge: ready
+                .channel()
+                .payment_terms()
+                .bond()
+                .ok_or(PaidClientError::MissingState("funded setup bond"))?
+                .0,
             payment_edge: ready.channel().payment_edge(),
             channel_id: ready.channel().id(),
             work_id,
@@ -1466,8 +1486,11 @@ fn payment_terms(
     omission_bond: u64,
 ) -> WorkPaymentTerms {
     WorkPaymentTerms {
-        bond_edge: bundle.bond_edge(),
-        bond_terms: bundle.bond_terms().clone(),
+        timing: policy.timing,
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: bundle.bond_edge(),
+            bond_terms: bundle.bond_terms().clone(),
+        },
         private_policy_commitment: private_policy_commitment(
             config.network(),
             &policy.policy_salt,
@@ -1494,7 +1517,7 @@ async fn drive_setup(
             .ok_or(PaidClientError::MissingState("setup names no payment edge"))?;
         let snapshot = chain
             .work_channel_snapshot(WorkChannelQuery {
-                bond_edge: query.bond_edge,
+                bond_edge: Some(query.bond_edge),
                 payment_edge: query.payment_edge,
                 funding: query.funding.clone(),
             })
@@ -1566,6 +1589,7 @@ async fn exchange_setup(
     dialer: &ProviderDialer,
     setup: &mut SetupEndpoint,
     timeout: Option<Duration>,
+    timing: ObservationTiming,
 ) -> Result<()> {
     let request = prepare_setup_exchange(setup);
     within(timeout, "setup exchange", async {
@@ -1580,7 +1604,7 @@ async fn exchange_setup(
                     refusal,
                     ..
                 }) if refusal.is_retryable() => {
-                    tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+                    tokio::time::sleep(timing.setup_poll).await;
                 }
                 result => return Ok(result?),
             }

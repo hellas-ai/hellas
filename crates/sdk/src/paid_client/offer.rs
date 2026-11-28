@@ -81,7 +81,7 @@ impl OfferConnection {
             .to_vec();
         retry_offer(
             super::read_timeout(args.timeout),
-            hellas_channel::work::SETUP_POLL,
+            hellas_channel::work::ObservationTiming::BEFORE_OFFER.setup_poll,
             || {
                 hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::RequestOffer>(
                     &self.transport,
@@ -356,7 +356,7 @@ impl RetainedSetups {
             if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: store.state().bond_edge(),
+                        bond_edge: Some(store.state().bond_edge()),
                         payment_edge: store.state().payment_edge(),
                         funding: store.state().funding_coins(),
                     })
@@ -373,7 +373,7 @@ impl RetainedSetups {
             {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: store.state().bond_edge(),
+                        bond_edge: Some(store.state().bond_edge()),
                         payment_edge: Some(payment),
                         funding: Default::default(),
                     })

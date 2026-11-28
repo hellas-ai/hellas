@@ -62,7 +62,7 @@ fn component_sizes() {
     // A work payment holds a whole bond body, so `Terms` is sized by
     // that nesting rather than by its own fields.
     assert!(
-        size_of::<Terms>() <= 768,
+        size_of::<Terms>() <= 896,
         "Terms size {}",
         size_of::<Terms>()
     );

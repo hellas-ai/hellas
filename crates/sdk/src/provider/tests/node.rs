@@ -955,7 +955,7 @@ async fn an_unanswered_submission_fails_the_source_instead_of_stalling_the_clock
     let source = UnansweredSubmissions(Chain::routed([
         first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
         second.channel_snapshot(
-            second.bond_terms().timeout.get(),
+            second.payment_terms().filing_cutoff().unwrap(),
             Some(second.live_bond()),
             None,
         ),
@@ -988,7 +988,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     let source = Chain::routed([
         first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
         second.channel_snapshot(
-            second.bond_terms().timeout.get(),
+            second.payment_terms().filing_cutoff().unwrap(),
             Some(second.live_bond()),
             None,
         ),
@@ -1008,7 +1008,11 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
         None,
         Some(pending_contest(true)),
     ));
-    source.set_snapshot(second.channel_snapshot(second.bond_terms().timeout.get(), None, None));
+    source.set_snapshot(second.channel_snapshot(
+        second.payment_terms().filing_cutoff().unwrap(),
+        None,
+        None,
+    ));
     assert!(
         runner.tick(&source).await,
         "the next tick advances A through its finalized response to adjudication"
@@ -1144,7 +1148,7 @@ fn contest_time_ms() -> u64 {
 
 /// Block time at which the fixture contest's response window shuts.
 fn response_deadline_ms() -> u64 {
-    contest_time_ms() + hellas_kernel::RESPONSE_WINDOW_MS
+    contest_time_ms() + hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS
 }
 
 fn network() -> NetworkId {
@@ -1242,6 +1246,7 @@ fn payment_terms() -> WorkPaymentTerms {
 
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         payment_policy: payment_policy(),
         network: network(),
         policy_salt: SALT,
@@ -1676,7 +1681,7 @@ fn channel_snapshot(
 ) -> WorkChannelSnapshot {
     WorkChannelSnapshot::new(
         WorkChannelQuery {
-            bond_edge: bond_edge(),
+            bond_edge: Some(bond_edge()),
             payment_edge: Some(payment_edge()),
             funding: BTreeSet::new(),
         },
@@ -1782,12 +1787,13 @@ fn live_payment() -> Edge {
 /// Canonical registry chunks for this payment channel's bond lease.
 fn live_lease_slots() -> [Option<RegistryChunk>; 2] {
     let terms = payment_terms();
-    let mut value = vec![1, 31, 2]; // envelope, BondLease tag, body version
+    let mut value = vec![1, 31, 3]; // envelope, BondLease tag, body version
     value.extend_from_slice(&bond_edge().to_bytes());
     value.extend_from_slice(&payment_edge().to_bytes());
     value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
     value.extend_from_slice(&terms.private_policy_commitment);
     value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
+    value.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
     let slots = [0, 1].map(|index| {
         RegistryChunk::split(
             RegistryNamespace::BondLease,
@@ -1811,7 +1817,7 @@ fn live_lease_slots() -> [Option<RegistryChunk>; 2] {
 fn ready_channel_snapshot(height: u64, pending: Option<RegistryChunk>) -> WorkChannelSnapshot {
     WorkChannelSnapshot::new(
         WorkChannelQuery {
-            bond_edge: bond_edge(),
+            bond_edge: Some(bond_edge()),
             payment_edge: Some(payment_edge()),
             funding: BTreeSet::new(),
         },
@@ -2007,7 +2013,7 @@ impl FinalizedWorkView for Chain {
             if held
                 .next_read
                 .as_ref()
-                .is_some_and(|gate| gate.bond == query.bond_edge)
+                .is_some_and(|gate| Some(gate.bond) == query.bond_edge)
             {
                 held.next_read.take()
             } else {
@@ -2041,11 +2047,21 @@ impl FinalizedWorkView for Chain {
         let answer = match found {
             Some(snapshot) => {
                 let now = hellas_channel::test_support::channel::now_ms();
-                let half_age =
-                    u64::try_from(hellas_channel::work::MAX_CERTIFIED_AGE.as_millis()).unwrap() / 2;
+                let half_age = u64::try_from(
+                    hellas_channel::work::ObservationTiming::new(
+                        hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+                    )
+                    .max_age
+                    .as_millis(),
+                )
+                .unwrap()
+                    / 2;
                 let (later, stamp) = held
                     .stamps
-                    .entry((query.bond_edge, snapshot.block().height))
+                    .entry((
+                        query.bond_edge.expect("bonded fixture"),
+                        snapshot.block().height,
+                    ))
                     .or_insert((0, now));
                 if now.saturating_sub(*stamp) > half_age {
                     *later += 1;
@@ -2133,7 +2149,7 @@ impl FinalizedWorkView for NodeChain {
         &self,
         query: WorkChannelQuery,
     ) -> Result<Option<hellas_chain::Verified<WorkChannelSnapshot>>, QueryError> {
-        if query.bond_edge != bond_edge() || query.payment_edge != Some(payment_edge()) {
+        if query.bond_edge != Some(bond_edge()) || query.payment_edge != Some(payment_edge()) {
             return Err(QueryError::StateUnavailable(
                 "the fixture was asked for another work channel".to_string(),
             ));
@@ -2573,12 +2589,13 @@ impl OfferFixture {
 
     fn live_lease_slots(self) -> [Option<RegistryChunk>; 2] {
         let terms = self.payment_terms();
-        let mut value = vec![1, 31, 2];
+        let mut value = vec![1, 31, 3];
         value.extend_from_slice(&self.bond_edge().to_bytes());
         value.extend_from_slice(&self.payment_edge().to_bytes());
         value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
         value.extend_from_slice(&terms.private_policy_commitment);
         value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
+        value.extend_from_slice(&terms.filing_cutoff().unwrap().to_be_bytes());
         let slots = [0, 1].map(|index| {
             RegistryChunk::split(
                 RegistryNamespace::BondLease,
@@ -2605,7 +2622,7 @@ impl OfferFixture {
     ) -> WorkChannelSnapshot {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                bond_edge: self.bond_edge(),
+                bond_edge: Some(self.bond_edge()),
                 payment_edge: Some(self.payment_edge()),
                 funding: BTreeSet::new(),
             },
@@ -2636,7 +2653,7 @@ impl OfferFixture {
     ) -> WorkChannelSnapshot {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                bond_edge: self.bond_edge(),
+                bond_edge: Some(self.bond_edge()),
                 payment_edge: Some(self.payment_edge()),
                 funding: BTreeSet::new(),
             },
@@ -3401,19 +3418,19 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
 }
 
 #[tokio::test]
-async fn the_paid_work_clock_returns_the_completed_bond_at_its_horizon() {
+async fn the_paid_work_clock_returns_the_completed_bond_at_its_filing_cutoff() {
     let dir = temp();
     write_setup_journal(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
     let chain = Chain::single();
     chain.set_snapshot(channel_snapshot(
-        bond_terms().timeout.get(),
+        payment_terms().filing_cutoff().unwrap(),
         Some(live_bond()),
         None,
     ));
 
-    assert!(runner.tick(&chain).await, "the horizon read answers");
+    assert!(runner.tick(&chain).await, "the filing cutoff read answers");
     let submitted = chain.submitted();
     let timeouts = submitted
         .iter()

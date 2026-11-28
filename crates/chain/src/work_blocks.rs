@@ -300,6 +300,7 @@ mod tests {
     fn provider_policy() -> ProviderChannelPolicy {
         ProviderChannelPolicy {
             payment_policy: payment_policy(),
+            timing: hellas_channel::test_support::channel::TEST_TIMING,
             network: TEST_NETWORK,
             policy_salt: SALT,
             channel_policy: channel_policy(),
@@ -683,7 +684,7 @@ mod tests {
             // read has been able to produce one.
             let snapshot = blocks
                 .work_channel_snapshot(WorkChannelQuery {
-                    bond_edge: bond_edge(),
+                    bond_edge: Some(bond_edge()),
                     payment_edge: Some(payment_edge),
                     funding: BTreeSet::new(),
                 })
@@ -801,7 +802,7 @@ mod tests {
 
             let snapshot = blocks
                 .work_channel_snapshot(WorkChannelQuery {
-                    bond_edge: bond_edge(),
+                    bond_edge: Some(bond_edge()),
                     payment_edge: Some(payment_edge),
                     funding: BTreeSet::new(),
                 })
@@ -1075,7 +1076,7 @@ mod tests {
         let query = setup_query(store.state()).expect("the handshake names a payment edge");
         blocks
             .work_channel_snapshot(WorkChannelQuery {
-                bond_edge: query.bond_edge,
+                bond_edge: Some(query.bond_edge),
                 payment_edge: query.payment_edge,
                 funding: query.funding.clone(),
             })

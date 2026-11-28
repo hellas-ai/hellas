@@ -67,7 +67,7 @@ const TAG_BOND_LEASE: u8 = 31;
 const WORK_PAYMENT_CLOSES: u8 = 0b0001_1000;
 
 /// `Timeout` alone: close-kind tag 1.
-const WORK_STAKE_CLOSES: u8 = 0b0000_0010;
+const WORK_STAKE_CLOSES: u8 = 0b0100_0010;
 
 pub fn network() -> NetworkId {
     let Some(network) = NetworkId::new("hellas-test") else {
@@ -220,6 +220,15 @@ pub fn bond_terms() -> WorkStakeBondTerms {
     )
 }
 
+pub const TEST_TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
+    admission_blocks: 1,
+    dispatch_blocks: 1,
+    delivery_blocks: 1,
+    oracle_grace_blocks: 1,
+    evidence_blocks: 1,
+    response_window_ms: 120_000,
+};
+
 pub fn payment_terms() -> WorkPaymentTerms {
     payment_terms_for(
         bond_edge(),
@@ -351,12 +360,13 @@ pub fn payment_object() -> Edge {
 pub fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
     use hellas_kernel::{RegistryChunk, RegistryNamespace, RegistryRecordTag};
 
-    let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE, 2];
+    let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE, 3];
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(payment_terms_hash(payment_terms()).as_bytes());
     value.extend_from_slice(&payment_terms().private_policy_commitment);
     value.extend_from_slice(&HORIZON.to_be_bytes());
+    value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
     let slots = [0, 1].map(|index| {
         RegistryChunk::split(
             RegistryNamespace::BondLease,
@@ -964,6 +974,13 @@ pub fn bond_terms_for(
         parties,
         timeout,
         timeout_outputs: List::take([payout; MAX_EDGE_OUTPUTS], 1),
+        slash_route: hellas_kernel::WorkSlashRoute {
+            client_award: hellas_kernel::Payout::new(
+                hellas_kernel::Key::from_bytes([0; hellas_kernel::Key::LENGTH]),
+                0,
+            ),
+            remainder: payout,
+        },
         max_job_price,
     }
 }
@@ -976,8 +993,11 @@ pub fn payment_terms_for(
     omission_bond: u64,
 ) -> WorkPaymentTerms {
     WorkPaymentTerms {
-        bond_edge,
-        bond_terms,
+        timing: TEST_TIMING,
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge,
+            bond_terms,
+        },
         private_policy_commitment,
         start_validity_blocks,
         omission_bond,

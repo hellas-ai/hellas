@@ -1,7 +1,7 @@
 //! Owner-approved terms for automatic paid-channel offers.
 use super::{setup::ProviderChannelPolicy, work::*};
 use hellas_auth::authority::Revision;
-use hellas_kernel::{EdgeValues, Fees, NetworkId, work_payment_settlement};
+use hellas_kernel::{EdgeValues, Fees, NetworkId, WorkPaymentTiming, work_payment_settlement};
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,8 @@ pub struct PaidPolicy {
     pub channel_policy: PaidChannelPolicyV1,
     pub invocation_policy: InvocationPolicy,
     pub payment_policy: JobPaymentPolicyV2,
+    #[serde(with = "timing")]
+    pub timing: WorkPaymentTiming,
     #[serde(with = "edge_values")]
     pub expected_payment_values: EdgeValues,
     #[serde(default = "default_jobs_per_channel")]
@@ -49,6 +51,22 @@ impl PaidPolicy {
     pub fn check(&self) -> Result<(), PaidWorkError> {
         self.invocation_policy.validate()?;
         self.payment_policy.check()?;
+        let timing = self.timing;
+        let staked = self.offers.max_stake_per_client != 0;
+        if !(WorkPaymentTiming::MIN_WINDOW_MS..=WorkPaymentTiming::MAX_WINDOW_MS)
+            .contains(&timing.response_window_ms)
+            || staked != (timing.evidence_blocks > 0)
+            || timing
+                .deadlines(
+                    hellas_kernel::BlockHeight::new(0),
+                    hellas_kernel::BlockHeight::new(self.offers.bond_lifetime_blocks),
+                )
+                .is_none()
+        {
+            return Err(PaidWorkError::Mismatch {
+                field: "payment timing",
+            });
+        }
         let capacity = self
             .jobs_per_channel
             .checked_mul(self.payment_policy.fixed_price)
@@ -88,8 +106,42 @@ impl StoredPaidPolicy {
             channel_policy: self.policy.channel_policy,
             invocation_policy: self.policy.invocation_policy.clone(),
             payment_policy: self.policy.payment_policy,
+            timing: self.policy.timing,
             expected_payment_values: self.policy.expected_payment_values,
         }
+    }
+}
+
+pub(crate) mod timing {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "WorkPaymentTiming", deny_unknown_fields)]
+    struct Timing {
+        admission_blocks: u64,
+        dispatch_blocks: u64,
+        delivery_blocks: u64,
+        oracle_grace_blocks: u64,
+        evidence_blocks: u64,
+        #[serde(default = "default_response_window")]
+        response_window_ms: u64,
+    }
+
+    const fn default_response_window() -> u64 {
+        600_000
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        timing: &WorkPaymentTiming,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Timing::serialize(timing, serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<WorkPaymentTiming, D::Error> {
+        Timing::deserialize(deserializer)
     }
 }
 

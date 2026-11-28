@@ -177,30 +177,22 @@ pub enum CloseError {
     BondTimeoutUnavailable,
 }
 
-/// The bond Timeout this read makes due, if any.
-///
-/// The stake comes back by its Timeout once the payment edge it insured is
-/// closed — the kernel frees a bond whose lease names an absent payment edge
-/// — or once the bond horizon has passed. The transaction is permissionless
-/// and deterministic, so either endpoint may submit it, and a second
-/// submission of the same bytes is a duplicate rather than a fault.
-///
-/// # Errors
-///
-/// [`CloseError::BondTimeoutUnavailable`] when the embedded bond terms have
-/// no timeout payout.
+/// Builds the stake recovery transaction after the evidence filing cutoff.
 pub fn due_bond_timeout(
     state: &crate::work_store::Channel,
     observed: &ObservedChannel<'_>,
 ) -> Result<Option<Tx>, CloseError> {
     let payment_terms = state.channel().payment_terms();
-    let bond_terms = Terms::work_stake_bond(payment_terms.bond_terms.clone());
-    if observed.bond.is_none()
-        || (state.close_settled().is_none() && observed.height < bond_terms.timeout().get())
-    {
+    let Some((bond_edge, bond_terms)) = payment_terms.bond() else {
+        return Ok(None);
+    };
+    let cutoff = payment_terms
+        .filing_cutoff()
+        .ok_or(CloseError::BondTimeoutUnavailable)?;
+    if observed.bond.is_none() || observed.height < cutoff {
         return Ok(None);
     }
-    Tx::timeout_close(payment_terms.bond_edge, &bond_terms)
+    Tx::timeout_close(bond_edge, &Terms::work_stake_bond(bond_terms.clone()))
         .map(Some)
         .ok_or(CloseError::BondTimeoutUnavailable)
 }
@@ -520,7 +512,12 @@ pub async fn observe<V: SigVerifier>(
             return Err(WorkStoreError::from(ChannelStateError::Malformed));
         }
     };
-    let window = hellas_kernel::RESPONSE_WINDOW_MS;
+    let window = store
+        .state()
+        .channel()
+        .payment_terms()
+        .timing
+        .response_window_ms;
     let previous = store.state().certified_at_ms();
     if previous != 0 && observed.certified_at_ms.saturating_sub(previous) >= window {
         tracing::warn!(

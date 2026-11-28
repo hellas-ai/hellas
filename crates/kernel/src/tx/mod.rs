@@ -472,13 +472,8 @@ impl Decode for Tx {
     }
 }
 
-/// Slots a tag-4 timeout touches beyond its payouts: the edge it
-/// consumes, both lease chunks, and the payment edge a present lease
-/// names. Every tag-4 timeout reads the lease — that read, and whether
-/// the channel it names still exists, is what decides whether the
-/// immediate exit is open — so the price does not depend on what it
-/// finds.
-const WORK_BOND_TIMEOUT_EXTRA_SLOTS: u64 = 4;
+/// Consumed edge and the two registry chunks holding its lease.
+const WORK_BOND_TIMEOUT_EXTRA_SLOTS: u64 = 3;
 
 /// One slot per payout output plus one for the consumed edge — except
 /// for the work-payment exits, whose slot count is fixed by profile.
@@ -494,9 +489,10 @@ fn close_cost(outputs: usize, proof: &Proof) -> Cost {
         // timeout reveals the terms that name one. Every other kind is
         // priced by its kind alone.
         Proof::Timeout { terms, .. } => timeout_close_cost(outputs, is_work_bond(terms)),
-        Proof::Mutual { .. } | Proof::Freeze { .. } | Proof::Adjudicated { .. } => {
-            kind_close_cost(outputs, proof.kind())
-        }
+        Proof::Violation { .. }
+        | Proof::Mutual { .. }
+        | Proof::Freeze { .. }
+        | Proof::Adjudicated { .. } => kind_close_cost(outputs, proof.kind()),
     }
 }
 
@@ -522,8 +518,17 @@ fn timeout_close_cost(outputs: usize, work_bond: bool) -> Cost {
     )
 }
 
+impl crate::WorkSlashRoute {
+    /// Stake plus unused reserve after paying for a Violation close.
+    #[must_use]
+    pub fn distributable(values: crate::EdgeValues, output_count: usize) -> Option<u64> {
+        values.close_value(kind_close_cost(output_count, crate::CloseKind::Violation))
+    }
+}
+
 fn kind_close_cost(outputs: usize, kind: CloseKind) -> Cost {
     match kind {
+        CloseKind::Violation => Cost::new(1, 3 + units(outputs), kind.proofs()),
         CloseKind::Freeze | CloseKind::Adjudicated => work_payment_close_cost(kind),
         CloseKind::Mutual | CloseKind::Timeout => {
             Cost::new(1, units(outputs).saturating_add(1), kind.proofs())
@@ -576,8 +581,22 @@ where
     check_timeout_payout(&debits, terms).map_err(|reason| invalid_open(output, reason))?;
     check_open_authority(terms, (&coins, funding.maker_len()), maker_auth, taker_auth)
         .map_err(|reason| invalid_open(output, reason))?;
-    check_work_profile_open(&edge, FundingShape::of(funding), terms)
-        .map_err(|reason| invalid_open(output, reason))?;
+    check_work_profile_open(
+        context.block_height(),
+        &edge,
+        FundingShape::of(funding),
+        terms,
+    )
+    .map_err(|reason| invalid_open(output, reason))?;
+    if let TermsProfile::WorkStakeBond(bond) = terms.profile() {
+        let outputs = bond.slash_route.outputs();
+        let total = outputs
+            .checked_sum(|p| p.value())
+            .ok_or_else(|| invalid_open(output, InvalidOpenReason::TermsValueMismatch))?;
+        if edge.close_value(kind_close_cost(outputs.len(), CloseKind::Violation)) != Some(total) {
+            return Err(invalid_open(output, InvalidOpenReason::TermsValueMismatch));
+        }
+    }
     // Before the verifier, like every other structural check: a payment
     // naming a bond that is absent, wrong, or already leased must not
     // also pay for signature verification.
@@ -591,10 +610,6 @@ where
         taker_auth,
         verifier,
     )?;
-    // One `Change`, so the edge and the lease it takes out commit or
-    // fail together. A block that persisted the payment edge without
-    // its lease would have created exactly the unbonded channel this
-    // path exists to refuse.
     Ok(Change::open(&coins, &(output, edge)).with_registry(&registry))
 }
 
@@ -651,7 +666,22 @@ fn check_open_authority(
     let parties = terms.parties();
     let (maker_coins, taker_coins) = coins.as_slice().split_at(maker_len.min(coins.len()));
     check_party_authority(parties.maker(), maker_auth, maker_coins)?;
-    check_party_authority(parties.taker(), taker_auth, taker_coins)
+    check_party_authority(parties.taker(), taker_auth, taker_coins)?;
+    if let TermsProfile::WorkStakeBond(bond) = terms.profile()
+        && !maker_auth.is_owner()
+    {
+        let provider = bond.parties.maker();
+        for payout in bond.slash_route.outputs() {
+            if payout.owner() != provider.owner()
+                || payout
+                    .delegate()
+                    .is_some_and(|key| key != provider.signer())
+            {
+                return Err(InvalidOpenReason::SlashRouteRequiresOwner);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_party_authority(
@@ -761,6 +791,59 @@ where
 /// exits stage one, and the rest stage none.
 type StagedCloseRegistry = [Option<RegistryMutation>; 2];
 
+fn check_violation<B: Batch, V: SigVerifier + ?Sized>(
+    close: work::CloseSubject<'_>,
+    payment_terms: &crate::WorkPaymentTerms,
+    evidence: &crate::WorkViolation,
+    context: Context,
+    verifier: &V,
+    batch: &B,
+) -> Result<StagedCloseRegistry, InvalidProofReason> {
+    let work::CloseSubject {
+        input,
+        edge,
+        outputs,
+        ..
+    } = close;
+    let lease = crate::lease::read_bond_lease(batch, context.network(), input)
+        .map_err(|fault| InvalidProofReason::BondLeaseFault { fault })?
+        .ok_or(InvalidProofReason::InvalidViolation)?;
+    let (bond_edge, bond) = payment_terms
+        .bond()
+        .ok_or(InvalidProofReason::InvalidViolation)?;
+    let covered_terms = bond.hash();
+    if bond_edge != input
+        || covered_terms != edge.terms()
+        || Terms::work_payment(payment_terms.clone()).hash() != lease.payment_terms_hash()
+        || context.block_height().get() >= lease.filing_cutoff()
+        || evidence.authorization.anchor.height > context.block_height()
+        || payment_terms
+            .timing
+            .deadlines(
+                evidence.authorization.anchor.height,
+                payment_terms.admission_horizon(),
+            )
+            .is_none()
+        || evidence.authorization.price == 0
+        || evidence.authorization.price > bond.max_job_price
+    {
+        return Err(InvalidProofReason::InvalidViolation);
+    }
+    if *outputs != bond.slash_route.outputs() {
+        return Err(InvalidProofReason::PayoutMismatch);
+    }
+    let channel = payment_terms.channel_id(context.network(), lease.payment_edge());
+    if !evidence.verifies(
+        verifier,
+        context.network(),
+        channel,
+        payment_terms.parties(),
+    ) {
+        return Err(InvalidProofReason::InvalidViolation);
+    }
+    Ok(crate::lease::delete_mutations(context.network(), input).map(Some))
+}
+
 fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
     close: work::CloseSubject<'_>,
     terms: &Terms,
@@ -790,24 +873,12 @@ fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
     } else {
         None
     };
-    // A lease whose payment edge is gone insures nothing. The
-    // channel it backed has settled, so nobody holds recourse
-    // through it, and holding the stake to the horizon would only
-    // let whoever opened that channel lock the bond for as long
-    // as it chose — at the cost of the channel's dust. The lease
-    // is created in the same change as its payment edge, so a
-    // present lease naming an absent edge always means "closed",
-    // never "not yet opened".
-    let live_lease = lease.filter(|lease| batch.edge(lease.payment_edge()).is_some());
-    // An unleased bond is the one shape whose timeout does not
-    // wait. Nobody holds recourse against it, so there is
-    // nothing for the horizon to protect — and consuming it is
-    // what makes a delayed payment open fail its live-bond
-    // check instead of leasing stake the provider has already
-    // given up on. Every other shape, this one leased by a live
-    // channel and every edge that is not a tag-4 bond at all,
-    // waits.
-    if !(is_work_bond(terms) && live_lease.is_none()) && context.block_height() < edge.timeout() {
+    let recovery_height = if is_work_bond(terms) {
+        lease.map_or(0, |lease| lease.filing_cutoff())
+    } else {
+        edge.timeout().get()
+    };
+    if context.block_height().get() < recovery_height {
         return Err(InvalidProofReason::TimeoutNotReached);
     }
     // Shapes with no committed timeout payout do not admit this
@@ -880,6 +951,10 @@ where
         ..
     } = close;
     match proof {
+        Proof::Violation {
+            payment_terms,
+            evidence,
+        } => check_violation(close, payment_terms, evidence, context, verifier, batch),
         Proof::Mutual { maker, taker } => {
             if context.block_height() >= edge.timeout() {
                 return Err(InvalidProofReason::ProofExpired);
@@ -1097,7 +1172,7 @@ mod tests {
     fn each_profile_reserves_its_own_worst_close() {
         let generic = kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual);
         assert_eq!(generic, Cost::new(1, 5, 2));
-        assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 8, 2));
+        assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 7, 4));
         assert_eq!(crate::work::work_payment_reserve_cost(), Cost::new(1, 4, 2));
     }
 
@@ -1112,6 +1187,13 @@ mod tests {
             ),
             timeout: crate::context::BlockHeight::new(10),
             timeout_outputs: List::take([Payout::default(); MAX_EDGE_OUTPUTS], 0),
+            slash_route: crate::WorkSlashRoute {
+                client_award: crate::Payout::new(
+                    crate::Key::from_bytes([0; crate::Key::LENGTH]),
+                    0,
+                ),
+                remainder: crate::Payout::new(crate::Key::from_bytes([0; crate::Key::LENGTH]), 0),
+            },
             max_job_price: 1,
         })
     }

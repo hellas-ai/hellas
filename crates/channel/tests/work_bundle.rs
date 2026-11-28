@@ -162,7 +162,7 @@ fn the_three_revisions_check_extend_and_round_trip() {
     assert_eq!(three.payment_edge(), Some(payment_edge_of(&three)));
     // The payment terms name the bond edge the bond open will create.
     assert_eq!(
-        payment_terms(three.bond_edge()).bond_edge,
+        payment_terms(three.bond_edge()).bond().unwrap().0,
         three.bond_edge()
     );
     // Both transactions are the ones whose hashes were signed.
@@ -295,7 +295,10 @@ fn a_payment_over_another_bond_is_refused() {
 
     // A payment naming the right bond terms but the wrong bond edge.
     let mut wrong_edge = payment_terms(one.bond_edge());
-    wrong_edge.bond_edge = EdgeId::from_bytes([0x99; EdgeId::LENGTH]);
+    wrong_edge.stake = hellas_kernel::WorkPaymentStake::Bonded {
+        bond_edge: EdgeId::from_bytes([0x99; EdgeId::LENGTH]),
+        bond_terms: bond_terms(),
+    };
     let hash = Tx::open_hash(
         network(),
         &payment_funding(),
@@ -321,7 +324,10 @@ fn a_payment_over_another_bond_is_refused() {
     other_bond.max_job_price += 1;
     let derived = Tx::edge_id_of(&bond_funding(), &Terms::work_stake_bond(other_bond.clone()));
     let mut wrong_witness = payment_terms(derived);
-    wrong_witness.bond_terms = other_bond;
+    wrong_witness.stake = hellas_kernel::WorkPaymentStake::Bonded {
+        bond_edge: derived,
+        bond_terms: other_bond,
+    };
     let hash = Tx::open_hash(
         network(),
         &payment_funding(),

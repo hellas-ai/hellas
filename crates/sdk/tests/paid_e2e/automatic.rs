@@ -684,8 +684,11 @@ fn revision_two(
     let one = &offer.offer().proposal;
     let policy = &offer.offer().policy;
     let terms = hellas_kernel::WorkPaymentTerms {
-        bond_edge: one.bond_edge(),
-        bond_terms: one.bond_terms().clone(),
+        timing: policy.timing,
+        stake: hellas_kernel::WorkPaymentStake::Bonded {
+            bond_edge: one.bond_edge(),
+            bond_terms: one.bond_terms().clone(),
+        },
         omission_bond: omission,
         private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
             policy.network,
@@ -847,7 +850,7 @@ async fn compute_and_settle_inner(
         .await
         .unwrap();
     assert_eq!(
-        session.descriptor().bond_edge(),
+        session.descriptor().bond_edge().expect("bonded channel"),
         original.offer().proposal.bond_edge()
     );
     // Idempotence survives consumption of the originally proven payment coins.
@@ -884,7 +887,7 @@ async fn compute_and_settle_inner(
     .await
     .unwrap();
     assert_eq!(
-        session.descriptor().bond_edge(),
+        session.descriptor().bond_edge().expect("bonded channel"),
         original.offer().proposal.bond_edge()
     );
     // Job 1: A has never seen this program. B uploads it, A compiles and runs
@@ -2366,7 +2369,7 @@ async fn finish(case: Box<Case>) {
                 &transport, ExchangeSetupRequest { bond_edge: third.offer().proposal.bond_edge().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
             ).await.unwrap();
             if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
-            tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+            tokio::time::sleep(hellas_channel::work::ObservationTiming::new(hellas_channel::test_support::channel::TEST_TIMING.response_window_ms).setup_poll).await;
         }
     }).await.expect("the unanswered offer durably expires at its horizon");
     drop(transport);
@@ -2459,11 +2462,17 @@ async fn finish(case: Box<Case>) {
         );
     }
     assert_ne!(
-        fresh.descriptor().bond_edge(),
+        fresh.descriptor().bond_edge().expect("bonded channel"),
         third.offer().proposal.bond_edge(),
         "expired client revision one cannot pin recovery to a dead offer"
     );
-    let bond = fresh.descriptor().bond_edge();
+    let bond = fresh.descriptor().bond_edge().expect("bonded channel");
+    let cutoff = fresh
+        .descriptor()
+        .channel()
+        .payment_terms()
+        .filing_cutoff()
+        .unwrap();
     fresh.shutdown().await;
     drop(fresh);
     let stake_coins = |held: &[(CoinId, u64)]| held.iter().filter(|(_, v)| *v == 12).count();
@@ -2488,6 +2497,19 @@ async fn finish(case: Box<Case>) {
         .provider_payout,
         0
     );
+    devnet.seal_through(cutoff).await;
+    sealing_while(
+        &mut devnet,
+        Duration::from_millis(100),
+        hellas_sdk::paid_client::settle_channel(
+            &fresh_args,
+            bond,
+            agent_owner.principal(),
+            &keys[3],
+        ),
+    )
+    .await
+    .unwrap();
     wait_for_holdings(&mut devnet, owners[0].key(), |held| {
         stake_coins(held) == free_stake + 1
     })
@@ -2518,7 +2540,7 @@ async fn finish(case: Box<Case>) {
     .await
     .unwrap();
     assert_ne!(
-        reopened.descriptor().bond_edge(),
+        reopened.descriptor().bond_edge().expect("bonded channel"),
         bond,
         "the same client is granted a new channel"
     );

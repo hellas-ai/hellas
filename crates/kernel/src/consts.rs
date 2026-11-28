@@ -76,27 +76,6 @@ pub const MAX_BLOCK_TIME_LEAD_MS: u64 = 5_000;
 
 // ── Work-channel bounds ───────────────────────────────────────────────
 
-/// The close response window, in certified block time.
-///
-/// A start accepted in a block stamped `t` opens a contest whose answer
-/// must land in a block stamped before `t + RESPONSE_WINDOW_MS`, and
-/// whose adjudicated close is admissible from that time on. Time, not
-/// blocks: a remote watcher polls on a clock, and a block count says
-/// nothing about how long a block takes.
-///
-/// The omission theorem pays the provider its greatest admitted
-/// certificate only if it can notice the start and get its answer
-/// included inside this window. A watcher spends at most a poll interval
-/// plus a certified-age bound noticing (both derived from this const by
-/// the channel crate), a certified block's timestamp leads real time by
-/// at most [`MAX_BLOCK_TIME_LEAD_MS`] — validators wait out a later
-/// stamp — and at least half the window is left for submission and
-/// inclusion through leader timeouts.
-/// Two minutes also lets the chain halt for about a minute without
-/// costing an honest responder its answer: a halt consumes the window,
-/// because the first block after it carries the time it was made.
-pub const RESPONSE_WINDOW_MS: u64 = 120_000;
-
 /// Largest inclusion window a signed work-payment close start may claim.
 ///
 /// A start authorization is replayable for exactly this many blocks, so

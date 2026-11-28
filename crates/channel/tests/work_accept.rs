@@ -2351,7 +2351,14 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
     // A read older than the certified-age bound is applied, but cannot
     // admit work on either side.
     let stale = hellas_channel::test_support::channel::now_ms()
-        - u64::try_from(hellas_channel::work::MAX_CERTIFIED_AGE.as_millis()).unwrap()
+        - u64::try_from(
+            hellas_channel::work::ObservationTiming::new(
+                hellas_channel::test_support::channel::TEST_TIMING.response_window_ms,
+            )
+            .max_age
+            .as_millis(),
+        )
+        .unwrap()
         - 1;
     let (bond, payment) = (
         hellas_channel::test_support::channel::bond_object(),

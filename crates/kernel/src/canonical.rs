@@ -53,6 +53,8 @@ pub(crate) mod tag {
     pub(crate) const REGISTRY_CHUNK: u8 = 24;
     pub(crate) const BOND_LEASE: u8 = 31;
     pub(crate) const PARTY_AUTH: u8 = 32;
+    pub(crate) const WORK_AUTHORIZATION: u8 = 33;
+    pub(crate) const WORK_RESULT: u8 = 34;
 }
 
 /// Streaming destination for [`Encode`] output.

@@ -1,52 +1,17 @@
 #![allow(clippy::redundant_pub_crate)]
 
-//! The exclusive bond lease: the record a payment channel takes out
-//! against the stake that insures it.
+//! A provider bond can back one payment channel. Opening a bonded payment
+//! creates its lease in two registry chunks. Payment settlement preserves
+//! both chunks. A valid Violation or stake recovery consumes the bond and
+//! deletes both chunks atomically.
 //!
-//! # Why a bond needs a lease at all
+//! The lease binds evidence to the payment edge and its terms even after
+//! that edge closes. Before the filing cutoff a live lease admits evidence.
+//! At and after the cutoff, recovery pays the bond's committed outputs.
+//! An unleased bond can be recovered immediately.
 //!
-//! A work-stake bond is one provider's stake and one client's recourse.
-//! Nothing in the bond edge itself says which channel it is currently
-//! insuring, and without that the same stake could back several payment
-//! channels at once — every one of them priced as if it had the whole
-//! stake to slash. The lease is the record that makes the bond
-//! exclusive: a payment open creates it, and a second payment open
-//! naming the same bond finds the slots occupied and is refused.
-//!
-//! It is also what tells a bond close whether anyone still has recourse
-//! against it. A bond with no lease, or whose lease names a payment edge
-//! that is gone, has no challenge exposure, so its `Timeout` is
-//! immediate; one leased by a live payment edge waits for the admission
-//! horizon it committed to.
-//!
-//! # Two chunks, and why absence is decided by both
-//!
-//! The record is 139 canonical bytes, so it spans two
-//! [`RegistryChunk`]s. "No lease" therefore means *both* derived slots
-//! are empty, and every other shape — one present chunk, a wrong chunk
-//! count, a value that does not decode, a record naming another bond —
-//! is a fault rather than absence. A close that read a half-written or
-//! corrupted lease as "unleased" would take the immediate exit out from
-//! under a live channel's recourse.
-//!
-//! # What the lease does not decide
-//!
-//! Nothing about the money. The scalar a channel settles at, the contest
-//! that establishes it, and the payouts it produces are all
-//! [`crate::work`]'s and [`crate::tx::work`]'s, and none of them reads
-//! this record: the lease is checked once, at payment open, because the
-//! payment edge's own id already commits to the bond it names (see the
-//! `bond_edge` field of [`crate::WorkPaymentTerms`]). Nothing of the
-//! correctness game is here either — no live-game pointer and no
-//! challenged bitmap. A field no transition writes is not state held
-//! ready for later, it is 288 bits of consensus surface every node
-//! stores and no rule reads, so the game slice adds its own record
-//! shape with the transitions that mutate it.
-//!
-//! Abstract counterpart: none. Like the rest of the registry, the lease
-//! has no Quint var and no ITF trace; `models/registry.md` records which
-//! properties that leaves to Rust tests alone — including bond
-//! exclusivity itself.
+//! The two slots must contain one complete record or both be absent.
+//! A partial or malformed record rejects the transition.
 
 use crate::{
     canonical::{
@@ -65,7 +30,7 @@ use crate::{
 
 /// Body version every bond-lease record carries. Decode rejects any
 /// other value, so one body shape has exactly one meaning.
-const BOND_LEASE_VERSION: u8 = 2;
+const BOND_LEASE_VERSION: u8 = 3;
 
 /// Chunks one lease value occupies.
 ///
@@ -94,29 +59,11 @@ const _: () = assert!(
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub struct BondLease {
     bond_edge: EdgeId,
-    // `payment_edge` is read: it is what separates "this bond is leased
-    // by my channel" from "this bond is leased by somebody else", which
-    // is a different answer and a different outcome at both endpoint
-    // sites that ask — `hellas_channel::model::setup`'s readiness
-    // gate and `hellas_channel::work_store::setup`'s recovery decision,
-    // whose `LeasedElsewhere` fault has no other source. `bond_edge`
-    // alone cannot say it: every lease on this bond names this bond.
-    //
-    // The three below are written by the payment open and read by no
-    // production path in this crate or its hosts. The horizon a timeout
-    // waits for is the bond edge's own `Terms::timeout()`, not this copy
-    // of it, and the terms hash and policy commitment are read from the
-    // live payment terms. They are carried, not deleted, because their
-    // deletion is not separable from the record's shape: any one of them
-    // gone takes the encoding under 121 bytes, which takes the lease to
-    // one chunk, which makes `BondLeaseFault::Partial` and the
-    // two-chunk reassembly rules unreachable. That is §2.3 of
-    // `workflows/roadmap/compute-flow-plan.md`, a consensus-schema step
-    // with its own recomputed goldens — not a field deletion.
     payment_edge: EdgeId,
     payment_terms_hash: TermsHash,
     private_policy_commitment: [u8; HASH_LENGTH],
     admission_horizon: u64,
+    filing_cutoff: u64,
 }
 
 impl BondLease {
@@ -126,7 +73,7 @@ impl BondLease {
         + 2 * EdgeId::MAX_ENCODED_SIZE
         + TermsHash::MAX_ENCODED_SIZE
         + HASH_LENGTH
-        + u64::MAX_ENCODED_SIZE;
+        + 2 * u64::MAX_ENCODED_SIZE;
 
     /// Creates the lease a payment open takes out over `bond_edge`.
     ///
@@ -141,6 +88,7 @@ impl BondLease {
         payment_terms_hash: TermsHash,
         private_policy_commitment: [u8; HASH_LENGTH],
         admission_horizon: u64,
+        filing_cutoff: u64,
     ) -> Self {
         Self {
             bond_edge,
@@ -148,6 +96,7 @@ impl BondLease {
             payment_terms_hash,
             private_policy_commitment,
             admission_horizon,
+            filing_cutoff,
         }
     }
 
@@ -181,10 +130,16 @@ impl BondLease {
         self.admission_horizon
     }
 
+    /// Finalized height at which recovery replaces the right to file evidence.
+    #[must_use]
+    pub const fn filing_cutoff(&self) -> u64 {
+        self.filing_cutoff
+    }
+
     /// Returns this record packed into its chunks, in slot order.
     ///
     /// `None` is unreachable for a record of this fixed width — the
-    /// encoding is 139 bytes and two chunks carry 240 — and is kept a
+    /// encoding is 147 bytes and two chunks carry 240 — and is kept a
     /// rejection rather than a panic because this runs on the apply
     /// path.
     #[must_use]
@@ -254,6 +209,9 @@ impl BondLease {
             .and_then(|value| Self::decode_exact(value).map_err(|_| BondLeaseFault::Body))?;
         if lease.bond_edge != bond_edge {
             return Err(BondLeaseFault::Edge);
+        }
+        if lease.filing_cutoff <= lease.admission_horizon {
+            return Err(BondLeaseFault::Body);
         }
         Ok(lease)
     }
@@ -389,6 +347,7 @@ impl Encode for BondLease {
         // Raw eight bytes, not the `BlockHeight` composite: §0.1 fixes
         // every height inside a registry record as a bare `u64`.
         self.admission_horizon.encode_to(writer);
+        self.filing_cutoff.encode_to(writer);
     }
 }
 
@@ -404,6 +363,7 @@ impl Decode for BondLease {
         let payment_terms_hash = decode_field(buf, &mut consumed)?;
         let private_policy_commitment = decode_field(buf, &mut consumed)?;
         let admission_horizon = decode_field(buf, &mut consumed)?;
+        let filing_cutoff = decode_field(buf, &mut consumed)?;
         Ok((
             Self {
                 bond_edge,
@@ -411,6 +371,7 @@ impl Decode for BondLease {
                 payment_terms_hash,
                 private_policy_commitment,
                 admission_horizon,
+                filing_cutoff,
             },
             consumed,
         ))
@@ -433,6 +394,7 @@ mod tests {
             TermsHash::from_bytes([0x33; TermsHash::LENGTH]),
             [0x44; HASH_LENGTH],
             9_000,
+            9_001,
         )
     }
 
@@ -518,7 +480,7 @@ mod tests {
     /// declared side by side.
     #[test]
     fn the_lease_is_exactly_two_registry_chunks() {
-        assert_eq!(BondLease::ENCODED_SIZE, 139);
+        assert_eq!(BondLease::ENCODED_SIZE, 147);
         assert_eq!(
             RegistryChunk::chunk_count_for(BondLease::ENCODED_SIZE),
             Some(BOND_LEASE_CHUNKS),

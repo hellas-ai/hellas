@@ -388,13 +388,22 @@ impl EdgeIndex {
         let TermsProfile::WorkPayment(work) = terms.profile() else {
             return Err(EdgeIndexError::bad("edge is not a work payment"));
         };
-        let bond_id = hex::encode(work.bond_edge.as_bytes());
-        let bond = self.detail(&read, &bond_id)?;
-        let bond_opening = bond.opening.as_ref().expect("constructed opening");
-        let bond_summary = bond.summary.as_ref().expect("constructed summary");
-        if bond_summary.terms_hash != hex::encode(work.bond_terms_hash().as_bytes()) {
-            return Err(EdgeIndexError::corrupt("bond does not match payment terms"));
-        }
+        let bond = work
+            .bond()
+            .map(|(edge, terms)| {
+                let detail = self.detail(&read, &hex::encode(edge.as_bytes()))?;
+                if detail
+                    .summary
+                    .as_ref()
+                    .expect("constructed summary")
+                    .terms_hash
+                    != hex::encode(terms.hash().as_bytes())
+                {
+                    return Err(EdgeIndexError::corrupt("bond does not match payment terms"));
+                }
+                Ok(detail)
+            })
+            .transpose()?;
         let funding_query = match request.funding {
             Some(query) => {
                 super::query::validate_funding(&query.coins).map_err(EdgeIndexError::bad)?;
@@ -404,8 +413,13 @@ impl EdgeIndex {
                 .funding_maker
                 .iter()
                 .chain(&payment_opening.funding_taker)
-                .chain(&bond_opening.funding_maker)
-                .chain(&bond_opening.funding_taker)
+                .chain(
+                    bond.iter()
+                        .filter_map(|detail| detail.opening.as_ref())
+                        .flat_map(|opening| {
+                            opening.funding_maker.iter().chain(&opening.funding_taker)
+                        }),
+                )
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
@@ -431,8 +445,10 @@ impl EdgeIndex {
         );
         let mut raw_slots = [None; hellas_kernel::BOND_LEASE_CHUNKS as usize];
         let mut lease_slots = Vec::new();
-        for (index, id) in hellas_kernel::bond_lease_slots(network, work.bond_edge)
+        for (index, id) in work
+            .bond()
             .into_iter()
+            .flat_map(|(edge, _)| hellas_kernel::bond_lease_slots(network, edge))
             .enumerate()
         {
             let object_id = crate::domain::registry_chunk_object_id(id);
@@ -447,19 +463,21 @@ impl EdgeIndex {
             hellas_kernel::pending_payment_close_slot(network, payment_id),
         );
         let raw_pending = registry_chunk(&read, pending_id.as_ref())?;
-        let lease = lease_projection(raw_slots, work.bond_edge, payment_id, &terms);
+        let lease = work
+            .bond()
+            .map(|(edge, _)| lease_projection(raw_slots, edge, payment_id, &terms));
         let pending = pending_projection(raw_pending, payment_id);
         let admission = admission_at(read.proof.height, &terms).into();
-        let bond_state = if bond_summary.closed.is_some() {
-            "consumed"
-        } else {
-            "live"
+        let bond_state = match bond.as_ref().and_then(|detail| detail.summary.as_ref()) {
+            Some(summary) if summary.closed.is_some() => "consumed",
+            Some(_) => "live",
+            None => "unbonded",
         }
         .into();
-        let envelope = self.detail_metadata(&read, [&payment, &bond])?;
+        let envelope = self.detail_metadata(&read, std::iter::once(&payment).chain(bond.iter()))?;
         let data = WorkChannelDetail {
             payment: Some(payment),
-            bond: Some(bond),
+            bond,
             funding_query,
             live_funding,
             lease_slots,
@@ -467,7 +485,7 @@ impl EdgeIndex {
                 object_id: hex::encode(pending_id),
                 chunk: raw_pending.as_ref().map(encode_kernel),
             }),
-            lease: Some(lease),
+            lease,
             pending: Some(pending),
             admission,
             bond_state,

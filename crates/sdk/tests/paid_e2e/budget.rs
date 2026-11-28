@@ -101,8 +101,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 };
                 let mut session = opened.unwrap_or_else(|error| panic!("opening job {n}: {error}"));
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge()),
-                    session.descriptor().bond_edge()
+                    *bond.get_or_insert(session.descriptor().bond_edge().expect("bonded channel")),
+                    session.descriptor().bond_edge().expect("bonded channel")
                 );
                 let result = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -182,7 +182,10 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             )
             .await
             .unwrap();
-            assert_eq!(session.descriptor().bond_edge(), bond);
+            assert_eq!(
+                session.descriptor().bond_edge().expect("bonded channel"),
+                bond
+            );
             assert!(
                 session
                     .with_state(|state| state.is_closing())
@@ -199,7 +202,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 0
             );
             assert_eq!(budget.0.lock().unwrap().calls, 1);
-            let bond = session.descriptor().bond_edge();
+            let bond = session.descriptor().bond_edge().expect("bonded channel");
             session.shutdown().await;
             drop(session);
             assert_eq!(
@@ -233,7 +236,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     finalized.borrow_and_update();
                     let snapshot = chain
                         .work_channel_snapshot(hellas_chain::work_view::WorkChannelQuery {
-                            bond_edge: bond,
+                            bond_edge: Some(bond),
                             payment_edge: Some(descriptor.channel().payment_edge()),
                             funding: Default::default(),
                         })

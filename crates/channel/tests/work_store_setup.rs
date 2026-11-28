@@ -110,6 +110,7 @@ fn work_policy() -> InvocationPolicy {
 
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
         payment_policy: payment_policy(),
         network: network(),
         policy_salt: SALT,
@@ -273,7 +274,7 @@ const TAG_PARTIES: u8 = 3;
 const TAG_EDGE: u8 = 5;
 const TAG_BOND_LEASE: u8 = 31;
 const WORK_PAYMENT_CLOSES: u8 = 0b0001_1000;
-const WORK_STAKE_CLOSES: u8 = 0b0000_0010;
+const WORK_STAKE_CLOSES: u8 = 0b0100_0010;
 
 fn edge(terms: TermsHash, maker: Key, taker: Key, allowed: u8) -> Edge {
     // 60 of capacity once the 2,049 bond is taken out.
@@ -343,7 +344,7 @@ fn overfunded_payment_object() -> Edge {
 /// The canonical bytes of one bond lease, written out field by field.
 fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
     let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE];
-    value.push(2); // body version
+    value.push(3); // body version
     value.extend_from_slice(&bond.to_bytes());
     value.extend_from_slice(&payment.to_bytes());
     value.extend_from_slice(
@@ -353,6 +354,7 @@ fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
     );
     value.extend_from_slice(&payment_terms(bond_edge()).private_policy_commitment);
     value.extend_from_slice(&HORIZON.to_be_bytes());
+    value.extend_from_slice(&(HORIZON + 1).to_be_bytes());
     let slots = [0, 1].map(|index| {
         RegistryChunk::split(
             RegistryNamespace::BondLease,

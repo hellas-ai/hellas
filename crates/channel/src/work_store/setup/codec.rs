@@ -190,7 +190,7 @@ pub(super) fn describes_bundle(
     if close_descriptor.channel().network() != bundle.network()
         || close_descriptor.channel().payment_edge() != payment_edge
         || bundle.payment_terms() != Some(close_descriptor.channel().payment_terms())
-        || close_descriptor.bond_edge() != bundle.bond_edge()
+        || close_descriptor.bond_edge() != Some(bundle.bond_edge())
     {
         return Err(SetupStateError::DescriptorMismatch);
     }
