@@ -6,7 +6,7 @@ pub struct RecoveredFundingChannel {
     pub reservation: [u8; 16],
     pub network: hellas_kernel::NetworkId,
     pub channel: hellas_auth::Digest,
-    pub bond_edge: EdgeId,
+    pub setup_id: SetupId,
     pub payment_edge: EdgeId,
     pub funding_value: u64,
 }
@@ -85,7 +85,7 @@ async fn recover_funding_channels_inner(
         let store = SetupStore::open(
             &args.journal_root(),
             network,
-            setup.bond_edge,
+            setup.setup_id,
             Role::Client,
             &verifier,
         )
@@ -130,7 +130,7 @@ async fn recover_funding_channels_inner(
         if client.owner().to_bytes() != *owner.principal().as_bytes()
             || client.signer() != owner.delegate()
             || client.payout_delegate() != Some(owner.delegate())
-            || descriptor.bond_edge() != Some(setup.bond_edge)
+            || store.setup_id() != setup.setup_id
         {
             return Err(PaidClientError::InputMismatch(
                 "archived funding client identity",
@@ -143,7 +143,7 @@ async fn recover_funding_channels_inner(
             reservation: intent.reservation,
             network,
             channel: channel.id(),
-            bond_edge: setup.bond_edge,
+            setup_id: setup.setup_id,
             payment_edge: channel.payment_edge(),
             funding_value: intent.amount,
         });

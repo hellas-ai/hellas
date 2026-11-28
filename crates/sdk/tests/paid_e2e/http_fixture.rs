@@ -51,6 +51,9 @@ impl Mock {
             while let Ok((socket, _)) = listener.accept().await {
                 let (acceptor, capture) = (acceptor.clone(), capture.clone());
                 tokio::spawn(async move {
+                    // The fixture writes separate chunk headers and bodies on
+                    // loopback. Keep delayed ACKs from pacing those writes.
+                    socket.set_nodelay(true).unwrap();
                     let mut stream = acceptor.accept(socket).await.unwrap();
                     let mut request = Vec::new();
                     let mut buf = [0; 8192];

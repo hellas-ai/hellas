@@ -35,6 +35,14 @@ pub enum WorkRetention {
     Retain,
 }
 
+impl WorkRetention {
+    /// Whether the signed authorization requires retained content.
+    #[must_use]
+    pub const fn should_retain(self) -> bool {
+        matches!(self, Self::Retain)
+    }
+}
+
 /// The paid work authorization both parties sign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkAuthorization {

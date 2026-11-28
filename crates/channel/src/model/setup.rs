@@ -7,7 +7,7 @@
 //!
 //! The caller must authenticate one coherent finalized [`ObservedChannel`]
 //! snapshot. Readiness neither authorizes a particular job signature (see
-//! [`ReadyChannel::check_signable`]) nor establishes computation correctness.
+//! the channel timing rules) nor establishes computation correctness.
 //! [`check_collateral`] checks the payment-omission bond, not fraud insurance.
 
 use hellas_kernel::{
@@ -17,7 +17,7 @@ use hellas_kernel::{
 };
 
 use crate::model::work::{
-    JobPaymentPolicyV2, PaidChannel, PaidChannelPolicyV1, PaidWorkError, PrivateRecord,
+    JobPaymentPolicy, PaidChannel, PaidChannelPolicyV1, PaidWorkError, PrivateRecord,
 };
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 
@@ -94,22 +94,6 @@ pub enum WorkSetupError {
         /// Height the snapshot was read at.
         height: u64,
     },
-    /// The deadlines a job would carry do not fit the margins the
-    /// policy measured.
-    #[error(
-        "height {height} plus dispatch {dispatch} and delivery {delivery} margins \
-         exceeds the terminal deadline {terminal}"
-    )]
-    TerminalUnreachable {
-        /// Finalized height the job would be signed at.
-        height: u64,
-        /// Blocks the policy allows to dispatch.
-        dispatch: u64,
-        /// Blocks the policy allows to deliver.
-        delivery: u64,
-        /// Deadline the authorization carries.
-        terminal: u64,
-    },
     /// The measured delivery margin no longer fits before the terminal
     /// deadline, so plaintext released now would not arrive in time.
     #[error(
@@ -123,22 +107,6 @@ pub enum WorkSetupError {
         delivery: u64,
         /// Deadline the authorization carries.
         terminal: u64,
-    },
-    /// The gap between terminal and payment deadlines is under the
-    /// oracle grace the policy measured.
-    #[error(
-        "terminal {terminal} to payment {payment} leaves {actual} blocks, \
-         under the measured oracle grace {grace}"
-    )]
-    OracleGraceTooShort {
-        /// Deadline a terminal result is owed by.
-        terminal: u64,
-        /// Deadline payment is owed by.
-        payment: u64,
-        /// Blocks the two deadlines actually leave.
-        actual: u64,
-        /// Blocks the policy measured as necessary.
-        grace: u64,
     },
     /// A persisted close descriptor was not its one canonical encoding.
     #[error("the close descriptor is not canonical")]
@@ -219,7 +187,7 @@ pub struct WorkChannelConfig {
     /// The execution policy in force on this channel.
     pub invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
-    pub payment_policy: JobPaymentPolicyV2,
+    pub payment_policy: JobPaymentPolicy,
     /// The payment edge's value, reserve, and close fees as the
     /// operator expects them to be funded.
     pub expected_payment_values: EdgeValues,
@@ -249,7 +217,7 @@ pub struct ProviderChannelPolicy {
     /// The execution policy this provider will run jobs under.
     pub invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
-    pub payment_policy: JobPaymentPolicyV2,
+    pub payment_policy: JobPaymentPolicy,
     /// Timing committed at payment open.
     #[serde(with = "crate::model::paid_policy::timing")]
     pub timing: WorkPaymentTiming,
@@ -375,7 +343,7 @@ pub struct WorkChannelDescriptor {
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicyV2,
+    payment_policy: JobPaymentPolicy,
     expected_payment_values: EdgeValues,
 }
 
@@ -446,7 +414,7 @@ impl WorkChannelDescriptor {
     }
 
     /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicyV2 {
+    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
         &self.payment_policy
     }
 
@@ -597,7 +565,7 @@ pub struct CloseDescriptor {
     policy_salt: [u8; 32],
     invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicyV2,
+    payment_policy: JobPaymentPolicy,
     expected_payment_values: EdgeValues,
 }
 
@@ -625,7 +593,7 @@ impl CloseDescriptor {
     }
 
     /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicyV2 {
+    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
         &self.payment_policy
     }
 
@@ -734,7 +702,7 @@ impl CloseDescriptor {
         .map_err(|_| WorkSetupError::DescriptorMalformed)?;
         let payment_len = usize::try_from(cursor.u64().ok_or(WorkSetupError::DescriptorMalformed)?)
             .map_err(|_| WorkSetupError::DescriptorMalformed)?;
-        let payment_policy = JobPaymentPolicyV2::decode(
+        let payment_policy = JobPaymentPolicy::decode(
             cursor
                 .take(payment_len)
                 .ok_or(WorkSetupError::DescriptorMalformed)?,
@@ -829,13 +797,13 @@ pub struct ObservedChannel<'a> {
 /// check local observer freshness and the journal's close cutoff under the same
 /// state lock. An expired observer must suspend those operations; cached
 /// arithmetic alone cannot establish that the channel remains open.
-/// [`Self::check_signable`] checks deadline margins against the applied cursor.
+/// Job deadlines derive from the committed channel timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyChannel {
     channel: PaidChannel,
     invocation_policy: InvocationPolicy,
     /// Per-job payment terms, separate from execution limits.
-    payment_policy: JobPaymentPolicyV2,
+    payment_policy: JobPaymentPolicy,
     settlement: WorkPaymentSettlement,
     finalized_height: u64,
     admission_horizon: u64,
@@ -856,106 +824,19 @@ impl ReadyChannel {
     /// Returns the execution policy this readiness was decided under.
     ///
     /// The policy an endpoint checks a proposal against must be the one
-    /// whose margins [`Self::check_signable`] measures against and whose
-    /// digest the authorization names. Carrying it here is what stops
-    /// those three from being three copies.
+    /// whose digest the authorization names.
     pub const fn invocation_policy(&self) -> &InvocationPolicy {
         &self.invocation_policy
     }
 
     /// Returns the independently committed per-job payment terms.
-    pub const fn payment_policy(&self) -> &JobPaymentPolicyV2 {
+    pub const fn payment_policy(&self) -> &JobPaymentPolicy {
         &self.payment_policy
     }
 
     /// Returns the finalized height this readiness was decided at.
     pub const fn finalized_height(&self) -> u64 {
         self.finalized_height
-    }
-
-    /// Checks that a job with these deadlines may be signed now.
-    ///
-    /// Readiness was decided at a height; this is decided at a
-    /// signature, which is a different moment and a different question.
-    /// `cursor_height` is that moment: how far the endpoint has actually
-    /// processed finalized blocks. An endpoint that has read a snapshot
-    /// it has not caught up to has seen a state it cannot yet act on,
-    /// because the blocks between are where a contest it must not sign
-    /// over would appear.
-    ///
-    /// Every bound below is therefore anchored at `cursor_height` and
-    /// not at [`Self::finalized_height`]. The readiness height is the
-    /// past; the chain has moved since, and a horizon or a deadline
-    /// measured from the past is measured from a moment the signature
-    /// will not be made at. Anchored at the readiness height, the whole
-    /// interval `[finalized_height + margins, cursor_height + margins)`
-    /// passes — and that interval is exactly the deadlines already
-    /// missed by the time the signature is made.
-    ///
-    /// The two margins are the policy's measured ones, so this refuses a
-    /// deadline that is legal, ordered, and unreachable — which is the
-    /// only kind of deadline an honest provider signs and then misses.
-    ///
-    /// The ordering of the four deadlines is not re-derived here:
-    /// [`crate::model::work::check_authorization`] fixes
-    /// `acceptance < terminal < payment < horizon` against the same
-    /// terms, and a second spelling of that chain is a second chance to
-    /// spell it differently.
-    ///
-    /// # Errors
-    ///
-    /// [`WorkSetupError::CursorBehind`] when the endpoint has not
-    /// processed blocks through the height this was decided at,
-    /// [`WorkSetupError::HorizonPassed`] when the channel admits no more
-    /// work, [`WorkSetupError::TerminalUnreachable`] when the measured
-    /// margins do not fit before the terminal deadline, and
-    /// [`WorkSetupError::OracleGraceTooShort`] when the payment deadline
-    /// leaves less than the measured oracle grace.
-    pub fn check_signable(
-        &self,
-        cursor_height: u64,
-        terminal_deadline: u64,
-        payment_deadline: u64,
-    ) -> Result<(), WorkSetupError> {
-        self.check_caught_up(cursor_height)?;
-        if cursor_height >= self.admission_horizon {
-            return Err(WorkSetupError::HorizonPassed {
-                height: cursor_height,
-                horizon: self.admission_horizon,
-            });
-        }
-
-        let (dispatch, delivery, oracle_grace) = self.payment_policy.margins();
-        let reachable = cursor_height
-            .checked_add(dispatch)
-            .and_then(|sum| sum.checked_add(delivery))
-            .ok_or(PaidWorkError::Overflow {
-                field: "dispatch and delivery margins",
-            })?;
-        if reachable > terminal_deadline {
-            return Err(WorkSetupError::TerminalUnreachable {
-                height: cursor_height,
-                dispatch,
-                delivery,
-                terminal: terminal_deadline,
-            });
-        }
-
-        let grace =
-            payment_deadline
-                .checked_sub(terminal_deadline)
-                .ok_or(PaidWorkError::Overflow {
-                    field: "oracle grace interval",
-                })?;
-        if grace < oracle_grace {
-            return Err(WorkSetupError::OracleGraceTooShort {
-                terminal: terminal_deadline,
-                payment: payment_deadline,
-                actual: grace,
-                grace: oracle_grace,
-            });
-        }
-        Ok(())
     }
 
     /// Checks that this endpoint has processed finalized blocks through
@@ -1007,7 +888,7 @@ impl ReadyChannel {
         terminal_deadline: u64,
     ) -> Result<(), WorkSetupError> {
         self.check_caught_up(cursor_height)?;
-        let delivery = self.payment_policy.margins().1;
+        let delivery = self.channel.payment_terms().timing.delivery_blocks;
         let arrives = cursor_height
             .checked_add(delivery)
             .ok_or(PaidWorkError::Overflow {
@@ -1026,17 +907,9 @@ impl ReadyChannel {
 
 /// Checks that the omission bond exceeds the capacity it insures.
 ///
-/// This is the whole of the omission contest's economics. A provider that
-/// omits a response forfeits `omission_bond`; the most it could gain by
-/// doing so is the channel's `payment_capacity`. With the bond strictly
-/// larger, omission is loss-making at *every* response probability, so
-/// no measurement of the provider's availability is needed to price the
-/// channel and none is taken.
-///
-/// This is a bilateral policy gate, not a kernel fact. The kernel checks
-/// that the bond is funded and that a proved understatement forfeits it.
-/// Nothing on chain checks that a provider is actually online, and no
-/// hash can make one respond.
+/// The client funds this collateral on the payment edge. A proved client
+/// understatement transfers it to the provider. The sizing rule increases the
+/// cost of a detected understatement; its deterrence depends on detection.
 ///
 /// # Errors
 ///

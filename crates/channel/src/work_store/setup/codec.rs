@@ -181,7 +181,7 @@ pub(super) const fn role_from_code(code: u8) -> Result<Role, SetupStateError> {
 /// descriptor that described some other channel would be an endpoint
 /// recovering a close for a channel it does not have.
 pub(super) fn describes_bundle(
-    bundle: &WorkChannelSetupBundleV2,
+    bundle: &WorkChannelSetupBundleV3,
     close_descriptor: &CloseDescriptor,
 ) -> Result<(), SetupStateError> {
     let Some(payment_edge) = bundle.payment_edge() else {
@@ -190,7 +190,7 @@ pub(super) fn describes_bundle(
     if close_descriptor.channel().network() != bundle.network()
         || close_descriptor.channel().payment_edge() != payment_edge
         || bundle.payment_terms() != Some(close_descriptor.channel().payment_terms())
-        || close_descriptor.bond_edge() != Some(bundle.bond_edge())
+        || close_descriptor.bond_edge() != bundle.bond_edge()
     {
         return Err(SetupStateError::DescriptorMismatch);
     }
@@ -204,7 +204,7 @@ impl SetupState {
         let Self {
             offer,
             network,
-            bond_edge,
+            setup_id,
             role,
             bundle,
             bundle_bytes,
@@ -221,7 +221,7 @@ impl SetupState {
 
         let mut out = Vec::new();
         put_bytes(&mut out, network.as_str().as_bytes());
-        out.extend_from_slice(&bond_edge.to_bytes());
+        out.extend_from_slice(setup_id.as_bytes());
         out.push(role_code(*role));
         // The value and its bytes are one field written once: the
         // presence byte is the decoded revision's, and the body is the
@@ -278,14 +278,14 @@ impl SetupState {
             .ok()
             .and_then(NetworkId::new)
             .ok_or(SetupStateError::Malformed)?;
-        let bond_edge = EdgeId::from_bytes(cursor.array::<32>().ok_or(SetupStateError::Malformed)?);
+        let setup_id = SetupId::from_bytes(cursor.array::<32>().ok_or(SetupStateError::Malformed)?);
         let role = role_from_code(cursor.byte().ok_or(SetupStateError::Malformed)?)?;
         let bundle_bytes = take_option(&mut cursor, SetupStateError::Malformed, |cursor| {
             Ok(take_bytes(cursor, SetupStateError::Malformed)?.to_vec())
         })?;
         let bundle = bundle_bytes
             .as_deref()
-            .map(WorkChannelSetupBundleV2::decode)
+            .map(WorkChannelSetupBundleV3::decode)
             .transpose()?;
         let close_descriptor = take_option(&mut cursor, SetupStateError::Malformed, |cursor| {
             Ok(CloseDescriptor::decode(take_bytes(
@@ -300,7 +300,7 @@ impl SetupState {
         })?;
         let state = Self {
             network,
-            bond_edge,
+            setup_id,
             role,
             bundle,
             bundle_bytes: bundle_bytes.unwrap_or_default(),

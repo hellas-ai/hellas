@@ -89,9 +89,6 @@ fn iroh_only_accepts_local_and_fetch_backends() {
         },
         BackendKind::Paid {
             addresses: vec![],
-            acceptance_blocks: 300,
-            terminal_blocks: 3000,
-            payment_blocks: 600,
             timeout_seconds: None,
             chain: None,
             provider: "provider".into(),

@@ -74,7 +74,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 allocations: BTreeMap::new(),
                 calls: 0,
             })));
-            let mut bond = None;
+            let mut setup_id = None;
             for n in 0u64..10 {
                 // The SDK retries funding visibility on the same connection;
                 // a failed session open must fail the test, not start another.
@@ -91,7 +91,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 );
                 // Only the first opening funds a channel. Reconnecting to it
                 // needs no blocks: sealing on a wall-clock timer here would
-                // age the bond according to the CI runner's network speed.
+                // age the channel according to the CI runner's network speed.
                 let opened = if n == 0 {
                     sealing_while(&mut case.devnet, Duration::from_millis(100), open).await
                 } else {
@@ -101,8 +101,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 };
                 let mut session = opened.unwrap_or_else(|error| panic!("opening job {n}: {error}"));
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge().expect("bonded channel")),
-                    session.descriptor().bond_edge().expect("bonded channel")
+                    *setup_id.get_or_insert(session.setup_id()),
+                    session.setup_id()
                 );
                 let result = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -139,12 +139,12 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             eprintln!("retained-budget: ten paid jobs used one funding allocation");
             // Exhaustion does not allocate a replacement. Persist a close, interrupt
             // before any block finalizes it, and reopen that same closing channel.
-            let bond = bond.expect("ten jobs used one retained bond");
+            let setup_id = setup_id.expect("ten jobs used one retained payment channel");
             let verifier = hellas_kernel::Secp256k1Verifier::new();
             let setup = hellas_channel::work_store::SetupStore::open_existing(
                 &case.options.journal_root(),
                 case.options.config.network(),
-                bond,
+                setup_id,
                 hellas_channel::work_store::Role::Client,
                 &verifier,
             )
@@ -182,10 +182,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             )
             .await
             .unwrap();
-            assert_eq!(
-                session.descriptor().bond_edge().expect("bonded channel"),
-                bond
-            );
+            assert_eq!(session.setup_id(), setup_id);
             assert!(
                 session
                     .with_state(|state| state.is_closing())
@@ -202,7 +199,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 0
             );
             assert_eq!(budget.0.lock().unwrap().calls, 1);
-            let bond = session.descriptor().bond_edge().expect("bonded channel");
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             assert_eq!(
@@ -211,7 +208,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     Duration::from_millis(100),
                     hellas_sdk::paid_client::settle_channel(
                         &case.options,
-                        bond,
+                        setup_id,
                         case.owner.principal(),
                         &client_settlement(),
                     )
@@ -236,7 +233,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     finalized.borrow_and_update();
                     let snapshot = chain
                         .work_channel_snapshot(hellas_chain::work_view::WorkChannelQuery {
-                            bond_edge: Some(bond),
+                            bond_edge: None,
                             payment_edge: Some(descriptor.channel().payment_edge()),
                             funding: Default::default(),
                         })

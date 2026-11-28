@@ -128,7 +128,7 @@ impl Executor {
                             deadline,
                             crate::paid_client::settle_channel(
                                 options,
-                                paid.bond_edge,
+                                paid.setup_id,
                                 owner.principal(),
                                 settlement_key,
                             ),

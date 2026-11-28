@@ -13,8 +13,8 @@ use support::temp;
 use hellas_auth::Digest;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_channel::job::propose as propose_authorization;
-use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor, WorkSetupError};
-use hellas_channel::model::work::{PaidJobAuthorizationV2, result_digest, signing_hash, work_id};
+use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
+use hellas_channel::model::work::{WorkAuthorization, result_digest, signing_hash, work_id};
 use hellas_channel::test_support::channel::{
     CURSOR, PRICE, PROMPT_TOKENS, advance, bundle, bundle_bytes, client, commit, deadlines,
     descriptor, descriptor_with, invocation_request, manifest, origin, payment_policy, provider,
@@ -40,7 +40,7 @@ mod support;
 
 /// The last height at which the signed margins still fit before the
 /// terminal deadline.
-const LAST_DISPATCH: u64 = deadlines().terminal - 6;
+const LAST_DISPATCH: u64 = deadlines().terminal - 2;
 
 fn producer(byte: u8) -> ProducerSigningKey {
     let Ok(key) = ProducerSigningKey::from_secret_bytes([byte; 32]) else {
@@ -99,14 +99,14 @@ fn serving(store: ChannelStore) -> WorkService {
 
 // ── The prepared inputs a job executes from ───────────────────────────
 
-fn authorization(nonce: u8) -> PaidJobAuthorizationV2 {
+fn authorization(nonce: u8) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
         &work_policy(),
         &payment_policy(),
         &bundle(nonce),
         u64::from(nonce),
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -583,11 +583,12 @@ async fn the_last_height_the_margins_fit_is_the_last_that_may_run() {
             assert_eq!(backend.calls(), 1);
             continue;
         }
-        let Err(RunError::Setup(WorkSetupError::TerminalUnreachable { terminal, .. })) = outcome
+        let Err(RunError::Store(hellas_channel::work_store::WorkStoreError::Channel(
+            hellas_channel::work_store::ChannelStateError::DispatchLate { .. },
+        ))) = outcome
         else {
             panic!("at {height} the margins do not fit: {outcome:?}");
         };
-        assert_eq!(terminal, deadlines().terminal);
         assert_eq!(backend.calls(), 0, "nothing was invoked");
         assert_eq!(
             phase_of(&service).await,

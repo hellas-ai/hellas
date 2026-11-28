@@ -259,6 +259,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 .await
                 .unwrap();
             let mut session = PaidWorkSession {
+                setup_id: fixture.proposal.setup_id(),
                 args: PaidWorkOptions {
                     content,
                     config: fixture.config.clone(),
@@ -267,9 +268,6 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     apple_trust: None,
                     assurance: Assurance::ProducerSigned,
                     expected_price: PRICE,
-                    acceptance_blocks: 50,
-                    terminal_blocks: 100,
-                    payment_blocks: 200,
                     timeout: Some(Duration::from_secs(5)),
                 },
                 descriptor: fixture.descriptor.clone(),

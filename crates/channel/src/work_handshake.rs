@@ -57,7 +57,7 @@
 //!
 //! # Who may sign what
 //!
-//! Not decided here either. `WorkChannelSetupBundleV2::check` reads the
+//! Not decided here either. `WorkChannelSetupBundleV3::check` reads the
 //! signing party out of `bond_terms.parties` — maker is the provider,
 //! taker is the client — so a client that tried to propose a bond, or a
 //! provider that tried to propose a payment, fails its own journal's
@@ -99,7 +99,7 @@ use hellas_kernel::{
 };
 use hellas_wire::{StreamTransport, TransportContext, WireStatus};
 
-use crate::model::bundle::{SetupBundleError, WorkChannelSetupBundleV2};
+use crate::model::bundle::{SetupBundleError, WorkChannelSetupBundleV3};
 use crate::model::setup::{CloseDescriptor, ProviderChannelPolicy, WorkChannelDescriptor};
 use crate::work::{Refusal, WorkRefusal};
 use crate::work_close::TxSink;
@@ -265,7 +265,7 @@ impl SetupEndpoint {
         bond_terms: WorkStakeBondTerms,
     ) -> Result<&SetupState, SetupExchangeError> {
         // The kernel's own open hash, which is the same function
-        // `WorkChannelSetupBundleV2::bond_open_hash` calls. It is
+        // `WorkChannelSetupBundleV3::bond_open_hash` calls. It is
         // reached directly here only because the bundle that would
         // expose it is the thing this signature is being made to build.
         let hash = Tx::open_hash(
@@ -280,7 +280,7 @@ impl SetupEndpoint {
             "the provider",
         )?;
         let bundle =
-            WorkChannelSetupBundleV2::propose_bond(network, bond_funding, bond_terms, auth)
+            WorkChannelSetupBundleV3::propose_bond(network, bond_funding, bond_terms, auth)
                 .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
         self.commit(&bundle).await
     }
@@ -324,12 +324,10 @@ impl SetupEndpoint {
             &payment_funding,
             &Terms::work_payment(payment_terms.clone()),
         );
-        let bond_auth = self.authorize(
-            held.bond_terms().parties.taker(),
-            held.bond_open_hash(),
-            "bond open",
-            "the client",
-        )?;
+        let bond_auth = held
+            .bond_open_hash()
+            .map(|hash| self.authorize(held.client(), hash, "bond open", "the client"))
+            .transpose()?;
         let payment_auth = self.authorize(
             payment_terms.parties().maker(),
             payment_hash,
@@ -337,12 +335,7 @@ impl SetupEndpoint {
             "the client",
         )?;
         let bundle = held
-            .countersign_bond_and_propose_payment(
-                bond_auth,
-                payment_funding,
-                payment_terms,
-                payment_auth,
-            )
+            .propose_payment(bond_auth, payment_funding, payment_terms, payment_auth)
             .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
         self.commit_armed(&bundle, descriptor).await
     }
@@ -515,7 +508,7 @@ impl SetupEndpoint {
     /// endpoint made has no earlier bytes to be faithful to.
     async fn commit(
         &mut self,
-        bundle: &WorkChannelSetupBundleV2,
+        bundle: &WorkChannelSetupBundleV3,
     ) -> Result<&SetupState, SetupExchangeError> {
         Ok(self
             .store
@@ -532,7 +525,7 @@ impl SetupEndpoint {
     /// one committed record.
     async fn commit_armed(
         &mut self,
-        bundle: &WorkChannelSetupBundleV2,
+        bundle: &WorkChannelSetupBundleV3,
         close_descriptor: CloseDescriptor,
     ) -> Result<&SetupState, SetupExchangeError> {
         Ok(self
@@ -715,7 +708,7 @@ impl SetupService {
         let outcome = match self.store().await {
             Ok(mut held) => {
                 let endpoint = &mut held.0;
-                if request.bond_edge != endpoint.state().bond_edge().as_bytes() {
+                if request.setup_id != endpoint.state().setup_id().as_bytes() {
                     Err(Refusal::new(
                         WorkRefusal::Invalid,
                         "setup route names another bond",
@@ -793,7 +786,7 @@ impl WorkSetupHandler for SetupService {
 #[must_use]
 pub fn prepare_setup_exchange(endpoint: &SetupEndpoint) -> ExchangeSetupRequest {
     ExchangeSetupRequest {
-        bond_edge: endpoint.state().bond_edge().as_bytes().to_vec(),
+        setup_id: endpoint.state().setup_id().as_bytes().to_vec(),
         bundle: endpoint
             .state()
             .bundle_bytes()

@@ -123,7 +123,7 @@ enum OfferRefusalCode {
 
 message ExchangeSetupRequest {
   // Required even when bundle is empty; checked against the selected journal.
-  bytes bond_edge = 2;
+  bytes setup_id = 2;
   // Canonical `WorkChannelSetupBundleV2` the caller has journaled, or
   // empty to ask for the provider's own proposal.
   //

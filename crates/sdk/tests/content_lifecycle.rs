@@ -269,7 +269,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 }
             });
             let delivery = fetch_result_stream(transport, &mut client, &ready, work, |_| Ok(())).await.unwrap();
-            assert_eq!(ContentRef::for_bytes(&delivery.transcript), delivery.result.transcript_content);
+            assert_eq!(ContentRef::for_bytes(&delivery.transcript), hellas_channel::model::work::rpc_content(delivery.result.transcript_content));
             client.verified(work, &fixture::bundle(fixture::NONCE)).await.unwrap();
             let paid = client.pay(work).await.unwrap();
             let credited: hellas_rpc::call::WithTrailer<_> = handler.admit_certificate(paid.clone(), TransportContext::default()).await.unwrap().into();

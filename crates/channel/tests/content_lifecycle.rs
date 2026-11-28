@@ -22,7 +22,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         &fixture::work_policy(),
         &fixture::manifest(),
         &environment,
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let initial = Tree::new(
@@ -214,7 +214,7 @@ async fn pending_upload_fixture() -> (
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let (_, frames) = fixture::input_uploads(
@@ -279,7 +279,7 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
             "expired" => {
                 fixture::observe_service(
                     &service,
-                    fixture::authorization().acceptance_deadline + 1,
+                    fixture::deadlines().acceptance + 1,
                     hellas_kernel::PendingSlot::Absent,
                 )
                 .await
@@ -577,7 +577,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let accepted = fixture::accept_uploaded_service(&service, &request).await;
@@ -618,11 +618,17 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .await
         .unwrap();
     let body = node
-        .open_staged(&scope, authorization.input_content)
+        .open_staged(
+            &scope,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
+        )
         .await
         .unwrap()
         .unwrap()
-        .read_all(authorization.input_content, &node.ram_pool())
+        .read_all(
+            hellas_channel::model::work::rpc_content(authorization.input_content),
+            &node.ram_pool(),
+        )
         .await
         .unwrap();
     journal
@@ -637,7 +643,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         )
         .await
         .unwrap();
-    assert_eq!(node.ram_pool().held(), authorization.input_content.bytes());
+    assert_eq!(node.ram_pool().held(), authorization.input_content.bytes);
     let service = hellas_channel::work::WorkService::new(
         hellas_channel::work::ProviderEndpoint::new(ready.clone(), journal, fixture::provider())
             .unwrap(),
@@ -653,7 +659,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let (_, frames) = fixture::fixture_uploads(ready.channel(), &wire);
@@ -866,13 +872,13 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             &fixture::work_policy(),
             &fixture::manifest(),
             &fixture::environment().canonical_bytes().unwrap(),
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         )
         .unwrap();
         let (local, scope) = journal
             .open_content(
                 work,
-                authorization.retention,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
                 closure.clone(),
                 fixture::work_policy().limits.max_upload_bytes,
             )
@@ -880,7 +886,11 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             .unwrap();
         assert!(
             local
-                .open_verified(&scope, authorization.input_content, None)
+                .open_verified(
+                    &scope,
+                    hellas_channel::model::work::rpc_content(authorization.input_content),
+                    None
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -921,7 +931,7 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         let (local, scope) = journal
             .open_content(
                 work,
-                authorization.retention,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
                 closure,
                 fixture::work_policy().limits.max_upload_bytes,
             )
@@ -929,7 +939,11 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             .unwrap();
         assert!(
             local
-                .open_verified(&scope, authorization.input_content, None)
+                .open_verified(
+                    &scope,
+                    hellas_channel::model::work::rpc_content(authorization.input_content),
+                    None
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -970,13 +984,13 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
         &fixture::work_policy(),
         &fixture::manifest(),
         &fixture::environment().canonical_bytes().unwrap(),
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let (local, scope) = journal
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure.clone(),
             fixture::work_policy().limits.max_upload_bytes,
         )
@@ -1009,7 +1023,11 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     );
     assert!(
         local
-            .open_verified(&scope, authorization.input_content, None)
+            .open_verified(
+                &scope,
+                hellas_channel::model::work::rpc_content(authorization.input_content),
+                None
+            )
             .await
             .unwrap()
             .is_some()
@@ -1017,7 +1035,7 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     let (_, again) = reopened
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             fixture::work_policy().limits.max_upload_bytes,
         )
@@ -1060,7 +1078,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
             &fixture::payment_policy(),
             &prepared,
             nonce.into(),
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
         let work = work_id(ready.channel(), &authorization);
@@ -1197,7 +1215,7 @@ async fn paid_root_completion_consults_the_policy_with_the_full_missing_referenc
     )
     .await
     .unwrap();
-    let expected = fixture::authorization().input_content;
+    let expected = hellas_channel::model::work::rpc_content(fixture::authorization().input_content);
     let work = work_id(fixture::ready().channel(), &fixture::authorization());
     assert!(observed.lock().unwrap().iter().any(|(object,scope)| {
         *object==expected && matches!(scope,ScopeKind::Work{job,reservation,..} if job.id==work && *reservation!=0)

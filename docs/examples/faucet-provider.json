@@ -41,12 +41,11 @@
         "dispatch_blocks": 4,
         "delivery_blocks": 2,
         "oracle_grace_blocks": 6,
-        "evidence_blocks": 1,
+        "evidence_blocks": 0,
         "response_window_ms": 600000
       },
       "jobs_per_channel": 10,
       "offers": {
-        "max_stake_per_client": 12,
         "max_open_offers": 3,
         "bond_lifetime_blocks": 10000,
         "omission_bond": 201,

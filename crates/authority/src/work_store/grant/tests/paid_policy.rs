@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::common_node::{NoBackend, WorkAdmin};
-use hellas_channel::model::work::{JobPaymentPolicyV2, PaidChannelPolicyV1};
+use hellas_channel::model::work::{JobPaymentPolicy, PaidChannelPolicyV1};
 use hellas_kernel::{EdgeValues, Fees};
 use hellas_private::StoreLocation;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ fn paid() -> PaidPolicy {
             dispatch_blocks: 4,
             delivery_blocks: 2,
             oracle_grace_blocks: 6,
-            evidence_blocks: 1,
+            evidence_blocks: 0,
             response_window_ms: 600_000,
         },
         channel_policy: PaidChannelPolicyV1 {
@@ -25,17 +25,11 @@ fn paid() -> PaidPolicy {
             delivery_credit_limit: 40,
         },
         invocation_policy: policy().invocation_policy,
-        payment_policy: JobPaymentPolicyV2 {
-            fixed_price: 10,
-            dispatch_margin_blocks: 4,
-            delivery_margin_blocks: 2,
-            oracle_grace_blocks: 6,
-        },
+        payment_policy: JobPaymentPolicy { fixed_price: 10 },
         expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
         jobs_per_channel: 10,
         offers: OfferPolicy {
-            max_stake_per_client: 12,
-            bond_lifetime_blocks: 200,
+            channel_lifetime_blocks: 200,
             max_open_offers: 2,
             omission_bond: 101,
             redelegate_payout: true,
@@ -61,9 +55,9 @@ fn default_ten_jobs_and_offer_bounds_are_checked_before_storage() {
             0 => invalid.jobs_per_channel = 0,
             1 => invalid.jobs_per_channel = u64::MAX,
             2 => invalid.offers.omission_bond = 100,
-            3 => invalid.offers.max_stake_per_client = 0,
+            3 => invalid.timing.admission_blocks = 0,
             4 => invalid.offers.max_open_offers = 0,
-            5 => invalid.offers.bond_lifetime_blocks = 0,
+            5 => invalid.offers.channel_lifetime_blocks = 0,
             _ => invalid.expected_payment_values = EdgeValues::new(202, 0, Fees::ZERO),
         }
         assert!(

@@ -175,8 +175,6 @@ impl<F: Funding> JobBook<F> {
         &mut self,
         id: Digest,
         signature: F::Signature,
-        now: F::Clock,
-        role: Role,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "co-signing a job")?;
         if job.provider_signature == Some(signature) {
@@ -188,12 +186,6 @@ impl<F: Funding> JobBook<F> {
                 phase: job.phase.name(),
             });
         }
-        if role == Role::Provider && now > job.authorization.acceptance_deadline() {
-            return Err(ChannelStateError::AcceptanceLate {
-                now: now.diagnostic(),
-                deadline: job.authorization.acceptance_deadline().diagnostic(),
-            });
-        }
         job.provider_signature = Some(signature);
         job.phase = JobPhase::Accepted;
         if self.pending_proposal == Some(id) {
@@ -201,7 +193,12 @@ impl<F: Funding> JobBook<F> {
         }
         Ok(Applied::Changed)
     }
-    pub fn run(&mut self, id: Digest, now: F::Clock) -> Result<Applied, ChannelStateError> {
+    pub fn run(
+        &mut self,
+        id: Digest,
+        now: F::Clock,
+        deadline: F::Clock,
+    ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "a running marker")?;
         match job.phase {
             JobPhase::Running | JobPhase::Streaming => return Ok(Applied::Redundant),
@@ -213,10 +210,10 @@ impl<F: Funding> JobBook<F> {
                 });
             }
         }
-        if now > job.authorization.terminal_deadline() {
+        if now > deadline {
             return Err(ChannelStateError::DispatchLate {
                 now: now.diagnostic(),
-                deadline: job.authorization.terminal_deadline().diagnostic(),
+                deadline: deadline.diagnostic(),
             });
         }
         job.phase = JobPhase::Running;

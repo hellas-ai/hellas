@@ -38,33 +38,33 @@ impl SetupStore {
     pub async fn open<V: SigVerifier>(
         root: &StoreLocation,
         network: NetworkId,
-        bond_edge: EdgeId,
+        setup_id: impl Into<SetupId>,
         role: Role,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(root, network, bond_edge, role, verifier, false).await
+        Self::open_inner(root, network, setup_id.into(), role, verifier, false).await
     }
 
     /// Reopen an existing setup without creating a replacement journal.
     pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
         network: NetworkId,
-        bond_edge: EdgeId,
+        setup_id: impl Into<SetupId>,
         role: Role,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(root, network, bond_edge, role, verifier, true).await
+        Self::open_inner(root, network, setup_id.into(), role, verifier, true).await
     }
 
     async fn open_inner<V: SigVerifier>(
         root: &StoreLocation,
         network: NetworkId,
-        bond_edge: EdgeId,
+        setup_id: SetupId,
         role: Role,
         verifier: &V,
         existing: bool,
     ) -> Result<Self, WorkStoreError> {
-        let key = setup_key(network, bond_edge);
+        let key = setup_key(network, setup_id);
         let id = JournalId {
             kind: JournalKind::Setup,
             role,
@@ -77,8 +77,8 @@ impl SetupStore {
             Journal::open_latest(root, &setup_stem(key), id).await?
         };
         let mut state = match &replay.checkpoint {
-            Some(bytes) => SetupState::from_checkpoint(bytes, network, bond_edge, role, verifier)?,
-            None => SetupState::new(network, bond_edge, role),
+            Some(bytes) => SetupState::from_checkpoint(bytes, network, setup_id, role, verifier)?,
+            None => SetupState::new(network, setup_id, role),
         };
         for bytes in &replay.records {
             let record = SetupRecord::decode(bytes)?;
@@ -245,7 +245,7 @@ pub(super) fn check_bundle_signatures<V: SigVerifier>(
     let Some(bundle) = bundle else {
         return Ok(());
     };
-    let decoded = WorkChannelSetupBundleV2::decode(bundle)?;
+    let decoded = WorkChannelSetupBundleV3::decode(bundle)?;
     decoded.check(verifier)?;
     Ok(())
 }
@@ -257,11 +257,11 @@ fn setup_stem(key: Digest) -> String {
 
 /// Returns the key a setup journal is named and bound by.
 #[must_use]
-pub fn setup_key(network: NetworkId, bond_edge: EdgeId) -> Digest {
+pub fn setup_key(network: NetworkId, setup_id: impl Into<SetupId>) -> Digest {
     let mut hasher = XetFileHasher::new();
     hasher.update(SETUP_KEY);
     hasher.update(network.as_str().as_bytes());
-    hasher.update(&bond_edge.to_bytes());
+    hasher.update(setup_id.into().as_bytes());
     hasher.finalize()
 }
 
@@ -272,8 +272,8 @@ pub fn setup_key(network: NetworkId, bond_edge: EdgeId) -> Digest {
 /// and a second copy could only ever disagree with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveredSetup {
-    /// The bond this journal's handshake stakes.
-    pub bond_edge: EdgeId,
+    /// The journal's setup identity.
+    pub setup_id: SetupId,
     /// Which endpoint wrote it.
     pub role: Role,
 }
@@ -334,7 +334,7 @@ pub struct SetupDiscovery {
 /// header, and the bond edge is in the first revision it retained —
 /// every later revision fixes the bond leg, so the first one is the
 /// whole answer. What ties them to *this* file is the key: a journal is
-/// named and bound by `setup_key(network, bond_edge)`, so a revision
+/// named and bound by `setup_key(network, setup_id)`, so a revision
 /// whose bond does not reproduce the name is a revision that does not
 /// belong to it, and is refused rather than believed.
 ///
@@ -414,13 +414,13 @@ async fn identify_setup(
         }
     }
     if let Some(bundle) = retained.first() {
-        let decoded = WorkChannelSetupBundleV2::decode(bundle).map_err(SetupStateError::from)?;
-        let bond_edge = decoded.bond_edge();
-        if setup_key(network, bond_edge).into_bytes() != id.key {
+        let decoded = WorkChannelSetupBundleV3::decode(bundle).map_err(SetupStateError::from)?;
+        let setup_id = decoded.setup_id();
+        if setup_key(network, setup_id).into_bytes() != id.key {
             return Err(SetupDiscoveryError::WrongKey);
         }
         return Ok(Some(DiscoveredSetup {
-            bond_edge,
+            setup_id,
             role: id.role,
         }));
     }

@@ -261,7 +261,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
-            let bond = session.descriptor().bond_edge().expect("bonded channel");
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             sealing_while(
@@ -269,7 +269,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
                 Duration::from_millis(100),
                 hellas_sdk::paid_client::settle_channel(
                     &case.options,
-                    bond,
+                    setup_id,
                     case.owner.principal(),
                     &client_settlement(),
                 ),
@@ -336,7 +336,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
             sealing_while(
                 &mut case.devnet,
-                Duration::from_millis(100),
+                PAID_JOB_SEAL_PERIOD,
                 execute(
                     ExecutionSession::Paid(&mut session),
                     job.input().clone(),
@@ -353,7 +353,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let result = attempt.retained_paid_result().unwrap().unwrap();
             let output = result.output.content_id().unwrap();
             let channel = result.paid.unwrap().channel_id;
-            let bond = result.paid.unwrap().bond_edge;
+            let setup_id = result.paid.unwrap().setup_id;
             attempt.reported().unwrap();
             session.shutdown().await;
             drop(session);
@@ -363,7 +363,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             assert!(matches!(
                 hellas_sdk::paid_client::settle_channel(
                     &case.options,
-                    bond,
+                    setup_id,
                     case.owner.principal(),
                     &wrong_delegate,
                 )
@@ -378,7 +378,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let replay = attempt.retained_paid_result().unwrap().unwrap();
             assert_eq!(replay.output.content_id().unwrap(), output);
             let paid = replay.paid.unwrap();
-            assert_eq!((paid.channel_id, paid.bond_edge), (channel, bond));
+            assert_eq!((paid.channel_id, paid.setup_id), (channel, setup_id));
             attempt.reported().unwrap();
             assert_eq!(case.approvals.0.lock().unwrap().len(), approvals);
             let result_path = path
@@ -519,7 +519,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             assert!(!attempt.inspect().unwrap().target_bound);
             let completed = sealing_while(
                 &mut case.devnet,
-                Duration::from_millis(100),
+                PAID_JOB_SEAL_PERIOD,
                 Box::pin(executor(attempt, None, false).run(
                     &job,
                     &signer,
@@ -675,7 +675,7 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             drop(funded);
             drop(unfunded);
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            let mut bond = None;
+            let mut setup_id = None;
             for n in 0..2 {
                 let attempt_path = paid_path(&case, &job, &format!("tracked-{n}"));
                 let lost_attempt_path = paid_path(&case, &job, &format!("terminal-prefix-{n}"));
@@ -699,8 +699,8 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 .await
                 .unwrap();
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge().expect("bonded channel")),
-                    session.descriptor().bond_edge().expect("bonded channel")
+                    *setup_id.get_or_insert(session.setup_id()),
+                    session.setup_id()
                 );
                 let Some(ExecutionResult::Paid(result)) = execute(
                     ExecutionSession::Paid(&mut session),
@@ -814,10 +814,7 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             .await
             .expect("retained opening does not contact provider")
             .unwrap();
-            assert_eq!(
-                Some(session.descriptor().bond_edge().expect("bonded channel")),
-                bond
-            );
+            assert_eq!(Some(session.setup_id()), setup_id);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             session.shutdown().await;
             case.endpoint.close().await;
@@ -928,7 +925,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             );
             for field in [
                 "channel",
-                "bond",
+                "setup_id",
                 "network",
                 "provider",
                 "nonce",
@@ -937,7 +934,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             ] {
                 let mut wrong = prefix.clone();
                 match field {
-                    "channel" | "bond" | "request_commitment" => {
+                    "channel" | "setup_id" | "request_commitment" => {
                         wrong["proposal"][field] = serde_json::to_value([0x55u8; 32]).unwrap()
                     }
                     "nonce" => wrong["proposal"][field] = serde_json::json!(nonce + 1),
@@ -1022,13 +1019,13 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             );
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            let bond = session.descriptor().bond_edge().expect("bonded channel");
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             drop(attempt);
             // A client signature alone does not establish provider acceptance.
             let (unsigned, request_commitment) =
-                record_unsigned_proposal(&case, &job, &signer, bond, nonce + 1).await;
+                record_unsigned_proposal(&case, &job, &signer, setup_id, nonce + 1).await;
             pending["proposal"]["request_commitment"] =
                 serde_json::json!(request_commitment.as_bytes());
             let unsigned_paid_path = paid_path(&case, &job, "unsigned");
@@ -1133,7 +1130,7 @@ async fn record_unsigned_proposal(
     case: &PaidScenario<()>,
     job: &hellas_sdk::job::Job,
     signer: &ProducerSigningKey,
-    bond: hellas_kernel::EdgeId,
+    setup_id: hellas_channel::model::bundle::SetupId,
     nonce: u64,
 ) -> (Digest, Digest) {
     use hellas_channel::work_store::{ChannelRecord, ChannelStore, Role, SetupStore};
@@ -1141,7 +1138,7 @@ async fn record_unsigned_proposal(
     let setup = SetupStore::open_existing(
         &case.options.journal_root(),
         case.options.config.network(),
-        bond,
+        setup_id,
         Role::Client,
         &verifier,
     )
@@ -1169,19 +1166,16 @@ async fn record_unsigned_proposal(
             descriptor.invocation_policy(),
         )
         .unwrap();
-    let acceptance = channel.state().cursor().0 + case.options.acceptance_blocks;
-    let terminal = acceptance + case.options.terminal_blocks;
-    let payment = terminal + case.options.payment_blocks;
+    let (height, payload) = channel.state().cursor();
     let authorization = hellas_channel::job::propose(
         descriptor.channel(),
         descriptor.invocation_policy(),
         descriptor.payment_policy(),
         &input,
         nonce,
-        hellas_channel::model::work::JobDeadlines {
-            acceptance,
-            terminal,
-            payment,
+        hellas_kernel::WorkAnchor {
+            height: hellas_kernel::BlockHeight::new(height),
+            payload: hellas_kernel::PayloadHash::from_bytes(payload),
         },
     )
     .unwrap();
@@ -1200,7 +1194,7 @@ async fn record_unsigned_proposal(
         )
         .await
         .unwrap();
-    (work, authorization.request_commitment.digest())
+    (work, authorization.request_commitment)
 }
 
 async fn accept_paused(

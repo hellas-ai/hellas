@@ -60,7 +60,6 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         let service = service(provider_dir.path()).await;
         let proposal = JobProposal {
             prepared_input: input_with_assurance(Retention::Ephemeral, assurance),
-            deadlines: deadlines(),
         };
         let request = client
             .propose(
@@ -189,10 +188,13 @@ async fn invalid_paid_authorizations_never_invoke_fetch() {
             )
             .await
             .unwrap();
-        let mut authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+        let mut authorization = WorkAuthorization::decode(&request.authorization).unwrap();
         match invalid {
             "price" => authorization.price += 1,
-            "deadline" => authorization.acceptance_deadline = CURSOR - 1,
+            "deadline" => {
+                authorization.anchor = hellas_channel::test_support::channel::anchor_at(0);
+                authorization.anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x55; 32]);
+            }
             _ => {}
         }
         let id = work_id(fetch_ready().channel(), &authorization);
@@ -329,7 +331,6 @@ async fn receive(
 fn proposal() -> JobProposal {
     JobProposal {
         prepared_input: input(Retention::Ephemeral),
-        deadlines: deadlines(),
     }
 }
 
@@ -441,7 +442,6 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         .propose(
             &JobProposal {
                 prepared_input: prepared.clone(),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
@@ -568,7 +568,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
         }
         let source_terminal = source_terminal.unwrap();
         let delivered = hellas_channel::work::Delivery {
-            result: hellas_channel::model::work::PaidJobResultV1::decode(&source_terminal.result)
+            result: hellas_channel::model::work::WorkResult::decode(&source_terminal.result)
                 .unwrap(),
             signature: hellas_kernel::Sig::from_bytes(
                 source_terminal.provider_signature.try_into().unwrap(),
@@ -857,7 +857,6 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     let mut client = client_endpoint(client_dir.path()).await;
     let retained = JobProposal {
         prepared_input: input(Retention::Retain),
-        deadlines: deadlines(),
     };
     assert!(
         client
@@ -873,15 +872,28 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     // A peer bypassing the client API cannot obtain a provider acceptance either.
     let provider_dir = temp();
     let channel = fetch_ready();
-    let authorization = propose_authorization(
+    let mut authorization = propose_authorization(
         channel.channel(),
         &policy(),
         channel.payment_policy(),
-        &retained.prepared_input,
+        &input(Retention::Ephemeral),
         1,
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     )
     .unwrap();
+    authorization.retention = hellas_kernel::WorkRetention::Retain;
+    authorization.input_content = hellas_channel::model::work::work_content(
+        hellas_rpc::ContentRef::for_bytes(&retained.prepared_input.canonical_bytes().unwrap()),
+    );
+    authorization.prepared_input_digest =
+        hellas_channel::job::prepared_input_digest(channel.channel(), &retained.prepared_input)
+            .unwrap();
+    authorization.request_commitment = retained
+        .prepared_input
+        .request
+        .commitment()
+        .unwrap()
+        .digest();
     let id = work_id(channel.channel(), &authorization);
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -996,7 +1008,6 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
     let service = service(provider_dir.path()).await;
     let proposal = JobProposal {
         prepared_input: input_with_assurance(Retention::Ephemeral, Assurance::AppleAppAttest),
-        deadlines: deadlines(),
     };
     let request = client
         .propose(

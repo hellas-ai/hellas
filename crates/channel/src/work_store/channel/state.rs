@@ -20,12 +20,12 @@ impl Channel<PaymentFunding> {
     fn check_result_payload(
         &self,
         job: &JobState,
-        result: &PaidJobResultV1,
+        result: &WorkResult,
         transcript: &[u8],
         replaying: bool,
         supplied: Option<&PreparedInvocation>,
     ) -> Result<(), ChannelStateError> {
-        if result.work_id != job.work_id {
+        if result.work_id != job.work_id || result.violates(&job.authorization) {
             return Err(ChannelStateError::WrongChannel {
                 field: "result work_id",
             });
@@ -189,7 +189,8 @@ impl Channel<PaymentFunding> {
                 });
             }
             if let Some((result, provider_signature)) = &job.result {
-                if job.phase == JobPhase::Verified && result.outcome != ResultOutcome::Finished {
+                if job.phase == JobPhase::Verified && result.outcome != WorkResultOutcome::Finished
+                {
                     return Err(ChannelStateError::WrongChannel {
                         field: "verified failed result",
                     });
@@ -230,7 +231,7 @@ impl Channel<PaymentFunding> {
             } = &terminal.outcome
             {
                 let (result, signature) = **signed_result;
-                if result.outcome != ResultOutcome::Finished
+                if result.outcome != WorkResultOutcome::Finished
                     || result.work_id != terminal.work_id
                     || binding.work_id != terminal.work_id
                     || binding.result_digest != result_digest(&self.funding.channel, &result)
@@ -749,7 +750,12 @@ impl Channel<PaymentFunding> {
                     .jobs
                     .get(&work)
                     .is_some_and(|job| job.result.is_some());
-                self.validate_root(work, authorization.retention, *retained_tree, later)?;
+                self.validate_root(
+                    work,
+                    hellas_rpc::Retention::from(authorization.retention.should_retain()),
+                    *retained_tree,
+                    later,
+                )?;
                 if retained_tree.is_some() && self.role != Role::Client {
                     return Err(ChannelStateError::Malformed);
                 }
@@ -775,7 +781,12 @@ impl Channel<PaymentFunding> {
                     return self.apply_accepted(*work_id, *provider_signature, verifier);
                 };
                 let later = job.result.is_some();
-                self.validate_root(*work_id, job.authorization.retention, *retained_tree, later)?;
+                self.validate_root(
+                    *work_id,
+                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
+                    *retained_tree,
+                    later,
+                )?;
                 let applied = self.apply_accepted(*work_id, *provider_signature, verifier)?;
                 Ok(if later {
                     applied
@@ -803,7 +814,7 @@ impl Channel<PaymentFunding> {
                 };
                 self.validate_root(
                     *work_id,
-                    job.authorization.retention,
+                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
                     *retained_tree,
                     job.result.is_none(),
                 )?;
@@ -1163,7 +1174,7 @@ impl Channel<PaymentFunding> {
     /// spell them differently.
     fn check_authorization(
         &self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         prepared_input: &[u8],
         replaying: bool,
     ) -> Result<(), ChannelStateError> {
@@ -1172,6 +1183,7 @@ impl Channel<PaymentFunding> {
                 field: "channel_id",
             });
         }
+        self.funding.channel.deadlines(authorization)?;
         if replaying {
             return if prepared_input.is_empty() {
                 Ok(())
@@ -1243,7 +1255,7 @@ impl Channel<PaymentFunding> {
 
     fn apply_proposed<V: SigVerifier>(
         &mut self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         client_signature: Sig,
         prepared_input: &bytes::Bytes,
         verifier: &V,
@@ -1272,6 +1284,15 @@ impl Channel<PaymentFunding> {
         self.refuse_if_closing("proposing a job")?;
 
         self.check_authorization(authorization, prepared_input, metadata_only)?;
+        let (height, payload) = self.cursor();
+        let anchor_height = authorization.anchor.height.get();
+        if anchor_height > height
+            || (anchor_height == height && authorization.anchor.payload.as_bytes() != &payload)
+        {
+            return Err(ChannelStateError::WrongChannel {
+                field: "proposal anchor",
+            });
+        }
         if authorization.proposal_nonce <= self.book.proposal_nonce_high_water {
             return Err(ChannelStateError::WrongChannel {
                 field: "proposal_nonce",
@@ -1326,13 +1347,19 @@ impl Channel<PaymentFunding> {
             });
         }
         let (height, _) = self.funding.cursor;
+        let acceptance = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .acceptance
+            .get();
         // The provider must journal its signature before the deadline. The
         // client may recover that already released signature after a lost
         // response; recording evidence does not authorize new provider work.
-        if self.role == Role::Provider && height > job.authorization.acceptance_deadline {
+        if self.role == Role::Provider && height > acceptance {
             return Err(ChannelStateError::AcceptanceLate {
                 now: FinalizedHeight(height).diagnostic(),
-                deadline: FinalizedHeight(job.authorization.acceptance_deadline).diagnostic(),
+                deadline: FinalizedHeight(acceptance).diagnostic(),
             });
         }
         if !verifier.verify_sig(
@@ -1345,18 +1372,23 @@ impl Channel<PaymentFunding> {
                 party: "the provider",
             });
         }
-        self.book.accept(
-            work_id,
-            provider_signature,
-            FinalizedHeight(height),
-            self.role,
-        )
+        self.book.accept(work_id, provider_signature)
     }
 
     fn apply_running(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
         self.require_role("a running marker", Role::Provider)?;
-        self.book
-            .run(work_id, FinalizedHeight(self.funding.cursor.0))
+        let job = self.book.open_job(work_id, "a running marker")?;
+        let dispatch = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .dispatch
+            .get();
+        self.book.run(
+            work_id,
+            FinalizedHeight(self.funding.cursor.0),
+            FinalizedHeight(dispatch),
+        )
     }
 
     /// Records the provider's signed result and the transcript it
@@ -1377,7 +1409,7 @@ impl Channel<PaymentFunding> {
     fn apply_result<V: SigVerifier>(
         &mut self,
         work_id: Digest,
-        signed: (&PaidJobResultV1, Sig),
+        signed: (&WorkResult, Sig),
         transcript: &bytes::Bytes,
         verifier: &V,
         metadata_only: bool,
@@ -1443,11 +1475,14 @@ impl Channel<PaymentFunding> {
         // client for. Late compute is the provider's own loss, and this
         // is where that is decided.
         let (height, _) = self.funding.cursor;
-        if height > job.authorization.terminal_deadline {
-            return Err(ChannelStateError::ReceiptLate {
-                height,
-                deadline: job.authorization.terminal_deadline,
-            });
+        let deadline = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .terminal
+            .get();
+        if height > deadline {
+            return Err(ChannelStateError::ReceiptLate { height, deadline });
         }
 
         self.check_result_payload(&job, result, transcript, metadata_only, supplied)?;
@@ -1480,7 +1515,7 @@ impl Channel<PaymentFunding> {
                 phase: job.phase.name(),
             });
         };
-        if result.outcome != ResultOutcome::Finished {
+        if result.outcome != WorkResultOutcome::Finished {
             return Err(ChannelStateError::WrongChannel {
                 field: "verified failed result",
             });
@@ -1623,7 +1658,7 @@ impl Channel<PaymentFunding> {
     fn terminate_certified<V: SigVerifier>(
         &mut self,
         job: &JobState,
-        signed_result: &(PaidJobResultV1, Sig),
+        signed_result: &(WorkResult, Sig),
         certificate: &EarnedCertificate,
         binding: &PaymentBindingV1,
         binding_signature: Sig,
@@ -1667,11 +1702,14 @@ impl Channel<PaymentFunding> {
         // first is the one that happened.
         if self.role == Role::Client {
             let (height, _) = self.funding.cursor;
-            if height > job.authorization.payment_deadline {
-                return Err(ChannelStateError::PaymentLate {
-                    height,
-                    deadline: job.authorization.payment_deadline,
-                });
+            let deadline = self
+                .funding
+                .channel
+                .deadlines(&job.authorization)?
+                .payment
+                .get();
+            if height > deadline {
+                return Err(ChannelStateError::PaymentLate { height, deadline });
             }
         }
         for (slot, signature, hash) in [
@@ -1846,7 +1884,7 @@ mod tests {
                 .unwrap()
                 .0
                 .outcome,
-            ResultOutcome::Failed
+            WorkResultOutcome::Failed
         );
         let before = store.len();
         assert!(
@@ -1938,7 +1976,7 @@ mod retained_tests {
     use crate::test_support::channel as fixture;
     use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
-    fn setup(role: Role) -> (Channel, PaidJobAuthorizationV2, Vec<u8>, ContentRef) {
+    fn setup(role: Role) -> (Channel, WorkAuthorization, Vec<u8>, ContentRef) {
         let ready = fixture::ready();
         let state = Channel::new(
             ready.channel().clone(),
@@ -1946,13 +1984,14 @@ mod retained_tests {
             role,
             fixture::origin(),
         );
-        let authorization = fixture::authorization();
+        let mut authorization = fixture::authorization();
+        authorization.anchor = fixture::anchor_at(0);
         let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
         let closure = crate::job::content_closure(
             &fixture::work_policy(),
             &fixture::manifest(),
             &fixture::environment().canonical_bytes().unwrap(),
-            authorization.input_content,
+            crate::model::work::rpc_content(authorization.input_content),
         )
         .unwrap();
         let tree = crate::content::job_tree(&closure, None).unwrap().root;
@@ -2004,7 +2043,7 @@ mod retained_tests {
                 &fixture::work_policy(),
                 &fixture::manifest(),
                 &fixture::environment().canonical_bytes().unwrap(),
-                authorization.input_content,
+                crate::model::work::rpc_content(authorization.input_content),
             )
             .unwrap();
             let finished =

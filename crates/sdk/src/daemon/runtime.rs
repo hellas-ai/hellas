@@ -329,9 +329,6 @@ impl Runtime {
             }
             BackendKind::Paid {
                 addresses,
-                acceptance_blocks,
-                terminal_blocks,
-                payment_blocks,
                 timeout_seconds,
                 chain,
                 provider,
@@ -356,9 +353,6 @@ impl Runtime {
                         }),
                     apple_trust,
                     expected_price: *max_price,
-                    acceptance_blocks: *acceptance_blocks,
-                    terminal_blocks: *terminal_blocks,
-                    payment_blocks: *payment_blocks,
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
                 };
                 return Ok(PreparedBackend::Paid {

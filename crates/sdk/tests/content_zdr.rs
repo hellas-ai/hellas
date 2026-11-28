@@ -429,7 +429,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             &mut client,
             &JobProposal {
                 prepared_input: input.clone(),
-                deadlines: fixture::deadlines(),
             },
             &content(),
             None,

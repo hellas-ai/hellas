@@ -1,11 +1,11 @@
 use super::*;
 
 impl SetupState {
-    pub(super) fn new(network: NetworkId, bond_edge: EdgeId, role: Role) -> Self {
+    pub(super) fn new(network: NetworkId, setup_id: SetupId, role: Role) -> Self {
         Self {
             offer: None,
             network,
-            bond_edge,
+            setup_id,
             role,
             bundle: None,
             bundle_bytes: Vec::new(),
@@ -26,7 +26,7 @@ impl SetupState {
     pub(super) fn from_checkpoint<V: SigVerifier>(
         bytes: &[u8],
         network: NetworkId,
-        bond_edge: EdgeId,
+        setup_id: SetupId,
         role: Role,
         verifier: &V,
     ) -> Result<Self, SetupStateError> {
@@ -34,8 +34,8 @@ impl SetupState {
         if state.network != network {
             return Err(SetupStateError::WrongChannel { field: "network" });
         }
-        if state.bond_edge != bond_edge {
-            return Err(SetupStateError::WrongChannel { field: "bond edge" });
+        if state.setup_id != setup_id {
+            return Err(SetupStateError::WrongChannel { field: "setup id" });
         }
         if state.role != role {
             return Err(SetupStateError::WrongRole {
@@ -62,8 +62,8 @@ impl SetupState {
             if bundle.network() != self.network {
                 return Err(SetupStateError::WrongChannel { field: "network" });
             }
-            if bundle.bond_edge() != self.bond_edge {
-                return Err(SetupStateError::WrongChannel { field: "bond edge" });
+            if bundle.setup_id() != self.setup_id {
+                return Err(SetupStateError::WrongChannel { field: "setup id" });
             }
             let executable = matches!(
                 (self.role, bundle.revision()),
@@ -101,7 +101,7 @@ impl SetupState {
 
     fn check_offered_bundle(
         &self,
-        bundle: &WorkChannelSetupBundleV2,
+        bundle: &WorkChannelSetupBundleV3,
     ) -> Result<(), SetupStateError> {
         if let Some((_, signed)) = &self.offer
             && (bundle
@@ -119,7 +119,7 @@ impl SetupState {
     /// Returns the revision this endpoint has durably retained.
     #[must_use]
     pub fn revision(&self) -> Option<u8> {
-        self.bundle.as_ref().map(WorkChannelSetupBundleV2::revision)
+        self.bundle.as_ref().map(WorkChannelSetupBundleV3::revision)
     }
 
     /// Returns the retained revision itself.
@@ -131,7 +131,7 @@ impl SetupState {
     /// re-decoding bytes this journal has already decoded and checked
     /// would be a second parse whose failure would have no meaning.
     #[must_use]
-    pub const fn bundle(&self) -> Option<&WorkChannelSetupBundleV2> {
+    pub const fn bundle(&self) -> Option<&WorkChannelSetupBundleV3> {
         self.bundle.as_ref()
     }
 
@@ -158,10 +158,18 @@ impl SetupState {
         self.close_descriptor.as_ref()
     }
 
-    /// Returns the bond edge this journal is keyed to.
+    /// Returns the setup journal's route identity.
     #[must_use]
-    pub const fn bond_edge(&self) -> EdgeId {
-        self.bond_edge
+    pub const fn setup_id(&self) -> SetupId {
+        self.setup_id
+    }
+
+    /// Returns the optional staked edge from the retained offer.
+    #[must_use]
+    pub fn bond_edge(&self) -> Option<EdgeId> {
+        self.bundle
+            .as_ref()
+            .and_then(WorkChannelSetupBundleV3::bond_edge)
     }
 
     /// Returns the payment edge, once the client's revision has named
@@ -170,7 +178,7 @@ impl SetupState {
     pub fn payment_edge(&self) -> Option<EdgeId> {
         self.bundle
             .as_ref()
-            .and_then(WorkChannelSetupBundleV2::payment_edge)
+            .and_then(WorkChannelSetupBundleV3::payment_edge)
     }
 
     /// Returns whether the bond Open has been journaled as submitted.
@@ -221,9 +229,15 @@ impl SetupState {
     pub fn funding_coins(&self) -> BTreeSet<CoinId> {
         let mut coins = BTreeSet::new();
         if let Some(bundle) = &self.bundle {
-            coins.extend(bundle.bond_funding().maker().iter().copied());
-            coins.extend(bundle.bond_funding().taker().iter().copied());
-            if let Some(funding) = bundle.payment_funding() {
+            let offered = self
+                .offer
+                .as_ref()
+                .map(|(_, offer)| &offer.offer().payment_funding);
+            for funding in bundle
+                .bond_funding()
+                .into_iter()
+                .chain(bundle.payment_funding().or(offered))
+            {
                 coins.extend(funding.maker().iter().copied());
                 coins.extend(funding.taker().iter().copied());
             }
@@ -237,7 +251,7 @@ impl SetupState {
     pub fn bond_open(&self) -> Option<Tx> {
         self.bundle
             .as_ref()
-            .and_then(WorkChannelSetupBundleV2::bond_open)
+            .and_then(WorkChannelSetupBundleV3::bond_open)
     }
 
     /// Returns the executable payment Open, once both parties have
@@ -246,7 +260,7 @@ impl SetupState {
     pub fn payment_open(&self) -> Option<Tx> {
         self.bundle
             .as_ref()
-            .and_then(WorkChannelSetupBundleV2::payment_open)
+            .and_then(WorkChannelSetupBundleV3::payment_open)
     }
 
     /// Returns the height at and after which the retained bond Open can
@@ -259,7 +273,7 @@ impl SetupState {
     pub fn horizon(&self) -> Option<u64> {
         self.bundle
             .as_ref()
-            .map(|bundle| bundle.bond_terms().timeout.get())
+            .map(|bundle| bundle.admission_horizon().get())
     }
 
     /// Decides what this endpoint should do next, from one finalized
@@ -284,10 +298,13 @@ impl SetupState {
                 SetupEnd::Faulted(fault) => SetupDecision::Fault(fault),
             };
         }
+        let Some(bundle) = &self.bundle else {
+            return SetupDecision::AwaitingCounterparty;
+        };
+        let Some(bond_edge) = bundle.bond_edge() else {
+            return self.decide_unbonded(bundle, observed);
+        };
         let Some(payment_edge) = self.payment_edge() else {
-            let Some(bundle) = &self.bundle else {
-                return SetupDecision::AwaitingCounterparty;
-            };
             if observed.bond.is_some() {
                 return match observed.lease {
                     LeaseSlots::Absent if self.role == Role::Provider => SetupDecision::TimeoutBond,
@@ -302,16 +319,16 @@ impl SetupState {
             if self.bond_timeout_submitted {
                 return SetupDecision::AwaitingCounterparty;
             }
-            if !bundle
-                .bond_funding()
-                .maker()
-                .iter()
-                .chain(bundle.bond_funding().taker().iter())
-                .all(|coin| observed.live_funding.contains(coin))
-            {
+            if bundle.bond_funding().is_some_and(|funding| {
+                funding
+                    .maker()
+                    .iter()
+                    .chain(funding.taker().iter())
+                    .any(|coin| !observed.live_funding.contains(coin))
+            }) {
                 return SetupDecision::Fault(SetupFault::BondFundingSpent);
             }
-            return if observed.height >= bundle.bond_terms().timeout.get() {
+            return if observed.height >= bundle.admission_horizon().get() {
                 SetupDecision::Abort(SetupAbort::BondOpenExpired)
             } else {
                 SetupDecision::AwaitingCounterparty
@@ -320,7 +337,7 @@ impl SetupState {
 
         let leased_here = match observed.lease {
             LeaseSlots::Present(lease) => {
-                if lease.payment_edge() == payment_edge && lease.bond_edge() == self.bond_edge {
+                if lease.payment_edge() == payment_edge && lease.bond_edge() == bond_edge {
                     Leased::Here
                 } else {
                     Leased::Elsewhere
@@ -353,6 +370,48 @@ impl SetupState {
             (false, true) => SetupDecision::CloseOnly,
             (false, false) => self.decide_absent_bond(observed),
         }
+    }
+
+    fn decide_unbonded(
+        &self,
+        bundle: &WorkChannelSetupBundleV3,
+        observed: &ObservedSetup<'_>,
+    ) -> SetupDecision {
+        if observed.payment.is_some() {
+            return SetupDecision::Complete;
+        }
+        let Some(terms) = bundle.payment_terms() else {
+            return if observed.height >= bundle.admission_horizon().get() {
+                SetupDecision::Abort(SetupAbort::PaymentOpenExpired)
+            } else {
+                SetupDecision::AwaitingCounterparty
+            };
+        };
+        let room_for_work = terms
+            .timing
+            .deadlines(
+                hellas_kernel::BlockHeight::new(observed.height),
+                terms.admission_horizon(),
+            )
+            .is_some();
+        if !room_for_work {
+            return if self.unresolved_payment_open {
+                SetupDecision::AwaitingCounterparty
+            } else {
+                SetupDecision::Abort(SetupAbort::PaymentOpenExpired)
+            };
+        }
+        let Some(payment) = self.payment_open().filter(|_| self.role == Role::Provider) else {
+            return SetupDecision::AwaitingCounterparty;
+        };
+        if !funding_live(&payment, observed.live_funding) {
+            return if self.unresolved_payment_open {
+                SetupDecision::AwaitingCounterparty
+            } else {
+                SetupDecision::Abort(SetupAbort::PaymentFundingSpent)
+            };
+        }
+        SetupDecision::SubmitPayment
     }
 
     /// The bond is live and unleased: post the payment, or take the
@@ -480,7 +539,7 @@ impl SetupState {
             SetupRecord::Observed(observed) => self.apply_observation(observed),
             SetupRecord::BondTimeoutSubmitted => {
                 self.require_provider("bond Timeout submission")?;
-                if self.bundle.is_none() {
+                if self.bond_edge().is_none() {
                     return Err(SetupStateError::Malformed);
                 }
                 if self.bond_timeout_submitted {
@@ -491,7 +550,12 @@ impl SetupState {
             }
             SetupRecord::BondSubmitted => {
                 self.require_provider("bond submission")?;
-                self.require_executable("bond submission")?;
+                if self.bond_open().is_none() {
+                    return Err(SetupStateError::WrongStage {
+                        step: "bond submission",
+                        revision: self.revision(),
+                    });
+                }
                 if self.unresolved_bond_open {
                     return Ok(Applied::Redundant);
                 }
@@ -501,7 +565,8 @@ impl SetupState {
             SetupRecord::PaymentSubmitted => {
                 self.require_provider("payment submission")?;
                 self.require_executable("payment submission")?;
-                if !self.bond_finalized && !self.unresolved_bond_open {
+                if self.bond_edge().is_some() && !self.bond_finalized && !self.unresolved_bond_open
+                {
                     return Err(SetupStateError::WrongStage {
                         step: "payment submission before the bond was submitted",
                         revision: self.revision(),
@@ -560,15 +625,15 @@ impl SetupState {
     }
 
     fn apply_bundle(&mut self, bytes: &[u8]) -> Result<Applied, SetupStateError> {
-        let bundle = WorkChannelSetupBundleV2::decode(bytes)?;
+        let bundle = WorkChannelSetupBundleV3::decode(bytes)?;
         if self.bundle.as_ref() == Some(&bundle) {
             return Ok(Applied::Redundant);
         }
         if bundle.network() != self.network {
             return Err(SetupStateError::WrongChannel { field: "network" });
         }
-        if bundle.bond_edge() != self.bond_edge {
-            return Err(SetupStateError::WrongChannel { field: "bond edge" });
+        if bundle.setup_id() != self.setup_id {
+            return Err(SetupStateError::WrongChannel { field: "setup id" });
         }
         if let Some(held) = &self.bundle {
             bundle.check_extends(held)?;
@@ -590,7 +655,7 @@ impl SetupState {
         bytes: &[u8],
         close_descriptor: &CloseDescriptor,
     ) -> Result<Applied, SetupStateError> {
-        let bundle = WorkChannelSetupBundleV2::decode(bytes)?;
+        let bundle = WorkChannelSetupBundleV3::decode(bytes)?;
         let expected_revision = match self.role {
             Role::Client => 2,
             Role::Provider => 3,
@@ -617,14 +682,14 @@ impl SetupState {
     fn apply_decoded_bundle(
         &mut self,
         bytes: &[u8],
-        bundle: WorkChannelSetupBundleV2,
+        bundle: WorkChannelSetupBundleV3,
     ) -> Result<Applied, SetupStateError> {
         self.check_offered_bundle(&bundle)?;
         if bundle.network() != self.network {
             return Err(SetupStateError::WrongChannel { field: "network" });
         }
-        if bundle.bond_edge() != self.bond_edge {
-            return Err(SetupStateError::WrongChannel { field: "bond edge" });
+        if bundle.setup_id() != self.setup_id {
+            return Err(SetupStateError::WrongChannel { field: "setup id" });
         }
         match &self.bundle {
             None => {
@@ -707,7 +772,7 @@ impl SetupState {
     }
 
     fn require_executable(&self, step: &'static str) -> Result<(), SetupStateError> {
-        if self.bond_open().is_some() && self.payment_open().is_some() {
+        if self.payment_open().is_some() {
             Ok(())
         } else {
             Err(SetupStateError::WrongStage {

@@ -2,7 +2,7 @@
 
 use super::transport::transport_pair;
 use crate::model::setup::ObservedChannel;
-use crate::model::work::{PaidJobAuthorizationV2, signing_hash, work_id};
+use crate::model::work::{WorkAuthorization, signing_hash, work_id};
 use crate::work::{
     BackendFault, ClientEndpoint, ProviderEndpoint, RunOutcome, WorkBackend, WorkService,
     fetch_result_stream, run_accepted_work,
@@ -20,7 +20,7 @@ use std::sync::{
 use crate::model::setup::{
     ReadyChannel, WorkChannelConfig, WorkChannelDescriptor, payment_terms_hash,
 };
-use crate::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
+use crate::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use crate::work_store::{ChannelRecord, ChannelStore, Role, SetupOrigin};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
@@ -221,10 +221,10 @@ pub fn bond_terms() -> WorkStakeBondTerms {
 }
 
 pub const TEST_TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
-    admission_blocks: 1,
-    dispatch_blocks: 1,
-    delivery_blocks: 1,
-    oracle_grace_blocks: 1,
+    admission_blocks: 40,
+    dispatch_blocks: 48,
+    delivery_blocks: 2,
+    oracle_grace_blocks: 100,
     evidence_blocks: 1,
     response_window_ms: 120_000,
 };
@@ -258,13 +258,8 @@ pub fn settlement() -> WorkPaymentSettlement {
     settlement
 }
 
-pub fn payment_policy() -> crate::model::work::JobPaymentPolicyV2 {
-    crate::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+pub fn payment_policy() -> crate::model::work::JobPaymentPolicy {
+    crate::model::work::JobPaymentPolicy { fixed_price: PRICE }
 }
 
 pub fn environment() -> compute::Environment {
@@ -323,6 +318,20 @@ pub fn bundle_for(
         policy.canonical_bytes().unwrap(),
     )
     .unwrap()
+}
+
+pub fn anchor_at(height: u64) -> hellas_kernel::WorkAnchor {
+    hellas_kernel::WorkAnchor {
+        height: BlockHeight::new(height),
+        payload: hellas_kernel::PayloadHash::from_bytes(payload_at(height)),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct JobDeadlines {
+    pub acceptance: u64,
+    pub terminal: u64,
+    pub payment: u64,
 }
 
 pub const fn deadlines() -> JobDeadlines {
@@ -486,7 +495,11 @@ async fn send_frames(
         // when this connection cannot open a fresh upload scope.
         let _ = super::drive_upload(stream).await;
     }
-    let response = service.accept(wire, None).await;
+    let response = service
+        .accept_with_anchor(wire, None, |anchor| async move {
+            anchor == anchor_at(anchor.height.get())
+        })
+        .await;
     connection.cancel();
     tokio::time::timeout(crate::test_support::HANG_GUARD, async {
         while service.content_upload_count().await.unwrap() != 0 {
@@ -500,10 +513,12 @@ async fn send_frames(
 
 pub async fn seed_content(
     store: &mut ChannelStore,
-    authorization: PaidJobAuthorizationV2,
+    authorization: WorkAuthorization,
     input: bytes::Bytes,
 ) {
-    if hellas_rpc::ContentRef::for_bytes(&input) != authorization.input_content {
+    if crate::model::work::work_content(hellas_rpc::ContentRef::for_bytes(&input))
+        != authorization.input_content
+    {
         return;
     }
     let Ok(prepared) =
@@ -518,7 +533,7 @@ pub async fn seed_content(
         &policy,
         prepared.manifest(),
         &root,
-        authorization.input_content,
+        crate::model::work::rpc_content(authorization.input_content),
     ) else {
         return;
     };
@@ -529,7 +544,7 @@ pub async fn seed_content(
     let Ok((content, scope)) = store
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             policy.limits.max_upload_bytes,
         )
@@ -537,7 +552,7 @@ pub async fn seed_content(
     else {
         return;
     };
-    if authorization.retention == hellas_rpc::Retention::Retain {
+    if authorization.retention.should_retain() {
         let facts = policy.classify_manifest(prepared.manifest()).unwrap();
         store
             .reserve_retained(work, facts.max_spool_bytes)
@@ -723,8 +738,8 @@ pub async fn accept_uploaded_client(
     client: &crate::work::ClientService,
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
-    use crate::model::work::{PaidJobAuthorizationV2, PrivateRecord as _, work_id};
-    let Ok(a) = PaidJobAuthorizationV2::decode(&request.authorization) else {
+    use crate::model::work::{WorkAuthorization, work_id};
+    let Ok(a) = WorkAuthorization::decode_exact(&request.authorization) else {
         return service.accept(request, None).await;
     };
     let frames = client
@@ -750,14 +765,14 @@ pub fn ready() -> ReadyChannel {
 
 // ── The prepared inputs a job executes from ───────────────────────────
 
-pub fn authorization() -> PaidJobAuthorizationV2 {
+pub fn authorization() -> WorkAuthorization {
     match crate::job::propose(
         ready().channel(),
         &work_policy(),
         &payment_policy(),
         &bundle(NONCE),
         u64::from(NONCE),
-        deadlines(),
+        anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -1032,7 +1047,7 @@ pub async fn exchange_setup(
     let answered = WorkSetupHandler::exchange_setup(
         service,
         ExchangeSetupRequest {
-            bond_edge: bond.as_bytes().to_vec(),
+            setup_id: bond.as_bytes().to_vec(),
             bundle,
         },
         hellas_wire::TransportContext::default(),

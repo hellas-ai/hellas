@@ -137,15 +137,6 @@ pub struct ClientArgs {
     /// Without it, wait until the job is done.
     #[arg(long, value_parser = duration)]
     timeout: Option<Duration>,
-    /// Finalized blocks allowed for paid-job admission and input upload.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
-    acceptance_blocks: u64,
-    /// Finalized blocks after admission allowed for execution and delivery.
-    #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..))]
-    terminal_blocks: u64,
-    /// Finalized blocks after execution allowed for payment.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
-    payment_blocks: u64,
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
@@ -190,7 +181,7 @@ pub struct TransactArgs {
 pub(super) struct TargetArgs {
     /// The access file someone shared with you (`hellas share`); the job runs
     /// under its grant on the sharing node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses"])]
     access: Option<PathBuf>,
     /// Select a resource ID when the access file's offer has several.
     #[arg(long, requires = "access")]
@@ -201,7 +192,7 @@ pub(super) struct TargetArgs {
     /// Run on this machine's executor under your own limits; nothing is
     /// paid, granted or tracked.
     #[cfg(feature = "compute")]
-    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks", "trust_store"])]
+    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "trust_store"])]
     local: bool,
     #[cfg(feature = "compute")]
     #[command(flatten)]
@@ -282,9 +273,6 @@ impl ClientArgs {
             apple_trust: self.trust(context, assurance)?,
             assurance,
             expected_price: price,
-            acceptance_blocks: self.acceptance_blocks,
-            terminal_blocks: self.terminal_blocks,
-            payment_blocks: self.payment_blocks,
             timeout: self.timeout,
         })
     }

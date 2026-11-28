@@ -11,7 +11,7 @@
 //! Each mutation test states what it breaks. A rule with no test that
 //! fails when the rule is deleted is not a rule.
 
-use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
+use hellas_channel::model::bundle::WorkChannelSetupBundleV3;
 use hellas_channel::model::setup::ProviderChannelPolicy;
 use hellas_channel::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use hellas_channel::test_support::channel::serve_setup as serve;
@@ -294,7 +294,7 @@ async fn two_endpoints_that_have_never_met_open_a_channel() {
     );
 
     // And what it holds is two transactions the kernel can execute.
-    let bundle = match WorkChannelSetupBundleV2::decode(&provider_bytes) {
+    let bundle = match WorkChannelSetupBundleV3::decode(&provider_bytes) {
         Ok(bundle) => bundle,
         Err(error) => panic!("the completed handshake decodes: {error}"),
     };
@@ -304,7 +304,7 @@ async fn two_endpoints_that_have_never_met_open_a_channel() {
         bundle.payment_open().is_some(),
         "the payment open is executable",
     );
-    assert_eq!(bundle.bond_edge(), bond_edge());
+    assert_eq!(bundle.bond_edge().unwrap(), bond_edge());
 }
 
 /// Terms the provider's own configuration refuses are terms it does not
@@ -488,7 +488,7 @@ async fn the_answer_is_signed_over_this_payment_open_and_no_other_hash() {
         .bundle_bytes()
         .map(<[u8]>::to_vec)
         .expect("a completed handshake");
-    let bundle = match WorkChannelSetupBundleV2::decode(&bytes) {
+    let bundle = match WorkChannelSetupBundleV3::decode(&bytes) {
         Ok(bundle) => bundle,
         Err(error) => panic!("the completed handshake decodes: {error}"),
     };
@@ -509,7 +509,7 @@ async fn the_answer_is_signed_over_this_payment_open_and_no_other_hash() {
         !verifier.verify_auth(
             taker_auth.auth(),
             provider().party_key(),
-            bundle.bond_open_hash()
+            bundle.bond_open_hash().unwrap()
         ),
         "the same signature does not also verify over the bond open",
     );
@@ -600,7 +600,7 @@ async fn a_replay_is_answered_the_same_and_writes_nothing() {
     // The client, having lost the answer, asks again with revision 3.
     let response = match WorkSetupClientImpl::new(dialer)
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle: first.clone(),
         })
         .await
@@ -639,7 +639,7 @@ async fn a_provider_with_no_proposal_is_not_ready() {
 
     let response = match WorkSetupClientImpl::new(dialer)
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await
@@ -660,7 +660,7 @@ async fn a_provider_with_no_proposal_is_not_ready() {
 /// provider refuses it, because the key is not the one its bond terms
 /// name as taker.
 ///
-/// Delete the client-signature check in `WorkChannelSetupBundleV2::check`
+/// Delete the client-signature check in `WorkChannelSetupBundleV3::check`
 /// and this fails: the provider countersigns a payment channel funded
 /// by coins the client never agreed to lock.
 #[tokio::test]
@@ -697,7 +697,7 @@ async fn a_stranger_cannot_make_the_provider_countersign() {
     let forged = forged_revision_two();
     let response = match WorkSetupClientImpl::new(dialer)
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle: forged,
         })
         .await
@@ -731,7 +731,7 @@ async fn a_revision_over_another_bond_is_refused() {
     let response = refused_by_a_proposing_provider(rewritten_revision_two()).await;
     assert_eq!(refusal_code(&response.0), WorkRefusalCode::Invalid);
     assert!(
-        response.1.contains("bond edge"),
+        response.1.contains("setup id"),
         "the refusal names the field that disagreed, got {}",
         response.1,
     );
@@ -771,7 +771,7 @@ async fn refused_by_a_proposing_provider(bundle: Vec<u8>) -> (ExchangeSetupRespo
 
     let response = match WorkSetupClientImpl::new(dialer)
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle,
         })
         .await
@@ -811,7 +811,7 @@ async fn refused_by_a_proposing_provider(bundle: Vec<u8>) -> (ExchangeSetupRespo
 fn the_wire_field_numbers_are_pinned() {
     assert_eq!(
         ExchangeSetupRequest {
-            bond_edge: vec![0xef; 32],
+            setup_id: vec![0xef; 32],
             bundle: vec![0xab, 0xcd],
         }
         .encode_to_vec(),
@@ -920,13 +920,13 @@ fn complete_revision_three() -> Vec<u8> {
 fn revision_two_signed_by(
     caller: &Secp256k1Signer,
     terms: WorkStakeBondTerms,
-) -> WorkChannelSetupBundleV2 {
+) -> WorkChannelSetupBundleV3 {
     let bond_hash = Tx::open_hash(
         network(),
         &bond_funding(),
         &Terms::work_stake_bond(terms.clone()),
     );
-    let bundle = match WorkChannelSetupBundleV2::propose_bond(
+    let bundle = match WorkChannelSetupBundleV3::propose_bond(
         network(),
         bond_funding(),
         terms.clone(),
@@ -937,18 +937,20 @@ fn revision_two_signed_by(
     };
     let payment = WorkPaymentTerms {
         stake: hellas_kernel::WorkPaymentStake::Bonded {
-            bond_edge: bundle.bond_edge(),
+            bond_edge: bundle.bond_edge().unwrap(),
             bond_terms: terms,
         },
-        ..payment_terms(bundle.bond_edge())
+        ..payment_terms(bundle.bond_edge().unwrap())
     };
     let payment_hash = Tx::open_hash(
         network(),
         &payment_funding(),
         &Terms::work_payment(payment.clone()),
     );
-    match bundle.countersign_bond_and_propose_payment(
-        hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(caller.sign(bond_hash))),
+    match bundle.propose_payment(
+        Some(hellas_kernel::PartyAuth::signer(
+            hellas_kernel::Auth::native(caller.sign(bond_hash)),
+        )),
         payment_funding(),
         payment,
         hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(caller.sign(payment_hash))),
@@ -958,13 +960,8 @@ fn revision_two_signed_by(
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
 }
 
 async fn stop(serving: tokio::task::JoinHandle<()>, service: SetupService) {

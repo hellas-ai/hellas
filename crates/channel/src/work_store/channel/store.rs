@@ -224,7 +224,7 @@ impl ChannelStore {
         // it never applied. The cursor block is the last finalized height
         // this endpoint read, so it is what says the job is over now.
         let (height, payload) = store.state().cursor();
-        for (work_id, outcome) in crate::work_close::expiry_at(store.state(), height, payload) {
+        for (work_id, outcome) in crate::work_close::expiry_at(store.state(), height, payload)? {
             store
                 .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
                 .await?;

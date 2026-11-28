@@ -14,7 +14,7 @@ use commonware_cryptography::Digestible as _;
 use hellas_channel::model::setup::{
     ProviderChannelPolicy, ReadyChannel, WorkChannelConfig, WorkChannelDescriptor,
 };
-use hellas_channel::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
+use hellas_channel::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use hellas_channel::work::{
     ClientEndpoint, CloseEndpoint, JobProposal, PaymentError, RunOutcome, WorkService,
     propose_work, run_accepted_work,
@@ -65,6 +65,14 @@ const PRICE: u64 = 10;
 /// The bond's timeout, and so the channel's admission horizon. Past a
 /// whole response window: the devnet stamps at least a second per block.
 const HORIZON: u64 = 24;
+const TIMING: hellas_kernel::WorkPaymentTiming = hellas_kernel::WorkPaymentTiming {
+    admission_blocks: 4,
+    dispatch_blocks: 4,
+    delivery_blocks: 2,
+    oracle_grace_blocks: 6,
+    evidence_blocks: 1,
+    response_window_ms: hellas_kernel::WorkPaymentTiming::MIN_WINDOW_MS,
+};
 const SALT: [u8; 32] = [0x5a; 32];
 const CREDIT_LIMIT: u64 = 40;
 /// Which node the provider reads and submits at.
@@ -210,13 +218,16 @@ fn channel_policy() -> PaidChannelPolicyV1 {
 }
 
 fn payment_terms(allocations: &Allocations) -> WorkPaymentTerms {
-    hellas_channel::test_support::channel::payment_terms_for(
-        bond_edge(allocations),
-        bond_terms(allocations),
-        private_policy_commitment(TEST_NETWORK, &SALT, &channel_policy()),
-        64,
-        OMISSION_BOND,
-    )
+    WorkPaymentTerms {
+        timing: TIMING,
+        ..hellas_channel::test_support::channel::payment_terms_for(
+            bond_edge(allocations),
+            bond_terms(allocations),
+            private_policy_commitment(TEST_NETWORK, &SALT, &channel_policy()),
+            64,
+            OMISSION_BOND,
+        )
+    }
 }
 
 /// What the provider requires the client's edge to be worth: the whole
@@ -228,7 +239,7 @@ fn expected_values() -> EdgeValues {
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
         payment_policy: payment_policy(),
-        timing: hellas_channel::test_support::channel::TEST_TIMING,
+        timing: TIMING,
         network: TEST_NETWORK,
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -478,7 +489,7 @@ async fn setup_read(
 ) -> FinalizedSetup {
     source
         .work_channel_snapshot(WorkChannelQuery {
-            bond_edge: Some(query.bond_edge),
+            bond_edge: query.bond_edge,
             payment_edge: query.payment_edge,
             funding: query.funding.clone(),
         })
@@ -525,14 +536,6 @@ async fn client_step(
 
 fn prepared_input() -> hellas_rpc::protocol::invocation::PreparedInvocation {
     hellas_channel::test_support::channel::bundle(0x9e)
-}
-
-const fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 8,
-        terminal: 16,
-        payment: 22,
-    }
 }
 
 // ── Transport ─────────────────────────────────────────────────────────
@@ -755,7 +758,6 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     let provider_calls = Arc::clone(&backend.calls);
     let proposal = JobProposal {
         prepared_input: prepared_input(),
-        deadlines: deadlines(),
     };
 
     let (transport, server) = transport_pair();
@@ -1311,11 +1313,6 @@ fn an_understated_close_is_answered_and_pays_the_certificate() {
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: PRICE }
 }

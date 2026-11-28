@@ -59,7 +59,7 @@ pub(crate) fn chain_dir_with_variant(
 use hellas_channel::model::setup::{
     ObservedChannel, ReadyChannel, WorkChannelConfig, WorkChannelDescriptor, payment_terms_hash,
 };
-use hellas_channel::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
+use hellas_channel::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use hellas_channel::work::{
     ClientEndpoint, ClientService, JobProposal, ProviderEndpoint, WorkService,
 };
@@ -126,7 +126,7 @@ pub(crate) struct PaidFixture {
     pub descriptor: WorkChannelDescriptor,
     pub config: WorkConfig,
     pub policy: hellas_channel::model::setup::ProviderChannelPolicy,
-    pub proposal: hellas_channel::model::bundle::WorkChannelSetupBundleV2,
+    pub proposal: hellas_channel::model::bundle::WorkChannelSetupBundleV3,
 }
 
 pub(crate) fn signer(byte: u8) -> Secp256k1Signer {
@@ -178,23 +178,20 @@ impl PaidFixture {
             &funding,
             &Terms::work_stake_bond(bond_terms.clone()),
         );
-        let proposal = hellas_channel::model::bundle::WorkChannelSetupBundleV2::propose_bond(
+        let proposal = hellas_channel::model::bundle::WorkChannelSetupBundleV3::propose_bond(
             network,
             funding,
             bond_terms.clone(),
             hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(signer(2).sign(hash))),
         )
         .unwrap();
-        let bond_id = proposal.bond_edge();
+        let bond_id = proposal.bond_edge().unwrap();
+        let timing = hellas_kernel::WorkPaymentTiming {
+            admission_blocks: 49,
+            ..hellas_channel::test_support::channel::TEST_TIMING
+        };
         let terms = WorkPaymentTerms {
-            timing: hellas_kernel::WorkPaymentTiming {
-                admission_blocks: 1,
-                dispatch_blocks: 1,
-                delivery_blocks: 1,
-                oracle_grace_blocks: 1,
-                evidence_blocks: 1,
-                response_window_ms: 120_000,
-            },
+            timing,
             stake: hellas_kernel::WorkPaymentStake::Bonded {
                 bond_edge: bond_id,
                 bond_terms: bond_terms.clone(),
@@ -257,7 +254,7 @@ impl PaidFixture {
             .check_ready(&observed(1, &bond, &payment, lease, PendingSlot::Absent))
             .unwrap();
         let policy = hellas_channel::model::setup::ProviderChannelPolicy {
-            timing: hellas_channel::test_support::channel::TEST_TIMING,
+            timing,
             payment_policy: payment_policy(),
             network,
             policy_salt: [9; 32],
@@ -370,11 +367,6 @@ impl PaidFixture {
                 [1; 32],
             )
             .unwrap(),
-            deadlines: JobDeadlines {
-                acceptance: 50,
-                terminal: 100,
-                payment: 200,
-            },
         }
     }
 }
@@ -443,13 +435,8 @@ pub(crate) fn work_policy() -> InvocationPolicy {
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: PRICE }
 }
 
 use hellas_channel::test_support::test_responses_contract;
@@ -483,10 +470,8 @@ pub async fn upload_paid_input(
     hellas_rpc::pb::work::AcceptWorkRequest,
     hellas_channel::work::admission::CancelOnFailure,
 ) {
-    use hellas_channel::model::work::{
-        PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id,
-    };
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    use hellas_channel::model::work::{WorkAuthorization, signing_hash, work_id};
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(fixture.ready.channel(), &authorization);
     let bytes = client
         .with_state(|state| state.job_by_id(id).unwrap().prepared_input().to_vec())

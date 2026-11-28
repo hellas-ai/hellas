@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct PaidPolicy {
     pub channel_policy: PaidChannelPolicyV1,
     pub invocation_policy: InvocationPolicy,
-    pub payment_policy: JobPaymentPolicyV2,
+    pub payment_policy: JobPaymentPolicy,
     #[serde(with = "timing")]
     pub timing: WorkPaymentTiming,
     #[serde(with = "edge_values")]
@@ -30,8 +30,7 @@ const fn redelegate() -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfferPolicy {
-    pub max_stake_per_client: u64,
-    pub bond_lifetime_blocks: u64,
+    pub channel_lifetime_blocks: u64,
     pub max_open_offers: u32,
     pub omission_bond: u64,
     #[serde(default = "redelegate")]
@@ -52,14 +51,13 @@ impl PaidPolicy {
         self.invocation_policy.validate()?;
         self.payment_policy.check()?;
         let timing = self.timing;
-        let staked = self.offers.max_stake_per_client != 0;
         if !(WorkPaymentTiming::MIN_WINDOW_MS..=WorkPaymentTiming::MAX_WINDOW_MS)
             .contains(&timing.response_window_ms)
-            || staked != (timing.evidence_blocks > 0)
+            || timing.evidence_blocks != 0
             || timing
                 .deadlines(
                     hellas_kernel::BlockHeight::new(0),
-                    hellas_kernel::BlockHeight::new(self.offers.bond_lifetime_blocks),
+                    hellas_kernel::BlockHeight::new(self.offers.channel_lifetime_blocks),
                 )
                 .is_none()
         {
@@ -86,9 +84,8 @@ impl PaidPolicy {
         }
         if self.channel_policy.compute_credit_limit < self.payment_policy.fixed_price
             || self.channel_policy.delivery_credit_limit < self.payment_policy.fixed_price
-            || self.offers.max_stake_per_client == 0
             || self.offers.max_open_offers == 0
-            || !(1..=1_000_000).contains(&self.offers.bond_lifetime_blocks)
+            || !(1..=1_000_000).contains(&self.offers.channel_lifetime_blocks)
         {
             return Err(PaidWorkError::Mismatch {
                 field: "offer policy bounds",

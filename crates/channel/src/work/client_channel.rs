@@ -381,7 +381,7 @@ mod proposal_tests {
             ready.payment_policy(),
             &input,
             1,
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
         let facts = crate::job::check_paid_input(
@@ -471,7 +471,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: input,
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,
@@ -497,7 +496,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(2),
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,
@@ -550,7 +548,6 @@ mod proposal_tests {
         let observer = client.observer();
         let proposal = JobProposal {
             prepared_input: fixture::bundle(1),
-            deadlines: fixture::deadlines(),
         };
         let mut request = Box::pin(client.propose(&proposal, &source, None));
         assert!(futures::poll!(request.as_mut()).is_pending());
@@ -576,7 +573,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(2),
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,

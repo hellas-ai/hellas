@@ -133,6 +133,7 @@ async fn paid_concurrency(cancel: bool) {
             .unwrap()
             .content_store();
         let session = Arc::new(Mutex::new(PaidWorkSession {
+            setup_id: fixture.proposal.setup_id(),
             args: PaidWorkOptions {
                 content,
                 config: fixture.config.clone(),
@@ -141,9 +142,6 @@ async fn paid_concurrency(cancel: bool) {
                 apple_trust: None,
                 assurance: Assurance::ProducerSigned,
                 expected_price: PRICE,
-                acceptance_blocks: 49,
-                terminal_blocks: 99,
-                payment_blocks: 199,
                 timeout: None,
             },
             descriptor: fixture.descriptor.clone(),
@@ -470,9 +468,6 @@ pub(crate) async fn cached_paid_backend() -> (
         apple_trust: None,
         assurance: Assurance::ProducerSigned,
         expected_price: PRICE,
-        acceptance_blocks: 49,
-        terminal_blocks: 99,
-        payment_blocks: 199,
         timeout: None,
     };
     let owner = Arc::new(
@@ -495,6 +490,7 @@ pub(crate) async fn cached_paid_backend() -> (
     };
     let cached = paid.session.clone();
     *cached.lock().await = Some(PaidWorkSession {
+        setup_id: fixture.proposal.setup_id(),
         dialer: Arc::new(ProviderDialer::new(
             endpoint.id(),
             vec![],

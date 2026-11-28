@@ -98,8 +98,7 @@ impl From<QueryError> for BlockSourceError {
 ///
 /// The journaled close drive runs first: it applies the read and serves
 /// the contest, adjudication or retained start it shows. The bond then
-/// comes back by its Timeout once the payment edge is closed or the bond
-/// horizon has passed.
+/// can be recovered once the channel's evidence filing cutoff passes.
 ///
 /// # Errors
 ///
@@ -117,6 +116,30 @@ where
         .advance_close(&snapshot.observed_channel(), sink)
         .await
         .map_err(PaidWorkClockError::CloseDrive)?;
+    let close = if matches!(close, CloseProgress::Nothing)
+        && service
+            .with_state(|state| observed_horizon(state, snapshot))
+            .await
+            .map_err(|error| PaidWorkClockError::Decision(CloseError::Endpoint(error)))?
+    {
+        let start = service
+            .prepare_close()
+            .await
+            .map_err(PaidWorkClockError::Decision)?;
+        let valid_through = start.valid_through_height();
+        let outcome = sink
+            .submit(Tx::move_action(hellas_kernel::Move::StartPaymentClose(
+                start,
+            )))
+            .await
+            .map_err(PaidWorkClockError::Submission)?;
+        CloseProgress::Submitted {
+            valid_through,
+            outcome,
+        }
+    } else {
+        close
+    };
     let tx = service
         .with_state(|state| due_bond_timeout(state, &snapshot.observed_channel()))
         .await
@@ -134,6 +157,13 @@ where
         close,
         bond_timeout,
     })
+}
+
+fn observed_horizon(
+    state: &hellas_channel::work_store::Channel,
+    snapshot: &WorkChannelSnapshot,
+) -> bool {
+    snapshot.block().height >= state.channel().payment_terms().admission_horizon().get()
 }
 
 impl<C: LightClient + FinalizedWorkView> FinalizedWorkView for WorkBlocks<C> {
@@ -1076,7 +1106,7 @@ mod tests {
         let query = setup_query(store.state()).expect("the handshake names a payment edge");
         blocks
             .work_channel_snapshot(WorkChannelQuery {
-                bond_edge: Some(query.bond_edge),
+                bond_edge: query.bond_edge,
                 payment_edge: query.payment_edge,
                 funding: query.funding.clone(),
             })
@@ -1087,12 +1117,7 @@ mod tests {
             .expect("the read answers the setup's query")
     }
 
-    fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-        hellas_channel::model::work::JobPaymentPolicyV2 {
-            fixed_price: 10,
-            dispatch_margin_blocks: 4,
-            delivery_margin_blocks: 2,
-            oracle_grace_blocks: 6,
-        }
+    fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+        hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
     }
 }

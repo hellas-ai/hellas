@@ -95,8 +95,8 @@ where
 }
 
 /// One read, one close step, and a start signed and sent if none is live.
-/// Returns whether the payment is settled. A later call can submit the bond
-/// timeout when the same certified read reaches the evidence filing cutoff.
+/// Returns whether the close is settled; the read that shows it settled
+/// can also submit stake recovery after the evidence filing cutoff.
 async fn close_step<C>(client: &mut C, chain: &WorkBlocks<RemoteLightClient>) -> Result<bool>
 where
     C: ClientChannel + Send,
@@ -109,8 +109,6 @@ where
         .advance_close(&snapshot.observed_channel(), chain)
         .await?;
     if endpoint.state().close_settled().is_some() {
-        // A client can recover the stake after the filing cutoff even when
-        // the provider is offline.
         let bond_timeout = hellas_channel::work_close::due_bond_timeout(
             endpoint.state(),
             &snapshot.observed_channel(),
@@ -141,7 +139,7 @@ where
 pub struct FinalizedChannelSettlement {
     pub network: NetworkId,
     pub channel: Digest,
-    pub bond_edge: EdgeId,
+    pub setup_id: SetupId,
     pub payment_edge: EdgeId,
     pub height: u64,
     pub payload: [u8; 32],
@@ -153,7 +151,7 @@ pub struct FinalizedChannelSettlement {
 /// A retained client channel identified from its signed setup journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSettlementChannel {
-    pub bond: EdgeId,
+    pub setup_id: SetupId,
     pub price: u64,
     pub assurance: hellas_rpc::Assurance,
 }
@@ -176,7 +174,7 @@ pub async fn retained_settlement_channels(
     let mut channels = Vec::new();
     for entry in found.setups.into_iter().filter(|s| s.role == Role::Client) {
         let setup =
-            SetupStore::open_existing(root, network, entry.bond_edge, Role::Client, &verifier)
+            SetupStore::open_existing(root, network, entry.setup_id, Role::Client, &verifier)
                 .await?;
         let setup = setup.into_state().await;
         let (_, signed) = setup
@@ -196,13 +194,13 @@ pub async fn retained_settlement_channels(
         ) {
             continue;
         }
-        checked_descriptor(&setup, entry.bond_edge, owner, delegate)?;
+        checked_descriptor(&setup, entry.setup_id, owner, delegate)?;
         let assurance = match signed.offer().provider.genesis.statement.root_kind {
             hellas_rpc::RootKind::SecureEnclave => hellas_rpc::Assurance::AppleAppAttest,
             _ => hellas_rpc::Assurance::ProducerSigned,
         };
         channels.push(RetainedSettlementChannel {
-            bond: entry.bond_edge,
+            setup_id: entry.setup_id,
             price: signed.offer().policy.payment_policy.fixed_price,
             assurance,
         });
@@ -215,12 +213,12 @@ pub async fn retained_settlement_channels(
 /// Stop/drop any session owning this channel before calling this function.
 pub fn channel_is_settled(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> impl Future<Output = Result<bool>> {
     Box::pin(async move {
-        let mut recovery = open_settlement(args, bond, owner, delegate).await?;
+        let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
         let result = observe_settlement(&mut recovery).await;
         let closed = recovery.journal.close().await;
         result?;
@@ -236,22 +234,22 @@ pub fn channel_is_settled(
 /// Stop/drop any session owning this channel before calling this function.
 pub fn finalized_channel_settlement(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> impl std::future::Future<Output = Result<Option<FinalizedChannelSettlement>>> {
     Box::pin(finalized_channel_settlement_inner(
-        args, bond, owner, delegate,
+        args, setup_id, owner, delegate,
     ))
 }
 
 async fn finalized_channel_settlement_inner(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Option<FinalizedChannelSettlement>> {
-    let mut recovery = open_settlement(args, bond, owner, delegate).await?;
+    let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
     let result = async {
         observe_settlement(&mut recovery).await?;
         settlement_receipt(&recovery).await
@@ -272,28 +270,24 @@ async fn finalized_channel_settlement_inner(
 /// state must not be composed inline in theirs.
 pub fn settle_channel(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> impl Future<Output = Result<FinalizedChannelSettlement>> {
-    Box::pin(settle_channel_inner(args, bond, owner, signer))
+    Box::pin(settle_channel_inner(args, setup_id, owner, signer))
 }
 
 async fn settle_channel_inner(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> Result<FinalizedChannelSettlement> {
-    let recovery = open_settlement(args, bond, owner, signer.party_key()).await?;
+    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
     let mut endpoint = ClientEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
-        let chain = settle_close(
-            &mut endpoint,
-            &args.config,
-            super::read_timeout(args.timeout),
-        )
-        .await?;
+        let timeout = super::channel_read_timeout(args.timeout, endpoint.state().channel());
+        let chain = settle_close(&mut endpoint, &args.config, timeout).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let channel = endpoint.state().channel();
@@ -304,7 +298,7 @@ async fn settle_channel_inner(
         receipt(
             &chain,
             channel,
-            recovery.bond,
+            recovery.setup_id,
             recovery.funding_value,
             settled,
         )
@@ -324,10 +318,10 @@ pub(crate) async fn settle_attempt(
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> Result<()> {
-    let Some((channel, bond)) = purchase.bound_channel() else {
+    let Some((channel, setup_id)) = purchase.bound_channel() else {
         return Ok(());
     };
-    let recovery = open_settlement(args, bond, owner, signer.party_key()).await?;
+    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
     let mut endpoint = ClientEndpoint::recover(recovery.journal, signer.clone())?;
     let result: Result<()> = async {
         if endpoint.state().channel().id() != channel {
@@ -336,12 +330,8 @@ pub(crate) async fn settle_attempt(
         // Persist the signed acceptance before closing can archive its active job.
         purchase.reconcile(endpoint.state())?;
         if purchase.outcome().is_none() {
-            settle_close(
-                &mut endpoint,
-                &args.config,
-                super::read_timeout(args.timeout),
-            )
-            .await?;
+            let timeout = super::channel_read_timeout(args.timeout, endpoint.state().channel());
+            settle_close(&mut endpoint, &args.config, timeout).await?;
             purchase.reconcile(endpoint.state())?;
         }
         Ok(())
@@ -356,13 +346,13 @@ pub(crate) async fn settle_attempt(
 struct SettlementRecovery {
     journal: ChannelStore,
     chain: WorkBlocks<RemoteLightClient>,
-    bond: EdgeId,
+    setup_id: SetupId,
     funding_value: u64,
 }
 
 fn checked_descriptor(
     setup: &hellas_channel::work_store::SetupState,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<&hellas_channel::model::setup::CloseDescriptor> {
@@ -375,7 +365,7 @@ fn checked_descriptor(
     if client.owner().to_bytes() != *owner.as_bytes()
         || client.signer() != delegate
         || client.payout_delegate() != Some(delegate)
-        || descriptor.bond_edge() != Some(bond)
+        || setup.setup_id() != setup_id
     {
         return Err(PaidClientError::InputMismatch("settlement client identity"));
     }
@@ -387,7 +377,7 @@ fn checked_descriptor(
 
 async fn open_settlement(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<SettlementRecovery> {
@@ -399,7 +389,7 @@ async fn open_settlement(
         || !found
             .setups
             .iter()
-            .any(|s| s.role == Role::Client && s.bond_edge == bond)
+            .any(|s| s.role == Role::Client && s.setup_id == setup_id)
     {
         return Err(PaidClientError::MissingState("settlement setup journal"));
     }
@@ -407,7 +397,7 @@ async fn open_settlement(
     let setup = SetupStore::open_existing(
         &args.journal_root(),
         args.config.network(),
-        bond,
+        setup_id,
         Role::Client,
         &verifier,
     )
@@ -421,7 +411,7 @@ async fn open_settlement(
     if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
         return Err(PaidClientError::RetainedEnrollment(args.provider));
     }
-    let descriptor = checked_descriptor(&setup, bond, owner, delegate)?;
+    let descriptor = checked_descriptor(&setup, setup_id, owner, delegate)?;
     let channel = descriptor.channel().clone();
     let values = signed.offer().policy.expected_payment_values;
     let funding_value = values
@@ -442,7 +432,7 @@ async fn open_settlement(
     )
     .await?;
     let chain = async {
-        let timeout = super::read_timeout(args.timeout);
+        let timeout = super::channel_read_timeout(args.timeout, journal.state().channel());
         let remote =
             crate::client_chain::connect_at(&args.config, timeout, journal.state().cursor().0)
                 .await?;
@@ -460,7 +450,7 @@ async fn open_settlement(
     Ok(SettlementRecovery {
         journal,
         chain,
-        bond,
+        setup_id,
         funding_value,
     })
 }
@@ -489,7 +479,7 @@ async fn settlement_receipt(
     receipt(
         &recovery.chain,
         recovery.journal.state().channel(),
-        recovery.bond,
+        recovery.setup_id,
         recovery.funding_value,
         settled,
     )
@@ -500,7 +490,7 @@ async fn settlement_receipt(
 async fn receipt(
     chain: &WorkBlocks<RemoteLightClient>,
     channel: &hellas_channel::model::work::PaidChannel,
-    bond: EdgeId,
+    setup_id: SetupId,
     funding_value: u64,
     settled: hellas_channel::work_store::CloseSettlement,
 ) -> Result<FinalizedChannelSettlement> {
@@ -508,7 +498,7 @@ async fn receipt(
     Ok(FinalizedChannelSettlement {
         network: channel.network(),
         channel: channel.id(),
-        bond_edge: bond,
+        setup_id,
         payment_edge: channel.payment_edge(),
         height: settled.height,
         payload: settled.payload,

@@ -109,12 +109,6 @@ pub enum BackendKind {
         provider: String,
         #[serde(default)]
         addresses: Vec<SocketAddr>,
-        #[serde(default = "acceptance_blocks")]
-        acceptance_blocks: u64,
-        #[serde(default = "terminal_blocks")]
-        terminal_blocks: u64,
-        #[serde(default = "payment_blocks")]
-        payment_blocks: u64,
         #[serde(default)]
         timeout_seconds: Option<u64>,
         #[serde(default)]
@@ -372,14 +366,4 @@ mod tests;
 
 fn web_pki() -> hellas_rpc::http_fetch::HttpTrustRoots {
     hellas_rpc::http_fetch::HttpTrustRoots::WebPki
-}
-
-fn acceptance_blocks() -> u64 {
-    300
-}
-fn terminal_blocks() -> u64 {
-    3000
-}
-fn payment_blocks() -> u64 {
-    600
 }

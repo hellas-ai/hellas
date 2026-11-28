@@ -680,15 +680,12 @@ fn revision_two(
     key: &Secp256k1Signer,
     funding: Funding,
     omission: u64,
-) -> hellas_channel::model::bundle::WorkChannelSetupBundleV2 {
+) -> hellas_channel::model::bundle::WorkChannelSetupBundleV3 {
     let one = &offer.offer().proposal;
     let policy = &offer.offer().policy;
     let terms = hellas_kernel::WorkPaymentTerms {
         timing: policy.timing,
-        stake: hellas_kernel::WorkPaymentStake::Bonded {
-            bond_edge: one.bond_edge(),
-            bond_terms: one.bond_terms().clone(),
-        },
+        stake: one.payment_stake(),
         omission_bond: omission,
         private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
             policy.network,
@@ -703,8 +700,8 @@ fn revision_two(
         &hellas_kernel::Terms::work_payment(terms.clone()),
     );
     one.clone()
-        .countersign_bond_and_propose_payment(
-            hellas_kernel::PartyAuth::signer(key.sign(one.bond_open_hash())),
+        .propose_payment(
+            None,
             funding,
             terms,
             hellas_kernel::PartyAuth::signer(key.sign(payment)),
@@ -750,7 +747,7 @@ async fn compute_and_settle_inner(
     let store = SetupStore::open(
         &options.journal_root(),
         devnet.network(),
-        original.offer().proposal.bond_edge(),
+        original.offer().proposal.setup_id(),
         Role::Client,
         &hellas_kernel::Secp256k1Verifier::new(),
     )
@@ -849,10 +846,8 @@ async fn compute_and_settle_inner(
     let mut session = sealing_while(devnet, Duration::from_millis(100), &mut open)
         .await
         .unwrap();
-    assert_eq!(
-        session.descriptor().bond_edge().expect("bonded channel"),
-        original.offer().proposal.bond_edge()
-    );
+    assert_eq!(session.descriptor().bond_edge(), None);
+    assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
     // Idempotence survives consumption of the originally proven payment coins.
     assert_eq!(
         granted(
@@ -886,10 +881,7 @@ async fn compute_and_settle_inner(
     )
     .await
     .unwrap();
-    assert_eq!(
-        session.descriptor().bond_edge().expect("bonded channel"),
-        original.offer().proposal.bond_edge()
-    );
+    assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
     // Job 1: A has never seen this program. B uploads it, A compiles and runs
     // it, and B pays exactly the price for the signed result.
     let client_key = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
@@ -1194,7 +1186,7 @@ async fn compute_and_settle_inner(
         Duration::from_millis(100),
         hellas_sdk::paid_client::settle_channel(
             &options,
-            original.offer().proposal.bond_edge(),
+            original.offer().proposal.setup_id(),
             owner.principal(),
             key,
         ),
@@ -1204,7 +1196,7 @@ async fn compute_and_settle_inner(
     assert_eq!(closed.provider_payout, CREDITED);
     let receipt = hellas_sdk::paid_client::finalized_channel_settlement(
         &options,
-        original.offer().proposal.bond_edge(),
+        original.offer().proposal.setup_id(),
         owner.principal(),
         owner.delegate(),
     )
@@ -1382,10 +1374,8 @@ struct Case {
     identity: NodeIdentity,
     root: tempfile::TempDir,
     devnet: Devnet,
-    chain: RemoteLightClient,
     owners: [GenesisOwner; 5],
     keys: Vec<Secp256k1Signer>,
-    payment_coins: Vec<CoinId>,
     config: WorkConfig,
     compute: HostCompute,
     provider: Provider,
@@ -1924,7 +1914,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     let denied = hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::ExchangeSetup>(
         &transport,
         ExchangeSetupRequest {
-            bond_edge: first.offer().proposal.bond_edge().to_bytes().to_vec(),
+            setup_id: first.offer().proposal.setup_id().to_bytes().to_vec(),
             bundle: vec![],
         },
         Metadata::new(),
@@ -1955,7 +1945,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::ExchangeSetup>(
                 &transport,
                 ExchangeSetupRequest {
-                    bond_edge: first.offer().proposal.bond_edge().to_bytes().to_vec(),
+                    setup_id: first.offer().proposal.setup_id().to_bytes().to_vec(),
                     bundle: proposal.encode(),
                 },
                 Metadata::new(),
@@ -2024,7 +2014,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     let mut interrupted = SetupStore::open(
         &location,
         devnet.network(),
-        third.offer().proposal.bond_edge(),
+        third.offer().proposal.setup_id(),
         Role::Client,
         &hellas_kernel::Secp256k1Verifier::new(),
     )
@@ -2043,42 +2033,10 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     drop(interrupted);
     policy.offers.max_open_offers = 4;
     provider.policy(&secret, 2, policy.clone()).await;
-    refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            STRANGER,
-            &keys[4],
-            &[payment_coins[4]],
-            None,
-        )
-        .await
-        .unwrap(),
-        OfferRefusalCode::NoStakeAvailable,
-    );
-    let reserved: std::collections::BTreeSet<_> = [&first, &second, &third]
-        .into_iter()
-        .flat_map(|o| o.offer().proposal.bond_funding().maker().iter().copied())
-        .collect();
-    assert_eq!(
-        reserved.len(),
-        3,
-        "automatic offers use disjoint owner-delegated stake"
-    );
     for offer in [&first, &second, &third] {
-        assert_eq!(offer.offer().proposal.bond_funding().maker().len(), 1);
-        assert_eq!(
-            offer
-                .offer()
-                .proposal
-                .bond_terms()
-                .timeout_outputs
-                .iter()
-                .map(|p| p.value())
-                .sum::<u64>(),
-            12
-        );
+        assert!(offer.offer().stake.is_none());
+        assert_eq!(offer.offer().proposal.bond_edge(), None);
+        assert!(offer.offer().proposal.bond_funding().is_none());
     }
     // A restart reads both standing terms and original offers from their journals.
     let port = provider.port();
@@ -2124,10 +2082,8 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         identity,
         root,
         devnet,
-        chain,
         owners,
         keys,
-        payment_coins,
         config,
         compute,
         provider,
@@ -2267,15 +2223,13 @@ async fn finish(case: Box<Case>) {
         identity,
         root,
         mut devnet,
-        chain,
         owners,
         keys,
-        payment_coins,
         config,
         compute,
         mut provider,
         endpoint,
-        mut policy,
+        policy,
         secret,
         first,
         second,
@@ -2289,9 +2243,6 @@ async fn finish(case: Box<Case>) {
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: JOB_PRICE,
-        acceptance_blocks: 16,
-        terminal_blocks: 64,
-        payment_blocks: 32,
         timeout: Some(Duration::from_secs(120)),
     };
     compute_and_settle(
@@ -2313,51 +2264,12 @@ async fn finish(case: Box<Case>) {
             .sum::<u64>(),
         owners[1].balance - CREDITED
     );
-    // A malicious no-show can post its countersigned bond alone. The same
-    // production clock reclaims it without waiting for a payment proposal.
-    let partial = revision_two(
-        &second,
-        &keys[2],
-        second.offer().payment_funding.clone(),
-        201,
-    );
-    chain
-        .submit_tx(hellas_chain::domain::Transaction::Kernel(
-            partial.bond_open().unwrap(),
-        ))
-        .await
-        .unwrap();
-    devnet.seal().await;
-    let unposted: std::collections::BTreeSet<_> = [&second, &third]
-        .into_iter()
-        .flat_map(|o| o.offer().proposal.bond_funding().maker().iter().copied())
-        .collect();
-    wait_for_holdings(&mut devnet, owners[0].key(), |held| {
-        held.iter()
-            .any(|(id, value)| *value == 12 && !unposted.contains(id))
-    })
-    .await;
-    assert!(
-        holdings(&devnet, owners[0].key())
-            .await
-            .iter()
-            .any(|(id, v)| *v == 12 && !unposted.contains(id)),
-        "partial bond reclaimed by runner"
-    );
-    assert!(
-        chain.get_latest_block().await.unwrap().unwrap().height
-            < second.offer().proposal.bond_terms().timeout.get()
-    );
     let expiry = [&first, &second, &third]
         .into_iter()
-        .map(|o| o.offer().proposal.bond_terms().timeout.get())
+        .map(|offer| offer.offer().proposal.admission_horizon().get())
         .max()
         .unwrap();
     devnet.seal_through(expiry).await;
-    wait_for_holdings(&mut devnet, owners[0].key(), |held| {
-        held.iter().map(|(_, value)| *value).sum::<u64>() == 39 + CREDITED
-    })
-    .await;
     let held = holdings(&devnet, owners[0].key()).await;
     assert_eq!(held.iter().map(|(_, v)| *v).sum::<u64>(), 39 + CREDITED);
     assert_eq!(held.iter().filter(|(_, v)| *v == 12).count(), 3);
@@ -2366,7 +2278,7 @@ async fn finish(case: Box<Case>) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let response = hellas_rpc::call::unary::<_,hellas_rpc::services::work_setup::ExchangeSetup>(
-                &transport, ExchangeSetupRequest { bond_edge: third.offer().proposal.bond_edge().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
+                &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
             ).await.unwrap();
             if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
             tokio::time::sleep(hellas_channel::work::ObservationTiming::new(hellas_channel::test_support::channel::TEST_TIMING.response_window_ms).setup_poll).await;
@@ -2379,7 +2291,7 @@ async fn finish(case: Box<Case>) {
     let store = SetupStore::open(
         &location,
         devnet.network(),
-        third.offer().proposal.bond_edge(),
+        third.offer().proposal.setup_id(),
         Role::Provider,
         &hellas_kernel::Secp256k1Verifier::new(),
     )
@@ -2387,7 +2299,7 @@ async fn finish(case: Box<Case>) {
     .unwrap();
     assert_eq!(
         store.state().end(),
-        Some(SetupEnd::Aborted(SetupAbort::BondOpenExpired))
+        Some(SetupEnd::Aborted(SetupAbort::PaymentOpenExpired))
     );
     drop(store);
     provider = Provider::start(
@@ -2398,24 +2310,8 @@ async fn finish(case: Box<Case>) {
         port,
     )
     .await;
-    policy.offers.max_stake_per_client = 11;
-    provider.policy(&secret, 3, policy.clone()).await;
-    refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            STRANGER,
-            &keys[4],
-            &[payment_coins[4]],
-            None,
-        )
-        .await
-        .unwrap(),
-        OfferRefusalCode::NoStakeAvailable,
-    );
-    policy.offers.max_stake_per_client = 12;
-    provider.policy(&secret, 4, policy).await;
+
+    provider.policy(&secret, 3, policy).await;
     let mut fresh_args = options;
     fresh_args.config.chain = devnet.chain_dir(&root.path().join("interrupted-home"), 0);
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
@@ -2462,23 +2358,15 @@ async fn finish(case: Box<Case>) {
         );
     }
     assert_ne!(
-        fresh.descriptor().bond_edge().expect("bonded channel"),
-        third.offer().proposal.bond_edge(),
+        fresh.setup_id(),
+        third.offer().proposal.setup_id(),
         "expired client revision one cannot pin recovery to a dead offer"
     );
-    let bond = fresh.descriptor().bond_edge().expect("bonded channel");
-    let cutoff = fresh
-        .descriptor()
-        .channel()
-        .payment_terms()
-        .filing_cutoff()
-        .unwrap();
+    let setup_id = fresh.setup_id();
+    assert_eq!(fresh.descriptor().bond_edge(), None);
     fresh.shutdown().await;
     drop(fresh);
-    let stake_coins = |held: &[(CoinId, u64)]| held.iter().filter(|(_, v)| *v == 12).count();
-    let free_stake = stake_coins(&holdings(&devnet, owners[0].key()).await);
-    // The provider is down while the client settles, so only the client's
-    // own bond Timeout can return the stake.
+    // The client settles its payment edge while the provider is down.
     let port = provider.port();
     provider.shutdown().await;
     assert_eq!(
@@ -2487,7 +2375,7 @@ async fn finish(case: Box<Case>) {
             Duration::from_millis(100),
             hellas_sdk::paid_client::settle_channel(
                 &fresh_args,
-                bond,
+                setup_id,
                 agent_owner.principal(),
                 &keys[3],
             )
@@ -2497,23 +2385,6 @@ async fn finish(case: Box<Case>) {
         .provider_payout,
         0
     );
-    devnet.seal_through(cutoff).await;
-    sealing_while(
-        &mut devnet,
-        Duration::from_millis(100),
-        hellas_sdk::paid_client::settle_channel(
-            &fresh_args,
-            bond,
-            agent_owner.principal(),
-            &keys[3],
-        ),
-    )
-    .await
-    .unwrap();
-    wait_for_holdings(&mut devnet, owners[0].key(), |held| {
-        stake_coins(held) == free_stake + 1
-    })
-    .await;
     provider = Provider::start(
         root.path(),
         config.clone(),
@@ -2523,8 +2394,7 @@ async fn finish(case: Box<Case>) {
     )
     .await;
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
-    // With its settled channel's bond returned, the same client is granted a
-    // fresh channel straight away.
+    // The same client can open a new unbonded channel after settlement.
     let mut reopened = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
@@ -2540,8 +2410,8 @@ async fn finish(case: Box<Case>) {
     .await
     .unwrap();
     assert_ne!(
-        reopened.descriptor().bond_edge().expect("bonded channel"),
-        bond,
+        reopened.setup_id(),
+        setup_id,
         "the same client is granted a new channel"
     );
     reopened.shutdown().await;

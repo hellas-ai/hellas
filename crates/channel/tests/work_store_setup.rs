@@ -11,7 +11,7 @@ use hellas_rpc::protocol::invocation::InvocationPolicy;
 
 use std::collections::BTreeSet;
 
-use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
+use hellas_channel::model::bundle::WorkChannelSetupBundleV3;
 use hellas_channel::model::setup::ProviderChannelPolicy;
 use hellas_channel::model::work::{PaidChannelPolicyV1, private_policy_commitment};
 use hellas_channel::work_close::{BlockSourceError, TxSink};
@@ -120,13 +120,13 @@ fn provider_policy() -> ProviderChannelPolicy {
     }
 }
 
-fn proposed() -> WorkChannelSetupBundleV2 {
+fn proposed() -> WorkChannelSetupBundleV3 {
     proposed_over(bond_funding())
 }
 
-fn proposed_over(funding: Funding) -> WorkChannelSetupBundleV2 {
+fn proposed_over(funding: Funding) -> WorkChannelSetupBundleV3 {
     let hash = Tx::open_hash(network(), &funding, &Terms::work_stake_bond(bond_terms()));
-    match WorkChannelSetupBundleV2::propose_bond(
+    match WorkChannelSetupBundleV3::propose_bond(
         network(),
         funding,
         bond_terms(),
@@ -137,16 +137,18 @@ fn proposed_over(funding: Funding) -> WorkChannelSetupBundleV2 {
     }
 }
 
-fn countersigned(bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
-    let bond_hash = bundle.bond_open_hash();
-    let terms = payment_terms(bundle.bond_edge());
+fn countersigned(bundle: WorkChannelSetupBundleV3) -> WorkChannelSetupBundleV3 {
+    let bond_hash = bundle.bond_open_hash().unwrap();
+    let terms = payment_terms(bundle.bond_edge().unwrap());
     let payment_hash = Tx::open_hash(
         network(),
         &payment_funding(),
         &Terms::work_payment(terms.clone()),
     );
-    match bundle.countersign_bond_and_propose_payment(
-        hellas_kernel::PartyAuth::signer(Auth::native(client().sign(bond_hash))),
+    match bundle.propose_payment(
+        Some(hellas_kernel::PartyAuth::signer(Auth::native(
+            client().sign(bond_hash),
+        ))),
         payment_funding(),
         terms,
         hellas_kernel::PartyAuth::signer(Auth::native(client().sign(payment_hash))),
@@ -156,7 +158,7 @@ fn countersigned(bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
     }
 }
 
-fn completed(bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
+fn completed(bundle: WorkChannelSetupBundleV3) -> WorkChannelSetupBundleV3 {
     let Some(hash) = bundle.payment_open_hash() else {
         panic!("a proposed payment has an open hash");
     };
@@ -168,7 +170,7 @@ fn completed(bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
     }
 }
 
-fn bundle_record(bundle: &WorkChannelSetupBundleV2) -> SetupRecord {
+fn bundle_record(bundle: &WorkChannelSetupBundleV3) -> SetupRecord {
     SetupRecord::Bundle {
         bundle: bundle.encode(),
     }
@@ -177,7 +179,7 @@ fn bundle_record(bundle: &WorkChannelSetupBundleV2) -> SetupRecord {
 /// A height every fixture read is taken above.
 const FLOOR: u64 = 7;
 
-fn armed_record(bundle: &WorkChannelSetupBundleV2) -> SetupRecord {
+fn armed_record(bundle: &WorkChannelSetupBundleV3) -> SetupRecord {
     let payment_edge = bundle
         .payment_edge()
         .expect("an armed revision has a payment edge");
@@ -195,7 +197,7 @@ fn armed_record(bundle: &WorkChannelSetupBundleV2) -> SetupRecord {
 }
 
 fn bond_edge() -> EdgeId {
-    proposed().bond_edge()
+    proposed().bond_edge().unwrap()
 }
 
 fn payment_edge() -> EdgeId {
@@ -608,7 +610,7 @@ async fn an_unverified_revision_is_not_journaled() {
         &bond_funding(),
         &Terms::work_stake_bond(bond_terms()),
     );
-    let Ok(forged) = WorkChannelSetupBundleV2::propose_bond(
+    let Ok(forged) = WorkChannelSetupBundleV3::propose_bond(
         network(),
         bond_funding(),
         bond_terms(),
@@ -769,7 +771,7 @@ async fn a_restart_finds_every_journal_its_root_holds() {
         let mut client_store = match SetupStore::open(
             &location,
             network(),
-            funded.bond_edge(),
+            funded.bond_edge().unwrap(),
             Role::Client,
             &verifier,
         )
@@ -796,7 +798,7 @@ async fn a_restart_finds_every_journal_its_root_holds() {
     assert_eq!(found.setups.len(), 2);
     for (bundle, role) in [(&staked, Role::Provider), (&funded, Role::Client)] {
         let expected = DiscoveredSetup {
-            bond_edge: bundle.bond_edge(),
+            setup_id: bundle.setup_id(),
             role,
         };
         assert!(
@@ -808,7 +810,7 @@ async fn a_restart_finds_every_journal_its_root_holds() {
         let reopened = match SetupStore::open(
             &location,
             network(),
-            expected.bond_edge,
+            expected.setup_id,
             expected.role,
             &verifier,
         )
@@ -885,7 +887,7 @@ async fn a_journal_that_cannot_be_identified_is_reported_by_name() {
         let mut store = match SetupStore::open(
             &location,
             network(),
-            armed.bond_edge(),
+            armed.bond_edge().unwrap(),
             Role::Provider,
             &verifier,
         )
@@ -922,7 +924,7 @@ async fn a_journal_that_cannot_be_identified_is_reported_by_name() {
     assert_eq!(
         found.setups,
         vec![DiscoveredSetup {
-            bond_edge: bond_edge(),
+            setup_id: bond_edge().into(),
             role: Role::Provider,
         }],
         "the journal beside the two unnameable ones is still opened",
@@ -936,7 +938,7 @@ async fn a_journal_that_cannot_be_identified_is_reported_by_name() {
         named,
         BTreeSet::from([
             counterfeit.clone(),
-            dir.path().join(journal_name(armed.bond_edge())),
+            dir.path().join(journal_name(armed.bond_edge().unwrap())),
         ]),
         "both unnameable files are named",
     );
@@ -1529,7 +1531,7 @@ async fn the_funding_coins_come_from_the_retained_transactions() {
     assert_eq!(journal.state().funding_coins(), all_live());
     assert_eq!(journal.state().horizon(), Some(HORIZON));
     assert_eq!(journal.state().payment_edge(), Some(payment_edge()));
-    assert_eq!(journal.state().bond_edge(), bond_edge());
+    assert_eq!(journal.state().bond_edge(), Some(bond_edge()));
 }
 
 /// The record codec is exact: an unknown tag, a short body, and a
@@ -2074,7 +2076,7 @@ async fn an_overfunded_close_only_channel_settles_at_the_edge_it_holds() {
 fn every_setup_ending_round_trips_under_its_own_code() {
     // The tag `4` and the seven codes, written out here rather than
     // read from the module that assigns them.
-    let endings: [(SetupEnd, u8); 8] = [
+    let endings: [(SetupEnd, u8); 9] = [
         (SetupEnd::Complete, 0),
         (SetupEnd::Aborted(SetupAbort::BondOpenExpired), 1),
         (SetupEnd::Aborted(SetupAbort::PaymentFundingSpent), 2),
@@ -2083,6 +2085,7 @@ fn every_setup_ending_round_trips_under_its_own_code() {
         (SetupEnd::Faulted(SetupFault::LeasedElsewhere), 5),
         (SetupEnd::Faulted(SetupFault::UnexplainedState), 6),
         (SetupEnd::Aborted(SetupAbort::BondReclaimed), 7),
+        (SetupEnd::Aborted(SetupAbort::PaymentOpenExpired), 8),
     ];
     for (outcome, code) in endings {
         let bytes = SetupRecord::Ended { outcome }.encode().unwrap();
@@ -2095,7 +2098,7 @@ fn every_setup_ending_round_trips_under_its_own_code() {
     }
     // Eight codes, and nothing beyond them is an ending.
     assert_eq!(
-        SetupRecord::decode(&[4, 8]),
+        SetupRecord::decode(&[4, 9]),
         Err(SetupStateError::Malformed)
     );
 }
@@ -2114,7 +2117,7 @@ async fn replay_checks_the_signatures_again() {
         &bond_funding(),
         &Terms::work_stake_bond(bond_terms()),
     );
-    let Ok(forged) = WorkChannelSetupBundleV2::propose_bond(
+    let Ok(forged) = WorkChannelSetupBundleV3::propose_bond(
         network(),
         bond_funding(),
         bond_terms(),
@@ -2312,20 +2315,15 @@ async fn a_rotated_setup_is_still_discovered() {
     assert_eq!(
         found.setups.as_slice(),
         &[DiscoveredSetup {
-            bond_edge: bond_edge(),
+            setup_id: bond_edge().into(),
             role: Role::Provider,
         }],
         "one journal, one setup, whichever generation it is on",
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
 }
 
 /// A spend nothing this journal saw explains is a fault on the first read

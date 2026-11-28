@@ -1,6 +1,7 @@
 //! Grant identities and authorization bytes. Admission and accounting belong to Work.
 use crate::model::work::{
-    BodyReader, EncodedNetwork, PaidWorkError, PrivateRecord, tag, versioned_record_digest, xh,
+    BodyReader, EncodedNetwork, FixedPrivateRecord, PaidWorkError, PrivateRecord, tag,
+    versioned_record_digest, xh,
 };
 use hellas_auth::Digest;
 use hellas_auth::authority::{
@@ -63,7 +64,7 @@ pub struct GrantJobAuthorizationV1 {
     /// Latest delivery time; no execution may be restarted for delivery.
     pub delivery_deadline_ms: UnixMillis,
 }
-impl PrivateRecord for GrantJobAuthorizationV1 {
+impl FixedPrivateRecord for GrantJobAuthorizationV1 {
     const TAG: u8 = tag::GRANT_JOB_AUTHORIZATION_V1;
     const BODY_SIZE: usize = 6 * 32 + 16 + 8 * 8 + 40;
     fn encode_body(&self, out: &mut Vec<u8>) {

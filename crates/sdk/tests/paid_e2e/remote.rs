@@ -303,7 +303,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .unwrap();
-    let bond = session.descriptor().bond_edge().expect("bonded channel");
+    let setup_id = session.setup_id();
     // The setup journal stops at the height that completed the handshake;
     // the channel journal continues to observe. Seal well past that setup
     // floor so the two retained cursors separate before the restart.
@@ -368,10 +368,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .expect("startup selects a source that serves the retained journal");
-    assert_eq!(
-        session.descriptor().bond_edge().expect("bonded channel"),
-        bond
-    );
+    assert_eq!(session.setup_id(), setup_id);
     session.shutdown().await;
     drop(session);
 

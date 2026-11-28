@@ -36,8 +36,6 @@ pub enum PaidClientError {
         work_id: hellas_auth::Digest,
         reason: hellas_rpc::protocol::invocation::output::FailureReason,
     },
-    #[error("{stage} deadline overflow")]
-    DeadlineOverflow { stage: &'static str },
     #[error("{stage} timed out; journals retain payment state")]
     Timeout { stage: &'static str },
     #[error("offer availability timed out: {source}; journals retain payment state")]

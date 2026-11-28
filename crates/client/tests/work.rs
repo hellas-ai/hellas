@@ -107,7 +107,8 @@ async fn ordinary_collection_refuses_a_stale_payment_boundary() {
     // The client's own certified cursor has passed the payment deadline:
     // the job is over, and its answer is not collected for payment.
     let mut store = endpoint.store().await.expect("the client journal");
-    advance(&mut store, authorization.payment_deadline.saturating_add(1)).await;
+    let payment = ready.channel().deadlines(&authorization).unwrap().payment;
+    advance(&mut store, payment.get() + 1).await;
     drop(store);
     let (transport, server) = transport_pair();
     let serving = serve(server, service);
@@ -232,8 +233,8 @@ async fn model_job_restart(provider_held: bool) {
 #[cfg(feature = "models")]
 async fn model_job_restart_inner(provider_held: bool) {
     use futures::StreamExt as _;
-    use hellas_channel::model::work::{PaidJobAuthorizationV2, PrivateRecord as _, work_id};
-    use hellas_channel::test_support::channel::{advance, deadlines, origin, settlement};
+    use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
+    use hellas_channel::test_support::channel::{advance, origin, settlement};
     use hellas_channel::work::{ClientChannel, JobProposal, propose_work, resume_work_proposal};
     use hellas_channel::work_store::ChannelStore;
     use hellas_client::model::{ModelPackage, ModelRequest};
@@ -348,7 +349,6 @@ async fn model_job_restart_inner(provider_held: bool) {
             policy.canonical_bytes().expect("the policy encodes"),
         )
         .expect("the model job is a prepared invocation"),
-        deadlines: deadlines(),
     };
     let content = job.content.clone();
     if !provider_held {
@@ -378,7 +378,7 @@ async fn model_job_restart_inner(provider_held: bool) {
             // Retained proposals first probe for a prior durable acceptance.
             // Inject loss only after the real Content upload has completed.
 
-            let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+            let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
             let id = self
                 .service
                 .with_state(|state| work_id(state.channel(), &authorization))

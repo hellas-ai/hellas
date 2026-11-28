@@ -17,7 +17,7 @@ use hellas_auth::PublicKey;
 use hellas_channel::job::{prepared_input_digest, propose as propose_authorization};
 use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{
-    JobDeadlines, PaidChannel, PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id,
+    PaidChannel, PrivateRecord as _, WorkAnchor, WorkAuthorization, signing_hash, work_id,
 };
 use hellas_channel::test_support::channel::accept_uploaded_service;
 use hellas_channel::test_support::channel::{
@@ -175,7 +175,7 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
         })
     };
     if let Some(bytes) = bytes
-        && let Ok(authorization) = PaidJobAuthorizationV2::decode(&wire.authorization)
+        && let Ok(authorization) = WorkAuthorization::decode(&wire.authorization)
     {
         let mut driver = service.drive().unwrap();
         seed_content(
@@ -193,20 +193,19 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
 fn proposal(nonce: u8) -> JobProposal {
     JobProposal {
         prepared_input: bundle(nonce),
-        deadlines: deadlines(),
     }
 }
 
 /// The authorization the client would build for one proposal at one
 /// nonce, computed here rather than taken from the endpoint.
-fn authorization(nonce: u8, proposal_nonce: u64) -> PaidJobAuthorizationV2 {
+fn authorization(nonce: u8, proposal_nonce: u64) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
         &work_policy(),
         &payment_policy(),
         &bundle(nonce),
         proposal_nonce,
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -215,7 +214,7 @@ fn authorization(nonce: u8, proposal_nonce: u64) -> PaidJobAuthorizationV2 {
 
 /// A request built by hand rather than by the client endpoint, so a
 /// provider test can vary exactly one field of it.
-fn request(authorization: &PaidJobAuthorizationV2, signature: Sig, nonce: u8) -> AcceptWorkRequest {
+fn request(authorization: &WorkAuthorization, signature: Sig, nonce: u8) -> AcceptWorkRequest {
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
@@ -232,21 +231,21 @@ fn request(authorization: &PaidJobAuthorizationV2, signature: Sig, nonce: u8) ->
 }
 
 fn signed_request(nonce: u8, proposal_nonce: u64) -> AcceptWorkRequest {
-    signed_request_with(nonce, proposal_nonce, deadlines())
+    signed_request_with(
+        nonce,
+        proposal_nonce,
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
+    )
 }
 
-fn signed_request_with(
-    nonce: u8,
-    proposal_nonce: u64,
-    deadlines: JobDeadlines,
-) -> AcceptWorkRequest {
+fn signed_request_with(nonce: u8, proposal_nonce: u64, anchor: WorkAnchor) -> AcceptWorkRequest {
     let authorization = match propose_authorization(
         ready().channel(),
         &work_policy(),
         &payment_policy(),
         &bundle(nonce),
         proposal_nonce,
-        deadlines,
+        anchor,
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -481,7 +480,7 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
         )
         .await
         .unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let id = work_id(ready().channel(), &authorization);
     let missing = endpoint.client().await.unwrap().state().retained_roots()[&id];
     close_client(&mut endpoint).await;
@@ -549,14 +548,13 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         .propose(
             &JobProposal {
                 prepared_input: hellas_channel::test_support::channel::fetch_bundle(1),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
         )
         .await
         .unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let id = work_id(ready.channel(), &authorization);
     assert_eq!(
         endpoint
@@ -596,14 +594,13 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         .propose(
             &JobProposal {
                 prepared_input: hellas_channel::test_support::channel::fetch_bundle(2),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
         )
         .await
         .expect("a fresh proposal is admitted after the release");
-    let next = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let next = WorkAuthorization::decode(&request.authorization).unwrap();
     assert_eq!(next.proposal_nonce, 2, "the burned nonce is not reused");
     assert_eq!(
         endpoint
@@ -717,7 +714,9 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
         "replay keeps only retained references until the body is used"
     );
     assert_eq!(
-        hellas_rpc::protocol::content::encode_reference(job.authorization().input_content),
+        hellas_rpc::protocol::content::encode_reference(hellas_channel::model::work::rpc_content(
+            job.authorization().input_content
+        )),
         request.prepared_input
     );
 }
@@ -726,15 +725,8 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
 async fn a_proposal_refused_before_signing_leaves_no_job() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    // Terminal deadline inside the measured dispatch and delivery
-    // margins: legal, ordered, and unreachable.
     let unreachable = JobProposal {
-        prepared_input: bundle(1),
-        deadlines: JobDeadlines {
-            acceptance: 11,
-            terminal: 12,
-            payment: 30,
-        },
+        prepared_input: foreign_runner_bundle(),
     };
     let refused = endpoint
         .propose(
@@ -744,8 +736,8 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
         )
         .await;
     assert!(
-        matches!(refused, Err(ProposeError::Setup(_))),
-        "an unreachable terminal deadline is refused, got {refused:?}",
+        matches!(refused, Err(ProposeError::Record(_))),
+        "a proposal with the wrong runner is refused, got {refused:?}",
     );
     assert!(
         endpoint
@@ -841,7 +833,7 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     let changed = ready_with_descriptor(descriptor_with_policy(policy));
     let reopened = at_height(
         store(root.path(), Role::Client).await,
-        proposal(1).deadlines.acceptance + 1,
+        deadlines().acceptance + 1,
     )
     .await;
     let mut endpoint = ClientEndpoint::new(changed, reopened, client()).unwrap();
@@ -1702,7 +1694,10 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         .clone();
     let id = job.work_id();
     assert_eq!(job.phase(), JobPhase::HalfSigned);
-    assert_eq!(job.authorization().retention, hellas_rpc::Retention::Retain);
+    assert_eq!(
+        job.authorization().retention,
+        hellas_kernel::WorkRetention::Retain
+    );
     let signed = endpoint
         .client()
         .await
@@ -1819,10 +1814,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     let fresh = signed_request_with(
         1,
         1,
-        JobDeadlines {
-            acceptance: deadlines().acceptance + 1,
-            ..deadlines()
-        },
+        hellas_channel::test_support::channel::anchor_at(CURSOR + 1),
     );
     assert_eq!(
         refusal_code(&accept_uploaded_service(&service, &fresh).await),
@@ -1882,17 +1874,13 @@ async fn a_bundle_the_policy_does_not_allow_is_refused_though_its_digest_matches
         ("a generation policy over the envelope", overlong_bundle()),
         ("a runner that is not the client", foreign_runner_bundle()),
     ] {
-        let authorization = match propose_authorization(
-            ready().channel(),
-            &work_policy(),
-            &payment_policy(),
-            &bundle,
-            1,
-            deadlines(),
-        ) {
-            Ok(authorization) => authorization,
-            Err(error) => panic!("{what} still builds an authorization: {error}"),
-        };
+        let mut authorization = authorization(1, 1);
+        let channel = ready().channel().clone();
+        let bytes = bundle.canonical_bytes().unwrap();
+        authorization.input_content =
+            hellas_channel::model::work::work_content(hellas_rpc::ContentRef::for_bytes(&bytes));
+        authorization.prepared_input_digest = prepared_input_digest(&channel, &bundle).unwrap();
+        authorization.request_commitment = bundle.request.commitment().unwrap().digest();
         let signature = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
         let Ok(bytes) = bundle.canonical_bytes() else {
             panic!("{what} encodes");
@@ -1988,52 +1976,20 @@ async fn a_signature_of_any_other_length_is_not_a_signature() {
     }
 }
 
-/// The two refusals the measured margins produce, and the reason they
-/// are not the same answer.
-///
-/// A terminal deadline this height can no longer reach is a fact about
-/// the height, and no later one recovers it. A payment deadline too
-/// close to its terminal is a fact about two carried numbers and no
-/// height at all, so it is wrong rather than late.
 #[tokio::test]
-async fn the_measured_margins_separate_a_late_job_from_a_malformed_one() {
+async fn a_proposal_cannot_name_a_different_payload_at_the_current_height() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
-    for (what, deadlines, expected) in [
-        (
-            "a terminal deadline inside the dispatch and delivery margins",
-            JobDeadlines {
-                acceptance: 12,
-                terminal: 13,
-                payment: 100,
-            },
-            WorkRefusalCode::Expired,
-        ),
-        (
-            "a payment deadline under the measured oracle grace",
-            JobDeadlines {
-                acceptance: 50,
-                terminal: 100,
-                payment: 103,
-            },
-            WorkRefusalCode::Invalid,
-        ),
-    ] {
-        let response = accept_seeded(&endpoint, &signed_request_with(1, 1, deadlines)).await;
-        assert_eq!(
-            refusal_code(&response),
-            expected,
-            "{what}: {}",
-            refusal_text(&response),
-        );
-        assert!(
-            endpoint
-                .with_state(|state| state.jobs().next().is_none())
-                .await
-                .unwrap(),
-            "{what} reserved nothing",
-        );
-    }
+    let mut anchor = hellas_channel::test_support::channel::anchor_at(CURSOR);
+    anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x55; 32]);
+    let response = accept_seeded(&endpoint, &signed_request_with(1, 1, anchor)).await;
+    assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
+    assert!(
+        endpoint
+            .with_state(|state| state.jobs().next().is_none())
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2187,7 +2143,7 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
     // a second call to the same constructor: a swap of two fields of
     // the same width survives a round trip and does not survive this.
     assert_eq!(built.channel_id, channel.id());
-    assert_eq!(built.retention, hellas_rpc::Retention::Retain);
+    assert_eq!(built.retention, hellas_kernel::WorkRetention::Retain);
     assert_eq!(
         built.work_policy_digest,
         hellas_channel::job::policy_digest(channel.network(), channel.id(), &policy).unwrap(),
@@ -2200,19 +2156,19 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
         },
     );
     assert_eq!(built.proposal_nonce, 3);
-    assert_eq!(built.acceptance_deadline, deadlines().acceptance);
-    assert_eq!(built.request_commitment, request.commitment().unwrap());
-    assert_eq!(built.environment_commitment, manifest().content_id());
-    assert_eq!(built.price, payment_policy().fixed_price);
-    assert_eq!(built.terminal_deadline, deadlines().terminal);
-    assert_eq!(built.payment_deadline, deadlines().payment);
-
-    // The three deadlines are distinct, so the three assertions above
-    // are three assertions and not one repeated.
-    assert!(
-        deadlines().acceptance != deadlines().terminal
-            && deadlines().terminal != deadlines().payment,
+    assert_eq!(
+        built.anchor,
+        hellas_channel::test_support::channel::anchor_at(CURSOR)
     );
+    assert_eq!(
+        built.request_commitment,
+        request.commitment().unwrap().digest()
+    );
+    assert_eq!(
+        built.environment_commitment,
+        manifest().content_id().digest()
+    );
+    assert_eq!(built.price, payment_policy().fixed_price);
 }
 
 #[tokio::test]
@@ -2237,8 +2193,8 @@ async fn the_wire_carries_the_authorization_the_signature_covers() {
     );
     assert_eq!(
         request.authorization.get(..2),
-        Some(&[1_u8, 9_u8][..]),
-        "format version 1, private record tag 9",
+        Some(&[1_u8, 33_u8][..]),
+        "format version 1, shared authorization tag 33",
     );
     assert_eq!(
         request.prepared_input,
@@ -2346,7 +2302,12 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
         Err(EndpointError::ObservationStale)
     ));
     let request = signed_request(1, 1);
-    let mut acceptance = Box::pin(provider.accept(&request, None));
+    let mut acceptance =
+        Box::pin(
+            provider.accept_with_anchor(&request, None, |anchor| async move {
+                anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get())
+            }),
+        );
     assert!(futures::poll!(&mut acceptance).is_pending());
     // A read older than the certified-age bound is applied, but cannot
     // admit work on either side.

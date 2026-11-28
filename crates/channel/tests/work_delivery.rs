@@ -8,7 +8,7 @@ use hellas_channel::{
     model::{
         setup::ReadyChannel,
         work::{
-            PaidJobAuthorizationV2, decode_transcript, delivery_request_digest, encode_transcript,
+            WorkAuthorization, decode_transcript, delivery_request_digest, encode_transcript,
             signing_hash, work_id,
         },
     },
@@ -67,7 +67,7 @@ async fn accept(
     policy: &InvocationPolicy,
     stores: &mut [&mut ChannelStore],
     nonce: u8,
-) -> (Digest, PaidJobAuthorizationV2) {
+) -> (Digest, WorkAuthorization) {
     let ready = ready_of(&descriptor_with(policy.clone()), CURSOR);
     let mut input = bundle(nonce);
     input.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
@@ -78,14 +78,14 @@ async fn accept_input(
     input: &PreparedInvocation,
     stores: &mut [&mut ChannelStore],
     nonce: u8,
-) -> (Digest, PaidJobAuthorizationV2) {
+) -> (Digest, WorkAuthorization) {
     let a = job::propose(
         ready.channel(),
         ready.invocation_policy(),
         ready.payment_policy(),
         input,
         u64::from(nonce),
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     )
     .unwrap();
     let id = work_id(ready.channel(), &a);
@@ -469,7 +469,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
         .unwrap();
     assert_eq!(
         delivered.result.outcome,
-        hellas_channel::model::work::ResultOutcome::Failed
+        hellas_channel::model::work::WorkResultOutcome::Failed
     );
     serving.abort();
     let _ = serving.await;
@@ -767,7 +767,6 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
         .propose(
             &hellas_channel::work::JobProposal {
                 prepared_input: input,
-                deadlines: deadlines(),
             },
             &program_content().await,
             None,
@@ -1063,7 +1062,6 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
             .propose(
                 &hellas_channel::work::JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: deadlines(),
                 },
                 &program_content().await,
                 None,
@@ -1143,8 +1141,8 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
         let body = hellas_channel::content::read(
             &view,
             &hellas_store::content::Scope::Owner,
-            result.transcript_content,
-            result.transcript_content.bytes(),
+            hellas_channel::model::work::rpc_content(result.transcript_content),
+            result.transcript_content.bytes,
         )
         .await
         .unwrap();

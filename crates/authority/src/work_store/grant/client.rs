@@ -519,9 +519,7 @@ impl GrantReplayer {
             Change::Exchange { work, pending } => state.book.proposal_exchange(*work, *pending)?,
             Change::Accepted { work, signature } => {
                 verify(self.context.provider, signature, *work)?;
-                state
-                    .book
-                    .accept(*work, *signature, frame.now, Role::Client)?
+                state.book.accept(*work, *signature)?
             }
             Change::Result { work, signed } => {
                 if signed.result.work_id != *work {

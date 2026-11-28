@@ -562,7 +562,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
         &paid::payment_policy(),
         &prepared,
         1,
-        paid::deadlines(),
+        paid::anchor_at(paid::CURSOR),
     )
     .unwrap();
     let id = work_id(ready.channel(), &authorization);

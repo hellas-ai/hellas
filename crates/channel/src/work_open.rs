@@ -30,7 +30,7 @@ use crate::work_store::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupQuery {
     /// The tag-4 work-stake bond this setup opens.
-    pub bond_edge: EdgeId,
+    pub bond_edge: Option<EdgeId>,
     /// The tag-2 payment edge it opens over that bond.
     pub payment_edge: Option<EdgeId>,
     /// Every coin the two retained Opens spend.
@@ -430,8 +430,8 @@ where
                 .bundle()
                 .and_then(|bundle| {
                     Tx::timeout_close(
-                        store.state().bond_edge(),
-                        &Terms::work_stake_bond(bundle.bond_terms().clone()),
+                        bundle.bond_edge()?,
+                        &Terms::work_stake_bond(bundle.bond_terms()?.clone()),
                     )
                 })
                 .ok_or(SetupDriveError::TimeoutUnavailable)?;

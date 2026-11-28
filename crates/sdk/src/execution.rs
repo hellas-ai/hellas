@@ -412,7 +412,7 @@ pub enum ExecutionResult {
 pub struct PaidReceipt {
     pub price: u64,
     pub channel_id: Digest,
-    pub bond_edge: hellas_kernel::EdgeId,
+    pub setup_id: hellas_channel::model::bundle::SetupId,
     /// Provider payout once the caller settled the channel.
     pub settled: Option<u64>,
 }
@@ -600,11 +600,7 @@ pub async fn open_paid_session(
         session.shutdown().await;
         return Err(ExecutionError::Identity);
     };
-    let Some(bond) = descriptor.bond_edge() else {
-        session.shutdown().await;
-        return Err(ExecutionError::Identity);
-    };
-    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), bond) {
+    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), session.setup_id()) {
         session.shutdown().await;
         return Err(error.into());
     }
@@ -659,10 +655,7 @@ impl ExecutionAttempt {
         }
         self.newly_bound = false;
         let descriptor = session.descriptor();
-        purchase.ensure_channel(
-            descriptor.channel().id(),
-            descriptor.bond_edge().ok_or(ExecutionError::Identity)?,
-        )?;
+        purchase.ensure_channel(descriptor.channel().id(), session.setup_id())?;
         Ok(purchase)
     }
 
@@ -920,7 +913,7 @@ pub(crate) async fn run_paid(
                 true,
                 completed.paid.map(|paid| PaidDelivery {
                     channel_id: paid.channel_id,
-                    bond_edge: paid.bond_edge.to_bytes(),
+                    setup_id: paid.setup_id.to_bytes(),
                     provider_key: completed.provider_key,
                 }),
             )
@@ -938,7 +931,7 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
         paid: Some(PaidReceipt {
             price: result.job_price,
             channel_id: result.channel_id,
-            bond_edge: result.bond_edge,
+            setup_id: result.setup_id,
             settled: None,
         }),
         live: Some(ExecutionResult::Paid(Box::new(result))),
@@ -1086,7 +1079,7 @@ pub struct RetainedExecutionResult {
 #[derive(Clone, Serialize, Deserialize)]
 struct PaidDelivery {
     channel_id: Digest,
-    bond_edge: [u8; 32],
+    setup_id: [u8; 32],
     provider_key: hellas_auth::PublicKey,
 }
 
@@ -1229,8 +1222,8 @@ impl ExecutionAttempt {
         let AttemptRecord::Paid(purchase) = &self.record else {
             return Err(ExecutionError::Identity);
         };
-        let bond_edge = hellas_kernel::EdgeId::from_bytes(paid.bond_edge);
-        if purchase.bound_channel() != Some((paid.channel_id, bond_edge)) {
+        let setup_id = hellas_channel::model::bundle::SetupId::from_bytes(paid.setup_id);
+        if purchase.bound_channel() != Some((paid.channel_id, setup_id)) {
             return Err(ExecutionError::Identity);
         }
         Ok(Some(Completed {
@@ -1241,7 +1234,7 @@ impl ExecutionAttempt {
             paid: Some(PaidReceipt {
                 price,
                 channel_id: paid.channel_id,
-                bond_edge,
+                setup_id,
                 settled: None,
             }),
             live: None,

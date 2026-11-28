@@ -681,7 +681,7 @@ impl State {
                     },
                     Role::Provider,
                 )?;
-                book.accept(id, *provider_signature, now, Role::Provider)?;
+                book.accept(id, *provider_signature)?;
                 if self
                     .admissions
                     .insert(
@@ -726,6 +726,7 @@ impl State {
                     .and_then(|c| c.job_book().job_by_id(*work))
                     .ok_or(GrantError::OutOfScope)?;
                 self.check_resource(job.authorization())?;
+                let deadline = job.authorization().terminal_deadline_ms;
                 execution.replay(self, grant, now)?;
                 self.grants
                     .get(&grant)
@@ -736,7 +737,7 @@ impl State {
                     .get_mut(&channel.0)
                     .ok_or(GrantError::Unauthorized)?
                     .book
-                    .run(*work, now)?
+                    .run(*work, now, deadline)?
                     == Applied::Redundant
                 {
                     return Err(NodeStoreError::Malformed);

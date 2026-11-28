@@ -1,9 +1,9 @@
 use super::*;
 use hellas_auth::ProducerSigningKey;
 use hellas_auth::test_support::actors::{FRIEND, ROOT};
-use hellas_channel::model::work::{JobPaymentPolicyV2, PaidChannelPolicyV1};
+use hellas_channel::model::work::{JobPaymentPolicy, PaidChannelPolicyV1};
 use hellas_channel::work_store::discover_setups;
-use hellas_kernel::{EdgeValues, Fees};
+use hellas_kernel::{EdgeValues, Fees, List};
 use hellas_private::StoreLocation;
 use std::path::Path;
 
@@ -24,17 +24,17 @@ fn options(root: &Path) -> ProvisionOptions {
         client_node: signer(0x21).party_key(),
         peer: [8; 32],
         redelegate_payout: true,
-        stake_coins: vec![CoinId::from_bytes([1; 32])],
-        bond_timeout: 200,
-        timeout_payout: 12,
-        max_job_price: 10,
+        horizon: BlockHeight::new(200),
         omission_bond: 101,
         payment_funding: Funding::new(
             List::take([CoinId::from_bytes([2; 32]); MAX_PARTY_INPUTS], 1),
             List::empty(CoinId::from_bytes([0; 32])),
         ),
         policy: ProviderChannelPolicy {
-            timing: hellas_channel::test_support::channel::TEST_TIMING,
+            timing: hellas_kernel::WorkPaymentTiming {
+                evidence_blocks: 0,
+                ..hellas_channel::test_support::channel::TEST_TIMING
+            },
             network: NetworkId::new("test-network").unwrap(),
             policy_salt: [9; 32],
             channel_policy: PaidChannelPolicyV1 {
@@ -42,19 +42,13 @@ fn options(root: &Path) -> ProvisionOptions {
                 delivery_credit_limit: 40,
             },
             invocation_policy: hellas_channel::test_support::channel::work_policy(),
-            payment_policy: JobPaymentPolicyV2 {
-                fixed_price: 10,
-                dispatch_margin_blocks: 4,
-                delivery_margin_blocks: 2,
-                oracle_grace_blocks: 6,
-            },
+            payment_policy: JobPaymentPolicy { fixed_price: 10 },
             expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
         },
     }
 }
 fn planned(options: &ProvisionOptions, held: &[SetupState]) -> Result<Offer> {
-    let candidate = BondCandidate::plan(options, ROOT.principal())?;
-    Offer::plan(options, candidate, held)
+    Offer::plan(options.clone(), ROOT.principal(), held)
 }
 
 #[tokio::test]
@@ -67,10 +61,10 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
         .await
         .unwrap();
     offered.offer.check().unwrap();
-    let mut store =
-        open_provider_journal(&options.journal_root, options.network, offered.bond_edge)
-            .await
-            .unwrap();
+    assert_eq!(offered.offer.offer().stake, None);
+    let mut store = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
+        .await
+        .unwrap();
     assert_eq!(store.len(), 1, "the offer is one durable record");
     let (peer, offer) = store.state().offer().unwrap();
     assert_eq!(*peer, options.peer);
@@ -78,30 +72,16 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
     assert_eq!(offer.offer().policy, options.policy);
     assert_eq!(offer.offer().payment_funding, options.payment_funding);
     assert_eq!(
-        offer
-            .offer()
-            .proposal
-            .bond_terms()
-            .parties
-            .maker()
-            .owner()
-            .to_bytes(),
+        offer.offer().proposal.provider().owner().to_bytes(),
         *ROOT.principal().as_bytes()
     );
     assert_eq!(
-        offer
-            .offer()
-            .proposal
-            .bond_terms()
-            .parties
-            .taker()
-            .owner()
-            .to_bytes(),
+        offer.offer().proposal.client().owner().to_bytes(),
         *FRIEND.principal().as_bytes()
     );
     store.rotate().await.unwrap();
     drop(store);
-    let reopened = open_provider_journal(&options.journal_root, options.network, offered.bond_edge)
+    let reopened = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
         .await
         .unwrap();
     assert_eq!(
@@ -130,14 +110,14 @@ async fn every_unanswered_offer_reserves_its_coins_before_another_offer_is_signe
         .await
         .unwrap();
     let location = StoreLocation::for_test(dir.path());
-    let store = open_provider_journal(&location, first.network, offered.bond_edge)
+    let store = open_provider_journal(&location, first.network, offered.setup_id)
         .await
         .unwrap();
     let held = store.state().clone();
     let mut second = options(dir.path());
     second.client_node = signer(0x23).party_key();
     assert!(
-        matches!(planned(&second, &[held]), Err(ProvisionError::ReservedCoin { coin, .. }) if coin == first.stake_coins[0])
+        matches!(planned(&second, &[held]), Err(ProvisionError::ReservedCoin { coin, .. }) if coin == *first.payment_funding.maker().iter().next().unwrap())
     );
     assert_eq!(store.len(), 1);
 }
@@ -146,10 +126,10 @@ async fn every_unanswered_offer_reserves_its_coins_before_another_offer_is_signe
 async fn a_crash_after_creating_an_unsigned_header_does_not_block_discovery_or_retry() {
     let dir = tempfile::tempdir().unwrap();
     let options = options(dir.path());
-    let candidate = BondCandidate::plan(&options, ROOT.principal()).unwrap();
+    let candidate = planned(&options, &[]).unwrap();
     let location = StoreLocation::for_test(dir.path());
     drop(
-        open_provider_journal(&location, options.network, candidate.bond_edge)
+        open_provider_journal(&location, options.network, candidate.proposal.setup_id())
             .await
             .unwrap(),
     );
@@ -160,28 +140,10 @@ async fn a_crash_after_creating_an_unsigned_header_does_not_block_discovery_or_r
         .journal(&std::sync::atomic::AtomicBool::new(false))
         .await
         .unwrap();
-    assert_eq!(offered.bond_edge, candidate.bond_edge);
+    assert_eq!(offered.setup_id, candidate.proposal.setup_id());
     let found = discover_setups(&location, options.network).await.unwrap();
     assert_eq!(found.setups.len(), 1);
     assert!(found.unidentified.is_empty());
-}
-
-#[test]
-fn oversized_or_duplicate_stake_is_refused_without_truncation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut options = options(dir.path());
-    options.stake_coins = (0..=MAX_PARTY_INPUTS)
-        .map(|n| CoinId::from_bytes([n as u8; 32]))
-        .collect();
-    assert!(matches!(
-        BondCandidate::plan(&options, ROOT.principal()),
-        Err(ProvisionError::StakeCount(5))
-    ));
-    options.stake_coins = vec![CoinId::from_bytes([1; 32]); 2];
-    assert!(matches!(
-        BondCandidate::plan(&options, ROOT.principal()),
-        Err(ProvisionError::DuplicateCoin(_))
-    ));
 }
 
 #[tokio::test]
@@ -229,7 +191,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
         .journal(&std::sync::atomic::AtomicBool::new(false))
         .await
         .unwrap();
-    let store = open_provider_journal(&options.journal_root, options.network, offered.bond_edge)
+    let store = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
         .await
         .unwrap();
     let state = store.state();
@@ -239,7 +201,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
     let snapshot = |live| {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                bond_edge: Some(state.bond_edge()),
+                bond_edge: state.bond_edge(),
                 payment_edge: state.payment_edge(),
                 funding: funding.clone(),
             },
@@ -257,7 +219,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
             live,
         )
     };
-    // An unanswered offer still reserves its unspent stake before its horizon.
+    // An unanswered offer still reserves its payment funding before its horizon.
     assert!(offer_is_live(state, &snapshot(funding.clone())).unwrap());
     // The provider missed completion before stopping. Both edges have since
     // settled, and the old funding is spent, though the offer horizon is future.

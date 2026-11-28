@@ -341,8 +341,7 @@ impl WorkChannelSnapshot {
         &self,
         query: &hellas_channel::work_open::SetupQuery,
     ) -> Option<hellas_channel::work_open::FinalizedSetup> {
-        if self.query.bond_edge != Some(query.bond_edge)
-            || self.query.payment_edge != query.payment_edge
+        if self.query.bond_edge != query.bond_edge || self.query.payment_edge != query.payment_edge
         {
             return None;
         }

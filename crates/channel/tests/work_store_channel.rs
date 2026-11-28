@@ -15,8 +15,8 @@ use hellas_rpc::protocol::invocation::{InvocationRequest, PreparedInvocation};
 
 use hellas_auth::Digest;
 use hellas_channel::model::work::{
-    PaidChannel, PaidChannelPolicyV1, PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError,
-    PaymentBindingV1, PrivateRecord as _, decode_transcript, encode_transcript, next_payment,
+    PaidChannel, PaidChannelPolicyV1, PaidWorkError, PaymentBindingV1, PrivateRecord as _,
+    WorkAuthorization, WorkResult, decode_transcript, encode_transcript, next_payment,
     payment_binding_digest, private_policy_commitment, result_digest, work_id,
 };
 use hellas_channel::work_store::channel::funding::{Clock, FinalizedHeight};
@@ -84,7 +84,10 @@ fn channel_on(payment_edge: EdgeId) -> PaidChannel {
 /// A channel whose credit policy is the one it commits to, so a test
 /// can move one limit without moving the other.
 fn channel_with(payment_edge: EdgeId, policy: PaidChannelPolicyV1) -> PaidChannel {
-    match PaidChannel::new(network(), payment_edge, terms_for(policy), &SALT, policy) {
+    let mut terms = terms_for(policy);
+    terms.timing.admission_blocks = 160;
+    terms.timing.dispatch_blocks = 38;
+    match PaidChannel::new(network(), payment_edge, terms, &SALT, policy) {
         Ok(channel) => channel,
         Err(error) => panic!("the fixture channel opens: {error}"),
     }
@@ -169,9 +172,9 @@ fn bundle(nonce: u64) -> PreparedInvocation {
 }
 fn terminal_result(
     channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
+) -> Result<WorkResult, PaidWorkError> {
     hellas_channel::job::paid_terminal_result(
         channel,
         authorization,
@@ -198,9 +201,9 @@ fn spool(transcript: &[OutputEventEnvelope]) -> Vec<u8> {
 /// Everything one job's records are built from, at one ledger position.
 struct Job {
     input: Vec<u8>,
-    authorization: PaidJobAuthorizationV2,
+    authorization: WorkAuthorization,
     work_id: Digest,
-    result: PaidJobResultV1,
+    result: WorkResult,
     transcript: Vec<OutputEventEnvelope>,
     binding: PaymentBindingV1,
     certificate: EarnedCertificate,
@@ -233,18 +236,14 @@ fn job_at(channel: &PaidChannel, nonce: u64, credited: u64) -> Job {
     }
 }
 
-fn authorization_for(channel: &PaidChannel, nonce: u64) -> PaidJobAuthorizationV2 {
+fn authorization_for(channel: &PaidChannel, nonce: u64) -> WorkAuthorization {
     let mut authorization = hellas_channel::job::propose(
         channel,
         &fixture::work_policy(),
         &fixture::payment_policy(),
         &bundle(nonce),
         nonce,
-        hellas_channel::model::work::JobDeadlines {
-            acceptance: 160,
-            terminal: 200,
-            payment: 300,
-        },
+        fixture::anchor_at(0),
     )
     .unwrap();
     authorization.payment_policy_digest = Digest::from_bytes([0xec; 32]);
@@ -260,11 +259,7 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
         &fixture::payment_policy(),
         &input,
         u64::from(nonce),
-        hellas_channel::model::work::JobDeadlines {
-            acceptance: 160,
-            terminal: 200,
-            payment: 300,
-        },
+        fixture::anchor_at(0),
     )
     .unwrap();
     let work_id = work_id(channel, &authorization);
@@ -361,9 +356,9 @@ async fn provider_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecor
 /// late against, and a journal with no processed block cannot say.
 async fn client_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecord> {
     vec![
-        cursor_at(RECEIPT_HEIGHT),
         job.proposed(),
         job.accepted(),
+        cursor_at(RECEIPT_HEIGHT),
         job.result_record(channel),
         ChannelRecord::ResultVerified {
             work_id: job.work_id,
@@ -798,7 +793,11 @@ async fn a_restart_finds_the_transcript_the_result_was_derived_from() {
 async fn the_terminal_deadline_is_the_last_height_a_receipt_may_be_recorded_at() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let deadline = job.authorization.terminal_deadline;
+    let deadline = channel
+        .deadlines(&job.authorization)
+        .unwrap()
+        .terminal
+        .get();
     for (height, timely) in [(deadline, true), (deadline + 1, false)] {
         let dir = temp();
         let mut store = open(dir.path(), Role::Client).await;
@@ -843,8 +842,23 @@ async fn round3_transition_consumes_post_boundary_cursor() {
     let verifier = Secp256k1Verifier::new();
 
     for (height, timely) in [
-        (job.authorization.acceptance_deadline, true),
-        (job.authorization.acceptance_deadline + 1, false),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .acceptance
+                .get(),
+            true,
+        ),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .acceptance
+                .get()
+                + 1,
+            false,
+        ),
     ] {
         let dir = temp();
         let mut store = open(dir.path(), Role::Provider).await;
@@ -869,14 +883,29 @@ async fn round3_transition_consumes_post_boundary_cursor() {
                     now,
                     deadline,
                 })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(job.authorization.acceptance_deadline).diagnostic()
+                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().acceptance.get()).diagnostic()
             ));
         }
     }
 
     for (height, timely) in [
-        (job.authorization.terminal_deadline, true),
-        (job.authorization.terminal_deadline + 1, false),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .dispatch
+                .get(),
+            true,
+        ),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .dispatch
+                .get()
+                + 1,
+            false,
+        ),
     ] {
         let dir = temp();
         let mut store = open(dir.path(), Role::Provider).await;
@@ -901,7 +930,7 @@ async fn round3_transition_consumes_post_boundary_cursor() {
                     now,
                     deadline,
                 })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(job.authorization.terminal_deadline).diagnostic()
+                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().dispatch.get()).diagnostic()
             ));
         }
     }
@@ -918,7 +947,7 @@ async fn round3_transition_consumes_post_boundary_cursor() {
 async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let deadline = job.authorization.payment_deadline;
+    let deadline = channel.deadlines(&job.authorization).unwrap().payment.get();
     for (height, timely) in [(deadline, true), (deadline + 1, false)] {
         let dir = temp();
         let mut store = open(dir.path(), Role::Client).await;
@@ -1336,7 +1365,7 @@ async fn a_half_signed_job_keeps_its_bytes() {
 
     // The same nonce with different bytes is not a replay.
     let mut different = job.authorization;
-    different.terminal_deadline = 201;
+    different.anchor = fixture::anchor_at(1);
     let error = commit_with_content(
         &mut recovered,
         ChannelRecord::JobProposed {
@@ -1489,9 +1518,9 @@ async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
     let expired = |job: &Job| ChannelRecord::JobTerminated {
         work_id: job.work_id,
         outcome: TerminalOutcome::Expired {
-            deadline: job.authorization.payment_deadline,
-            height: job.authorization.payment_deadline + 1,
-            payload: payload_at(job.authorization.payment_deadline + 1),
+            deadline: channel.deadlines(&job.authorization).unwrap().payment.get(),
+            height: channel.deadlines(&job.authorization).unwrap().payment.get() + 1,
+            payload: payload_at(channel.deadlines(&job.authorization).unwrap().payment.get() + 1),
         },
     };
     commit_all(&mut store, &[expired(&delivered)]).await;
@@ -1601,9 +1630,25 @@ async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
         &[ChannelRecord::JobTerminated {
             work_id: first.work_id,
             outcome: TerminalOutcome::Expired {
-                deadline: first.authorization.acceptance_deadline,
-                height: first.authorization.acceptance_deadline + 1,
-                payload: payload_at(first.authorization.acceptance_deadline + 1),
+                deadline: channel
+                    .deadlines(&first.authorization)
+                    .unwrap()
+                    .acceptance
+                    .get(),
+                height: channel
+                    .deadlines(&first.authorization)
+                    .unwrap()
+                    .acceptance
+                    .get()
+                    + 1,
+                payload: payload_at(
+                    channel
+                        .deadlines(&first.authorization)
+                        .unwrap()
+                        .acceptance
+                        .get()
+                        + 1,
+                ),
             },
         }],
     )
@@ -2341,7 +2386,7 @@ fn the_record_codec_is_exact_and_ordered() {
     assert_eq!(
         bytes.len(),
         2 + Digest::LEN
-            + PaidJobResultV1::ENCODED_SIZE
+            + WorkResult::ENCODED_SIZE
             + Sig::LENGTH
             + EarnedCertificate::ENCODED_SIZE
             + PaymentBindingV1::ENCODED_SIZE
@@ -2621,10 +2666,11 @@ async fn inputs_swapped_on_the_disk_are_not_a_job_to_execute() {
         commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
         store.content_store().close().await;
         drop(store);
-        let path = dir
-            .path()
-            .join("content/objects")
-            .join(job.authorization.input_content.id().to_string());
+        let path = dir.path().join("content/objects").join(
+            hellas_channel::model::work::rpc_content(job.authorization.input_content)
+                .id()
+                .to_string(),
+        );
         // Corrupt the private staged hard link too; a valid original must be recoverable.
         std::fs::write(&path, bundle_bytes(bundle_nonce)).unwrap();
         let content = hellas_store::content::DiskStore::open(
@@ -2795,7 +2841,7 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
                 ChannelRecord::JobTerminated {
                     work_id: job.work_id,
                     outcome: TerminalOutcome::Expired {
-                        deadline: job.authorization.payment_deadline,
+                        deadline: channel.deadlines(&job.authorization).unwrap().payment.get(),
                         height: RECEIPT_HEIGHT - 1,
                         payload: payload_at(RECEIPT_HEIGHT - 1),
                     },

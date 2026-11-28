@@ -16,8 +16,8 @@ use hellas_kernel::{
 use hellas_xet::XetFileHasher;
 
 use crate::model::work::{
-    CreditLedger, PaidChannel, PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError,
-    PaymentBindingV1, PrivateRecord as _, ResultOutcome, decode_transcript, payment_binding_digest,
+    CreditLedger, PaidChannel, PaidWorkError, PaymentBindingV1, PrivateRecord as _,
+    WorkAuthorization, WorkResult, WorkResultOutcome, decode_transcript, payment_binding_digest,
     result_digest, signing_hash, work_id,
 };
 use crate::work_store::journal::{
@@ -288,7 +288,7 @@ pub enum TerminalOutcome {
     /// the only remaining copy of what was agreed.
     Certified {
         /// The provider receipt keeps success independently checkable after rotation.
-        signed_result: Box<(PaidJobResultV1, Sig)>,
+        signed_result: Box<(WorkResult, Sig)>,
         /// The scalar consensus will settle.
         certificate: EarnedCertificate,
         /// The private evidence of what it bought.
@@ -412,7 +412,7 @@ pub enum ChannelRecord {
     /// authorization carries only the digest of those inputs.
     JobProposed {
         /// The body both parties sign.
-        authorization: PaidJobAuthorizationV2,
+        authorization: WorkAuthorization,
         /// The client's signature over its `work_id`.
         client_signature: Sig,
         /// The canonical prepared-input bundle the authorization's
@@ -445,7 +445,7 @@ pub enum ChannelRecord {
         /// Job the result belongs to.
         work_id: Digest,
         /// The result body.
-        result: PaidJobResultV1,
+        result: WorkResult,
         /// The provider's signature over its digest.
         provider_signature: Sig,
         /// The transcript the result was derived from.
@@ -578,7 +578,7 @@ mod tag {
 /// proposal cannot know, and it is charged where it is known, at
 /// [`ChannelRecord::JobResult`], which is still ahead of the provider's
 /// own signature leaving the process.
-const JOB_TAIL_BYTES: usize = 2 * (PaidJobResultV1::ENCODED_SIZE + Sig::LENGTH)
+const JOB_TAIL_BYTES: usize = 2 * (WorkResult::ENCODED_SIZE + Sig::LENGTH)
     + PaymentBindingV1::ENCODED_SIZE
     + EarnedCertificate::ENCODED_SIZE
     + 4 * Sig::LENGTH

@@ -303,7 +303,7 @@ impl RetainedSetups {
             let store = SetupStore::open(
                 journal_root,
                 network,
-                setup.bond_edge,
+                setup.setup_id,
                 Role::Client,
                 &Secp256k1Verifier::new(),
             )
@@ -356,13 +356,13 @@ impl RetainedSetups {
             if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: Some(store.state().bond_edge()),
+                        bond_edge: store.state().bond_edge(),
                         payment_edge: store.state().payment_edge(),
                         funding: store.state().funding_coins(),
                     })
                     .await?
                     .ok_or(PaidClientError::MissingState("finalized incomplete setup"))?;
-                if snapshot.block().height >= offer.offer().proposal.bond_terms().timeout.get()
+                if snapshot.block().height >= offer.offer().proposal.admission_horizon().get()
                     && snapshot.payment().is_none()
                 {
                     continue;
@@ -373,7 +373,7 @@ impl RetainedSetups {
             {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: Some(store.state().bond_edge()),
+                        bond_edge: store.state().bond_edge(),
                         payment_edge: Some(payment),
                         funding: Default::default(),
                     })

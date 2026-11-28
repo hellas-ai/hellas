@@ -88,9 +88,15 @@ pub(crate) async fn prepare(
                 state
                     .jobs()
                     .filter(|entry| {
-                        entry.authorization().payment_deadline >= state.cursor().0
-                            && (entry.phase() != hellas_channel::work_store::JobPhase::HalfSigned
-                                || entry.authorization().acceptance_deadline >= state.cursor().0)
+                        state
+                            .channel()
+                            .deadlines(entry.authorization())
+                            .is_ok_and(|d| {
+                                d.payment.get() >= state.cursor().0
+                                    && (entry.phase()
+                                        != hellas_channel::work_store::JobPhase::HalfSigned
+                                        || d.acceptance.get() >= state.cursor().0)
+                            })
                     })
                     .map(|entry| *entry.authorization())
                     .collect::<Vec<_>>(),
@@ -104,10 +110,10 @@ pub(crate) async fn prepare(
     {
         let prepared = prepare(nonce)?;
         let content = ContentRef::for_bytes(&prepared.canonical_bytes()?);
-        if retained
-            .iter()
-            .any(|auth| auth.proposal_nonce == nonce && auth.input_content == content)
-            || next == Some(nonce)
+        if retained.iter().any(|auth| {
+            auth.proposal_nonce == nonce
+                && auth.input_content == hellas_channel::model::work::work_content(content)
+        }) || next == Some(nonce)
         {
             return Ok((nonce, prepared));
         }
@@ -121,7 +127,10 @@ pub(crate) async fn prepare(
         let mut found = None;
         for authorization in retained {
             let prepared = prepare(authorization.proposal_nonce)?;
-            if ContentRef::for_bytes(&prepared.canonical_bytes()?) == authorization.input_content {
+            if hellas_channel::model::work::work_content(ContentRef::for_bytes(
+                &prepared.canonical_bytes()?,
+            )) == authorization.input_content
+            {
                 if found.is_some() {
                     return Err(PaidClientError::AmbiguousRecovery.into());
                 }
@@ -168,10 +177,7 @@ async fn transact_inner(
     if let Some(purchase) = options.purchase.as_deref_mut() {
         purchase.begin(
             session.descriptor().channel().id(),
-            session
-                .descriptor()
-                .bond_edge()
-                .ok_or(PaidClientError::MissingState("funded setup bond"))?,
+            session.setup_id(),
             nonce,
             prepared.request.commitment()?.digest(),
         )?;

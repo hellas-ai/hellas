@@ -161,7 +161,11 @@ impl ProviderEndpoint {
                     .ok_or(EndpointError::NotAdmitting)?
                     .check_releasable(
                         self.state().cursor().0,
-                        job.authorization().terminal_deadline,
+                        self.state()
+                            .channel()
+                            .deadlines(job.authorization())?
+                            .terminal
+                            .get(),
                     )?;
                 return Err(EndpointError::ObservationStale.into());
             }
@@ -181,7 +185,12 @@ impl ProviderEndpoint {
             job.authorization(),
             ready.payment_policy(),
         )?;
-        let terminal_deadline = job.authorization().terminal_deadline;
+        let terminal_deadline = self
+            .state()
+            .channel()
+            .deadlines(job.authorization())?
+            .terminal
+            .get();
         ready.check_releasable(self.state().cursor().0, terminal_deadline)?;
         self.close.store.load_retained_input(work_id).await?;
         self.job_facts(work_id)?;
@@ -316,7 +325,7 @@ impl WorkService {
                         }
                         // A released failure is never paid for; end it now
                         // rather than hold its price until the payment deadline.
-                        if delivery.result.outcome == ResultOutcome::Failed
+                        if delivery.result.outcome == WorkResultOutcome::Failed
                             && let Err(error) = service.end_failed_delivery(work_id).await
                         {
                             tracing::warn!(target: TARGET, %error, "a released failed result stays open until its deadline");
@@ -531,7 +540,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
@@ -734,13 +742,12 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
             .await
             .unwrap();
-        let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+        let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
         fixture::seed_content(
             &mut provider.close.store,
             authorization,
@@ -828,7 +835,7 @@ mod tests {
         client.verified(work, &input).await.unwrap();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
         assert_eq!(
-            ContentRef::for_bytes(&retained),
+            crate::model::work::work_content(ContentRef::for_bytes(&retained)),
             client
                 .state()
                 .job_by_id(work)
@@ -887,13 +894,12 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
                 .await
                 .unwrap();
-            let authorization = PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap();
+            let authorization = WorkAuthorization::decode_exact(&proposal.authorization).unwrap();
             fixture::seed_content(
                 &mut service.endpoint().await.unwrap().close.store,
                 authorization,
@@ -1001,7 +1007,6 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
@@ -1009,7 +1014,7 @@ mod tests {
                 .unwrap();
             fixture::seed_content(
                 &mut service.endpoint().await.unwrap().close.store,
-                PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
@@ -1045,7 +1050,10 @@ mod tests {
                 .transcript()
                 .is_empty()
         );
-        assert_eq!(ContentRef::for_bytes(&snapshot), expected);
+        assert_eq!(
+            crate::model::work::work_content(ContentRef::for_bytes(&snapshot)),
+            expected
+        );
         let current = provider.state().job_by_id(jobs[1]).unwrap();
         let pool = provider.close.store.content_store().ram_pool();
         assert_eq!(
@@ -1097,7 +1105,6 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
@@ -1105,7 +1112,7 @@ mod tests {
                 .unwrap();
             fixture::seed_content(
                 &mut service.endpoint().await.unwrap().close.store,
-                PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
@@ -1201,7 +1208,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(1),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
@@ -1210,7 +1216,7 @@ mod tests {
         let service = WorkService::new(provider);
         fixture::seed_content(
             &mut service.endpoint().await.unwrap().close.store,
-            PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+            WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
             fixture::bundle(1).canonical_bytes().unwrap().into(),
         )
         .await;
@@ -1341,7 +1347,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
                 None,

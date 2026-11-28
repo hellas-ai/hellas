@@ -5,8 +5,8 @@ use hellas_channel::test_support::test_responses_contract;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, JobDeadlines, PaidChannel, PaidChannelPolicyV1, PaidJobAuthorizationV2,
-        PaidJobResultV1, PaidWorkError, PrivateRecord, ResultOutcome, check_result, next_payment,
+        CreditLedger, PaidChannel, PaidChannelPolicyV1, PaidWorkError, PrivateRecord,
+        WorkAuthorization, WorkResult, WorkResultOutcome, check_result, next_payment,
         result_digest, work_id,
     },
 };
@@ -164,12 +164,8 @@ fn route() -> FetchRoutePolicy {
     FetchRoutePolicy::sealed_route(SERVICE, METHOD).expect("a legal route")
 }
 
-fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 1_000,
-        terminal: 1_050,
-        payment: 1_100,
-    }
+fn anchor() -> hellas_kernel::WorkAnchor {
+    hellas_channel::test_support::channel::anchor_at(1_000)
 }
 
 fn signed_input(
@@ -239,13 +235,8 @@ fn terminal_payload() -> Vec<u8> {
     .expect("a legal terminal payload")
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 250,
-        dispatch_margin_blocks: 20,
-        delivery_margin_blocks: 10,
-        oracle_grace_blocks: 30,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 250 }
 }
 
 fn fetch_policy() -> InvocationPolicy {
@@ -288,18 +279,27 @@ fn propose(
     channel: &PaidChannel,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
-) -> PaidJobAuthorizationV2 {
-    job::propose(
+) -> WorkAuthorization {
+    let mut authorization = job::propose(
         channel,
-        policy,
+        &fetch_policy(),
         &payment_policy(),
-        input,
+        &bundle(),
         PROPOSAL_NONCE,
-        deadlines(),
+        anchor(),
     )
-    .unwrap()
+    .unwrap();
+    authorization.work_policy_digest =
+        job::policy_digest(channel.network(), channel.id(), policy).unwrap();
+    authorization.input_content = hellas_channel::model::work::work_content(
+        hellas_rpc::ContentRef::for_bytes(&input.canonical_bytes().unwrap()),
+    );
+    authorization.prepared_input_digest = job::prepared_input_digest(channel, input).unwrap();
+    authorization.request_commitment = input.request.commitment().unwrap().digest();
+    authorization.environment_commitment = input.request.execution_environment.digest();
+    authorization
 }
-fn authorization() -> PaidJobAuthorizationV2 {
+fn authorization() -> WorkAuthorization {
     propose(&channel(), &fetch_policy(), &bundle())
 }
 fn output() -> InvocationOutput {
@@ -317,7 +317,7 @@ fn output_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
 fn result(
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
+) -> Result<WorkResult, PaidWorkError> {
     job::paid_terminal_result(
         &channel(),
         &propose(&channel(), &fetch_policy(), input),
@@ -353,24 +353,29 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("work", work_id(&channel(), &a).to_string()),
         ("terminal", hex(r.terminal_transcript_commitment.as_bytes())),
         ("output", r.canonical_output_digest.to_string()),
-        ("transcript", r.transcript_content.id().to_string()),
+        (
+            "transcript",
+            hellas_channel::model::work::rpc_content(r.transcript_content)
+                .id()
+                .to_string(),
+        ),
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
         "807d13de63078a2312e82a490fa4d880282fef8aa27023a0b8e829ffdff0549f",
         "7d3c462e1b7a3408949e8ca2a9d0a8436dea7e18bcdf20c68872a4cf172d5781",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "26d99fa024e25cd9201f6c521974747a77fba2a97406ed4f63a1e6021ab48362",
+        "90f9c3be0f727a98be4ef0a2a42f54bb0ddc21e84c14e9c08f46ca27b5c298a4",
         "bccf5d4dd97b81660d9c0296f4039922ae875fa067a21b0e6940b5fccc679297",
         "413bc901a9367bc949f5d53dfbe151e10aa0d9b7da9d748436496b576bc4c368",
         "6e223dd82ad6548d1fa38373aaec2b6dc9baf3e856b1910f17e8c776ddcec1f0",
-        "71321a9f2019d1dd13f529f9fe80209a8d1697f95af1ba0fbe2141143134f82f",
+        "6fc3a30b3043bdb527ee5710835a524aa35ea881392923e46925d04e6c990232",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(PaidJobResultV1::decode(&r.encode()).unwrap(), r);
+    assert_eq!(WorkResult::decode(&r.encode()).unwrap(), r);
     assert_eq!(
         check_result(&channel(), r.work_id, &r).unwrap(),
         result_digest(&channel(), &r)
@@ -690,7 +695,7 @@ fn failed_terminals_are_authenticated_but_never_payable() {
     };
     let transcript = failed.sign(&input.request, &producer_key(), 1024).unwrap();
     let r = result(&input, &transcript).unwrap();
-    assert_eq!(r.outcome, ResultOutcome::Failed);
+    assert_eq!(r.outcome, WorkResultOutcome::Failed);
     assert!(next_payment(&channel(), &authorization(), &r, 0, capacity()).is_err());
 }
 
@@ -708,7 +713,14 @@ fn the_real_input_constructor_passes_the_whole_pipeline() {
     .unwrap();
     let input = prepare(&events, &fetch_policy());
     let a = propose(&channel(), &fetch_policy(), &input);
-    job::check_authorization(&channel(), &a, &fetch_policy(), &payment_policy(), 900).unwrap();
+    job::check_authorization(
+        &channel(),
+        &a,
+        &fetch_policy(),
+        &payment_policy(),
+        anchor().height.get(),
+    )
+    .unwrap();
     job::check_paid_input(&channel(), &a, &fetch_policy(), &input).unwrap();
     assert_eq!(
         result(&input, &output_transcript(&input)).unwrap().work_id,

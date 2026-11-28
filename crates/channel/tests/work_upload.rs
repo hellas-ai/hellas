@@ -4,7 +4,7 @@ use hellas_auth::Digest;
 use hellas_channel::{
     model::{
         setup::ReadyChannel,
-        work::{PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id},
+        work::{PrivateRecord as _, WorkAuthorization, signing_hash, work_id},
     },
     test_support::{channel::*, drive_upload, upload_frames},
     work::{
@@ -53,7 +53,6 @@ async fn proposal(
         .propose(
             &JobProposal {
                 prepared_input: input,
-                deadlines: deadlines(),
             },
             source,
             None,
@@ -171,7 +170,7 @@ async fn foreign_first_object_and_opening_replayed_under_another_job_stage_nothi
             });
         } else {
             let mut other = request.clone();
-            let mut authorization = PaidJobAuthorizationV2::decode(&other.authorization).unwrap();
+            let mut authorization = WorkAuthorization::decode(&other.authorization).unwrap();
             authorization.proposal_nonce += 1;
             other.authorization = authorization.encode();
             other.client_signature = client()
@@ -273,7 +272,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
     let (_, frames) = input_uploads(ready.channel(), &request, &bytes);
     let connection = Cancellation::new();
     upload(&service, frames.clone(), &connection).await.unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let job = JobId {
         channel: ready.channel().id(),
         id: work_id(ready.channel(), &authorization),
@@ -525,7 +524,6 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
         .propose(
             &JobProposal {
                 prepared_input: input,
-                deadlines: deadlines(),
             },
             &source,
             None,
@@ -673,7 +671,7 @@ async fn unseen_program_requires_complete_verified_source_and_asset_closure() {
         shutdown(service, node).await;
         let (service, _node) = self::service(&provider_root, &ready).await;
         if matches!(fault, "complete" | "jobs-pin") {
-            let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+            let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
             let work = work_id(ready.channel(), &authorization);
             let RunAdmission::Invoke(input) = service.begin_run(work, &ready).await.unwrap() else {
                 panic!("accepted closure dispatches after restart")
@@ -752,13 +750,24 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
     )
     .await
     .unwrap();
-    let expired = authorization.acceptance_deadline + 1;
+    let expired = ready
+        .channel()
+        .deadlines(&authorization)
+        .unwrap()
+        .acceptance
+        .get()
+        + 1;
     journal
         .append(
             &ChannelRecord::JobTerminated {
                 work_id: work,
                 outcome: TerminalOutcome::Expired {
-                    deadline: authorization.acceptance_deadline,
+                    deadline: ready
+                        .channel()
+                        .deadlines(&authorization)
+                        .unwrap()
+                        .acceptance
+                        .get(),
                     height: expired,
                     payload: payload_at(expired),
                 },
@@ -835,7 +844,7 @@ async fn a_valid_second_proposal_cannot_replace_the_first_completed_unaccepted_s
     let (_, second, second_body) =
         proposal(&root.path().join("client-b"), &ready, bundle(2), &source).await;
     let mut second = second;
-    let mut authorization = PaidJobAuthorizationV2::decode(&second.authorization).unwrap();
+    let mut authorization = WorkAuthorization::decode(&second.authorization).unwrap();
     authorization.proposal_nonce += 1;
     second.authorization = authorization.encode();
     second.client_signature = client()
@@ -866,7 +875,7 @@ async fn a_valid_second_proposal_cannot_replace_the_first_completed_unaccepted_s
         service
             .with_state(
                 |state| state.job_by_id(work).unwrap().authorization().input_content
-                    == ContentRef::for_bytes(&bytes)
+                    == hellas_channel::model::work::work_content(ContentRef::for_bytes(&bytes))
                     && state.jobs().len() == 1
             )
             .await

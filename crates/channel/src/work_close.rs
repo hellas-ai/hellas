@@ -528,7 +528,7 @@ pub async fn observe<V: SigVerifier>(
             "monitoring gap exceeded the response window",
         );
     }
-    for (work_id, outcome) in expiry_at(store.state(), height, payload) {
+    for (work_id, outcome) in expiry_at(store.state(), height, payload)? {
         store
             .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
             .await?;
@@ -585,11 +585,17 @@ pub(crate) async fn end_open_jobs<V: SigVerifier>(
     payload: [u8; 32],
     verifier: &V,
 ) -> Result<(), WorkStoreError> {
-    let open: Vec<_> = store
+    let channel = store.state().channel();
+    let open = store
         .state()
         .jobs()
-        .map(|job| (job.work_id(), job.authorization().payment_deadline))
-        .collect();
+        .map(|job| {
+            channel
+                .deadlines(job.authorization())
+                .map(|d| (job.work_id(), d.payment.get()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ChannelStateError::from)?;
     for (work_id, deadline) in open {
         store
             .commit(
@@ -643,76 +649,77 @@ pub(crate) fn expiry_at(
     state: &crate::work_store::Channel,
     height: u64,
     payload: [u8; 32],
-) -> Vec<(hellas_auth::Digest, TerminalOutcome)> {
-    state
-        .jobs()
-        .filter_map(|job| {
-            let authorization = job.authorization();
-            let deadline = match state.role() {
-                Role::Provider => {
-                    if height > authorization.payment_deadline {
-                        authorization.payment_deadline
-                    } else if height > authorization.terminal_deadline && job.result().is_none() {
-                        authorization.terminal_deadline
-                    } else if height > authorization.acceptance_deadline
-                        && job.phase() == JobPhase::HalfSigned
-                    {
-                        authorization.acceptance_deadline
-                    } else {
-                        return None;
-                    }
+) -> Result<Vec<(hellas_auth::Digest, TerminalOutcome)>, WorkStoreError> {
+    let mut expired = Vec::new();
+    for job in state.jobs() {
+        let deadlines = state
+            .channel()
+            .deadlines(job.authorization())
+            .map_err(ChannelStateError::from)?;
+        let deadline = match state.role() {
+            Role::Provider => {
+                if height > deadlines.payment.get() {
+                    deadlines.payment.get()
+                } else if height > deadlines.terminal.get() && job.result().is_none() {
+                    deadlines.terminal.get()
+                } else if height > deadlines.acceptance.get() && job.phase() == JobPhase::HalfSigned
+                {
+                    deadlines.acceptance.get()
+                } else {
+                    continue;
                 }
-                Role::Client => {
-                    // A half-signed proposal whose exact bytes are gone can
-                    // never be co-signed now: the client cannot even ask.
-                    // One whose bytes survive keeps the acceptance window
-                    // open, because the provider may have co-signed before
-                    // the deadline and the client may still recover that
-                    // signature; ending it would discard a signed
-                    // obligation. Past the terminal deadline no result can
-                    // be paid for by either party, so every unfinished
-                    // phase is over then.
-                    if height > authorization.terminal_deadline
-                        && job.result().is_none()
-                        && matches!(
-                            job.phase(),
-                            JobPhase::HalfSigned
-                                | JobPhase::Accepted
-                                | JobPhase::Running
-                                | JobPhase::Streaming
-                        )
-                    {
-                        authorization.terminal_deadline
-                    } else if height > authorization.acceptance_deadline
-                        && job.phase() == JobPhase::HalfSigned
-                        && job.prepared_input().is_empty()
-                        && !state.retained_roots().contains_key(&job.work_id())
-                    {
-                        authorization.acceptance_deadline
-                    } else if height > authorization.payment_deadline
-                        && job.result().is_some()
-                        && state.payment(job.work_id()).is_none()
-                    {
-                        // The signed window to pay for this result has
-                        // closed. A certified terminal is already off the
-                        // open-job set, so an issued payment is preserved
-                        // untouched rather than re-expired here.
-                        authorization.payment_deadline
-                    } else {
-                        return None;
-                    }
+            }
+            Role::Client => {
+                // A half-signed proposal whose exact bytes are gone can
+                // never be co-signed now: the client cannot even ask.
+                // One whose bytes survive keeps the acceptance window
+                // open, because the provider may have co-signed before
+                // the deadline and the client may still recover that
+                // signature; ending it would discard a signed
+                // obligation. Past the terminal deadline no result can
+                // be paid for by either party, so every unfinished
+                // phase is over then.
+                if height > deadlines.terminal.get()
+                    && job.result().is_none()
+                    && matches!(
+                        job.phase(),
+                        JobPhase::HalfSigned
+                            | JobPhase::Accepted
+                            | JobPhase::Running
+                            | JobPhase::Streaming
+                    )
+                {
+                    deadlines.terminal.get()
+                } else if height > deadlines.acceptance.get()
+                    && job.phase() == JobPhase::HalfSigned
+                    && job.prepared_input().is_empty()
+                    && !state.retained_roots().contains_key(&job.work_id())
+                {
+                    deadlines.acceptance.get()
+                } else if height > deadlines.payment.get()
+                    && job.result().is_some()
+                    && state.payment(job.work_id()).is_none()
+                {
+                    // The signed window to pay for this result has
+                    // closed. A certified terminal is already off the
+                    // open-job set, so an issued payment is preserved
+                    // untouched rather than re-expired here.
+                    deadlines.payment.get()
+                } else {
+                    continue;
                 }
-            };
-            Some((
-                job.work_id(),
-                TerminalOutcome::Expired {
-                    deadline,
-                    height,
-                    payload,
-                },
-            ))
-        })
-        .collect()
+            }
+        };
+        expired.push((
+            job.work_id(),
+            TerminalOutcome::Expired {
+                deadline,
+                height,
+                payload,
+            },
+        ));
+    }
+    Ok(expired)
 }
 
 /// Applies one certified read, then serves the close duty it shows.

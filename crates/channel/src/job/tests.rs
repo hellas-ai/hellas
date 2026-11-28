@@ -6,7 +6,7 @@ use hellas_auth::authority::{GrantId, ResourceId, Revision, UnixMillis};
 use hellas_rpc::JsonBytes;
 use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
-fn grant(a: &PaidJobAuthorizationV2) -> GrantJobAuthorizationV1 {
+fn grant(a: &WorkAuthorization) -> GrantJobAuthorizationV1 {
     GrantJobAuthorizationV1 {
         channel_id: ChannelId(a.channel_id),
         generation: 0,
@@ -16,12 +16,12 @@ fn grant(a: &PaidJobAuthorizationV2) -> GrantJobAuthorizationV1 {
         resource_revision: Revision(1),
         pricing_revision: Revision(1),
         work_policy_digest: a.work_policy_digest,
-        input_content: a.input_content,
+        input_content: rpc_content(a.input_content),
         prepared_input_digest: a.prepared_input_digest,
         proposal_nonce: a.proposal_nonce,
         acceptance_deadline_ms: UnixMillis(100),
-        request_commitment: a.request_commitment,
-        environment_commitment: a.environment_commitment,
+        request_commitment: RequestCommitment::from_digest(a.request_commitment),
+        environment_commitment: ContentId::from_bytes(a.environment_commitment.into_bytes()),
         terminal_deadline_ms: UnixMillis(200),
         delivery_deadline_ms: UnixMillis(300),
     }
@@ -38,7 +38,7 @@ fn every_invocation_binding_is_checked_for_both_funding_forms() {
         &fixture::payment_policy(),
         &paid_input,
         1,
-        fixture::deadlines(),
+        fixture::anchor_at(fixture::CURSOR),
     )
     .unwrap();
     let mut granted_input = paid_input.clone();
@@ -50,7 +50,7 @@ fn every_invocation_binding_is_checked_for_both_funding_forms() {
             &fixture::payment_policy(),
             &granted_input,
             1,
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap(),
     );
@@ -152,15 +152,20 @@ fn fresh_authorizations_cannot_admit_another_provider_or_owner_policy() {
             other.limits.max_output_bytes += 1;
             input.application_policy = JsonBytes(other.canonical_bytes().unwrap());
         }
-        let authorization = propose(
+        let mut authorization = propose(
             ready.channel(),
             &policy,
             &fixture::payment_policy(),
-            &input,
+            &fixture::bundle(1),
             1,
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
+        authorization.input_content =
+            work_content(ContentRef::for_bytes(&input.canonical_bytes().unwrap()));
+        authorization.prepared_input_digest =
+            prepared_input_digest(ready.channel(), &input).unwrap();
+        authorization.request_commitment = input.request.commitment().unwrap().digest();
         assert!(check_paid_input(ready.channel(), &authorization, &policy, &input).is_err());
     }
 }
@@ -176,7 +181,7 @@ fn grants_override_compute_retention_and_paid_compute_cannot_bypass_it() {
         &fixture::payment_policy(),
         &input,
         1,
-        fixture::deadlines(),
+        fixture::anchor_at(fixture::CURSOR),
     )
     .unwrap();
     assert!(check_paid_input(ready.channel(), &authorization, &policy, &input).is_err());
@@ -196,7 +201,7 @@ fn grants_override_compute_retention_and_paid_compute_cannot_bypass_it() {
         &fixture::payment_policy(),
         &input,
         1,
-        fixture::deadlines(),
+        fixture::anchor_at(fixture::CURSOR),
     )
     .unwrap();
     assert!(
@@ -220,7 +225,7 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
         &fixture::payment_policy(),
         &input,
         1,
-        fixture::deadlines(),
+        fixture::anchor_at(fixture::CURSOR),
     )
     .unwrap();
     let events = InvocationOutput {
@@ -232,8 +237,8 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
     .unwrap();
     let result =
         paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events).unwrap();
-    assert_eq!(result.outcome, ResultOutcome::Failed);
-    assert_eq!(PaidJobResultV1::decode(&result.encode()).unwrap(), result);
+    assert_eq!(result.outcome, WorkResultOutcome::Failed);
+    assert_eq!(WorkResult::decode(&result.encode()).unwrap(), result);
     assert!(
         next_payment(
             ready.channel(),
@@ -246,7 +251,7 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
     );
     let mut unknown = result.encode();
     unknown[2 + 3 * 32] = 2;
-    assert!(PaidJobResultV1::decode(&unknown).is_err());
+    assert!(WorkResult::decode(&unknown).is_err());
 }
 #[test]
 fn verification_accepts_signed_declared_shapes_without_reexecuting_the_program() {
@@ -259,25 +264,14 @@ fn verification_accepts_signed_declared_shapes_without_reexecuting_the_program()
         &fixture::payment_policy(),
         &input,
         1,
-        fixture::deadlines(),
+        fixture::anchor_at(fixture::CURSOR),
     )
     .unwrap();
     let events = fixture::transcript_for(&input.request, &[999, 42]);
     let result =
         paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events).unwrap();
-    assert_eq!(result.outcome, ResultOutcome::Finished);
-    assert!(
-        check_result(
-            &ready.channel().into(),
-            work_id(ready.channel(), &authorization),
-            &(&authorization).into(),
-            &policy,
-            &input,
-            &events,
-            &result
-        )
-        .is_ok()
-    );
+    assert_eq!(result.outcome, WorkResultOutcome::Finished);
+    assert!(!result.violates(&authorization));
 }
 
 #[test]
@@ -299,7 +293,7 @@ fn every_prepared_invocation_and_policy_field_is_bound_for_paid_and_grant_inputs
             &fixture::payment_policy(),
             &input,
             1,
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
         let binding = if granted {

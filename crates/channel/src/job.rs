@@ -1,12 +1,12 @@
 //! Invocation binding shared by paid and granted jobs.
 use crate::model::grant::GrantJobAuthorizationV1;
 use crate::model::work::{
-    EncodedNetwork, JobDeadlines, JobPaymentPolicyV2, PaidChannel, PaidJobAuthorizationV2,
-    PaidJobResultV1, PaidWorkError, ResultOutcome, check_authorization_core,
-    job_payment_policy_digest, work_id, xfh,
+    EncodedNetwork, JobPaymentPolicy, PaidChannel, PaidJobResultV1, PaidWorkError, ResultOutcome,
+    WorkAnchor, WorkAuthorization, WorkResult, WorkResultOutcome, check_authorization_core,
+    job_payment_policy_digest, rpc_content, work_content, work_id, xfh,
 };
 use hellas_auth::{Digest, PublicKey};
-use hellas_kernel::{Key, NetworkId};
+use hellas_kernel::{Key, NetworkId, WorkRetention};
 use hellas_rpc::protocol::invocation::{AdmissionFacts, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{
     ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, RequestCommitment, Retention,
@@ -43,15 +43,15 @@ pub struct JobInputBinding {
     pub environment_commitment: ContentId,
     pub retention: Retention,
 }
-impl From<&PaidJobAuthorizationV2> for JobInputBinding {
-    fn from(a: &PaidJobAuthorizationV2) -> Self {
+impl From<&WorkAuthorization> for JobInputBinding {
+    fn from(a: &WorkAuthorization) -> Self {
         Self {
             work_policy_digest: a.work_policy_digest,
-            input_content: a.input_content,
+            input_content: rpc_content(a.input_content),
             prepared_input_digest: a.prepared_input_digest,
-            request_commitment: a.request_commitment,
-            environment_commitment: a.environment_commitment,
-            retention: a.retention,
+            request_commitment: RequestCommitment::from_digest(a.request_commitment),
+            environment_commitment: ContentId::from_bytes(a.environment_commitment.into_bytes()),
+            retention: Retention::from(a.retention.should_retain()),
         }
     }
 }
@@ -109,37 +109,43 @@ pub fn prepared_input_digest(
 pub fn propose(
     channel: &PaidChannel,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicyV2,
+    payment: &JobPaymentPolicy,
     input: &PreparedInvocation,
     proposal_nonce: u64,
-    deadlines: JobDeadlines,
-) -> Result<PaidJobAuthorizationV2, PaidWorkError> {
-    Ok(PaidJobAuthorizationV2 {
+    anchor: WorkAnchor,
+) -> Result<WorkAuthorization, PaidWorkError> {
+    let facts = policy.admit(
+        input,
+        &PublicKey::Secp256k1(channel.client_key().to_bytes()),
+    )?;
+    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
+    Ok(WorkAuthorization {
         channel_id: channel.id(),
         work_policy_digest: policy_digest(channel.network(), channel.id(), policy)?,
         payment_policy_digest: job_payment_policy_digest(channel.network(), channel.id(), payment),
-        input_content: ContentRef::for_bytes(&input.canonical_bytes()?),
+        input_content: work_content(ContentRef::for_bytes(&input.canonical_bytes()?)),
         prepared_input_digest: prepared_input_digest(channel, input)?,
         proposal_nonce,
-        acceptance_deadline: deadlines.acceptance,
-        request_commitment: input.request.commitment()?,
-        environment_commitment: input.request.execution_environment,
+        anchor,
+        request_commitment: input.request.commitment()?.digest(),
+        environment_commitment: input.request.execution_environment.digest(),
+        route_commitment,
+        contract_commitment,
+        max_transcript_bytes: facts.max_spool_bytes,
         price: payment.fixed_price,
-        terminal_deadline: deadlines.terminal,
-        payment_deadline: deadlines.payment,
-        retention: if input.request.retain {
-            Retention::Retain
+        retention: if facts.retention.should_retain() {
+            WorkRetention::Retain
         } else {
-            Retention::Ephemeral
+            WorkRetention::Ephemeral
         },
     })
 }
 
 pub fn check_authorization(
     channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
+    a: &WorkAuthorization,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicyV2,
+    payment: &JobPaymentPolicy,
     height: u64,
 ) -> Result<Digest, PaidWorkError> {
     check_authorization_core(
@@ -206,22 +212,71 @@ pub fn check_input(
 /// Paid acceptance checks app retention again even when uploads were already held.
 pub fn check_paid_input(
     channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
+    a: &WorkAuthorization,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
 ) -> Result<AdmissionFacts, PaidWorkError> {
     let facts = check_input(&channel.into(), &a.into(), policy, input)?;
-    if a.retention != facts.retention {
-        return Err(PaidWorkError::Mismatch {
-            field: "paid content retention",
-        });
+    let (route, contract) = execution_commitments(input, facts)?;
+    for (field, matches) in [
+        (
+            "paid content retention",
+            a.retention.should_retain() == facts.retention.should_retain(),
+        ),
+        ("route commitment", a.route_commitment == route),
+        ("contract commitment", a.contract_commitment == contract),
+        (
+            "encoded transcript ceiling",
+            a.max_transcript_bytes == facts.max_spool_bytes,
+        ),
+    ] {
+        if !matches {
+            return Err(PaidWorkError::Mismatch { field });
+        }
     }
     Ok(facts)
 }
 
+fn execution_commitments(
+    input: &PreparedInvocation,
+    facts: AdmissionFacts,
+) -> Result<(Digest, Digest), PaidWorkError> {
+    let application = input.manifest().application();
+    let contract = hellas_auth::hash_tuple(
+        "hellas.work.execution-contract.v1",
+        &[
+            application.evaluator().as_bytes(),
+            application.adaptor().as_bytes(),
+            input.request.execution_environment.as_bytes(),
+        ],
+    );
+    let route = match facts.capacity_domain {
+        hellas_rpc::protocol::invocation::CapacityDomain::Gpu => hellas_auth::hash_tuple(
+            "hellas.work.compute-route.v1",
+            &[input.request.execution_environment.as_bytes()],
+        ),
+        hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
+            let [artifact] = input.input.artifacts.as_slice() else {
+                return Err(PaidWorkError::Mismatch {
+                    field: "fetch route",
+                });
+            };
+            let events: Vec<hellas_rpc::InputEventEnvelope> =
+                hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())?;
+            let request = hellas_rpc::fetch::verify_input_events(&events)
+                .map_err(|error| PaidWorkError::Transcript(error.to_string()))?;
+            hellas_auth::hash_tuple(
+                "hellas.work.fetch-route.v1",
+                &[request.service.as_bytes(), request.method.as_bytes()],
+            )
+        }
+    };
+    Ok((route, contract))
+}
+
 pub(crate) fn job_facts(
     channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     input: &PreparedInvocation,
 ) -> Result<(InvocationPolicy, AdmissionFacts), PaidWorkError> {
     let policy = InvocationPolicy::from_canonical_bytes(input.application_policy.as_bytes())?;
@@ -263,20 +318,38 @@ pub fn terminal_result(
 
 pub fn paid_terminal_result(
     channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
+    a: &WorkAuthorization,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
-    check_paid_input(channel, a, policy, input)?;
-    terminal_result(
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_paid_input(channel, a, policy, input)?;
+    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
+    let result = terminal_result(
         &channel.into(),
         work_id(channel, a),
         &a.into(),
         policy,
         input,
         events,
-    )
+    )?;
+    let terminal = events
+        .last()
+        .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
+    Ok(WorkResult {
+        work_id: result.work_id,
+        terminal_transcript_commitment: result.terminal_transcript_commitment.digest(),
+        canonical_output_digest: result.canonical_output_digest,
+        outcome: match result.outcome {
+            ResultOutcome::Finished => WorkResultOutcome::Finished,
+            ResultOutcome::Failed => WorkResultOutcome::Failed,
+        },
+        transcript_content: work_content(result.transcript_content),
+        request_commitment: terminal.event().body().input().digest(),
+        environment_commitment: input.request.execution_environment.digest(),
+        route_commitment,
+        contract_commitment,
+    })
 }
 
 pub fn check_result(

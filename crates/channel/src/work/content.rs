@@ -19,7 +19,7 @@ use crate::content::upload_status as status;
 // releasing that writer on Pending. Scope's effect binding is still called only by Core.
 struct ContentWrite {
     endpoint: Arc<crate::endpoint_lock::EndpointLock<ProviderEndpoint>>,
-    authorization: PaidJobAuthorizationV2,
+    authorization: WorkAuthorization,
     connection: admission::Cancellation,
     denied: bool,
     work: Digest,
@@ -38,7 +38,7 @@ impl ContentWrite {
     fn new(
         host: &WorkService,
         scope: &Scope,
-        authorization: PaidJobAuthorizationV2,
+        authorization: WorkAuthorization,
         connection: admission::Cancellation,
     ) -> Self {
         let ScopeKind::Work {
@@ -116,11 +116,11 @@ impl ClientEndpoint {
     pub(super) async fn retain_proposal(
         &mut self,
         work: Digest,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         prepared: &PreparedInvocation,
         source: &(LocalStore, Scope),
     ) -> Result<(), ProposeError> {
-        if authorization.retention != hellas_rpc::Retention::Retain {
+        if !authorization.retention.should_retain() {
             return Ok(());
         }
         let (policy, facts) =
@@ -131,12 +131,16 @@ impl ClientEndpoint {
         } else {
             crate::content::root(&source.0, &source.1, manifest.root()).await?
         };
-        let closure =
-            crate::job::content_closure(&policy, manifest, &root, authorization.input_content)?;
-        let mut share = vec![authorization.input_content];
+        let closure = crate::job::content_closure(
+            &policy,
+            manifest,
+            &root,
+            crate::model::work::rpc_content(authorization.input_content),
+        )?;
+        let mut share = vec![crate::model::work::rpc_content(authorization.input_content)];
         let mut readers = Vec::new();
         for reference in closure {
-            if reference == authorization.input_content {
+            if reference == crate::model::work::rpc_content(authorization.input_content) {
                 continue;
             }
             if let Some(reader) = source.0.open_verified(&source.1, reference, None).await? {
@@ -148,7 +152,7 @@ impl ClientEndpoint {
             .store
             .open_content(
                 work,
-                authorization.retention,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
                 share,
                 policy.limits.max_upload_bytes,
             )
@@ -190,7 +194,7 @@ where
         .context()
         .open_exporter
         .ok_or(ProposeError::Malformed("upload connection exporter"))?;
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization)?;
+    let authorization = <WorkAuthorization as PrivateRecord>::decode(&request.authorization)?;
     let (work, prepared, pool, retained) = {
         let mut client = endpoint.client().await?;
         let work = work_id(client.state().channel(), &authorization);
@@ -226,7 +230,7 @@ where
         &policy,
         manifest,
         root.as_deref().unwrap_or_default(),
-        authorization.input_content,
+        crate::model::work::rpc_content(authorization.input_content),
     )?;
     let mut opening = pb::WorkOpening {
         signed_opening: request.encode_to_vec(),
@@ -270,7 +274,7 @@ where
     let first = root
         .as_ref()
         .map(|bytes| ContentRef::for_bytes(bytes))
-        .unwrap_or(authorization.input_content);
+        .unwrap_or(crate::model::work::rpc_content(authorization.input_content));
     let prepared_bytes: bytes::Bytes = prepared
         .canonical_bytes()
         .map_err(PaidWorkError::from)?
@@ -279,7 +283,7 @@ where
         for reference in std::iter::once(first)
             .chain(closure.into_iter().filter(|reference| *reference != first))
         {
-            let reader = if reference == authorization.input_content {
+            let reader = if reference == crate::model::work::rpc_content(authorization.input_content) {
                 Some(VerifiedReader::Memory(std::io::Cursor::new(
                     prepared_bytes.clone(),
                 )))
@@ -319,7 +323,7 @@ where
 }
 
 impl ProviderEndpoint {
-    fn check_content_authority(&self, authorization: &PaidJobAuthorizationV2) -> Result<(), Error> {
+    fn check_content_authority(&self, authorization: &WorkAuthorization) -> Result<(), Error> {
         self.check_upload_authority(authorization)?;
         if let Some(observation) = &self.observation {
             observation.check().map_err(|_| Error::Denied)?;
@@ -330,7 +334,7 @@ impl ProviderEndpoint {
     // Staging signed input grants no execution or result access. Its only wire
     // responses are upload acknowledgements, so certified freshness is required
     // at acceptance/execution, not for this bounded, connection-owned reservation.
-    fn check_upload_authority(&self, authorization: &PaidJobAuthorizationV2) -> Result<(), Error> {
+    fn check_upload_authority(&self, authorization: &WorkAuthorization) -> Result<(), Error> {
         self.close
             .store
             .check_authority()
@@ -351,7 +355,14 @@ impl ProviderEndpoint {
         {
             if job.authorization() != authorization
                 || job.result().is_some()
-                || self.state().cursor().0 > authorization.terminal_deadline
+                || self.state().cursor().0
+                    > self
+                        .state()
+                        .channel()
+                        .deadlines(authorization)
+                        .map_err(|_| Error::Denied)?
+                        .terminal
+                        .get()
             {
                 return Err(Error::Denied);
             }
@@ -403,17 +414,13 @@ impl WorkService {
             .and_then(|content| content.2)
             .is_some_and(|(_, active)| !active))
     }
-    pub(super) fn content_scope(
-        &self,
-        scope: Scope,
-        authorization: PaidJobAuthorizationV2,
-    ) -> Scope {
+    pub(super) fn content_scope(&self, scope: Scope, authorization: WorkAuthorization) -> Scope {
         self.bound_content_scope(scope, authorization, None)
     }
     fn bound_content_scope(
         &self,
         scope: Scope,
-        authorization: PaidJobAuthorizationV2,
+        authorization: WorkAuthorization,
         connection: Option<admission::Cancellation>,
     ) -> Scope {
         let (channel, work, reservation) = match &scope.kind {
@@ -516,32 +523,67 @@ impl WorkService {
         context: TransportContext,
         connection: admission::Cancellation,
     ) -> Result<ResponseStream<pb::UploadResponse>, WireStatus> {
+        self.upload_opened_with_anchor(upload, context, connection, |_| core::future::ready(false))
+            .await
+    }
+
+    /// Authenticates an ahead anchor before waiting for the local observer.
+    pub async fn upload_opened_with_anchor<F, Fut>(
+        &self,
+        upload: crate::content::WorkUpload,
+        context: TransportContext,
+        connection: admission::Cancellation,
+        verify_anchor: F,
+    ) -> Result<ResponseStream<pb::UploadResponse>, WireStatus>
+    where
+        F: FnOnce(WorkAnchor) -> Fut,
+        Fut: Future<Output = bool>,
+    {
         let (opening, request, exporter, requests) = upload.into_parts();
         let mut endpoint = self
             .endpoint
             .lock_owned()
             .await
             .map_err(|_| status(Error::Denied))?;
+        let (authorization, _, work) = endpoint
+            .authenticate_proposal(&request)
+            .map_err(|error| status(error.reason))?;
+        let signature =
+            signature(&opening.binding_signature).ok_or_else(|| status(Error::Denied))?;
+        if !Secp256k1Verifier::new().verify_sig(
+            signature,
+            endpoint.state().channel().client_key(),
+            signing_hash(crate::job::opening_digest(&opening, &exporter)),
+        ) {
+            return Err(status(Error::Denied));
+        }
+        let anchor = authorization.anchor;
+        if anchor.height.get() > endpoint.state().cursor().0 {
+            drop(endpoint);
+            tokio::select! {
+                biased;
+                () = connection.cancelled() => return Err(status(Error::Denied)),
+                result = async {
+                    if !verify_anchor(anchor).await {
+                        return Err(status(Error::Denied));
+                    }
+                    self.wait_for_anchor(anchor).await.map_err(status)
+                } => result?,
+            }
+            endpoint = self
+                .endpoint
+                .lock_owned()
+                .await
+                .map_err(|_| status(Error::Denied))?;
+        }
         let host = self.clone();
         // Admission and map insertion outlive a cancelled RPC together; dropping
         // the detached result then runs cleanup for the actual completed scope.
         let (authorization, manifest, policy, facts, store, scope, fresh, cleanup) =
             tokio::spawn(async move {
-                let (authorization, _, work) = endpoint
-                    .authenticate_proposal(&request)
-                    .map_err(|error| status(error.reason))?;
                 endpoint
                     .check_upload_authority(&authorization)
                     .map_err(status)?;
-                let signature =
-                    signature(&opening.binding_signature).ok_or_else(|| status(Error::Denied))?;
-                if !Secp256k1Verifier::new().verify_sig(
-                    signature,
-                    endpoint.state().channel().client_key(),
-                    signing_hash(crate::job::opening_digest(&opening, &exporter)),
-                ) {
-                    return Err(status(Error::Denied));
-                }
                 let policy = endpoint
                     .ready
                     .as_ref()
@@ -555,10 +597,11 @@ impl WorkService {
                     &request.prepared_input,
                 )
                 .map_err(status)?;
-                if facts.retention != authorization.retention {
+                if facts.retention.should_retain() != authorization.retention.should_retain() {
                     return Err(status(Error::Denied));
                 }
-                let first_object = root.unwrap_or(authorization.input_content);
+                let first_object =
+                    root.unwrap_or(crate::model::work::rpc_content(authorization.input_content));
                 if endpoint
                     .state()
                     .job_by_id(work)
@@ -587,7 +630,7 @@ impl WorkService {
                     .store
                     .open_content(
                         work,
-                        authorization.retention,
+                        hellas_rpc::Retention::from(authorization.retention.should_retain()),
                         vec![first_object],
                         policy.limits.max_upload_bytes,
                     )
@@ -646,12 +689,12 @@ impl WorkService {
             while let Some(reply) = replies.next().await {
                 let reply = reply?;
                 if !widened && reply.complete {
-                    let closure = crate::content::stage_work(&service, &policy, &manifest, authorization.input_content).await?;
+                    let closure = crate::content::stage_work(&service, &policy, &manifest, crate::model::work::rpc_content(authorization.input_content)).await?;
                     let mut endpoint = host.endpoint().await.map_err(status)?;
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
                     if !endpoint.close.store.has_content_scope(id,reservation) {Err(status(Error::Denied))?;}
                     let (_, scope) = endpoint.close.store.widen_content(id, closure, policy.limits.max_upload_bytes).await.map_err(status)?;
-                    if authorization.retention == hellas_rpc::Retention::Retain { endpoint.close.store.reserve_retained(id, facts.max_spool_bytes).await.map_err(status)?; }
+                    if authorization.retention.should_retain() { endpoint.close.store.reserve_retained(id, facts.max_spool_bytes).await.map_err(status)?; }
                     service.replace_scope(host.bound_content_scope(scope, authorization, Some(connection.clone())))?;
                     widened = true;
                 }
@@ -695,7 +738,12 @@ mod carrier_tests {
             .unwrap()
             .close
             .store
-            .open_content(work, authorization.retention, vec![], 0)
+            .open_content(
+                work,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
+                vec![],
+                0,
+            )
             .await
             .unwrap()
             .1;

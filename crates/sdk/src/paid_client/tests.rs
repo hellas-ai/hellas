@@ -205,9 +205,6 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: policy.payment_policy.fixed_price,
-        acceptance_blocks: 300,
-        terminal_blocks: 3000,
-        payment_blocks: 600,
         timeout: Some(Duration::from_secs(30)),
     };
     assert!(matches!(
@@ -516,13 +513,8 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
 }
 
 use hellas_channel::test_support::test_responses_contract;
@@ -531,7 +523,7 @@ use hellas_channel::test_support::test_responses_contract;
 async fn client_checks_live_owner_and_own_payout_before_countersigning() {
     use crate::test_support::{PaidFixture, signer};
     use hellas_auth::test_support::actors::{FRIEND, ROOT};
-    use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
+    use hellas_channel::model::bundle::WorkChannelSetupBundleV3;
     use hellas_kernel::{Auth, Key, Parties, PartyAuth, PartyKeys, Terms, Tx};
 
     let root = tempfile::tempdir().unwrap();
@@ -561,7 +553,7 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             None,
         ),
     ] {
-        let mut bond_terms = fixture.proposal.bond_terms().clone();
+        let mut bond_terms = fixture.proposal.bond_terms().unwrap().clone();
         bond_terms.parties = Parties::new(
             PartyKeys::sole(provider.party_key()),
             PartyKeys::new(
@@ -570,13 +562,13 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
                 delegate,
             ),
         );
-        let funding = fixture.proposal.bond_funding().clone();
+        let funding = fixture.proposal.bond_funding().unwrap().clone();
         let hash = Tx::open_hash(
             fixture.config.network(),
             &funding,
             &Terms::work_stake_bond(bond_terms.clone()),
         );
-        let proposal = WorkChannelSetupBundleV2::propose_bond(
+        let proposal = WorkChannelSetupBundleV3::propose_bond(
             fixture.config.network(),
             funding.clone(),
             bond_terms,
@@ -587,7 +579,7 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
         let store = SetupStore::open(
             &location,
             fixture.config.network(),
-            proposal.bond_edge(),
+            proposal.setup_id(),
             Role::Client,
             &Secp256k1Verifier::new(),
         )
@@ -710,9 +702,6 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: policy.payment_policy.fixed_price,
-        acceptance_blocks: 300,
-        terminal_blocks: 3000,
-        payment_blocks: 600,
         timeout: None,
     };
     let settlement = crate::test_support::signer(1);

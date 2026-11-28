@@ -31,12 +31,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hellas_auth::Digest;
 use hellas_auth::ProducerSigningKey;
 use hellas_chain::{LatestBlock, QueryError, WorkChannelQuery, WorkChannelSnapshot};
-use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
+use hellas_channel::model::bundle::WorkChannelSetupBundleV3;
 use hellas_channel::model::setup::ProviderChannelPolicy;
 use hellas_channel::model::work::{
-    JobDeadlines, PaidChannelPolicyV1, PaidJobAuthorizationV2, PrivateRecord as _,
-    decode_transcript, delivery_request_digest, encode_transcript, next_payment,
-    payment_binding_digest, private_policy_commitment, result_digest, signing_hash, work_id,
+    PaidChannelPolicyV1, PrivateRecord as _, WorkAuthorization, decode_transcript,
+    delivery_request_digest, encode_transcript, next_payment, payment_binding_digest,
+    private_policy_commitment, result_digest, signing_hash, work_id,
 };
 use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
@@ -210,7 +210,7 @@ async fn work_setup_routes_only_the_vouched_dialling_peer() {
         .expect("the client dials the WorkSetup ALPN");
     WorkSetupClientImpl::new(IrohTransport::new(connection))
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await
@@ -319,7 +319,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
     let first = tokio::spawn(async move {
         WorkSetupClientImpl::new(first_transport)
             .exchange_setup(ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: bond_edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             })
             .await
@@ -332,7 +332,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
     let second = tokio::spawn(async move {
         WorkSetupClientImpl::new(second_transport)
             .exchange_setup(ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: bond_edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             })
             .await
@@ -367,7 +367,7 @@ async fn exchange_routed_setup(
     setup: &MountedSetup,
     content: hellas_store::content::DiskStore,
     client_secret: u8,
-    selected_bond: EdgeId,
+    setup_id: hellas_channel::model::bundle::SetupId,
 ) -> ExchangeSetupResponse {
     let local_peer = PeerId::from_bytes(*server.id().as_bytes());
     let directory = Arc::new(PeerDirectory::with_config(
@@ -426,7 +426,7 @@ async fn exchange_routed_setup(
         .expect("the routed setup client dials");
     let response = WorkSetupClientImpl::new(IrohTransport::new(connection.clone()))
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: selected_bond.as_bytes().to_vec(),
+            setup_id: setup_id.as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await
@@ -437,11 +437,11 @@ async fn exchange_routed_setup(
     response
 }
 
-fn advanced_setup_bundle(response: ExchangeSetupResponse) -> WorkChannelSetupBundleV2 {
+fn advanced_setup_bundle(response: ExchangeSetupResponse) -> WorkChannelSetupBundleV3 {
     let Some(exchange_setup_response::Outcome::Advanced(advanced)) = response.outcome else {
         panic!("a configured peer receives its setup proposal")
     };
-    match WorkChannelSetupBundleV2::decode(&advanced.bundle) {
+    match WorkChannelSetupBundleV3::decode(&advanced.bundle) {
         Ok(bundle) => bundle,
         Err(error) => panic!("the routed setup proposal decodes: {error}"),
     }
@@ -515,7 +515,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             first_secret,
-            first.bond_edge(),
+            first.proposed().setup_id(),
         )
         .await,
     );
@@ -526,7 +526,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             second_secret,
-            second.bond_edge(),
+            second.proposed().setup_id(),
         )
         .await,
     );
@@ -537,19 +537,19 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
         "the two peers do not receive one global first mount",
     );
     assert_eq!(
-        first_bundle.bond_terms().parties.taker().signer(),
+        first_bundle.client().signer(),
         first.client().party_key(),
         "the first peer reaches the journal configured for its client",
     );
     assert_eq!(
-        second_bundle.bond_terms().parties.taker().signer(),
+        second_bundle.client().signer(),
         second.client().party_key(),
         "the second peer reaches the journal configured for its client",
     );
 
     assert!(
         setup_mount
-            .service(&TransportContext::default(), first.bond_edge())
+            .service(&TransportContext::default(), first.proposed().setup_id())
             .unwrap()
             .is_none(),
         "an absent identity has no route",
@@ -561,7 +561,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
                     peer: Some(PeerIdentity(first_peer.into_bytes())),
                     ..TransportContext::default()
                 },
-                first.bond_edge()
+                first.proposed().setup_id()
             )
             .unwrap()
             .is_none(),
@@ -571,25 +571,25 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
         setup_mount
             .service(
                 &vouched_context(PeerId::from_bytes([0xff; 32])),
-                first.bond_edge()
+                first.proposed().setup_id()
             )
             .unwrap()
             .is_none(),
         "an unknown vouched peer has no route",
     );
     let exact_first = setup_mount
-        .service(&vouched_context(first_peer), first.bond_edge())
+        .service(&vouched_context(first_peer), first.proposed().setup_id())
         .unwrap()
         .expect("the first route owns one exact setup service");
     assert!(
         setup_mount
-            .mount(first_peer, first.bond_edge(), &exact_first)
+            .mount(first_peer, first.proposed().setup_id(), &exact_first)
             .is_err(),
         "a duplicate mount is refused without replacing the original",
     );
     assert!(
         setup_mount
-            .service(&vouched_context(first_peer), first.bond_edge())
+            .service(&vouched_context(first_peer), first.proposed().setup_id())
             .unwrap()
             .is_some(),
         "the original mount remains usable",
@@ -629,7 +629,7 @@ fn upload_messages(
     AcceptWorkRequest,
     Vec<hellas_rpc::pb::content::UploadRequest>,
 ) {
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let key = [OfferFixture::first(), OfferFixture::second()]
         .into_iter()
         .find(|offer| offer.descriptor().channel().id() == authorization.channel_id)
@@ -709,7 +709,7 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
         setup_mount
             .service(
                 &vouched_context(first_route_peer()),
-                OfferFixture::first().bond_edge()
+                OfferFixture::first().proposed().setup_id()
             )
             .unwrap()
             .is_none(),
@@ -758,14 +758,14 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     let second_setup = setup_mount
         .service(
             &vouched_context(second_route_peer()),
-            OfferFixture::second().bond_edge(),
+            OfferFixture::second().proposed().setup_id(),
         )
         .unwrap()
         .expect("B's setup route remains mounted");
     let response: WithTrailer<ExchangeSetupResponse> = second_setup
         .exchange_setup(
             ExchangeSetupRequest {
-                bond_edge: second.bond_edge().as_bytes().to_vec(),
+                setup_id: second.bond_edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             },
             vouched_context(second_route_peer()),
@@ -776,7 +776,7 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     let proposal = advanced_setup_bundle(response.response);
     assert_eq!(proposal.revision(), 1, "B remains at revision one");
     assert_eq!(
-        proposal.bond_terms().parties.taker().signer(),
+        proposal.client().signer(),
         second.client().party_key(),
         "B still receives B's configured proposal",
     );
@@ -856,7 +856,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
 
     let mut expired_authorization = first.authorization();
     expired_authorization.proposal_nonce = 2;
-    expired_authorization.acceptance_deadline = ORIGIN - 1;
+    expired_authorization.anchor = anchor(1);
     let expired_id = work_id(first.descriptor().channel(), &expired_authorization);
     let expired = AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -870,12 +870,15 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
             .to_vec(),
         prepared_input: first_request.prepared_input.clone(),
     };
-    let response = tokio::time::timeout(
-        HANG_GUARD,
-        accept_mounted_route(&work_mount, first_route_peer(), expired),
-    )
-    .await
-    .expect("known expiry does not wait for admission");
+    let response =
+        tokio::time::timeout(
+            HANG_GUARD,
+            service.accept_with_anchor(&expired, None, |candidate| async move {
+                candidate == anchor(1)
+            }),
+        )
+        .await
+        .expect("known expiry does not wait for admission");
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
@@ -1061,11 +1064,25 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     );
     assert_eq!(adjudications, 1, "A's adjudication is submitted");
     assert_eq!(timeouts, 1, "B's bond timeout is submitted");
+    let starts = submitted
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::Move {
+                action: Move::StartPaymentClose(start),
+            } if start.payment_edge() == second.payment_edge() => Some(start),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        submitted.len(),
-        3,
-        "one tick submits all three exact duties"
+        starts.len(),
+        2,
+        "B's live payment requires a close at its horizon"
     );
+    assert_eq!(
+        starts[0], starts[1],
+        "the second read resubmits the same start"
+    );
+    assert_eq!(submitted.len(), 5);
     assert_eq!(
         runner.journal_count(),
         2,
@@ -1078,7 +1095,7 @@ async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
     let setup: WithTrailer<ExchangeSetupResponse> = UnmountedWork
         .exchange_setup(
             ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: bond_edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             },
             TransportContext::default(),
@@ -1257,7 +1274,7 @@ fn provider_policy() -> ProviderChannelPolicy {
 }
 
 fn recorded_offer(
-    one: WorkChannelSetupBundleV2,
+    one: WorkChannelSetupBundleV3,
     peer: PeerId,
     payment_funding: Funding,
     policy: ProviderChannelPolicy,
@@ -1267,6 +1284,7 @@ fn recorded_offer(
     let offer = hellas_channel::model::offer::SignedPaidOffer::sign(
         hellas_channel::model::offer::PaidOffer {
             provider,
+            stake: hellas_channel::model::offer::OfferedStake::from_proposal(&one).unwrap(),
             proposal: one,
             policy,
             omission_bond: OMISSION_BOND,
@@ -1288,13 +1306,13 @@ fn admits() -> PaymentAdmission {
 
 // ── The handshake this journal retains ────────────────────────────
 
-fn proposed() -> WorkChannelSetupBundleV2 {
+fn proposed() -> WorkChannelSetupBundleV3 {
     let hash = Tx::open_hash(
         network(),
         &bond_funding(),
         &Terms::work_stake_bond(bond_terms()),
     );
-    match WorkChannelSetupBundleV2::propose_bond(
+    match WorkChannelSetupBundleV3::propose_bond(
         network(),
         bond_funding(),
         bond_terms(),
@@ -1385,22 +1403,21 @@ pub(crate) fn bundle() -> PreparedInvocation {
     hellas_channel::test_support::channel::bundle(0x9e)
 }
 
-fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 50,
-        terminal: 100,
-        payment: 200,
+fn anchor(height: u64) -> hellas_kernel::WorkAnchor {
+    hellas_kernel::WorkAnchor {
+        height: BlockHeight::new(height),
+        payload: hellas_kernel::PayloadHash::from_bytes(payload_at(height)),
     }
 }
 
-fn authorization() -> PaidJobAuthorizationV2 {
+fn authorization() -> WorkAuthorization {
     match hellas_channel::job::propose(
         descriptor().channel(),
         &work_policy(),
         &payment_policy(),
         &bundle(),
         1,
-        deadlines(),
+        anchor(ORIGIN),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -2363,13 +2380,13 @@ impl OfferFixture {
         )
     }
 
-    fn proposed(self) -> WorkChannelSetupBundleV2 {
+    fn proposed(self) -> WorkChannelSetupBundleV3 {
         let hash = Tx::open_hash(
             network(),
             &self.bond_funding(),
             &Terms::work_stake_bond(self.bond_terms()),
         );
-        match WorkChannelSetupBundleV2::propose_bond(
+        match WorkChannelSetupBundleV3::propose_bond(
             network(),
             self.bond_funding(),
             self.bond_terms(),
@@ -2380,15 +2397,17 @@ impl OfferFixture {
         }
     }
 
-    fn countersigned(self, bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
-        let bond_hash = bundle.bond_open_hash();
+    fn countersigned(self, bundle: WorkChannelSetupBundleV3) -> WorkChannelSetupBundleV3 {
+        let bond_hash = bundle.bond_open_hash().unwrap();
         let payment_hash = Tx::open_hash(
             network(),
             &self.payment_funding(),
             &Terms::work_payment(self.payment_terms()),
         );
-        match bundle.countersign_bond_and_propose_payment(
-            hellas_kernel::PartyAuth::signer(Auth::native(self.client().sign(bond_hash))),
+        match bundle.propose_payment(
+            Some(hellas_kernel::PartyAuth::signer(Auth::native(
+                self.client().sign(bond_hash),
+            ))),
             self.payment_funding(),
             self.payment_terms(),
             hellas_kernel::PartyAuth::signer(Auth::native(self.client().sign(payment_hash))),
@@ -2398,7 +2417,7 @@ impl OfferFixture {
         }
     }
 
-    fn completed(self, bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
+    fn completed(self, bundle: WorkChannelSetupBundleV3) -> WorkChannelSetupBundleV3 {
         let Some(hash) = bundle.payment_open_hash() else {
             panic!("the routed payment has an open hash");
         };
@@ -2511,14 +2530,14 @@ impl OfferFixture {
         hellas_channel::test_support::channel::bundle(self.client_seed)
     }
 
-    fn authorization(self) -> PaidJobAuthorizationV2 {
+    fn authorization(self) -> WorkAuthorization {
         match hellas_channel::job::propose(
             self.descriptor().channel(),
             &work_policy(),
             &payment_policy(),
             &self.prepared_bundle(),
             1,
-            deadlines(),
+            anchor(ORIGIN),
         ) {
             Ok(authorization) => authorization,
             Err(error) => panic!("the routed authorization builds: {error}"),
@@ -2526,7 +2545,10 @@ impl OfferFixture {
     }
 
     fn signed_accept_request(self) -> AcceptWorkRequest {
-        let authorization = self.authorization();
+        self.sign_accept_request(self.authorization())
+    }
+
+    fn sign_accept_request(self, authorization: WorkAuthorization) -> AcceptWorkRequest {
         let id = work_id(self.descriptor().channel(), &authorization);
         AcceptWorkRequest {
             route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -2718,7 +2740,10 @@ async fn client_setup(root: &Path, policy: ProviderChannelPolicy) -> SetupEndpoi
 }
 
 fn signed_accept_request() -> AcceptWorkRequest {
-    let authorization = authorization();
+    sign_request(authorization())
+}
+
+fn sign_request(authorization: WorkAuthorization) -> AcceptWorkRequest {
     let id = work_id(descriptor().channel(), &authorization);
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -3051,10 +3076,11 @@ impl RunningPaidNode {
 
     /// Polls through the wire's retryable `NotReady` until the detached
     /// invocation has made its signed terminal durable.
-    async fn wait_for_result(&self, work_id: Digest) -> Vec<OutputEventEnvelope> {
+    async fn wait_for_result(&self, authorization: &WorkAuthorization) -> Vec<OutputEventEnvelope> {
+        let id = work_id(descriptor().channel(), authorization);
         let delivered = tokio::time::timeout(HANG_GUARD, async {
             loop {
-                if let Some(delivered) = self.stream_result(work_id).await {
+                if let Some(delivered) = self.stream_result(id).await {
                     break delivered;
                 }
                 tokio::task::yield_now().await;
@@ -3066,7 +3092,7 @@ impl RunningPaidNode {
         };
         let expected = match hellas_channel::job::paid_terminal_result(
             descriptor().channel(),
-            &authorization(),
+            authorization,
             &work_policy(),
             &bundle(),
             &answer_transcript(),
@@ -3102,7 +3128,7 @@ impl RunningPaidNode {
                     .is_some()
                     && self
                         .setup_mount
-                        .service(&self.context(), bond_edge())
+                        .service(&self.context(), proposed().setup_id())
                         .unwrap()
                         .is_none()
                 {
@@ -3115,7 +3141,7 @@ impl RunningPaidNode {
         assert!(mounted.is_ok(), "the production clock mounts the channel");
         assert!(
             self.setup_mount
-                .service(&self.context(), bond_edge())
+                .service(&self.context(), proposed().setup_id())
                 .unwrap()
                 .is_none(),
             "the matching setup is cleared when its channel mounts",
@@ -3169,7 +3195,7 @@ async fn run_advertised_paid_exchange(
     let node = RunningPaidNode::start(root, source.clone()).await;
     assert!(
         node.setup_mount
-            .service(&node.context(), bond_edge())
+            .service(&node.context(), proposed().setup_id())
             .unwrap()
             .is_some(),
         "the runner mounts the exact setup it drives before the first dial",
@@ -3178,7 +3204,7 @@ async fn run_advertised_paid_exchange(
     let mut caller = client_setup(client_root, policy).await;
     let first = node
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: bond_edge().as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await;
@@ -3235,7 +3261,11 @@ async fn run_advertised_paid_exchange(
         let contest_height = source.open_contest();
         node.wait_for_cursor(contest_height).await;
     }
-    let response = node.accept_work(signed_accept_request()).await;
+    let authorization = WorkAuthorization {
+        anchor: anchor(source.held().height),
+        ..authorization()
+    };
+    let response = node.accept_work(sign_request(authorization)).await;
     if contested {
         let Some(accept_work_response::Outcome::Refused(refusal)) = response.outcome else {
             panic!(
@@ -3253,9 +3283,8 @@ async fn run_advertised_paid_exchange(
             response.outcome,
         );
     } else {
-        let id = work_id(descriptor().channel(), &authorization());
         assert_eq!(
-            node.wait_for_result(id).await,
+            node.wait_for_result(&authorization).await,
             answer_transcript(),
             "the real delivery seam returns the executed transcript",
         );
@@ -3449,7 +3478,10 @@ async fn the_paid_work_clock_returns_the_completed_bond_at_its_filing_cutoff() {
         timeouts, 1,
         "the live completed bond is returned by one deterministic timeout",
     );
-    assert_eq!(submitted.len(), 1, "no other transaction is submitted");
+    assert!(submitted.iter().any(|tx| matches!(
+        tx, Tx::Move { action: Move::StartPaymentClose(start) } if start.payment_edge() == payment_edge()
+    )));
+    assert_eq!(submitted.len(), 2, "the live payment also starts its close");
 }
 
 /// The runner mounts what it is handed, and `Work` answers from it.
@@ -4043,36 +4075,40 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         .unwrap()
         .unwrap()
         .forget();
-    tokio::time::timeout(HANG_GUARD, async {
+    let held = tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Some(service) = mount
                 .service(
                     &vouched_context(second_route_peer()),
-                    OfferFixture::second().descriptor().channel().id(),
+                    second.descriptor().channel().id(),
                 )
                 .unwrap()
                 && service.readiness().await.is_ok()
             {
-                break;
+                break service;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the second channel advances once the held read is abandoned");
-    let response =
-        accept_mounted_route(&mount, second_route_peer(), second.signed_accept_request()).await;
-    assert!(matches!(
+    let mut authorization = second.authorization();
+    let height = held.with_state(|state| state.cursor().0).await.unwrap();
+    authorization.anchor = anchor(height);
+    let response = accept_mounted_route(
+        &mount,
+        second_route_peer(),
+        second.sign_accept_request(authorization),
+    )
+    .await;
+    assert!(
+        matches!(
+            response.outcome,
+            Some(accept_work_response::Outcome::Accepted(_))
+        ),
+        "the second channel accepts a job at its observed tip: {:?}",
         response.outcome,
-        Some(accept_work_response::Outcome::Accepted(_))
-    ));
-    let held = mount
-        .service(
-            &vouched_context(second_route_peer()),
-            OfferFixture::second().descriptor().channel().id(),
-        )
-        .unwrap()
-        .unwrap();
+    );
     stop.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, observing)
         .await
@@ -4093,13 +4129,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicy {
+    hellas_channel::model::work::JobPaymentPolicy { fixed_price: 10 }
 }
 
 #[tokio::test]
@@ -4583,7 +4614,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         &work_policy(),
         prepared.manifest(),
         &environment,
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let tree = Tree::new(
@@ -4598,7 +4629,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     let (_, scope) = journal
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             work_policy().limits.max_upload_bytes,
         )
@@ -4719,7 +4750,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         hellas_channel::content::read(
             local,
             scope,
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
             input.len() as u64
         )
         .await
@@ -4808,7 +4839,10 @@ async fn write_half_signed_client_job(
     .await
     .unwrap();
     let authorization = offer.authorization();
-    assert_eq!(authorization.retention, hellas_rpc::Retention::Retain);
+    assert_eq!(
+        authorization.retention,
+        hellas_kernel::WorkRetention::Retain
+    );
     let input = offer.prepared_bundle().canonical_bytes().unwrap();
     hellas_channel::test_support::channel::seed_content(
         &mut journal,
@@ -5006,7 +5040,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     .await
     .unwrap();
     let (request, frames) = upload_messages(signed_accept_request(), [7; 32]);
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(descriptor().channel(), &authorization);
     let connection = hellas_channel::work::admission::Cancellation::new();
     let mut context = vouched_context(default_route_peer());

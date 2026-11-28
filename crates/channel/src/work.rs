@@ -4,7 +4,7 @@
 //! # What crosses the wire
 //!
 //! Canonical private records and content references. `AcceptWorkRequest`
-//! carries canonical [`PaidJobAuthorizationV2`] bytes and a content reference
+//! carries canonical [`WorkAuthorization`] bytes and a content reference
 //! to the prepared input transferred by scoped Content.Upload. Signatures cover the
 //! canonical authorization and its exact input commitment.
 //!
@@ -144,8 +144,8 @@ use prost::Message as _;
 use crate::model::setup::{ObservedChannel, ReadyChannel, WorkSetupError};
 use crate::model::work::encode_kernel;
 use crate::model::work::{
-    JobDeadlines, PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError, PaymentBindingV1,
-    PrivateRecord as _, ResultOutcome, delivery_request_digest, encode_transcript, next_payment,
+    PaidWorkError, PaymentBindingV1, PrivateRecord, WorkAnchor, WorkAuthorization, WorkResult,
+    WorkResultOutcome, delivery_request_digest, encode_transcript, next_payment,
     payment_binding_digest, result_digest, signing_hash, work_id,
 };
 use crate::work_close::{
@@ -316,12 +316,10 @@ impl From<WorkSetupError> for Refusal {
     fn from(error: WorkSetupError) -> Self {
         let code = match error {
             WorkSetupError::CursorBehind { .. } => WorkRefusal::NotReady,
-            WorkSetupError::HorizonPassed { .. }
-            | WorkSetupError::TerminalUnreachable { .. }
-            | WorkSetupError::DeliveryUnreachable { .. } => WorkRefusal::Expired,
-            WorkSetupError::OracleGraceTooShort { .. } | WorkSetupError::Record(_) => {
-                WorkRefusal::Invalid
+            WorkSetupError::HorizonPassed { .. } | WorkSetupError::DeliveryUnreachable { .. } => {
+                WorkRefusal::Expired
             }
+            WorkSetupError::Record(_) => WorkRefusal::Invalid,
             _ => WorkRefusal::Invalid,
         };
         Self::new(code, error.to_string())
@@ -633,7 +631,7 @@ impl ProviderEndpoint {
     fn authenticate_proposal(
         &self,
         request: &AcceptWorkRequest,
-    ) -> Result<(PaidJobAuthorizationV2, Sig, Digest), Refusal> {
+    ) -> Result<(WorkAuthorization, Sig, Digest), Refusal> {
         if !request
             .route
             .as_ref()
@@ -643,7 +641,7 @@ impl ProviderEndpoint {
                 "the route does not select this payment channel",
             ));
         }
-        let authorization = PaidJobAuthorizationV2::decode(&request.authorization)?;
+        let authorization = <WorkAuthorization as PrivateRecord>::decode(&request.authorization)?;
         if authorization.channel_id != self.state().channel().id() {
             return Err(Refusal::invalid("the authorization names another channel"));
         }
@@ -665,7 +663,7 @@ impl ProviderEndpoint {
 
     fn prior_acceptance(
         &self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         work_id: Digest,
     ) -> Result<Option<Sig>, Refusal> {
         // A question already answered is answered again, with the same
@@ -683,10 +681,16 @@ impl ProviderEndpoint {
             ));
         }
         let (finalized_height, _) = self.state().cursor();
-        if finalized_height > authorization.acceptance_deadline {
+        let acceptance = self
+            .state()
+            .channel()
+            .deadlines(authorization)?
+            .acceptance
+            .get();
+        if finalized_height > acceptance {
             return Err(PaidWorkError::AcceptanceExpired {
                 height: finalized_height,
-                deadline: authorization.acceptance_deadline,
+                deadline: acceptance,
             }
             .into());
         }
@@ -698,7 +702,7 @@ impl ProviderEndpoint {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
         ready: Result<ReadyChannel, EndpointError>,
-        proposal: (PaidJobAuthorizationV2, Sig, Digest),
+        proposal: (WorkAuthorization, Sig, Digest),
     ) -> Result<(Digest, Sig), Refusal> {
         let (authorization, client_signature, work_id) = proposal;
         if let Some(retained) = self.prior_acceptance(&authorization, work_id)? {
@@ -717,6 +721,7 @@ impl ProviderEndpoint {
             return Err(Refusal::new(WorkRefusal::Declined, "channel is closing"));
         }
         let (cursor_height, _) = self.state().cursor();
+        ready.check_caught_up(cursor_height)?;
         let policy = ready.invocation_policy();
         crate::job::check_authorization(
             ready.channel(),
@@ -725,14 +730,9 @@ impl ProviderEndpoint {
             ready.payment_policy(),
             cursor_height,
         )?;
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
-        )?;
         let reference = decode_reference(&request.prepared_input)
             .ok_or_else(|| Refusal::invalid("prepared input must be a content reference"))?;
-        if reference != authorization.input_content {
+        if reference != crate::model::work::rpc_content(authorization.input_content) {
             return Err(Refusal::invalid(
                 "input reference differs from the signed proposal",
             ));
@@ -752,7 +752,7 @@ impl ProviderEndpoint {
             &scope,
             policy,
             manifest,
-            Some(authorization.input_content),
+            Some(crate::model::work::rpc_content(authorization.input_content)),
         )
         .await
         .map_err(content_refusal)?;
@@ -772,7 +772,7 @@ impl ProviderEndpoint {
             })
             .transpose()
             .map_err(|error| Refusal::new(WorkRefusal::Declined, error.to_string()))?;
-        if authorization.retention == hellas_rpc::Retention::Retain {
+        if authorization.retention.should_retain() {
             self.close
                 .store
                 .reserve_retained(work_id, facts.max_spool_bytes)
@@ -885,7 +885,7 @@ impl ProviderEndpoint {
         // this is the phase test as well as the answer.
         if let Some((result, signature)) = job.result() {
             return Ok(RunAdmission::Ready {
-                result: *result,
+                result: Box::new(*result),
                 signature: *signature,
             });
         }
@@ -918,11 +918,7 @@ impl ProviderEndpoint {
         // question both times — can the measured dispatch and delivery
         // margins still fit before the terminal deadline — so it is not
         // spelled a second way here.
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
-        )?;
+        ready.check_caught_up(cursor_height)?;
 
         self.close.store.load_retained_content(work_id).await?;
         let job = self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
@@ -988,7 +984,7 @@ impl ProviderEndpoint {
         &mut self,
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
-    ) -> Result<(PaidJobResultV1, Sig), RunError> {
+    ) -> Result<(WorkResult, Sig), RunError> {
         self.close.store.load_retained_content(work_id).await?;
         let job = self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
         let authorization = *job.authorization();
@@ -1112,7 +1108,11 @@ impl ProviderEndpoint {
             job.authorization(),
             ready.payment_policy(),
         )?;
-        let terminal_deadline = job.authorization().terminal_deadline;
+        let terminal_deadline = ready
+            .channel()
+            .deadlines(job.authorization())?
+            .terminal
+            .get();
 
         bind(
             &ready,
@@ -1292,7 +1292,7 @@ impl ProviderEndpoint {
             job.phase() == JobPhase::Delivered
                 && job
                     .result()
-                    .is_some_and(|(result, _)| result.outcome == ResultOutcome::Failed)
+                    .is_some_and(|(result, _)| result.outcome == WorkResultOutcome::Failed)
         });
         if failed {
             self.close
@@ -1799,7 +1799,7 @@ pub enum RunAdmission {
     /// A signed result already exists.
     Ready {
         /// The result.
-        result: PaidJobResultV1,
+        result: Box<WorkResult>,
         /// The provider's signature over its digest.
         signature: Sig,
     },
@@ -1826,14 +1826,14 @@ pub enum RunOutcome {
     /// This call invoked the backend and recorded its terminal.
     Completed {
         /// The result, now durable.
-        result: PaidJobResultV1,
+        result: WorkResult,
         /// The provider's signature over its digest.
         signature: Sig,
     },
     /// A signed result was already durable.
     Ready {
         /// The result.
-        result: PaidJobResultV1,
+        result: WorkResult,
         /// The provider's signature over its digest.
         signature: Sig,
     },
@@ -1935,7 +1935,10 @@ where
         RunAdmission::Running => return Ok(RunOutcome::Running),
         RunAdmission::Indeterminate => return Ok(RunOutcome::Indeterminate),
         RunAdmission::Ready { result, signature } => {
-            return Ok(RunOutcome::Ready { result, signature });
+            return Ok(RunOutcome::Ready {
+                result: *result,
+                signature,
+            });
         }
     };
     let input = if let Some(permit) = permit {
@@ -1984,7 +1987,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     /// The provider's signed result.
-    pub result: PaidJobResultV1,
+    pub result: WorkResult,
     /// The provider's signature over its digest.
     pub signature: Sig,
     /// The encoded transcript, as [`decode_transcript`](crate::model::work::decode_transcript) reads it.
@@ -2506,7 +2509,7 @@ impl WorkService {
             .jobs()
             .filter(|job| {
                 job.phase() == JobPhase::Accepted
-                    && (job.authorization().retention != hellas_rpc::Retention::Retain
+                    && (!job.authorization().retention.should_retain()
                         || endpoint.close.store.contents.contains_key(&job.work_id()))
             })
             .map(|job| job.work_id())
@@ -2602,6 +2605,30 @@ impl WorkService {
     // answer, only a driver that offers one and then records what
     // became of it.
 
+    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<(), EndpointError> {
+        let max_age = self
+            .with_state(|state| observation_timing(state).max_age)
+            .await?;
+        tokio::time::timeout(max_age, async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let endpoint = self.endpoint().await?;
+                if !endpoint.accepting || endpoint.state().is_closing() {
+                    return Err(EndpointError::NotAdmitting);
+                }
+                if endpoint.state().cursor().0 >= anchor.height.get() {
+                    return Ok(());
+                }
+                drop(endpoint);
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| EndpointError::CatchingUp)?
+    }
+
     /// Keep the authenticated proposal pending while certified progress is
     /// unavailable. Retained signatures and permanent refusals do not wait.
     pub async fn accept(
@@ -2609,6 +2636,21 @@ impl WorkService {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
     ) -> AcceptWorkResponse {
+        self.accept_with_anchor(request, execution, |_| core::future::ready(false))
+            .await
+    }
+
+    /// Admits a proposal, authenticating older finalized anchors with the caller's chain source.
+    pub async fn accept_with_anchor<F, Fut>(
+        &self,
+        request: &AcceptWorkRequest,
+        execution: Option<AcceptExecution>,
+        verify_anchor: F,
+    ) -> AcceptWorkResponse
+    where
+        F: Fn(WorkAnchor) -> Fut + Send + Sync,
+        Fut: Future<Output = bool> + Send,
+    {
         let proposal = match self.endpoint().await {
             Ok(endpoint) => endpoint.authenticate_proposal(request),
             Err(error) => Err(Refusal::new(endpoint_refusal(error), error.to_string())),
@@ -2617,6 +2659,7 @@ impl WorkService {
             Ok(proposal) => proposal,
             Err(refusal) => return acceptance_response(Err(refusal)),
         };
+        let mut verified = false;
         let (endpoint, ready) = loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -2632,11 +2675,39 @@ impl WorkService {
                         && !endpoint.state().is_closing()
                         && matches!(endpoint.prior_acceptance(&proposal.0, proposal.2), Ok(None))
                 });
-            if !waiting {
-                break (endpoint, ready);
+            if waiting {
+                drop(endpoint);
+                changed.await;
+                continue;
             }
-            drop(endpoint);
-            changed.await;
+            if let (Ok(held), Ok(ready)) = (&endpoint, &ready)
+                && !verified
+                && matches!(held.prior_acceptance(&proposal.0, proposal.2), Ok(None))
+            {
+                let (height, payload) = held.state().cursor();
+                let anchor = proposal.0.anchor;
+                let current =
+                    anchor.height.get() == height && anchor.payload.as_bytes() == &payload;
+                if !current && ready.check_caught_up(height).is_ok() {
+                    drop(endpoint);
+                    if !verify_anchor(anchor).await {
+                        return acceptance_response(Err(Refusal::invalid(
+                            "proposal anchor is not a certified block",
+                        )));
+                    }
+                    if anchor.height.get() > height
+                        && let Err(error) = self.wait_for_anchor(anchor).await
+                    {
+                        return acceptance_response(Err(Refusal::new(
+                            endpoint_refusal(error),
+                            error.to_string(),
+                        )));
+                    }
+                    verified = true;
+                    continue;
+                }
+            }
+            break (endpoint, ready);
         };
         let result = match endpoint {
             Ok(mut endpoint) => {
@@ -2703,7 +2774,7 @@ impl WorkService {
         &self,
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
-    ) -> Result<(PaidJobResultV1, Sig), RunError> {
+    ) -> Result<(WorkResult, Sig), RunError> {
         let result = self
             .endpoint()
             .await?
@@ -2936,8 +3007,6 @@ fn work_id_bytes(bytes: &[u8]) -> Option<Digest> {
 pub struct JobProposal {
     /// The inputs the job runs on.
     pub prepared_input: PreparedInvocation,
-    /// The three heights the job is bound by.
-    pub deadlines: JobDeadlines,
 }
 
 /// Why a client could not complete one acceptance exchange.
@@ -3093,7 +3162,7 @@ impl ClientEndpoint {
         if let Some(observation) = &self.observation {
             observation.check()?;
         }
-        let (cursor_height, _) = self.state().cursor();
+        let (cursor_height, payload) = self.state().cursor();
         let ready = self.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
         let policy = ready.invocation_policy();
 
@@ -3110,7 +3179,7 @@ impl ClientEndpoint {
                 ready.payment_policy(),
                 &proposal.prepared_input,
                 retained.proposal_nonce,
-                proposal.deadlines,
+                retained.anchor,
             )?;
             if rebuilt != retained {
                 continue;
@@ -3140,7 +3209,10 @@ impl ClientEndpoint {
             ready.payment_policy(),
             &proposal.prepared_input,
             proposal_nonce,
-            proposal.deadlines,
+            WorkAnchor {
+                height: hellas_kernel::BlockHeight::new(cursor_height),
+                payload: hellas_kernel::PayloadHash::from_bytes(payload),
+            },
         )?;
         crate::job::check_authorization(
             self.state().channel(),
@@ -3155,11 +3227,7 @@ impl ClientEndpoint {
             policy,
             &proposal.prepared_input,
         )?;
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
-        )?;
+        ready.check_caught_up(cursor_height)?;
         self.state()
             .check_capacity(authorization.price)
             .map_err(WorkStoreError::from)?;
@@ -3479,7 +3547,7 @@ impl ClientEndpoint {
             return Err(DeliverError::Policy);
         }
         ready.check_caught_up(self.state().cursor().0)?;
-        let result = PaidJobResultV1::decode(&delivered.result)?;
+        let result = <WorkResult as PrivateRecord>::decode(&delivered.result)?;
         let signature = signature(&delivered.provider_signature)
             .ok_or(DeliverError::Malformed("provider signature"))?;
         self.store
@@ -3821,7 +3889,7 @@ fn acceptance_response(result: Result<(Digest, Sig), Refusal>) -> AcceptWorkResp
 }
 
 fn wire_request(
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     client_signature: Sig,
     prepared_input: Vec<u8>,
 ) -> AcceptWorkRequest {

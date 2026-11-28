@@ -253,11 +253,4 @@ mod tests {
             Ok(Duration::ZERO)
         );
     }
-
-    #[test]
-    fn the_watcher_durations_derive_from_the_window() {
-        assert_eq!(ms(TIMING.poll) * 16, WINDOW);
-        assert_eq!(ms(TIMING.max_age) * 8, WINDOW);
-        assert!(TIMING.max_age < Duration::from_millis(WINDOW));
-    }
 }

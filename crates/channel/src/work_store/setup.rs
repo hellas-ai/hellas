@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use hellas_kernel::{CoinId, Edge, EdgeId, LeaseSlots, NetworkId, SigVerifier, Tx};
 use hellas_xet::XetFileHasher;
 
-use crate::model::bundle::{SetupBundleError, WorkChannelSetupBundleV2};
+use crate::model::bundle::{SetupBundleError, SetupId, WorkChannelSetupBundleV3};
 use crate::model::setup::{CloseDescriptor, WorkSetupError};
 use crate::work_store::journal::{
     Journal, JournalError, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Role,
@@ -34,7 +34,7 @@ pub use store::{
 };
 
 /// Domain of the setup journal's key.
-const SETUP_KEY: &[u8] = b"hellas.work.setup-journal-key.v1";
+const SETUP_KEY: &[u8] = b"hellas.work.setup-journal-key.v2";
 
 /// Why a setup record is not one this journal may hold.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -114,6 +114,9 @@ pub enum SetupAbort {
     /// unspent and stays that way.
     #[error("the retained bond open expired before it was included")]
     BondOpenExpired,
+    /// The payment admission horizon left no time for a job.
+    #[error("the retained payment open no longer has time for a job")]
+    PaymentOpenExpired,
     /// A coin funding the client's payment Open was spent before the
     /// bond was posted, so the channel it would insure cannot be
     /// funded.
@@ -282,12 +285,14 @@ mod end_code {
     pub(super) const FAULT_LEASED_ELSEWHERE: u8 = 5;
     pub(super) const FAULT_UNEXPLAINED: u8 = 6;
     pub(super) const ABORT_BOND_RECLAIMED: u8 = 7;
+    pub(super) const ABORT_PAYMENT_EXPIRED: u8 = 8;
 }
 
 const fn end_to_code(end: SetupEnd) -> u8 {
     match end {
         SetupEnd::Complete => end_code::COMPLETE,
         SetupEnd::Aborted(SetupAbort::BondOpenExpired) => end_code::ABORT_BOND_EXPIRED,
+        SetupEnd::Aborted(SetupAbort::PaymentOpenExpired) => end_code::ABORT_PAYMENT_EXPIRED,
         SetupEnd::Aborted(SetupAbort::PaymentFundingSpent) => end_code::ABORT_PAYMENT_FUNDING_SPENT,
         SetupEnd::Faulted(SetupFault::BondFundingSpent) => end_code::FAULT_BOND_FUNDING_SPENT,
         SetupEnd::Faulted(SetupFault::LeaseMalformed) => end_code::FAULT_LEASE_MALFORMED,
@@ -301,6 +306,7 @@ const fn end_from_code(code: u8) -> Option<SetupEnd> {
     Some(match code {
         end_code::COMPLETE => SetupEnd::Complete,
         end_code::ABORT_BOND_EXPIRED => SetupEnd::Aborted(SetupAbort::BondOpenExpired),
+        end_code::ABORT_PAYMENT_EXPIRED => SetupEnd::Aborted(SetupAbort::PaymentOpenExpired),
         end_code::ABORT_PAYMENT_FUNDING_SPENT => SetupEnd::Aborted(SetupAbort::PaymentFundingSpent),
         end_code::FAULT_BOND_FUNDING_SPENT => SetupEnd::Faulted(SetupFault::BondFundingSpent),
         end_code::FAULT_LEASE_MALFORMED => SetupEnd::Faulted(SetupFault::LeaseMalformed),
@@ -332,9 +338,9 @@ pub struct SetupOrigin {
 pub struct SetupState {
     offer: Option<([u8; 32], crate::model::offer::SignedPaidOffer)>,
     network: NetworkId,
-    bond_edge: EdgeId,
+    setup_id: SetupId,
     role: Role,
-    bundle: Option<WorkChannelSetupBundleV2>,
+    bundle: Option<WorkChannelSetupBundleV3>,
     bundle_bytes: Vec<u8>,
     close_descriptor: Option<CloseDescriptor>,
     unresolved_bond_open: bool,

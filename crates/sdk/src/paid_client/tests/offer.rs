@@ -27,6 +27,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let signed = SignedPaidOffer::sign(
             PaidOffer {
                 provider: bundle.clone(),
+                stake: hellas_channel::model::offer::OfferedStake::from_proposal(&fixture.proposal).unwrap(),
                 proposal: fixture.proposal.clone(),
                 policy: fixture.policy.clone(),
                 omission_bond: 601,
@@ -46,7 +47,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let imported = SignedPaidOffer::decode(&signed.encode().unwrap()).unwrap();
         assert_eq!(
             imported.offer().proposal.bond_edge(),
-            fixture.descriptor.bond_edge().unwrap()
+            fixture.descriptor.bond_edge()
         );
         let trust = hellas_client::ProviderTrustAnchor {
             expected_genesis: imported.offer().provider.content_id(),
@@ -206,6 +207,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             .await
             .unwrap();
         let mut session = PaidWorkSession {
+            setup_id: fixture.proposal.setup_id(),
             args: PaidWorkOptions {
                 content,
                 config: fixture.config.clone(),
@@ -214,9 +216,6 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 apple_trust: None,
                 assurance: Assurance::ProducerSigned,
                 expected_price: crate::test_support::PRICE,
-                acceptance_blocks: 49,
-                terminal_blocks: 99,
-                payment_blocks: 199,
                 timeout: Some(Duration::from_secs(5)),
             },
             descriptor: fixture.descriptor.clone(),
@@ -250,7 +249,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         args.content = store.content_store();
         let client = ClientService::new(ClientEndpoint::recover(store, signer(1)).unwrap());
         client.observer().observe_ready(fixture.ready.clone()).await.unwrap();
-        let mut session = PaidWorkSession { args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
+        let mut session = PaidWorkSession { setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
         let job = crate::job::Job::fetch(crate::test_support::PRICE, hellas_channel::test_support::test_responses_contract(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
         // The acceptance is reported once, before any output, and names the
         // work and the provider whose transcript the result carries.

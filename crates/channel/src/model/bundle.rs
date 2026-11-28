@@ -1,55 +1,9 @@
-//! The offline two-Open handshake, as one artifact that is passed back
-//! and forth.
-//!
-//! # Why a bundle at all
-//!
-//! Opening a work channel takes four signatures over two transactions,
-//! made by two parties who do not share keys and, in this milestone, do
-//! not share a network. Generic Open verifies both party authorizations
-//! (`crates/kernel/src/tx/mod.rs`), so a provider-only bond signature is
-//! not a transaction — somebody has to carry half-signed bytes between
-//! the two processes, and "the parties exchange signatures out of band"
-//! is not an implementation.
-//!
-//! [`WorkChannelSetupBundleV2`] is that carrier. It has exactly three
-//! revisions, each one strictly extending the last:
-//!
-//! 1. `BondProposed` — P names the funding it will stake and the tag-4
-//!    terms, and signs the bond open.
-//! 2. `PaymentProposed` — C countersigns that exact bond, names the
-//!    funding it will lock as capacity and the tag-2 terms over that
-//!    bond, and signs the payment open.
-//! 3. `Complete` — P countersigns that exact payment. Both transactions
-//!    are now executable, and only P holds them both.
-//!
-//! # What it establishes
-//!
-//! [`WorkChannelSetupBundleV2::check`] verifies every signature the
-//! revision carries against the open hash the kernel will compute, by
-//! the party the terms name — so an endpoint countersigns a bond only
-//! after checking the other side's signature over the same bytes, not
-//! after being told it exists.
-//!
-//! It also establishes the two structural facts a signature cannot: the
-//! payment terms embed *this* bond, by both witness and derived edge id,
-//! and no coin funds both opens. A duplicated funding id would produce
-//! two transactions that cannot both execute, after both parties have
-//! signed both.
-//!
-//! # What it does not establish
-//!
-//! That the coins exist, are unspent, or are owned by the party
-//! offering them. Nothing in a signed body says so, and only a
-//! coherent finalized read does — which is the preflight P runs
-//! immediately before broadcasting, not a property of these bytes.
-//!
-//! That any of this survives a crash. A bundle is a value; the journal
-//! that commits each revision before its next signature is exported is
-//! durable endpoint state, and durable endpoint state is P3's.
+//! Signed revisions of a paid payment open and its optional stake open.
 
 use hellas_kernel::{
-    EdgeId, Funding, NetworkId, PartyAuth, PayloadHash, SigVerifier, Terms, TermsProfile, Tx,
-    WorkPaymentTerms, WorkStakeBondTerms, verify_party,
+    BlockHeight, EdgeId, Funding, NetworkId, Parties, PartyAuth, PartyKeys, PayloadHash,
+    SigVerifier, Terms, TermsProfile, Tx, WorkPaymentStake, WorkPaymentTerms, WorkStakeBondTerms,
+    verify_party,
 };
 use hellas_xet::XetFileHasher;
 
@@ -58,10 +12,37 @@ use hellas_auth::Digest;
 /// Domain of the bundle digest. An endpoint records the revision it
 /// exported by this digest, so it must not collide with any other body
 /// this crate hashes.
-const SETUP_BUNDLE: &[u8] = b"hellas.work.channel-setup-bundle.v2";
+const SETUP_BUNDLE: &[u8] = b"hellas.work.channel-setup-bundle.v3";
 
 /// First byte of every encoded bundle.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
+
+/// Stable route and journal identity assigned by the first setup revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SetupId(Digest);
+
+impl SetupId {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Digest::from_bytes(bytes))
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        self.0.into_bytes()
+    }
+}
+
+impl From<EdgeId> for SetupId {
+    fn from(edge: EdgeId) -> Self {
+        Self::from_bytes(edge.to_bytes())
+    }
+}
 
 /// Why a setup bundle is not one this endpoint may act on.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -92,6 +73,10 @@ pub enum SetupBundleError {
     /// The payment terms embed a different bond than the one signed.
     #[error("the payment terms embed other bond terms than the bundle's own")]
     BondWitnessMismatch,
+    #[error("payment terms differ from the unstaked offer")]
+    UnbondedTermsMismatch,
+    #[error("the client stake signature must match the offer's stake shape")]
+    BondAuthorizationMismatch,
     /// The payment terms name a different bond edge than the signed
     /// bond funding and terms produce.
     #[error("the payment terms name bond edge {named:?}, not the derived {derived:?}")]
@@ -135,22 +120,26 @@ pub enum SetupBundleError {
     },
 }
 
-/// One revision of the offline two-Open handshake.
-///
-/// The bond leg is present in every revision, so it is the struct; what
-/// changes is how far the handshake has got, and that is the stage. The
-/// stage carries the data its revision adds, so a bundle that claims to
-/// be countersigned but has no countersignature is not a state this type
-/// can be in.
+/// A revision of the paid setup exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkChannelSetupBundleV2 {
+pub struct WorkChannelSetupBundleV3 {
     network: NetworkId,
-    bond_funding: Funding,
-    bond_terms: WorkStakeBondTerms,
-    // Store the initial witness on the heap like later-stage witnesses, so
-    // retained bundle copies do not inflate composed async poll frames.
-    provider_bond_auth: Box<PartyAuth>,
+    stake: SetupStake,
     stage: SetupStage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SetupStake {
+    Bonded {
+        funding: Funding,
+        terms: Box<WorkStakeBondTerms>,
+        provider_auth: Box<PartyAuth>,
+    },
+    Unbonded {
+        parties: Parties,
+        horizon: BlockHeight,
+        nonce: Digest,
+    },
 }
 
 /// How far the handshake has got, and what that revision added.
@@ -161,7 +150,7 @@ pub struct WorkChannelSetupBundleV2 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SetupStage {
     /// Revision 1: the provider has signed the bond.
-    BondProposed,
+    Offered,
     /// Revision 2: the client has countersigned the bond and signed a
     /// payment open over it.
     PaymentProposed(Box<PaymentLeg>),
@@ -172,7 +161,7 @@ enum SetupStage {
 /// What the client's revision adds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PaymentLeg {
-    client_bond_auth: PartyAuth,
+    client_bond_auth: Option<PartyAuth>,
     funding: Funding,
     terms: WorkPaymentTerms,
     client_auth: PartyAuth,
@@ -186,14 +175,14 @@ impl SetupStage {
     /// bundle can still name it.
     const fn revision(&self) -> u8 {
         match self {
-            Self::BondProposed => 1,
+            Self::Offered => 1,
             Self::PaymentProposed(_) => 2,
             Self::Complete(..) => 3,
         }
     }
 }
 
-impl WorkChannelSetupBundleV2 {
+impl WorkChannelSetupBundleV3 {
     /// Starts the handshake: the provider's staked funding, the bond
     /// terms, and the provider's signature over that open.
     ///
@@ -207,45 +196,52 @@ impl WorkChannelSetupBundleV2 {
         bond_terms: WorkStakeBondTerms,
         provider_bond_auth: PartyAuth,
     ) -> Result<Self, SetupBundleError> {
-        check_funding_disjoint(&bond_funding, None)?;
+        check_funding_disjoint(Some(&bond_funding), None)?;
         Ok(Self {
             network,
-            bond_funding,
-            bond_terms,
-            provider_bond_auth: Box::new(provider_bond_auth),
-            stage: SetupStage::BondProposed,
+            stake: SetupStake::Bonded {
+                funding: bond_funding,
+                terms: Box::new(bond_terms),
+                provider_auth: Box::new(provider_bond_auth),
+            },
+            stage: SetupStage::Offered,
         })
     }
 
-    /// Countersigns the bond and proposes the payment channel over it.
-    ///
-    /// The client fixes both of its own choices here — which coins it
-    /// locks and what the channel's terms are — in the same revision
-    /// that releases its bond signature. It cannot be asked to stake a
-    /// countersignature on a bond and only afterwards learn what channel
-    /// it will be asked to fund over it.
-    ///
-    /// # Errors
-    ///
-    /// [`SetupBundleError::WrongStage`] from any revision but the
-    /// first, [`SetupBundleError::BondWitnessMismatch`] or
-    /// [`SetupBundleError::BondEdgeMismatch`] when the payment terms
-    /// are over some other bond, and
-    /// [`SetupBundleError::DuplicateFunding`] when a coin funds both.
-    pub fn countersign_bond_and_propose_payment(
+    /// Starts an unstaked offer over these payment parties and horizon.
+    #[must_use]
+    pub const fn propose_unbonded(
+        network: NetworkId,
+        parties: Parties,
+        horizon: BlockHeight,
+        nonce: Digest,
+    ) -> Self {
+        Self {
+            network,
+            stake: SetupStake::Unbonded {
+                parties,
+                horizon,
+                nonce,
+            },
+            stage: SetupStage::Offered,
+        }
+    }
+
+    /// Advances the offer with client's payment signature and any bond countersignature.
+    pub fn propose_payment(
         mut self,
-        client_bond_auth: PartyAuth,
+        client_bond_auth: Option<PartyAuth>,
         payment_funding: Funding,
         payment_terms: WorkPaymentTerms,
         client_payment_auth: PartyAuth,
     ) -> Result<Self, SetupBundleError> {
-        if !matches!(self.stage, SetupStage::BondProposed) {
+        if !matches!(self.stage, SetupStage::Offered) {
             return Err(SetupBundleError::WrongStage {
                 actual: self.revision(),
             });
         }
-        check_payment_over_bond(&self.bond_funding, &self.bond_terms, &payment_terms)?;
-        check_funding_disjoint(&self.bond_funding, Some(&payment_funding))?;
+        self.check_payment_terms(&payment_terms, client_bond_auth.is_some())?;
+        check_funding_disjoint(self.bond_funding(), Some(&payment_funding))?;
         self.stage = SetupStage::PaymentProposed(Box::new(PaymentLeg {
             client_bond_auth,
             funding: payment_funding,
@@ -286,7 +282,7 @@ impl WorkChannelSetupBundleV2 {
 
     const fn payment(&self) -> Option<&PaymentLeg> {
         match &self.stage {
-            SetupStage::BondProposed => None,
+            SetupStage::Offered => None,
             SetupStage::PaymentProposed(leg) | SetupStage::Complete(leg, _) => Some(leg),
         }
     }
@@ -304,37 +300,95 @@ impl WorkChannelSetupBundleV2 {
         self.network
     }
 
-    /// Returns the bond edge this setup will create.
+    /// Returns the identity used to route all setup revisions.
     #[must_use]
-    pub fn bond_edge(&self) -> EdgeId {
-        Tx::edge_id_of(
-            &self.bond_funding,
-            &Terms::work_stake_bond(self.bond_terms.clone()),
-        )
+    pub fn setup_id(&self) -> SetupId {
+        if let Some(edge) = self.bond_edge() {
+            return edge.into();
+        }
+        let mut hasher = XetFileHasher::new();
+        hasher.update(b"hellas.work.unbonded-setup.v1");
+        hasher.update(&self.initial_bytes());
+        SetupId(hasher.finalize())
     }
 
-    /// Returns the stake-bond terms fixed by the provider's first revision.
-    ///
-    /// These terms are present at every revision. In particular, startup can
-    /// verify a configured client's settlement key against their taker before
-    /// that client has answered the offer and before a payment leg exists.
+    /// Returns the stake edge, if the offer commits one.
     #[must_use]
-    pub const fn bond_terms(&self) -> &WorkStakeBondTerms {
-        &self.bond_terms
+    pub fn bond_edge(&self) -> Option<EdgeId> {
+        match &self.stake {
+            SetupStake::Bonded { funding, terms, .. } => Some(Tx::edge_id_of(
+                funding,
+                &Terms::work_stake_bond(terms.as_ref().clone()),
+            )),
+            SetupStake::Unbonded { .. } => None,
+        }
     }
 
-    /// Returns the funding the provider stakes, fixed by its first revision.
-    ///
-    /// Beside [`Self::bond_open`] rather than instead of it, and the two are
-    /// reachable at different revisions. The Open is executable only once the
-    /// client has countersigned; these coins are encumbered from the moment
-    /// the provider signs, because the signature over that exact funding is
-    /// already exported. A provider asking which coins its own retained
-    /// proposals already promise therefore has to read them here — off the
-    /// Open, an offer nobody has answered would look like it staked nothing.
+    /// Returns the signed stake terms when the offer is staked.
     #[must_use]
-    pub const fn bond_funding(&self) -> &Funding {
-        &self.bond_funding
+    pub fn bond_terms(&self) -> Option<&WorkStakeBondTerms> {
+        match &self.stake {
+            SetupStake::Bonded { terms, .. } => Some(terms),
+            SetupStake::Unbonded { .. } => None,
+        }
+    }
+
+    /// Returns the funding committed in a staked offer.
+    #[must_use]
+    pub const fn bond_funding(&self) -> Option<&Funding> {
+        match &self.stake {
+            SetupStake::Bonded { funding, .. } => Some(funding),
+            SetupStake::Unbonded { .. } => None,
+        }
+    }
+
+    /// Returns the offer parties in payment order.
+    #[must_use]
+    pub fn payment_parties(&self) -> Parties {
+        match &self.stake {
+            SetupStake::Bonded { terms, .. } => {
+                Parties::new(terms.parties.taker(), terms.parties.maker())
+            }
+            SetupStake::Unbonded { parties, .. } => *parties,
+        }
+    }
+
+    /// Returns the client offered this payment channel.
+    #[must_use]
+    pub fn client(&self) -> PartyKeys {
+        self.payment_parties().maker()
+    }
+
+    /// Returns the provider offering this payment channel.
+    #[must_use]
+    pub fn provider(&self) -> PartyKeys {
+        self.payment_parties().taker()
+    }
+
+    /// Returns the common cutoff for admitting work.
+    #[must_use]
+    pub fn admission_horizon(&self) -> BlockHeight {
+        match &self.stake {
+            SetupStake::Bonded { terms, .. } => terms.timeout,
+            SetupStake::Unbonded { horizon, .. } => *horizon,
+        }
+    }
+
+    /// Returns the stake commitment for the payment terms.
+    #[must_use]
+    pub fn payment_stake(&self) -> WorkPaymentStake {
+        match &self.stake {
+            SetupStake::Bonded { funding, terms, .. } => WorkPaymentStake::Bonded {
+                bond_edge: Tx::edge_id_of(funding, &Terms::work_stake_bond(terms.as_ref().clone())),
+                bond_terms: terms.as_ref().clone(),
+            },
+            SetupStake::Unbonded {
+                parties, horizon, ..
+            } => WorkPaymentStake::Unbonded {
+                parties: *parties,
+                horizon: *horizon,
+            },
+        }
     }
 
     /// Returns the payment edge this setup will create, once the client
@@ -367,12 +421,15 @@ impl WorkChannelSetupBundleV2 {
 
     /// Returns the hash both parties sign to authorize the bond open.
     #[must_use]
-    pub fn bond_open_hash(&self) -> PayloadHash {
-        Tx::open_hash(
+    pub fn bond_open_hash(&self) -> Option<PayloadHash> {
+        let SetupStake::Bonded { funding, terms, .. } = &self.stake else {
+            return None;
+        };
+        Some(Tx::open_hash(
             self.network,
-            &self.bond_funding,
-            &Terms::work_stake_bond(self.bond_terms.clone()),
-        )
+            funding,
+            &Terms::work_stake_bond(terms.as_ref().clone()),
+        ))
     }
 
     /// Returns the hash both parties sign to authorize the payment
@@ -402,12 +459,20 @@ impl WorkChannelSetupBundleV2 {
     /// and the transaction's two authorizations are in that order.
     #[must_use]
     pub fn bond_open(&self) -> Option<Tx> {
+        let SetupStake::Bonded {
+            funding,
+            terms,
+            provider_auth,
+        } = &self.stake
+        else {
+            return None;
+        };
         let payment = self.payment()?;
         Some(Tx::open(
-            self.bond_funding.clone(),
-            Terms::work_stake_bond(self.bond_terms.clone()),
-            self.provider_bond_auth.as_ref().clone(),
-            payment.client_bond_auth.clone(),
+            funding.clone(),
+            Terms::work_stake_bond(terms.as_ref().clone()),
+            provider_auth.as_ref().clone(),
+            payment.client_bond_auth.clone()?,
         ))
     }
 
@@ -429,51 +494,44 @@ impl WorkChannelSetupBundleV2 {
         ))
     }
 
-    /// Checks every signature and structural rule this revision
-    /// carries.
-    ///
-    /// Run on import, before the receiving endpoint releases its own
-    /// next signature. What it establishes is that the bytes in hand are
-    /// a coherent proposal already signed by the other party — not that
-    /// the coins behind it are live, which no signature can say.
-    ///
-    /// The party each signature is checked against comes from the
-    /// terms, never from the bundle's shape: the bond's maker is the
-    /// provider and the payment's maker is the client, and both are read
-    /// out of the same `bond_terms.parties`.
-    ///
-    /// # Errors
-    ///
-    /// [`SetupBundleError::BadAuthorization`] for a signature that is
-    /// not this party's over these bytes, plus the structural errors
-    /// [`Self::countersign_bond_and_propose_payment`] raises — checked
-    /// again here because an imported bundle was built somewhere else.
+    /// Checks the signatures and funding bindings carried by this revision.
     pub fn check<V: SigVerifier>(&self, verifier: &V) -> Result<(), SetupBundleError> {
-        // Every witness carries its authority; the kernel selects its committed key.
-        let provider = self.bond_terms.parties.maker();
-        let client = self.bond_terms.parties.taker();
-
-        check_funding_disjoint(&self.bond_funding, self.payment().map(|leg| &leg.funding))?;
-
-        let bond_hash = self.bond_open_hash();
-        if !verify_party(verifier, &self.provider_bond_auth, provider, bond_hash) {
-            return Err(SetupBundleError::BadAuthorization {
-                slot: "bond open",
-                party: "the provider",
-            });
+        let provider = self.provider();
+        let client = self.client();
+        check_funding_disjoint(self.bond_funding(), self.payment_funding())?;
+        if let SetupStake::Bonded {
+            funding,
+            terms,
+            provider_auth,
+        } = &self.stake
+        {
+            let hash = Tx::open_hash(
+                self.network,
+                funding,
+                &Terms::work_stake_bond(terms.as_ref().clone()),
+            );
+            if !verify_party(verifier, provider_auth, provider, hash) {
+                return Err(SetupBundleError::BadAuthorization {
+                    slot: "bond open",
+                    party: "the provider",
+                });
+            }
+            if let Some(auth) = self
+                .payment()
+                .and_then(|payment| payment.client_bond_auth.as_ref())
+                && !verify_party(verifier, auth, client, hash)
+            {
+                return Err(SetupBundleError::BadAuthorization {
+                    slot: "bond open",
+                    party: "the client",
+                });
+            }
         }
 
         let Some(payment) = self.payment() else {
             return Ok(());
         };
-        check_payment_over_bond(&self.bond_funding, &self.bond_terms, &payment.terms)?;
-        if !verify_party(verifier, &payment.client_bond_auth, client, bond_hash) {
-            return Err(SetupBundleError::BadAuthorization {
-                slot: "bond open",
-                party: "the client",
-            });
-        }
-
+        self.check_payment_terms(&payment.terms, payment.client_bond_auth.is_some())?;
         let payment_hash = self.leg_open_hash(payment);
         if !verify_party(verifier, &payment.client_auth, client, payment_hash) {
             return Err(SetupBundleError::BadAuthorization {
@@ -490,6 +548,25 @@ impl WorkChannelSetupBundleV2 {
             });
         }
         Ok(())
+    }
+
+    fn check_payment_terms(
+        &self,
+        terms: &WorkPaymentTerms,
+        has_bond_auth: bool,
+    ) -> Result<(), SetupBundleError> {
+        if has_bond_auth != self.bond_terms().is_some() {
+            return Err(SetupBundleError::BondAuthorizationMismatch);
+        }
+        match &self.stake {
+            SetupStake::Bonded {
+                funding,
+                terms: bond,
+                ..
+            } => check_payment_over_bond(funding, bond, terms),
+            SetupStake::Unbonded { .. } if terms.stake == self.payment_stake() => Ok(()),
+            SetupStake::Unbonded { .. } => Err(SetupBundleError::UnbondedTermsMismatch),
+        }
     }
 
     /// Checks that `self` is the next revision of `previous`, changing
@@ -538,18 +615,45 @@ impl WorkChannelSetupBundleV2 {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![FORMAT_VERSION, self.revision()];
-        push(&mut out, &self.network);
-        push(&mut out, &self.bond_funding);
-        push(&mut out, &Terms::work_stake_bond(self.bond_terms.clone()));
-        push(&mut out, self.provider_bond_auth.as_ref());
+        out.extend_from_slice(&self.initial_bytes());
         if let Some(payment) = self.payment() {
-            push(&mut out, &payment.client_bond_auth);
+            if let Some(auth) = &payment.client_bond_auth {
+                push(&mut out, auth);
+            }
             push(&mut out, &payment.funding);
             push(&mut out, &Terms::work_payment(payment.terms.clone()));
             push(&mut out, &payment.client_auth);
         }
         if let Some(provider_auth) = self.provider_payment_auth() {
             push(&mut out, provider_auth);
+        }
+        out
+    }
+
+    fn initial_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push(&mut out, &self.network);
+        match &self.stake {
+            SetupStake::Bonded {
+                funding,
+                terms,
+                provider_auth,
+            } => {
+                out.push(1);
+                push(&mut out, funding);
+                push(&mut out, &Terms::work_stake_bond(terms.as_ref().clone()));
+                push(&mut out, provider_auth.as_ref());
+            }
+            SetupStake::Unbonded {
+                parties,
+                horizon,
+                nonce,
+            } => {
+                out.push(0);
+                push(&mut out, parties);
+                push(&mut out, horizon);
+                out.extend_from_slice(nonce.as_bytes());
+            }
         }
         out
     }
@@ -578,26 +682,45 @@ impl WorkChannelSetupBundleV2 {
         }
 
         let network = cursor.network().ok_or(SetupBundleError::Malformed)?;
-        let bond_funding: Funding = cursor.field().ok_or(SetupBundleError::Malformed)?;
-        let bond_terms = match cursor
-            .field::<Terms>()
-            .ok_or(SetupBundleError::Malformed)?
-            .profile()
-        {
-            TermsProfile::WorkStakeBond(terms) => terms.clone(),
-            _ => {
-                return Err(SetupBundleError::WrongTermsShape {
-                    slot: "bond",
-                    expected: "work-stake bond",
-                });
+        let proposal = match cursor.byte().ok_or(SetupBundleError::Malformed)? {
+            1 => {
+                let funding: Funding = cursor.field().ok_or(SetupBundleError::Malformed)?;
+                let terms = match cursor
+                    .field::<Terms>()
+                    .ok_or(SetupBundleError::Malformed)?
+                    .profile()
+                {
+                    TermsProfile::WorkStakeBond(terms) => terms.clone(),
+                    _ => {
+                        return Err(SetupBundleError::WrongTermsShape {
+                            slot: "bond",
+                            expected: "work-stake bond",
+                        });
+                    }
+                };
+                let auth: PartyAuth = cursor.field().ok_or(SetupBundleError::Malformed)?;
+                Self::propose_bond(network, funding, terms, auth)?
             }
+            0 => Self::propose_unbonded(
+                network,
+                cursor.field().ok_or(SetupBundleError::Malformed)?,
+                cursor.field().ok_or(SetupBundleError::Malformed)?,
+                Digest::from_bytes(cursor.array().ok_or(SetupBundleError::Malformed)?),
+            ),
+            _ => return Err(SetupBundleError::Malformed),
         };
-        let provider_bond_auth: PartyAuth = cursor.field().ok_or(SetupBundleError::Malformed)?;
-
         let bundle = if revision == 1 {
-            Self::propose_bond(network, bond_funding, bond_terms, provider_bond_auth)?
+            proposal
         } else {
-            let client_bond_auth: PartyAuth = cursor.field().ok_or(SetupBundleError::Malformed)?;
+            let client_bond_auth = if proposal.bond_terms().is_some() {
+                Some(
+                    cursor
+                        .field::<PartyAuth>()
+                        .ok_or(SetupBundleError::Malformed)?,
+                )
+            } else {
+                None
+            };
             let payment_funding: Funding = cursor.field().ok_or(SetupBundleError::Malformed)?;
             let payment_terms = match cursor
                 .field::<Terms>()
@@ -614,14 +737,12 @@ impl WorkChannelSetupBundleV2 {
             };
             let client_payment_auth: PartyAuth =
                 cursor.field().ok_or(SetupBundleError::Malformed)?;
-            let proposed =
-                Self::propose_bond(network, bond_funding, bond_terms, provider_bond_auth)?
-                    .countersign_bond_and_propose_payment(
-                        client_bond_auth,
-                        payment_funding,
-                        payment_terms,
-                        client_payment_auth,
-                    )?;
+            let proposed = proposal.propose_payment(
+                client_bond_auth,
+                payment_funding,
+                payment_terms,
+                client_payment_auth,
+            )?;
             if revision == 2 {
                 proposed
             } else {
@@ -682,11 +803,11 @@ fn check_payment_over_bond(
 /// cannot also fund the payment, and the kernel would refuse the second
 /// transaction after all four signatures had been exchanged.
 fn check_funding_disjoint(
-    bond: &Funding,
+    bond: Option<&Funding>,
     payment: Option<&Funding>,
 ) -> Result<(), SetupBundleError> {
     let mut seen = std::collections::BTreeSet::new();
-    for funding in core::iter::once(bond).chain(payment) {
+    for funding in bond.into_iter().chain(payment) {
         for coin in funding.maker().iter().chain(funding.taker().iter()) {
             if !seen.insert(*coin) {
                 return Err(SetupBundleError::DuplicateFunding { coin: *coin });

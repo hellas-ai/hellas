@@ -49,7 +49,7 @@ pub async fn recover_content(
         .filter(|entry| entry.role == Role::Client)
     {
         let setup =
-            SetupStore::open_existing(root, network, entry.bond_edge, Role::Client, &verifier)
+            SetupStore::open_existing(root, network, entry.setup_id, Role::Client, &verifier)
                 .await?
                 .into_state()
                 .await;
