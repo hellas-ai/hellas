@@ -723,7 +723,7 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             PaymentAdmission::Proposes(Box::new(policy.clone())),
         );
         setup.import(&proposal.encode()).await.unwrap();
-        let terms = payment_terms(&fixture.config, &policy, &proposal, 601);
+        let terms = policy.payment_terms(proposal.payment_stake(), 601);
         let payment_funding = Funding::new(
             hellas_kernel::List::take(
                 [hellas_kernel::CoinId::from_bytes([91; 32]); hellas_kernel::MAX_PARTY_INPUTS],

@@ -683,17 +683,7 @@ fn revision_two(
 ) -> hellas_channel::model::bundle::WorkChannelSetupBundleV3 {
     let one = &offer.offer().proposal;
     let policy = &offer.offer().policy;
-    let terms = hellas_kernel::WorkPaymentTerms {
-        timing: policy.timing,
-        stake: one.payment_stake(),
-        omission_bond: omission,
-        private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
-            policy.network,
-            &policy.policy_salt,
-            &policy.channel_policy,
-        ),
-        start_validity_blocks: hellas_kernel::MAX_START_VALIDITY_BLOCKS,
-    };
+    let terms = policy.payment_terms(one.payment_stake(), omission);
     let payment = hellas_kernel::Tx::open_hash(
         policy.network,
         &funding,

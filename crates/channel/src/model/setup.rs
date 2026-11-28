@@ -228,6 +228,25 @@ pub struct ProviderChannelPolicy {
 }
 
 impl ProviderChannelPolicy {
+    /// Builds the payment terms a client proposes from this policy and the offered stake.
+    pub fn payment_terms(
+        &self,
+        stake: hellas_kernel::WorkPaymentStake,
+        omission_bond: u64,
+    ) -> WorkPaymentTerms {
+        WorkPaymentTerms {
+            timing: self.timing,
+            stake,
+            private_policy_commitment: crate::model::work::private_policy_commitment(
+                self.network,
+                &self.policy_salt,
+                &self.channel_policy,
+            ),
+            start_validity_blocks: MAX_START_VALIDITY_BLOCKS,
+            omission_bond,
+        }
+    }
+
     /// Builds the close-only descriptor a client must arm before exporting
     /// revision 2.
     ///

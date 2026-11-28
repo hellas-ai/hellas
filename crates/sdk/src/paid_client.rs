@@ -28,7 +28,7 @@ use hellas_chain::LightClient as _;
 use hellas_chain::client::RemoteLightClient;
 use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
-use hellas_channel::model::work::{private_policy_commitment, work_content};
+use hellas_channel::model::work::work_content;
 use hellas_channel::work::{
     ClientChannel as _, ClientEndpoint, ClientObserver, ClientService, JobProposal, propose_work,
     resume_work_proposal,
@@ -40,10 +40,7 @@ use hellas_channel::work_handshake::{
 use hellas_channel::work_open::{SetupAdvance, SetupProgress};
 use hellas_channel::work_store::{Role, SetupStore};
 use hellas_client::work::payment::pay_for_result;
-use hellas_kernel::{
-    EdgeId, Funding, MAX_START_VALIDITY_BLOCKS, Secp256k1Signer, Secp256k1Verifier,
-    WorkPaymentTerms,
-};
+use hellas_kernel::{EdgeId, Funding, Secp256k1Signer, Secp256k1Verifier, WorkPaymentTerms};
 use hellas_rpc::protocol::invocation::PreparedInvocation;
 use hellas_store::content::{LocalStore, Scope};
 use hellas_wire::ServiceMarker;
@@ -655,7 +652,7 @@ impl PaidWorkSession {
             .await?;
         }
         if setup.state().revision() == Some(1) {
-            let terms = payment_terms(config, &policy, &bundle, omission_bond);
+            let terms = policy.payment_terms(bundle.payment_stake(), omission_bond);
             propose_client_payment(
                 &mut setup,
                 owner.principal(),
@@ -1618,25 +1615,6 @@ pub(crate) fn check_request(
     }
     policy.invocation_policy.admit(prepared, &caller)?;
     Ok(())
-}
-
-fn payment_terms(
-    config: &WorkConfig,
-    policy: &ProviderChannelPolicy,
-    bundle: &hellas_channel::model::bundle::WorkChannelSetupBundleV3,
-    omission_bond: u64,
-) -> WorkPaymentTerms {
-    WorkPaymentTerms {
-        timing: policy.timing,
-        stake: bundle.payment_stake(),
-        private_policy_commitment: private_policy_commitment(
-            config.network(),
-            &policy.policy_salt,
-            &policy.channel_policy,
-        ),
-        start_validity_blocks: MAX_START_VALIDITY_BLOCKS,
-        omission_bond,
-    }
 }
 
 async fn drive_setup(

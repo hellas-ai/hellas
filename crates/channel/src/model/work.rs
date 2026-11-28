@@ -192,82 +192,37 @@ pub trait PrivateRecord: Sized {
     fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError>;
 }
 
-/// A channel-private record whose envelope is managed by the channel codec.
-pub trait FixedPrivateRecord: Sized {
-    /// This record's tag byte.
-    const TAG: u8;
-    /// Bytes the body occupies. Every record here is fixed-width.
-    const BODY_SIZE: usize;
-
-    /// Appends the body's canonical bytes.
-    fn encode_body(&self, out: &mut Vec<u8>);
-
-    /// Reads a body from exactly [`Self::BODY_SIZE`] bytes.
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError>;
+pub(crate) fn record_buffer(tag: u8, size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&[FORMAT_VERSION, tag]);
+    bytes
 }
 
-impl<R: FixedPrivateRecord> PrivateRecord for R {
-    const ENCODED_SIZE: usize = ENVELOPE_SIZE + R::BODY_SIZE;
-
-    /// Returns the canonical encoding, envelope included.
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::ENCODED_SIZE);
-        out.push(FORMAT_VERSION);
-        out.push(Self::TAG);
-        self.encode_body(&mut out);
-        debug_assert_eq!(out.len(), Self::ENCODED_SIZE);
-        out
+pub(crate) fn record_body(
+    bytes: &[u8],
+    tag: u8,
+    size: usize,
+) -> Result<BodyReader<'_>, PaidWorkError> {
+    if bytes.len() != size {
+        return Err(PaidWorkError::RecordLength {
+            expected: size,
+            actual: bytes.len(),
+        });
     }
-
-    /// Decodes exactly one record, rejecting any other spelling.
-    ///
-    /// The length is checked first and exactly: these records are
-    /// fixed-width, so a truncated body and a trailing byte are the same
-    /// mistake and get the same refusal.
-    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
-        if bytes.len() != Self::ENCODED_SIZE {
-            return Err(PaidWorkError::RecordLength {
-                expected: Self::ENCODED_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let (envelope, body) = bytes.split_at(ENVELOPE_SIZE);
-        match envelope {
-            [FORMAT_VERSION, tag] if *tag == Self::TAG => {}
-            [FORMAT_VERSION, tag] => {
-                return Err(PaidWorkError::WrongRecordTag {
-                    expected: Self::TAG,
-                    actual: *tag,
-                });
-            }
-            [version, _] => {
-                return Err(PaidWorkError::UnknownFormatVersion { actual: *version });
-            }
-            _ => {
-                return Err(PaidWorkError::RecordLength {
-                    expected: Self::ENCODED_SIZE,
-                    actual: bytes.len(),
-                });
-            }
-        }
-        let mut reader = BodyReader { bytes: body };
-        let record = Self::decode_body(&mut reader)?;
-        // Unreachable while every `decode_body` reads exactly
-        // `BODY_SIZE` bytes, which is what the length check above
-        // already guaranteed it was handed. It is kept because that is a
-        // property of separate implementations rather than of this
-        // one: a field dropped from a `decode_body` whose `BODY_SIZE`
-        // was left alone leaves bytes here, and this is the only place
-        // that would notice. No test isolates it, and none claims to.
-        if reader.bytes.is_empty() {
-            Ok(record)
-        } else {
-            Err(PaidWorkError::RecordLength {
-                expected: Self::ENCODED_SIZE,
-                actual: bytes.len(),
-            })
-        }
+    let version = bytes[0];
+    if version != FORMAT_VERSION {
+        return Err(PaidWorkError::UnknownFormatVersion { actual: version });
     }
+    let actual = bytes[1];
+    if actual != tag {
+        return Err(PaidWorkError::WrongRecordTag {
+            expected: tag,
+            actual,
+        });
+    }
+    Ok(BodyReader {
+        bytes: &bytes[ENVELOPE_SIZE..],
+    })
 }
 
 /// Static per-channel credit policy, committed at channel setup.
@@ -288,16 +243,18 @@ pub struct PaidChannelPolicyV1 {
     pub delivery_credit_limit: u64,
 }
 
-impl FixedPrivateRecord for PaidChannelPolicyV1 {
-    const TAG: u8 = tag::PAID_CHANNEL_POLICY;
-    const BODY_SIZE: usize = 2 * 8;
+impl PrivateRecord for PaidChannelPolicyV1 {
+    const ENCODED_SIZE: usize = ENVELOPE_SIZE + 2 * 8;
 
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        put_u64(out, self.compute_credit_limit);
-        put_u64(out, self.delivery_credit_limit);
+    fn encode(&self) -> Vec<u8> {
+        let mut out = record_buffer(tag::PAID_CHANNEL_POLICY, Self::ENCODED_SIZE);
+        put_u64(&mut out, self.compute_credit_limit);
+        put_u64(&mut out, self.delivery_credit_limit);
+        out
     }
 
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        let mut reader = record_body(bytes, tag::PAID_CHANNEL_POLICY, Self::ENCODED_SIZE)?;
         Ok(Self {
             compute_credit_limit: reader.u64()?,
             delivery_credit_limit: reader.u64()?,
@@ -360,17 +317,19 @@ pub struct PaymentBindingV1 {
     pub certificate_digest: PayloadHash,
 }
 
-impl FixedPrivateRecord for PaymentBindingV1 {
-    const TAG: u8 = tag::PAYMENT_BINDING;
-    const BODY_SIZE: usize = 3 * 32;
+impl PrivateRecord for PaymentBindingV1 {
+    const ENCODED_SIZE: usize = ENVELOPE_SIZE + 3 * 32;
 
-    fn encode_body(&self, out: &mut Vec<u8>) {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = record_buffer(tag::PAYMENT_BINDING, Self::ENCODED_SIZE);
         out.extend_from_slice(self.work_id.as_bytes());
         out.extend_from_slice(self.result_digest.as_bytes());
         out.extend_from_slice(self.certificate_digest.as_bytes());
+        out
     }
 
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        let mut reader = record_body(bytes, tag::PAYMENT_BINDING, Self::ENCODED_SIZE)?;
         Ok(Self {
             work_id: Digest::from_bytes(reader.bytes32()?),
             result_digest: Digest::from_bytes(reader.bytes32()?),
@@ -761,81 +720,6 @@ pub fn bound_delivery_request_digest(
 #[must_use]
 pub const fn signing_hash(digest: Digest) -> PayloadHash {
     PayloadHash::from_bytes(digest.into_bytes())
-}
-
-/// Funding arithmetic shared by every paid invocation. Application admission
-/// separately opens the signed policy and prepared-input commitments.
-pub(crate) fn check_authorization_core(
-    channel: &PaidChannel,
-    authorization: &WorkAuthorization,
-    policy_digest: Digest,
-    fixed_price: u64,
-    finalized_height: u64,
-) -> Result<Digest, PaidWorkError> {
-    let terms = channel.payment_terms();
-    let expected = [
-        (
-            "channel_id",
-            authorization.channel_id.as_bytes() == channel.id.as_bytes(),
-        ),
-        (
-            "work_policy_digest",
-            authorization.work_policy_digest.as_bytes() == policy_digest.as_bytes(),
-        ),
-    ];
-    for (field, holds) in expected {
-        if !holds {
-            return Err(PaidWorkError::Mismatch { field });
-        }
-    }
-
-    let max_job_price = terms
-        .bond()
-        .map_or(u64::MAX, |(_, bond)| bond.max_job_price);
-    if authorization.price == 0 || authorization.price > max_job_price {
-        return Err(PaidWorkError::PriceOutOfRange {
-            price: authorization.price,
-            max_job_price,
-        });
-    }
-    if authorization.price != fixed_price {
-        return Err(PaidWorkError::Mismatch { field: "price" });
-    }
-
-    let credit = channel.channel_policy();
-    for (field, limit) in [
-        (
-            "price against compute_credit_limit",
-            credit.compute_credit_limit,
-        ),
-        (
-            "price against delivery_credit_limit",
-            credit.delivery_credit_limit,
-        ),
-    ] {
-        if limit < authorization.price {
-            return Err(PaidWorkError::OverEnvelope {
-                field,
-                actual: authorization.price,
-                limit,
-            });
-        }
-    }
-
-    let deadlines = channel.deadlines(authorization)?;
-    if finalized_height < authorization.anchor.height.get() {
-        return Err(PaidWorkError::Mismatch {
-            field: "proposal anchor is in the future",
-        });
-    }
-    if finalized_height > deadlines.acceptance.get() {
-        return Err(PaidWorkError::AcceptanceExpired {
-            height: finalized_height,
-            deadline: deadlines.acceptance.get(),
-        });
-    }
-
-    Ok(work_id(channel, authorization))
 }
 
 // ── Carrying a transcript ─────────────────────────────────────────────

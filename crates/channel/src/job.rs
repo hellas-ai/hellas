@@ -2,7 +2,7 @@
 use crate::model::grant::GrantJobAuthorizationV1;
 use crate::model::work::{
     EncodedNetwork, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization, WorkResult,
-    WorkResultOutcome, check_authorization_core, rpc_content, work_content, work_id, xfh,
+    WorkResultOutcome, rpc_content, work_content, work_id, xfh,
 };
 use hellas_auth::{Digest, PublicKey};
 use hellas_kernel::{Key, NetworkId, WorkRetention};
@@ -139,20 +139,73 @@ pub fn propose(
     })
 }
 
+/// Checks the signed terms, credit and acceptance window of a paid proposal.
 pub fn check_authorization(
     channel: &PaidChannel,
-    a: &WorkAuthorization,
+    authorization: &WorkAuthorization,
     policy: &InvocationPolicy,
     fixed_price: u64,
-    height: u64,
+    finalized_height: u64,
 ) -> Result<Digest, PaidWorkError> {
-    check_authorization_core(
-        channel,
-        a,
-        policy_digest(channel.network(), channel.id(), policy)?,
-        fixed_price,
-        height,
-    )
+    if authorization.channel_id != channel.id() {
+        return Err(PaidWorkError::Mismatch {
+            field: "channel_id",
+        });
+    }
+    if authorization.work_policy_digest != policy_digest(channel.network(), channel.id(), policy)? {
+        return Err(PaidWorkError::Mismatch {
+            field: "work_policy_digest",
+        });
+    }
+
+    let max_job_price = channel
+        .payment_terms()
+        .bond()
+        .map_or(u64::MAX, |(_, bond)| bond.max_job_price);
+    if authorization.price == 0 || authorization.price > max_job_price {
+        return Err(PaidWorkError::PriceOutOfRange {
+            price: authorization.price,
+            max_job_price,
+        });
+    }
+    if authorization.price != fixed_price {
+        return Err(PaidWorkError::Mismatch { field: "price" });
+    }
+
+    let credit = channel.channel_policy();
+    for (field, limit) in [
+        (
+            "price against compute_credit_limit",
+            credit.compute_credit_limit,
+        ),
+        (
+            "price against delivery_credit_limit",
+            credit.delivery_credit_limit,
+        ),
+    ] {
+        if limit < authorization.price {
+            return Err(PaidWorkError::OverEnvelope {
+                field,
+                actual: authorization.price,
+                limit,
+            });
+        }
+    }
+
+    let deadlines = channel.deadlines(authorization)?;
+    if finalized_height < authorization.anchor.height.get() {
+        return Err(PaidWorkError::Mismatch {
+            field: "proposal anchor is in the future",
+        });
+    }
+    if finalized_height > deadlines.acceptance.get() {
+        return Err(PaidWorkError::AcceptanceExpired {
+            height: finalized_height,
+            deadline: deadlines.acceptance.get(),
+        });
+    }
+
+    Ok(work_id(channel, authorization))
 }
 
 /// Every input byte, identity, policy and funded retention rule is authenticated

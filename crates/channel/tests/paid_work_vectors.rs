@@ -18,9 +18,9 @@ use hellas_channel::test_support::channel as fixture;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, FixedPrivateRecord, PaidChannel, PaidChannelPolicyV1, PaidWorkError,
-        PaymentBindingV1, PrivateRecord, WorkAuthorization, WorkResult, WorkResultOutcome,
-        check_result, decode_transcript, encode_transcript, next_payment, payment_binding_digest,
+        CreditLedger, PaidChannel, PaidChannelPolicyV1, PaidWorkError, PaymentBindingV1,
+        PrivateRecord, WorkAuthorization, WorkResult, WorkResultOutcome, check_result,
+        decode_transcript, encode_transcript, next_payment, payment_binding_digest,
         private_policy_commitment, result_digest, work_id,
     },
 };
@@ -198,11 +198,9 @@ fn job_result(work_id: Digest) -> WorkResult {
 /// that silently grew a field would still round-trip.
 #[test]
 fn golden_record_encodings_are_pinned() {
-    assert_eq!(PaidChannelPolicyV1::BODY_SIZE, 16);
     assert_eq!(PaidChannelPolicyV1::ENCODED_SIZE, 18);
     assert_eq!(WorkAuthorization::ENCODED_SIZE, 331);
     assert_eq!(WorkResult::ENCODED_SIZE, 267);
-    assert_eq!(PaymentBindingV1::BODY_SIZE, 96);
     assert_eq!(PaymentBindingV1::ENCODED_SIZE, 98);
 
     assert_eq!(

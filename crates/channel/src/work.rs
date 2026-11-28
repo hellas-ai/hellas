@@ -522,7 +522,7 @@ pub struct CloseEndpoint {
 ///
 /// It owns one channel's journal and answers proposals on that channel
 /// alone. A proposal naming another channel is refused by
-/// [`crate::model::work::check_authorization`], never routed: routing many channels through
+/// [`crate::job::check_authorization`], never routed: routing many channels through
 /// one endpoint is a later concern, and pretending to do it here would
 /// mean an authorization whose `channel_id` selects its own validator.
 ///
