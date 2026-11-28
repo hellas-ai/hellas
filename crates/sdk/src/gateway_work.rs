@@ -626,14 +626,16 @@ impl Backend {
 
     /// Quote paid work before rendering a job. Saved jobs already carry their
     /// price and can execute without requesting another quote.
-    pub async fn quote(&mut self) -> Result<u64, crate::paid_client::PaidClientError> {
+    pub async fn quote(
+        &mut self,
+    ) -> Result<Option<crate::paid_client::PaidQuote>, crate::paid_client::PaidClientError> {
         let BackendState::Paid(paid) = &mut self.state else {
-            return Ok(0);
+            return Ok(None);
         };
         let quote = paid.quote().await?.clone();
         paid.options.expected_price = quote.policy.fixed_price;
-        paid.policy = Some(quote.policy.invocation_policy);
-        Ok(paid.options.expected_price)
+        paid.policy = Some(quote.policy.invocation_policy.clone());
+        Ok(Some(quote))
     }
 
     /// The one job `request` becomes under this target's terms.

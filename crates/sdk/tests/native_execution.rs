@@ -1121,6 +1121,7 @@ async fn paid_fixture_for(
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: PRICE,
+        max_lock: Default::default(),
         timeout: Some(Duration::from_secs(120)),
     };
     let approvals = Arc::new(Approvals::default());

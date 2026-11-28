@@ -15,6 +15,8 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
     for extra in [
         &["--settle"][..],
         &["--buy-again"],
+        &["--max-payment-blocks", "100"],
+        &["--max-close-window", "1m"],
         &["--validator", "ws://localhost"],
         &["--address", "127.0.0.1:1"],
     ] {

@@ -353,6 +353,7 @@ impl Runtime {
                         }),
                     apple_trust,
                     expected_price: *max_price,
+                    max_lock: Default::default(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
                 };
                 return Ok(PreparedBackend::Paid {

@@ -283,7 +283,7 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
 }
 
 #[tokio::test]
-async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_journal() {
+async fn a_quote_checks_collateral_price_and_lock_duration_before_funding() {
     let (mut policy, _, _) = fetch_request(Assurance::ProducerSigned);
     policy.expected_payment_values =
         hellas_kernel::EdgeValues::new(1000, 0, hellas_kernel::Fees::ZERO);
@@ -299,6 +299,7 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: policy.fixed_price,
+        max_lock: Default::default(),
         timeout: Some(Duration::from_secs(30)),
     };
     assert!(matches!(
@@ -323,12 +324,47 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
     ));
     let lower = PaidWorkOptions {
         expected_price: price - 1,
-        ..args
+        ..args.clone()
     };
     assert!(matches!(
         super::offer::check_policy(&lower, &policy, 51),
         Err(PaidClientError::PriceAbove { quoted, maximum }) if quoted == price && maximum == price - 1
     ));
+    policy.expected_payment_values =
+        hellas_kernel::EdgeValues::new(101, 0, hellas_kernel::Fees::ZERO);
+    let deadlines = super::offer::check_policy(&args, &policy, 51).unwrap();
+    let exact = LockLimit {
+        payment_blocks: deadlines.payment.get(),
+        close_window: Duration::from_millis(policy.timing.response_window_ms.get()),
+    };
+    let at_limit = PaidWorkOptions {
+        max_lock: exact,
+        ..args
+    };
+    assert_eq!(
+        super::offer::check_policy(&at_limit, &policy, 51).unwrap(),
+        deadlines,
+    );
+    for limit in [
+        LockLimit {
+            payment_blocks: exact.payment_blocks - 1,
+            ..exact
+        },
+        LockLimit {
+            close_window: exact.close_window - Duration::from_millis(1),
+            ..exact
+        },
+    ] {
+        let args = PaidWorkOptions {
+            max_lock: limit,
+            ..at_limit.clone()
+        };
+        assert!(matches!(
+            super::offer::check_policy(&args, &policy, 51),
+            Err(PaidClientError::PaymentBlocksAbove { .. }
+                | PaidClientError::CloseWindowAbove { .. })
+        ));
+    }
     assert!(!journal_root.exists());
 }
 
@@ -797,6 +833,7 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: policy.fixed_price,
+        max_lock: Default::default(),
         timeout: None,
     };
     let settlement = crate::test_support::signer(1);

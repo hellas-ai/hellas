@@ -10,6 +10,8 @@ pub struct PaidQuote {
     pub policy: ProviderChannelPolicy,
     pub omission_bond: u64,
     pub funding_value: u64,
+    /// Finalized block offsets measured from each job's certified proposal anchor.
+    pub deadline_offsets: hellas_kernel::WorkJobDeadlines,
 }
 
 struct OfferConnection {
@@ -144,7 +146,7 @@ fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
     )
     .map_err(|_| PaidClientError::InputMismatch("quote encoding"))?;
-    check_policy(args, &policy, quote.omission_bond)?;
+    let deadline_offsets = check_policy(args, &policy, quote.omission_bond)?;
     let required = quote
         .required
         .ok_or(PaidClientError::MissingState("quoted edge values"))?;
@@ -168,6 +170,7 @@ fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
         policy,
         omission_bond: quote.omission_bond,
         funding_value: quote.funding_value,
+        deadline_offsets,
     })
 }
 
@@ -175,7 +178,7 @@ pub(super) fn check_policy(
     args: &PaidWorkOptions,
     policy: &ProviderChannelPolicy,
     omission_bond: u64,
-) -> Result<()> {
+) -> Result<hellas_kernel::WorkJobDeadlines> {
     if policy.network != args.config.network() {
         return Err(PaidClientError::InputMismatch("quoted network"));
     }
@@ -196,7 +199,29 @@ pub(super) fn check_policy(
         hellas_kernel::work_payment_settlement(policy.expected_payment_values, omission_bond)
             .ok_or(hellas_channel::model::setup::WorkSetupError::Unsettleable)?;
     hellas_channel::model::setup::check_collateral(omission_bond, settlement.capacity())?;
-    Ok(())
+    let deadline_offsets = policy
+        .timing
+        .deadlines(
+            hellas_kernel::BlockHeight::new(0),
+            hellas_kernel::BlockHeight::new(u64::MAX),
+        )
+        .ok_or(PaidClientError::InputMismatch("quoted job deadlines"))?;
+    let limit = args.max_lock;
+    let payment_blocks = deadline_offsets.payment.get();
+    if payment_blocks > limit.payment_blocks {
+        return Err(PaidClientError::PaymentBlocksAbove {
+            quoted: payment_blocks,
+            maximum: limit.payment_blocks,
+        });
+    }
+    let close_window = Duration::from_millis(policy.timing.response_window_ms.get());
+    if close_window > limit.close_window {
+        return Err(PaidClientError::CloseWindowAbove {
+            quoted: close_window,
+            maximum: limit.close_window,
+        });
+    }
+    Ok(deadline_offsets)
 }
 
 pub async fn request_paid_quote(
@@ -223,6 +248,7 @@ pub(super) async fn fund_offer(
     quote: PaidQuote,
     controls: crate::client_owner::FundingControls<'_>,
 ) -> Result<SignedPaidOffer> {
+    check_policy(args, &quote.policy, quote.omission_bond)?;
     let principal = owner.principal();
     let funding = owner
         .fund_with_approval(chain, args.provider.node, quote.funding_value, controls)

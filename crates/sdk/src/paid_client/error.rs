@@ -15,6 +15,17 @@ pub enum PaidClientError {
         "provider charges {quoted} per job, more than the {maximum} you accept. Nothing was signed or paid."
     )]
     PriceAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "provider's payment deadline is {quoted} finalized blocks after a job's proposal, more than the {maximum} you accept. Nothing was signed or paid."
+    )]
+    PaymentBlocksAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "provider's close window is {quoted:?}, longer than the {maximum:?} you accept. Nothing was signed or paid."
+    )]
+    CloseWindowAbove {
+        quoted: std::time::Duration,
+        maximum: std::time::Duration,
+    },
     #[error("provider refused offer request ({0}). Nothing was paid.")]
     OfferRefused(i32),
     #[error(transparent)]

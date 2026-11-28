@@ -216,6 +216,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 apple_trust: None,
                 assurance: Assurance::ProducerSigned,
                 expected_price: crate::test_support::PRICE,
+                max_lock: Default::default(),
                 timeout: Some(Duration::from_secs(5)),
             },
             descriptor: fixture.descriptor.clone(),

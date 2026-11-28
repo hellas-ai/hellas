@@ -138,7 +138,11 @@ Paid jobs act for the home's principal key, `<home>/principal.key`, created on
 first use; `--passkey FILE` points at a key held outside the home. `hellas
 faucet [--amount N]` pays it devnet coins from a random public faucet account
 and waits until the payment is final. The signed channel terms determine job deadlines from the finalized proposal
-height. The default chain is the shipped devnet. Select a compiled chain with
+height. `--max-payment-blocks` (default 10000) caps the finalized blocks from a
+job's proposal to its payment deadline, and `--max-close-window` (default `10m`)
+caps the channel's close response window. `--timeout` controls the caller's
+wall-clock wait.
+The default chain is the shipped devnet. Select a compiled chain with
 `--chain devnet`, or pass one authenticated JSON profile with `--chain-config FILE`.
 The profile contains the exact `genesis_json` bytes as a JSON string, `trust`,
 and a nonempty `validators` URL list. `--timeout 90s` bounds the whole operation;

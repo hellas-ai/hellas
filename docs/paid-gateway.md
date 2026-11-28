@@ -106,8 +106,14 @@ Each paid job derives its acceptance, dispatch, delivery and payment deadlines
 from its finalized proposal height and the channel's signed timing margins.
 Payment must fall strictly before the channel admission horizon. The provider's
 `channel_lifetime_blocks` sets the span to that horizon on new offers. The
-`--timeout` flag limits the caller's wall-clock wait independently of the
-signed deadlines.
+client refuses, before funding, an offer whose payment deadline is more than
+`--max-payment-blocks` finalized blocks after the proposal (default 10000) or
+whose close response window is longer than `--max-close-window` (default
+`10m`). The two are separate because the chain has no fixed block time. The
+quote prints acceptance, dispatch, delivery and payment offsets in
+finalized blocks and the close response window in milliseconds. A stalled
+chain can take longer in real time. The `--timeout` flag limits how long the
+caller waits.
 
 Execution limits are A's: a job over the upload limit is refused before it
 runs, and a job that exceeds `execution_timeout_ms` is killed with its worker

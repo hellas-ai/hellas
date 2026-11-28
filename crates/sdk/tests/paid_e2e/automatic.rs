@@ -2243,6 +2243,7 @@ async fn finish(case: Box<Case>) {
         assurance: Assurance::ProducerSigned,
         apple_trust: None,
         expected_price: JOB_PRICE,
+        max_lock: Default::default(),
         timeout: Some(Duration::from_secs(120)),
     };
     compute_and_settle(

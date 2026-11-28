@@ -57,6 +57,27 @@ use crate::work_config::WorkConfig;
 use hellas_channel::model::bundle::SetupId;
 use hellas_channel::work::ObservationTiming;
 
+/// How long a client accepts its funds being locked by a paid channel.
+///
+/// The two parts are measured in different units, so each has its own bound:
+/// the chain has no fixed block time to convert one into the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockLimit {
+    /// Most finalized blocks from a job's proposal to its payment deadline.
+    pub payment_blocks: u64,
+    /// Longest close response window, in certified time.
+    pub close_window: Duration,
+}
+
+impl Default for LockLimit {
+    fn default() -> Self {
+        Self {
+            payment_blocks: 10_000,
+            close_window: Duration::from_secs(600),
+        }
+    }
+}
+
 /// Options shared by all jobs on a paid channel.
 #[derive(Clone)]
 pub struct PaidWorkOptions {
@@ -73,6 +94,8 @@ pub struct PaidWorkOptions {
     /// The most a job may cost. A quote above it is refused; a job's own
     /// signed price must equal the price the provider quotes.
     pub expected_price: u64,
+    /// Offers that could lock funds for longer are refused before funding.
+    pub max_lock: LockLimit,
     /// Bounds retries while a provider is not ready; `None` waits until done.
     /// A session's overall lifetime is controlled by its caller.
     pub timeout: Option<Duration>,

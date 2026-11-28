@@ -10,7 +10,7 @@ use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::PaidWorkOptions,
+    paid_client::{LockLimit, PaidWorkOptions},
 };
 use std::{
     io::Write as _,
@@ -137,6 +137,13 @@ pub struct ClientArgs {
     /// Without it, wait until the job is done.
     #[arg(long, value_parser = duration)]
     timeout: Option<Duration>,
+    /// Refuse a provider whose payment deadline is more than this many
+    /// finalized blocks after a job's proposal.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
+    max_payment_blocks: u64,
+    /// Refuse a provider whose channel close window is longer than this.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value = "10m", value_parser = duration)]
+    max_close_window: Duration,
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
@@ -273,6 +280,10 @@ impl ClientArgs {
             apple_trust: self.trust(context, assurance)?,
             assurance,
             expected_price: price,
+            max_lock: LockLimit {
+                payment_blocks: self.max_payment_blocks,
+                close_window: self.max_close_window,
+            },
             timeout: self.timeout,
         })
     }
@@ -584,6 +595,24 @@ impl ResolvedBackend {
     }
 }
 
+fn quote_price(quote: Option<hellas_sdk::paid_client::PaidQuote>) -> u64 {
+    let Some(quote) = quote else {
+        return 0;
+    };
+    let price = quote.policy.fixed_price;
+    let deadlines = quote.deadline_offsets;
+    eprintln!(
+        "paid quote: {price} per job, {} funding, deadlines from proposal (finalized blocks) acceptance +{}, dispatch +{}, delivery +{}, payment +{}, close window {} ms",
+        quote.funding_value,
+        deadlines.acceptance.get(),
+        deadlines.dispatch.get(),
+        deadlines.terminal.get(),
+        deadlines.payment.get(),
+        quote.policy.timing.response_window_ms.get(),
+    );
+    price
+}
+
 /// A rendered model job at `price`.
 /// Helper commands quote first: resolve the target, take its price (a paid
 /// provider's quote, at most `pay`), build the job at that price, save it
@@ -607,7 +636,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
+            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -772,7 +801,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
+            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
             let policy = target.backend.policy().cloned();
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
