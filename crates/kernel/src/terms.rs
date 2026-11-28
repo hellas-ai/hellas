@@ -400,6 +400,21 @@ impl Terms {
 /// exactly the witness a work-payment body embeds; a payment can
 /// therefore name its bond by the same hash the bond edge stores.
 impl WorkStakeBondTerms {
+    /// Scope retained by all of the bond's provider payouts. An unscoped payout
+    /// leaves leasing to the owner. The bond open checks these bounds against every input.
+    #[must_use]
+    pub fn lease_scope(&self) -> Option<crate::LeaseScope> {
+        let mut outputs = self.timeout_outputs.iter();
+        let first = outputs.next()?.lease_scope()?;
+        outputs.try_fold(first, |scope, payout| {
+            let next = payout.lease_scope()?;
+            Some(crate::LeaseScope {
+                max_job_price: scope.max_job_price.min(next.max_job_price),
+                expiry: scope.expiry.min(next.expiry),
+            })
+        })
+    }
+
     /// Canonical terms hash carried by a bond edge.
     #[must_use]
     pub fn hash(&self) -> TermsHash {
@@ -993,21 +1008,26 @@ mod tests {
         );
 
         let maker = Key::from_bytes([1; Key::LENGTH]);
-        let delegate = Some(Key::from_bytes([3; Key::LENGTH]));
+        let node = Key::from_bytes([3; Key::LENGTH]);
+        let scope = crate::LeaseScope {
+            max_job_price: 1,
+            expiry: BlockHeight::new(99),
+        };
+        let delegate = Some(node);
         let mut widest = sample_payment();
         let WorkPaymentStake::Bonded { bond_terms, .. } = &mut widest.stake else {
             panic!("bonded fixture")
         };
         bond_terms.slash_route = WorkSlashRoute {
-            client_award: Some(Payout::delegated(maker, delegate, 1)),
-            remainder: Payout::delegated(maker, delegate, 2),
+            client_award: Some(Payout::lease_delegated(maker, node, scope, 1)),
+            remainder: Payout::lease_delegated(maker, node, scope, 2),
         };
         bond_terms.parties = Parties::new(
             PartyKeys::new(maker, Key::from_bytes([4; Key::LENGTH]), delegate),
             PartyKeys::new(Key::from_bytes([2; Key::LENGTH]), maker, delegate),
         );
         bond_terms.timeout_outputs =
-            List::all([Payout::delegated(maker, delegate, 7); MAX_EDGE_OUTPUTS]);
+            List::all([Payout::lease_delegated(maker, node, scope, 7); MAX_EDGE_OUTPUTS]);
         let terms = Terms::work_payment(widest);
         assert_eq!(terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
         round_trip(&terms);

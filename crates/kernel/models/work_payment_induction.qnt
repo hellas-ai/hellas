@@ -2,6 +2,7 @@
 // starts from arbitrary states satisfying the candidate and uses work_payment.step.
 module work_payment_induction {
   import work_payment.* from "./work_payment"
+  import lease_scope.* from "./lease_scope"
 
   pure def boundedPayments(payments: int -> Payment): bool =
     payments.keys() == Channels and Channels.forall(id => {
@@ -26,12 +27,13 @@ module work_payment_induction {
     },
     valueConservedIn(state),
     leaseExclusiveIn(state),
+    leaseAuthorizedIn(state),
     stakeConsumedOnceIn(state),
     oneContestAndResponseIn(state),
     scalarMonotoneIn(state),
     validRoute(state.bond.route),
     implies(state.bond.life == BondUnopened, state.bond.coveredChannel == 0
-      and state.bond.fees == 0),
+      and state.bond.scope == Plain and state.bond.fees == 0),
     implies(state.bond.life == BondLive, state.bond.providerCoins == 0),
     implies(state.bond.life == BondUnopened or state.bond.life == BondLive,
       state.bond.clientAwardCoins == 0 and state.bond.remainderCoins == 0),

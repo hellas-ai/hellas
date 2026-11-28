@@ -293,7 +293,7 @@ impl ObjectSnapshot {
     pub fn delegated_coins(&self, delegate: SettlementKey) -> Vec<(hellas_kernel::CoinId, Coin)> {
         self.listed()
             .filter_map(|(key, object)| match (key, object) {
-                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate == Some(delegate) => {
+                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate() == Some(delegate) => {
                     Some((id, *coin))
                 }
                 _ => None,

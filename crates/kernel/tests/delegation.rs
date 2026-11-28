@@ -1192,6 +1192,111 @@ fn leasing_a_bond_requires_its_owner() {
     );
 }
 
+/// Every original stake input must cover the scope carried into a provider bond.
+#[test]
+fn bonded_lease_scope_cannot_exceed_any_funding_input() {
+    let mut state = genesis();
+    let scope = hellas_kernel::LeaseScope {
+        max_job_price: 5,
+        expiry: BlockHeight::new(HORIZON.get() + 1),
+    };
+    let scoped = [Payout::lease_delegated(O, N, scope, VALUE)];
+    apply(&mut state, at(1), &reshape(&[O_COIN], &scoped, O));
+    let scoped_id = reshape_ids(&[O_COIN], &scoped)[0];
+    let plain_id = delegate(&mut state, O_COIN_2, N);
+    let mut bond = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE * 2);
+    bond.timeout_outputs = payouts(&[Payout::lease_delegated(O, N, scope, VALUE * 2)]);
+    let terms = Terms::work_stake_bond(bond);
+    let mixed = [scoped_id, plain_id];
+    refuse(
+        &mut state,
+        at(1),
+        &open(&mixed, &[], &terms, (Authority::Signer, Authority::Owner)),
+        invalid_open(
+            edge_of(&mixed, &[], &terms),
+            InvalidOpenReason::BondLeaseRequiresOwner,
+        ),
+    );
+
+    let mut bond = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE);
+    bond.max_job_price = scope.max_job_price;
+    bond.timeout_outputs = payouts(&scoped);
+    let terms = Terms::work_stake_bond(bond.clone());
+    apply(
+        &mut state,
+        at(1),
+        &open(
+            &[scoped_id],
+            &[],
+            &terms,
+            (Authority::Signer, Authority::Owner),
+        ),
+    );
+    let edge = edge_of(&[scoped_id], &[], &terms);
+    let payment = payment_terms(edge, bond);
+    apply(
+        &mut state,
+        at(2),
+        &open(
+            &[K_COIN],
+            &[],
+            &payment,
+            (Authority::Owner, Authority::Signer),
+        ),
+    );
+    let timeout = Tx::timeout_close(edge, &terms).expect("bond return");
+    apply(&mut state, at(scope.expiry.get()), &timeout);
+    let returned = Tx::close_output_ids(edge, &payouts(&scoped)).as_slice()[0];
+    assert_eq!(
+        state
+            .store()
+            .coin(returned)
+            .and_then(|coin| coin.delegation().scope()),
+        Some(scope)
+    );
+}
+
+#[test]
+fn a_plain_timeout_output_disables_delegated_leasing() {
+    let mut state = genesis();
+    let scope = hellas_kernel::LeaseScope {
+        max_job_price: 5,
+        expiry: BlockHeight::new(HORIZON.get() + 1),
+    };
+    let scoped = [Payout::lease_delegated(O, N, scope, VALUE)];
+    apply(&mut state, at(1), &reshape(&[O_COIN], &scoped, O));
+    let coin = reshape_ids(&[O_COIN], &scoped)[0];
+    let mut bond = bond_terms(O_VIA_N, PartyKeys::sole(K), VALUE);
+    bond.max_job_price = scope.max_job_price;
+    bond.timeout_outputs = payouts(&[
+        Payout::lease_delegated(O, N, scope, VALUE / 2),
+        Payout::delegated(O, Some(N), VALUE - VALUE / 2),
+    ]);
+    let terms = Terms::work_stake_bond(bond.clone());
+    apply(
+        &mut state,
+        at(1),
+        &open(&[coin], &[], &terms, (Authority::Signer, Authority::Owner)),
+    );
+
+    let bond_edge = edge_of(&[coin], &[], &terms);
+    let payment = payment_terms(bond_edge, bond);
+    refuse(
+        &mut state,
+        at(2),
+        &open(
+            &[K_COIN],
+            &[],
+            &payment,
+            (Authority::Owner, Authority::Signer),
+        ),
+        invalid_open(
+            edge_of(&[K_COIN], &[], &payment),
+            InvalidOpenReason::BondLeaseRequiresOwner,
+        ),
+    );
+}
+
 /// An external slash destination requires the stake owner's open signature.
 #[test]
 fn assigning_a_slash_award_requires_the_stake_owner() {

@@ -15,6 +15,7 @@ fn options(root: &Path) -> ProvisionOptions {
     let provider = hellas_channel::test_support::enrollment(&key, &key, [7; 32], [3; 32]);
     let location = StoreLocation::for_test(root);
     ProvisionOptions {
+        stake: None,
         network: NetworkId::new("test-network").unwrap(),
         journal_root: location,
         settlement_key: signer(0x22),

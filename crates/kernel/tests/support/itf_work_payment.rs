@@ -14,8 +14,8 @@ use hellas_kernel::{
     pending_payment_close_slot, response_digest, start_digest, start_id,
 };
 use hellas_kernel::{
-    BufferWriter, Decode, DecodeError, Encode, InvalidMoveReason, InvalidOpenReason,
-    InvalidProofReason, ResponseWindow,
+    Auth, BufferWriter, Decode, DecodeError, Encode, InvalidMoveReason, InvalidOpenReason,
+    InvalidProofReason, LeaseScope, Reshape, ResponseWindow, Sig,
 };
 use itf::de::{As, Integer, Same};
 use serde::Deserialize;
@@ -29,6 +29,7 @@ use crate::support::{
 const CLIENT: Key = key(1);
 const PROVIDER: Key = key(2);
 const OTHER: Key = key(3);
+const OPERATOR: Key = key(4);
 const FOREIGN_NETWORK: hellas_kernel::NetworkId =
     match hellas_kernel::NetworkId::new("foreign-payment-trace") {
         Some(network) => network,
@@ -50,6 +51,8 @@ const PAYMENT_BUDGET: u64 = FUNDING + UNIT;
 const PAYMENT_SEED: u64 = PAYMENT_BUDGET + 2 * UNIT;
 const PAYMENT_FEES: Fees = Fees::new(0, 0, UNIT, 0);
 const BOND_FEES: Fees = Fees::new(UNIT, 0, 0, 0);
+
+type CoinView = (Key, u64, Option<Key>, Option<LeaseScope>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
@@ -279,6 +282,7 @@ impl Payment {
 #[serde(rename_all = "camelCase")]
 struct Bond {
     life: BondLife,
+    scope: ModelScope,
     route: Route,
     #[serde(with = "As::<Integer>")]
     lease: u8,
@@ -323,7 +327,7 @@ impl Rejection {
 impl Bond {
     fn settled_payouts(&self) -> List<Payout, MAX_EDGE_OUTPUTS> {
         match self.life {
-            BondLife::Recovered => payouts(&[(PROVIDER, self.provider_coins * UNIT)]),
+            BondLife::Recovered => recovery_payouts(self.scope, self.provider_coins * UNIT),
             BondLife::Slashed => payouts(&[
                 (self.award_owner.key(), self.client_award_coins * UNIT),
                 (self.remainder_owner.key(), self.remainder_coins * UNIT),
@@ -342,6 +346,32 @@ struct Model {
     #[serde(with = "As::<BTreeMap<Integer, Same>>")]
     payments: BTreeMap<u8, Payment>,
     bond: Bond,
+    #[serde(rename = "fundingScope")]
+    funding_scope: ModelScope,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "tag", content = "value")]
+enum ModelScope {
+    Plain,
+    Scoped {
+        #[serde(rename = "maxPrice", with = "As::<Integer>")]
+        max_price: u64,
+        #[serde(with = "As::<Integer>")]
+        expiry: u64,
+    },
+}
+
+impl ModelScope {
+    const fn kernel(self) -> Option<LeaseScope> {
+        match self {
+            Self::Plain => None,
+            Self::Scoped { max_price, expiry } => Some(LeaseScope {
+                max_job_price: max_price * UNIT,
+                expiry: BlockHeight::new(expiry),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -354,6 +384,18 @@ enum Input {
         horizon: u64,
     },
     OpenPayment {
+        #[serde(with = "As::<Integer>")]
+        id: u8,
+        terms: ModelTerms,
+    },
+    DelegateFunding(ModelScope),
+    OpenScopedBond {
+        route: Route,
+        #[serde(with = "As::<Integer>")]
+        horizon: u64,
+        scope: ModelScope,
+    },
+    OpenDelegatedPayment {
         #[serde(with = "As::<Integer>")]
         id: u8,
         terms: ModelTerms,
@@ -432,6 +474,7 @@ pub(crate) struct Replay {
     kernel: KernelState<MapStore>,
     model: Model,
     bond: Option<BoundEdge>,
+    stake_coin: CoinId,
     payments: BTreeMap<u8, BoundEdge>,
     starts: BTreeMap<u64, StartId>,
     commits: BTreeMap<(u8, u64, u64), hellas_kernel::PaymentContestCommitment>,
@@ -459,6 +502,7 @@ impl itf::Runner for Runner {
             ]),
             model: expected.s.clone(),
             bond: None,
+            stake_coin: STAKE_COIN,
             payments: BTreeMap::new(),
             starts: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -509,14 +553,20 @@ const fn context(model: &Model, fees: Fees) -> Context {
     )
 }
 
-fn open_tx(coin: CoinId, terms: Terms, parties: Parties) -> (BoundEdge, Tx, EventKind) {
+fn open_tx(
+    coin: CoinId,
+    terms: Terms,
+    maker_authority: Authority,
+    taker_authority: Authority,
+) -> (BoundEdge, Tx, EventKind) {
     let funding = Funding::new(list(&[coin]), list(&[]));
     let id = Tx::edge_id_of(&funding, &terms);
+    let parties = terms.parties();
     let tx = open(
         funding,
         terms.clone(),
-        (parties.maker(), Authority::Owner),
-        (parties.taker(), Authority::Owner),
+        (parties.maker(), maker_authority),
+        (parties.taker(), taker_authority),
     );
     (
         BoundEdge { id, terms },
@@ -547,23 +597,44 @@ fn exact<T: std::fmt::Debug + PartialEq + ?Sized>(
     }
 }
 
-fn recovery_payouts() -> List<Payout, MAX_EDGE_OUTPUTS> {
-    payouts(&[(PROVIDER, STAKE - UNIT)])
+fn recovery_payouts(scope: ModelScope, value: u64) -> List<Payout, MAX_EDGE_OUTPUTS> {
+    list(&[scope.kernel().map_or_else(
+        || Payout::new(PROVIDER, value),
+        |scope| Payout::lease_delegated(PROVIDER, OPERATOR, scope, value),
+    )])
 }
 
-fn bond_open(route: Route, horizon: u64) -> (BoundEdge, Tx, EventKind) {
+fn bond_open(
+    stake_coin: CoinId,
+    route: Route,
+    horizon: u64,
+    scope: ModelScope,
+) -> (BoundEdge, Tx, EventKind) {
     let slash_outputs = route.payouts();
+    let delegated = stake_coin != STAKE_COIN;
     let terms = Terms::work_stake_bond(WorkStakeBondTerms {
-        parties: BOND_PARTIES,
+        parties: if delegated {
+            Parties::new(
+                PartyKeys::new(PROVIDER, OPERATOR, scope.kernel().map(|_| OPERATOR)),
+                PartyKeys::sole(CLIENT),
+            )
+        } else {
+            BOND_PARTIES
+        },
         timeout: BlockHeight::new(horizon),
-        timeout_outputs: recovery_payouts(),
+        timeout_outputs: recovery_payouts(scope, STAKE - UNIT),
         max_job_price: STAKE - UNIT,
         slash_route: hellas_kernel::WorkSlashRoute {
             client_award: slash_outputs.iter().next().copied(),
             remainder: *slash_outputs.iter().nth(1).expect("remainder"),
         },
     });
-    open_tx(STAKE_COIN, terms, BOND_PARTIES)
+    let authority = if delegated {
+        Authority::Signer
+    } else {
+        Authority::Owner
+    };
+    open_tx(stake_coin, terms, authority, Authority::Owner)
 }
 
 fn finish_payouts(amount: u64, penalty: bool, fee: u64) -> List<Payout, MAX_EDGE_OUTPUTS> {
@@ -581,7 +652,12 @@ fn recorded_pending(store: &MapStore, edge: EdgeId) -> Result<Option<PendingPaym
 }
 
 impl Replay {
-    fn payment_open(&self, id: u8, model: ModelTerms) -> (BoundEdge, Tx, EventKind) {
+    fn payment_open(
+        &self,
+        id: u8,
+        model: ModelTerms,
+        provider_authority: Authority,
+    ) -> (BoundEdge, Tx, EventKind) {
         let stake = if model.bonded {
             let bond = self
                 .bond
@@ -608,7 +684,7 @@ impl Replay {
             start_validity_blocks: 8,
             omission_bond: OMISSION,
         });
-        open_tx(coin_id(id), terms, PAYMENT_PARTIES)
+        open_tx(coin_id(id), terms, Authority::Owner, provider_authority)
     }
 
     fn apply(&mut self, trace: &State) -> Result<(), String> {
@@ -640,24 +716,20 @@ impl Replay {
                 );
                 Ok(())
             }
+            Input::DelegateFunding(scope) => self.delegate_funding(trace, scope),
             Input::OpenBond { route, horizon } => {
-                let (edge, tx, event) = bond_open(route, horizon);
-                self.apply_tx(trace, BOND_FEES, &tx, Some(&event), &[])?;
-                self.bond = Some(edge);
-                Ok(())
+                self.open_bond(trace, route, horizon, ModelScope::Plain)
             }
+            Input::OpenScopedBond {
+                route,
+                horizon,
+                scope,
+            } => self.open_bond(trace, route, horizon, scope),
             Input::OpenPayment { id, terms } => {
-                let (edge, tx, event) = self.payment_open(id, terms);
-                let lease_slots = if terms.bonded {
-                    self.lease_mutation(true)
-                } else {
-                    Vec::new()
-                };
-                self.apply_tx(trace, PAYMENT_FEES, &tx, Some(&event), &lease_slots)?;
-                if trace.accepted {
-                    self.payments.insert(id, edge);
-                }
-                Ok(())
+                self.open_payment(trace, id, terms, Authority::Owner)
+            }
+            Input::OpenDelegatedPayment { id, terms } => {
+                self.open_payment(trace, id, terms, Authority::Signer)
             }
             Input::Start { id, opener, amount } => self.start(trace, id, opener, amount),
             Input::Respond {
@@ -687,7 +759,7 @@ impl Replay {
             Input::Violate { witness, route } => self.violate(trace, witness, route),
             Input::Recover => {
                 let bond = self.bond.as_ref().expect("recovery has a bond edge");
-                let outputs = recovery_payouts();
+                let outputs = recovery_payouts(self.model.bond.scope, STAKE - UNIT);
                 let tx = Tx::close(
                     bond.id,
                     Proof::timeout(bond.terms.clone(), None),
@@ -919,6 +991,64 @@ impl Replay {
         self.check_outcome(&outcome, event, slots)
     }
 
+    fn delegate_funding(&mut self, trace: &State, scope: ModelScope) -> Result<(), String> {
+        let inputs = list(&[self.stake_coin]);
+        let value = STAKE + UNIT;
+        let outputs = list(&[scope.kernel().map_or_else(
+            || Payout::delegated(PROVIDER, Some(OPERATOR), value),
+            |scope| Payout::lease_delegated(PROVIDER, OPERATOR, scope, value),
+        )]);
+        let hash = Reshape::payload_hash(NETWORK, &inputs, &outputs);
+        let ids = Reshape::output_ids(NETWORK, &inputs, &outputs);
+        let event = EventKind::CoinsReshaped {
+            inputs: inputs.clone(),
+            outputs: ids.clone(),
+        };
+        let tx = Tx::Owner(Reshape::new(
+            inputs,
+            outputs,
+            Auth::native(Sig::placeholder(PROVIDER, hash)),
+        ));
+        self.apply_tx(trace, Fees::new(0, 0, 0, 0), &tx, Some(&event), &[])?;
+        self.stake_coin = ids.as_slice()[0];
+        Ok(())
+    }
+
+    fn open_bond(
+        &mut self,
+        trace: &State,
+        route: Route,
+        horizon: u64,
+        scope: ModelScope,
+    ) -> Result<(), String> {
+        let (edge, tx, event) = bond_open(self.stake_coin, route, horizon, scope);
+        self.apply_tx(trace, BOND_FEES, &tx, Some(&event), &[])?;
+        if trace.accepted {
+            self.bond = Some(edge);
+        }
+        Ok(())
+    }
+
+    fn open_payment(
+        &mut self,
+        trace: &State,
+        id: u8,
+        terms: ModelTerms,
+        provider_authority: Authority,
+    ) -> Result<(), String> {
+        let (edge, tx, event) = self.payment_open(id, terms, provider_authority);
+        let lease_slots = if terms.bonded {
+            self.lease_mutation(true)
+        } else {
+            Vec::new()
+        };
+        self.apply_tx(trace, PAYMENT_FEES, &tx, Some(&event), &lease_slots)?;
+        if trace.accepted {
+            self.payments.insert(id, edge);
+        }
+        Ok(())
+    }
+
     fn expected_rejection(&self, trace: &State) -> Rejection {
         use InvalidMoveReason as M;
         use InvalidOpenReason as O;
@@ -934,6 +1064,10 @@ impl Replay {
                 Open(O::WorkBondAlreadyLeased)
             }
             Input::OpenPayment { .. } => Open(O::WorkTimingOutOfRange),
+            Input::OpenDelegatedPayment { .. } if bond.lease != 0 => Open(O::WorkBondAlreadyLeased),
+            Input::OpenDelegatedPayment { .. } | Input::OpenScopedBond { .. } => {
+                Open(O::BondLeaseRequiresOwner)
+            }
             Input::Start { .. } => Move(M::ClosePending),
             Input::Respond {
                 id,
@@ -1101,10 +1235,10 @@ impl Replay {
                 "reserved Catena proof decoding",
             );
         }
-        let bond = self
-            .bond
-            .as_ref()
-            .map_or_else(|| bond_open(route, 6).0.id, |edge| edge.id);
+        let bond = self.bond.as_ref().map_or_else(
+            || bond_open(STAKE_COIN, route, 6, ModelScope::Plain).0.id,
+            |edge| edge.id,
+        );
         let outputs = route.payouts();
         let tx = Tx::close(bond, proof, outputs.clone());
         let event = close_event(bond, &outputs);
@@ -1125,7 +1259,7 @@ impl Replay {
         for (&id, payment) in &expected.payments {
             match payment.life {
                 Life::Unopened => {
-                    coins.insert(coin_id(id), (CLIENT, PAYMENT_SEED, None));
+                    coins.insert(coin_id(id), (CLIENT, PAYMENT_SEED, None, None));
                     continue;
                 }
                 Life::Live => {
@@ -1178,19 +1312,69 @@ impl Replay {
             }
         }
 
+        self.check_bond(expected, &mut coins, &mut edges, &mut registry)?;
+
+        let actual_coins = store
+            .coins()
+            .map(|(id, coin)| {
+                (
+                    id,
+                    (
+                        coin.owner(),
+                        coin.value(),
+                        coin.delegate(),
+                        coin.delegation().scope(),
+                    ),
+                )
+            })
+            .collect();
+        exact(&actual_coins, &coins, "live coins")?;
+        exact(
+            &store.edges().map(|(id, _)| id).collect(),
+            &edges,
+            "live edges",
+        )?;
+        exact(
+            &store.registry_chunks().map(|(id, _)| id).collect(),
+            &registry,
+            "live registry slots",
+        )
+    }
+
+    fn check_bond(
+        &self,
+        expected: &Model,
+        coins: &mut BTreeMap<CoinId, CoinView>,
+        edges: &mut BTreeSet<EdgeId>,
+        registry: &mut BTreeSet<RegistryChunkId>,
+    ) -> Result<(), String> {
         match expected.bond.life {
             BondLife::BondUnopened => {
-                coins.insert(STAKE_COIN, (PROVIDER, STAKE + UNIT, None));
+                coins.insert(
+                    self.stake_coin,
+                    (
+                        PROVIDER,
+                        STAKE + UNIT,
+                        (self.stake_coin != STAKE_COIN).then_some(OPERATOR),
+                        expected.funding_scope.kernel(),
+                    ),
+                );
             }
             BondLife::BondLive => {
                 let edge = self.bond.as_ref().expect("live bond");
                 edges.insert(edge.id);
-                check_edge(store, edge, expected.bond.locked * UNIT, UNIT, BOND_FEES)?;
+                check_edge(
+                    self.kernel.store(),
+                    edge,
+                    expected.bond.locked * UNIT,
+                    UNIT,
+                    BOND_FEES,
+                )?;
             }
             BondLife::Slashed | BondLife::Recovered => {
                 let edge = self.bond.as_ref().expect("settled bond");
                 add_payouts(
-                    &mut coins,
+                    coins,
                     edge.id,
                     &expected.bond.settled_payouts(),
                     STAKE,
@@ -1205,21 +1389,7 @@ impl Replay {
             registry.extend((expected.bond.lease != 0).then_some(slot));
         }
 
-        let actual_coins = store
-            .coins()
-            .map(|(id, coin)| (id, (coin.owner(), coin.value(), coin.delegate())))
-            .collect();
-        exact(&actual_coins, &coins, "live coins")?;
-        exact(
-            &store.edges().map(|(id, _)| id).collect(),
-            &edges,
-            "live edges",
-        )?;
-        exact(
-            &store.registry_chunks().map(|(id, _)| id).collect(),
-            &registry,
-            "live registry slots",
-        )
+        Ok(())
     }
 
     fn check_lease(
@@ -1321,7 +1491,7 @@ fn check_edge(
 }
 
 fn add_payouts(
-    coins: &mut BTreeMap<CoinId, (Key, u64, Option<Key>)>,
+    coins: &mut BTreeMap<CoinId, CoinView>,
     edge: EdgeId,
     payouts: &List<Payout, MAX_EDGE_OUTPUTS>,
     open_value: u64,
@@ -1333,7 +1503,15 @@ fn add_payouts(
     for (&id, payout) in ids.iter().zip(payouts.iter()) {
         assert!(
             coins
-                .insert(id, (payout.owner(), payout.value(), None))
+                .insert(
+                    id,
+                    (
+                        payout.owner(),
+                        payout.value(),
+                        payout.delegate(),
+                        payout.lease_scope()
+                    )
+                )
                 .is_none()
         );
     }

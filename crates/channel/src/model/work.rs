@@ -90,6 +90,11 @@ const ENVELOPE_SIZE: usize = 2;
 /// Why a paid-work record was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PaidWorkError {
+    /// The automatic bond must return the owner's scoped coin to its operator.
+    #[error(
+        "automatic stake requires offers.redelegate_payout = true; omit offers.stake for undelegated returns"
+    )]
+    StakeReturnDelegation,
     /// A shared kernel record did not decode canonically.
     #[error("paid-work record: {0:?}")]
     CanonicalRecord(DecodeError),

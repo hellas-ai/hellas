@@ -18,6 +18,7 @@ let
   workPaymentInvariants = [
     "valueConserved"
     "leaseExclusive"
+    "leaseAuthorized"
     "stakeConsumedOnce"
     "slashHasProof"
     "honestNeverSlashed"
@@ -49,6 +50,7 @@ let
         "reshapeConsumesItsInput"
         "basicIsOwnerOpened"
         "signerReachIsItsDelegation"
+        "bondScopeFunded"
         "payoutsAtCommittedDestinations"
         "heightAtLeastGenesis"
       ];
@@ -121,6 +123,7 @@ let
         "reshapeConsumesItsInput"
         "basicIsOwnerOpened"
         "signerReachIsItsDelegation"
+        "bondScopeFunded"
         "payoutsAtCommittedDestinations"
         "heightAtLeastGenesis"
       ];

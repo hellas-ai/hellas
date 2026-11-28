@@ -383,10 +383,16 @@ pub(super) fn check_timeout_payout(
         return Err(InvalidOpenReason::TermsValueMismatch);
     }
     let parties = terms.parties();
-    if outputs
-        .iter()
-        .all(|payout| parties.is_destination(*payout, false))
-    {
+    // Only a bond's return may carry a lease scope; its open checks the scope.
+    let bond = is_work_bond(terms);
+    if outputs.iter().all(|payout| {
+        let destination = if bond {
+            payout.without_scope()
+        } else {
+            *payout
+        };
+        parties.is_destination(destination, false)
+    }) {
         Ok(())
     } else {
         Err(InvalidOpenReason::TimeoutPayoutNotCommitted)
@@ -454,7 +460,9 @@ pub(super) fn check_work_profile_open(
             }
             let outputs = bond.slash_route.outputs();
             let total = payout_total(&outputs).ok_or(InvalidOpenReason::TermsValueMismatch)?;
-            if outputs.iter().any(|payout| payout.value() == 0)
+            if outputs
+                .iter()
+                .any(|payout| payout.value() == 0 || payout.lease_scope().is_some())
                 || crate::WorkSlashRoute::distributable(edge.values(), outputs.len()) != Some(total)
             {
                 return Err(InvalidOpenReason::TermsValueMismatch);
@@ -536,5 +544,5 @@ fn paid_solely_to<const N: usize>(outputs: &List<Payout, N>, party: PartyKeys) -
     !outputs.is_empty()
         && outputs
             .iter()
-            .all(|payout| party.is_destination(*payout, false))
+            .all(|payout| party.is_destination(payout.without_scope(), false))
 }

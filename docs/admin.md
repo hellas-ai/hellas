@@ -70,8 +70,10 @@ Use `hellas admin work docs/examples/faucet-provider.json` for the first approva
 its `SetPaidPolicy.expected_revision` is 0. Keep the returned revision for the
 next edit. The policy's `timing` record supplies the block margins for
 admission, dispatch, delivery and payment, plus the close response window in
-milliseconds and the evidence margin in blocks. A signer-only daemon's
-automatic offers use zero stake and a zero evidence margin. The
+milliseconds. Automatic offers use zero stake by default. The optional
+`offers.stake` policy sets the per-client stake limit and evidence margin in
+blocks. The owner delegates stake separately with `chain delegate
+--lease-max-job-price PRICE --lease-expiry HEIGHT`. The
 [paid work guide](paid-gateway.md#sell) explains the complete JSON
 policy, evaluator selection and funding amounts. The provider runs each Catena job in a
 separate worker process. That isolation is crash/timeout containment, not a

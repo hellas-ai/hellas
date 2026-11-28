@@ -153,10 +153,16 @@ message EdgeIndexAbsentObject {
  string provenance = 1;
 }
 
+message EdgeIndexLeaseScope {
+ uint64 max_job_price = 1;
+ uint64 expiry = 2;
+}
+
 message EdgeIndexPublicPayout {
  bytes owner = 1;
  uint64 value = 2;
  optional bytes delegate = 3;
+ optional EdgeIndexLeaseScope lease_scope = 4;
 }
 
 message EdgeIndexBasicTerms {

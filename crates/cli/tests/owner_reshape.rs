@@ -206,21 +206,35 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             vec![id; hellas_kernel::MAX_EDGE_INPUTS + 1],
         ] {
             assert!(matches!(
-                OwnerReshape::prepare(&client, network, owner, &selected, None, None).await,
+                OwnerReshape::prepare(
+                    &client,
+                    network,
+                    owner,
+                    &selected,
+                    hellas_kernel::CoinDelegation::None,
+                    None
+                )
+                .await,
                 Err(hellas_sdk::coin_owner::CoinOwnerError::Inputs)
             ));
         }
         let foreign = owner_ids.iter().find(|(key, _)| *key != owner).unwrap().1;
         for absent in [foreign, CoinId::from_bytes([0xff; 32])] {
             assert!(
-                matches!(OwnerReshape::prepare(&client, network, owner, &[absent], None, None).await,
+                matches!(OwnerReshape::prepare(&client, network, owner, &[absent], hellas_kernel::CoinDelegation::None, None).await,
                 Err(hellas_sdk::coin_owner::CoinOwnerError::Missing(actual)) if actual == absent)
             );
         }
-        let plan =
-            OwnerReshape::prepare(&client, network, owner, &[id], Some(node.party_key()), None)
-                .await
-                .unwrap();
+        let plan = OwnerReshape::prepare(
+            &client,
+            network,
+            owner,
+            &[id],
+            hellas_kernel::CoinDelegation::Plain(node.party_key()),
+            None,
+        )
+        .await
+        .unwrap();
         let auth = if owner == passkey.party_key() {
             Auth::webauthn(passkey.sign(plan.payload_hash()).unwrap())
         } else {
@@ -234,7 +248,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
         let found = coin(&client, delegated).await;
         assert_eq!(found.owner.into_kernel(), owner);
         assert_eq!(
-            found.delegate.map(SettlementKey::into_kernel),
+            found.delegate().map(SettlementKey::into_kernel),
             Some(node.party_key())
         );
         let mut final_id = delegated;
@@ -248,7 +262,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
                 .args(["chain", "sweep", "--rpc", &rpc])
                 .args(["--coin", &hex::encode(delegated.to_bytes())]);
             let swept = result_coin(output(sweep));
-            assert_eq!(coin(&client, swept).await.delegate, None);
+            assert_eq!(coin(&client, swept).await.delegate(), None);
             let mut delegate = command(home.path());
             delegate
                 .arg("--passkey")
@@ -261,19 +275,37 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
                     &hex::encode(swept.to_bytes()),
                     "--node",
                     &SettlementKey::from(node.party_key()).to_string(),
+                    "--lease-max-job-price",
+                    "7",
+                    "--lease-expiry",
+                    "9000",
                 ]);
             let restored = result_coin(output(delegate));
             let found = coin(&client, restored).await;
             assert_eq!(
-                found.delegate.map(SettlementKey::into_kernel),
+                found.delegate().map(SettlementKey::into_kernel),
                 Some(node.party_key())
+            );
+            assert_eq!(
+                found.delegation.scope(),
+                Some(hellas_kernel::LeaseScope {
+                    max_job_price: 7,
+                    expiry: hellas_kernel::BlockHeight::new(9000)
+                })
             );
             assert_eq!(found.value, 1000);
             final_id = restored;
         }
-        let sweep = OwnerReshape::prepare(&client, network, owner, &[final_id], None, None)
-            .await
-            .unwrap();
+        let sweep = OwnerReshape::prepare(
+            &client,
+            network,
+            owner,
+            &[final_id],
+            hellas_kernel::CoinDelegation::None,
+            None,
+        )
+        .await
+        .unwrap();
         let auth = if owner == passkey.party_key() {
             Auth::webauthn(passkey.sign(sweep.payload_hash()).unwrap())
         } else {
@@ -286,7 +318,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             .unwrap();
         let found = coin(&client, swept).await;
         assert_eq!(found.owner.into_kernel(), owner);
-        assert_eq!(found.delegate, None);
+        assert_eq!(found.delegate(), None);
         // A transfer must reject malformed recipients before asking for a signature.
         let mut invalid_point = [0xff; 33];
         invalid_point[0] = 2;
@@ -345,10 +377,10 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             let change = coin(&client, ids[1]).await;
             assert_eq!(payment.owner.into_kernel(), native.party_key());
             assert_eq!(payment.value, 37);
-            assert_eq!(payment.delegate, None);
+            assert_eq!(payment.delegate(), None);
             assert_eq!(change.owner.into_kernel(), owner);
             assert_eq!(change.value, 963);
-            assert_eq!(change.delegate, None);
+            assert_eq!(change.delegate(), None);
             assert!(
                 OwnerReshape::pay(&client, network, owner, &[swept], native.party_key(), 37)
                     .await

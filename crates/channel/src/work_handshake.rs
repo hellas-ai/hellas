@@ -442,7 +442,6 @@ impl SetupEndpoint {
             let auth = self
                 .authorize(party, hash, "payment open", "the provider")
                 .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;
-            // A bonded proposal also needs the provider owner's authorization.
             let next = bundle
                 .countersign_payment(auth)
                 .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;

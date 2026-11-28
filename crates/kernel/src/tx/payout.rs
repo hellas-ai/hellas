@@ -22,24 +22,27 @@ use crate::{
 #[derive(Debug, Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub struct Payout {
     owner: Key,
-    delegate: Option<Key>,
+    delegation: crate::CoinDelegation,
     value: u64,
 }
 
 impl Encode for Payout {
     const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE
         + Key::MAX_ENCODED_SIZE
-        + <Option<Key> as Encode>::MAX_ENCODED_SIZE
+        + crate::CoinDelegation::MAX_ENCODED_SIZE
         + u64::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        ENVELOPE_SIZE + Key::MAX_ENCODED_SIZE + self.delegate.encoded_size() + u64::MAX_ENCODED_SIZE
+        ENVELOPE_SIZE
+            + Key::MAX_ENCODED_SIZE
+            + self.delegation.encoded_size()
+            + u64::MAX_ENCODED_SIZE
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::PAYOUT);
         self.owner.encode_to(writer);
-        self.delegate.encode_to(writer);
+        self.delegation.encode_to(writer);
         self.value.encode_to(writer);
     }
 }
@@ -48,12 +51,12 @@ impl Decode for Payout {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut consumed = decode_envelope(buf, tag::PAYOUT)?;
         let owner = decode_field(buf, &mut consumed)?;
-        let delegate = decode_field(buf, &mut consumed)?;
+        let delegation = decode_field(buf, &mut consumed)?;
         let value = decode_field(buf, &mut consumed)?;
         Ok((
             Self {
                 owner,
-                delegate,
+                delegation,
                 value,
             },
             consumed,
@@ -71,9 +74,43 @@ impl Payout {
     /// Creates a payout whose coin carries `delegate`.
     #[must_use]
     pub const fn delegated(owner: Key, delegate: Option<Key>, value: u64) -> Self {
+        Self::with_delegation(owner, crate::CoinDelegation::plain(delegate), value)
+    }
+
+    /// Creates a payout whose owner delegates stake leasing to the operator.
+    #[must_use]
+    pub const fn lease_delegated(
+        owner: Key,
+        operator: Key,
+        scope: crate::LeaseScope,
+        value: u64,
+    ) -> Self {
+        Self::with_delegation(owner, crate::CoinDelegation::Scoped(operator, scope), value)
+    }
+
+    /// The scope that will be carried by the output coin.
+    #[must_use]
+    pub const fn lease_scope(self) -> Option<crate::LeaseScope> {
+        self.delegation.scope()
+    }
+
+    /// This payout without its lease scope, as a party's committed
+    /// destination spells it.
+    #[must_use]
+    pub const fn without_scope(self) -> Self {
+        Self::delegated(self.owner, self.delegate(), self.value)
+    }
+
+    /// Creates an output carrying precisely the specified delegation.
+    #[must_use]
+    pub const fn with_delegation(
+        owner: Key,
+        delegation: crate::CoinDelegation,
+        value: u64,
+    ) -> Self {
         Self {
             owner,
-            delegate,
+            delegation,
             value,
         }
     }
@@ -87,7 +124,7 @@ impl Payout {
     /// Returns the delegate the output coin carries, if any.
     #[must_use]
     pub const fn delegate(self) -> Option<Key> {
-        self.delegate
+        self.delegation.key()
     }
 
     /// Returns the output coin value.
@@ -105,7 +142,7 @@ impl Payout {
     /// Returns the coin this payout issues.
     #[must_use]
     pub const fn coin(self) -> Coin {
-        Coin::issue(self.owner, self.delegate, self.value)
+        Coin::with_delegation(self.owner, self.delegation, self.value)
     }
 
     pub(super) fn close_coin(self, edge: EdgeId, index: usize) -> (CoinId, Coin) {

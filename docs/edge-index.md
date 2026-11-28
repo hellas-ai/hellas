@@ -56,6 +56,9 @@ additional proofs. A bond detail that names an associated payment also includes 
 payment's opening proof: clients check its edge ID, referenced bond and embedded bond
 terms. Derived links must match those checked fields. A missing reverse association
 is an indexer-reported discovery claim. Unbonded payments have no related bond or lease. Bonded payments report the committed slash payouts and the evidence filing cutoff.
+Payout projections include `lease_scope` when the issued coin carries delegated
+leasing rights. The scope records the maximum job price and the exclusive expiry
+height. The existing `delegate` field identifies the operator.
 Both transports use the same generated message definitions and JSON
 adapters from `hellas-rpc`; no protobuf transcode sits between RPC and the index.
 The standalone block/address proof API remains schema 1; address bundles carry a

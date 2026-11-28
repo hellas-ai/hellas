@@ -195,6 +195,7 @@ mod context;
 mod error;
 mod event;
 mod lease;
+mod lease_scope;
 mod list;
 mod network;
 mod object;
@@ -211,6 +212,7 @@ mod view;
 #[cfg(feature = "webauthn")]
 mod webauthn;
 mod work;
+pub use lease_scope::{CoinDelegation, LeaseScope};
 mod work_evidence;
 mod work_timing;
 mod work_violation;

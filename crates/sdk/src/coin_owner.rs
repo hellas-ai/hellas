@@ -72,7 +72,15 @@ impl OwnerReshape {
         amount: u64,
     ) -> Result<Self, CoinOwnerError> {
         Self::validate_recipient(recipient)?;
-        let mut plan = Self::prepare(chain, network, owner, selected, None, None).await?;
+        let mut plan = Self::prepare(
+            chain,
+            network,
+            owner,
+            selected,
+            hellas_kernel::CoinDelegation::None,
+            None,
+        )
+        .await?;
         let balance = plan.outputs.as_slice()[0].value();
         if amount == 0 || amount > balance {
             return Err(CoinOwnerError::Payment);
@@ -96,7 +104,7 @@ impl OwnerReshape {
         network: NetworkId,
         owner: Key,
         selected: &[CoinId],
-        delegate: Option<Key>,
+        delegation: hellas_kernel::CoinDelegation,
         split: Option<u64>,
     ) -> Result<Self, CoinOwnerError> {
         if selected.is_empty()
@@ -137,19 +145,19 @@ impl OwnerReshape {
         }
         let mut outputs = Vec::new();
         if let Some(unit) = split {
-            if delegate.is_none() || unit == 0 || unit > value {
+            if delegation.key().is_none() || unit == 0 || unit > value {
                 return Err(CoinOwnerError::Split);
             }
             let count = (value / unit).min((MAX_EDGE_OUTPUTS - 1) as u64);
             for _ in 0..count {
-                outputs.push(Payout::delegated(owner, delegate, unit));
+                outputs.push(Payout::with_delegation(owner, delegation, unit));
             }
             let change = value - count * unit;
             if change > 0 {
                 outputs.push(Payout::new(owner, change));
             }
         } else {
-            outputs.push(Payout::delegated(owner, delegate, value));
+            outputs.push(Payout::with_delegation(owner, delegation, value));
         }
         let count = outputs.len();
         let slots = std::array::from_fn(|index| {
@@ -208,7 +216,8 @@ impl OwnerReshape {
                     .filter_map(|(id, coin)| {
                         (!reserved.contains(&id)
                             && coin.value > 0
-                            && (coin.delegate.is_none() || coin.delegate == Some(delegate.into())))
+                            && (coin.delegate().is_none()
+                                || coin.delegate() == Some(delegate.into())))
                         .then_some((id, coin.value))
                     }),
             );
@@ -268,7 +277,7 @@ impl OwnerReshape {
                 return Err(CoinOwnerError::Missing(*id));
             };
             if coin.owner != owner.into()
-                || (coin.delegate.is_some() && coin.delegate != Some(delegate.into()))
+                || (coin.delegate().is_some() && coin.delegate() != Some(delegate.into()))
             {
                 return Err(CoinOwnerError::Missing(*id));
             }

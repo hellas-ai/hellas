@@ -28,6 +28,7 @@ fn paid() -> PaidPolicy {
         expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
         jobs_per_channel: 10,
         offers: OfferPolicy {
+            stake: None,
             channel_lifetime_blocks: 200,
             max_open_offers: 2,
             omission_bond: 101,

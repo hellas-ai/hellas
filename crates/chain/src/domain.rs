@@ -365,18 +365,24 @@ pub struct Coin {
     pub owner: SettlementKey,
     /// The one other key that may spend this coin, and only to fund a
     /// work open or bond under its own signature.
-    pub delegate: Option<SettlementKey>,
+    pub delegation: hellas_kernel::CoinDelegation,
     /// Coin value.
     pub value: u64,
 }
 
 impl Coin {
+    /// The node this owner delegated funding to.
+    #[must_use]
+    pub fn delegate(self) -> Option<SettlementKey> {
+        self.delegation.key().map(SettlementKey::from)
+    }
+
     /// An undelegated coin.
     #[must_use]
     pub const fn owned(owner: SettlementKey, value: u64) -> Self {
         Self {
             owner,
-            delegate: None,
+            delegation: hellas_kernel::CoinDelegation::None,
             value,
         }
     }
@@ -386,7 +392,7 @@ impl From<KernelCoin> for Coin {
     fn from(coin: KernelCoin) -> Self {
         Self {
             owner: SettlementKey::from(coin.owner()),
-            delegate: coin.delegate().map(SettlementKey::from),
+            delegation: coin.delegation(),
             value: coin.value(),
         }
     }
@@ -394,11 +400,7 @@ impl From<KernelCoin> for Coin {
 
 impl From<Coin> for KernelCoin {
     fn from(coin: Coin) -> Self {
-        Self::issue(
-            coin.owner.into_kernel(),
-            coin.delegate.map(SettlementKey::into_kernel),
-            coin.value,
-        )
+        Self::with_delegation(coin.owner.into_kernel(), coin.delegation, coin.value)
     }
 }
 
@@ -708,7 +710,18 @@ mod tests {
             Coin::owned(owner, 123),
             Coin {
                 owner,
-                delegate: Some(delegate),
+                delegation: hellas_kernel::CoinDelegation::Plain(delegate.into_kernel()),
+                value: 123,
+            },
+            Coin {
+                owner,
+                delegation: hellas_kernel::CoinDelegation::Scoped(
+                    delegate.into_kernel(),
+                    hellas_kernel::LeaseScope {
+                        max_job_price: 9,
+                        expiry: hellas_kernel::BlockHeight::new(100),
+                    },
+                ),
                 value: 123,
             },
         ] {
@@ -718,7 +731,7 @@ mod tests {
             let kernel_coin = KernelCoin::from(coin);
             assert_eq!(
                 kernel_coin.delegate().map(SettlementKey::from),
-                coin.delegate
+                coin.delegate()
             );
             let mut canonical = [0_u8; KernelCoin::MAX_ENCODED_SIZE];
             let canonical_len = kernel_coin.write_to(&mut canonical);
@@ -757,12 +770,12 @@ mod tests {
         // padded to the widest kernel arm. That arm is the edge: since
         // each party commits an owner, a signer and an optional payout
         // delegate, an edge is 297 canonical bytes at its widest, above
-        // the 130-byte registry chunk and the 77-byte delegated coin.
+        // the 130-byte registry chunk and the 95-byte lease-scoped coin.
         // This number is load-bearing for the fixed-size QMDB journal:
         // changing it rewrites every stored object, which is why it is
         // pinned rather than derived here.
         assert_eq!(KernelRegistryChunk::MAX_ENCODED_SIZE, 130);
-        assert_eq!(KernelCoin::MAX_ENCODED_SIZE, 77);
+        assert_eq!(KernelCoin::MAX_ENCODED_SIZE, 95);
         assert_eq!(KernelEdge::MAX_ENCODED_SIZE, 297);
         const { assert!(KernelCoin::MAX_ENCODED_SIZE <= KernelEdge::MAX_ENCODED_SIZE) };
         assert_eq!(Object::PAYLOAD_SIZE, 297);

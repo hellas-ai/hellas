@@ -234,6 +234,42 @@ mod tests {
         );
     }
     #[test]
+    fn payout_projection_preserves_the_optional_lease_scope() {
+        let owner = kernel::Key::from_bytes([1; kernel::Key::LENGTH]);
+        let operator = kernel::Key::from_bytes([2; kernel::Key::LENGTH]);
+        let plain = payout(kernel::Payout::delegated(owner, Some(operator), 21));
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("lease_scope")
+                .is_none()
+        );
+
+        let scoped = payout(kernel::Payout::lease_delegated(
+            owner,
+            operator,
+            kernel::LeaseScope {
+                max_job_price: 19,
+                expiry: kernel::BlockHeight::new(123),
+            },
+            21,
+        ));
+        assert_eq!(
+            serde_json::to_value(&scoped).unwrap()["lease_scope"],
+            serde_json::json!({"max_job_price": "19", "expiry": "123"})
+        );
+        assert_eq!(
+            scoped,
+            PublicPayout {
+                lease_scope: Some(LeaseScope {
+                    max_job_price: 19,
+                    expiry: 123,
+                }),
+                ..plain
+            }
+        );
+    }
+    #[test]
     fn basic_protocol_is_decoded_without_reclassifying_unsupported_terms() {
         let terms = kernel::Terms::basic(
             kernel::ProtocolCode::new(7),
@@ -639,6 +675,10 @@ fn payout(value: kernel::Payout) -> PublicPayout {
         owner: value.owner().as_bytes().to_vec(),
         value: value.value(),
         delegate: value.delegate().map(|key| key.as_bytes().to_vec()),
+        lease_scope: value.lease_scope().map(|scope| LeaseScope {
+            max_job_price: scope.max_job_price,
+            expiry: scope.expiry.get(),
+        }),
     }
 }
 fn payouts(values: &[kernel::Payout]) -> Vec<PublicPayout> {

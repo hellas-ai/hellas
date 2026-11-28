@@ -2260,7 +2260,7 @@ fn owner_commitments_are_speculative_replayable_and_match_native_reconstruction(
                 )
                 .await
                 .unwrap();
-                if let Some(delegate) = coin.delegate.filter(|key| *key != coin.owner) {
+                if let Some(delegate) = coin.delegate().filter(|key| *key != coin.owner) {
                     crate::owner_proof::update_holding(&mut rebuilt, delegate, id, Some((2, 0)))
                         .await
                         .unwrap();

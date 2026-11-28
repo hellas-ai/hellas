@@ -52,17 +52,16 @@ fn component_sizes() {
         "Funding size {}",
         size_of::<Funding>(),
     );
-    // An owner, an optional delegate and a value: the delegate took the
-    // cap from 64 to 96 bytes.
+    // A scoped delegate adds a price and expiry to a payout.
     assert!(
-        size_of::<Payout>() <= 96,
+        size_of::<Payout>() <= 104,
         "Payout size {}",
         size_of::<Payout>(),
     );
     // A work payment holds a whole bond body, so `Terms` is sized by
     // that nesting rather than by its own fields.
     assert!(
-        size_of::<Terms>() <= 896,
+        size_of::<Terms>() <= 1008,
         "Terms size {}",
         size_of::<Terms>()
     );

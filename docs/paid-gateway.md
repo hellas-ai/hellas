@@ -54,19 +54,27 @@ Fetch has its own admission in the same policy.
 `fixed_price` sets the price per completed job.
 `channel_policy` limits credit and `offers` bounds automatic funding. The signed
 `timing` record commits the admission, dispatch, delivery and oracle-grace
-margins in finalized blocks and the close response window. New offers default to a 600,000 ms response window. Consensus accepts a
-window from 120,000 through 3,600,000 ms. Existing channels retain their
-committed terms.
+margins in finalized blocks and the close response window. Owner
+configuration may omit the window to use 600,000 ms. Signed offers and
+journals carry it explicitly. Consensus accepts 120,000 through 3,600,000 ms.
+Existing channels retain their committed terms.
 
 At price 20 and ten jobs per channel, capacity is 200. The client funds a 201
 omission bond in the same payment edge, making the example's
 `expected_payment_values.value` 401 with zero fees and reserve. Keep these
 amounts consistent when changing the price or channel size.
 
-Automatic offers open without provider stake, because leasing a bond needs the
-provider owner's authorization on the payment Open, and the automatic path holds
-only the signer. A bonded setup also carries a positive evidence margin. Retain
-the daemon's home and channel journals across restarts.
+Automatic offers open without provider stake by default. To bond them, set
+`offers.stake.max_stake_per_client` and `offers.stake.evidence_blocks` to positive
+values and keep `offers.redelegate_payout` enabled. Delegate stake coins to the
+provider's settlement key using `--lease-max-job-price PRICE --lease-expiry HEIGHT`.
+The node selects an available scoped coin within the per-client stake limit. Its
+price cap must cover the offered price, and its expiry must reach the channel
+horizon plus the evidence margin. The node refuses a funded request when it
+cannot reserve eligible stake. Automatic bonds return the stake to the provider
+on recovery or a proved violation. An external slash award requires a bond
+open signed by the owner. Retain the daemon's home and channel journals
+across restarts.
 
 The provider address combines its enrollment ID and transport node ID. Buyers
 pin that enrollment; native programs run with the provider user's permissions.

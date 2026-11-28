@@ -621,7 +621,7 @@ impl ClientOwner {
             if let Some(actual) = snapshot.coin(coin)? {
                 let expected = reshape.outputs().as_slice()[0];
                 if actual.owner != self.owner.into()
-                    || actual.delegate != Some(self.delegate.into())
+                    || actual.delegate() != Some(self.delegate.into())
                     || actual.value != expected.value()
                 {
                     return Err(ClientOwnerError::Record("finalized funding output"));

@@ -378,6 +378,7 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
         expected_payment_values: EdgeValues::new(CLIENT_FUNDING, 0, Fees::ZERO),
         jobs_per_channel: 10,
         offers: hellas_channel::model::paid_policy::OfferPolicy {
+            stake: None,
             channel_lifetime_blocks: CHANNEL_LIFETIME,
             max_open_offers: 2,
             omission_bond: OMISSION_BOND,

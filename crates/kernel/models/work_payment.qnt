@@ -2,6 +2,7 @@
 // domain-bound signing actions. Bytes, key encodings, and fee calculation
 // belong to the implementation. Monetary units and clock deltas are small.
 module work_payment {
+  import lease_scope.* from "./lease_scope"
   type Life = Unopened | Live | Closed
   type BondLife = BondUnopened | BondLive | Slashed | Recovered
   type Role = Client | Provider | Stranger
@@ -24,14 +25,17 @@ module work_payment {
     jobs: int -> Job,
     clientCoins: int, providerCoins: int, paidScalar: int, paidPenalty: int, fees: int
   }
+  type LeaseAuthority = DirectOwner | Delegate
+  type Acquisition = { height: int, authority: LeaseAuthority }
   type Bond = {
     life: BondLife, lease: int, coveredChannel: int, horizon: int, cutoff: int, route: Route, locked: int, providerCoins: int,
     clientAwardCoins: int, awardOwner: Sink, remainderCoins: int, remainderOwner: Sink,
-    fees: int, dispositions: int, proof: Witness
+    fees: int, dispositions: int, proof: Witness, scope: Scope, acquisition: Acquisition
   }
   type Frame = NoFrame | StakeDisposition(int -> Payment) | PaymentClose(Bond)
   type State = {
     height: int, time: int, honest: bool, payments: int -> Payment, bond: Bond,
+    fundingScope: Scope,
     previousScalar: int -> int, frame: Frame
   }
 
@@ -45,6 +49,13 @@ module work_payment {
   pure val Funding = 5
   pure val Stake = 5
   pure val StakeFee = 1
+  pure val JobPrice = Stake - StakeFee
+  pure val AdequateScope = Scoped({ maxPrice: JobPrice, expiry: 8 })
+  pure val WideScope = Scoped({ maxPrice: JobPrice + 1, expiry: 9 })
+  pure val ShortScope = Scoped({ maxPrice: JobPrice, expiry: 7 })
+  pure val ExpiredScope = Scoped({ maxPrice: JobPrice, expiry: 1 })
+  pure val LowScope = Scoped({ maxPrice: JobPrice - 1, expiry: 8 })
+  pure val Scopes = Set(Plain, AdequateScope, WideScope, ShortScope, ExpiredScope, LowScope)
   pure val Omission = 2
   pure val FreezeFee = 1
   pure val AdjudicateFee = 0
@@ -87,13 +98,13 @@ module work_payment {
   pure val EmptyBond = {
     life: BondUnopened, lease: 0, coveredChannel: 0, horizon: 0, cutoff: 0, route: OtherRoute, locked: 0, providerCoins: Stake,
     clientAwardCoins: 0, awardOwner: ClientSink, remainderCoins: 0, remainderOwner: OtherSink,
-    fees: 0, dispositions: 0, proof: NoWitness
+    fees: 0, dispositions: 0, proof: NoWitness, scope: Plain, acquisition: { height: 0, authority: DirectOwner }
   }
 
   action initialize(honest: bool): bool = s' = {
     height: 1, time: 0, honest: honest,
     payments: Channels.mapBy(_ => EmptyPayment), bond: EmptyBond,
-    previousScalar: Channels.mapBy(_ => 0), frame: NoFrame
+    fundingScope: Plain, previousScalar: Channels.mapBy(_ => 0), frame: NoFrame
   }
 
   action init = {
@@ -107,14 +118,25 @@ module work_payment {
     route.clientAward + route.remainder == Stake - StakeFee,
   }
 
-  action openBond(route: Route, horizon: int): bool = all {
+  // The bond owner's reshape installs or changes the funding scope. Only the
+  // owner signs a reshape, so the model has no other way to change it.
+  action delegateFunding(scope: Scope): bool = all {
+    s.bond.life == BondUnopened,
+    s' = { ...s, fundingScope: scope, frame: NoFrame },
+  }
+
+  action openScopedBond(route: Route, horizon: int, scope: Scope): bool = all {
     s.bond.life == BondUnopened,
     Horizons.contains(horizon) and s.height < horizon,
     validRoute(route),
+    coversScope(s.fundingScope, scope),
     s' = { ...s, frame: NoFrame, bond: {
-      ...s.bond, life: BondLive, horizon: horizon, route: route, locked: Stake, providerCoins: 0
+      ...s.bond, life: BondLive, horizon: horizon, route: route, locked: Stake, providerCoins: 0, scope: scope
     } },
   }
+
+  action openBond(route: Route, horizon: int): bool =
+    openScopedBond(route, horizon, Plain)
 
   pure def termsFor(bonded: bool, window: int, horizon: int, evidenceMargin: int, margins: Margins): Terms = {
     window: window, horizon: horizon, bonded: bonded,
@@ -141,18 +163,31 @@ module work_payment {
     else terms.evidenceMargin == 0,
   }
 
-  action openPayment(id: int, terms: Terms): bool = all {
+  def canOpenByDelegate(id: int, terms: Terms): bool = all {
     canOpen(id, terms),
+    terms.bonded,
+    permitsLease(s.bond.scope, JobPrice, s.height, filingCutoff(terms)),
+  }
+
+  action openAuthorizedPayment(id: int, terms: Terms, authority: LeaseAuthority): bool = all {
+    match authority {
+      | DirectOwner => canOpen(id, terms)
+      | Delegate => canOpenByDelegate(id, terms)
+    },
     s' = {
       ...s, frame: NoFrame,
       payments: s.payments.set(id, {
         ...EmptyPayment, life: Live, terms: terms, clientCoins: 0
       }),
       bond: if (terms.bonded) {
-        ...s.bond, lease: id, coveredChannel: id, cutoff: filingCutoff(terms)
+        ...s.bond, lease: id, coveredChannel: id, cutoff: filingCutoff(terms),
+        acquisition: { height: s.height, authority: authority },
       } else s.bond,
     },
   }
+
+  action openPayment(id: int, terms: Terms): bool =
+    openAuthorizedPayment(id, terms, DirectOwner)
 
   pure def setPayment(state: State, id: int, payment: Payment): State =
     {
@@ -372,16 +407,20 @@ module work_payment {
     s' = { ...s, frame: NoFrame, height: s.height + 1, time: s.time + delta }
 
   action step = any {
+    nondet scope = Scopes.oneOf()
+    delegateFunding(scope),
     nondet route = Set(ClientRoute, ProviderRoute, OtherRoute).oneOf()
     nondet horizon = Horizons.oneOf()
-    openBond(route, horizon),
+    nondet scope = Scopes.oneOf()
+    openScopedBond(route, horizon, scope),
     nondet id = Channels.oneOf()
     nondet bonded = Set(false, true).oneOf()
     nondet window = Windows.oneOf()
     nondet horizon = Horizons.oneOf()
     nondet evidenceMargin = EvidenceMargins.oneOf()
     nondet margins = BlockMargins.oneOf()
-    openPayment(id, termsFor(bonded, window, horizon, evidenceMargin, margins)),
+    nondet authority = Set(DirectOwner, Delegate).oneOf()
+    openAuthorizedPayment(id, termsFor(bonded, window, horizon, evidenceMargin, margins), authority),
     nondet id = Channels.oneOf()
     nondet nonce = Nonces.oneOf()
     authorizeJob(id, nonce),
@@ -455,6 +494,27 @@ module work_payment {
   }
 
   val leaseExclusive = leaseExclusiveIn(s)
+
+  // The acquisition record survives close and stake disposition. Once created,
+  // a lease keeps its evidence cutoff even when the scope lapses.
+  pure def leaseAuthorizedIn(state: State): bool =
+    all {
+      coversScope(state.fundingScope, state.bond.scope),
+      Channels.forall(id => implies(state.bond.coveredChannel == id, {
+        val acquisition = state.bond.acquisition
+        val terms = state.payments.get(id).terms
+        all {
+          acquisition.height <= state.height,
+          state.bond.cutoff == filingCutoff(terms),
+          match acquisition.authority {
+            | DirectOwner => true
+            | Delegate => permitsLease(state.bond.scope, JobPrice, acquisition.height, state.bond.cutoff)
+          },
+        }
+      })),
+    }
+
+  val leaseAuthorized = leaseAuthorizedIn(s)
 
   pure def stakeConsumedOnceIn(state: State): bool =
     state.bond.dispositions == (if (state.bond.life == Slashed or state.bond.life == Recovered) 1 else 0)

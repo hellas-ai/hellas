@@ -41,6 +41,12 @@ pub enum ChainCommand {
         /// Create up to three delegated coins of this value, leaving undelegated change.
         #[arg(long)]
         split: Option<u64>,
+        /// Permit this node to lease the delegated stake up to this job price.
+        #[arg(long, requires = "lease_expiry", value_parser = clap::value_parser!(u64).range(1..))]
+        lease_max_job_price: Option<u64>,
+        /// Latest finalized height through which a lease may lock this stake.
+        #[arg(long, requires = "lease_max_job_price", value_parser = clap::value_parser!(u64).range(1..))]
+        lease_expiry: Option<u64>,
     },
     /// Reclaim selected coins without a delegate using the global owner passkey
     Sweep(OwnerCoinArgs),
@@ -338,22 +344,46 @@ pub async fn run(
     _home: &hellas_private::StoreLocation,
 ) -> CliResult {
     match command {
-        ChainCommand::Delegate { coins, node, split } => {
+        ChainCommand::Delegate {
+            coins,
+            node,
+            split,
+            lease_max_job_price,
+            lease_expiry,
+        } => {
             anyhow::ensure!(
                 hellas_kernel::Secp256k1Verifier::is_valid_key(node.into_kernel()),
                 "delegate must be a valid secp256k1 node key"
             );
-            run_owner_coins(coins, Some(node.into_kernel()), split, None, owner, profile).await
+            let delegation = match lease_max_job_price.zip(lease_expiry) {
+                Some((max_job_price, expiry)) => hellas_kernel::CoinDelegation::Scoped(
+                    node.into_kernel(),
+                    hellas_kernel::LeaseScope {
+                        max_job_price,
+                        expiry: BlockHeight::new(expiry),
+                    },
+                ),
+                None => hellas_kernel::CoinDelegation::Plain(node.into_kernel()),
+            };
+            run_owner_coins(coins, delegation, split, None, owner, profile).await
         }
         ChainCommand::Sweep(coins) => {
-            run_owner_coins(coins, None, None, None, owner, profile).await
+            run_owner_coins(
+                coins,
+                hellas_kernel::CoinDelegation::None,
+                None,
+                None,
+                owner,
+                profile,
+            )
+            .await
         }
         ChainCommand::Send { coins, to, amount } => {
             anyhow::ensure!(amount > 0, "amount must be positive");
             hellas_sdk::coin_owner::OwnerReshape::validate_recipient(to.into_kernel())?;
             run_owner_coins(
                 coins,
-                None,
+                hellas_kernel::CoinDelegation::None,
                 None,
                 Some((to.into_kernel(), amount)),
                 owner,
@@ -377,7 +407,7 @@ pub async fn run(
 
 async fn run_owner_coins(
     args: OwnerCoinArgs,
-    delegate: Option<hellas_kernel::Key>,
+    delegation: hellas_kernel::CoinDelegation,
     split: Option<u64>,
     payment: Option<(hellas_kernel::Key, u64)>,
     owner: Option<&hellas_kernel::SoftPasskey>,
@@ -406,7 +436,7 @@ async fn run_owner_coins(
             network,
             key,
             selected.as_slice(),
-            delegate,
+            delegation,
             split,
         )
         .await?
@@ -1085,6 +1115,8 @@ mod tests {
         let error = run(
             ChainCommand::Delegate {
                 split: None,
+                lease_max_job_price: None,
+                lease_expiry: None,
                 coins: OwnerCoinArgs {
                     rpc: Some("invalid".into()),
                     coins: vec!["01".repeat(32)],

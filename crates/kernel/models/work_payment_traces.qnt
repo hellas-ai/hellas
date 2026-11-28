@@ -1,11 +1,15 @@
 // Deterministic ITF schedules for the Rust payment and stake replay.
 module work_payment_traces {
   import work_payment.* from "./work_payment"
+  import lease_scope.* from "./lease_scope"
 
   type Input =
     | Init
     | OpenBond({ route: Route, horizon: int })
     | OpenPayment({ id: int, terms: Terms })
+    | DelegateFunding(Scope)
+    | OpenScopedBond({ route: Route, horizon: int, scope: Scope })
+    | OpenDelegatedPayment({ id: int, terms: Terms })
     | Authorize({ id: int, nonce: int })
     | SignResult(SignedResult)
     | Certify({ id: int, amount: int })
@@ -38,6 +42,26 @@ module work_payment_traces {
   action putPayment(id: int, terms: Terms, accept: bool): bool = all {
     if (accept) openPayment(id, terms) else all { not(canOpen(id, terms)), s' = s },
     record(OpenPayment({ id: id, terms: terms }), accept),
+  }
+
+  action delegateStake(scope: Scope): bool = all {
+    delegateFunding(scope),
+    record(DelegateFunding(scope), true),
+  }
+
+  action putScopedBond(scope: Scope, accept: bool): bool = {
+    val route = { ...ClientRoute, awardTo: ProviderSink, remainderTo: ProviderSink }
+    all {
+      if (accept) openScopedBond(route, 6, scope)
+      else all { not(coversScope(s.fundingScope, scope)), s' = s },
+      record(OpenScopedBond({ route: route, horizon: 6, scope: scope }), accept),
+    }
+  }
+
+  action putDelegated(id: int, terms: Terms, accept: bool): bool = all {
+    if (accept) openAuthorizedPayment(id, terms, Delegate)
+    else all { not(canOpenByDelegate(id, terms)), s' = s },
+    record(OpenDelegatedPayment({ id: id, terms: terms }), accept),
   }
 
   action job(id: int, nonce: int): bool = all {
@@ -270,4 +294,51 @@ module work_payment_traces {
       .then(advance(1))
       .then(advance(2))
       .then(slash({ ...DoubleResult, second: signed(1, 1, Failed) }, ProviderRoute, true))
+
+  run delegatedLeaseScopeAbsentReplayTest =
+    begin(true)
+      .then(delegateStake(Plain))
+      .then(putScopedBond(AdequateScope, false))
+      .then(putScopedBond(Plain, true))
+      .then(putDelegated(1, Bonded, false))
+      .then(putPayment(1, Bonded, true))
+      .expect(leaseAuthorized and leaseExclusive)
+
+  run delegatedLeaseScopeExpiredReplayTest =
+    begin(true)
+      .then(delegateStake(ExpiredScope))
+      .then(putScopedBond(ExpiredScope, true))
+      .then(putDelegated(1, Bonded, false))
+      .expect(leaseAuthorized and leaseExclusive)
+
+  run delegatedLeasePriceExceededReplayTest =
+    begin(true)
+      .then(delegateStake(LowScope))
+      .then(putScopedBond(AdequateScope, false))
+      .then(putScopedBond(LowScope, true))
+      .then(putDelegated(1, Bonded, false))
+      .expect(leaseAuthorized and leaseExclusive)
+
+  run delegatedLeaseCutoffExceededReplayTest =
+    begin(true)
+      .then(delegateStake(ShortScope))
+      .then(putScopedBond(AdequateScope, false))
+      .then(putScopedBond(ShortScope, true))
+      .then(putDelegated(1, Bonded, false))
+      .expect(leaseAuthorized and leaseExclusive)
+
+  run delegatedLeaseScopeLapseReplayTest =
+    begin(true)
+      .then(delegateStake(WideScope))
+      .then(putScopedBond(AdequateScope, true))
+      .then(putDelegated(1, Bonded, true))
+      .then(putDelegated(2, Bonded, false))
+      .then(mutual(1, true, true, 4, true))
+      .then(advance(1)).then(advance(1)).then(advance(1))
+      .then(advance(1)).then(advance(1)).then(advance(1))
+      .then(returnStake(false))
+      .then(advance(1))
+      .expect(s.height == 8 and s.bond.lease == 1 and leaseAuthorized and leaseExclusive)
+      .then(returnStake(true))
+      .expect(s.bond.lease == 0 and leaseAuthorized and leaseExclusive)
 }

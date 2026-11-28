@@ -578,8 +578,14 @@ where
     .map_err(|reason| invalid_open(output, reason))?;
     let edge = debits.edge;
     check_timeout_payout(&debits, terms).map_err(|reason| invalid_open(output, reason))?;
-    check_open_authority(terms, (&coins, funding.maker_len()), maker_auth, taker_auth)
-        .map_err(|reason| invalid_open(output, reason))?;
+    check_open_authority(
+        terms,
+        (&coins, funding.maker_len()),
+        maker_auth,
+        taker_auth,
+        context.block_height(),
+    )
+    .map_err(|reason| invalid_open(output, reason))?;
     check_work_profile_open(
         context.block_height(),
         &edge,
@@ -632,8 +638,8 @@ fn check_funding_ownership(
 /// A basic edge admits owners only. Its committed timeout outputs pay
 /// with no signature at all, so a delegate able to open one could park
 /// its owner's coins until a height of its choosing with no exit the
-/// owner controls. Leasing a work bond likewise requires its owner's signature,
-/// since settlement leaves that bond locked through the evidence window.
+/// owner controls. A signer leasing a work bond needs its owner's coin delegation
+/// to cover the job price and the evidence filing cutoff.
 ///
 /// A signer-authorized party may spend only coins delegated to that
 /// signer, and may commit only itself or nobody as its payout delegate.
@@ -645,6 +651,7 @@ fn check_open_authority(
     funding: (&OpenCoins, usize),
     maker_auth: &PartyAuth,
     taker_auth: &PartyAuth,
+    height: crate::BlockHeight,
 ) -> Result<(), InvalidOpenReason> {
     let (coins, maker_len) = funding;
     if matches!(terms.profile(), TermsProfile::Basic)
@@ -653,8 +660,14 @@ fn check_open_authority(
         return Err(InvalidOpenReason::BasicAuthNotOwner);
     }
     if let TermsProfile::WorkPayment(payment) = terms.profile()
-        && payment.bond().is_some()
+        && let Some((_, bond)) = payment.bond()
         && !taker_auth.is_owner()
+        && !bond.lease_scope().is_some_and(|scope| {
+            height < scope.expiry
+                && payment
+                    .filing_cutoff()
+                    .is_some_and(|cutoff| scope.covers(bond.max_job_price, cutoff))
+        })
     {
         return Err(InvalidOpenReason::BondLeaseRequiresOwner);
     }
@@ -662,6 +675,21 @@ fn check_open_authority(
     let (maker_coins, taker_coins) = coins.as_slice().split_at(maker_len.min(coins.len()));
     check_party_authority(parties.maker(), maker_auth, maker_coins)?;
     check_party_authority(parties.taker(), taker_auth, taker_coins)?;
+    if let TermsProfile::WorkStakeBond(bond) = terms.profile() {
+        for payout in &bond.timeout_outputs {
+            if let Some(scope) = payout.lease_scope()
+                && (payout.delegate() != Some(bond.parties.maker().signer())
+                    || !maker_coins.iter().all(|(_, coin)| {
+                        coin.delegate() == payout.delegate()
+                            && coin.delegation().scope().is_some_and(|funding| {
+                                funding.covers(scope.max_job_price, scope.expiry)
+                            })
+                    }))
+            {
+                return Err(InvalidOpenReason::BondLeaseRequiresOwner);
+            }
+        }
+    }
     if let TermsProfile::WorkStakeBond(bond) = terms.profile()
         && !maker_auth.is_owner()
     {

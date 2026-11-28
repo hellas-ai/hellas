@@ -1462,7 +1462,13 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
                 devnet.network(),
                 owners[0].key().into_kernel(),
                 &selected,
-                Some(keys[0].party_key()),
+                hellas_kernel::CoinDelegation::Scoped(
+                    keys[0].party_key(),
+                    hellas_kernel::LeaseScope {
+                        max_job_price: JOB_PRICE,
+                        expiry: hellas_kernel::BlockHeight::new(100_000),
+                    },
+                ),
                 Some(12),
             )
             .await
@@ -1504,7 +1510,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
                 devnet.network(),
                 owners[index].key().into_kernel(),
                 &selected,
-                Some(keys[index].party_key()),
+                hellas_kernel::CoinDelegation::Plain(keys[index].party_key()),
                 Some(FUNDING),
             )
             .await
@@ -1539,7 +1545,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             devnet.network(),
             owners[index].key().into_kernel(),
             &[coin],
-            Some(other_key.party_key()),
+            hellas_kernel::CoinDelegation::Plain(other_key.party_key()),
             None,
         )
         .await
@@ -1559,7 +1565,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         devnet.network(),
         owners[1].key().into_kernel(),
         &[short_funding.unwrap()],
-        Some(keys[1].party_key()),
+        hellas_kernel::CoinDelegation::Plain(keys[1].party_key()),
         Some(FUNDING - 1),
     )
     .await
@@ -1592,13 +1598,13 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             keys[1].party_key()
         };
         assert_eq!(coin.owner.into_kernel(), owners[*index].key().into_kernel());
-        assert_eq!(coin.delegate.map(|key| key.into_kernel()), Some(delegate));
+        assert_eq!(coin.delegate().map(|key| key.into_kernel()), Some(delegate));
         assert_eq!(coin.value, FUNDING);
     }
     let short = coin_at(short_coin).await;
     assert_eq!(short.owner.into_kernel(), owners[1].key().into_kernel());
     assert_eq!(
-        short.delegate.map(|key| key.into_kernel()),
+        short.delegate().map(|key| key.into_kernel()),
         Some(keys[1].party_key())
     );
     assert_eq!(short.value, FUNDING - 1);
@@ -2302,7 +2308,7 @@ async fn finish(case: Box<Case>) {
     )
     .await;
 
-    provider.policy(&secret, 3, policy).await;
+    provider.policy(&secret, 3, policy.clone()).await;
     let mut fresh_args = options;
     fresh_args.config.chain = devnet.chain_dir(&root.path().join("interrupted-home"), 0);
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
@@ -2385,7 +2391,22 @@ async fn finish(case: Box<Case>) {
     )
     .await;
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
-    // The same client can open a new unbonded channel after settlement.
+    // The passkey owner scoped its stake at initial delegation. The restarted
+    // provider now funds and signs a bonded channel using only its node key.
+    let mut policy = policy;
+    policy.offers.stake = Some(hellas_channel::model::paid_policy::StakePolicy {
+        max_stake_per_client: 12,
+        evidence_blocks: 4,
+    });
+    let revision = provider
+        .admin
+        .node()
+        .paid_policy()
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    provider.policy(&secret, revision.0, policy).await;
     let mut reopened = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
@@ -2405,6 +2426,7 @@ async fn finish(case: Box<Case>) {
         setup_id,
         "the same client is granted a new channel"
     );
+    assert!(reopened.descriptor().bond_edge().is_some());
     reopened.shutdown().await;
     drop(reopened);
     grant_composition(&provider, &secret, root.path()).await;

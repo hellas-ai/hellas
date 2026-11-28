@@ -31,11 +31,14 @@ lifetime.
 violation proofs, and stake recovery. Its deterministic replay fixtures
 cover the concrete correspondence required by section 10.3 item 16.
 
-**The unleased tag-4 bond is modelled by `delegation.qnt`.** Its traces
-cover delegated funding, value conservation, immediate unsigned timeout and
-owner-signed undelegated recovery. Payment leases, recovery at the filing cutoff, and deletion of the lease slot
-are checked by concrete Rust transaction tests;
-the delegation model has no lease state.
+`delegation.qnt` models the unleased tag-4 bond. Its traces cover delegated
+funding, value conservation, immediate unsigned timeout and owner-signed
+undelegated recovery. `lease_scope.qnt` supplies the scope checks shared by
+that model and `work_payment.qnt`. The funding model checks that the bond
+cannot widen the scope carried by the owner-delegated coin. The payment model
+checks that each lease was created with owner authority or with a scope covering
+the price, acquisition height and filing cutoff. Scope expiry leaves the lease
+slot occupied. A successful stake recovery or violation clears it.
 
 There are no other registry records. The challenge bitmap, the
 live-game pointer and the winner record were deleted with the rest of
@@ -73,14 +76,16 @@ These properties are **not** established by any abstract model today:
 `tests/support/itf_work_payment.rs` binds symbolic channels and contests to
 their concrete IDs. After each step it compares the exact public event,
 ordered registry mutations, decoded lease and contest fields, live edges and
-coins, and payout values, owners and fees. It checks the concrete rejection
+coins, including payout owners, values, delegation scopes and fees. It checks the concrete rejection
 reason and the full store snapshot after each refused transaction.
 Authorization and result steps carry test
 signatures into the concrete proof verifier. The traces include both
 settlement orders, rejections for cross-job and cross-channel evidence,
 equivocation between a finished result and a failure, a lease that stays
 exclusive after payment closes, and recovery before any lease or at its
-filing cutoff. Unbonded payment has a separate trace.
+filing cutoff. Unbonded payment has a separate trace. The scoped-delegation
+traces replay an owner reshape and node-signed opens, including absent or
+expired scope, price and cutoff limits, a narrowed scope, and recovery at expiry.
 
 The Rust tests in `tests/channel/work.rs` distinguish an empty lease or
 contest slot from a malformed record. The replay compares the occupied
@@ -106,7 +111,7 @@ every input the model refused. `types.qnt`, `verifier.qnt`,
 `accounting.qnt`, `terms.qnt`, `bounds.qnt` and `rules/invariants.qnt`
 are the L1 models’ vocabulary and are reached through them.
 
-`delegation.qnt` tracks coin owner and delegate separately and checks consuming
+`delegation.qnt` tracks coin owner, delegate and scope. It checks consuming
 reshapes, signer admission, committed destinations and owner-signed recovery.
 Its nine ITF traces replay the same decisions against `State::apply`, including
 rejected transactions and the full live coin set. It covers Basic edges and

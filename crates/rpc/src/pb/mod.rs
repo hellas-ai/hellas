@@ -207,15 +207,14 @@ mod id_pins {
         use super::services::edge_index::{
             EdgeIndex, GetEdgeDetail, GetWorkChannelDetail, ListEdgeEvents, ListEdges,
         };
-        // Committed timing and slash terms rotate the detail and
-        // channel methods. List and event descriptors stay unchanged.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0xa52738b6);
+        // Scoped payout descriptors are shared by the two detail responses.
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x675b4812);
         assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x8bc7cf02);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x8fce075b);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x6b90370c);
         assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0x8846a190
+            0x129f038f
         );
     }
 

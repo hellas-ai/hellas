@@ -362,7 +362,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             for id in coins {
                 let coin = snapshot.coin(id).unwrap().expect("coin");
                 assert_eq!(coin.value, 200);
-                assert_eq!(coin.delegate, Some(delegate().into()));
+                assert_eq!(coin.delegate(), Some(delegate().into()));
             }
             devnet.shutdown().await;
         })
@@ -417,7 +417,7 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                 devnet.network(),
                 OWNER.key().into_kernel(),
                 &ids.as_slice()[..1],
-                Some(
+                hellas_kernel::CoinDelegation::Plain(
                     Secp256k1Signer::from_secret_scalar([0x22; 32])
                         .unwrap()
                         .party_key(),

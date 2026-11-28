@@ -410,7 +410,7 @@ impl OfferAllocator {
                 return Ok(refused(OfferRefusalCode::NeedsFunding, required));
             };
             if state.owner != Key::from_bytes(principal).into()
-                || state.delegate != Some(Key::from_bytes(key).into())
+                || state.delegate() != Some(Key::from_bytes(key).into())
             {
                 return Ok(refused(OfferRefusalCode::NeedsFunding, required));
             }
@@ -427,11 +427,61 @@ impl OfferAllocator {
             .checked_add(current.policy.offers.channel_lifetime_blocks)
             .map(BlockHeight::new)
             .ok_or_else(invalid)?;
+        let stake = if let Some(policy) = current.policy.offers.stake {
+            let cutoff = horizon
+                .get()
+                .checked_add(policy.evidence_blocks)
+                .map(BlockHeight::new)
+                .ok_or_else(invalid)?;
+            let owner = self.authority.owner().await.map_err(unavailable)?;
+            let operator = self.config.settlement_key.party_key();
+            let reserved: BTreeSet<_> = held
+                .iter()
+                .flat_map(SetupState::funding_coins)
+                .chain(coins.iter().copied())
+                .collect();
+            let mut after = None;
+            let eligible = loop {
+                let page = chain
+                    .get_holdings(operator.into(), after)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(|| unavailable("delegated stake unavailable"))?;
+                let coin =
+                    page.delegated_coins(operator.into())
+                        .into_iter()
+                        .find_map(|(id, coin)| {
+                            let scope = coin.delegation.scope()?;
+                            (coin.owner == Key::from_bytes(*owner.as_bytes()).into()
+                                && !reserved.contains(&id)
+                                && coin.value > 0
+                                && coin.value <= policy.max_stake_per_client
+                                && scope.covers(current.policy.fixed_price, cutoff))
+                            .then_some(StakeCoin {
+                                id,
+                                value: coin.value,
+                                scope,
+                                evidence_blocks: policy.evidence_blocks,
+                            })
+                        });
+                after = page.next_holdings();
+                if coin.is_some() || after.is_none() {
+                    break coin;
+                }
+            };
+            let Some(eligible) = eligible else {
+                return Ok(refused(OfferRefusalCode::NoStakeAvailable, 0));
+            };
+            Some(eligible)
+        } else {
+            None
+        };
         let adoption = self.adopt.try_reserve().map_err(unavailable)?;
         let addresses = self.settings.borrow().addresses.clone();
         let provisioned = provision_offer(
             ProvisionOptions {
                 network: self.config.network(),
+                stake,
                 journal_root: self.config.journal_root(),
                 policy,
                 omission_bond: current.policy.offers.omission_bond,
@@ -479,8 +529,17 @@ impl OfferAllocator {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StakeCoin {
+    id: CoinId,
+    value: u64,
+    scope: hellas_kernel::LeaseScope,
+    evidence_blocks: u64,
+}
+
 #[derive(Clone)]
 struct ProvisionOptions {
+    stake: Option<StakeCoin>,
     network: NetworkId,
     journal_root: StoreLocation,
     policy: ProviderChannelPolicy,
@@ -538,15 +597,54 @@ impl Offer {
                 options.redelegate_payout.then_some(provider),
             ),
         );
-        let nonce = Digest::hash(&hellas_channel::model::work::encode_kernel(
-            &options.payment_funding,
-        ));
-        let proposal = WorkChannelSetupBundleV3::propose_unbonded(
-            options.network,
-            parties,
-            options.horizon,
-            nonce,
-        );
+        let proposal = if let Some(StakeCoin {
+            id,
+            value,
+            scope,
+            evidence_blocks,
+        }) = options.stake
+        {
+            use hellas_kernel::{List, Payout, Terms, Tx, WorkSlashRoute, WorkStakeBondTerms};
+            let owner = parties.taker().owner();
+            // The node may reserve a scoped owner coin. Only the owner could
+            // authorize an external slash award.
+            let returned = Payout::lease_delegated(owner, provider, scope, value);
+            let bond = WorkStakeBondTerms {
+                parties: Parties::new(parties.taker(), parties.maker()),
+                timeout: options.horizon,
+                timeout_outputs: List::take([returned; hellas_kernel::MAX_EDGE_OUTPUTS], 1),
+                max_job_price: options.policy.fixed_price,
+                slash_route: WorkSlashRoute {
+                    client_award: None,
+                    remainder: Payout::delegated(owner, Some(provider), value),
+                },
+            };
+            let funding = Funding::new(List::take([id; MAX_PARTY_INPUTS], 1), List::empty(id));
+            let hash = Tx::open_hash(
+                options.network,
+                &funding,
+                &Terms::work_stake_bond(bond.clone()),
+            );
+            let auth = hellas_kernel::PartyAuth::signer(options.settlement_key.sign(hash));
+            WorkChannelSetupBundleV3::propose_bond(
+                options.network,
+                funding,
+                bond,
+                evidence_blocks,
+                auth,
+            )
+            .map_err(hellas_channel::model::offer::PaidOfferError::from)?
+        } else {
+            let nonce = Digest::hash(&hellas_channel::model::work::encode_kernel(
+                &options.payment_funding,
+            ));
+            WorkChannelSetupBundleV3::propose_unbonded(
+                options.network,
+                parties,
+                options.horizon,
+                nonce,
+            )
+        };
         for state in held {
             if state.setup_id() == proposal.setup_id() {
                 return Err(ProvisionError::SetupCollision(proposal.setup_id()));
@@ -576,7 +674,7 @@ impl Offer {
         let offer = SignedPaidOffer::sign(
             hellas_channel::model::offer::PaidOffer {
                 provider: options.provider,
-                stake: None,
+                stake: hellas_channel::model::offer::OfferedStake::from_proposal(&proposal)?,
                 proposal,
                 policy: options.policy,
                 omission_bond: options.omission_bond,

@@ -240,7 +240,7 @@ pub fn validate_holding(
             Object::Coin(coin),
         ) if coin.owner == owner && *balance == coin.value => Ok(VerifiedHolding::OwnedCoin {
             value: coin.value,
-            delegated_to_owner: coin.delegate == Some(owner),
+            delegated_to_owner: coin.delegate() == Some(owner),
         }),
         (
             Some(OwnerLeaf::Holding {
@@ -248,7 +248,7 @@ pub fn validate_holding(
                 balance: 0,
             }),
             Object::Coin(coin),
-        ) if coin.delegate == Some(owner) => Ok(VerifiedHolding::DelegatedCoin(coin.value)),
+        ) if coin.delegate() == Some(owner) => Ok(VerifiedHolding::DelegatedCoin(coin.value)),
         (
             Some(OwnerLeaf::Holding {
                 kind: HOLDING_EDGE,
@@ -812,7 +812,7 @@ mod holding_tests {
         };
         let coin = Object::Coin(crate::domain::Coin {
             owner,
-            delegate: Some(delegate),
+            delegation: hellas_kernel::CoinDelegation::Plain(delegate.into_kernel()),
             value: 7,
         });
         assert_eq!(

@@ -273,12 +273,10 @@ fn payout_encoding_round_trips_owner_value_and_consumed_size() {
         Err(DecodeError::InsufficientBytes { needed: 8, got: 7 }),
     );
 
-    // A present delegate is its byte and then the key, and that is the
-    // codec maximum.
+    // Plain delegation keeps its original tag and key encoding.
     let delegate = Key::from_bytes([0xcd; Key::LENGTH]);
     let delegated = Payout::delegated(owner, Some(delegate), 9);
     let written = delegated.write_to(&mut buf);
-    assert_eq!(written, Payout::MAX_ENCODED_SIZE);
     assert_eq!(written, undelegated + Key::LENGTH);
     assert_eq!(buf[2 + Key::LENGTH], 1);
     assert_eq!(
@@ -287,11 +285,30 @@ fn payout_encoding_round_trips_owner_value_and_consumed_size() {
     );
     assert_eq!(Payout::decode_exact(&buf[..written]), Ok(delegated));
 
-    // The presence byte has two spellings, not three.
-    buf[2 + Key::LENGTH] = 2;
+    let scoped = Payout::lease_delegated(
+        owner,
+        delegate,
+        hellas_kernel::LeaseScope {
+            max_job_price: 17,
+            expiry: BlockHeight::new(31),
+        },
+        9,
+    );
+    let written = scoped.write_to(&mut buf);
+    assert_eq!(written, Payout::MAX_ENCODED_SIZE);
+    assert_eq!(buf[2 + Key::LENGTH], 2);
+    assert_eq!(
+        &buf[3 + 2 * Key::LENGTH..],
+        &[
+            0, 0, 0, 0, 0, 0, 0, 17, 1, 1, 0, 0, 0, 0, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 9
+        ],
+    );
+    assert_eq!(Payout::decode_exact(&buf[..written]), Ok(scoped));
+
+    buf[2 + Key::LENGTH] = 3;
     assert_eq!(
         Payout::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 }
 
@@ -303,7 +320,7 @@ fn bounded_list_of_payouts_uses_actual_live_encoded_size() {
 
     assert_eq!(
         outputs.encoded_size(),
-        <usize as Encode>::MAX_ENCODED_SIZE + 3 * (Payout::MAX_ENCODED_SIZE - Key::LENGTH),
+        <usize as Encode>::MAX_ENCODED_SIZE + 3 * Payout::new(owner, 1).encoded_size(),
     );
 }
 
@@ -588,7 +605,7 @@ fn maximum_bounded_lists_reach_their_declared_codec_bounds() {
 
     // WorkPayment is the widest terms shape, so it defines the codec
     // bound: it carries a complete bond body inside its own.
-    let max_terms = Terms::work_payment(widest_work_payment());
+    let max_terms = Terms::work_payment(wide_work_payment(true));
     assert_eq!(max_terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
 
     let tx = Tx::open(
@@ -636,23 +653,36 @@ fn arbitrary_transaction_bytes_never_panic_the_decoder() {
 /// Widest possible terms: a work payment whose embedded bond commits a
 /// signer and a payout delegate for both parties, and carries a full
 /// timeout payout list of delegated payouts.
-const fn widest_work_payment() -> WorkPaymentTerms {
+fn wide_work_payment(scoped: bool) -> WorkPaymentTerms {
     let provider = key(0x51);
     let provider_node = key(0x56);
     let client = key(0x52);
     let client_node = key(0x57);
+    let payout = |owner, delegate, value| {
+        if scoped {
+            Payout::lease_delegated(
+                owner,
+                delegate,
+                hellas_kernel::LeaseScope {
+                    max_job_price: 6,
+                    expiry: BlockHeight::new(201),
+                },
+                value,
+            )
+        } else {
+            Payout::delegated(owner, Some(delegate), value)
+        }
+    };
     let bond = WorkStakeBondTerms {
         parties: Parties::new(
             PartyKeys::new(provider, provider_node, Some(provider_node)),
             PartyKeys::new(client, client_node, Some(client_node)),
         ),
         timeout: BlockHeight::new(200),
-        timeout_outputs: List::all(
-            [Payout::delegated(provider, Some(provider_node), 10); MAX_EDGE_OUTPUTS],
-        ),
+        timeout_outputs: List::all([payout(provider, provider_node, 10); MAX_EDGE_OUTPUTS]),
         slash_route: hellas_kernel::WorkSlashRoute {
-            client_award: Some(Payout::delegated(client, Some(client_node), 1)),
-            remainder: Payout::delegated(provider, Some(provider_node), 39),
+            client_award: Some(payout(client, client_node, 1)),
+            remainder: payout(provider, provider_node, 39),
         },
         max_job_price: 6,
     };
@@ -669,12 +699,6 @@ const fn widest_work_payment() -> WorkPaymentTerms {
     }
 }
 
-/// The owned maxima every stack buffer and chain payload bound is sized
-/// from. They have moved three times: up when the work profiles landed,
-/// which took `Terms` from 335 to 555 bytes, back down when the cutover
-/// reduced the stake surface to one body, which took it to 360, and up
-/// to 630 when parties gained a signer and a payout delegate. A silent
-/// fourth move would resize chain transaction buffers.
 #[test]
 fn owned_terms_and_transaction_maxima_are_pinned() {
     assert_eq!(Terms::MAX_ENCODED_SIZE, TERMS_MAX);
@@ -682,17 +706,10 @@ fn owned_terms_and_transaction_maxima_are_pinned() {
     assert_eq!(terms().encoded_size(), 246);
 }
 
-/// The widest owned bodies. Every stack buffer and chain payload bound
-/// is sized from these two numbers.
-///
-/// The identity cutover moved both: each party now commits an owner, a
-/// signer and an optional payout delegate (67 to 100 bytes a side), each
-/// payout an optional delegate, and each party witness an authority
-/// byte inside its own envelope. The widest transaction is still the
-/// open, carrying two maximal `WebAuthn` party witnesses. Work-payment terms
-/// commit their own response window and a bonded payment can name a slash award.
-const TERMS_MAX: usize = 826;
-const TX_MAX: usize = 5_487;
+// The widest terms include six scoped payouts. The widest transaction
+// carries those terms and two maximal WebAuthn witnesses.
+const TERMS_MAX: usize = 934;
+const TX_MAX: usize = 5_595;
 
 /// `Terms::decode` recomputes the terms commitment, and a work payment
 /// recomputes its embedded bond's commitment too. `SingleChunkHasher`
@@ -701,7 +718,7 @@ const TX_MAX: usize = 5_487;
 /// strictly below it.
 #[test]
 fn the_widest_terms_preimage_stays_inside_one_xet_chunk() {
-    let terms = Terms::work_payment(widest_work_payment());
+    let terms = Terms::work_payment(wide_work_payment(true));
     assert_eq!(terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
 
     // Longest domain separator any terms body is hashed under.
@@ -768,7 +785,7 @@ const fn golden_edge() -> EdgeId {
 }
 
 fn golden_terms_hash() -> TermsHash {
-    Terms::work_payment(widest_work_payment()).hash()
+    Terms::work_payment(wide_work_payment(false)).hash()
 }
 
 fn golden_certificate() -> EarnedCertificate {
@@ -776,9 +793,16 @@ fn golden_certificate() -> EarnedCertificate {
 }
 
 fn golden_start(certificate: Option<(EarnedCertificate, PartyAuth)>) -> PaymentCloseStart {
+    golden_start_with_terms(wide_work_payment(false), certificate)
+}
+
+fn golden_start_with_terms(
+    terms: WorkPaymentTerms,
+    certificate: Option<(EarnedCertificate, PartyAuth)>,
+) -> PaymentCloseStart {
     PaymentCloseStart::new(
         golden_edge(),
-        Terms::work_payment(widest_work_payment()),
+        Terms::work_payment(terms),
         Party::Taker,
         (900, 907),
         certificate,
@@ -873,17 +897,23 @@ fn payment_close_wire_widths_are_pinned() {
 
     // A start carries the complete revealed payment terms, so its
     // maximum is the widest terms plus its own fields.
-    let present = golden_start(Some((
-        certificate,
-        PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
-    )));
+    let present = golden_start_with_terms(
+        wide_work_payment(true),
+        Some((
+            certificate,
+            PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
+        )),
+    );
     // Each native party witness is 70 bytes: its envelope, the
     // authority byte, and the 67-byte native `Auth`.
-    assert_eq!(present.encoded_size(), 1_094);
+    assert_eq!(present.encoded_size(), 1_202);
     // The maximum carries two maximal `WebAuthn` witnesses instead.
-    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_338);
+    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_446);
     // Absence encodes neither conditional field: 75 + 70 bytes shorter.
-    assert_eq!(golden_start(None).encoded_size(), 1_094 - 75 - 70);
+    assert_eq!(
+        golden_start_with_terms(wide_work_payment(true), None).encoded_size(),
+        1_202 - 75 - 70,
+    );
 
     let response = golden_response();
     assert_eq!(response.encoded_size(), 283);
@@ -893,7 +923,7 @@ fn payment_close_wire_widths_are_pinned() {
     // byte, and nothing else: the action's own tag is what selects it.
     let start_tx = Tx::move_action(Move::StartPaymentClose(present));
     let response_tx = Tx::move_action(Move::RespondPaymentClose(response));
-    assert_eq!(start_tx.encoded_size(), 1_097);
+    assert_eq!(start_tx.encoded_size(), 1_205);
     assert_eq!(response_tx.encoded_size(), 286);
 
     let freeze = Proof::freeze(
@@ -919,8 +949,7 @@ fn payment_close_wire_widths_are_pinned() {
         166,
     );
 
-    // The owned maxima are unchanged by the move arm: a start is at most
-    // 5,145 bytes against the ceiling the open arm sets.
+    // The open arm sets the transaction ceiling.
     assert_eq!(Terms::MAX_ENCODED_SIZE, TERMS_MAX);
     assert_eq!(Tx::MAX_ENCODED_SIZE, TX_MAX);
 }
@@ -951,7 +980,8 @@ fn payment_close_bodies_round_trip_through_the_move_envelope() {
 /// would be a third reading of a two-state field.
 #[test]
 fn the_certificate_presence_byte_admits_only_its_two_values() {
-    let tx = Tx::move_action(Move::StartPaymentClose(golden_start(None)));
+    let start = golden_start_with_terms(wide_work_payment(true), None);
+    let tx = Tx::move_action(Move::StartPaymentClose(start));
     let mut buf = [0; Tx::MAX_ENCODED_SIZE];
     let written = tx.write_to(&mut buf);
 
@@ -1197,16 +1227,13 @@ fn party_witness_role_and_curve_tags_are_pinned() {
     );
 }
 
-/// A coin's delegate is one presence byte, then the key only when it is
-/// present: absence has one spelling, and it is never a present all-zero
-/// key.
 #[test]
-fn coin_bytes_are_pinned_with_and_without_a_delegate() {
+fn coin_bytes_are_pinned_for_all_delegation_variants() {
     let mut buf = [0; Coin::MAX_ENCODED_SIZE];
 
     let owned = Coin::issue(key(0x31), None, 7);
     let written = owned.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE - Key::LENGTH);
+    assert_eq!(written, 44);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131000000000000000007",
@@ -1215,19 +1242,37 @@ fn coin_bytes_are_pinned_with_and_without_a_delegate() {
 
     let delegated = Coin::issue(key(0x31), Some(key(0x41)), 7);
     let written = delegated.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
-    assert_eq!(Coin::MAX_ENCODED_SIZE, 77);
+    assert_eq!(written, 77);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131014141414141414141414141414141414141414141414141414141414141414141410000000000000007",
     );
     assert_eq!(Coin::decode_exact(&buf[..written]), Ok(delegated));
 
-    // Delegate presence admits exactly its two values.
-    buf[2 + Key::LENGTH] = 2;
+    let scoped = Coin::with_delegation(
+        key(0x31),
+        hellas_kernel::CoinDelegation::Scoped(
+            key(0x41),
+            hellas_kernel::LeaseScope {
+                max_job_price: 17,
+                expiry: BlockHeight::new(31),
+            },
+        ),
+        7,
+    );
+    let written = scoped.write_to(&mut buf);
+    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
+    assert_eq!(written, 95);
+    assert_hex(
+        &buf[..written],
+        "01043131313131313131313131313131313131313131313131313131313131313131310241414141414141414141414141414141414141414141414141414141414141414100000000000000110101000000000000001f0000000000000007",
+    );
+    assert_eq!(Coin::decode_exact(&buf[..written]), Ok(scoped));
+
+    buf[2 + Key::LENGTH] = 3;
     assert_eq!(
         Coin::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 }
 
@@ -1268,7 +1313,7 @@ fn party_keys_bytes_are_pinned() {
 /// names by.
 #[test]
 fn work_terms_hashes_are_pinned() {
-    let payment = widest_work_payment();
+    let payment = wide_work_payment(false);
     assert_hex(
         &Terms::work_payment(payment.clone()).hash().to_bytes(),
         "37297493a71fc4cbb07eab82cbccd6bdb174780e2da5dc42e7b630eab3706e9a",

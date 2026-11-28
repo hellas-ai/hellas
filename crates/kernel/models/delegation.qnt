@@ -40,6 +40,7 @@
 //   * a second party with delegated coins: `T` is always its own sole key.
 
 module delegation {
+  import lease_scope.* from "./lease_scope"
   // ---------------------------------------------------------------------
   // Vocabulary
   // ---------------------------------------------------------------------
@@ -81,7 +82,7 @@ module delegation {
     | Mutual
     | Timeout
 
-  type CoinState = { owner: Key, delegate: Key, value: int }
+  type CoinState = { owner: Key, delegate: Key, scope: Scope, value: int }
 
   // One edge: its shape, the coin that funded it, the maker's committed
   // payout delegate, which of the maker's keys authorized the open, and
@@ -92,6 +93,7 @@ module delegation {
     payoutDelegate: Key,
     makerAuth: Authority,
     fundedDelegate: Key,
+    scope: Scope,
     value: int,
   }
 
@@ -111,6 +113,11 @@ module delegation {
     | EdgeOpenedEvent(Shape)
     | EdgeClosedEvent(Shape)
 
+  pure val Scopes = Set(Plain,
+    Scoped({ maxPrice: 3, expiry: 1 }),
+    Scoped({ maxPrice: 3, expiry: 3 }),
+    Scoped({ maxPrice: 4, expiry: 3 }),
+    Scoped({ maxPrice: 3, expiry: 4 }))
   pure val AllKeys = Set(O, N, N2, T, NoKey)
   pure val AllCoins = Set(GenO, DelN, DelN2, Swept, BasicOut, BondOut)
   pure val AllShapes = Set(Basic, Bond)
@@ -130,10 +137,11 @@ module delegation {
     payoutDelegate: NoKey,
     makerAuth: Owner,
     fundedDelegate: NoKey,
+    scope: Plain,
     value: 0,
   }
 
-  pure val Dead: CoinState = { owner: NoKey, delegate: NoKey, value: 0 }
+  pure val Dead: CoinState = { owner: NoKey, delegate: NoKey, scope: Plain, value: 0 }
 
   pure def reshapeInput(r: Reshape): Coin =
     match r {
@@ -169,6 +177,9 @@ module delegation {
   pure def issuedDelegate(e: EdgeState, ownerSigned: bool): Key =
     if (ownerSigned) NoKey else e.payoutDelegate
 
+  pure def issuedScope(e: EdgeState, ownerSigned: bool): Scope =
+    if (ownerSigned) Plain else e.scope
+
   // ---------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------
@@ -197,19 +208,24 @@ module delegation {
       and not(liveCoins.contains(reshapeOutput(r)))
 
   // F1–F3 for the maker; the taker is `T`, zero-funded and owner-signed.
-  def canOpen(s: Shape, c: Coin, pd: Key, auth: Authority): bool =
+  def canOpenScoped(s: Shape, c: Coin, pd: Key, auth: Authority, scope: Scope): bool =
     not(edgeLive)
       and not(opened.contains(s))
       and height < TimeoutHeight
       and liveCoins.contains(c)
       // F1: the funding coin is the maker's owner's.
       and coins.get(c).owner == O
+      and (scope == Plain or (s == Bond and pd == N and coins.get(c).delegate == N
+        and coversScope(coins.get(c).scope, scope)))
       // F3: a basic open is owner-signed on both sides.
       and (s == Basic implies auth == Owner)
       // F2: a delegate funds only from its own coin and pays only itself
       // or nobody.
       and (auth == Signer implies
         (coins.get(c).delegate == N and (pd == NoKey or pd == N)))
+
+  def canOpen(s: Shape, c: Coin, pd: Key, auth: Authority): bool =
+    canOpenScoped(s, c, pd, auth, Plain)
 
   // C2 and C3′: the one payout lands exactly at the committed
   // destination, undelegated when the owner signed the close.
@@ -234,7 +250,7 @@ module delegation {
 
   action init = all {
     coins' = AllCoins.mapBy(c =>
-      if (c == GenO) { owner: O, delegate: NoKey, value: Total } else Dead
+      if (c == GenO) { owner: O, delegate: NoKey, scope: Plain, value: Total } else Dead
     ),
     liveCoins' = Set(GenO),
     edge' = NoEdge,
@@ -247,13 +263,15 @@ module delegation {
     lastEvent' = NoEvent,
   }
 
-  action reshape(r: Reshape, signer: Key): bool = all {
+  action reshapeScoped(r: Reshape, signer: Key, scope: Scope): bool = all {
     canReshape(r, signer),
+    scope == Plain or reshapeDelegate(r) != NoKey,
     coins' = coins.set(
       reshapeOutput(r),
       {
         owner: coins.get(reshapeInput(r)).owner,
         delegate: reshapeDelegate(r),
+        scope: scope,
         value: coins.get(reshapeInput(r)).value,
       }
     ),
@@ -282,8 +300,8 @@ module delegation {
     lastEvent' = NoEvent,
   }
 
-  action openEdge(s: Shape, c: Coin, pd: Key, auth: Authority): bool = all {
-    canOpen(s, c, pd, auth),
+  action openScopedEdge(s: Shape, c: Coin, pd: Key, auth: Authority, scope: Scope): bool = all {
+    canOpenScoped(s, c, pd, auth, scope),
     coins' = coins,
     liveCoins' = liveCoins.exclude(Set(c)),
     edge' = {
@@ -292,6 +310,7 @@ module delegation {
       payoutDelegate: pd,
       makerAuth: auth,
       fundedDelegate: coins.get(c).delegate,
+      scope: scope,
       value: coins.get(c).value,
     },
     edgeLive' = true,
@@ -302,6 +321,11 @@ module delegation {
     lastInput' = OpenInput({ shape: s, coin: c, payoutDelegate: pd, makerAuth: auth }),
     lastEvent' = EdgeOpenedEvent(s),
   }
+
+  action reshape(r: Reshape, signer: Key): bool = reshapeScoped(r, signer, Plain)
+
+  action openEdge(s: Shape, c: Coin, pd: Key, auth: Authority): bool =
+    openScopedEdge(s, c, pd, auth, Plain)
 
   action rejectOpen(s: Shape, c: Coin, pd: Key, auth: Authority): bool = all {
     not(canOpen(s, c, pd, auth)),
@@ -317,21 +341,24 @@ module delegation {
     lastEvent' = NoEvent,
   }
 
-  action closeEdge(p: Proof, auth: Authority, payOwner: Key, payDelegate: Key): bool = all {
-    canClose(p, auth, payOwner, payDelegate),
-    coins' = coins.set(
-      output(edge.shape),
-      { owner: payOwner, delegate: payDelegate, value: edge.value }
-    ),
-    liveCoins' = liveCoins.union(Set(output(edge.shape))),
-    edge' = NoEdge,
-    edgeLive' = false,
-    opened' = opened,
-    closedEdge' = closedEdge.set(edge.shape, edge),
-    closedOwnerSigned' = closedOwnerSigned.set(edge.shape, (p == Mutual or edge.shape == Bond) and auth == Owner),
-    height' = height,
-    lastInput' = CloseInput({ proof: p, makerAuth: auth, payOwner: payOwner, payDelegate: payDelegate }),
-    lastEvent' = EdgeClosedEvent(edge.shape),
+  action closeEdge(p: Proof, auth: Authority, payOwner: Key, payDelegate: Key): bool = {
+    val ownerSigned = (p == Mutual or edge.shape == Bond) and auth == Owner
+    all {
+      canClose(p, auth, payOwner, payDelegate),
+      coins' = coins.set(
+        output(edge.shape),
+        { owner: payOwner, delegate: payDelegate, scope: issuedScope(edge, ownerSigned), value: edge.value }
+      ),
+      liveCoins' = liveCoins.union(Set(output(edge.shape))),
+      edge' = NoEdge,
+      edgeLive' = false,
+      opened' = opened,
+      closedEdge' = closedEdge.set(edge.shape, edge),
+      closedOwnerSigned' = closedOwnerSigned.set(edge.shape, ownerSigned),
+      height' = height,
+      lastInput' = CloseInput({ proof: p, makerAuth: auth, payOwner: payOwner, payDelegate: payDelegate }),
+      lastEvent' = EdgeClosedEvent(edge.shape),
+    }
   }
 
   action rejectClose(p: Proof, auth: Authority, payOwner: Key, payDelegate: Key): bool = all {
@@ -368,12 +395,14 @@ module delegation {
   action step = any {
     nondet r = AllReshapes.oneOf()
     nondet signer = Set(O, N).oneOf()
-    reshape(r, signer),
+    nondet scope = Scopes.oneOf()
+    reshapeScoped(r, signer, scope),
     nondet s = AllShapes.oneOf()
     nondet c = AllCoins.oneOf()
     nondet pd = PayoutDelegates.oneOf()
     nondet auth = AllAuthorities.oneOf()
-    openEdge(s, c, pd, auth),
+    nondet scope = Scopes.oneOf()
+    openScopedEdge(s, c, pd, auth, scope),
     nondet p = AllProofs.oneOf()
     nondet closeAuth = AllAuthorities.oneOf()
     nondet payOwner = Owners.oneOf()
@@ -413,6 +442,9 @@ module delegation {
     edgeLive and edge.makerAuth == Signer implies
       (edge.fundedDelegate == N and (edge.payoutDelegate == NoKey or edge.payoutDelegate == N))
 
+  val bondScopeFunded = implies(edgeLive and edge.scope != Plain,
+    edge.shape == Bond and edge.fundedDelegate == N and coversScope(coins.get(edge.coin).scope, edge.scope))
+
   // C2 and C3′: every payout coin is the maker's owner's, carrying the
   // committed delegate unless the close was owner-signed.
   val payoutsAtCommittedDestinations =
@@ -421,6 +453,8 @@ module delegation {
         coins.get(output(s)).owner == O
           and coins.get(output(s)).delegate
             == issuedDelegate(closedEdge.get(s), closedOwnerSigned.get(s))
+          and coins.get(output(s)).scope
+            == issuedScope(closedEdge.get(s), closedOwnerSigned.get(s))
     )
 
   val heightAtLeastGenesis = height >= 1

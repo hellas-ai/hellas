@@ -34,9 +34,19 @@ const fn redelegate() -> bool {
 pub struct OfferPolicy {
     pub channel_lifetime_blocks: u64,
     pub max_open_offers: u32,
+    /// Owner-configured bounds for bonding automatic offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stake: Option<StakePolicy>,
     pub omission_bond: u64,
     #[serde(default = "redelegate")]
     pub redelegate_payout: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StakePolicy {
+    pub max_stake_per_client: u64,
+    pub evidence_blocks: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,8 +91,15 @@ impl PaidPolicy {
                 field: "channel capacity or omission collateral",
             });
         }
+        if self.offers.stake.is_some() && !self.offers.redelegate_payout {
+            return Err(PaidWorkError::StakeReturnDelegation);
+        }
         if self.channel_policy.compute_credit_limit < self.fixed_price
             || self.channel_policy.delivery_credit_limit < self.fixed_price
+            || self
+                .offers
+                .stake
+                .is_some_and(|stake| stake.max_stake_per_client == 0 || stake.evidence_blocks == 0)
             || self.offers.max_open_offers == 0
             || !(1..=1_000_000).contains(&self.offers.channel_lifetime_blocks)
         {

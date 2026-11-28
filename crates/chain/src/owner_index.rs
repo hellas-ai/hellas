@@ -15,7 +15,7 @@ use std::{
 /// Coin holdings shared by the replay index and authenticated owner tree.
 pub(crate) fn coin_holdings(coin: Coin) -> impl Iterator<Item = (SettlementKey, u8, u64)> {
     std::iter::once((coin.owner, HOLDING_COIN, coin.value)).chain(
-        coin.delegate
+        coin.delegate()
             .filter(|delegate| *delegate != coin.owner)
             .map(|delegate| (delegate, HOLDING_DELEGATED, 0)),
     )

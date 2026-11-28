@@ -977,7 +977,7 @@ fn cli_settles_paid_channel_without_provider() {
                 case.devnet.network(),
                 CLIENT_OWNER.key().into_kernel(),
                 &[client_coin],
-                None,
+                hellas_kernel::CoinDelegation::None,
                 None,
             )
             .await

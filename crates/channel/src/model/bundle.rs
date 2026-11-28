@@ -83,8 +83,8 @@ pub enum SetupBundleError {
     /// The payment cannot replace the bond's offered filing window.
     #[error("the payment terms change the bond evidence window")]
     EvidenceWindowMismatch,
-    /// Only the provider owner may bind the bond to a payment.
-    #[error("the provider owner must authorize a bonded payment open")]
+    /// The node needs a funding scope covering the agreed job price and filing cutoff.
+    #[error("the provider owner or a scoped delegate must authorize a bonded payment open")]
     BondLeaseRequiresOwner,
     /// The payment terms name a different bond edge than the signed
     /// bond funding and terms produce.
@@ -593,7 +593,17 @@ impl WorkChannelSetupBundleV3 {
     }
 
     fn check_provider_payment_authority(&self, auth: &PartyAuth) -> Result<(), SetupBundleError> {
-        if self.bond_terms().is_some() && !auth.is_owner() {
+        if let Some((bond, evidence)) = self.bond_parameters()
+            && !auth.is_owner()
+            && !bond.lease_scope().is_some_and(|scope| {
+                bond.timeout
+                    .get()
+                    .checked_add(evidence)
+                    .is_some_and(|cutoff| {
+                        scope.covers(bond.max_job_price, BlockHeight::new(cutoff))
+                    })
+            })
+        {
             return Err(SetupBundleError::BondLeaseRequiresOwner);
         }
         Ok(())

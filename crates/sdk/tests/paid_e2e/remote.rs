@@ -582,7 +582,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
         devnet.network(),
         CLIENT_OWNER.key().into_kernel(),
         &outputs.as_slice()[1..2],
-        Some(client_settlement().party_key()),
+        hellas_kernel::CoinDelegation::Plain(client_settlement().party_key()),
         Some(100),
     )
     .await

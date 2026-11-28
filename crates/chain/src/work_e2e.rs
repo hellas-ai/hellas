@@ -358,7 +358,8 @@ impl WorkDevnet {
                     Some(SettlementKey::from(provider().party_key()))
                 };
                 assert_eq!(
-                    coin.delegate, expected_delegate,
+                    coin.delegate(),
+                    expected_delegate,
                     "executed payout retains its committed node delegation"
                 );
                 (id, coin.value)

@@ -202,7 +202,7 @@ fn indexes_a_delegating_reshape_with_its_delegate() {
         indexer.get_coin(&ids[0]),
         Ok(Some(Coin {
             owner: settlement(1),
-            delegate: Some(node),
+            delegation: hellas_kernel::CoinDelegation::Plain(node.into_kernel()),
             value: 70,
         }))
     );
