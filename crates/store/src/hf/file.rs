@@ -13,13 +13,35 @@ pub struct PinnedFile {
     pub path: String,
     pub object: ContentRef,
     downloaded: Option<Arc<tempfile::NamedTempFile>>,
+    cas: HfCas,
+    /// The last verified Xet window, reused by successive header reads.
+    window: Arc<std::sync::Mutex<Option<(u64, bytes::Bytes)>>>,
 }
 
 /// A model repository, optional ref name and optional file within the repository.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelReference {
     pub repo: Repo,
     pub selector: Option<String>,
+}
+
+impl std::fmt::Display for ModelReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.repo.uri())?;
+        if let Some(file) = &self.selector {
+            const FILE_PATH: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+                .add(b'%')
+                .add(b'?')
+                .add(b'#')
+                .add(b' ');
+            write!(
+                f,
+                "/{}",
+                percent_encoding::utf8_percent_encode(file, FILE_PATH)
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl ModelReference {
@@ -141,11 +163,11 @@ impl Revisions {
     /// Return a pinned URI for a mutable ref. Exact refs do no I/O and keep their spelling.
     pub fn pin(
         &mut self,
-        uri: &str,
+        mut reference: ModelReference,
         pool: &crate::content::Reservations,
         resolved: impl FnOnce(&str, &str),
     ) -> Result<Option<String>> {
-        let ModelReference { repo, selector } = ModelReference::parse(uri)?;
+        let repo = &reference.repo;
         let default_branch = repo.default_branch;
         if immutable_sha(&repo.revision) {
             return Ok(None);
@@ -165,17 +187,9 @@ impl Revisions {
                 entry.insert(sha)
             }
         };
-        let mut uri = format!("hf://{}@{sha}", repo.id);
-        if let Some(file) = selector {
-            const FILE_PATH: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-                .add(b'%')
-                .add(b'?')
-                .add(b'#')
-                .add(b' ');
-            uri.push('/');
-            uri.push_str(&percent_encoding::utf8_percent_encode(&file, FILE_PATH).to_string());
-        }
-        Ok(Some(uri))
+        reference.repo.revision.clone_from(sha);
+        reference.repo.default_branch = false;
+        Ok(Some(reference.to_string()))
     }
 }
 
@@ -187,8 +201,10 @@ pub struct PinnedRepo {
 }
 
 impl PinnedRepo {
-    pub fn open(uri: &str, pool: &crate::content::Reservations) -> Result<(Self, Option<String>)> {
-        let reference = ModelReference::parse(uri)?;
+    pub fn open(
+        reference: ModelReference,
+        pool: &crate::content::Reservations,
+    ) -> Result<(Self, Option<String>)> {
         let repo = reference.repo;
         if !immutable_sha(&repo.revision) {
             return Err(FetchError::Malformed(
@@ -259,6 +275,8 @@ impl PinnedRepo {
 impl PinnedFile {
     pub fn new(repo: Repo, path: String, object: ContentRef) -> Self {
         Self {
+            cas: HfCas::new(repo.clone()),
+            window: Arc::default(),
             repo,
             path,
             object,
@@ -266,9 +284,12 @@ impl PinnedFile {
         }
     }
 
-    fn from_entry(cas: &HfCas, file: &RepoFile) -> Result<Self> {
+    pub(super) fn from_entry(cas: &HfCas, file: &RepoFile) -> Result<Self> {
         if let Some(object) = file.advertised()? {
-            return Ok(Self::new(cas.repo.clone(), file.path.clone(), object));
+            return Ok(Self {
+                cas: cas.clone(),
+                ..Self::new(cas.repo.clone(), file.path.clone(), object)
+            });
         }
         let mut saved = tempfile::NamedTempFile::new()?;
         let object = file.download(cas, &mut saved)?;
@@ -277,57 +298,49 @@ impl PinnedFile {
         Ok(pinned)
     }
 
-    pub fn read_range(&self, range: Range<u64>, out: &mut impl std::io::Write) -> Result<()> {
+    /// Bytes of the verified download, or of a Xet window authenticated against the file ID.
+    pub fn read_range(
+        &self,
+        range: Range<u64>,
+        pool: &crate::content::Reservations,
+    ) -> Result<bytes::Bytes> {
         if range.is_empty() || range.end > self.object.bytes() {
             return Err(FetchError::Malformed("invalid Hub file range".into()));
         }
-        let size = range.end - range.start;
         if let Some(saved) = &self.downloaded {
             let mut input = saved.reopen()?;
             input.seek(SeekFrom::Start(range.start))?;
-            if std::io::copy(&mut input.take(size), out)? != size {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            let mut bytes = vec![0; (range.end - range.start) as usize];
+            input.read_exact(&mut bytes)?;
+            return Ok(bytes.into());
+        }
+        let mut cache = self
+            .window
+            .lock()
+            .map_err(|_| FetchError::Malformed("Hub window lock".into()))?;
+        let (start, bytes) = match cache.take() {
+            Some((start, bytes))
+                if start <= range.start && range.end <= start + bytes.len() as u64 =>
+            {
+                (start, bytes)
             }
-            return Ok(());
-        }
-        let url = HfCas::new(self.repo.clone()).file_url(&self.path)?;
-        let bounds = format!("{}-{}", range.start, range.end - 1);
-        let mut response = authenticated_get(url.as_str(), None)
-            .header("Range", &format!("bytes={bounds}"))
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|source| FetchError::Http {
-                context: "Hub file range".into(),
-                source: Box::new(source),
-            })?;
-        if response.status() != 206
-            || response
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                != Some(&format!("bytes {bounds}/{}", self.object.bytes()))
-        {
-            return Err(FetchError::Malformed("incorrect Hub Content-Range".into()));
-        }
-        let mut body = response.body_mut().as_reader();
-        if std::io::copy(&mut body.by_ref().take(size), out)? != size || body.read(&mut [0])? != 0 {
-            return Err(FetchError::Malformed(
-                "incorrect Hub file range length".into(),
-            ));
-        }
-        Ok(())
+            _ => self.cas.read_window(self.object, &range, pool)?,
+        };
+        let read = bytes.slice((range.start - start) as usize..(range.end - start) as usize);
+        *cache = Some((start, bytes));
+        Ok(read)
     }
 
-    pub(crate) fn source(&self) -> crate::content::Source {
-        crate::content::Source::HfXet {
+    pub(crate) fn locator(&self) -> crate::content::Locator {
+        crate::content::Locator::Hub(ModelReference {
             repo: self.repo.clone(),
-            path: Some(self.path.clone()),
-        }
+            selector: Some(self.path.clone()),
+        })
     }
 
     /// Make this verified object available to local execution jobs.
     pub async fn acquire(&self, store: &crate::content::DiskStore) -> crate::content::Result<()> {
-        use crate::content::{ContentStore, LocalStore, PinTarget, Scope, Target};
+        use crate::content::{LocalStore, PinTarget, Publication, Scope, Target};
         let pin = PinTarget::model_object(self.object)?;
         if pin.holds(store, Target::Object(self.object)).await?
             && LocalStore::Disk(store.clone())
@@ -341,7 +354,14 @@ impl PinnedFile {
             return Ok(());
         }
         store
-            .acquire(&Scope::Owner, self.source(), Some(self.object), pin)
+            .core
+            .acquire_scoped(
+                &Scope::Owner,
+                self.locator(),
+                Some(self.object),
+                Publication::Model(pin),
+                None,
+            )
             .await?;
         Ok(())
     }
@@ -382,12 +402,12 @@ mod tests {
             ("hf://org/repo@releases%2Fv1/nested/c", B, "nested/c"),
         ] {
             let pinned = revisions
-                .pin(uri, &pool, |repo, sha| {
+                .pin(ModelReference::parse(uri).unwrap(), &pool, |repo, sha| {
                     observed.push((repo.to_owned(), sha.to_owned()))
                 })
                 .unwrap();
             assert_eq!(pinned.unwrap(), format!("hf://org/repo@{sha}/{file}"));
-            assert!(PinnedRepo::open(uri, &pool).is_err());
+            assert!(PinnedRepo::open(ModelReference::parse(uri).unwrap(), &pool).is_err());
         }
         assert_eq!(
             observed,
@@ -397,7 +417,7 @@ mod tests {
         assert!(
             revisions
                 .pin(
-                    &upper,
+                    ModelReference::parse(&upper).unwrap(),
                     &crate::content::Reservations::ram(0),
                     |_, _| panic!("exact ref resolved")
                 )
@@ -410,9 +430,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            next.pin("hf://org/repo", &pool, |_, _| {})
-                .unwrap()
-                .unwrap(),
+            next.pin(
+                ModelReference::parse("hf://org/repo").unwrap(),
+                &pool,
+                |_, _| {}
+            )
+            .unwrap()
+            .unwrap(),
             format!("hf://org/repo@{B}")
         );
         server.join().unwrap();
@@ -455,9 +479,8 @@ mod tests {
             if valid {
                 let got = got.unwrap();
                 assert_eq!(got.object, ContentRef::for_bytes(&bytes));
-                let mut header = Vec::new();
-                got.read_range(8..8 + header_size as u64, &mut header)
-                    .unwrap();
+                let pool = crate::content::Reservations::ram(0);
+                let header = got.read_range(8..8 + header_size as u64, &pool).unwrap();
                 assert_eq!(&header[..metadata.len()], metadata);
             } else {
                 assert!(got.is_err());

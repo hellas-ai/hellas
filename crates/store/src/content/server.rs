@@ -12,37 +12,6 @@ pub struct ContentService<S> {
     /// Shared only with the trusted host, which widens Work after root validation.
     scope: Arc<Mutex<Scope>>,
 }
-macro_rules! resolve_handler {
-    ($store:ty) => {
-        impl hellas_rpc::services::resolve::ResolveHandler for ContentService<$store> {
-            async fn resolve(
-                &self,
-                request: hellas_rpc::pb::resolve::ResolveRequest,
-                _: TransportContext,
-            ) -> std::result::Result<
-                impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::resolve::ResolveResponse>>
-                + Send,
-                WireStatus,
-            > {
-                let repo: crate::hf::Repo = request
-                    .uri
-                    .parse()
-                    .map_err(|_| status(Error::Invalid("HF URI")))?;
-                let (commit_sha, object) = self
-                    .store
-                    .resolve_hf(&self.scope()?, repo)
-                    .await
-                    .map_err(status)?;
-                Ok(self.reply(hellas_rpc::pb::resolve::ResolveResponse {
-                    commit_sha,
-                    tree: Some(super::page::wire_ref(object)),
-                }))
-            }
-        }
-    };
-}
-resolve_handler!(MemoryStore);
-resolve_handler!(DiskStore);
 impl<S> Clone for ContentService<S> {
     fn clone(&self) -> Self {
         Self {
@@ -128,9 +97,14 @@ fn status(error: Error) -> WireStatus {
             "this store is owned by a node with paid work; run the command against the daemon",
         ),
         Error::Missing => (WireCode::NotFound, "content is missing"),
+        error @ Error::HfUnauthorized(_) => {
+            let mut status = WireStatus::new(WireCode::PermissionDenied, error.to_string());
+            status.metadata.insert_text(w::ERROR_SOURCE, "hub");
+            return status;
+        }
         error @ Error::HfNotFound(_) => {
             let mut status = WireStatus::new(WireCode::NotFound, error.to_string());
-            status.details = bytes::Bytes::from_static(w::HF_NOT_FOUND);
+            status.metadata.insert_text(w::ERROR_SOURCE, "hub");
             return status;
         }
         Error::Conflict => (WireCode::Aborted, "pin or cursor changed"),
@@ -258,7 +232,7 @@ impl<S: ContentStore + 'static> ContentHandler for ContentService<S> {
                             Err(status(Error::Invalid("object already open")))?;
                         }
                         let scope = service.scope()?;
-                        if open.work.is_some() {
+                        if open.work.is_some() || !open.source_hints.is_empty() {
                             Err(status(Error::Denied))?;
                         }
                         let object = w::object(&required(open.object)?).map_err(status)?;
@@ -335,30 +309,30 @@ impl<S: ContentStore + 'static> ContentHandler for ContentService<S> {
         impl Into<hellas_rpc::call::WithTrailer<pb::AcquireResponse>> + Send,
         WireStatus,
     > {
-        let source = w::source_from(required(r.source)?).map_err(status)?;
+        let source: Locator = r
+            .locator
+            .parse()
+            .map_err(|_| status(Error::Invalid("content locator")))?;
         let expect = r
             .expect
             .as_ref()
             .map(w::object)
             .transpose()
             .map_err(status)?;
-        use pb::acquire_request::Root;
-        let pin = match required(r.root)? {
-            Root::Pin(pin) => AcquirePin::Named(w::pin_target_from(pin).map_err(status)?),
-            Root::Automatic(root) => AcquirePin::Automatic {
-                policy: w::policy_from(required(root.policy)?).map_err(status)?,
-                alias: root.alias.map(PinName::new).transpose().map_err(status)?,
-            },
+        let roots = Roots {
+            policy: r.policy.map(w::policy_from).transpose().map_err(status)?,
+            alias: r.alias.map(PinName::new).transpose().map_err(status)?,
         };
         let scope = self.scope()?;
         let acquired = tokio::select! {
             biased;
             _ = scope.ended() => return Err(status(Error::Denied)),
-            acquired = self.store.acquire_with(&scope, source, expect, pin) => acquired.map_err(status)?,
+            acquired = self.store.acquire(&scope, source, expect, roots) => acquired.map_err(status)?,
         };
         Ok(self.reply(pb::AcquireResponse {
             target: Some(w::target(&acquired.target)),
             root: acquired.root.as_str().to_owned(),
+            hub_alias: acquired.hub_alias.map(|name| name.as_str().to_owned()),
             commit: acquired.commit,
         }))
     }

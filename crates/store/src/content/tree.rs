@@ -11,6 +11,15 @@ pub const MAX_TREE_BYTES: usize = 4 + MAX_TREE_ENTRIES * (4 + MAX_NAME_BYTES + 1
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PinName(String);
 impl PinName {
+    pub fn object(id: ContentId) -> Self {
+        Self(format!("object/{id}"))
+    }
+
+    pub fn content_id(&self) -> Option<ContentId> {
+        let id = self.0.strip_prefix("object/")?.parse().ok()?;
+        (Self::object(id) == *self).then_some(id)
+    }
+
     pub fn new(name: String) -> Result<Self> {
         validate_path(&name, false)?;
         Ok(Self(name))

@@ -36,7 +36,7 @@ pub(crate) async fn add_content(
     store: &DiskStore,
     paths: Vec<PathBuf>,
 ) -> Result<()> {
-    use hellas_store::content::config::{Declaration, Object};
+    use hellas_store::content::config::Declaration;
     anyhow::ensure!(
         paths.is_empty()
             || !config
@@ -52,18 +52,29 @@ pub(crate) async fn add_content(
         for object in objects.into_values() {
             config.pins.insert(
                 format!("config/content-{index:04}"),
-                Declaration::Object(Object {
-                    url: None,
-                    path: None,
+                Declaration {
+                    expect: Some(object.id()),
                     bytes: Some(object.bytes()),
-                    expect: Some(object.id().to_string()),
-                    sha256: None,
-                    policy: None,
-                }),
+                    ..Default::default()
+                },
             );
             index += 1;
         }
     }
     config.validate()?;
+    Ok(())
+}
+
+pub(crate) async fn enable_peers(
+    store: &hellas_store::content::DiskStore,
+) -> crate::commands::CliResult<()> {
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+        .bind()
+        .await?;
+    store
+        .clone()
+        .with_peers(hellas_wire::iroh::Pool::for_service::<
+            hellas_rpc::services::content::Content,
+        >(endpoint, Default::default()));
     Ok(())
 }

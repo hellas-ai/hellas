@@ -91,7 +91,7 @@ impl Runtime {
                 let files: Result<_> = async {
                     let mut files = self.options.content.inspect_files(content.clone()).await?;
                     let mut hub = Vec::new();
-                    let mut catalogs = Vec::new();
+                    let mut descriptors = Vec::new();
                     for spec in paths {
                         let packages = models[spec]
                             .as_ref()
@@ -103,12 +103,12 @@ impl Runtime {
                         let cached = &cache[spec];
                         files.extend(cached.files.clone());
                         hub.extend_from_slice(&cached.sources.hub);
-                        catalogs.push((spec.model.clone(), package.model().clone()));
+                        descriptors.push((spec.model.clone(), package.model().clone()));
                     }
                     Ok(ModelIndex {
                         files,
                         hub,
-                        models: catalogs,
+                        models: descriptors,
                     })
                 }
                 .await;
@@ -122,7 +122,7 @@ impl Runtime {
     #[cfg(feature = "compute")]
     pub async fn index(&self, index: ModelIndex) -> Result<()> {
         let ModelIndex { files, hub, models } = index;
-        use hellas_store::content::{ContentStore, IndexMode, PinTarget, PinValue, Scope, Target};
+        use hellas_store::content::IndexMode;
         for file in hub {
             file.acquire(&self.options.content).await?;
         }
@@ -146,29 +146,33 @@ impl Runtime {
                 .rescan(next.keys().cloned().collect(), IndexMode::Resume)
                 .await?;
             for object in files.into_values() {
-                let pin = PinTarget::model_object(object)?;
-                let old =
-                    hellas_store::content::owner_pin(&self.options.content, &pin.name).await?;
-                let value = PinValue {
-                    target: Target::Object(object),
-                    policy: pin.policy,
-                    expires: None,
-                };
-                if old.as_ref() != Some(&value) {
-                    self.options
-                        .content
-                        .set_pin(&Scope::Owner, &pin.name, old.as_ref(), Some(value))
-                        .await?;
-                }
+                self.options.content.activate_model_object(object).await?;
             }
             *indexed = next;
         }
         drop(indexed);
         for (path, model) in models {
-            if let Some(uri) = hellas_client::model::peer_uri(&path) {
-                hellas_client::model::acquire_peer_model(uri, &self.options.content).await?;
+            if let Some(hellas_store::content::Locator::Hellas { id, seeds }) =
+                hellas_client::model::model_locator(&path)?
+            {
+                use hellas_store::content::{ContentStore as _, Locator, Scope};
+                let acquired = self
+                    .options
+                    .content
+                    .acquire(
+                        &Scope::Owner,
+                        Locator::Hellas { id, seeds },
+                        None,
+                        Default::default(),
+                    )
+                    .await?;
+                self.options.content.activate_model(acquired.object).await?;
             }
-            hellas_client::model::publish_model(&self.options.content, &model).await?;
+            hellas_channel::content::upload_object(
+                &self.options.content,
+                &model.canonical_bytes()?,
+            )
+            .await?;
         }
         Ok(())
     }

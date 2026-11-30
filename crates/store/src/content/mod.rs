@@ -5,10 +5,13 @@ mod acquire;
 pub mod config;
 mod core;
 mod disk;
+mod hints;
 mod local;
+mod locator;
 mod memory;
 mod page;
 mod policy;
+mod range;
 mod remote;
 pub(crate) mod reservation;
 mod server;
@@ -23,14 +26,12 @@ use std::{collections::BTreeMap, ops::Range, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use hellas_auth::{
-    Digest,
-    authority::{GrantId, UnixMillis},
-};
-use hellas_rpc::ContentRef;
+use hellas_auth::{Digest, authority::UnixMillis};
+use hellas_rpc::{ContentId, ContentRef};
 use hellas_xet::Chunk;
 
 pub(crate) use disk::BadBacking;
+pub(crate) use storage::charged;
 
 /// The content reference of one regular file, hashed in one pass; a file
 /// that changes while it is read is an error, never a wrong identity.
@@ -50,12 +51,16 @@ pub fn file_content(path: &std::path::Path) -> std::io::Result<ContentRef> {
         })?;
     Ok(indexed.object())
 }
+pub(crate) use acquire::Publication;
 pub use acquire::validate_https;
 pub use disk::{DiskStore, IndexMode};
+pub use hints::SourceHints;
 pub use local::{JobContent, LocalStore, VerifiedReader};
+pub use locator::{Locator, LocatorError, LocatorKind};
 pub use memory::MemoryStore;
 pub use page::{body_limit, chunk_page};
-pub use policy::{AllowList, Miss, MissDecision, OnMiss, Refuse, StoreStats};
+pub use policy::{Allowed, HintCaller, HintPolicy, Miss, MissPolicy, OnMiss, StoreStats};
+pub use range::ObjectSource;
 pub use remote::RemoteStore;
 pub use reservation::Reservations;
 pub use server::{ContentService, UploadRequests};
@@ -80,6 +85,8 @@ pub enum Error {
     Missing,
     #[error("HF repository or revision not found: {0}")]
     HfNotFound(String),
+    #[error("HF authorization failed for {0}; set HF_TOKEN to a token with repository access")]
+    HfUnauthorized(String),
     #[error("pin or cursor changed")]
     Conflict,
     #[error("content reservation exhausted")]
@@ -88,7 +95,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
     Object(ContentRef),
     Tree(ContentRef),
@@ -108,6 +115,35 @@ pub enum PinPolicy {
     Channel(Digest),
     Granted,
     Public,
+}
+
+impl std::fmt::Display for PinPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owner => f.write_str("owner"),
+            Self::Jobs => f.write_str("jobs"),
+            Self::Granted => f.write_str("granted"),
+            Self::Public => f.write_str("public"),
+            Self::Channel(channel) => write!(f, "channel:{channel}"),
+        }
+    }
+}
+impl serde::Serialize for PinPolicy {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<'de> serde::Deserialize<'de> for PinPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl std::str::FromStr for PinPolicy {
@@ -158,6 +194,15 @@ impl PinTarget {
     }
 }
 
+impl From<PinTarget> for Roots {
+    fn from(pin: PinTarget) -> Self {
+        Self {
+            policy: Some(pin.policy),
+            alias: Some(pin.name),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path {
     pub pin: PinName,
@@ -168,6 +213,12 @@ impl Path {
         tree::validate_path(&path, true)?;
         Ok(Self { pin, path })
     }
+    pub fn object(id: ContentId) -> Self {
+        Self {
+            pin: PinName::object(id),
+            path: String::new(),
+        }
+    }
 }
 
 /// The authenticated channel and work identifier, never supplied as authority by a peer.
@@ -175,13 +226,6 @@ impl Path {
 pub struct JobId {
     pub channel: Digest,
     pub id: Digest,
-}
-
-/// Exact-pin evidence; the concrete authority layer rechecks the grant at every effect.
-#[derive(Clone, Debug)]
-pub struct GrantHandle {
-    pub grant: GrantId,
-    pub pin: PinName,
 }
 
 pub type Closure = Vec<ContentRef>;
@@ -218,9 +262,9 @@ impl Scope {
         kind: ScopeKind::Public,
         live: None,
     };
-    pub fn grant(handle: GrantHandle) -> Self {
+    pub fn grant(roots: impl IntoIterator<Item = ContentId>) -> Self {
         Self {
-            kind: ScopeKind::Grant(handle),
+            kind: ScopeKind::Grant(roots.into_iter().collect()),
             live: None,
         }
     }
@@ -266,30 +310,14 @@ impl Scope {
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
     Owner,
-    Grant(GrantHandle),
+    /// The authenticated grant names this immutable closure root.
+    Grant(std::collections::BTreeSet<ContentId>),
     Work {
         job: JobId,
         closure: Closure,
         reservation: ReservationId,
     },
     Public,
-}
-
-#[derive(Clone, Debug)]
-pub enum Source {
-    Peer {
-        node: [u8; 32],
-        at: Path,
-    },
-    HfXet {
-        repo: crate::hf::Repo,
-        path: Option<String>,
-    },
-    Https {
-        url: url::Url,
-        sha256: Option<[u8; 32]>,
-        bytes: Option<u64>,
-    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -322,16 +350,17 @@ pub struct Acquisition {
     pub object: ContentRef,
     pub target: Target,
     pub root: PinName,
+    pub hub_alias: Option<PinName>,
     pub commit: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub enum AcquirePin {
-    Named(PinTarget),
-    Automatic {
-        policy: PinPolicy,
-        alias: Option<PinName>,
-    },
+/// An acquisition is rooted at `object/ID`, plus `hf/ORG/REPO@SHA` for a
+/// whole Hub tree and an optional caller alias. New roots get `policy`
+/// (default owner); an existing root keeps its own.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    pub policy: Option<PinPolicy>,
+    pub alias: Option<PinName>,
 }
 
 #[derive(Clone, Debug)]
@@ -374,19 +403,9 @@ pub trait ContentStore: Send + Sync {
     async fn acquire(
         &self,
         s: &Scope,
-        source: Source,
+        source: Locator,
         expect: Option<ContentRef>,
-        pin: PinTarget,
-    ) -> Result<Acquisition> {
-        self.acquire_with(s, source, expect, AcquirePin::Named(pin))
-            .await
-    }
-    async fn acquire_with(
-        &self,
-        s: &Scope,
-        source: Source,
-        expect: Option<ContentRef>,
-        pin: AcquirePin,
+        roots: Roots,
     ) -> Result<Acquisition>;
     async fn set_pin(
         &self,
@@ -422,14 +441,14 @@ macro_rules! impl_local_content {
             ) -> Result<UploadSession> {
                 self.$($access)+.upload(s, object, pin).await
             }
-            async fn acquire_with(
+            async fn acquire(
                 &self,
                 s: &Scope,
-                source: Source,
+                source: Locator,
                 expect: Option<ContentRef>,
-                pin: AcquirePin,
+                roots: Roots,
             ) -> Result<Acquisition> {
-                self.$($access)+.acquire_with(s, source, expect, pin).await
+                self.$($access)+.acquire(s, source, expect, roots).await
             }
             async fn set_pin(
                 &self,

@@ -9,7 +9,7 @@ use hellas_authority::{
     test_support as common,
 };
 use hellas_channel::test_support::actors::ROOT;
-use hellas_rpc::{ContentRef, pb::resolve, services::resolve::ResolveClientImpl};
+use hellas_rpc::ContentRef;
 use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
 use hellas_store::content::*;
 
@@ -140,15 +140,6 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         .await
         .unwrap();
     assert!(remote.collect(&Scope::Owner).await.unwrap().objects > 0);
-    // Resolve is mounted on the same authenticated connection, with its own operation.
-    assert!(
-        ResolveClientImpl::new(client.transport().clone())
-            .resolve(resolve::ResolveRequest {
-                uri: "https://not-an-hf-uri.invalid".into()
-            })
-            .await
-            .is_err()
-    );
     // Revoke a credential after declaration; the next local effect must fail.
     let private = b"revoked before payload";
     let mut upload = remote
@@ -204,7 +195,11 @@ async fn public_content_is_served_by_the_host_without_a_running_provider() {
     };
     let root = tempfile::tempdir().unwrap();
     let store = common::content_store(root.path()).await;
-    let public = PinName::new("published/tokenizer".into()).unwrap();
+    let public = PinName::new(format!(
+        "object/{}",
+        ContentRef::for_bytes(b"public tokenizer bytes").id()
+    ))
+    .unwrap();
     let private = PinName::new("private/source".into()).unwrap();
     for (name, policy, body) in [
         (
@@ -286,15 +281,16 @@ async fn public_content_is_served_by_the_host_without_a_running_provider() {
     let acquired = recipient
         .acquire(
             &Scope::Owner,
-            Source::Peer {
-                node: *connection.remote_id().as_bytes(),
-                at: path.clone(),
+            Locator::Hellas {
+                id: ContentRef::for_bytes(b"public tokenizer bytes").id(),
+                seeds: vec![iroh::EndpointAddr::new(connection.remote_id())],
             },
             Some(ContentRef::for_bytes(b"public tokenizer bytes")),
             PinTarget {
                 name: public.clone(),
                 policy: PinPolicy::Owner,
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();

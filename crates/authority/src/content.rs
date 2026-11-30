@@ -5,14 +5,14 @@ use crate::{
     operations::Operation,
     work_store::grant::{NodeStore, NodeStoreError},
 };
-use hellas_auth::authority::{AuthorityError, AuthorityId, Permission, ResourceId, UnixMillis};
+use hellas_auth::authority::{AuthorityError, Permission, ResourceId, UnixMillis};
 use hellas_channel::work::admission::Cancellation;
 use hellas_rpc::{
     call::{ResponseStream, WithTrailer},
     pb::content as pb,
     services::content::ContentHandler,
 };
-use hellas_store::content::{GrantHandle, PinName, Scope, ScopeKind};
+use hellas_store::content::{PinName, Scope, ScopeKind};
 use hellas_wire::{TransportContext, WireCode, WireStatus};
 
 pub const READ: &str = "content.read";
@@ -20,15 +20,10 @@ pub const UPLOAD: &str = "content.upload";
 pub const ACQUIRE: &str = "content.acquire";
 pub const SET_PIN: &str = "content.pin.set";
 pub const COLLECT: &str = "content.collect";
-pub const RESOLVE: &str = "content.resolve";
 
-/// A grant follows this exact name across CAS/removal/recreation, while its
-/// policy is Granted. Owner policy and removal always close visibility.
-pub fn pin_resource(authority: AuthorityId, pin: &PinName) -> ResourceId {
-    ResourceId(hellas_auth::hash_tuple(
-        "hellas.content.pin.resource.v1",
-        &[authority.0.as_bytes(), pin.as_str().as_bytes()],
-    ))
+/// Select the immutable content root whose verified closure a reader may access.
+pub fn content_resource(root: hellas_rpc::ContentId) -> ResourceId {
+    ResourceId(root.digest())
 }
 pub(crate) struct ContentBinding {
     pub(crate) node: NodeCoordinator,
@@ -104,19 +99,25 @@ impl ContentBinding {
                     }
                     Ok(expires.min(deadline))
                 }
-                ScopeKind::Grant(handle) => {
+                ScopeKind::Grant(roots) => {
                     if let Some(service) = &self.service {
                         service.content_serving(false)?;
                     }
-                    self.access.authorize_permission(
-                        store,
-                        READ,
-                        Permission {
-                            operation: hellas_auth::authority::OperationId::new(READ)?,
-                            resource: pin_resource(authority.authority(), &handle.pin),
-                        },
-                        now,
-                    )
+                    let operation = hellas_auth::authority::OperationId::new(READ)?;
+                    let mut expiry = None;
+                    for root in roots {
+                        let until = self.access.authorize_permission(
+                            store,
+                            READ,
+                            Permission {
+                                operation: operation.clone(),
+                                resource: content_resource(*root),
+                            },
+                            now,
+                        )?;
+                        expiry = Some(until.min(expiry.unwrap_or(until)));
+                    }
+                    expiry.ok_or(AuthorityError::Denied.into())
                 }
                 ScopeKind::Owner => {
                     let owner = authority
@@ -151,7 +152,8 @@ impl GrantWork {
     ) -> Result<hellas_store::content::ContentService<hellas_store::content::DiskStore>, WireStatus>
     {
         let pin = PinName::new(pin.to_owned()).map_err(|_| content_denied())?;
-        let (scope, writer) = self.content_read(pin).await.map_err(|_| content_denied())?;
+        pin.content_id().ok_or_else(content_denied)?;
+        let (scope, writer) = self.content_read().await.map_err(|_| content_denied())?;
         Ok(hellas_store::content::ContentService::new(
             std::sync::Arc::new(self.service.content.clone()),
             scope,
@@ -160,19 +162,20 @@ impl GrantWork {
     }
     pub async fn content_read(
         &self,
-        pin: PinName,
     ) -> Result<(Scope, hellas_wire::WriteAuthority), NodeStoreError> {
-        self.bind_content(
-            Scope::grant(GrantHandle {
-                grant: self.access.authorization(),
-                pin,
-            }),
+        let node = self.service.node();
+        let mut store = node.writer().await?;
+        let now = node.observed_time(&store);
+        let roots = self.access.content_roots(&store, now)?;
+        self.bind_content_locked(
+            &mut store,
+            Scope::grant(roots),
             READ,
             Cancellation::new(),
             None,
         )
-        .await
     }
+    #[cfg(test)]
     async fn bind_content(
         &self,
         scope: Scope,
@@ -230,7 +233,7 @@ fn content_denied() -> WireStatus {
 }
 
 // The authenticated carrier fixes the grant. Each request names its resource;
-// the same ContentService performs every read with the resulting exact-pin scope.
+// the same ContentService performs every read with the verified root and its closure.
 impl ContentHandler for GrantWork {
     async fn stat(
         &self,
@@ -394,14 +397,11 @@ impl NodeCoordinator {
         session: std::sync::Arc<hellas_auth::authority::AuthenticatedSession>,
         binding: hellas_auth::Digest,
         authorization: hellas_auth::authority::GrantId,
-        pin: PinName,
+        root: hellas_rpc::ContentId,
     ) -> Result<(Scope, hellas_wire::WriteAuthority), NodeStoreError> {
         self.bind_content(
             Access::for_session(session, binding, authorization),
-            Scope::grant(GrantHandle {
-                grant: authorization,
-                pin,
-            }),
+            Scope::grant([root]),
             READ,
         )
         .await
@@ -412,10 +412,7 @@ impl NodeCoordinator {
         scope: Scope,
         operation: &'static str,
     ) -> Result<(Scope, hellas_wire::WriteAuthority), NodeStoreError> {
-        if !matches!(
-            operation,
-            READ | UPLOAD | ACQUIRE | SET_PIN | COLLECT | RESOLVE
-        ) {
+        if !matches!(operation, READ | UPLOAD | ACQUIRE | SET_PIN | COLLECT) {
             return Err(AuthorityError::Denied.into());
         }
         let mut store = self.writer().await?;

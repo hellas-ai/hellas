@@ -1010,13 +1010,6 @@ impl DiskStore {
             })
             .await
     }
-    pub async fn resolve_hf(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, ContentRef)> {
-        self.core.resolve_hf(scope, repo).await
-    }
 }
 
 impl DiskStore {

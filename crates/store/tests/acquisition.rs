@@ -1,20 +1,16 @@
 use hellas_rpc::ContentRef;
 use hellas_store::content::*;
-fn pin() -> PinTarget {
-    PinTarget {
-        name: PinName::new("acquired".into()).unwrap(),
-        policy: PinPolicy::Owner,
+fn pin() -> Roots {
+    Roots {
+        policy: Some(PinPolicy::Owner),
+        alias: Some(PinName::new("acquired".into()).unwrap()),
     }
 }
 #[tokio::test]
 async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
     let pool = Reservations::ram(1024);
     let store = MemoryStore::new(pool.clone());
-    let source = Source::Https {
-        url: "https://example.invalid/file".parse().unwrap(),
-        sha256: None,
-        bytes: Some(1),
-    };
+    let source: Locator = "https://example.invalid/file".parse().unwrap();
     assert!(matches!(
         store.acquire(&Scope::Public, source, None, pin()).await,
         Err(Error::Denied)
@@ -28,11 +24,7 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
             store
                 .acquire(
                     &Scope::Owner,
-                    Source::Https {
-                        url: url.parse().unwrap(),
-                        sha256: None,
-                        bytes: Some(1)
-                    },
+                    Locator::Https(url.parse().unwrap()),
                     None,
                     pin()
                 )
@@ -50,7 +42,10 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
         store
             .acquire(
                 &Scope::Owner,
-                Source::HfXet { repo, path: None },
+                Locator::Hub(hellas_store::hf::ModelReference {
+                    repo,
+                    selector: None,
+                }),
                 None,
                 pin()
             )
@@ -59,37 +54,6 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
     );
     assert_eq!(pool.held(), 0);
 }
-#[tokio::test]
-async fn incorrect_declared_length_fails_before_starting_a_source() {
-    let pool = Reservations::ram(1024);
-    let store = MemoryStore::new(pool.clone());
-    let source = Source::Https {
-        url: "https://example.invalid/file".parse().unwrap(),
-        sha256: None,
-        bytes: Some(7),
-    };
-    assert!(
-        store
-            .acquire(
-                &Scope::Owner,
-                source,
-                Some(ContentRef::for_bytes(b"short")),
-                pin()
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(pool.held(), 0);
-    assert!(
-        store
-            .pins(&Scope::Owner, "", Cursor::default())
-            .await
-            .unwrap()
-            .pins
-            .is_empty()
-    );
-}
-
 mod support;
 #[tokio::test]
 async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_partial_pins() {
@@ -126,63 +90,66 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
         ]),
         Mode::Good,
     );
-    let server = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-        .relay_mode(iroh::RelayMode::Disabled)
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .alpns(vec![Content::ALPN.as_bytes().to_vec()])
-        .bind()
-        .await
-        .unwrap();
+    async fn serve(
+        fixture: std::sync::Arc<Fixture>,
+    ) -> (iroh::Endpoint, tokio::task::JoinHandle<()>) {
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .alpns(vec![Content::ALPN.as_bytes().to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let endpoint = server.clone();
+        let serving = tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let fixture = fixture.clone();
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    let transport = IrohTransport::new(connection);
+                    while let Ok(Some(stream)) = transport.accept().await {
+                        let service = ContentServer(Handler(fixture.clone()));
+                        tokio::spawn(async move {
+                            let _ = Dispatcher::<IrohTransport>::dispatch(&service, stream).await;
+                        });
+                    }
+                });
+            }
+        });
+        (server, serving)
+    }
+    let incomplete = Fixture::new(BTreeMap::from([(String::new(), root.clone())]), Mode::Good);
+    let (first, incomplete_task) = serve(incomplete.clone()).await;
+    let (server, serving) = serve(fixture).await;
     let client = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
         .relay_mode(iroh::RelayMode::Disabled)
         .bind()
         .await
         .unwrap();
-    let addr = server.addr();
-    let endpoint = server.clone();
-    let serving = tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            let fixture = fixture.clone();
-            tokio::spawn(async move {
-                let Ok(connection) = incoming.await else {
-                    return;
-                };
-                let transport = IrohTransport::new(connection);
-                while let Ok(Some(inbound)) = transport.accept().await {
-                    let handler = Handler(fixture.clone());
-                    tokio::spawn(async move {
-                        let _ = <ContentServer<Handler> as Dispatcher<IrohTransport>>::dispatch(
-                            &ContentServer(handler),
-                            inbound,
-                        )
-                        .await;
-                    });
-                }
-            });
-        }
-    });
     let peers = Pool::for_service::<Content>(client.clone(), PoolOptions::default());
-    peers.connection(addr).await.unwrap();
     let pool = Reservations::ram(8 << 20);
     let store = MemoryStore::new(pool.clone()).with_peers(peers);
-    let source = Source::Peer {
-        node: *server.id().as_bytes(),
-        at: Path::new(PinName::new("source".into()).unwrap(), String::new()).unwrap(),
+    let source = Locator::Hellas {
+        id: root.object.id(),
+        seeds: vec![first.addr(), server.addr()],
     };
     let got = store
         .acquire(
             &Scope::Owner,
             source.clone(),
             Some(root.object),
-            PinTarget {
-                name: PinName::new("peer".into()).unwrap(),
-                policy: PinPolicy::Public,
+            Roots {
+                policy: Some(PinPolicy::Public),
+                alias: Some(PinName::new("peer".into()).unwrap()),
             },
         )
         .await
         .unwrap();
     assert_eq!(got.object, root.object);
+    assert!(incomplete.reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
     let mut read = store
         .read(
             &Scope::Public,
@@ -208,10 +175,7 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
                 &Scope::Owner,
                 source,
                 Some(ContentRef::for_bytes(b"wrong")),
-                PinTarget {
-                    name: PinName::new("failed".into()).unwrap(),
-                    policy: PinPolicy::Owner
-                }
+                pin()
             )
             .await
             .is_err()
@@ -227,26 +191,21 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
             .unwrap()
             .is_none()
     );
-    let old = store
-        .pins(&Scope::Owner, "peer", Cursor::default())
-        .await
-        .unwrap()
-        .pins[0]
-        .1
-        .clone();
-    store
-        .set_pin(
-            &Scope::Owner,
-            &PinName::new("peer".into()).unwrap(),
-            Some(&old),
-            None,
-        )
-        .await
-        .unwrap();
+    let alias = PinName::new("peer".into()).unwrap();
+    let canonical = PinName::object(root.object.id());
+    for name in [alias, canonical] {
+        let old = owner_pin(&store, &name).await.unwrap().unwrap();
+        store
+            .set_pin(&Scope::Owner, &name, Some(&old), None)
+            .await
+            .unwrap();
+    }
     assert_eq!(store.collect(&Scope::Owner).await.unwrap().objects, 4);
     assert_eq!(pool.held(), 0);
     drop(store);
     client.close().await;
     server.close().await;
+    first.close().await;
+    incomplete_task.abort();
     serving.abort();
 }

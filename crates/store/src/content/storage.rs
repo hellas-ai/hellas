@@ -29,6 +29,16 @@ impl Data {
             Self::File(file) => file.load(),
         }
     }
+    pub(super) fn model_assets(&self, object: ContentRef) -> Result<Vec<ContentRef>> {
+        use hellas_rpc::protocol::invocation::compute::{MAX_ENVIRONMENT_BYTES, Model};
+        if object.bytes() > MAX_ENVIRONMENT_BYTES as u64 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.load(object)?;
+        Ok(Model::from_canonical_bytes(&bytes)
+            .map(|model| model.assets.into_iter().map(|asset| asset.object).collect())
+            .unwrap_or_default())
+    }
     pub fn stream(
         &self,
         object: ContentRef,

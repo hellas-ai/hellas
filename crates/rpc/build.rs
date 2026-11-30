@@ -549,10 +549,7 @@ const CHAIN_PACKAGE: &str = "hellas.chain.v1";
 const WORK_PACKAGE: &str = "hellas.work.v1";
 
 fn connection_bound(package: &str) -> bool {
-    matches!(
-        package,
-        WORK_PACKAGE | "hellas.content.v1" | "hellas.resolve.v1"
-    )
+    matches!(package, WORK_PACKAGE | "hellas.content.v1")
 }
 
 fn build_method_schema(service_fqn: &str, method: &RpcMethod, index: &SchemaIndex) -> MethodSchema {
@@ -623,10 +620,7 @@ fn render_service_block(plan: &ServicePlan) -> TokenStream {
         ..
     } = plan;
     let gate = (!feature.is_empty()).then(|| quote! { #[cfg(feature = #feature)] });
-    let body_limit = if matches!(
-        plan.fqn.as_str(),
-        "hellas.content.v1.Content" | "hellas.resolve.v1.Resolve"
-    ) {
+    let body_limit = if plan.fqn == "hellas.content.v1.Content" {
         quote! { ::hellas_wire::transport::body_limit() }
     } else {
         quote! { ::hellas_wire::frame::MAX_FRAME_BYTES }
@@ -987,7 +981,7 @@ fn rust_path(proto_fqn: &str) -> syn::Path {
 
 fn feature_for_package(package: &str) -> &'static str {
     match package {
-        "hellas.content.v1" | "hellas.resolve.v1" => "",
+        "hellas.content.v1" => "",
         "hellas.v1" => "execute",
         "hellas.fetch.v1" => "fetch",
         "hellas.swarm.v1" => "swarm",

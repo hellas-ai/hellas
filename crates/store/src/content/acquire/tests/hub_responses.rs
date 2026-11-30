@@ -59,14 +59,11 @@ async fn acquire_response(response: Response) {
     let result = store
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: repo(crate::hf::RepoKind::Model),
-                path: Some("model.safetensors".into()),
-            },
+            hub_file(repo(crate::hf::RepoKind::Model), Some("model.safetensors")),
             Some(object),
-            PinTarget {
-                name: pin("bounded").name,
-                policy: PinPolicy::Owner,
+            Roots {
+                policy: Some(PinPolicy::Owner),
+                alias: Some(pin("bounded").name),
             },
         )
         .await;

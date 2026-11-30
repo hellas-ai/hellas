@@ -556,6 +556,53 @@ pub fn merkle_root(chunks: &[Chunk]) -> XetHash {
     nodes[0].hash
 }
 
+/// Rebuild the file hash from an ordered sequence of leaves and already
+/// reduced subtrees. A level-N node stands for a complete group at level N.
+/// At each level only the gaps between known parents need to be reduced.
+#[cfg(feature = "std")]
+pub fn file_hash_from_proof(mut nodes: Vec<(u8, Chunk)>) -> Option<XetHash> {
+    // A hash tree over a u64 byte extent cannot have more than 64 levels.
+    if nodes
+        .iter()
+        .any(|(level, node)| *level > 64 || node.data_len == 0)
+    {
+        return None;
+    }
+    nodes
+        .iter()
+        .try_fold(0u64, |sum, (_, node)| sum.checked_add(node.data_len))?;
+    let mut level = 0;
+    while nodes.len() > 1 {
+        let mut next = Vec::new();
+        let mut cursor = 0;
+        while cursor < nodes.len() {
+            if nodes[cursor].0 > level {
+                next.push(nodes[cursor]);
+                cursor += 1;
+            } else {
+                let mut group = [Chunk::new(XetHash::ZERO, 0); MAX_GROUP_SIZE];
+                let mut len = 0;
+                for &(_, chunk) in nodes[cursor..]
+                    .iter()
+                    .take_while(|(height, _)| *height == level)
+                    .take(MAX_GROUP_SIZE)
+                {
+                    group[len] = chunk;
+                    len += 1;
+                }
+                let cut = next_merge_cut(&group[..len]);
+                next.push((level + 1, merge(&group[..cut])));
+                cursor += cut;
+            }
+        }
+        nodes = next;
+        level += 1;
+    }
+    nodes
+        .first()
+        .map(|(_, root)| file_hash(core::slice::from_ref(root)))
+}
+
 /// Computes the Xet xorb hash: the unfinalized Merkle root of its chunks.
 #[cfg(feature = "std")]
 #[must_use]

@@ -8,10 +8,9 @@ use hellas_auth::Digest;
 use hellas_rpc::{
     ContentRef,
     services::content::{Content, ContentServer},
-    services::resolve::{ResolveClientImpl, ResolveMethod, ResolveServer},
 };
 use hellas_wire::{
-    Dispatcher, MethodMarker as _, ServiceMarker, StreamTransport, TransportContext,
+    Dispatcher, ServiceMarker, StreamTransport, TransportContext,
     clock::DefaultClock,
     mux::{MessagePipe, MuxConfig, MuxTransport, Role},
 };
@@ -55,11 +54,8 @@ fn mux(store: Arc<DiskStore>, scope: Scope) -> MuxTransport {
         while let Ok(Some(inbound)) = server.accept().await {
             let service = service.clone();
             tokio::spawn(async move {
-                let _ = if inbound.method_id == ResolveMethod::METHOD_ID {
-                    Dispatcher::<MuxTransport>::dispatch(&ResolveServer(service), inbound).await
-                } else {
-                    Dispatcher::<MuxTransport>::dispatch(&ContentServer(service), inbound).await
-                };
+                let _ =
+                    Dispatcher::<MuxTransport>::dispatch(&ContentServer(service), inbound).await;
             });
         }
     });
@@ -393,12 +389,10 @@ async fn suite(mut case: Case) {
             .unwrap()
             .is_none()
     );
-    let grant_scope = Scope::grant(GrantHandle {
-        grant: hellas_auth::authority::GrantId([4; 16]),
-        pin: name("granted"),
-    });
+    let grant_scope = Scope::grant([value.target.object().id()]);
     let granted = case.client(grant_scope.clone());
-    for key in ["granted", "another-granted"] {
+    let canonical = PinName::object(value.target.object().id());
+    for key in [canonical.as_str(), "another-granted"] {
         owner
             .set_pin(
                 &Scope::Owner,
@@ -414,7 +408,7 @@ async fn suite(mut case: Case) {
     }
     assert!(
         granted
-            .stat(&grant_scope, &at("granted", ""))
+            .stat(&grant_scope, &at(canonical.as_str(), ""))
             .await
             .unwrap()
             .is_some()
@@ -527,13 +521,9 @@ async fn suite(mut case: Case) {
         worker
             .acquire(
                 &scope,
-                Source::Https {
-                    url: "https://example.invalid/file".parse().unwrap(),
-                    sha256: None,
-                    bytes: Some(1)
-                },
+                "https://example.invalid/file".parse().unwrap(),
                 None,
-                pin("bad", PinPolicy::Owner)
+                pin("bad", PinPolicy::Owner).into()
             )
             .await
             .is_err()
@@ -713,13 +703,11 @@ async fn suite(mut case: Case) {
         PinEvent::Resync { .. }
     ));
     drop(events);
-    // Both transport-SHA and canonical-ID mismatches leave no pin.
-    for (key, sha256, expect) in [
-        ("https", None, None),
-        ("bad-sha", Some([0; 32]), None),
+    // A canonical-ID mismatch leaves no pin.
+    for (key, expect) in [
+        ("https", None),
         (
             "bad-id",
-            None,
             Some(ContentRef::new(
                 hellas_rpc::ContentId::from_bytes([0; 32]),
                 16,
@@ -729,13 +717,13 @@ async fn suite(mut case: Case) {
         let (url, http, serving) = https(b"cold HTTPS bytes");
         case.core_mut().http = http;
         let client = case.client(Scope::Owner);
-        let source = Source::Https {
-            url,
-            sha256,
-            bytes: Some(16),
-        };
         let result = client
-            .acquire(&Scope::Owner, source, expect, pin(key, PinPolicy::Public))
+            .acquire(
+                &Scope::Owner,
+                Locator::Https(url),
+                expect,
+                pin(key, PinPolicy::Public).into(),
+            )
             .await;
         serving.join().unwrap();
         if key != "https" {
@@ -748,9 +736,40 @@ async fn suite(mut case: Case) {
                     .is_none()
             );
         } else {
+            let acquired = result.unwrap();
+            assert_eq!(acquired.object, ContentRef::for_bytes(b"cold HTTPS bytes"));
+            assert_eq!(acquired.root, PinName::object(acquired.object.id()));
+            let current = owner_pin(client.as_ref(), &acquired.root)
+                .await
+                .unwrap()
+                .unwrap();
+            let retained = PinValue {
+                expires: Some(hellas_auth::authority::UnixMillis(4_000_000_000_000)),
+                ..current.clone()
+            };
+            client
+                .set_pin(
+                    &Scope::Owner,
+                    &acquired.root,
+                    Some(&current),
+                    Some(retained.clone()),
+                )
+                .await
+                .unwrap();
+            put(
+                client.as_ref(),
+                &Scope::Owner,
+                b"cold HTTPS bytes",
+                Some(PinTarget {
+                    name: acquired.root.clone(),
+                    policy: PinPolicy::Owner,
+                }),
+                &case.core().pool,
+            )
+            .await;
             assert_eq!(
-                result.unwrap().object,
-                ContentRef::for_bytes(b"cold HTTPS bytes")
+                owner_pin(client.as_ref(), &acquired.root).await.unwrap(),
+                Some(retained)
             );
             assert_eq!(
                 read(client.as_ref(), &Scope::Owner, &at("https", ""), 0..16).await,
@@ -758,6 +777,63 @@ async fn suite(mut case: Case) {
             );
         }
     }
+    // A named alias that already holds another target aborts the complete publication.
+    let body = b"conflicting alias";
+    let (url, http, serving) = https(body);
+    case.core_mut().http = http;
+    let client = case.client(Scope::Owner);
+    let target = ContentRef::for_bytes(body);
+    let previous = owner_pin(client.as_ref(), &name("https")).await.unwrap();
+    let error = client
+        .acquire(
+            &Scope::Owner,
+            Locator::Https(url),
+            Some(target),
+            pin("https", PinPolicy::Public).into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Conflict));
+    assert!(
+        owner_pin(client.as_ref(), &PinName::object(target.id()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        owner_pin(client.as_ref(), &name("https")).await.unwrap(),
+        previous
+    );
+    serving.join().unwrap();
+
+    // Both Hub authorization responses keep their actionable error through RPC.
+    let (base, serving) = hub(|_| {
+        vec![
+            ("/api/models/org/private".into(), 401, vec![]),
+            ("/api/models/org/gated".into(), 403, vec![]),
+            ("/api/models/org/unknown".into(), 404, vec![]),
+        ]
+    });
+    case.core_mut().hf_hub = Some(base);
+    let client = case.client(Scope::Owner);
+    for repo in ["private", "gated", "unknown"] {
+        let error = client
+            .acquire(
+                &Scope::Owner,
+                format!("hf://org/{repo}").parse().unwrap(),
+                None,
+                Roots::default(),
+            )
+            .await
+            .unwrap_err();
+        if repo == "unknown" {
+            assert!(matches!(error, Error::HfNotFound(_)));
+        } else {
+            assert!(matches!(error, Error::HfUnauthorized(_)));
+            assert!(error.to_string().contains("HF_TOKEN"));
+        }
+    }
+    serving.join().unwrap();
     let sha = "a".repeat(40);
     let weights = ContentRef::for_bytes(b"weights");
     let xorb = hellas_xet::XetHash::ZERO;
@@ -776,17 +852,9 @@ async fn suite(mut case: Case) {
     let root = client
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: crate::hf::Repo {
-                    id: "org/repo".into(),
-                    kind: crate::hf::RepoKind::Model,
-                    revision: sha.clone(),
-                    default_branch: false,
-                },
-                path: None,
-            },
+            format!("hf://org/repo@{sha}").parse().unwrap(),
             None,
-            pin("hf", PinPolicy::Public),
+            pin("hf", PinPolicy::Public).into(),
         )
         .await
         .unwrap();
@@ -804,11 +872,29 @@ async fn suite(mut case: Case) {
     );
     // Peer source speaks the actual adapter and transport too.
     let source = Arc::new(MemoryStore::new(Reservations::ram(32 << 20)));
-    put(
+    let weights = put(
         source.as_ref(),
         &Scope::Owner,
         b"peer bytes",
-        Some(pin("peer-source", PinPolicy::Public)),
+        Some(pin("private-weights", PinPolicy::Owner)),
+        &case.core().pool,
+    )
+    .await;
+    use hellas_rpc::protocol::invocation::compute::{Model, NamedAsset};
+    let model = Model::new(vec![NamedAsset {
+        name: "weights".into(),
+        object: weights,
+    }])
+    .unwrap();
+    let model_id = model.content_id().unwrap();
+    let descriptor = put(
+        source.as_ref(),
+        &Scope::Owner,
+        &model.canonical_bytes().unwrap(),
+        Some(PinTarget {
+            name: PinName::object(model_id),
+            policy: PinPolicy::Public,
+        }),
         &case.core().pool,
     )
     .await;
@@ -858,18 +944,24 @@ async fn suite(mut case: Case) {
     let got = client
         .acquire(
             &Scope::Owner,
-            Source::Peer {
-                node: *server.id().as_bytes(),
-                at: at("peer-source", ""),
+            Locator::Hellas {
+                id: model_id,
+                seeds: vec![server.addr()],
             },
-            Some(ContentRef::for_bytes(b"peer bytes")),
-            pin("peer", PinPolicy::Public),
+            Some(descriptor),
+            pin("peer", PinPolicy::Public).into(),
         )
         .await
         .unwrap();
-    assert_eq!(got.object, ContentRef::for_bytes(b"peer bytes"));
+    assert_eq!(got.object, descriptor);
     assert_eq!(
-        read(client.as_ref(), &Scope::Owner, &at("peer", ""), 0..10).await,
+        read(
+            client.as_ref(),
+            &Scope::Owner,
+            &Path::object(weights.id()),
+            0..10
+        )
+        .await,
         b"peer bytes"
     );
     endpoint.close().await;
@@ -889,7 +981,7 @@ async fn suite(mut case: Case) {
         "https",
         "hf",
         "peer",
-        "granted",
+        canonical.as_str(),
         "another-granted",
     ] {
         remove(owner.as_ref(), key).await;
@@ -949,11 +1041,11 @@ async fn rpc_disk() {
     .await;
 }
 
-/// A remote owner resolves an HF repo and acquires its weights over its
+/// A remote owner acquires an HF repo at its default branch over its
 /// content connection; a job then reads them through its Work scope, and
 /// once the pins are removed the content is collected.
 #[tokio::test]
-async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
+async fn a_remote_owner_acquires_an_hf_repo_a_job_then_reads() {
     let root = tempfile::tempdir().unwrap();
     let mut store = DiskStore::open(
         hellas_private::StoreLocation::for_test(root.path()),
@@ -980,11 +1072,8 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
     let tokenizer_path = format!("/org/repo/resolve/{sha}/tokenizer.json");
     let (base, serving) = hub(|base| {
         vec![
-            // Resolve: the revision, the listing, and the git-stored small file.
+            // Lock the default branch, list the tree, then fetch both files.
             ("/api/models/org/repo".into(), 200, serde_json::json!({"sha":sha}).to_string().into_bytes()),
-            (tree_path.clone(), 200, listing.clone()),
-            (tokenizer_path.clone(), 200, b"{}".to_vec()),
-            // Acquire: the same tree, then the Xet weights.
             (tree_path, 200, listing),
             (tokenizer_path, 200, b"{}".to_vec()),
             (format!("/api/models/org/repo/xet-read-token/{sha}"), 200, format!("{{\"accessToken\":\"t\",\"casUrl\":\"{base}\"}}").into_bytes()),
@@ -994,49 +1083,20 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
     });
     store.core.hf_hub = Some(base);
     let transport = mux(Arc::new(store.clone()), Scope::Owner);
-    let owner = RemoteStore::new(transport.clone(), store.core.pool.clone());
+    let owner = RemoteStore::new(transport, store.core.pool.clone());
 
-    let reply = ResolveClientImpl::new(transport)
-        .resolve(hellas_rpc::pb::resolve::ResolveRequest {
-            uri: "hf://org/repo".into(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(reply.commit_sha, sha);
-    let tree = reply.tree.unwrap();
-    let tree = ContentRef::new(
-        hellas_rpc::ContentId::from_slice(&tree.id).unwrap(),
-        tree.bytes,
-    );
-    // Resolve learns the tree but never fetches the weights.
-    assert!(matches!(
-        owner
-            .stat(
-                &Scope::Owner,
-                &at(&format!("hf/org/repo@{sha}"), "weights.bin")
-            )
-            .await,
-        Err(Error::Missing)
-    ));
     let acquired = owner
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: crate::hf::Repo {
-                    id: "org/repo".into(),
-                    kind: crate::hf::RepoKind::Model,
-                    revision: sha.clone(),
-                    default_branch: false,
-                },
-                path: None,
-            },
-            Some(tree),
-            pin("models/org/repo", PinPolicy::Jobs),
+            "hf://org/repo".parse().unwrap(),
+            None,
+            pin("models/org/repo", PinPolicy::Jobs).into(),
         )
         .await
         .unwrap();
+    assert_eq!(acquired.commit.as_deref(), Some(sha.as_str()));
+    let tree = acquired.object;
     serving.join().unwrap();
-    assert_eq!(acquired.object, tree);
 
     // A job whose closure names the weights reads them from the node.
     let job = JobContent::new(
@@ -1064,6 +1124,7 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
 
     remove(&owner, "models/org/repo").await;
     remove(&owner, &format!("hf/org/repo@{sha}")).await;
+    remove(&owner, &format!("object/{}", tree.id())).await;
     assert!(owner.collect(&Scope::Owner).await.unwrap().objects > 0);
     assert!(
         !root

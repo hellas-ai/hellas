@@ -630,3 +630,74 @@ async fn globally_pinning_a_private_copy_cannot_reuse_its_ram_for_another_object
     drop(session);
     assert_eq!(pool.held(), a.bytes() + b.bytes());
 }
+
+#[tokio::test]
+async fn a_tree_grant_reads_a_nested_file_by_its_content_id() {
+    let store = MemoryStore::new(Reservations::ram(1 << 20));
+    let file = put(&store, "private", b"leaf bytes", PinPolicy::Owner).await;
+    let inner = Tree::new(vec![("leaf".into(), Target::Object(file))]).unwrap();
+    let inner = put(&store, "directory", &inner.bytes(), PinPolicy::Owner).await;
+    let tree = Tree::new(vec![("child".into(), Target::Tree(inner))]).unwrap();
+    let bytes = tree.bytes();
+    let root = ContentRef::for_bytes(&bytes);
+    let pin = PinName::object(root.id());
+    put(&store, pin.as_str(), &bytes, PinPolicy::Granted).await;
+    let current = owner_pin(&store, &pin).await.unwrap().unwrap();
+    store
+        .set_pin(
+            &Scope::Owner,
+            &pin,
+            Some(&current),
+            Some(PinValue {
+                target: Target::Tree(root),
+                ..current.clone()
+            }),
+        )
+        .await
+        .unwrap();
+    let scope = Scope::grant([root.id()]);
+    assert_eq!(
+        store
+            .stat(&scope, &Path::object(inner.id()))
+            .await
+            .unwrap()
+            .unwrap()
+            .target,
+        Target::Tree(inner)
+    );
+    let leaf = Path::new(PinName::object(inner.id()), "leaf".into()).unwrap();
+    assert_eq!(read(&store, &scope, leaf, 0..4).await, b"leaf");
+    assert_eq!(
+        read(&store, &scope, Path::object(file.id()), 0..4).await,
+        b"leaf"
+    );
+}
+
+#[tokio::test]
+async fn a_model_grant_refuses_an_existing_object_absent_from_the_descriptor() {
+    use hellas_rpc::protocol::invocation::compute::{Model, NamedAsset};
+    let store = MemoryStore::new(Reservations::ram(1 << 20));
+    let allowed = put(&store, "weights", b"model weights", PinPolicy::Owner).await;
+    let other = put(&store, "other", b"other weights", PinPolicy::Public).await;
+    let model = Model::new(vec![NamedAsset {
+        name: "weights".into(),
+        object: allowed,
+    }])
+    .unwrap();
+    let bytes = model.canonical_bytes().unwrap();
+    let root = model.content_id().unwrap();
+    put(
+        &store,
+        PinName::object(root).as_str(),
+        &bytes,
+        PinPolicy::Granted,
+    )
+    .await;
+    let scope = Scope::grant([root]);
+    let path = Path::object(other.id());
+    assert!(store.stat(&scope, &path).await.unwrap().is_none());
+    assert!(matches!(
+        store.read(&scope, &path, 0..1).await,
+        Err(Error::Missing)
+    ));
+}

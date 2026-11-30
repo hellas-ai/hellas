@@ -14,7 +14,7 @@ pub(crate) struct Staged {
     chunks: Vec<Chunk>,
 }
 pub(super) const HTTPS_LENGTH_REQUIRED: &str =
-    "HTTPS response has no usable Content-Length; supply --bytes";
+    "HTTPS response has no usable Content-Length; supply --expect and --bytes";
 
 pub fn validate_https(url: &url::Url) -> Result<()> {
     if url.scheme() != "https"
@@ -52,30 +52,52 @@ fn indexed_stage(
         chunks,
     })
 }
-fn hf_error(error: crate::hf::FetchError) -> Error {
+pub(super) fn hf_error(error: crate::hf::FetchError) -> Error {
     match error {
         crate::hf::FetchError::Capacity => Error::Capacity,
         crate::hf::FetchError::NotFound(repo) => Error::HfNotFound(repo),
+        crate::hf::FetchError::Unauthorized(repo) => Error::HfUnauthorized(repo),
         crate::hf::FetchError::Malformed(reason) if reason == crate::hf::LEGACY_CHUNKING => {
             Error::Invalid(crate::hf::LEGACY_CHUNKING)
         }
         _ => Error::Invalid("HF acquisition failed"),
     }
 }
+#[derive(Clone)]
+pub(crate) enum Publication {
+    Roots(Roots),
+    /// One internal pin: configuration staging or a work-lifetime acquisition.
+    Named(PinTarget),
+    /// The content root, plus a Jobs alias for model activation.
+    Model(PinTarget),
+}
+
+impl From<Roots> for Publication {
+    fn from(roots: Roots) -> Self {
+        Self::Roots(roots)
+    }
+}
+
 async fn publish(
     store: &Core,
     scope: &Scope,
     stages: BTreeMap<ContentId, Staged>,
     target: Target,
-    (pin, alias): (PinTarget, Option<PinName>),
+    pin: impl Into<Publication>,
+    hub_alias: Option<PinName>,
     requester: Option<(Core, Scope)>,
 ) -> Result<Acquisition> {
+    let pin = pin.into();
     let object = target.object();
-    let root = pin.name.clone();
-    store
+    let published_alias = hub_alias
+        .clone()
+        .filter(|_| matches!(pin, Publication::Roots(_)));
+    let root = store
         .effect(scope, move |store| {
             store.require_ready()?;
-            store.check_acquisition(&pin, &requester)?;
+            if let Publication::Named(pin) = &pin {
+                store.check_acquisition(pin, &requester)?;
+            }
             store.publish_acquired(
                 stages
                     .into_values()
@@ -83,7 +105,7 @@ async fn publish(
                     .collect(),
                 target,
                 pin,
-                alias,
+                hub_alias,
                 requester,
             )
         })
@@ -92,61 +114,35 @@ async fn publish(
         object,
         target,
         root,
+        hub_alias: published_alias,
         commit: None,
     })
 }
 
-fn root_pin(
-    pin: AcquirePin,
-    name: impl FnOnce() -> String,
-) -> Result<(PinTarget, Option<PinName>)> {
-    match pin {
-        AcquirePin::Named(pin) => Ok((pin, None)),
-        AcquirePin::Automatic { policy, alias } => {
-            let name = PinName::new(name())?;
-            let alias = alias.filter(|alias| alias != &name);
-            Ok((PinTarget { name, policy }, alias))
-        }
-    }
-}
-
-fn hf_root(repo: &crate::hf::Repo, path: Option<&str>) -> String {
-    let prefix = if repo.kind == crate::hf::RepoKind::Dataset {
-        "hf-dataset"
-    } else {
-        "hf"
-    };
-    let mut root = format!("{prefix}/{}@{}", repo.id, repo.revision);
-    if let Some(path) = path {
-        root.push('/');
-        root.push_str(path);
-    }
-    root
+fn hf_tree_alias(repo: &crate::hf::Repo) -> Result<PinName> {
+    PinName::new(format!("hf/{}@{}", repo.id, repo.revision))
 }
 pub(crate) async fn memory(
     store: &Core,
     scope: &Scope,
-    source: Source,
+    source: Locator,
     expect: Option<ContentRef>,
-    pin: AcquirePin,
+    pin: Publication,
     requester: Option<(Core, Scope)>,
+    hint: Option<&HintPolicy>,
 ) -> Result<Acquisition> {
+    let hinted = hint.is_some();
     match source {
-        Source::Https { url, sha256, bytes } => {
+        Locator::Https(url) => {
             validate_https(&url)?;
-            if let (Some(expect), Some(bytes)) = (expect, bytes)
-                && expect.bytes() != bytes
-            {
-                return Err(Error::Invalid("source length contract"));
-            }
-            // A declared length reserves before the request; otherwise the
+            // An expected object reserves before the request; otherwise the
             // response length reserves, and `fill` still verifies it exactly.
-            let declared = bytes
-                .or(expect.map(|object| object.bytes()))
+            let declared = expect
+                .map(|object| object.bytes())
                 .map(|bytes| Ok::<_, Error>((bytes, store.reserve(bytes)?)))
                 .transpose()?;
             let core = store.clone();
-            let http = store.http.clone();
+            let http = hint.map_or_else(|| store.http.clone(), |policy| policy.agent(&store.http));
             let stage = tokio::task::spawn_blocking(move || {
                 let response = http
                     .get(url.as_str())
@@ -168,89 +164,121 @@ pub(crate) async fn memory(
                     }
                 };
                 let mut body = Buffer::new(&core, bytes, charge)?;
-                let chunks = body.fill(response.into_body().into_reader(), sha256, &core.pool)?;
+                let chunks = body.fill(response.into_body().into_reader(), None, &core.pool)?;
                 indexed_stage(body, expect, chunks)
             })
             .await
             .map_err(|_| Error::Invalid("acquisition worker failed"))??;
             let target = Target::Object(stage.object);
-            let pin = root_pin(pin, || format!("https/{}", stage.object.id()))?;
             publish(
                 store,
                 scope,
                 BTreeMap::from([(stage.object.id(), stage)]),
                 target,
                 pin,
+                None,
                 requester,
             )
             .await
         }
-        Source::Peer { node, at } => {
+        Locator::Hellas { id, seeds } => {
+            if expect.is_some_and(|expect| expect.id() != id) {
+                return Err(Error::Invalid("peer expectation"));
+            }
+            if seeds.is_empty() {
+                return Err(super::locator::no_peer());
+            }
             let pool = store
                 .state
                 .lock()
                 .map_err(|_| Error::Invalid("store lock"))?
                 .peers
-                .clone()
-                .ok_or(Error::Invalid("no peer connection pool"))?;
-            let node =
-                iroh::EndpointId::from_bytes(&node).map_err(|_| Error::Invalid("peer identity"))?;
-            let transport = pool
-                .transport(node)
-                .await
-                .map_err(|_| Error::Invalid("peer connection failed"))?;
-            let remote = RemoteStore::new(transport, store.pool.clone());
-            let root = remote
-                .stat(&Scope::Public, &at)
-                .await?
-                .ok_or(Error::Missing)?
-                .target;
-            if expect.is_some_and(|expect| expect != root.object()) {
-                return Err(Error::Invalid("peer expectation"));
+                .clone();
+            let pool = match pool {
+                Some(pool) => pool,
+                None if !hinted && matches!(scope.kind, ScopeKind::Owner) => {
+                    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                        .bind()
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    hellas_wire::iroh::Pool::for_service::<hellas_rpc::services::content::Content>(
+                        endpoint,
+                        Default::default(),
+                    )
+                }
+                None => return Err(super::locator::no_peer()),
+            };
+            let at = Path::new(PinName::object(id), String::new())?;
+            for seed in seeds {
+                let Ok(transport) = pool.transport(seed).await else {
+                    continue;
+                };
+                let remote = RemoteStore::new(transport, store.pool.clone());
+                let Ok(Some(found)) = remote.stat(&Scope::Public, &at).await else {
+                    continue;
+                };
+                let root = found.target;
+                if hinted && !matches!(root, Target::Object(_)) {
+                    continue;
+                }
+                if root.object().id() != id || expect.is_some_and(|expect| expect != root.object())
+                {
+                    continue;
+                }
+                match peer_stages(store, &remote, &at, root, !hinted && requester.is_none()).await {
+                    Ok(stages) => {
+                        return publish(store, scope, stages, root, pin, None, requester).await;
+                    }
+                    Err(
+                        Error::Denied
+                        | Error::Missing
+                        | Error::Conflict
+                        | Error::Remote(_)
+                        | Error::Invalid(_),
+                    ) => continue,
+                    Err(error) => return Err(error),
+                }
             }
-            let pin = root_pin(pin, || format!("peer/{}", root.object().id()))?;
-            peer(store, scope, &remote, &at, root, pin, requester).await
+            Err(super::locator::no_peer())
         }
-        Source::HfXet { repo, path } => {
-            repo.validate().map_err(hf_error)?;
+        Locator::Hub(crate::hf::ModelReference {
+            mut repo,
+            selector: path,
+        }) => {
             if let Some(path) = &path {
                 super::tree::validate_path(path, false)?;
             }
-            if !crate::hf::immutable_sha(&repo.revision) {
-                return Err(Error::Invalid("HF immutable commit"));
-            }
-            let pin = root_pin(pin, || hf_root(&repo, path.as_deref()))?;
+            repo.revision = store.lock_hf(repo.clone()).await?;
+            repo.default_branch = false;
+            let hub_alias = path.is_none().then(|| hf_tree_alias(&repo)).transpose()?;
             let core = store.clone();
             let source_repo = repo.clone();
             let (stages, root, files) = tokio::task::spawn_blocking(move || {
                 let cas = core.hf(source_repo);
-                hf_stages(&cas, &core, path.as_deref(), expect, true)
+                hf_stages(&cas, &core, path.as_deref(), expect, hinted)
             })
             .await
             .map_err(|_| Error::Invalid("HF worker failed"))??;
-            let mut acquisition = publish(store, scope, stages, root, pin, requester).await?;
+            let mut acquisition =
+                publish(store, scope, stages, root, pin, hub_alias, requester).await?;
             acquisition.commit = Some(repo.revision.clone());
-            if repo.kind == crate::hf::RepoKind::Model {
-                store
-                    .record_hub_files(&repo.id, &repo.revision, files)
-                    .await?;
-            }
+            store
+                .record_hub_files(&repo.id, &repo.revision, files)
+                .await?;
             Ok(acquisition)
         }
     }
 }
-async fn peer(
+async fn peer_stages(
     store: &Core,
-    scope: &Scope,
     remote: &dyn ContentStore,
     at: &Path,
     root: Target,
-    pin: (PinTarget, Option<PinName>),
-    requester: Option<(Core, Scope)>,
-) -> Result<Acquisition> {
+    explicit: bool,
+) -> Result<BTreeMap<ContentId, Staged>> {
     let mut stages: BTreeMap<ContentId, Staged> = BTreeMap::new();
     let mut expanded = std::collections::BTreeSet::new();
-    let mut pending = vec![(root, String::new(), None)];
+    let mut pending = vec![(root, at.clone(), None)];
     while let Some((target, path, _queue_charge)) = pending.pop() {
         let object = target.object();
         if matches!(target, Target::Tree(_)) && object.bytes() > MAX_TREE_BYTES as u64 {
@@ -262,9 +290,31 @@ async fn peer(
         {
             return Err(Error::Invalid("conflicting peer reference"));
         }
+        // An explicit import may reuse verified local bytes; job hints still have to supply them.
+        if explicit
+            && !stages.contains_key(&object.id())
+            && let Some(held) = store
+                .run(move |core| {
+                    let state = core
+                        .state
+                        .lock()
+                        .map_err(|_| Error::Invalid("store lock"))?;
+                    Ok(state
+                        .objects
+                        .get(&object.id())
+                        .filter(|stored| stored.data.check(object).is_ok())
+                        .map(|stored| Staged {
+                            object,
+                            data: stored.data.clone(),
+                            chunks: stored.chunks.clone(),
+                        }))
+                })
+                .await?
+        {
+            stages.insert(object.id(), held);
+        }
         if !stages.contains_key(&object.id()) {
             let charge = stage_charge(store, &stages, object.bytes())?;
-            let path = Path::new(at.pin.clone(), join_path(&at.path, &path))?;
             let mut read = remote
                 .read(&Scope::Public, &path, 0..object.bytes())
                 .await?;
@@ -288,59 +338,84 @@ async fn peer(
             let stage = store.run(move |_| finish(bytes, Some(object))).await?;
             stages.insert(object.id(), stage);
         }
+        if !expanded.insert((object.id(), matches!(target, Target::Tree(_)))) {
+            continue;
+        }
         if let Target::Tree(_) = target {
-            if !expanded.insert(object.id()) {
-                continue;
-            }
             let data = stages[&object.id()].data.clone();
             let entries = store
                 .run(move |_| Ok(Tree::decode(&data.load(object)?)?.entries().to_vec()))
                 .await?;
             for (name, child) in &entries {
-                let path = join_path(&path, name);
+                let path = join_path(&path.path, name);
                 super::tree::validate_path(&path, false)?;
                 let queue_charge = store
                     .pool
                     .reserve((path.len() + std::mem::size_of::<Target>()) as u64)?;
-                pending.push((*child, path, Some(queue_charge)));
+                pending.push((*child, Path::new(at.pin.clone(), path)?, Some(queue_charge)));
+            }
+        } else if explicit {
+            let data = stages[&object.id()].data.clone();
+            for asset in store.run(move |_| data.model_assets(object)).await? {
+                let charge = store
+                    .pool
+                    .reserve(std::mem::size_of::<(Target, Path)>() as u64)?;
+                pending.push((
+                    Target::Object(asset),
+                    Path::object(asset.id()),
+                    Some(charge),
+                ));
             }
         }
     }
-    publish(store, scope, stages, root, pin, requester).await
+    Ok(stages)
 }
 
 impl DiskStore {
-    /// Import a verified object through an already established peer connection.
-    pub async fn acquire_peer_object(
-        &self,
-        remote: &dyn ContentStore,
-        at: &Path,
-        expect: ContentRef,
-        pin: PinTarget,
-    ) -> Result<()> {
-        if pin.holds(self, Target::Object(expect)).await? {
+    /// Activate only the assets named by this locally selected model.
+    pub async fn activate_model(&self, descriptor: ContentRef) -> Result<()> {
+        use hellas_rpc::protocol::invocation::compute::{MAX_ENVIRONMENT_BYTES, Model};
+        if descriptor.bytes() > MAX_ENVIRONMENT_BYTES as u64 {
+            return Err(Error::Invalid("model descriptor exceeds limit"));
+        }
+        let local = LocalStore::Disk(self.clone());
+        let reader = local
+            .open_verified(
+                &Scope::Owner,
+                descriptor,
+                Some(&Path::object(descriptor.id())),
+            )
+            .await?
+            .ok_or(Error::Missing)?;
+        let bytes = reader.read_all(descriptor, &local.ram_pool()).await?;
+        let model = Model::from_canonical_bytes(&bytes)
+            .map_err(|_| Error::Invalid("invalid model descriptor"))?;
+        for asset in model.assets {
+            self.activate_model_object(asset.object).await?;
+        }
+        Ok(())
+    }
+
+    /// Make an object this store already holds, such as a lower file,
+    /// readable by local execution jobs under the model activation rule.
+    pub async fn activate_model_object(&self, object: ContentRef) -> Result<()> {
+        let pin = PinTarget::model_object(object)?;
+        let target = Target::Object(object);
+        if pin.holds(self, target).await? {
             return Ok(());
         }
-        self.core
-            .retry_capacity(&Scope::Owner, |core| {
-                let pin = pin.clone();
-                async move {
-                    core.access(&Scope::Owner, |core| core.require_ready())
-                        .await?;
-                    peer(
-                        &core,
-                        &Scope::Owner,
-                        remote,
-                        at,
-                        Target::Object(expect),
-                        (pin, None),
-                        None,
-                    )
-                    .await?;
-                    Ok(())
-                }
-            })
-            .await
+        let publication = Publication::Model(pin);
+        publish(
+            &self.core,
+            &Scope::Owner,
+            BTreeMap::new(),
+            target,
+            publication,
+            None,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -406,7 +481,7 @@ fn hf_stages(
     core: &Core,
     path: Option<&str>,
     expect: Option<ContentRef>,
-    weights: bool,
+    file_only: bool,
 ) -> Result<HfStages> {
     let (mut files, _metadata) = cas.files(&core.pool).map_err(hf_error)?;
     let mut stages = BTreeMap::new();
@@ -419,6 +494,9 @@ fn hf_stages(
             root,
             BTreeMap::from([(file.path.clone(), root.object())]),
         ));
+    }
+    if file_only {
+        return Err(Error::Missing);
     }
     let prefix = path.map_or_else(String::new, |path| format!("{path}/"));
     if path.is_some() {
@@ -449,13 +527,11 @@ fn hf_stages(
     if expect.is_some_and(|expect| expect != root) {
         return Err(Error::Invalid("HF tree expectation"));
     }
-    if weights {
-        for file in &files {
-            let object = leaves[&file.path];
-            if !stages.contains_key(&object.id()) {
-                let stage = hf_file(cas, file, core, &stages, Some(object))?;
-                stages.insert(object.id(), stage);
-            }
+    for file in &files {
+        let object = leaves[&file.path];
+        if !stages.contains_key(&object.id()) {
+            let stage = hf_file(cas, file, core, &stages, Some(object))?;
+            stages.insert(object.id(), stage);
         }
     }
     Ok((stages, Target::Tree(root), leaves))
@@ -501,32 +577,6 @@ fn trees(
     Err(Error::Invalid("tree root"))
 }
 impl Core {
-    /// Resolve learns immutable names and small-file IDs, without downloading weights.
-    pub async fn resolve_hf(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, ContentRef)> {
-        if !matches!(scope.kind, ScopeKind::Owner) {
-            return Err(Error::Denied);
-        }
-        if self.disk.as_ref().is_some_and(|disk| !disk.ready()) {
-            return Err(Error::Denied);
-        }
-        self.access(scope, |core| core.require_ready()).await?;
-        let sha = self.lock_hf(repo.clone()).await?;
-        let repo = crate::hf::Repo {
-            revision: sha.clone(),
-            default_branch: false,
-            ..repo
-        };
-        let checking = scope.clone();
-        self.retry_capacity(scope, move |core| {
-            let (scope, repo) = (checking.clone(), repo.clone());
-            async move { core.resolve_hf_once(&scope, repo).await }
-        })
-        .await
-    }
     pub(crate) async fn lock_hf(&self, repo: crate::hf::Repo) -> Result<String> {
         if !repo.default_branch && crate::hf::immutable_sha(&repo.revision) {
             repo.validate().map_err(hf_error)?;
@@ -541,29 +591,6 @@ impl Core {
         })
         .await
         .map_err(|_| Error::Invalid("resolve worker failed"))?
-    }
-    async fn resolve_hf_once(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, ContentRef)> {
-        self.access(scope, |core| core.require_ready()).await?;
-        let core = self.clone();
-        let name = PinName::new(hf_root(&repo, None))?;
-        let sha = repo.revision.clone();
-        let (stages, root, _) = tokio::task::spawn_blocking(move || {
-            hf_stages(&core.hf(repo), &core, None, None, false)
-        })
-        .await
-        .map_err(|_| Error::Invalid("resolve worker failed"))??;
-        let pin = PinTarget {
-            name,
-            policy: PinPolicy::Owner,
-        };
-        let object = publish(self, scope, stages, root, (pin, None), None)
-            .await?
-            .object;
-        Ok((sha, object))
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use hellas_auth::{Digest, authority::UnixMillis};
 use hellas_rpc::{ContentId, ContentRef, pb::content as pb};
 
-pub(crate) const HF_NOT_FOUND: &[u8] = b"hf-revision";
+pub(crate) const ERROR_SOURCE: &str = "hellas-content-error-source";
 
 pub(crate) fn object(object: &pb::ContentRef) -> Result<ContentRef> {
     Ok(ContentRef::new(
@@ -163,30 +163,6 @@ pub(crate) fn event_from(event: pb::WatchPinsResponse) -> Result<PinEvent> {
         value,
     })
 }
-pub(crate) fn source(source: Source) -> pb::Source {
-    use pb::source::Kind;
-    pb::Source {
-        kind: Some(match source {
-            Source::Peer { node, at } => Kind::Peer(pb::Peer {
-                node: node.to_vec(),
-                at: Some(path(&at)),
-            }),
-            Source::Https { url, sha256, bytes } => Kind::Https(pb::Https {
-                url: url.to_string(),
-                sha256: sha256.map(|hash| hash.to_vec()),
-                bytes,
-            }),
-            Source::HfXet { repo, path } => Kind::HfXet(pb::HfXet {
-                repo: repo.id,
-                dataset: repo.kind == crate::hf::RepoKind::Dataset,
-                commit: repo.revision,
-                default_branch: repo.default_branch,
-                path,
-            }),
-        }),
-    }
-}
-
 pub(crate) fn error(status: hellas_wire::WireStatus) -> Error {
     use hellas_wire::WireCode;
     match status.code {
@@ -194,6 +170,9 @@ pub(crate) fn error(status: hellas_wire::WireStatus) -> Error {
         WireCode::NotFound => Error::Missing,
         WireCode::Aborted => Error::Conflict,
         WireCode::ResourceExhausted => Error::Capacity,
+        WireCode::InvalidArgument if status.message() == super::locator::NO_PEER => {
+            super::locator::no_peer()
+        }
         WireCode::InvalidArgument if status.message() == super::acquire::HTTPS_LENGTH_REQUIRED => {
             Error::Invalid(super::acquire::HTTPS_LENGTH_REQUIRED)
         }
@@ -214,43 +193,6 @@ pub(crate) fn pin_target_from(pin: pb::PinTarget) -> Result<PinTarget> {
         policy: policy_from(pin.policy.ok_or(Error::Invalid("missing pin policy"))?)?,
     })
 }
-pub(crate) fn source_from(source: pb::Source) -> Result<Source> {
-    use pb::source::Kind;
-    Ok(match source.kind.ok_or(Error::Invalid("missing source"))? {
-        Kind::Peer(peer) => Source::Peer {
-            node: peer
-                .node
-                .try_into()
-                .map_err(|_| Error::Invalid("peer id"))?,
-            at: path_from(peer.at.ok_or(Error::Invalid("missing peer path"))?)?,
-        },
-        Kind::Https(source) => Source::Https {
-            url: source
-                .url
-                .parse()
-                .map_err(|_| Error::Invalid("HTTPS source"))?,
-            bytes: source.bytes,
-            sha256: source
-                .sha256
-                .map(|sha| sha.try_into().map_err(|_| Error::Invalid("SHA-256")))
-                .transpose()?,
-        },
-        Kind::HfXet(source) => Source::HfXet {
-            repo: crate::hf::Repo {
-                id: source.repo,
-                revision: source.commit,
-                default_branch: source.default_branch,
-                kind: if source.dataset {
-                    crate::hf::RepoKind::Dataset
-                } else {
-                    crate::hf::RepoKind::Model
-                },
-            },
-            path: source.path,
-        },
-    })
-}
-
 pub(crate) fn chunk_from(chunk: pb::Chunk) -> Result<hellas_xet::Chunk> {
     if chunk.bytes == 0 || chunk.bytes > hellas_xet::MAX_CHUNK_SIZE as u64 {
         return Err(Error::Invalid("chunk length"));

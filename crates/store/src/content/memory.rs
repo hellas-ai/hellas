@@ -52,11 +52,4 @@ impl MemoryStore {
             .access(&Scope::Owner, move |core| core.end_work(&scope))
             .await
     }
-    pub async fn resolve_hf(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, hellas_rpc::ContentRef)> {
-        self.core.resolve_hf(scope, repo).await
-    }
 }

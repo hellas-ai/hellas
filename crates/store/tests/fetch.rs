@@ -109,7 +109,7 @@ fn a_range_that_ends_before_it_starts_does_not_parse() {
     assert!(Reconstruction::parse(&forwards).is_ok());
 }
 
-/// Exercises actual Owner Resolve, immutable acquisition and disk publication.
+/// Exercises actual Hub ref locking, tree acquisition and disk publication.
 #[tokio::test]
 #[ignore = "requires network access to huggingface.co"]
 async fn fetches_the_reference_file_and_verifies_it() {
@@ -126,13 +126,23 @@ async fn fetches_the_reference_file_and_verifies_it() {
     .unwrap();
     store.finish_recovery().await.unwrap();
     let repo = reference_repo();
-    let (sha, root) = store.resolve_hf(&Scope::Owner, repo.clone()).await.unwrap();
-    eprintln!("resolved reference dataset at {sha}");
-    let pin = PinName::new(format!("hf/{}@{sha}", repo.id)).unwrap();
-    let mut pending = vec![(String::new(), root)];
+    let tree = store
+        .acquire(
+            &Scope::Owner,
+            Locator::Hub(hellas_store::hf::ModelReference {
+                repo,
+                selector: None,
+            }),
+            None,
+            Roots::default(),
+        )
+        .await
+        .unwrap();
+    eprintln!("acquired reference dataset at {:?}", tree.commit);
+    let mut pending = vec![(String::new(), tree.object)];
     let mut found = None;
     while let Some((directory, object)) = pending.pop() {
-        let at = Path::new(pin.clone(), directory.clone()).unwrap();
+        let at = Path::new(tree.root.clone(), directory.clone()).unwrap();
         let mut read = store
             .read(&Scope::Owner, &at, 0..object.bytes())
             .await
@@ -156,33 +166,13 @@ async fn fetches_the_reference_file_and_verifies_it() {
             }
         }
     }
-    let (path, expected) = found.expect("reference file in the resolved dataset");
+    let (path, expected) = found.expect("reference file in the acquired dataset");
     assert_eq!(expected.bytes(), 63_527_244);
-    let name = PinName::new("reference".into()).unwrap();
-    let got = store
-        .acquire(
-            &Scope::Owner,
-            Source::HfXet {
-                repo: Repo {
-                    revision: sha.clone(),
-                    default_branch: false,
-                    ..repo
-                },
-                path: Some(path),
-            },
-            Some(expected),
-            PinTarget {
-                name: name.clone(),
-                policy: PinPolicy::Owner,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(got.object, expected);
+    let name = tree.root;
     let mut read = store
         .read(
             &Scope::Owner,
-            &Path::new(name, String::new()).unwrap(),
+            &Path::new(name, path).unwrap(),
             0..expected.bytes(),
         )
         .await

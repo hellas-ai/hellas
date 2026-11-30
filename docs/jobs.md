@@ -69,44 +69,39 @@ A pinned Hub GGUF works with `text`, `decide`, `program` and the gateway. Give t
 hellas text --model hf://LiquidAI/LFM3-1.7B-GGUF@cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-BF16.gguf --prompt 'What is the capital of France?' --local
 ```
 
-With a published Xet ID, the remote buyer reads only the header. For a Git or LFS weight file without a published Xet ID, the buyer streams the pinned file once to compute its canonical content ID and reads headers from that download. The provider can pre-acquire the file, or configure its content allow-list with the same repository, revision, file path, content ID and size. For example:
+With a published Xet ID, the remote buyer reads only the chunks around the header and checks them against the content ID with the Hub's Merkle proof. For a Git or LFS weight file without a published Xet ID, the buyer streams the pinned file once to compute its canonical content ID and reads headers from that download. The provider can pre-acquire the file, or configure its content allow-list with the same repository, revision, file path, content ID and size. For example:
 
 ```sh
 hellas store acquire hf://LiquidAI/LFM3-1.7B-GGUF@cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-BF16.gguf --expect a4896de517cae418383c2fd9954bc5ac33d8112b810c7895fb3feb70dca622dc --bytes 3466626336 --policy jobs
 ```
 
-A grant or paid policy constrained to Hub repositories requires a provider acquisition
-receipt for every model asset, including tokenizer, configuration, and voice files.
-Activate the exact Hub checkpoint or acquire the selected files before serving that
-policy. The buyer can use local files, a Hub revision, or a model ID. Admission checks
-the provider's durable receipts by content ID and size and works with the Hub offline.
-An on-miss allow-list can fetch approved missing content after the policy check.
+The provider can use pre-acquired content or fetch missing content from its
+allow-list after the policy check. Grant and paid rules match the same
+model and program IDs regardless of the source.
 
 The provider checks the published Xet hash against the canonical content ID. It rejects files published with legacy Xet chunking. With `--local`, the local executor acquires the weights into its own content store.
 
-A program commits to a model ID covering its named checkpoint files and render
-metadata. An activated provider stores their catalog in
-`models/by-id/MODEL_ID` with the `jobs` policy. To permit peer reads of the
-whole model, the owner can list the catalog's tree ID and byte size, then set
-its pin to `public`:
+A program commits to a model descriptor containing the names, content IDs and sizes
+of its checkpoint assets. The provider stores the descriptor at `object/MODEL_ID`.
+Use `hellas program --model-id MODEL` to print its ID. To share the descriptor
+and its assets publicly, set the descriptor's pin policy:
 
 ```sh
-hellas store pin ls models/by-id
-hellas store pin set models/by-id/MODEL_ID TREE_ID --bytes TREE_BYTES --tree --policy public
+hellas store pin ls object/MODEL_ID
+hellas store pin set object/MODEL_ID MODEL_ID --bytes DESCRIPTOR_BYTES --policy public
 ```
 
-Use `hellas program --model-id MODEL` to print its reference without selecting an evaluator.
-With a public catalog, pass `--model hellas://MODEL_ID` to a job command. The
-buyer contacts the node in its signed access offer or the node selected by
-`--provider`. To specify a source explicitly, including with `hellas program`
-or a gateway route, use `hellas://MODEL_ID@NODE_ID` or
-`hellas://MODEL_ID@NODE_ID@IP:PORT`. The buyer verifies the catalog against the
-model ID and reads authenticated ranges for checkpoint headers and metadata.
-Publishing the tree permits readers to download every file in it, including
-weights. For private sharing, the owner can choose `--policy granted` and give the
-access credential `content.read` on the exact catalog pin. A job addressed by
-`--access` uses that authenticated connection when the catalog is private.
-A compute grant alone authorizes execution only.
+Pass `--model hellas://MODEL_ID` to read from the provider named by `--access`
+or `--provider`. To choose a source explicitly, including for `hellas program`
+or a gateway route, use `hellas://MODEL_ID?seed=NODE_ID[@IP:PORT]`.
+The buyer verifies the descriptor by ID and reads authenticated ranges of its
+assets. Sharing the descriptor permits downloading each named asset in full,
+including its weights.
+
+For private sharing, choose `--policy granted` and give the access credential
+`content.read` on the descriptor's content ID. The store verifies membership
+from the descriptor or tree held under that ID. A compute grant alone permits
+execution only.
 
 `hellas transact --job DIR` executes a caller-owned job folder for any
 application. `hellas run` (one call of a Catena program) and `hellas fetch`
@@ -471,6 +466,19 @@ a sealed Responses backend. Work authorization comes from the mounted grant
 or paid channel. There is no separate Fetch configuration file.
 See [paid Work](../crates/channel/README.md) for channel configuration and
 [HTTPS Fetch](../crates/providers/HTTPS.md) for provider credentials and egress.
+
+## Source hints
+
+For remote Compute and Fetch jobs, repeat
+`--source-hint 'CONTENT_ID=LOCATOR'` to offer alternate locations for objects
+the job already declares. A locator can be an HTTPS URL, a Hub file, or a
+Hellas object locator. A provider only uses hints on a cache miss when its
+content policy follows hints from that caller and locator kind; HTTPS hints
+are off by default and never reach private or loopback addresses unless the
+provider allows them (see [the store README](../crates/store/README.md#job-source-hints)).
+The job identity and
+signed request are independent of the hints, which can be supplied again on
+retry.
 
 ## Folder rules and retries
 

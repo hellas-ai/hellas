@@ -207,6 +207,27 @@ impl LocalStore {
         scope: &Scope,
         closure: Closure,
     ) -> Result<std::collections::BTreeSet<ContentId>> {
+        self.acquire_misses(scope, closure, None).await
+    }
+
+    /// Acquisition choices follow the authenticated work closure, not the hints.
+    pub async fn acquire_hinted_misses(
+        &self,
+        scope: &Scope,
+        closure: Closure,
+        caller: HintCaller,
+        hints: &SourceHints,
+    ) -> Result<std::collections::BTreeSet<ContentId>> {
+        self.acquire_misses(scope, closure, Some((caller, hints)))
+            .await
+    }
+
+    async fn acquire_misses(
+        &self,
+        scope: &Scope,
+        closure: Closure,
+        hints: Option<(HintCaller, &SourceHints)>,
+    ) -> Result<std::collections::BTreeSet<ContentId>> {
         let core = self.core();
         let checking = scope.clone();
         let requested = canonical_closure(closure)?;
@@ -221,42 +242,78 @@ impl LocalStore {
         let ScopeKind::Work { job, .. } = &scope.kind else {
             return Err(Error::Denied);
         };
+        let policy = destination
+            .state
+            .lock()
+            .map_err(|_| Error::Invalid("store lock"))?
+            .on_miss
+            .clone();
+        let mut owner = scope.clone();
+        owner.kind = ScopeKind::Owner;
         let mut acquired = std::collections::BTreeSet::new();
         for object in missing {
-            let policy = destination
-                .state
-                .lock()
-                .map_err(|_| Error::Invalid("store lock"))?
-                .on_miss
-                .clone();
-            let decision = policy.decide(
-                &Miss {
-                    scope: scope.clone(),
-                    object,
-                },
-                &destination.data_pool().stats()?,
-            );
-            if let MissDecision::Acquire { source } = decision {
-                let mut owner = scope.clone();
-                owner.kind = ScopeKind::Owner;
-                destination
-                    .acquire_scoped(
+            let miss = Miss {
+                scope: scope.clone(),
+                object,
+            };
+            let pin = PinTarget {
+                name: PinName::new(format!(
+                    "work/{}/{}/acquired/{}",
+                    job.channel,
+                    job.id,
+                    object.id()
+                ))?,
+                policy: PinPolicy::Jobs,
+            };
+            let requester = (core.clone(), scope.clone());
+            // Allow-listed sources first, then hints the policy follows,
+            // each charged before any egress.
+            let mut candidates: Vec<_> = policy
+                .sources(&miss)
+                .iter()
+                .map(|locator| (locator.clone(), None))
+                .collect();
+            if let (Some((caller, hints)), Some(policy)) = (hints, policy.hints()) {
+                candidates.extend(
+                    hints
+                        .sources(object.id())
+                        .iter()
+                        .filter(|locator| policy.follows(caller, locator))
+                        .map(|locator| (locator.clone(), Some(policy))),
+                );
+            }
+            for (locator, hint) in candidates {
+                // Each peer seed may cost up to the expected object.
+                let attempts = match &locator {
+                    Locator::Hellas { seeds, .. } => seeds.len() as u64,
+                    _ => 1,
+                };
+                if hint.is_some_and(|policy| {
+                    !attempts
+                        .checked_mul(object.bytes())
+                        .is_some_and(|bytes| policy.charge(*job, bytes))
+                }) {
+                    continue;
+                }
+                let outcome = destination
+                    .acquire_miss(
                         &owner,
-                        source,
-                        Some(object),
-                        AcquirePin::Named(PinTarget {
-                            name: PinName::new(format!(
-                                "work/{}/{}/acquired/{}",
-                                job.channel,
-                                job.id,
-                                object.id()
-                            ))?,
-                            policy: PinPolicy::Jobs,
-                        }),
-                        Some((core.clone(), scope.clone())),
+                        locator,
+                        object,
+                        pin.clone(),
+                        requester.clone(),
+                        hint,
                     )
-                    .await?;
-                acquired.insert(object.id());
+                    .await;
+                match outcome {
+                    Ok(()) => {
+                        acquired.insert(object.id());
+                        break;
+                    }
+                    Err(Error::Denied) => return Err(Error::Denied),
+                    // A failed source leaves the object missing.
+                    Err(_) => {}
+                }
             }
         }
         Ok(acquired)

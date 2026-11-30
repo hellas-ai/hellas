@@ -5,13 +5,12 @@ use clap::{Args, Subcommand};
 use futures::StreamExt as _;
 use hellas_authority::{authenticator::Authenticator, node::SessionKey};
 use hellas_private::StoreLocation;
-use hellas_rpc::{ContentRef, services::resolve::ResolveClientImpl};
+use hellas_rpc::ContentRef;
 use hellas_sdk::identity::LocalIdentity;
 use hellas_sdk::node_control::profile::ClientProfile;
 use hellas_store::content::{self, config::Reconciler, owner_pin as find_pin, *};
-use hellas_store::hf::{ModelReference, Repo};
 use hellas_wire::StreamTransport;
-use std::{future::Future, io::Write as _, net::SocketAddr, path::PathBuf};
+use std::{io::Write as _, net::SocketAddr, path::PathBuf};
 
 #[derive(Args)]
 pub struct StoreArgs {
@@ -65,27 +64,19 @@ pub enum StoreCommand {
     },
     /// Acquire and root a Hub repository or path, HTTPS file, or peer object.
     Acquire {
-        source: AcquireSource,
+        source: Locator,
         /// Add a named GC root with the selected visibility policy.
         #[arg(long)]
         pin: Option<String>,
-        #[arg(long, default_value = "owner")]
-        policy: String,
-        /// Expected ContentId; supply --bytes with it.
+        /// Visibility for newly created roots (default owner). Existing roots retain their policy.
+        #[arg(long)]
+        policy: Option<PinPolicy>,
+        /// Expected ContentId, checked before anything is rooted.
         #[arg(long, requires = "bytes")]
-        expect: Option<String>,
-        /// Exact source bytes. Required with --expect or when HTTPS omits Content-Length.
-        #[arg(long)]
+        expect: Option<hellas_rpc::ContentId>,
+        /// Exact byte length of the expected object.
+        #[arg(long, requires = "expect")]
         bytes: Option<u64>,
-        /// Optional HTTPS transport digest; distinct from ContentId.
-        #[arg(long)]
-        sha256: Option<String>,
-        /// A path inside the peer source pin. Hub paths belong in the locator.
-        #[arg(long)]
-        path: Option<String>,
-        /// Public pin to read from the node named by peer://NODE.
-        #[arg(long)]
-        source_pin: Option<String>,
     },
     /// Set, enumerate or remove pins with compare-and-swap.
     Pin {
@@ -94,36 +85,6 @@ pub enum StoreCommand {
     },
     /// Collect unpinned upper objects.
     Collect,
-    /// Resolve an HF revision once, printing its immutable SHA and tree reference.
-    Resolve { source: Repo },
-}
-
-#[derive(Clone, Debug)]
-pub enum AcquireSource {
-    Hub(ModelReference),
-    Https(reqwest::Url),
-    Peer(iroh::EndpointId),
-}
-
-impl std::str::FromStr for AcquireSource {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> CliResult<Self> {
-        if value.starts_with("hf://") {
-            return Ok(Self::Hub(ModelReference::parse(value)?));
-        }
-        if let Some(node) = value.strip_prefix("peer://") {
-            return Ok(Self::Peer(node.parse().context("expected peer://NODE")?));
-        }
-        let url = reqwest::Url::parse(value)
-            .context("expected hf://ORG/REPO[@ref][/path], https://URL, or peer://NODE")?;
-        if url.host_str() == Some("huggingface.co") {
-            return Ok(Self::Hub(ModelReference::from_url(&url)?));
-        }
-        validate_https(&url)
-            .context("expected an HTTPS file URL without credentials or a fragment")?;
-        Ok(Self::Https(url))
-    }
 }
 
 #[derive(Subcommand)]
@@ -137,7 +98,7 @@ pub enum PinCommand {
         tree: bool,
         /// owner, jobs, granted, public, or channel:ID.
         #[arg(long, default_value = "owner")]
-        policy: String,
+        policy: PinPolicy,
         #[arg(long)]
         expires_ms: Option<u64>,
     },
@@ -186,6 +147,17 @@ pub async fn run(
         )?;
         let result = async {
             store.finish_recovery().await?;
+            if config.uses_peers()
+                || matches!(
+                    &args.command,
+                    StoreCommand::Acquire {
+                        source: Locator::Hellas { .. },
+                        ..
+                    }
+                )
+            {
+                crate::content_configuration::enable_peers(&store).await?;
+            }
             // Only an explicit file declares a desired set; a bare owner
             // command must not treat absent configuration as deleting config/*.
             if reconcile {
@@ -193,34 +165,7 @@ pub async fn run(
                     .apply(&store, config)
                     .await?;
             }
-            let peer = if matches!(
-                &args.command,
-                StoreCommand::Acquire {
-                    source: AcquireSource::Peer(_),
-                    ..
-                }
-            ) {
-                let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-                    .bind()
-                    .await?;
-                store
-                    .clone()
-                    .with_peers(hellas_wire::iroh::Pool::for_service::<
-                        hellas_rpc::services::content::Content,
-                    >(endpoint.clone(), Default::default()));
-                Some(endpoint)
-            } else {
-                None
-            };
-            let resolving = store.clone();
-            let result = execute(&store, args.command, move |repo| async move {
-                Ok(resolving.resolve_hf(&Scope::Owner, repo).await?)
-            })
-            .await;
-            if let Some(endpoint) = peer {
-                endpoint.close().await;
-            }
-            result
+            execute(&store, args.command).await
         }
         .await;
         store.close().await;
@@ -265,25 +210,10 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: Send + 'static,
 {
-    let resolver = ResolveClientImpl::new(transport.clone());
-    let store = RemoteStore::new(transport, ram());
-    execute(&store, command, move |repo| async move {
-        let reply = resolver
-            .resolve(hellas_rpc::pb::resolve::ResolveRequest { uri: repo.uri() })
-            .await?;
-        let tree = reply.tree.context("Resolve reply has no tree")?;
-        let object = ContentRef::new(hellas_rpc::ContentId::from_slice(&tree.id)?, tree.bytes);
-        Ok((reply.commit_sha, object))
-    })
-    .await
+    execute(&RemoteStore::new(transport, ram()), command).await
 }
 
-async fn execute<S, F, R>(store: &S, command: StoreCommand, resolve: F) -> CliResult<()>
-where
-    S: ContentStore,
-    F: FnOnce(Repo) -> R,
-    R: Future<Output = CliResult<(String, ContentRef)>>,
-{
+async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult<()> {
     match command {
         StoreCommand::Index { .. } => unreachable!("index handled before connection"),
         StoreCommand::Stat { pin, path } => {
@@ -328,80 +258,27 @@ where
             policy: selected,
             expect,
             bytes,
-            sha256,
-            path,
-            source_pin,
         } => {
             let expect = expect
-                .map(|id| -> CliResult<_> {
-                    Ok(ContentRef::new(
-                        id.parse()?,
-                        bytes.context("--expect requires --bytes")?,
-                    ))
-                })
-                .transpose()?;
+                .zip(bytes)
+                .map(|(id, bytes)| ContentRef::new(id, bytes));
             let alias = pin.map(PinName::new).transpose()?;
-            let policy = selected.parse()?;
-            let source = match source {
-                AcquireSource::Hub(reference) => {
-                    ensure!(
-                        bytes.is_none() || expect.is_some(),
-                        "HF --bytes requires --expect"
-                    );
-                    ensure!(
-                        sha256.is_none() && source_pin.is_none() && path.is_none(),
-                        "HF has no --sha256, --source-pin or --path; put the path in the locator"
-                    );
-                    Source::HfXet {
-                        repo: reference.repo,
-                        path: reference.selector,
-                    }
-                }
-                AcquireSource::Peer(node) => {
-                    ensure!(
-                        bytes.is_none() || expect.is_some(),
-                        "peer --bytes requires --expect"
-                    );
-                    ensure!(sha256.is_none(), "peer source has no --sha256");
-                    Source::Peer {
-                        node: *node.as_bytes(),
-                        at: Path::new(
-                            PinName::new(source_pin.context("peer source requires --source-pin")?)?,
-                            path.unwrap_or_default(),
-                        )?,
-                    }
-                }
-                AcquireSource::Https(url) => {
-                    ensure!(
-                        path.is_none() && source_pin.is_none(),
-                        "HTTPS has no --path or --source-pin"
-                    );
-                    Source::Https {
-                        url,
-                        bytes,
-                        sha256: sha256
-                            .map(|sha| hellas_auth::hex::parse(&sha))
-                            .transpose()?,
-                    }
-                }
+            let roots = Roots {
+                policy: selected,
+                alias: alias.clone(),
             };
-            let acquired = store
-                .acquire_with(
-                    &Scope::Owner,
-                    source,
-                    expect,
-                    AcquirePin::Automatic {
-                        policy,
-                        alias: alias.clone(),
-                    },
-                )
-                .await?;
+            let acquired = store.acquire(&Scope::Owner, source, expect, roots).await?;
             if let Some(commit) = acquired.commit {
                 println!("commit\t{commit}");
             }
             target(acquired.target);
             println!("root\t{}", acquired.root.as_str());
-            if let Some(alias) = alias.filter(|alias| alias != &acquired.root) {
+            if let Some(hub) = &acquired.hub_alias {
+                println!("root\t{}", hub.as_str());
+            }
+            if let Some(alias) = alias.filter(|alias| {
+                alias != &acquired.root && Some(alias) != acquired.hub_alias.as_ref()
+            }) {
                 println!("root\t{}", alias.as_str());
             }
         }
@@ -426,7 +303,7 @@ where
                     } else {
                         Target::Object(object)
                     },
-                    policy: selected.parse()?,
+                    policy: selected,
                     expires: expires_ms.map(hellas_auth::authority::UnixMillis),
                 };
                 let previous = find_pin(store, &name).await?;
@@ -465,11 +342,6 @@ where
         StoreCommand::Collect => {
             let result = store.collect(&Scope::Owner).await?;
             println!("objects\t{}\nbytes\t{}", result.objects, result.bytes);
-        }
-        StoreCommand::Resolve { source } => {
-            let (sha, tree) = resolve(source).await?;
-            println!("commit\t{sha}");
-            target(Target::Tree(tree));
         }
     }
     Ok(())
@@ -597,7 +469,7 @@ mod tests {
                         id: object.id().to_string(),
                         bytes: object.bytes(),
                         tree: false,
-                        policy: "owner".into(),
+                        policy: PinPolicy::Owner,
                         expires_ms: None,
                     },
                 },
@@ -677,45 +549,6 @@ mod tests {
         assert!(!refused.exists());
     }
 
-    #[tokio::test]
-    async fn source_byte_arguments_are_enforced_instead_of_silently_ignored() {
-        let store = MemoryStore::new(ram());
-        let node = iroh::SecretKey::from_bytes(&[9; 32]).public();
-        for source in [
-            format!("hf://org/repo@{}", "a".repeat(40)),
-            format!("peer://{node}"),
-        ] {
-            let source_pin = source
-                .starts_with("peer://")
-                .then(|| "public/source".to_owned());
-            let error = execute(
-                &store,
-                StoreCommand::Acquire {
-                    source: source.parse().unwrap(),
-                    pin: Some("destination".into()),
-                    policy: "owner".into(),
-                    expect: None,
-                    bytes: Some(1),
-                    sha256: None,
-                    path: None,
-                    source_pin,
-                },
-                |_| async { anyhow::bail!("unexpected Resolve") },
-            )
-            .await
-            .unwrap_err();
-            assert!(error.to_string().contains("--bytes requires --expect"));
-        }
-        assert!(
-            store
-                .pins(&Scope::Owner, "", Cursor::default())
-                .await
-                .unwrap()
-                .pins
-                .is_empty()
-        );
-    }
-
     #[test]
     fn acquire_parses_sources_and_rejects_malformed_locators() {
         for (source, revision, path) in [
@@ -748,7 +581,7 @@ mod tests {
             let crate::Commands::Store(StoreArgs {
                 command:
                     StoreCommand::Acquire {
-                        source: AcquireSource::Hub(reference),
+                        source: Locator::Hub(reference),
                         pin: None,
                         ..
                     },
@@ -762,7 +595,13 @@ mod tests {
             assert_eq!(reference.selector.as_deref(), path);
         }
         let node = iroh::SecretKey::from_bytes(&[9; 32]).public();
-        for source in ["https://example.org/file", &format!("peer://{node}")] {
+        for source in [
+            "https://example.org/file",
+            &format!(
+                "hellas://{}?seed={node}",
+                ContentRef::for_bytes(b"peer").id()
+            ),
+        ] {
             assert!(crate::Cli::try_parse_from(["hellas", "store", "acquire", source]).is_ok());
         }
         for (source, message) in [
@@ -778,8 +617,8 @@ mod tests {
                 "https://huggingface.co/org/repo//mistyped/file",
                 "expected /tree/REF",
             ),
-            ("http://example.org/file", "expected an HTTPS file URL"),
-            ("peer://not-a-node", "expected peer://NODE"),
+            ("http://example.org/file", "HTTPS source URL"),
+            ("peer://not-a-node", "HTTPS source URL"),
         ] {
             let error = crate::Cli::try_parse_from(["hellas", "store", "acquire", source])
                 .err()
@@ -796,7 +635,6 @@ mod tests {
             vec!["read", "weights"],
             vec!["collect"],
             vec!["pin", "ls"],
-            vec!["resolve", "hf://org/repo"],
             vec![
                 "acquire",
                 "hf://org/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

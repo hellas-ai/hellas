@@ -43,8 +43,28 @@ impl Access {
             authorization,
         }
     }
-    pub(crate) fn authorization(&self) -> GrantId {
-        self.authorization
+    pub(crate) fn content_roots(
+        &self,
+        store: &NodeStore,
+        now: UnixMillis,
+    ) -> Result<Vec<hellas_rpc::ContentId>, NodeStoreError> {
+        let authority = store.state().authority();
+        let grant = authority
+            .grant(self.authorization)
+            .ok_or(AuthorityError::Denied)?;
+        let caller = self.caller(store, now)?;
+        Ok(grant
+            .spec()
+            .permissions
+            .iter()
+            .filter(|p| {
+                p.operation.as_str() == crate::content::READ
+                    && authority
+                        .authorize_caller(caller, self.authorization, p, now)
+                        .is_ok()
+            })
+            .map(|p| hellas_rpc::ContentId::from_bytes(*p.resource.0.as_bytes()))
+            .collect())
     }
     pub(super) fn decision(&self, action: &'static str) -> crate::audit::Decision {
         let credential = match self.evidence.as_ref() {

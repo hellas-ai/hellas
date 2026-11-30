@@ -38,7 +38,7 @@ impl Fixture {
     pub(super) async fn build(
         compute: bool,
         reply: Option<Reply>,
-        catalog: Option<&hellas_store::content::PinName>,
+        read_root: Option<hellas_rpc::ContentId>,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let provider_root = root.path().join("provider");
@@ -100,7 +100,7 @@ impl Fixture {
         let node = service.node();
         let caller = common::session(&node, &secret).await;
         let authorization = common::common_node::EXECUTION_AUTHORIZATION;
-        let credential = if let Some(pin) = catalog {
+        let credential = if let Some(root) = read_root {
             use hellas_auth::authority::{GrantSpec, OperationId, Permission};
             use hellas_authority::{
                 content,
@@ -113,7 +113,7 @@ impl Fixture {
                 permissions: [
                     Permission {
                         operation: OperationId::new(content::READ).unwrap(),
-                        resource: content::pin_resource(authority, pin),
+                        resource: content::content_resource(root),
                     },
                     Permission {
                         operation: OperationId::new(WORK_EXECUTE).unwrap(),

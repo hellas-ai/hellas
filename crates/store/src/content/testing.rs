@@ -11,6 +11,15 @@ pub(crate) fn hub(
 ) -> (String, std::thread::JoinHandle<()>) {
     counted_hub(responses, std::sync::Arc::default())
 }
+#[cfg(test)]
+pub(crate) fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0];
+    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
+    frame.push(0);
+    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
+    frame.extend_from_slice(bytes);
+    frame
+}
 fn counted_hub(
     responses: impl FnOnce(&str) -> Vec<(String, u16, Vec<u8>)>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -50,19 +59,6 @@ fn counted_hub(
         }
     });
     (base, serving)
-}
-
-/// Fetch one Git-backed file from a real pinned Hub listing and resolution response.
-#[cfg(feature = "test-support")]
-pub async fn acquire_git_file(
-    store: &DiskStore,
-    repo: &str,
-    path: &str,
-    bytes: &[u8],
-) -> ContentRef {
-    AvailableHubFile::serve(&mut store.clone(), repo, path, bytes)
-        .acquire()
-        .await
 }
 
 #[cfg(feature = "test-support")]
@@ -121,9 +117,17 @@ impl AvailableHubFile {
         let served = Self::serve(store, repo, path, bytes);
         let object = served.file.object;
         store
-            .set_on_miss(std::sync::Arc::new(AllowList(
-                [(object.id(), (object.bytes(), served.file.source()))].into(),
-            )))
+            .set_on_miss(std::sync::Arc::new(MissPolicy {
+                allow_list: [(
+                    object.id(),
+                    Allowed {
+                        bytes: object.bytes(),
+                        locator: served.file.locator(),
+                    },
+                )]
+                .into(),
+                hints: None,
+            }))
             .unwrap();
         served
     }

@@ -1,7 +1,7 @@
 //! Content RPC on the existing authenticated owner control connection.
 use super::*;
 use hellas_authority::content as access;
-use hellas_rpc::services::{content as rpc, resolve};
+use hellas_rpc::services::content as rpc;
 use hellas_store::content::{ContentService, DiskStore};
 use hellas_wire::{Inbound, MethodMarker, TransportError};
 
@@ -46,7 +46,6 @@ where
             rpc::Acquire::METHOD_ID => Some(access::ACQUIRE),
             rpc::SetPin::METHOD_ID => Some(access::SET_PIN),
             rpc::Collect::METHOD_ID => Some(access::COLLECT),
-            resolve::ResolveMethod::METHOD_ID => Some(access::RESOLVE),
             _ => None,
         };
         if let Some(operation) = operation {
@@ -60,11 +59,7 @@ where
                     ));
                 }
             };
-            if operation == access::RESOLVE {
-                Dispatcher::<T>::dispatch(&resolve::ResolveServer(service), inbound).await
-            } else {
-                Dispatcher::<T>::dispatch(&rpc::ContentServer(service), inbound).await
-            }
+            Dispatcher::<T>::dispatch(&rpc::ContentServer(service), inbound).await
         } else {
             Dispatcher::<T>::dispatch(&HostControlServer(self.clone()), inbound).await
         }

@@ -1,5 +1,6 @@
 //! Declared node content, reconciled through the ordinary scoped store operations.
 use super::{owner_pin as pin, owner_pins as snapshot, *};
+use hellas_rpc::ContentId;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -45,179 +46,43 @@ impl<'de> Deserialize<'de> for Bytes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Policy {
-    Name(String),
-    Channel { channel: String },
-}
-impl Policy {
-    fn value(&self) -> Result<PinPolicy> {
-        match self {
-            Self::Name(name) => name.parse(),
-            Self::Channel { channel } => format!("channel:{channel}").parse(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Declaration {
-    Hf(String),
-    Object(Object),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// One `config/` root: content named by `expect` and `bytes`, fetched from
+/// `locator` when absent. Without a locator the object must be in a lower.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Object {
-    pub url: Option<String>,
-    pub path: Option<String>,
+pub struct Declaration {
+    pub locator: Option<Locator>,
+    pub expect: Option<ContentId>,
     pub bytes: Option<u64>,
-    pub expect: Option<String>,
-    pub sha256: Option<String>,
-    pub policy: Option<Policy>,
+    pub policy: Option<PinPolicy>,
 }
 impl Declaration {
-    fn policy(&self) -> Result<PinPolicy> {
-        match self {
-            Self::Hf(_) => Ok(PinPolicy::Jobs),
-            Self::Object(object) => object
-                .policy
-                .as_ref()
-                .map(Policy::value)
-                .transpose()
-                .map(|policy| policy.unwrap_or(PinPolicy::Jobs)),
+    fn policy(&self) -> PinPolicy {
+        self.policy.clone().unwrap_or(PinPolicy::Jobs)
+    }
+    fn specification(&self) -> Result<(Option<Locator>, Option<ContentRef>)> {
+        let expected = match (self.expect, self.bytes) {
+            (Some(id), Some(bytes)) => Some(ContentRef::new(id, bytes)),
+            (None, None) => None,
+            _ => {
+                return Err(Error::Invalid(
+                    "declared identity requires both expect and bytes",
+                ));
+            }
+        };
+        match &self.locator {
+            Some(Locator::Hub(reference))
+                if !crate::hf::immutable_sha(&reference.repo.revision) =>
+            {
+                Err(Error::Invalid(
+                    "configured HF source requires an immutable commit SHA",
+                ))
+            }
+            Some(Locator::Https(_)) | None if expected.is_none() => Err(Error::Invalid(
+                "HTTPS and local declarations require expect and bytes",
+            )),
+            locator => Ok((locator.clone(), expected)),
         }
-    }
-    fn specification(&self) -> Result<(Option<Source>, Option<ContentRef>)> {
-        let (url, path, expected, sha256) = match self {
-            Self::Hf(uri) => (Some(uri.as_str()), None, None, None),
-            Self::Object(object) => {
-                let expected = match (&object.expect, object.bytes) {
-                    (Some(id), Some(bytes)) => Some(ContentRef::new(
-                        id.parse()
-                            .map_err(|_| Error::Invalid("declared ContentId"))?,
-                        bytes,
-                    )),
-                    (None, None) => None,
-                    _ => {
-                        return Err(Error::Invalid(
-                            "declared identity requires both expect and bytes",
-                        ));
-                    }
-                };
-                let sha256 = object
-                    .sha256
-                    .as_deref()
-                    .map(hellas_auth::hex::parse)
-                    .transpose()
-                    .map_err(|_| Error::Invalid("HTTPS SHA-256"))?;
-                (object.url.as_deref(), object.path.clone(), expected, sha256)
-            }
-        };
-        let source = match url {
-            Some(uri) if uri.starts_with("hf://") => {
-                if sha256.is_some() {
-                    return Err(Error::Invalid("HF source has no transport SHA-256"));
-                }
-                let repo: crate::hf::Repo = uri
-                    .parse()
-                    .map_err(|_| Error::Invalid("HF repository URI"))?;
-                if !crate::hf::immutable_sha(&repo.revision) {
-                    return Err(Error::Invalid(
-                        "configured HF source requires an immutable commit SHA",
-                    ));
-                }
-                if let Some(path) = &path {
-                    tree::validate_path(path, false)?;
-                }
-                Some(Source::HfXet { repo, path })
-            }
-            Some(uri) => {
-                if path.is_some() {
-                    return Err(Error::Invalid("path is only for an HF source"));
-                }
-                let url = url::Url::parse(uri).map_err(|_| Error::Invalid("HTTPS source URL"))?;
-                super::acquire::validate_https(&url)?;
-                let bytes = match self {
-                    Self::Object(object) => object.bytes,
-                    _ => None,
-                }
-                .ok_or(Error::Invalid("HTTPS source requires bytes"))?;
-                Some(Source::Https {
-                    url,
-                    sha256,
-                    bytes: Some(bytes),
-                })
-            }
-            None => {
-                if path.is_some() || sha256.is_some() || expected.is_none() {
-                    return Err(Error::Invalid(
-                        "local declaration requires expect and bytes",
-                    ));
-                }
-                None
-            }
-        };
-        Ok((source, expected))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum MissPolicy {
-    Name(RefuseName),
-    Allow {
-        allow_list: BTreeMap<String, Object>,
-    },
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RefuseName {
-    Refuse,
-}
-impl Default for MissPolicy {
-    fn default() -> Self {
-        Self::Name(RefuseName::Refuse)
-    }
-}
-impl MissPolicy {
-    fn policy(&self) -> Result<Arc<dyn OnMiss>> {
-        Ok(match self {
-            Self::Name(RefuseName::Refuse) => Arc::new(Refuse),
-            Self::Allow { allow_list } => {
-                let mut sources = BTreeMap::new();
-                for (id, object) in allow_list {
-                    if object.policy.is_some() {
-                        return Err(Error::Invalid(
-                            "AllowList acquisitions use the requesting work lifetime",
-                        ));
-                    }
-                    let id = id
-                        .parse()
-                        .map_err(|_| Error::Invalid("AllowList ContentId"))?;
-                    let bytes = object
-                        .bytes
-                        .ok_or(Error::Invalid("AllowList requires bytes"))?;
-                    let mut object = object.clone();
-                    if object.expect.as_ref().is_some_and(|expected| {
-                        expected.parse::<hellas_rpc::ContentId>().ok() != Some(id)
-                    }) {
-                        return Err(Error::Invalid("AllowList identity mismatch"));
-                    }
-                    object.expect = Some(id.to_string());
-                    let (source, _) = Declaration::Object(object).specification()?;
-                    sources.insert(
-                        id,
-                        (
-                            bytes,
-                            source.ok_or(Error::Invalid("AllowList requires a source"))?,
-                        ),
-                    );
-                }
-                Arc::new(AllowList(sources))
-            }
-        })
     }
 }
 
@@ -250,6 +115,12 @@ impl Config {
             None => home.child("store"),
         }
     }
+    pub fn uses_peers(&self) -> bool {
+        self.pins
+            .values()
+            .any(|declaration| matches!(declaration.locator, Some(Locator::Hellas { .. })))
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (name, declaration) in &self.pins {
             PinName::new(name.clone())?;
@@ -258,11 +129,9 @@ impl Config {
                     "declarations belong to config/, excluding config/.acquire/",
                 ));
             }
-            declaration.policy()?;
             declaration.specification()?;
         }
-        self.policy.on_miss.policy()?;
-        Ok(())
+        self.policy.on_miss.validate()
     }
     pub async fn open(
         &self,
@@ -330,9 +199,12 @@ impl Reconciler {
                 if store.core.declaration_applied(name.clone(), digest).await? {
                     continue;
                 }
-                let target = expected.map(|object| match &source {
-                    Some(Source::HfXet { path: None, .. }) => Target::Tree(object),
-                    _ => Target::Object(object),
+                let target = expected.and_then(|object| match &source {
+                    Some(Locator::Hub(reference)) if reference.selector.is_none() => {
+                        Some(Target::Tree(object))
+                    }
+                    Some(Locator::Hellas { .. }) => None,
+                    _ => Some(Target::Object(object)),
                 });
                 let staging = PinName::new(format!(
                     "{STAGING}{}",
@@ -363,14 +235,16 @@ impl Reconciler {
                             .await?;
                     } else if let Some(source) = source {
                         store
-                            .acquire(
+                            .core
+                            .acquire_scoped(
                                 &Scope::Owner,
                                 source,
-                                target.map(Target::object),
-                                PinTarget {
+                                expected,
+                                Publication::Named(PinTarget {
                                     name: staging.clone(),
                                     policy: PinPolicy::Owner,
-                                },
+                                }),
+                                None,
                             )
                             .await?;
                     }
@@ -383,7 +257,7 @@ impl Reconciler {
                     let previous = pin(&store, &name).await?;
                     let next = PinValue {
                         target,
-                        policy: declaration.policy()?,
+                        policy: declaration.policy(),
                         expires: None,
                     };
                     let name = name.clone();
@@ -423,7 +297,7 @@ impl Reconciler {
                 .filter(|(name, _)| !config.pins.contains_key(name.as_str()))
                 .collect();
             remove(&store, stale).await?;
-            store.set_on_miss(config.policy.on_miss.policy()?)?;
+            store.set_on_miss(Arc::new(config.policy.on_miss.clone()))?;
             *current = config;
             Ok(())
         })
@@ -447,16 +321,20 @@ mod tests {
     fn name(value: &str) -> PinName {
         PinName::new(value.into()).unwrap()
     }
-    fn declaration(bytes: &[u8], policy: Option<Policy>) -> Declaration {
+    fn declaration(bytes: &[u8], policy: Option<PinPolicy>) -> Declaration {
         let object = ContentRef::for_bytes(bytes);
-        Declaration::Object(Object {
-            url: None,
-            path: None,
+        Declaration {
             bytes: Some(object.bytes()),
-            expect: Some(object.id().to_string()),
-            sha256: None,
+            expect: Some(object.id()),
             policy,
-        })
+            ..Default::default()
+        }
+    }
+    fn located(uri: &str) -> Declaration {
+        Declaration {
+            locator: Some(uri.parse().unwrap()),
+            ..Default::default()
+        }
     }
     fn config(root: &std::path::Path) -> Config {
         Config {
@@ -497,17 +375,27 @@ mod tests {
     #[test]
     fn configuration_requires_immutable_sources() {
         for uri in ["hf://org/repo", "hf://org/repo@main", "hf://org/repo@tag"] {
-            let config: Config =
-                serde_json::from_value(serde_json::json!({"pins":{"config/model":uri}})).unwrap();
+            let config: Config = serde_json::from_value(
+                serde_json::json!({"pins":{"config/model":{"locator":uri}}}),
+            )
+            .unwrap();
             assert!(config.validate().is_err());
         }
         let config: Config = serde_json::from_value(serde_json::json!({
-            "pins":{"config/model":format!("hf://org/repo@{}", "f".repeat(40))},
-            "capacity":"2 TiB", "index":"require",
-            "policy":{"on_miss":"refuse"}
+            "pins":{"config/model":{"locator":format!("hf://org/repo@{}", "f".repeat(40))}},
+            "capacity":"2 TiB", "index":"require"
         }))
         .unwrap();
         config.validate().unwrap();
+        // Retired shapes fail at parse, not in bespoke validation.
+        for retired in [
+            serde_json::json!({"pins":{"config/model":"hf://org/repo"}}),
+            serde_json::json!({"pins":{"config/model":{"url":"https://example.org/x"}}}),
+            serde_json::json!({"pins":{"config/model":{"sha256":"00"}}}),
+            serde_json::json!({"policy":{"on_miss":"refuse"}}),
+        ] {
+            assert!(serde_json::from_value::<Config>(retired).is_err());
+        }
         assert_eq!(config.capacity.unwrap().0, 2_u64 << 40);
         assert_eq!(config.index, IndexMode::Require);
     }
@@ -518,9 +406,7 @@ mod tests {
         config.lower.clear();
         let sha = "a".repeat(40);
         let uri = format!("hf://org/repo@{sha}");
-        config
-            .pins
-            .insert("config/model".into(), Declaration::Hf(uri.clone()));
+        config.pins.insert("config/model".into(), located(&uri));
         let mut store = node(&config).await;
         store.finish_recovery().await.unwrap();
         let hf_name = format!("hf/org/repo@{sha}");
@@ -578,7 +464,7 @@ mod tests {
         let changed_sha = "b".repeat(40);
         config.pins.insert(
             "config/model".into(),
-            Declaration::Hf(format!("hf://org/repo@{changed_sha}")),
+            located(&format!("hf://org/repo@{changed_sha}")),
         );
         store = node(&config).await;
         store.finish_recovery().await.unwrap();
@@ -602,14 +488,11 @@ mod tests {
         serving.join().unwrap();
         config.pins.insert(
             "config/model".into(),
-            Declaration::Object(Object {
-                url: Some(uri),
-                path: None,
+            Declaration {
                 bytes: Some(object.bytes()),
-                expect: Some(object.id().to_string()),
-                sha256: None,
-                policy: None,
-            }),
+                expect: Some(object.id()),
+                ..located(&uri)
+            },
         );
         store.core.hf_hub = Some("http://127.0.0.1:1".into());
         reconciler.apply(&store, config.clone()).await.unwrap();
@@ -670,7 +553,7 @@ mod tests {
         assert!(snapshot(&store, STAGING).await.unwrap().is_empty());
         config.pins.insert(
             "config/model".into(),
-            declaration(bytes, Some(Policy::Name("public".into()))),
+            declaration(bytes, Some(PinPolicy::Public)),
         );
         store.close().await;
         store = node(&config).await;
@@ -714,7 +597,7 @@ mod tests {
         let reconciler = Reconciler::new(config.clone()).unwrap();
         config.pins.insert(
             "config/first".into(),
-            declaration(b"weights", Some(Policy::Name("public".into()))),
+            declaration(b"weights", Some(PinPolicy::Public)),
         );
         config
             .pins
@@ -745,14 +628,9 @@ mod tests {
             entered.send(()).unwrap();
             wait.recv().unwrap();
         });
-        let mut object = match declaration(bytes, None) {
-            Declaration::Object(object) => object,
-            _ => unreachable!(),
-        };
-        object.url = Some(url.to_string());
-        config
-            .pins
-            .insert("config/download".into(), Declaration::Object(object));
+        let mut object = declaration(bytes, None);
+        object.locator = Some(Locator::Https(url));
+        config.pins.insert("config/download".into(), object);
         let mut store = node(&config).await;
         store.core.http = http;
         store.finish_recovery().await.unwrap();

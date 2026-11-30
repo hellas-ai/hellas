@@ -472,15 +472,15 @@ async fn owner_content_authority_does_not_require_a_provider_service() {
 #[tokio::test]
 async fn grant_root_completion_consults_the_policy_with_full_reference_and_requesting_scope() {
     use common::{actors::*, ids};
-    use hellas_store::content::{Miss, MissDecision, OnMiss, ScopeKind, StoreStats};
+    use hellas_store::content::{Locator, Miss, OnMiss, ScopeKind};
     struct Recording(Arc<std::sync::Mutex<Vec<(hellas_rpc::ContentRef, ScopeKind)>>>);
     impl OnMiss for Recording {
-        fn decide(&self, miss: &Miss, _: &StoreStats) -> MissDecision {
+        fn sources(&self, miss: &Miss) -> &[Locator] {
             self.0
                 .lock()
                 .unwrap()
                 .push((miss.object, miss.scope.kind.clone()));
-            MissDecision::Refuse
+            &[]
         }
     }
     let root = tempfile::tempdir().unwrap();
