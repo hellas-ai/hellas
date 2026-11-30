@@ -10,9 +10,66 @@ let
     "l1.qnt"
     "l1_fees.qnt"
     "delegation.qnt"
+    "channel_tests.qnt"
   ];
 
+  inductionModel = "channel_induction.qnt";
+
+  channelInvariantGroups = [
+    [
+      "valueConserved"
+      "potsSolvent"
+      "forfeitExact"
+      "provenExact"
+      "attributionExact"
+      "routeExact"
+    ]
+    [
+      "potsDoNotMix"
+      "oneDisposition"
+    ]
+    [
+      "slashHasProof"
+      "lanesMonotone"
+      "oneContestOneStatement"
+      "statementPreserved"
+      "honestNotPenalisedForCheating"
+      "timelyNotDefaulted"
+    ]
+    [
+      "coverage"
+      "windows"
+      "delegationBounded"
+      "expiryConditional"
+      "jobTiming"
+      "coveredExact"
+    ]
+    [ "mirror" ]
+    [ "uncoveredExact" ]
+    [ "haltFreezes" ]
+  ];
+
+  turnPropertyGroups = [
+    [ "deadlinePartition" ]
+    [ "concessionPayoff" ]
+    [ "fullOpportunity" ]
+    [ "independentTurns" ]
+    [
+      "unilateralEligibility"
+      "zeroDeposit"
+    ]
+  ];
+
+  channelInvariants = lib.concatLists channelInvariantGroups;
+  turnProperties = lib.concatLists turnPropertyGroups;
+
   runSpecs = [
+    {
+      model = "channel.qnt";
+      maxSamples = 50000;
+      maxSteps = 16;
+      invariants = channelInvariants ++ turnProperties;
+    }
     {
       model = "delegation.qnt";
       maxSamples = 500;
@@ -23,6 +80,7 @@ let
         "reshapeConsumesItsInput"
         "basicIsOwnerOpened"
         "signerReachIsItsDelegation"
+        "paidScopeFunded"
         "payoutsAtCommittedDestinations"
         "heightAtLeastGenesis"
       ];
@@ -82,6 +140,11 @@ let
 
   verifySpecs = [
     {
+      model = "channel.qnt";
+      maxSteps = 5;
+      invariants = channelInvariants ++ turnProperties;
+    }
+    {
       model = "delegation.qnt";
       maxSteps = 5;
       invariants = [
@@ -90,6 +153,7 @@ let
         "reshapeConsumesItsInput"
         "basicIsOwnerOpened"
         "signerReachIsItsDelegation"
+        "paidScopeFunded"
         "payoutsAtCommittedDestinations"
         "heightAtLeastGenesis"
       ];
@@ -149,27 +213,150 @@ let
   invariantFlags = invariants: lib.concatMapStringsSep " " (name: "--invariants=${name}") invariants;
   invariantArgs = invariants: lib.concatStringsSep " " invariants;
 
-  testCommand = lib.concatMapStringsSep "\n" (model: ''
-    quint typecheck ${modelPath model}
-    quint test ${modelPath model} --verbosity=2
-  '') modelTestModules;
+  testCommand =
+    lib.concatMapStringsSep "\n" (model: ''
+      quint typecheck ${modelPath model}
+      quint test ${modelPath model} --verbosity=2
+    '') modelTestModules
+    + ''
+      quint typecheck ${modelPath inductionModel}
+      quint typecheck models/channel_bounded.qnt
+    '';
 
   simulationCommand = lib.concatMapStringsSep "\n" (spec: ''
     quint run ${modelPath spec.model} --max-samples=${toString spec.maxSamples} --max-steps=${toString spec.maxSteps} ${invariantFlags spec.invariants} --verbosity=1
   '') runSpecs;
 
-  verificationCommand = lib.concatMapStringsSep "\n" (spec: ''
-    quint verify ${modelPath spec.model} ${
-      lib.optionalString (spec ? maxSteps) "--max-steps=${toString spec.maxSteps}"
-    } --invariants ${invariantArgs spec.invariants} --verbosity=1
-  '') verifySpecs;
+  # For a total dispatcher, rejecting a message preserves its input state.
+  # Apalache need not query the solver for deadlocks or disabled branches.
+  channelCheckerConfig = pkgs.writeText "channel-checker.json" (
+    builtins.toJSON {
+      checker = {
+        discard-disabled = false;
+        no-deadlock = true;
+      };
+    }
+  );
+
+  boundedCommand =
+    depth: invariants:
+    let
+      edgeChecks = lib.intersectLists [ "mirror" "haltFreezes" ] invariants;
+      stateChecks = lib.subtractLists edgeChecks invariants;
+      checks =
+        edgeChecks
+        ++ lib.optional (
+          stateChecks != [ ]
+        ) "(observe implies all { ${lib.concatStringsSep ", " stateChecks} })";
+    in
+    ''
+      cat > models/channel_check.qnt <<'QNT'
+      module channel_check {
+        import channel.* from "./channel"
+        import channel_bounded.* from "./channel_bounded"
+        val checked = ${lib.concatStringsSep " and " checks}
+          // A first violation is checked before its outgoing steps are excluded.
+          action safePrefix = all { checked, boundedStep }
+      }
+      QNT
+      quint verify models/channel_check.qnt --init=boundedInit --step=safePrefix \
+        --max-steps=${toString depth} --invariants checked --apalache-config=${channelCheckerConfig} --verbosity=1
+    '';
+
+  # The turn-order property ranges over pairs of signed amounts. Universally
+  # choose one pair for the bounded trace so the solver compares the two
+  # complete result states once, instead of expanding both certificate sets.
+  independentTurnsWalk = ''
+    cat > models/channel_turn_order.qnt <<'QNT'
+    module channel_turn_order {
+      import channel.* from "./channel"
+      import channel_bounded.* from "./channel_bounded"
+      var a: int
+      var b: int
+      action startCheck = {
+        nondet ma: int = apalache::generate(1)
+        nondet mb: int = apalache::generate(1)
+        all { boundedInit, a' = ma, b' = mb }
+      }
+      val checked = (observe and s.life == Live and timely(s,s.a) and timely(s,s.b)
+        and s.b.signed.union(Set(0)).contains(a) and s.a.signed.union(Set(0)).contains(b))
+        implies commutes(s,a,b)
+      action checkStep = all { checked, boundedStep, a' = a, b' = b }
+    }
+    QNT
+    quint verify models/channel_turn_order.qnt --init=startCheck --step=checkStep \
+      --max-steps=5 --invariants checked --apalache-config=${channelCheckerConfig} --verbosity=1
+  '';
+
+  inductionCommand = ''
+    quint verify ${modelPath inductionModel} --max-steps=0 --invariants inductionCandidate --verbosity=1
+    quint verify ${modelPath inductionModel} --init=inductionInit --max-steps=1 --invariants inductionCandidate --verbosity=1
+  '';
+
+  # Keep the large counterfactual settlement and response-order checks in
+  # separate solver processes with the ordinary JVM heap.
+  prProofs = lib.concatMap (
+    spec:
+    if spec.model == "channel.qnt" then
+      lib.concatMap (
+        group:
+        if group == [ "concessionPayoff" ] then
+          # concessionPayoff is payoff(s) and payoff(swap(s)). Check each
+          # orientation on the same depth-five trace in its own solver.
+          lib.mapAttrsToList
+            (side: state: {
+              name = "channel-depth5-concessionPayoff-${side}";
+              command = boundedCommand spec.maxSteps [ "payoff(${state})" ];
+            })
+            {
+              a = "s";
+              b = "swap(s)";
+            }
+        else
+          [
+            {
+              name =
+                if group == [ "independentTurns" ] then
+                  "channel-independentTurns"
+                else
+                  "channel-depth5-${builtins.head group}";
+              command =
+                if group == [ "independentTurns" ] then
+                  ''
+                    quint verify ${modelPath inductionModel} --init=inductionInit --max-steps=0 --invariants independentTurns --verbosity=1
+                  ''
+                else
+                  boundedCommand spec.maxSteps group;
+            }
+          ]
+      ) (channelInvariantGroups ++ turnPropertyGroups)
+    else
+      [
+        {
+          name = lib.removeSuffix ".qnt" spec.model;
+          command = ''
+            quint verify ${modelPath spec.model} ${
+              lib.optionalString (spec ? maxSteps) "--max-steps=${toString spec.maxSteps}"
+            } \
+              --invariants ${invariantArgs spec.invariants} --verbosity=1
+          '';
+        }
+      ]
+  ) verifySpecs;
+
+  verificationCommand = lib.concatMapStringsSep "\n" (proof: proof.command) prProofs;
+
+  channelFixtures = target: ''
+    mkdir -p "${target}/channel"
+    quint test models/channel_traces.qnt --match 'ReplayTest$' --out-itf "${target}/channel/{test}.itf.json" --verbosity=0
+  '';
 
   fixtureCommand = ''
-    rm -f models/traces/*.itf.json
-    mkdir -p models/traces
+    rm -f models/traces/*.itf.json models/traces/channel/*.itf.json
     quint test models/l1.qnt --out-itf 'models/traces/l1_{test}.itf.json' --verbosity=0
     quint test models/l1_fees.qnt --out-itf 'models/traces/l1_fees_{test}.itf.json' --verbosity=0
     quint test models/delegation.qnt --out-itf 'models/traces/delegation_{test}.itf.json' --verbosity=0
+    ${channelFixtures "models/traces"}
   '';
 
   modelRuntimePackages = with pkgs; [
@@ -241,8 +428,9 @@ let
     fileset = lib.fileset.fileFilter (file: file.hasExt "qnt") ../crates/kernel/models;
   };
 
-  modelVerifyResult =
-    pkgs.runCommand "hellas-kernel-model-verification"
+  verifyModels =
+    name: command:
+    pkgs.runCommand name
       {
         src = modelSource;
         nativeBuildInputs = modelRuntimePackages;
@@ -254,10 +442,51 @@ let
         export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:''${LD_LIBRARY_PATH}}"
         mkdir -p "$out"
         {
-          ${verificationCommand}
+          set -e
+          ${command}
         } 2>&1 | tee "$out/verification.log"
-        touch "$out/passed"
       '';
+
+  # PR checks properties of candidate observers. Induction proves that
+  # every reachable state satisfies the candidate used by those checks.
+  modelInduction = verifyModels "hellas-channel-induction" inductionCommand;
+
+  certified =
+    name: bounded:
+    pkgs.runCommand name { } ''
+      mkdir -p "$out"
+      cat ${bounded}/verification.log ${modelInduction}/verification.log > "$out/verification.log"
+    '';
+
+  prResults = map (proof: verifyModels "hellas-verify-${proof.name}" proof.command) prProofs;
+  modelVerifyResult = pkgs.runCommand "hellas-kernel-bounded-verification" { } ''
+    mkdir -p "$out"
+    cat ${
+      lib.concatMapStringsSep " " (proof: "${proof}/verification.log") prResults
+    } > "$out/verification.log"
+  '';
+
+  deepInvariants = lib.genAttrs channelInvariants (
+    invariant:
+    certified "hellas-channel-depth8-${invariant}" (
+      verifyModels "hellas-channel-bounded-depth8-${invariant}" (boundedCommand 8 [ invariant ])
+    )
+  );
+
+  deepTurnOrder = certified "hellas-channel-depth5-independentTurns" (
+    verifyModels "hellas-channel-bounded-depth5-independentTurns" independentTurnsWalk
+  );
+
+  collectVerification =
+    name: proofs:
+    pkgs.runCommand name { } ''
+      mkdir -p "$out"
+      ${lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (
+          invariant: proof: "cp ${proof}/verification.log \"$out/${invariant}.log\""
+        ) proofs
+      )}
+    '';
 
   # Referencing the result forces the actual verification build, rather than
   # merely building an executable that would still share the runner's port.
@@ -290,15 +519,16 @@ let
     regenerated="$scratch/traces"
     mkdir -p "$regenerated"
     canon() {
-      for f in "$1"/*.itf.json; do
-        printf '== %s\n' "$(basename "$f")"
-        jq -S 'del(."#meta")' "$f"
+      find "$1" -type f -name '*.itf.json' -printf '%P\n' | sort | while IFS= read -r f; do
+        printf '== %s\n' "$f"
+        jq -S 'del(."#meta")' "$1/$f"
       done
     }
     canon "$committed" > "$scratch/committed.txt"
     ${lib.concatMapStringsSep "\n" (m: ''
       quint test models/${m}.qnt --out-itf "$regenerated/${m}_{test}.itf.json" --verbosity=0
     '') models}
+    ${lib.optionalString (crate == "kernel") (channelFixtures "$regenerated")}
     canon "$regenerated" > "$scratch/regenerated.txt"
     if ! diff -u "$scratch/committed.txt" "$scratch/regenerated.txt"; then
       echo "ITF traces are stale: regenerate with 'nix run .#update-${crate}-model-fixtures'" >&2
@@ -321,9 +551,22 @@ let
   };
 in
 {
-  buildChecks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-    kernel-model-verify = modelVerifyResult;
-  };
+  buildChecks =
+    lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      kernel-model-verify = modelVerifyResult;
+      kernel-model-verify-deep = collectVerification "hellas-channel-deep" (
+        deepInvariants
+        // {
+          independentTurns = deepTurnOrder;
+          pr = modelVerifyResult;
+        }
+      );
+      kernel-model-depth5-independentTurns = deepTurnOrder;
+      kernel-model-induction = modelInduction;
+    }
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+      lib.mapAttrs' (invariant: lib.nameValuePair "kernel-model-depth8-${invariant}") deepInvariants
+    );
 
   devShell = pkgs.mkShell {
     packages = devShellPackages;

@@ -209,6 +209,8 @@ let
         "kernel-models"
         "kernel-model-run"
         "kernel-model-verify"
+        "kernel-model-induction"
+        "kernel-model-verify-deep"
         "kernel-fixture-freshness"
         "regressions"
       ];
