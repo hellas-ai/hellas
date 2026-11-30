@@ -1030,7 +1030,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
             matches!(
                 tx,
                 Tx::Move {
-                    action: Move { action: ChannelAction::Respond { start_id: found, .. }, .. },
+                    action: Move { action: ChannelAction::Raise { start_id: found, .. }, .. },
                 } if *found == start_id
             )
         })
@@ -1548,7 +1548,7 @@ async fn write_contested_channel(root: &Path) -> StartId {
 
 fn answer_id(answer: &Move) -> Option<StartId> {
     match answer.action {
-        ChannelAction::Respond { start_id, .. } | ChannelAction::Concede { start_id, .. } => {
+        ChannelAction::Raise { start_id, .. } | ChannelAction::Concede { start_id, .. } => {
             Some(start_id)
         }
         _ => None,
@@ -1962,7 +1962,7 @@ fn responded(chain: &Chain) -> StartId {
         Tx::Move {
             action:
                 Move {
-                    action: ChannelAction::Respond { start_id, .. },
+                    action: ChannelAction::Raise { start_id, .. },
                     ..
                 },
         },

@@ -447,7 +447,7 @@ where
             if tx.response().is_none() {
                 return Err(WireStatus::new(
                     WireCode::InvalidArgument,
-                    "SubmitWorkResponse requires Respond or Concede",
+                    "SubmitWorkResponse requires Raise or Concede",
                 ));
             }
             let height = client

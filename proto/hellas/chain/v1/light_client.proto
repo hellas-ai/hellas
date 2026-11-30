@@ -176,7 +176,7 @@ message SubmitTxRequest {
   }
 }
 
-// A canonical channel Move carrying Respond or Concede. This method deliberately
+// A canonical channel Move carrying Raise or Concede. This method deliberately
 // carries no transport identity or caller-supplied admission key.
 message SubmitWorkResponseRequest {
   bytes response = 1;

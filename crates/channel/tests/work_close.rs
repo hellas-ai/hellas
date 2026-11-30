@@ -83,7 +83,7 @@ async fn the_worker_durably_answers_an_understatement_and_reoffers_until_include
         let [Tx::Move { action }] = txs.as_slice() else {
             panic!("one turn answer")
         };
-        let ChannelAction::Respond {
+        let ChannelAction::Raise {
             cert,
             side,
             start_id,

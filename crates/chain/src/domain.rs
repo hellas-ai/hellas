@@ -653,7 +653,7 @@ pub(crate) const TEST_NETWORK: NetworkId = match NetworkId::new("hellas-chain-te
 /// One independently admissible mutation of a live channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChannelSlot {
-    /// The beneficiary's sole answer to one contest.
+    /// The beneficiary's highest pending raise or concession for one contest.
     Answer(
         hellas_kernel::EdgeId,
         hellas_kernel::StartId,
@@ -681,7 +681,7 @@ impl Transaction {
         };
         let edge = action.edge;
         let slot = match &action.action {
-            ChannelAction::Respond { start_id, side, .. }
+            ChannelAction::Raise { start_id, side, .. }
             | ChannelAction::Concede { start_id, side, .. } => {
                 ChannelSlot::Answer(edge, *start_id, *side)
             }
@@ -691,6 +691,15 @@ impl Transaction {
         };
         Some((action, slot))
     }
+    /// An incoming raise outranks a concession or a lower raise in the same slot.
+    #[cfg(feature = "validator")]
+    pub(crate) fn raised_floor(&self) -> Option<u64> {
+        match self.channel_move()?.0.action {
+            hellas_kernel::ChannelAction::Raise { ref cert, .. } => Some(cert.cert.cumulative),
+            _ => None,
+        }
+    }
+
     /// Returns the move served by the turn-answer RPC.
     pub fn response(&self) -> Option<&hellas_kernel::Move> {
         let (action, slot) = self.channel_move()?;

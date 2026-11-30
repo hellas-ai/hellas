@@ -995,14 +995,14 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
             payer: Side::A,
             cumulative: 22,
         };
-        let response = ChannelAction::Respond {
+        let response = ChannelAction::Raise {
             start_id: r.start_id,
             side: Side::B,
             cert: SignedLane {
                 auth: PartyAuth::owner(a.sign(cert.digest(network))),
                 cert,
             },
-            auth: PartyAuth::owner(b.sign(hellas_kernel::respond_digest(
+            auth: PartyAuth::owner(b.sign(hellas_kernel::raise_digest(
                 network,
                 edge,
                 terms.hash(),
@@ -1033,17 +1033,11 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
         };
         pending.b.as_mut().unwrap().floor = 22;
         assert!(h.check_channel(&bad).is_err());
-        let height = BlockHeight::new(
-            answered
-                .envelope
-                .as_ref()
-                .unwrap()
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .height
-                + 1,
-        );
+        let height =
+            BlockHeight::new(r.start_height + channel.timing.response.max(channel.timing.evidence));
+        while h.head.height().get() + 1 < height.get() {
+            h.append(Vec::new()).await;
+        }
         let contest = hellas_kernel::contest_digest(
             network,
             edge,

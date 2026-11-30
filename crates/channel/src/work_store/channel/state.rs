@@ -1010,13 +1010,13 @@ impl Channel<PaymentFunding> {
         answer: &Move,
         verifier: &V,
     ) -> Result<(), ChannelStateError> {
-        use hellas_kernel::{concede_digest, respond_digest, verify_party};
+        use hellas_kernel::{concede_digest, raise_digest, verify_party};
         let channel = self.channel();
         let n = channel.network();
         let e = channel.payment_edge();
         let t = channel.payment_terms_hash();
         let (id, side, auth, digest) = match &answer.action {
-            ChannelAction::Respond {
+            ChannelAction::Raise {
                 start_id,
                 side,
                 cert,
@@ -1035,7 +1035,7 @@ impl Channel<PaymentFunding> {
                     *start_id,
                     *side,
                     auth,
-                    respond_digest(n, e, t, *start_id, *side, &cert.cert),
+                    raise_digest(n, e, t, *start_id, *side, &cert.cert),
                 )
             }
             ChannelAction::Concede {
@@ -1086,7 +1086,7 @@ impl Channel<PaymentFunding> {
                 self.channel().payment_terms().timing.response,
             ) != hellas_kernel::TurnStatus::Open
             || !match &answer.action {
-                ChannelAction::Respond { cert, .. } => {
+                ChannelAction::Raise { cert, .. } => {
                     cert.cert.cumulative == highest && highest > floor
                 }
                 ChannelAction::Concede { .. } => highest <= floor,

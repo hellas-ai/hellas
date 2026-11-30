@@ -6,7 +6,7 @@ use crate::{
     PayloadHash, RecordFault, RegistryDiff, RegistryMutation, Side, SigVerifier, SignedLane,
     StartId, StartKind, TermsHash, TermsProfile, TurnStatus, agreed_digest, channel_record_slot,
     concede_digest, consent_digest, contest_digest, event::Change, exit_digest,
-    parse_channel_record, respond_digest, settle, start_digest,
+    parse_channel_record, raise_digest, settle, start_digest,
 };
 
 struct Contest<'a, V: ?Sized> {
@@ -87,13 +87,16 @@ impl<V: SigVerifier + ?Sized> Contest<'_, V> {
                 }
                 self.new_record(StartKind::Expiry, PayloadHash::default())
             }
-            ChannelAction::Respond {
+            ChannelAction::Raise {
                 start_id,
                 side,
                 cert,
                 auth,
             } => {
-                let mut r = self.open_turn(current, *start_id, *side)?;
+                let mut r = matching(current, *start_id)?;
+                if !r.can_raise(self.now, self.terms.timing.response) {
+                    return Err(M::TurnClosed);
+                }
                 let payer = side.other();
                 let value = self.certificate(cert, payer)?;
                 if value <= *payer.get(&r.lanes) {
@@ -102,7 +105,7 @@ impl<V: SigVerifier + ?Sized> Contest<'_, V> {
                 self.statement(
                     *side,
                     auth,
-                    respond_digest(net, edge, th, *start_id, *side, &cert.cert),
+                    raise_digest(net, edge, th, *start_id, *side, &cert.cert),
                 )?;
                 *payer.get_mut(&mut r.lanes) = value;
                 *side.get_mut(&mut r.spoke) = true;
@@ -367,11 +370,7 @@ pub(super) fn check_close<B: Batch, V: SigVerifier + ?Sized>(
         }
         Resolution::Contested => {
             let record = r.ok_or(K::NoRecord)?;
-            if now.get().saturating_sub(record.start_height) < channel.timing.evidence
-                || Side::ALL.iter().any(|side| {
-                    record.turn(*side, now, channel.timing.response) == TurnStatus::Open
-                })
-            {
+            if !record.can_settle(now, channel.timing) {
                 return Err(K::ContestImmature);
             }
             (record.lanes, None)

@@ -549,7 +549,9 @@ fn bilateral_channel_settles_from_authenticated_database_state() {
         let hellas_kernel::TermsProfile::Channel(terms) = channel.terms.profile() else {
             panic!("paid terms")
         };
-        let height = BlockHeight::new(4);
+        let height = BlockHeight::new(
+            record.start_height + terms.timing.response.max(terms.timing.evidence),
+        );
         let commitment = contest_digest(
             crate::domain::TEST_NETWORK,
             channel.edge,
@@ -577,7 +579,7 @@ fn bilateral_channel_settles_from_authenticated_database_state() {
         );
         apply_and_finalize(
             &database,
-            context(4),
+            context(height.get()),
             &[Transaction::Kernel(close)],
             allocations,
         )

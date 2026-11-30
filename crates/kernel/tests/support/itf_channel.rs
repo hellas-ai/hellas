@@ -12,7 +12,7 @@ use hellas_kernel::{
     SignedWorkResult, StartId, StartKind, State as KernelState, Store, Terms, Tx, Validity,
     WorkAuthorization, WorkResultOutcome, WorkViolation, WorkViolationKind, agreed_digest,
     channel_record_slot, concede_digest, consent_digest, contest_digest, exit_digest,
-    parse_channel_record, respond_digest, settle, start_digest,
+    parse_channel_record, raise_digest, settle, start_digest,
 };
 use itf::de::{As, Integer};
 use serde::Deserialize;
@@ -250,7 +250,7 @@ enum Message {
     SignStart(Statement),
     SubmitStart,
     Expire,
-    Respond(Answer),
+    Raise(Answer),
     Concede(Answer),
     Exit(Answer),
     Violate {
@@ -442,6 +442,8 @@ impl Slots {
 }
 
 struct Agreement {
+    record: Option<ChannelRecord>,
+    height: u64,
     contest: PayloadHash,
     lanes: [u64; 2],
     validity: Validity,
@@ -741,7 +743,8 @@ impl Replay {
         statement: Statement,
         height: u64,
     ) -> Result<(), String> {
-        let contest = self.contest(self.record()?.as_ref(), height);
+        let record = self.record()?;
+        let contest = self.contest(record.as_ref(), height);
         let lanes = if side == Side::A {
             [statement.own, statement.owed]
         } else {
@@ -766,6 +769,8 @@ impl Replay {
         self.agreements.insert(
             side,
             Agreement {
+                record,
+                height,
                 contest,
                 lanes,
                 validity,
@@ -836,7 +841,7 @@ impl Replay {
         };
         let th = self.terms().hash();
         match msg {
-            Message::Respond(_) => {
+            Message::Raise(_) => {
                 let payer = if answer.payer_is_other {
                     side.other()
                 } else {
@@ -858,8 +863,8 @@ impl Replay {
                             auth: PartyAuth::signer(Sig::default()),
                         }
                     });
-                let body = respond_digest(NETWORK, self.edge, th, start_id, side, &cert.cert);
-                ChannelAction::Respond {
+                let body = raise_digest(NETWORK, self.edge, th, start_id, side, &cert.cert);
+                ChannelAction::Raise {
                     start_id,
                     side,
                     cert,
@@ -895,7 +900,7 @@ impl Replay {
     ) -> Result<Tx, String> {
         let record = self.record()?;
         let terms = self.terms();
-        let (proof, lanes, auth) = match msg {
+        let (proof, lanes, auth, payout_record, payout_height) = match msg {
             Message::Agreed => {
                 let [a, b] = Side::ALL.map(|s| &self.agreements[&s]);
                 let auth = [a.auth.clone(), b.auth.clone()];
@@ -911,6 +916,8 @@ impl Replay {
                     },
                     stated.lanes,
                     Some(authority),
+                    stated.record,
+                    stated.height,
                 )
             }
             Message::Contested(commitment) => {
@@ -922,6 +929,8 @@ impl Replay {
                     Proof::Contested { terms, contest },
                     record.as_ref().map_or([0, 0], |r| r.lanes),
                     None,
+                    record,
+                    pre.height,
                 )
             }
             _ => unreachable!("close variant"),
@@ -935,8 +944,8 @@ impl Replay {
             settle(
                 &self.terms,
                 values,
-                record.as_ref(),
-                kernel_height(pre.height),
+                payout_record.as_ref(),
+                kernel_height(payout_height),
                 lanes,
                 auth,
             )
@@ -1001,7 +1010,7 @@ impl Replay {
             }
             Message::SubmitStart => self.starts[&side].clone(),
             Message::Expire => ChannelAction::Expire,
-            Message::Concede(a) | Message::Respond(a) | Message::Exit(a) => {
+            Message::Concede(a) | Message::Raise(a) | Message::Exit(a) => {
                 self.answer(side, *a, &event.msg)
             }
             Message::Violate {

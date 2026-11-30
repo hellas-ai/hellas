@@ -1,9 +1,9 @@
 //! Signed statements, registry state and settlement for bilateral paid edges.
 use crate::{
-    Authority, BlockHeight, ChannelTerms, CloseKind, Decode, DecodeError, EdgeId, EdgeValues,
-    Encode, InvalidProofReason, List, MAX_EDGE_OUTPUTS, NetworkId, PartyAuth, PayloadHash, Payout,
-    RecordFault, RegistryChunk, RegistryChunkId, RegistryNamespace, RegistryRecordTag, Side,
-    TermsHash, Validity, Writer,
+    Authority, BlockHeight, ChannelTerms, ChannelTiming, CloseKind, Decode, DecodeError, EdgeId,
+    EdgeValues, Encode, InvalidProofReason, List, MAX_EDGE_OUTPUTS, NetworkId, PartyAuth,
+    PayloadHash, Payout, RecordFault, RegistryChunk, RegistryChunkId, RegistryNamespace,
+    RegistryRecordTag, Side, TermsHash, Validity, Writer,
     canonical::channel_digest as digest,
     canonical::{decode_envelope, decode_field, encode_envelope, tag},
     channel::fields,
@@ -165,9 +165,9 @@ pub fn start_digest(
         validity.encode_to(h);
     })
 }
-/// Hash of a response carrying the counterparty's certificate.
+/// Hash of a signed raise of the opposite payer's recorded lane.
 #[must_use]
-pub fn respond_digest(
+pub fn raise_digest(
     network: NetworkId,
     edge: EdgeId,
     th: TermsHash,
@@ -175,7 +175,7 @@ pub fn respond_digest(
     side: Side,
     cert: &LaneCert,
 ) -> PayloadHash {
-    digest(b"hellas.channel.respond.v1", network, edge, th, |h| {
+    digest(b"hellas.channel.raise.v1", network, edge, th, |h| {
         id.encode_to(h);
         side.encode_to(h);
         cert.digest(network).encode_to(h);
@@ -300,12 +300,25 @@ impl ChannelRecord {
             exit: [false; 2],
         }
     }
+    /// Whether a strictly higher incoming certificate can still be included.
+    #[must_use]
+    pub const fn can_raise(&self, now: BlockHeight, response: u64) -> bool {
+        now.get().saturating_sub(self.start_height) < response
+    }
+
+    /// Whether both the certificate and evidence windows have elapsed.
+    #[must_use]
+    pub const fn can_settle(&self, now: BlockHeight, timing: ChannelTiming) -> bool {
+        let elapsed = now.get().saturating_sub(self.start_height);
+        elapsed >= timing.response && elapsed >= timing.evidence
+    }
+
     /// Turn under the height committed when the record was created.
     #[must_use]
     pub const fn turn(&self, side: Side, now: BlockHeight, response: u64) -> TurnStatus {
         if *side.get(&self.spoke) {
             TurnStatus::Spoke
-        } else if now.get().saturating_sub(self.start_height) < response {
+        } else if self.can_raise(now, response) {
             TurnStatus::Open
         } else {
             TurnStatus::Defaulted

@@ -26,8 +26,8 @@ pub enum ChannelAction, envelope = None::<u8>; {
     },
     /// Start without a statement at or after the horizon.
     1 => Expire,
-    /// Raise the opposite lane and discharge this side's turn.
-    2 => Respond {
+    /// Raise the opposite payer's lane, discharging an outstanding turn.
+    2 => Raise {
         /// Record identity.
         start_id: StartId,
         /// Side making the statement.
@@ -98,8 +98,9 @@ const fn sum_costs(mut costs: &[Cost]) -> Cost {
     total
 }
 
-// One start, two answers, two first violations and two exits, each at maximum cost.
-pub(super) const PREPAID_MOVES: Cost = sum_costs(&[
+// Fixed opening tariff for one start, two answers, two violations and two exits.
+// Further raises consume the same block cost as the first.
+pub(super) const OPEN_MOVE_TARIFF: Cost = sum_costs(&[
     CERTIFIED_MOVE,
     CERTIFIED_MOVE,
     CERTIFIED_MOVE,
@@ -113,7 +114,7 @@ impl Move {
     #[must_use]
     pub const fn cost(&self) -> Cost {
         match &self.action {
-            ChannelAction::Start { owed: Some(_), .. } | ChannelAction::Respond { .. } => {
+            ChannelAction::Start { owed: Some(_), .. } | ChannelAction::Raise { .. } => {
                 CERTIFIED_MOVE
             }
             ChannelAction::Start { .. }

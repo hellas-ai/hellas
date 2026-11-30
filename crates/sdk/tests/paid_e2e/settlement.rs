@@ -1108,7 +1108,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             let pending = *snapshot.record().unwrap();
             let (cert, sig) = certificate;
             let provider = provider_settlement();
-            let digest = hellas_kernel::respond_digest(
+            let digest = hellas_kernel::raise_digest(
                 channel.network(),
                 channel.payment_edge(),
                 channel.payment_terms_hash(),
@@ -1125,7 +1125,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             let tx = hellas_kernel::Tx::move_action(hellas_kernel::Move {
                 edge: channel.payment_edge(),
                 terms: hellas_kernel::Terms::channel(*channel.payment_terms()),
-                action: hellas_kernel::ChannelAction::Respond {
+                action: hellas_kernel::ChannelAction::Raise {
                     start_id: pending.start_id,
                     side: hellas_kernel::Side::B,
                     cert: hellas_kernel::SignedLane {

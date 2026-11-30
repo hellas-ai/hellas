@@ -1,16 +1,19 @@
 //! Signed bilateral channel fixture shared by chain admission, codec and database tests.
-use super::{SettlementKey, TEST_NETWORK, Transaction, genesis_object_id};
+#[cfg(feature = "full-node")]
+use super::{SettlementKey, Transaction};
+use super::{TEST_NETWORK, genesis_object_id};
 use hellas_kernel::{
-    Authority, BlockHeight, ChannelAction, ChannelTerms, ChannelTiming, CoinId, EdgeId, Funding,
-    LaneCert, List, Move, Parties, PartyAuth, PartyKeys, Penalty, PenaltyRoute, Secp256k1Signer,
-    Side, SideTerms, SignedLane, StartId, Terms, Tx, Validity, consent_digest, respond_digest,
-    start_digest,
+    BlockHeight, ChannelAction, ChannelTerms, ChannelTiming, CoinId, EdgeId, Funding, LaneCert,
+    List, Move, Parties, PartyAuth, PartyKeys, Penalty, PenaltyRoute, Secp256k1Signer, Side,
+    SideTerms, SignedLane, StartId, Terms, Tx, Validity, raise_digest, start_digest,
 };
 
 pub(crate) struct TestChannel {
     pub edge: EdgeId,
     pub terms: Terms,
-    pub funding: Funding,
+    #[cfg(feature = "full-node")]
+    funding: Funding,
+    #[cfg(feature = "full-node")]
     pub allocations: [(SettlementKey, u64); 2],
     signers: [Secp256k1Signer; 2],
 }
@@ -62,7 +65,9 @@ impl TestChannel {
         Self {
             edge,
             terms,
+            #[cfg(feature = "full-node")]
             funding,
+            #[cfg(feature = "full-node")]
             allocations: signers
                 .each_ref()
                 .map(|s| (SettlementKey::from(s.party_key()), 102)),
@@ -70,7 +75,9 @@ impl TestChannel {
         }
     }
 
+    #[cfg(feature = "full-node")]
     pub fn open(&self) -> Transaction {
+        use hellas_kernel::{Authority, consent_digest};
         let body = Tx::open_hash(TEST_NETWORK, &self.funding, &self.terms);
         let [a, b] = Side::ALL.map(|side| {
             PartyAuth::owner(self.signers[side.index()].sign(consent_digest(
@@ -125,6 +132,17 @@ impl TestChannel {
         })
     }
 
+    #[cfg(feature = "validator")]
+    pub fn concede(&self, id: StartId, side: Side) -> Move {
+        let body =
+            hellas_kernel::concede_digest(TEST_NETWORK, self.edge, self.terms.hash(), id, side);
+        self.movement(ChannelAction::Concede {
+            start_id: id,
+            side,
+            auth: PartyAuth::owner(self.signers[side.index()].sign(body)),
+        })
+    }
+
     pub fn response(&self, id: StartId, side: Side, amount: u64) -> Move {
         let payer = side.other();
         let cert = LaneCert {
@@ -134,8 +152,8 @@ impl TestChannel {
             cumulative: amount,
         };
         let auth = PartyAuth::owner(self.signers[payer.index()].sign(cert.digest(TEST_NETWORK)));
-        let body = respond_digest(TEST_NETWORK, self.edge, self.terms.hash(), id, side, &cert);
-        self.movement(ChannelAction::Respond {
+        let body = raise_digest(TEST_NETWORK, self.edge, self.terms.hash(), id, side, &cert);
+        self.movement(ChannelAction::Raise {
             start_id: id,
             side,
             cert: SignedLane { cert, auth },

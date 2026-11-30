@@ -49,7 +49,7 @@ fn response_cases(
 ) -> Box<ResponseCases> {
     use hellas_kernel::{ChannelAction, Move, Side, Sig};
     let mut bad_action = channel.response(start_id, Side::B, 62);
-    if let ChannelAction::Respond { auth, .. } = &mut bad_action.action {
+    if let ChannelAction::Raise { auth, .. } = &mut bad_action.action {
         *auth = PartyAuth::owner(Sig::from_bytes([0; 64]));
     }
     Box::new(ResponseCases {
@@ -353,6 +353,20 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
                 .is_empty()
         );
 
+        let hellas_kernel::ChannelAction::Raise { start_id, side, .. } =
+            &fixture.cases.valid.action
+        else {
+            panic!("expected a certified raise");
+        };
+        let concession = crate::domain::test_channel::TestChannel::new(0).concede(*start_id, *side);
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&concession))
+                .await
+                .unwrap(),
+            SubmitTxOutcome::Enqueued,
+        );
         assert_eq!(
             fixture
                 .client
@@ -374,8 +388,17 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
                 .client
                 .submit_tx(response_transaction(&fixture.cases.second))
                 .await
-                .expect("occupied contest admission"),
+                .expect("higher certificate replaces the resident"),
+            SubmitTxOutcome::Enqueued,
+        );
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&fixture.cases.valid))
+                .await
+                .unwrap(),
             SubmitTxOutcome::Full,
+            "a lower certificate cannot displace the higher pending floor",
         );
         let mempool = fixture.client.mempool().inner.lock().await;
         assert_eq!(mempool.channel_moves.len(), 1);
@@ -387,7 +410,7 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
                 .unwrap()
                 .transaction
                 .response(),
-            Some(&fixture.cases.valid),
+            Some(&fixture.cases.second),
         );
         drop(mempool);
         assert_eq!(
@@ -531,8 +554,7 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
             CHANNEL_MEMPOOL_CAPACITY + 1,
         )
         .await;
-        let hellas_kernel::ChannelAction::Respond { start_id, side, .. } =
-            fixture.cases.valid.action
+        let hellas_kernel::ChannelAction::Raise { start_id, side, .. } = fixture.cases.valid.action
         else {
             panic!("fixture answer")
         };

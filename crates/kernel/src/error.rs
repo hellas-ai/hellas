@@ -361,7 +361,7 @@ pub enum InvalidProofReason {
         /// How the stored value failed to be a record.
         fault: RecordFault,
     },
-    /// The turns or the evidence period have not matured.
+    /// The response or evidence window is still open.
     ContestImmature,
     /// The record facts differ from the signed commitment.
     ContestMismatch,

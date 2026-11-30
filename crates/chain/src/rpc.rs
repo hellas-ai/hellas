@@ -210,7 +210,7 @@ impl LocalLightClient {
         let admissible = response.validate(context, &verifier, &batch).is_ok();
         if let Some(ms) = validated.ms() {
             let start_id = match &response.action {
-                hellas_kernel::ChannelAction::Respond { start_id, .. }
+                hellas_kernel::ChannelAction::Raise { start_id, .. }
                 | hellas_kernel::ChannelAction::Concede { start_id, .. }
                 | hellas_kernel::ChannelAction::Exit { start_id, .. } => Some(start_id),
                 _ => None,
@@ -253,21 +253,19 @@ impl LocalLightClient {
                 .channel_move()
                 .is_some_and(|(response, _)| response.validate(context, &verifier, &batch).is_ok())
         });
-        if mempool
+        if let Some(resident) = mempool.channel_moves.get(&slot) {
+            if resident.digest == incoming.digest {
+                return Ok(SubmitTxOutcome::Duplicate);
+            }
+            if incoming.transaction.raised_floor() <= resident.transaction.raised_floor() {
+                return Ok(SubmitTxOutcome::Full);
+            }
+        } else if mempool
             .channel_moves
-            .get(&slot)
-            .is_some_and(|resident| resident.digest == incoming.digest)
-        {
-            return Ok(SubmitTxOutcome::Duplicate);
-        }
-
-        if mempool.channel_moves.contains_key(&slot)
-            || mempool
-                .channel_moves
-                .keys()
-                .filter(|key| key.is_answer() == slot.is_answer())
-                .count()
-                >= CHANNEL_MEMPOOL_CAPACITY
+            .keys()
+            .filter(|key| key.is_answer() == slot.is_answer())
+            .count()
+            >= CHANNEL_MEMPOOL_CAPACITY
         {
             return Ok(SubmitTxOutcome::Full);
         }

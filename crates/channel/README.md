@@ -163,8 +163,9 @@ App Attest tests cover connection/service binding and replay counters. They do
 not contact a paid upstream or enroll a real Apple device.
 
 Each request selects its funding kind and channel ID. A paid channel has one
-edge. A watcher can Respond once per turn with its highest durable incoming
-certificate or Concede. A default at the deadline leaves the lane floors intact
+edge. Raise discharges an open turn and sets the floor for the opposite
+payer's lane. A watcher can also concede its turn. Either side can keep
+raising its incoming floor until the response deadline. A default at the deadline leaves the lane floors intact
 and charges the missed-turn penalty from the responsible side's deposit.
 Either close pays the recorded lanes and faults. Agreed permits a jointly signed
 increase in the final lanes and waives unfiled evidence.

@@ -114,7 +114,7 @@ HELLAS_EDGE_FIXTURE_DIR="$PWD/edge-fixtures" cargo test -p hellas-chain \
 
 `basic/` and `work/` each contain independent `trust.json`, `genesis.json`, a
 `manifest.json` route/payload map and paired JSON/protobuf responses. The work
-fixtures execute Open, Start, Respond and Contested on
+fixtures execute Open, Start, Raise and Contested on
 real QMDB roots and verify all nested evidence with the shared verifier. The tests
 also cover pagination within a checkpoint, typed restart after publication, old in-flight
 readers, gap/parent/root refusal, nonempty publication recovery on both sides of

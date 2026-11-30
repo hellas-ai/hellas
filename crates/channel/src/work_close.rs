@@ -12,7 +12,7 @@ pub use agreed::{AgreedConsent, agreed_close, prepare_agreed};
 use hellas_kernel::{
     Authority, BlockHeight, ChannelAction, ChannelRecord as Contest, Edge, LaneCert, Move,
     PartyAuth, Proof, Secp256k1Signer, Side, Sig, SigVerifier, SignedLane, StartId, Terms,
-    TurnStatus, Tx, Validity, concede_digest, contest_digest, respond_digest, settle, start_digest,
+    TurnStatus, Tx, Validity, concede_digest, contest_digest, raise_digest, settle, start_digest,
 };
 /// Why the chain could not be read or would not take a transaction.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -243,8 +243,8 @@ pub(crate) async fn answer(
     let signed = |h| PartyAuth::new(authority, signer.sign(h).into());
     let a = match state.executable_certificate(incoming) {
         Some((cert, sig)) if cert.cumulative > r.lanes[incoming.index()] => {
-            let auth = signed(respond_digest(n, e, t, id, side, &cert));
-            ChannelAction::Respond {
+            let auth = signed(raise_digest(n, e, t, id, side, &cert));
+            ChannelAction::Raise {
                 start_id: id,
                 side,
                 cert: signed_lane((cert, sig)),

@@ -216,7 +216,7 @@ fn open_charges(
         TermsProfile::Basic => (actual, CloseKind::Mutual),
         TermsProfile::Channel(c) => {
             c.validate(height)?;
-            let prepaid = super::action::PREPAID_MOVES;
+            let prepaid = super::action::OPEN_MOVE_TARIFF;
             (
                 actual
                     .checked_add(prepaid)

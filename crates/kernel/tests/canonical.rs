@@ -1037,7 +1037,7 @@ fn channel_signing_vectors() {
     use hellas_kernel::{
         ChannelRecord, LaneCert, PayoutDestination, SignedWorkResult, StartId, StartKind, Validity,
         WorkResultOutcome, WorkViolation, WorkViolationKind, absent_lane_digest, agreed_digest,
-        channel_id, concede_digest, consent_digest, contest_digest, exit_digest, respond_digest,
+        channel_id, concede_digest, consent_digest, contest_digest, exit_digest, raise_digest,
         start_digest, violation_cause,
     };
     let c = vector_channel();
@@ -1141,8 +1141,8 @@ fn channel_signing_vectors() {
             "7e123ca0be6edcd39fe6f95063f3eb23bfedbcb23625471bc9701957fa08d377",
         ),
         (
-            respond_digest(NETWORK, edge, th, id, Side::A, &cert).to_bytes(),
-            "38f5e72e211aa706d337992f46a3da0cfb8de21269e4c742e743a0af690e7276",
+            raise_digest(NETWORK, edge, th, id, Side::A, &cert).to_bytes(),
+            "4d84e70be3ab9e6555c0994e58563687c87a8908de66b9b94c649331e8bf0492",
         ),
         (
             concede_digest(NETWORK, edge, th, id, Side::B).to_bytes(),

@@ -148,7 +148,7 @@ keys are created on first use and retained with the identity.
 
 The buyer's principal key funds channels; on the devnet, `hellas faucet` gives it
 coins. A new channel asks for one owner approval over its exact quoted amount: the
-buyer's cap and deposit, plus the open fee, prepaid moves, rent and close reserve when the buyer is the fee payer.
+buyer's cap and deposit, plus the fixed opening tariff, rent and close reserve when the buyer is the fee payer.
 At most four eligible owner coins fund one delegated output; change returns
 undelegated to the same owner. The wallet records the signed reshape before
 submission and shares reservations across jobs and gateways. Later jobs reuse
@@ -166,8 +166,8 @@ One paid edge holds the two caps, two deposits and the close reserve. Anyone can
 file signed evidence against a secured worker while the edge is live. The first
 proof marks that worker once and starts a contest when needed. It cannot change
 a lane or reset an existing deadline. Both parties may co-sign an immediate
-Agreed close, which waives unfiled evidence. A Contested close must wait for
-evidence maturity and for both turns to resolve or default. Both closes settle
+Agreed close, which waives unfiled evidence. A Contested close can settle only after both the
+response and evidence windows have elapsed, even if both sides have answered. Both closes settle
 every fault already proved by the record.
 
 `--provider` takes the address `hellas serve` prints: the content ID of the
@@ -269,8 +269,10 @@ generic HTTP route preserves those trailing bytes. Separate funded channels
 execute independently.
 
 Both endpoints read the edge and its contest record at the same verified
-finalized block. Each watches its own turn. Respond presents the highest
-durable incoming certificate, and Concede closes the turn without a raise.
+finalized block. A watcher can present a higher payer-signed certificate until
+the response deadline, including after it opened the contest, raised an earlier
+certificate or conceded. A first Raise or a Concede discharges an open turn.
+Contested settlement waits for the response and evidence windows to end.
 An unresolved turn defaults exactly at its block deadline and charges that
 side's missed-turn penalty. A halt leaves the deadline at the same height.
 Losing validator connectivity while blocks continue can cost the watcher its
