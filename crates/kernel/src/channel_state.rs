@@ -1,11 +1,13 @@
 //! Canonical bilateral contest record and its height-derived turn status.
 use crate::{
     Authority, BlockHeight, ChannelTerms, Decode, DecodeError, EdgeId, EdgeValues, Encode,
-    InvalidMoveReason as M, InvalidProofReason, List, MAX_EDGE_OUTPUTS, NetworkId, PartyAuth,
-    PayloadHash, Payout, Side, SigVerifier, StartId, TermsHash, Validity, Writer,
+    InvalidMoveReason as M, InvalidProofReason as K, InvalidProofReason, List, MAX_EDGE_OUTPUTS,
+    NetworkId, PartyAuth, PayloadHash, Payout, Side, SigVerifier, StartId, TermsHash, Validity,
+    Writer,
     canonical::channel_digest as digest,
     canonical::{decode_envelope, decode_field, encode_envelope, tag},
     channel::fields,
+    channel_job::WorkViolation,
     verify_party,
 };
 /// Move that created the contest.
@@ -407,6 +409,13 @@ pub enum ChannelAction, envelope = None::<u8>; {
         /// Witness from the moving side.
         auth: PartyAuth,
     },
+    /// Record a first covered violation against a worker.
+    5 => Violate {
+        /// Accused worker.
+        against: Side,
+        /// Authenticated evidence.
+        evidence: WorkViolation,
+    },
 }
 }
 
@@ -562,6 +571,9 @@ impl<V: SigVerifier + ?Sized> Contest<'_, V> {
                 *side.get_mut(&mut r.exit) = true;
                 Ok(r)
             }
+            ChannelAction::Violate { against, evidence } => {
+                self.violate(current, *against, evidence)
+            }
         }
     }
     fn start(
@@ -597,6 +609,59 @@ impl<V: SigVerifier + ?Sized> Contest<'_, V> {
         *opener.other().get_mut(&mut r.lanes) = debt;
         *opener.get_mut(&mut r.spoke) = true;
         *opener.get_mut(&mut r.exit) = auth.is_owner();
+        Ok(r)
+    }
+    fn violate(
+        &self,
+        current: Option<ChannelRecord>,
+        against: Side,
+        evidence: &WorkViolation,
+    ) -> Result<ChannelRecord, M> {
+        let net = self.network;
+        let edge = self.input;
+        let th = self.th;
+        let t = *against.get(&self.terms.side);
+        if current.is_some_and(|r| *against.get(&r.slashed)) {
+            return Err(M::AlreadySlashed);
+        }
+        let job = &evidence.authorization;
+        let anchor = job.anchor.height;
+        let start = current.map_or_else(|| self.now.get(), |r| r.start_height);
+        if t.penalty.violation == 0
+            || job.worker != against
+            || job.price == 0
+            || job.price > t.job_price_max
+            || anchor > self.now
+            || anchor.get() >= start
+            || self
+                .terms
+                .timing
+                .deadlines(anchor, self.terms.horizon)
+                .is_none()
+        {
+            return Err(M::UncoveredJob);
+        }
+        evidence
+            .verify(
+                self.verifier,
+                net,
+                crate::channel_id(net, edge, self.th),
+                self.terms.parties,
+            )
+            .map_err(|e| {
+                if e == K::BadSignature {
+                    M::BadSignature
+                } else {
+                    M::InvalidViolation
+                }
+            })?;
+        let mut r = if let Some(r) = current {
+            r
+        } else {
+            let cause = violation_cause(net, edge, th, against, evidence);
+            self.new_record(StartKind::Evidence, cause)?
+        };
+        *against.get_mut(&mut r.slashed) = true;
         Ok(r)
     }
     fn open_turn(
@@ -657,6 +722,9 @@ pub fn settle(
         }
         let mut left = t.deposit;
         if let Some(r) = record {
+            if *side.get(&r.slashed) {
+                left = left.saturating_sub(t.penalty.violation);
+            }
             if r.kind == StartKind::By(side) && floor > r.claim {
                 left = left.saturating_sub(t.penalty.understate);
             }
@@ -782,3 +850,27 @@ mod tests {
         assert_eq!(after.spoke, [true, false]);
     }
 }
+/// Hash of the evidence that created a contest record.
+#[must_use]
+pub fn violation_cause(
+    network: NetworkId,
+    edge: EdgeId,
+    th: TermsHash,
+    against: Side,
+    evidence: &WorkViolation,
+) -> PayloadHash {
+    digest(VIOLATION_DOMAIN, network, edge, th, |h| {
+        against.encode_to(h);
+        evidence.encode_to(h);
+    })
+}
+const VIOLATION_DOMAIN: &[u8] = b"hellas.channel.violate.v1";
+const _: () = assert!(
+    VIOLATION_DOMAIN.len()
+        + NetworkId::MAX_ENCODED_SIZE
+        + EdgeId::MAX_ENCODED_SIZE
+        + TermsHash::MAX_ENCODED_SIZE
+        + Side::MAX_ENCODED_SIZE
+        + WorkViolation::MAX_ENCODED_SIZE
+        < hellas_xet::MIN_CHUNK_SIZE
+);

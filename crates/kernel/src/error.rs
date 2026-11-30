@@ -342,6 +342,13 @@ pub enum PendingCloseFault {
 /// Specific reason an [`ApplyError::InvalidMove`] was raised.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidMoveReason {
+    /// The worker already has a recorded violation.
+    AlreadySlashed,
+    /// The worker, anchor, deadlines or price fall outside coverage.
+    UncoveredJob,
+    /// The signed evidence does not establish a violation.
+    InvalidViolation,
+
     /// A first record already exists.
     RecordExists,
     /// The channel horizon has not been reached.
@@ -439,6 +446,8 @@ pub enum InvalidCloseReason {
 /// structural checks.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidProofReason {
+    /// The signed authorization and results do not establish a violation.
+    InvalidViolation,
     /// A proposed lane lies below the recorded floor or above its cap.
     LaneOutOfRange,
 

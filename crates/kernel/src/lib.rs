@@ -191,7 +191,10 @@
 mod block;
 mod canonical;
 mod channel;
+pub mod channel_job;
 pub mod channel_state;
+mod work_timing;
+pub use work_timing::WorkJobDeadlines;
 mod deposit_scope;
 pub use channel::*;
 pub use channel_state::{ChannelRecord, LaneCert, SignedLane, StartKind, TurnStatus};

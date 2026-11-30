@@ -87,6 +87,8 @@ pub(crate) const ENVELOPE_SIZE: usize = 2;
 const FORMAT_VERSION: u8 = 1;
 
 pub(crate) mod tag {
+    pub(crate) const WORK_AUTHORIZATION: u8 = 33;
+    pub(crate) const WORK_RESULT: u8 = 34;
     pub(crate) const CHANNEL_RECORD: u8 = 35;
     pub(crate) const BLOCK_HEIGHT: u8 = 1;
     pub(crate) const FEES: u8 = 2;
