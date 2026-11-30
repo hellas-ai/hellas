@@ -142,8 +142,9 @@ let
     clippy = mkCargo "check-clippy" "cargo clippy ${clippyArgs}" (cargoEnv rustToolchain);
     # The default CLI includes client, gateway and daemon. Check the optional
     # execution, indexing, consensus and telemetry integrations separately.
-    clippy-features = mkCargo "check-clippy-features" (builtins.concatStringsSep " && " (
-      map (selection: "cargo clippy ${selection} --all-targets -- -D warnings") (
+    clippy-features = mkCargo "check-clippy-features" (lib.concatMapStringsSep "\n"
+      (selection: "cargo clippy ${selection} --all-targets -- -D warnings")
+      (
         [
           s.cli-only-integration
           s.cli-only-indexer
@@ -151,7 +152,7 @@ let
         ]
         ++ lib.optionals isValidatorHost [ s.cli-only-validator ]
       )
-    )) (cargoEnv rustToolchain);
+    ) (cargoEnv rustToolchain);
     # Compile consumers without validator feature unification masking missing
     # module gates or imports used only by the indexer API.
     chain-features = mkCargo "check-chain-features" ''
@@ -244,19 +245,22 @@ let
     # RPC owns the generated Work/WorkSetup interfaces and their wire-id pins;
     # Channel and authority own the canonical records and durable orchestration.
     # Test each complete package so service/method identity pins stay covered.
-    rpc-work =
-      mkCargo "check-rpc-work"
-        "cargo check ${s.rpc} && cargo test ${s.rpc-work} && cargo test ${s.channel-authority} && cargo clippy ${s.rpc-work} --all-targets -- -D warnings && cargo clippy ${s.channel-authority} --all-targets -- -D warnings"
-        (cargoEnv rustToolchain);
+    rpc-work = mkCargo "check-rpc-work" ''
+      cargo check ${s.rpc}
+      cargo test ${s.rpc-work}
+      cargo test ${s.channel-authority}
+      cargo clippy ${s.rpc-work} --all-targets -- -D warnings
+      cargo clippy ${s.channel-authority} --all-targets -- -D warnings
+    '' (cargoEnv rustToolchain);
     # The client's paid-work half and the oracle inside it. `work` is off
     # by default on `hellas-client`, so `check-clippy` compiles none of
     # it: not the orchestrator, not its end-to-end test, and not the
     # oracle's own suite — the one that says what a failed independent
     # check does. All three run only here.
-    client-work =
-      mkCargo "check-client-work"
-        "cargo test ${s.client-work} && cargo clippy ${s.client-work} --all-targets -- -D warnings"
-        (cargoEnv rustToolchain);
+    client-work = mkCargo "check-client-work" ''
+      cargo test ${s.client-work}
+      cargo clippy ${s.client-work} --all-targets -- -D warnings
+    '' (cargoEnv rustToolchain);
     # HTTP boundaries and the bounded file primitives shared by hosts.
     http-fetch = mkCargo "check-http-fetch" "cargo test ${s.http}" (cargoEnv rustToolchain);
     # Native host composition has one implementation for both funding modes.
@@ -270,10 +274,10 @@ let
     # until this line existed the light-client service and method ids
     # were pinned by a test no gate ran. A rotated chain id would have
     # reached deployed nodes with every check green.
-    rpc-chain =
-      mkCargo "check-rpc-chain"
-        "cargo test ${s.rpc-chain} && cargo clippy ${s.rpc-chain} --all-targets -- -D warnings"
-        (cargoEnv rustToolchain);
+    rpc-chain = mkCargo "check-rpc-chain" ''
+      cargo test ${s.rpc-chain}
+      cargo clippy ${s.rpc-chain} --all-targets -- -D warnings
+    '' (cargoEnv rustToolchain);
     validator = mkCargo "check-validator" "cargo test ${s.chain-validator-integration}" (
       cargoEnv rustToolchain
     );
@@ -287,10 +291,10 @@ let
       mkCargo "check-chain-validator-lint"
         "cargo clippy ${s.chain-validator} --all-targets -- -D warnings"
         (cargoEnv rustToolchain);
-    chain-indexer-lint =
-      mkCargo "check-chain-indexer-lint"
-        "cargo clippy ${s.chain-indexer} --all-targets -- -D warnings && cargo clippy ${s.chain-indexer-api} --all-targets -- -D warnings"
-        (cargoEnv rustToolchain);
+    chain-indexer-lint = mkCargo "check-chain-indexer-lint" ''
+      cargo clippy ${s.chain-indexer} --all-targets -- -D warnings
+      cargo clippy ${s.chain-indexer-api} --all-targets -- -D warnings
+    '' (cargoEnv rustToolchain);
     # The finalized-block codec without a database or a mempool: the
     # feature an endpoint enables to read the block its channel opened
     # in. Every other gate reaches this code through `indexer`, which
