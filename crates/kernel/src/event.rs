@@ -420,10 +420,9 @@ impl Effect {
 mod tests {
     use super::*;
     use crate::{
-        BlockHeight, Fees, Key, MAX_REGISTRY_MUTATIONS, Parties, PartyKeys, TermsHash,
+        BlockHeight, Fees, Key, Parties, PartyKeys, TermsHash,
         registry::{
-            RegistryChunk, RegistryChunkId, RegistryDiffError, RegistryMutation, RegistryNamespace,
-            RegistryRecordTag,
+            RegistryChunk, RegistryChunkId, RegistryMutation, RegistryNamespace, RegistryRecordTag,
         },
     };
 
@@ -560,9 +559,7 @@ mod tests {
     /// end up with different stored state.
     #[test]
     fn outcome_reports_the_registry_slots_the_fold_writes() {
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(chunk_id(1), chunk(0xa1)))
-            .expect("first slot");
+        let diff = RegistryDiff::from(Some(RegistryMutation::write(chunk_id(1), chunk(0xa1))));
         let change = open_change().with_registry(&diff);
         let outcome = change.outcome();
 
@@ -576,28 +573,5 @@ mod tests {
         let private = Change::Private { registry: diff }.outcome();
         assert_eq!(private.public_event(), None);
         assert_eq!(private.registry(), outcome.registry());
-    }
-
-    /// One slot, one write per operation: the host replays the diff in
-    /// order, so a second write to the same slot would make the stored
-    /// result depend on replay order rather than on the operation.
-    #[test]
-    fn a_diff_refuses_a_second_write_to_one_slot() {
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(chunk_id(1), chunk(0xa1)))
-            .expect("first slot");
-
-        assert_eq!(
-            diff.push(RegistryMutation::delete(chunk_id(1))),
-            Err(RegistryDiffError::Duplicate { id: chunk_id(1) }),
-            "a delete of an already-written slot is still a second write",
-        );
-
-        assert_eq!(diff.len(), MAX_REGISTRY_MUTATIONS);
-        assert_eq!(
-            diff.push(RegistryMutation::write(chunk_id(0xff), chunk(0xff))),
-            Err(RegistryDiffError::Full),
-        );
-        assert_eq!(diff.len(), MAX_REGISTRY_MUTATIONS);
     }
 }

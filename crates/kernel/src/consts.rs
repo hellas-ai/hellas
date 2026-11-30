@@ -85,9 +85,6 @@ pub const REGISTRY_CHUNK_DATA_CAPACITY: usize = 120;
 /// representable limit rather than a policy choice.
 pub const MAX_REGISTRY_CHUNKS: usize = u8::MAX as usize;
 
-/// A paid-channel transition writes at most one registry slot per operation.
-pub const MAX_REGISTRY_MUTATIONS: usize = 1;
-
 // ── Domain separators (Xet binding prefixes) ─────────────────────────
 //
 // Every kernel hash is the Xet file hash of `domain ‖ canonical_bytes`

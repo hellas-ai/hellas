@@ -896,8 +896,7 @@ fn registry_writes_and_deletes_replay_into_the_block_batch() {
             hellas_kernel::RegistryMutation::write(created, chunk),
             hellas_kernel::RegistryMutation::delete(removed),
         ] {
-            let mut diff = hellas_kernel::RegistryDiff::empty();
-            diff.push(mutation).expect("one slot per transaction");
+            let diff = hellas_kernel::RegistryDiff::from(Some(mutation));
             let error;
             (batches, error) = replay_kernel_registry(batches, &working, &diff);
             assert_eq!(error, None);
@@ -947,10 +946,9 @@ fn registry_replay_refuses_a_working_set_that_disagrees_with_the_diff() {
         // A write the working set does not reflect.
         let mut absent = BlockWorkingSet::new();
         absent.insert_registry_chunk_slot(id, None);
-        let mut write = hellas_kernel::RegistryDiff::empty();
-        write
-            .push(hellas_kernel::RegistryMutation::write(id, chunk))
-            .expect("one slot");
+        let write = hellas_kernel::RegistryDiff::from(Some(
+            hellas_kernel::RegistryMutation::write(id, chunk),
+        ));
         let (batches, error) =
             replay_kernel_registry(database.new_batches().await, &absent, &write);
         assert_eq!(error, expected);
@@ -958,10 +956,8 @@ fn registry_replay_refuses_a_working_set_that_disagrees_with_the_diff() {
         // A delete the working set did not perform.
         let mut present = BlockWorkingSet::new();
         present.insert_registry_chunk_slot(id, Some(chunk));
-        let mut delete = hellas_kernel::RegistryDiff::empty();
-        delete
-            .push(hellas_kernel::RegistryMutation::delete(id))
-            .expect("one slot");
+        let delete =
+            hellas_kernel::RegistryDiff::from(Some(hellas_kernel::RegistryMutation::delete(id)));
         let (batches, error) = replay_kernel_registry(batches, &present, &delete);
         assert_eq!(error, expected);
 

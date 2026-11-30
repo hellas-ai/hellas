@@ -496,22 +496,6 @@ impl RegistryMutation {
     }
 }
 
-/// Reason a [`RegistryMutation`] could not join a [`RegistryDiff`].
-///
-/// Both variants are transition bugs rather than user input: the
-/// operation decides which slots it writes before it writes any of them.
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum RegistryDiffError {
-    /// The diff already holds [`crate::MAX_REGISTRY_MUTATIONS`] mutations.
-    Full,
-
-    /// Another mutation in the diff already writes this slot.
-    Duplicate {
-        /// Slot named twice.
-        id: RegistryChunkId,
-    },
-}
-
 /// The registry mutation, if any, produced by an operation.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct RegistryDiff(Option<RegistryMutation>);
@@ -527,27 +511,6 @@ impl RegistryDiff {
     #[must_use]
     pub const fn empty() -> Self {
         Self(None)
-    }
-
-    /// Appends `mutation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryDiffError::Full`] once the diff holds
-    /// [`crate::MAX_REGISTRY_MUTATIONS`] mutations, or
-    /// [`RegistryDiffError::Duplicate`] if another mutation already
-    /// writes the same slot.
-    pub fn push(&mut self, mutation: RegistryMutation) -> KernelResult<(), RegistryDiffError> {
-        match self.0 {
-            Some(previous) if previous.id == mutation.id => {
-                Err(RegistryDiffError::Duplicate { id: mutation.id })
-            }
-            Some(_) => Err(RegistryDiffError::Full),
-            None => {
-                self.0 = Some(mutation);
-                Ok(())
-            }
-        }
     }
 
     /// Returns the number of mutations.
@@ -720,19 +683,13 @@ mod tests {
     fn folding_writes_creates_then_replaces_the_slot_contents() {
         let mut batch = RegistryOnlyBatch::new(ids());
 
-        let mut create = RegistryDiff::empty();
-        create
-            .push(RegistryMutation::write(slot_id(0), chunk(0x11)))
-            .expect("one mutation");
+        let create = RegistryDiff::from(Some(RegistryMutation::write(slot_id(0), chunk(0x11))));
         create.fold(&mut batch).expect("create folds");
         assert_eq!(batch.registry_chunk(slot_id(0)), Some(chunk(0x11)));
 
         // A record that advances rewrites its own slot; the occupied
         // slot must not read back as `InsertError::Exists`.
-        let mut replace = RegistryDiff::empty();
-        replace
-            .push(RegistryMutation::write(slot_id(0), chunk(0x22)))
-            .expect("one mutation");
+        let replace = RegistryDiff::from(Some(RegistryMutation::write(slot_id(0), chunk(0x22))));
         replace.fold(&mut batch).expect("replace folds");
         assert_eq!(batch.registry_chunk(slot_id(0)), Some(chunk(0x22)));
     }
@@ -740,15 +697,10 @@ mod tests {
     #[test]
     fn folding_a_delete_empties_the_slot() {
         let mut batch = RegistryOnlyBatch::new(ids());
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(slot_id(1), chunk(0x33)))
-            .expect("write");
+        let diff = RegistryDiff::from(Some(RegistryMutation::write(slot_id(1), chunk(0x33))));
         diff.fold(&mut batch).expect("write folds");
 
-        let mut delete = RegistryDiff::empty();
-        delete
-            .push(RegistryMutation::delete(slot_id(1)))
-            .expect("delete");
+        let delete = RegistryDiff::from(Some(RegistryMutation::delete(slot_id(1))));
         delete.fold(&mut batch).expect("delete folds");
 
         assert_eq!(batch.registry_chunk(slot_id(1)), None);
@@ -760,9 +712,7 @@ mod tests {
     #[test]
     fn folding_a_delete_of_an_absent_slot_is_a_store_contract_violation() {
         let mut batch = RegistryOnlyBatch::new(ids());
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::delete(slot_id(2)))
-            .expect("delete");
+        let diff = RegistryDiff::from(Some(RegistryMutation::delete(slot_id(2))));
 
         assert_eq!(
             diff.fold(&mut batch),
@@ -777,9 +727,7 @@ mod tests {
     fn folding_a_write_to_an_undeclared_slot_is_rejected() {
         let mut batch = RegistryOnlyBatch::new(ids());
         let undeclared = slot_id(9);
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(undeclared, chunk(0x44)))
-            .expect("write");
+        let diff = RegistryDiff::from(Some(RegistryMutation::write(undeclared, chunk(0x44))));
 
         assert_eq!(
             diff.fold(&mut batch),

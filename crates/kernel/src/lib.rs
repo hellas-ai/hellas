@@ -39,8 +39,8 @@ pub use block::Block;
 pub use canonical::{BufferWriter, Cursor, Decode, DecodeError, Encode, Writer};
 pub use consts::{
     MAX_EDGE_INPUTS, MAX_EDGE_LIFETIME_BLOCKS, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-    MAX_REGISTRY_CHUNKS, MAX_REGISTRY_MUTATIONS, MAX_START_VALIDITY_BLOCKS,
-    MAX_WEBAUTHN_DATA_LENGTH, REGISTRY_CHUNK_DATA_CAPACITY,
+    MAX_REGISTRY_CHUNKS, MAX_START_VALIDITY_BLOCKS, MAX_WEBAUTHN_DATA_LENGTH,
+    REGISTRY_CHUNK_DATA_CAPACITY,
 };
 pub use context::{BlockHash, BlockHeight, Context, Cost, Fees};
 pub use error::{
@@ -55,8 +55,8 @@ pub use network::{MAX_NETWORK_ID_LENGTH, NetworkId};
 pub use object::{Coin, Edge, EdgeValues, Genesis, Parties, PartyKeys};
 pub use primitive::{CoinId, EdgeId, Key, PayloadHash, ProtocolCode, Sig, TermsHash};
 pub use registry::{
-    MAX_REGISTRY_VALUE_LEN, RegistryChunk, RegistryChunkId, RegistryDiff, RegistryDiffError,
-    RegistryMutation, RegistryNamespace, RegistryRecordTag,
+    MAX_REGISTRY_VALUE_LEN, RegistryChunk, RegistryChunkId, RegistryDiff, RegistryMutation,
+    RegistryNamespace, RegistryRecordTag,
 };
 #[cfg(feature = "secp256k1")]
 pub use secp256k1::{Secp256k1Signer, Secp256k1SignerError, Secp256k1Verifier};
