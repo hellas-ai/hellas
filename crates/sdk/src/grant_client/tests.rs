@@ -747,7 +747,7 @@ async fn stalled_transport_setup_keeps_its_control_timeout() {
         .expect("control deadline must end stalled setup")
         .unwrap();
     tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout);
+    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
     assert!(!journal.exists());
     drop(inbound);
     client.close().await;
@@ -767,7 +767,7 @@ async fn stalled_local_transport_setup_keeps_its_control_timeout() {
     .await
     .expect("control deadline must end stalled local authentication");
     tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout);
+    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
     drop(held);
 }
 

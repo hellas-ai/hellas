@@ -1169,9 +1169,9 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
-    let mut first = Fixture::builder()
+    let first = Fixture::builder()
         .with_budget(40)
         .hold_completion()
         .build()
@@ -1182,13 +1182,34 @@ async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
         .hold_completion()
         .build()
         .await;
-    let address = first
-        .remote
-        .endpoint
-        .bound_sockets()
-        .into_iter()
-        .next()
-        .unwrap();
+    // The providers need real QUIC timers while the gateway uses a manual clock.
+    let network = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_grant_failover(first, second, network))
+    })
+    .await
+    .unwrap();
+}
+
+async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::runtime::Handle) {
+    use hellas_wire::ServiceMarker;
+
+    async fn http<T: Send + 'static>(
+        network: &tokio::runtime::Handle,
+        operation: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        let network = network.clone();
+        // Blocking work keeps the gateway clock fixed until the caller gets
+        // its response or the real-time hang guard expires.
+        tokio::task::spawn_blocking(move || network.block_on(within(operation)))
+            .await
+            .unwrap()
+    }
+
     let entry = |fixture: &Fixture| {
         let mut backend = fixture.gateway.backends["test"].as_ref().clone();
         if let BackendState::Grant(grant) = &mut backend.state {
@@ -1230,21 +1251,27 @@ async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
     )
     .await
     .unwrap();
-    first.remote.shutdown().await;
+    first.remote.endpoint.set_alpns(Vec::new());
     let client = reqwest::Client::new();
     let send = || {
-        client
+        let request = client
             .post(format!(
                 "http://{}{}",
                 server.address(),
                 first.template.paths[0]
             ))
             .bearer_auth(&bearer)
-            .json(&serde_json::json!({"messages":[],"stream":true}))
-            .send()
+            .json(&serde_json::json!({"messages":[],"stream":true}));
+        http(&network, request.send())
     };
-    let response = within(send()).await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    tokio::time::pause();
+    let response = send().await.unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "backend health {:?}",
+        work.backends()
+    );
     assert_eq!(first.host.backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(second.host.backend.calls.load(Ordering::SeqCst), 1);
     assert!(
@@ -1256,9 +1283,16 @@ async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
     );
     // No probe or delay recovers a Down backend: with the live backend full,
     // the next request tries it once and its successful open marks it Up.
-    first.remote = first.host.remote_at(address).await;
-    let returned = within(send()).await.unwrap();
-    assert_eq!(returned.status(), reqwest::StatusCode::OK);
+    first.remote.endpoint.set_alpns(vec![
+        hellas_rpc::services::work::Work::ALPN.as_bytes().to_vec(),
+    ]);
+    let returned = send().await.unwrap();
+    assert_eq!(
+        returned.status(),
+        reqwest::StatusCode::OK,
+        "rejoin backend health {:?}",
+        work.backends()
+    );
     assert_eq!(first.host.backend.calls.load(Ordering::SeqCst), 1);
     assert!(
         !work
@@ -1270,8 +1304,9 @@ async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
     );
     first.host.backend.finish.release();
     second.host.backend.finish.release();
-    within(response.bytes()).await.unwrap();
-    within(returned.bytes()).await.unwrap();
+    http(&network, response.bytes()).await.unwrap();
+    http(&network, returned.bytes()).await.unwrap();
+    tokio::time::resume();
     server.shutdown().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;

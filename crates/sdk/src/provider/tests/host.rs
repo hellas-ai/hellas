@@ -131,15 +131,12 @@ impl Host {
     }
     /// The real provider dispatch loop, with a deterministic backend and pinned proof.
     pub async fn remote(&self) -> RemoteHost {
-        self.remote_at("127.0.0.1:0".parse().unwrap()).await
-    }
-    pub async fn remote_at(&self, address: std::net::SocketAddr) -> RemoteHost {
         use hellas_rpc::services::work::Work;
         use hellas_wire::{ServiceMarker, iroh::IrohTransport};
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .secret_key(self.transport_key.clone())
             .alpns(vec![Work::ALPN.as_bytes().to_vec()])
-            .bind_addr(address)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
             .unwrap()
             .bind()
             .await
@@ -153,7 +150,10 @@ impl Host {
                 let router = router.clone();
                 let enrollment = enrollment.clone();
                 connections.spawn(async move {
-                    let transport = Arc::new(IrohTransport::new(incoming.await.unwrap()));
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    let transport = Arc::new(IrohTransport::new(connection));
                     if let Ok(server) = router
                         .accept_iroh(
                             &transport,

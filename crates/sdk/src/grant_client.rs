@@ -96,8 +96,11 @@ pub enum GrantClientError {
     Stream(#[from] hellas_rpc::StreamVerifyError),
     #[error(transparent)]
     Content(#[from] hellas_store::content::Error),
-    #[error("grant operation timed out; proposal recovery may be required")]
-    Timeout,
+    #[error("grant {operation} timed out after {duration:?}")]
+    Timeout {
+        operation: &'static str,
+        duration: Duration,
+    },
     /// No proposal was sent, or a fresh proposal was conclusively refused and
     /// that refusal is durable. Never produced by recovery or result delivery.
     #[error("grant admission deadline expired before acceptance")]
@@ -273,7 +276,7 @@ impl GrantSessionOptions {
         let SessionTransport::Remote(link) = session else {
             anyhow::bail!("model content requires a remote provider")
         };
-        let connection = tokio::time::timeout(self.control_timeout, link.work()).await??;
+        let connection = control_call("Work/Open", self.control_timeout, link.work()).await??;
         Ok(hellas_store::content::RemoteStore::new(
             connection,
             hellas_store::content::Reservations::ram(
@@ -310,10 +313,23 @@ enum SessionTransport {
     },
     Closed,
 }
+async fn control_call<T>(
+    operation: &'static str,
+    duration: Duration,
+    call: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::time::timeout(duration, call)
+        .await
+        .map_err(|_| GrantClientError::Timeout {
+            operation,
+            duration,
+        })
+}
+
 impl SessionTransport {
     /// The remote session lasts at least `need` unless a fresh one cannot.
     async fn connect(&self, timeout: Duration, need: Duration) -> Result<Link> {
-        tokio::time::timeout(timeout, async {
+        control_call("Work/Open", timeout, async {
             match self {
                 Self::Remote(link) => {
                     let (transport, expires) =
@@ -403,8 +419,7 @@ impl SessionTransport {
                 Self::Closed => Err(GrantClientError::Closed),
             }
         })
-        .await
-        .map_err(|_| GrantClientError::Timeout)?
+        .await?
     }
 }
 /// Resolve local input bytes and their closure before obtaining admission time.
@@ -769,9 +784,7 @@ impl GrantSession {
             route: Some(WorkRoute::grant(locator.channel(target.network).0)),
             locator: locator.encode().to_vec(),
         };
-        let response = tokio::time::timeout(timeout, link.standing(request))
-            .await
-            .map_err(|_| GrantClientError::Timeout)??;
+        let response = control_call("Work/GetStanding", timeout, link.standing(request)).await??;
         let observed_at = Instant::now();
         let bytes = match response.outcome {
             Some(get_standing_response::Outcome::Standing(bytes)) => bytes,
@@ -860,7 +873,8 @@ impl GrantSession {
                 .unwrap_or_default(),
         };
         let link = self.link().await?;
-        let response = tokio::time::timeout(
+        let response = control_call(
+            "Work/AcceptWork recovery",
             self.options.control_timeout,
             link.accept(
                 request,
@@ -869,8 +883,7 @@ impl GrantSession {
                 &self.options.signer,
             ),
         )
-        .await
-        .map_err(|_| GrantClientError::Timeout)??;
+        .await??;
         match self.apply_acceptance(id, response, probe, tracker).await {
             Ok(()) => Ok(Recovery::Accepted(id)),
             Err(error @ GrantClientError::Refused { .. }) => {
@@ -1228,7 +1241,8 @@ impl GrantSession {
             client_signature: signature.bytes().to_vec(),
             prepared_input: encode_reference(prepared.reference),
         };
-        let response = tokio::time::timeout(
+        let response = control_call(
+            "Work/AcceptWork proposal",
             self.options.control_timeout,
             link.accept(
                 request,
@@ -1237,8 +1251,7 @@ impl GrantSession {
                 &self.options.signer,
             ),
         )
-        .await
-        .map_err(|_| GrantClientError::Timeout)??;
+        .await??;
         if let Err(error) = self.apply_acceptance(id, response, false, tracker).await {
             // Only this first admission can authorize a replacement. Recovery
             // may concern accepted work whose ACK was lost; delivery certainly does.
@@ -1313,9 +1326,12 @@ impl GrantDelivery {
             .invocation_policy
             .admit(&input, &signer.public_key())?;
         let producer = PublicKey::Secp256k1(grant_producer(&target.provider)?.to_bytes());
-        let mut stream = tokio::time::timeout(control_timeout, link.stream(delivery))
-            .await
-            .map_err(|_| GrantClientError::Timeout)??;
+        let mut stream = control_call(
+            "Work/StreamResult open",
+            control_timeout,
+            link.stream(delivery),
+        )
+        .await??;
         if let Some(accepted) = &accepted {
             accepted(hellas_rpc::provenance::ExecutionProvenance {
                 commitment_id: *id.as_bytes(),
@@ -1330,6 +1346,7 @@ impl GrantDelivery {
         let mut seen = 0u64;
         let mut captured_bytes = 9u64;
         let mut captured_heap = 0u64;
+        let remaining = finish_by.saturating_duration_since(tokio::time::Instant::now());
         let (signed, events, output) = tokio::time::timeout_at(finish_by, async {
             // Compute may remain silent throughout compilation and execution.
             while let Some(event) = stream.next().await {
@@ -1399,9 +1416,8 @@ impl GrantDelivery {
                                     .map_err(GrantClientError::from)?,
                             ),
                         };
-                        if tokio::time::timeout(control_timeout, stream.next())
-                            .await
-                            .map_err(|_| GrantClientError::Timeout)?
+                        if control_call("Work/StreamResult trailer", control_timeout, stream.next())
+                            .await?
                             .transpose()?
                             .is_some()
                         {
@@ -1427,7 +1443,10 @@ impl GrantDelivery {
             Err(GrantProtocolError::MissingResult.into())
         })
         .await
-        .map_err(|_| GrantClientError::Timeout)??;
+        .map_err(|_| GrantClientError::Timeout {
+            operation: "Work/StreamResult terminal",
+            duration: remaining,
+        })??;
         Ok(GrantCollected {
             policy,
             input,
