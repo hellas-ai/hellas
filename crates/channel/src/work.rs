@@ -4,7 +4,7 @@
 //! # What crosses the wire
 //!
 //! Canonical private records and content references. `AcceptWorkRequest`
-//! carries canonical [`PaidJobAuthorizationV2`] bytes and a content reference
+//! carries canonical [`WorkAuthorization`] bytes and a content reference
 //! to the prepared input transferred by scoped Content.Upload. Signatures cover the
 //! canonical authorization and its exact input commitment.
 //!
@@ -75,7 +75,7 @@
 //!
 //! # Paying for it
 //!
-//! [`ClientEndpoint::pay`] is the fourth exchange, and it is where the
+//! [`PaidEndpoint::pay`] is the fourth exchange, and it is where the
 //! private evidence meets the one number consensus settles. There is no
 //! invoice call in front of it and no provider signature over a price:
 //! the provider has already co-signed the authorization that fixes the
@@ -108,10 +108,11 @@
 
 mod observation;
 use hellas_rpc::pb::work::Refusable;
-use hex::encode as hex;
 
 use observation::Observation;
-pub use observation::{MAX_CERTIFIED_AGE, POLL, SETUP_POLL, check_certified_age};
+pub use observation::{
+    OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, check_certified_age,
+};
 
 mod client_channel;
 pub use client_channel::{ClientChannel, ClientDriver, ClientObserver, ClientService};
@@ -134,31 +135,31 @@ use std::sync::{Arc, Mutex};
 use crate::endpoint_lock::{EndpointGuard, EndpointLock};
 
 use hellas_kernel::{
-    Decode as _, EarnedCertificate, Move, Party, PaymentCloseStart, PendingSlot, Secp256k1Signer,
-    Secp256k1Verifier, Sig, SigVerifier as _, StartId, Tx,
+    Decode as _, LaneCert, Move, Secp256k1Signer, Secp256k1Verifier, Side, Sig, SigVerifier as _,
+    StartId, Tx,
 };
 use hellas_wire::{StreamTransport, TransportContext, WireStatus};
 
 use prost::Message as _;
 
-use crate::model::setup::{ObservedChannel, ReadyChannel, WorkSetupError};
+use crate::model::setup::{ObservedChannel, ReadyChannel, StreamFrame, WorkSetupError};
 use crate::model::work::encode_kernel;
 use crate::model::work::{
-    JobDeadlines, PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError, PaymentBindingV1,
-    PrivateRecord as _, ResultOutcome, delivery_request_digest, encode_transcript, next_payment,
+    PaidWorkError, PaymentBindingV1, PrivateRecord, WorkAnchor, WorkAuthorization, WorkResult,
+    WorkResultOutcome, delivery_request_digest, encode_transcript, next_payment,
     payment_binding_digest, result_digest, signing_hash, work_id,
 };
 use crate::work_close::{
-    CatchUpError, CloseChannel, CloseError, CloseProgress, TxSink, adjudicated_close,
-    advance_close, close_response, close_start, observe, response_body_digest,
+    CatchUpError, CloseChannel, CloseError, CloseProgress, TxSink, advance_close, observe,
 };
+
 use crate::work_store::{
     Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, PaidCertificate,
-    Role, TerminalOutcome, WorkStoreError,
+    TerminalOutcome, WorkStoreError,
 };
 use hellas_auth::Digest;
 use hellas_rpc::OutputEventEnvelope;
-use hellas_rpc::observe::{LEVEL, TARGET, Timing};
+use hellas_rpc::observe::TARGET;
 use hellas_rpc::pb::work::{
     AcceptWorkRequest, AcceptWorkResponse, AdmitCertificateRequest, AdmitCertificateResponse,
     StreamResultRequest, WorkAccepted, WorkPaid, WorkRefusalCode, WorkRefused,
@@ -316,12 +317,10 @@ impl From<WorkSetupError> for Refusal {
     fn from(error: WorkSetupError) -> Self {
         let code = match error {
             WorkSetupError::CursorBehind { .. } => WorkRefusal::NotReady,
-            WorkSetupError::HorizonPassed { .. }
-            | WorkSetupError::TerminalUnreachable { .. }
-            | WorkSetupError::DeliveryUnreachable { .. } => WorkRefusal::Expired,
-            WorkSetupError::OracleGraceTooShort { .. } | WorkSetupError::Record(_) => {
-                WorkRefusal::Invalid
+            WorkSetupError::HorizonPassed { .. } | WorkSetupError::DeliveryUnreachable { .. } => {
+                WorkRefusal::Expired
             }
+            WorkSetupError::Record(_) => WorkRefusal::Invalid,
             _ => WorkRefusal::Invalid,
         };
         Self::new(code, error.to_string())
@@ -397,24 +396,12 @@ pub enum EndpointError {
     /// The journal is another channel's.
     #[error("the store's channel is not the one this readiness decided")]
     WrongChannel,
-    /// The journal was opened at other funding than the readiness read
-    /// found, so the two bound payments differently.
-    #[error("the store's settlement is not the one this readiness read")]
-    WrongSettlement,
-    /// The journal is the other role's.
-    #[error("the store is the {found} journal, and this is the {expected} endpoint")]
-    WrongRole {
-        /// Role this endpoint is.
-        expected: &'static str,
-        /// Role the journal was opened as.
-        found: &'static str,
-    },
     /// The signer does not hold the settlement key this endpoint signs
     /// with.
-    #[error("the signer is not the channel's {party} key")]
+    #[error("the signer is not the settlement key for side {party:?}")]
     WrongKey {
         /// Which party the endpoint signs as.
-        party: &'static str,
+        party: Side,
     },
     /// No readiness decision is held, so this channel admits no new
     /// work. Its close duties are unaffected: they are the reason the
@@ -429,13 +416,6 @@ pub enum EndpointError {
     CatchingUp,
 }
 
-const fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Client => "client",
-        Role::Provider => "provider",
-    }
-}
-
 /// Checks that a store, a readiness decision, and a signing key are
 /// three views of the same half of the same channel.
 ///
@@ -447,16 +427,12 @@ fn bind(
     ready: &ReadyChannel,
     store: &ChannelStore,
     signer: &Secp256k1Signer,
-    role: Role,
 ) -> Result<(), EndpointError> {
     let state = store.state();
     if state.channel() != ready.channel() {
         return Err(EndpointError::WrongChannel);
     }
-    if state.settlement() != ready.settlement() {
-        return Err(EndpointError::WrongSettlement);
-    }
-    bind_store(store, signer, role)
+    bind_store(store, signer)
 }
 
 /// Checks that a store and a signing key are two views of the same half
@@ -466,25 +442,12 @@ fn bind(
 /// A journal carries the channel and the role it was opened at, so these
 /// are answerable without one — which is what lets a close capability be
 /// built for a channel no readiness decision could be made for.
-fn bind_store(
-    store: &ChannelStore,
-    signer: &Secp256k1Signer,
-    role: Role,
-) -> Result<(), EndpointError> {
+fn bind_store(store: &ChannelStore, signer: &Secp256k1Signer) -> Result<(), EndpointError> {
     let state = store.state();
-    if state.role() != role {
-        return Err(EndpointError::WrongRole {
-            expected: role_name(role),
-            found: role_name(state.role()),
-        });
-    }
-    let party = match role {
-        Role::Client => state.channel().client_key(),
-        Role::Provider => state.channel().provider_key(),
-    };
+    let party = state.channel().signer(state.side());
     if signer.party_key() != party {
         return Err(EndpointError::WrongKey {
-            party: role_name(role),
+            party: state.side(),
         });
     }
     Ok(())
@@ -492,67 +455,31 @@ fn bind_store(
 
 // ── The provider ──────────────────────────────────────────────────────
 
-/// The provider half of the close, and nothing else.
-///
-/// Built from the journal and the key alone, because that is all a close
-/// reads. A close driver exists *because* a channel is contested, or its
-/// bond is gone, or its horizon has passed — and
-/// [`WorkChannelDescriptor::check_ready`](crate::model::setup::WorkChannelDescriptor::check_ready)
-/// refuses every one of those. A close capability that needed a
-/// [`ReadyChannel`] could therefore never be built for the channels it
-/// exists for.
-///
-/// The two facts every method here reads are the *store's*: the channel
-/// each signature is bound to, and what the funded edge settles. Both
-/// were fixed when the journal was opened, and `bind` is what asserts
-/// they are the same two a readiness decision carries — so nothing is
-/// bypassed by reading them here, and there is no second copy to
-/// disagree with. What a readiness decision adds beyond them — the
-/// execution policy, the height it was decided at, and the admission
-/// horizon — belongs to new work, and no close consults any of it.
-///
-/// Its public surface is the close core. Admission lives on
-/// [`ProviderEndpoint`], which cannot be built without a readiness
-/// decision, and on [`WorkService`], which refuses it until one arrives.
+/// Drives settlement for the journal's local side even after admission closes.
 #[derive(Debug)]
 pub struct CloseEndpoint {
     store: ChannelStore,
     signer: Secp256k1Signer,
 }
 
-/// The provider half of the acceptance exchange.
-///
-/// It owns one channel's journal and answers proposals on that channel
-/// alone. A proposal naming another channel is refused by
-/// [`crate::model::work::check_authorization`], never routed: routing many channels through
-/// one endpoint is a later concern, and pretending to do it here would
-/// mean an authorization whose `channel_id` selects its own validator.
-///
-/// It is a [`CloseEndpoint`] plus the readiness decision new work is
-/// admitted under. [`Self::new`] takes one, so an endpoint that answers
-/// proposals cannot exist without one; the close half underneath it
-/// never reads it.
+/// A local channel can accept work and purchase work against the same two-lane journal.
 #[derive(Debug)]
-pub struct ProviderEndpoint {
-    close: CloseEndpoint,
+pub struct PaidEndpoint {
+    store: ChannelStore,
+    signer: Secp256k1Signer,
     ready: Option<ReadyChannel>,
     observation: Option<Observation>,
     accepting: bool,
 }
 
 impl CloseEndpoint {
-    /// Builds the close half over one channel's journal and key.
-    ///
-    /// No readiness decision, and none is asked for. What is checked is
-    /// what a journal can answer on its own: that it is the provider's,
-    /// and that this key is the provider key its channel names.
+    /// Binds the journal to the local side's settlement key.
     ///
     /// # Errors
     ///
-    /// [`EndpointError`] when the store and the key are not both the
-    /// provider's view of the same channel.
+    /// Returns [`EndpointError`] if the key does not belong to this side.
     pub fn new(store: ChannelStore, signer: Secp256k1Signer) -> Result<Self, EndpointError> {
-        bind_store(&store, &signer, Role::Provider)?;
+        bind_store(&store, &signer)?;
         Ok(Self { store, signer })
     }
 
@@ -563,7 +490,7 @@ impl CloseEndpoint {
     }
 }
 
-impl ProviderEndpoint {
+impl PaidEndpoint {
     /// Builds the provider endpoint for one ready channel.
     ///
     /// # Errors
@@ -575,9 +502,10 @@ impl ProviderEndpoint {
         store: ChannelStore,
         signer: Secp256k1Signer,
     ) -> Result<Self, EndpointError> {
-        bind(&ready, &store, &signer, Role::Provider)?;
+        bind(&ready, &store, &signer)?;
         Ok(Self {
-            close: CloseEndpoint { store, signer },
+            store,
+            signer,
             ready: Some(ready),
             observation: None,
             accepting: true,
@@ -590,13 +518,20 @@ impl ProviderEndpoint {
     /// [`CloseEndpoint`] is the close capability, whole. This is what
     /// [`WorkService::close_only`] serves it behind, where one type has
     /// to carry both halves because one handler answers the wire.
-    const fn close_only(close: CloseEndpoint) -> Self {
+    fn close_only(close: CloseEndpoint) -> Self {
         Self {
-            close,
+            store: close.store,
+            signer: close.signer,
             ready: None,
             observation: None,
             accepting: true,
         }
+    }
+
+    fn stop_work(&mut self) {
+        let height = self.state().cursor().0;
+        self.ready = None;
+        self.observation.get_or_insert_default().reject(height);
     }
 
     fn admitting(&self) -> Result<&ReadyChannel, EndpointError> {
@@ -614,12 +549,7 @@ impl ProviderEndpoint {
     /// [`EndpointError`] when it is not this journal's own channel, at
     /// this journal's own settlement.
     fn admit_new_work(&mut self, ready: ReadyChannel) -> Result<(), EndpointError> {
-        bind(
-            &ready,
-            &self.close.store,
-            &self.close.signer,
-            Role::Provider,
-        )?;
+        bind(&ready, &self.store, &self.signer)?;
         self.ready = Some(ready);
         Ok(())
     }
@@ -627,13 +557,13 @@ impl ProviderEndpoint {
     /// Returns what this endpoint durably knows.
     #[must_use]
     pub const fn state(&self) -> &Channel {
-        self.close.state()
+        self.store.state()
     }
 
     fn authenticate_proposal(
         &self,
         request: &AcceptWorkRequest,
-    ) -> Result<(PaidJobAuthorizationV2, Sig, Digest), Refusal> {
+    ) -> Result<(WorkAuthorization, Sig, Digest), Refusal> {
         if !request
             .route
             .as_ref()
@@ -643,8 +573,10 @@ impl ProviderEndpoint {
                 "the route does not select this payment channel",
             ));
         }
-        let authorization = PaidJobAuthorizationV2::decode(&request.authorization)?;
-        if authorization.channel_id != self.state().channel().id() {
+        let authorization = <WorkAuthorization as PrivateRecord>::decode(&request.authorization)?;
+        if authorization.channel_id != self.state().channel().id()
+            || authorization.worker != self.state().side()
+        {
             return Err(Refusal::invalid("the authorization names another channel"));
         }
         let client_signature = signature(&request.client_signature)
@@ -653,8 +585,8 @@ impl ProviderEndpoint {
         let work_id = work_id(channel, &authorization);
         if !Secp256k1Verifier::new().verify_sig(
             client_signature,
-            channel.client_key(),
-            signing_hash(work_id),
+            channel.signer(authorization.worker.other()),
+            channel.job_consent(work_id, authorization.worker.other()),
         ) {
             return Err(Refusal::invalid(
                 "the client signature does not authorize this proposal",
@@ -665,7 +597,7 @@ impl ProviderEndpoint {
 
     fn prior_acceptance(
         &self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         work_id: Digest,
     ) -> Result<Option<Sig>, Refusal> {
         // A question already answered is answered again, with the same
@@ -683,10 +615,16 @@ impl ProviderEndpoint {
             ));
         }
         let (finalized_height, _) = self.state().cursor();
-        if finalized_height > authorization.acceptance_deadline {
+        let acceptance = self
+            .state()
+            .channel()
+            .deadlines(authorization)?
+            .acceptance
+            .get();
+        if finalized_height > acceptance {
             return Err(PaidWorkError::AcceptanceExpired {
                 height: finalized_height,
-                deadline: authorization.acceptance_deadline,
+                deadline: acceptance,
             }
             .into());
         }
@@ -698,11 +636,11 @@ impl ProviderEndpoint {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
         ready: Result<ReadyChannel, EndpointError>,
-        proposal: (PaidJobAuthorizationV2, Sig, Digest),
+        proposal: (WorkAuthorization, Sig, Digest),
     ) -> Result<(Digest, Sig), Refusal> {
         let (authorization, client_signature, work_id) = proposal;
         if let Some(retained) = self.prior_acceptance(&authorization, work_id)? {
-            self.close.store.reconcile_content(false).await?;
+            self.store.reconcile_content(false).await?;
             return Ok((work_id, retained));
         }
         if !self.accepting {
@@ -711,33 +649,29 @@ impl ProviderEndpoint {
         let ready =
             ready.map_err(|error| Refusal::new(endpoint_refusal(error), error.to_string()))?;
         if self.state().close_prepared().is_some()
-            || self.state().close_opened().is_some()
+            || self.state().pending().is_some()
             || self.state().close_settled().is_some()
         {
             return Err(Refusal::new(WorkRefusal::Declined, "channel is closing"));
         }
         let (cursor_height, _) = self.state().cursor();
+        ready.check_caught_up(cursor_height)?;
         let policy = ready.invocation_policy();
         crate::job::check_authorization(
             ready.channel(),
             &authorization,
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             cursor_height,
-        )?;
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
         )?;
         let reference = decode_reference(&request.prepared_input)
             .ok_or_else(|| Refusal::invalid("prepared input must be a content reference"))?;
-        if reference != authorization.input_content {
+        if reference != crate::model::work::rpc_content(authorization.input_content) {
             return Err(Refusal::invalid(
                 "input reference differs from the signed proposal",
             ));
         }
-        let prepared_input = self.close.store.read_content(work_id, reference).await?;
+        let prepared_input = self.store.read_content(work_id, reference).await?;
         let bundle = PreparedInvocation::from_canonical_bytes(
             &prepared_input,
             crate::content::MAX_CONTENT_BYTES,
@@ -746,13 +680,13 @@ impl ProviderEndpoint {
         let facts = crate::job::check_paid_input(ready.channel(), &authorization, policy, &bundle)?;
 
         let manifest = bundle.manifest();
-        let (store, scope) = self.close.store.invocation_content(work_id)?;
+        let (store, scope) = self.store.invocation_content(work_id)?;
         let objects = crate::content::work_closure(
             &store,
             &scope,
             policy,
             manifest,
-            authorization.input_content,
+            crate::model::work::rpc_content(authorization.input_content),
         )
         .await
         .map_err(content_refusal)?;
@@ -766,15 +700,19 @@ impl ProviderEndpoint {
             .map(|prepare| {
                 prepare(
                     &bundle,
-                    hellas_auth::PublicKey::Secp256k1(ready.channel().client_key().to_bytes()),
+                    hellas_auth::PublicKey::Secp256k1(
+                        ready
+                            .channel()
+                            .signer(authorization.worker.other())
+                            .to_bytes(),
+                    ),
                     ready.clone(),
                 )
             })
             .transpose()
             .map_err(|error| Refusal::new(WorkRefusal::Declined, error.to_string()))?;
-        if authorization.retention == hellas_rpc::Retention::Retain {
-            self.close
-                .store
+        if authorization.retention.should_retain() {
+            self.store
                 .reserve_retained(work_id, facts.max_spool_bytes)
                 .await?;
         }
@@ -783,14 +721,11 @@ impl ProviderEndpoint {
             .job_by_id(work_id)
             .is_some_and(|job| job.prepared_input().is_empty())
         {
-            self.close
-                .store
-                .reattach_input(work_id, prepared_input.clone())?;
+            self.store.reattach_input(work_id, prepared_input.clone())?;
         }
         // The client's signature, its bundle, and the credit this job
         // costs, on the disk before a co-signature exists to leak.
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::JobProposed {
                     authorization,
@@ -803,9 +738,12 @@ impl ProviderEndpoint {
             )
             .await?;
 
-        let signature = self.close.signer.sign(signing_hash(work_id));
-        self.close
-            .store
+        let signature = self.signer.sign(
+            self.state()
+                .channel()
+                .job_consent(work_id, authorization.worker),
+        );
+        self.store
             .commit(
                 ChannelRecord::JobAccepted {
                     work_id,
@@ -885,7 +823,7 @@ impl ProviderEndpoint {
         // this is the phase test as well as the answer.
         if let Some((result, signature)) = job.result() {
             return Ok(RunAdmission::Ready {
-                result: *result,
+                result: Box::new(*result),
                 signature: *signature,
             });
         }
@@ -900,31 +838,22 @@ impl ProviderEndpoint {
             phase => return Err(RunError::NotAccepted { phase }),
         }
 
-        bind(ready, &self.close.store, &self.close.signer, Role::Provider)?;
+        bind(ready, &self.store, &self.signer)?;
         if ready.invocation_policy() != self.admitting()?.invocation_policy()
-            || ready.payment_policy() != self.admitting()?.payment_policy()
+            || ready.fixed_price() != self.admitting()?.fixed_price()
         {
             return Err(RunError::Policy);
         }
         let (cursor_height, _) = self.state().cursor();
         let authorization = *job.authorization();
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            &authorization,
-            ready.payment_policy(),
-        )?;
         // The same arithmetic the co-signature was made under, asked
         // again at the height dispatch is happening at. It is the same
         // question both times — can the measured dispatch and delivery
         // margins still fit before the terminal deadline — so it is not
         // spelled a second way here.
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
-        )?;
+        ready.check_caught_up(cursor_height)?;
 
-        self.close.store.load_retained_content(work_id).await?;
+        self.store.load_retained_content(work_id).await?;
         let job = self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
         if job.prepared_input().is_empty() {
             return Ok(RunAdmission::Indeterminate);
@@ -940,7 +869,7 @@ impl ProviderEndpoint {
             ready.invocation_policy(),
             &bundle,
         )?;
-        let content = self.close.store.invocation_content(work_id)?;
+        let content = self.store.invocation_content(work_id)?;
         let admission = RunAdmission::Invoke(Box::new(
             Admitted::checked(
                 bundle,
@@ -948,14 +877,16 @@ impl ProviderEndpoint {
                 facts,
                 content,
                 WorkAdmission::payment(hellas_auth::PublicKey::Secp256k1(
-                    ready.channel().client_key().to_bytes(),
+                    ready
+                        .channel()
+                        .signer(authorization.worker.other())
+                        .to_bytes(),
                 )),
             )
             .map_err(RunError::Backend)?,
         ));
 
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::JobRunning { work_id },
                 &Secp256k1Verifier::new(),
@@ -987,8 +918,8 @@ impl ProviderEndpoint {
         &mut self,
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
-    ) -> Result<(PaidJobResultV1, Sig), RunError> {
-        self.close.store.load_retained_content(work_id).await?;
+    ) -> Result<(WorkResult, Sig), RunError> {
+        self.store.load_retained_content(work_id).await?;
         let job = self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
         let authorization = *job.authorization();
         let input = PreparedInvocation::from_canonical_bytes(
@@ -1023,7 +954,6 @@ impl ProviderEndpoint {
             &input,
         )?;
         let signature = self
-            .close
             .signer
             .sign(signing_hash(result_digest(channel, &result)));
         let delivered = ResultTranscript {
@@ -1044,8 +974,7 @@ impl ProviderEndpoint {
                 }));
             }
         }
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::JobResult {
                     work_id,
@@ -1067,6 +996,7 @@ impl ProviderEndpoint {
         &mut self,
         request: &StreamResultRequest,
         exporter: &[u8; 32],
+        frame: StreamFrame,
     ) -> Result<Digest, DeliverError> {
         if !request
             .route
@@ -1085,7 +1015,7 @@ impl ProviderEndpoint {
         // the debit for it lands on the client that never asked.
         if !Secp256k1Verifier::new().verify_sig(
             signature,
-            channel.client_key(),
+            channel.signer(self.state().side().other()),
             signing_hash(delivery_request_digest(channel, work_id, exporter)),
         ) {
             return Err(DeliverError::Unbound);
@@ -1106,24 +1036,17 @@ impl ProviderEndpoint {
         if job.result().is_none() {
             return Err(DeliverError::NoResult { phase: job.phase() });
         }
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
-        let terminal_deadline = job.authorization().terminal_deadline;
+        let terminal_deadline = ready
+            .channel()
+            .deadlines(job.authorization())?
+            .terminal
+            .get();
 
-        bind(
-            &ready,
-            &self.close.store,
-            &self.close.signer,
-            Role::Provider,
-        )?;
+        bind(&ready, &self.store, &self.signer)?;
         let (cursor_height, _) = self.state().cursor();
-        ready.check_releasable(cursor_height, terminal_deadline)?;
+        ready.check_releasable(cursor_height, terminal_deadline, frame)?;
 
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::PlaintextReleased { work_id },
                 &Secp256k1Verifier::new(),
@@ -1218,7 +1141,6 @@ impl ProviderEndpoint {
                 )
             })?;
         let state = self
-            .close
             .store
             .commit(
                 ChannelRecord::JobTerminated {
@@ -1234,19 +1156,12 @@ impl ProviderEndpoint {
                 &Secp256k1Verifier::new(),
             )
             .await?;
-        Ok(state.ledger().credited_cumulative())
+        Ok(state.ledger(certificate.payer).credited_cumulative())
     }
 
     /// Ends the open job as this provider's own failure.
     ///
-    /// There is no reason to pass, and that is the point: a backend that
-    /// faulted, or a transcript that is not this job's, is the provider's
-    /// side going wrong, and the client is never asked to pay for it. Like
-    /// every unpaid ending of an accepted job, its price moves from the
-    /// open reservation to the channel's lost compute. The ending a client
-    /// could have prevented — a deadline it signed and let pass — is
-    /// decided from finalized heights by `work_close::observe` and nowhere
-    /// else.
+    /// A provider or backend failure releases the job's reservation.
     ///
     /// # Errors
     ///
@@ -1254,8 +1169,7 @@ impl ProviderEndpoint {
     /// and [`RunError::Store`] when the ending cannot be made durable.
     pub async fn end_run(&mut self, work_id: Digest) -> Result<(), RunError> {
         self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::JobTerminated {
                     work_id,
@@ -1272,7 +1186,7 @@ impl ProviderEndpoint {
 
 /// The failure code a provider records when it ends its own job — a
 /// backend fault or a transcript that is not this job's. There is one
-/// because [`ProviderEndpoint::end_run`] is the one provider-chosen
+/// because [`PaidEndpoint::end_run`] is the one provider-chosen
 /// ending, and it is always the provider's own side going wrong.
 const PROVIDER_FAULT_CODE: u32 = 1;
 
@@ -1282,7 +1196,7 @@ const PROVIDER_FAULT_CODE: u32 = 1;
 /// would only keep its price reserved.
 const FAILED_RESULT_CODE: u32 = 2;
 
-impl ProviderEndpoint {
+impl PaidEndpoint {
     /// Ends a job whose released result is a signed failure. Any other job
     /// is left as it is: a successful result is owed its payment, and an
     /// unreleased one its delivery.
@@ -1291,11 +1205,10 @@ impl ProviderEndpoint {
             job.phase() == JobPhase::Delivered
                 && job
                     .result()
-                    .is_some_and(|(result, _)| result.outcome == ResultOutcome::Failed)
+                    .is_some_and(|(result, _)| result.outcome == WorkResultOutcome::Failed)
         });
         if failed {
-            self.close
-                .store
+            self.store
                 .commit(
                     ChannelRecord::JobTerminated {
                         work_id,
@@ -1313,46 +1226,6 @@ impl ProviderEndpoint {
 
 // ── Settling on chain ─────────────────────────────────────────────────
 
-/// Retains one signed close start, and samples what making it durable
-/// cost.
-///
-/// `close_prepared_fsync_ms`, as §4's `Wstart` names it: an endpoint
-/// that wants a close on a chain waits for this before the bytes may
-/// leave, so it is an addend of the wait a start is signed against.
-/// Both endpoints prepare their own close and both go through here, so
-/// there is one spelling of the record and one of the sample.
-async fn retain_close_start(
-    store: &mut ChannelStore,
-    start: &PaymentCloseStart,
-) -> Result<(), WorkStoreError> {
-    let committed = Timing::start();
-    store
-        .commit(
-            ChannelRecord::ClosePrepared {
-                start: Box::new(start.clone()),
-            },
-            &Secp256k1Verifier::new(),
-        )
-        .await?;
-    if let Some(ms) = committed.ms() {
-        tracing::event!(
-            name: "close_prepared_fsync_ms",
-            target: TARGET,
-            LEVEL,
-            edge = %hex(start.payment_edge().to_bytes()),
-            valid_through = start.valid_through_height(),
-            ms,
-        );
-    }
-    Ok(())
-}
-
-/// Everything a close is, and not one line of it reads a readiness
-/// decision.
-///
-/// That is the whole of what makes "`check_ready` gates new work only"
-/// true here rather than asserted in a comment: these methods are
-/// defined on a type that has no [`ReadyChannel`] to read.
 impl CloseEndpoint {
     /// Applies one certified read of this channel.
     ///
@@ -1368,40 +1241,15 @@ impl CloseEndpoint {
         Ok(self.store.state())
     }
 
-    /// Signs the close start that spends this channel's certificate,
-    /// and retains its exact bytes before returning them.
-    ///
-    /// This is the write-ahead cutoff. Committing first is what stops
-    /// the provider admitting a certificate it has just decided to
-    /// leave out; the caller gets the bytes only after the disk holds
-    /// them, so a crash before the chain sees them costs a
-    /// resubmission and nothing else.
-    ///
-    /// Called again it returns the retained start rather than signing a
-    /// second one — until the cursor has passed the last height that
-    /// signature could have been included at, when a start that can no
-    /// longer land is replaced by one that can.
+    /// Drains outstanding payer jobs and persists a Start for both lane balances.
+    /// A retry returns identical bytes until the signed inclusion window expires.
+    /// A certificate received after signing remains in the journal.
     ///
     /// # Errors
     ///
-    /// [`CloseError::Store`] when a job is still open, a contest is
-    /// already live, or the journal refuses the record, and the window
-    /// errors [`close_start`] raises.
-    pub async fn prepare_close(&mut self) -> Result<PaymentCloseStart, CloseError> {
-        let (height, _) = self.state().cursor();
-        if let Some(retained) = self.state().includable_close_start(height) {
-            return Ok(retained.clone());
-        }
-        let channel = self.state().channel().clone();
-        let start = close_start(
-            &channel,
-            Party::Taker,
-            height,
-            self.state().executable_certificate(),
-            &self.signer,
-        )?;
-        retain_close_start(&mut self.store, &start).await?;
-        Ok(start)
+    /// Returns [`CloseError::Draining`] while payer obligations remain unresolved.
+    pub async fn prepare_close(&mut self) -> Result<Move, CloseError> {
+        crate::work_close::prepare_start(&mut self.store, &self.signer).await
     }
 
     /// Applies one certified read, resubmits this endpoint's retained
@@ -1430,235 +1278,58 @@ impl CloseEndpoint {
     /// different answer to this contest, and a record the state already
     /// holds is not written twice — so a resubmission after a failed
     /// hand-off costs no fsync and sends the same bytes.
-    async fn fix_close_answer(&mut self, start_id: StartId) -> Result<Option<Tx>, WorkStoreError> {
-        let Some((responded, response)) = self.close_duty(start_id)? else {
-            return Ok(None);
-        };
-        self.store
-            .commit(responded, &Secp256k1Verifier::new())
-            .await?;
-        Ok(Some(response))
+    async fn fix_close_answer(&mut self, id: StartId) -> Result<Option<Tx>, WorkStoreError> {
+        crate::work_close::answer(&mut self.store, &self.signer, id).await
     }
-
-    /// Builds this provider's answer to a journaled contest, and the
-    /// record that must reach the disk before it is sent — or `None`
-    /// when this endpoint owes no answer.
-    ///
-    /// Whether one is owed is
-    /// [`Channel::answerable_contest`]'s judgement and no second
-    /// spelling of it: the client is the opener, the response window is
-    /// still open at the cursor, and this endpoint's certificate strictly
-    /// exceeds the opener's claim. A contest failing any of those is not
-    /// a duty this endpoint is waiting to discharge — all three were
-    /// frozen by the block that recorded the contest — so nothing is
-    /// built and nothing stops the cursor.
-    ///
-    /// It builds the same answer again while the answer is already
-    /// journaled, and that is deliberate: the bytes are retained by
-    /// being derivable from those same two frozen values, so an endpoint
-    /// whose submission was refused offers them again, and the journal's
-    /// own rule — one answer per contest — is what makes the second
-    /// offer the first one rather than a new decision. What it will not
-    /// do is offer them to a sink that already took them.
-    fn close_duty(&self, start_id: StartId) -> Result<Option<(ChannelRecord, Tx)>, WorkStoreError> {
-        let Some((contest, certificate)) = self.state().answerable_contest() else {
-            return Ok(None);
-        };
-        if contest.start_id != start_id {
-            return Ok(None);
-        }
-        let channel = self.state().channel();
-        let response =
-            close_response(channel, start_id, certificate, &self.signer).map_err(|_| {
-                WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                    field: "close response signer",
-                })
-            })?;
-        Ok(Some((
-            ChannelRecord::CloseResponded {
-                start_id,
-                response_digest: response_body_digest(channel, start_id, &certificate.0),
-            },
-            Tx::move_action(Move::RespondPaymentClose(response)),
-        )))
+    pub fn contested_close(&self, observed: &ObservedChannel<'_>) -> Result<Tx, CloseError> {
+        crate::work_close::contested_close(
+            self.state().channel(),
+            observed.payment.ok_or(CloseError::NoContest)?,
+            observed.record.ok_or(CloseError::NoContest)?,
+            observed.height,
+        )
     }
-
-    /// Builds the close that ends this endpoint's contest.
-    ///
-    /// `observed` is one coherent finalized read; the contest record it
-    /// carries is what consensus itself holds, and the payouts are
-    /// derived from it. Nothing durable is written, because nothing
-    /// here is a decision: after any crash this is rebuilt from a fresh
-    /// read and is the same transaction.
-    ///
-    /// The contest must be the one this endpoint's own watcher saw
-    /// finalized. That is what makes a snapshot showing *some* contest
-    /// insufficient: until the cursor has read the block that opened
-    /// it, this endpoint does not know it is its own.
-    ///
-    /// # Errors
-    ///
-    /// [`CloseError::NoContest`] when no contest of this endpoint's is
-    /// live at that read, [`CloseError::OtherContest`] when the live
-    /// one is another, [`CloseError::ResponseWindowOpen`] when the
-    /// provider's window has not run out, and [`CloseError::Unpayable`]
-    /// when the settled total does not fit the route.
-    pub fn adjudicated_close(&self, observed: &ObservedChannel<'_>) -> Result<Tx, CloseError> {
-        let (held, _) = self.state().close_opened().ok_or(CloseError::NoContest)?;
-        let PendingSlot::Present(record) = observed.pending else {
-            return Err(CloseError::NoContest);
-        };
-        if record.start_id() != held {
-            return Err(CloseError::OtherContest);
-        }
-        if !record.responded() && observed.certified_at_ms < record.response_deadline_ms() {
-            return Err(CloseError::ResponseWindowOpen {
-                at_ms: observed.certified_at_ms,
-                deadline_ms: record.response_deadline_ms(),
-            });
-        }
-        adjudicated_close(self.state().channel(), self.state().settlement(), &record)
-    }
-
-    /// Builds the one answer to a contest opened below what this
-    /// provider holds.
-    ///
-    /// The contest may be either side's — this is the answer to a
-    /// *client* that opened at less than it has already signed for, and
-    /// it is the whole of what the funded omission bond deters. Only
-    /// the certificate's beneficiary may answer, which is why there is
-    /// no client counterpart to this.
-    ///
-    /// The answer is fixed on this endpoint's own disk before the bytes
-    /// are returned, exactly as [`Self::advance_close`] fixes it before
-    /// it sends them. That is not decoration: a caller given signed
-    /// bytes over a journal that never recorded them could put an answer
-    /// on chain this endpoint has no record of giving, and the journal
-    /// would then owe — and refuse — that same answer.
-    ///
-    /// # Errors
-    ///
-    /// [`CloseError::NoContest`] and [`CloseError::OtherContest`] as
-    /// above, [`CloseError::AlreadyResponded`] once the one answer has
-    /// landed, [`CloseError::ResponseWindowClosed`] at or after the
-    /// deadline — the kernel refuses an answer exactly there — and
-    /// [`CloseError::NothingToAdd`] when this endpoint holds nothing
-    /// the contest does not already settle. [`CloseError::Store`] when
-    /// the journal refuses the answer, which is where the contest and
-    /// the certificate the answer is derived from are re-checked.
     pub async fn respond_to_close(
         &mut self,
         observed: &ObservedChannel<'_>,
     ) -> Result<Tx, CloseError> {
-        let (held, _) = self.state().close_opened().ok_or(CloseError::NoContest)?;
-        let PendingSlot::Present(record) = observed.pending else {
-            return Err(CloseError::NoContest);
-        };
-        if record.start_id() != held {
-            return Err(CloseError::OtherContest);
-        }
-        if record.responded() {
-            return Err(CloseError::AlreadyResponded);
-        }
-        // Strictly below the deadline, which is the kernel's own rule:
-        // an answer landing exactly at it is late.
-        if observed.certified_at_ms >= record.response_deadline_ms() {
-            return Err(CloseError::ResponseWindowClosed {
-                at_ms: observed.certified_at_ms,
-                deadline_ms: record.response_deadline_ms(),
-            });
-        }
-        let certificate = self
-            .state()
-            .executable_certificate()
-            .filter(|(certificate, _)| certificate.earned_cumulative() > record.final_cumulative())
-            .ok_or(CloseError::NothingToAdd {
-                held: self.state().max_executable_certificate(),
-                settled: record.final_cumulative(),
-            })?;
-        let channel = self.state().channel().clone();
-        let response = close_response(&channel, held, certificate, &self.signer)?;
-        self.store
-            .commit(
-                ChannelRecord::CloseResponded {
-                    start_id: held,
-                    response_digest: response_body_digest(&channel, held, &certificate.0),
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(Tx::move_action(Move::RespondPaymentClose(response)))
+        self.observe(observed).await?;
+        self.fix_close_answer(observed.record.ok_or(CloseError::NoContest)?.start_id)
+            .await?
+            .ok_or(CloseError::NoContest)
     }
 }
 
-/// The close half is reachable through the whole endpoint, unchanged.
-///
-/// Forwarding rather than a second implementation: there is one close
-/// sequence on this channel, and this is the same one, reached from the
-/// endpoint that also admits work.
-impl ProviderEndpoint {
-    /// Applies one certified read, as [`CloseEndpoint::observe`] does.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`CloseEndpoint::observe`] raises.
-    pub async fn observe(
+impl PaidEndpoint {
+    pub async fn agree_close(
         &mut self,
-        observed: &ObservedChannel<'_>,
-    ) -> Result<&Channel, WorkStoreError> {
-        self.close.observe(observed).await
+        peer: Option<&crate::work_close::AgreedConsent>,
+    ) -> Result<crate::work_close::AgreedConsent, CloseError> {
+        crate::work_close::prepare_agreed(&mut self.store, &self.signer, peer).await
     }
 
-    /// Signs, or returns, this channel's retained close start.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`CloseEndpoint::prepare_close`] raises.
-    pub async fn prepare_close(&mut self) -> Result<PaymentCloseStart, CloseError> {
-        self.close.prepare_close().await
+    pub fn contested_close(&self, observed: &ObservedChannel<'_>) -> Result<Tx, CloseError> {
+        crate::work_close::contested_close(
+            self.state().channel(),
+            observed.payment.ok_or(CloseError::NoContest)?,
+            observed.record.ok_or(CloseError::NoContest)?,
+            observed.height,
+        )
     }
-
-    /// Runs one close step.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`CloseEndpoint::advance_close`] raises.
-    pub async fn advance_close<T>(
-        &mut self,
-        observed: &ObservedChannel<'_>,
-        sink: &T,
-    ) -> Result<CloseProgress, CatchUpError>
-    where
-        T: TxSink + ?Sized,
-    {
-        self.close.advance_close(observed, sink).await
-    }
-
-    /// Builds the close that ends this endpoint's contest.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`CloseEndpoint::adjudicated_close`] raises.
-    pub fn adjudicated_close(&self, observed: &ObservedChannel<'_>) -> Result<Tx, CloseError> {
-        self.close.adjudicated_close(observed)
-    }
-
-    /// Builds the one answer to a contest opened below what this
-    /// provider holds.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`CloseEndpoint::respond_to_close`] raises.
     pub async fn respond_to_close(
         &mut self,
         observed: &ObservedChannel<'_>,
     ) -> Result<Tx, CloseError> {
-        self.close.respond_to_close(observed).await
+        self.observe(observed).await?;
+        crate::work_close::answer(
+            &mut self.store,
+            &self.signer,
+            observed.record.ok_or(CloseError::NoContest)?.start_id,
+        )
+        .await?
+        .ok_or(CloseError::NoContest)
     }
 }
-
-/// A provider that owns its journal outright lends it directly, and owns
-/// the answer it may have to give.
 impl CloseChannel for CloseEndpoint {
     async fn store(&mut self) -> Result<impl DerefMut<Target = ChannelStore> + Send, CatchUpError> {
         Ok(&mut self.store)
@@ -1669,17 +1340,20 @@ impl CloseChannel for CloseEndpoint {
     }
 }
 
-/// A client lends its journal and nothing else: no contest is ever its
-/// to answer, so the defaulted answer is the true one.
-impl CloseChannel for ClientEndpoint {
+impl CloseChannel for PaidEndpoint {
     async fn store(&mut self) -> Result<impl DerefMut<Target = ChannelStore> + Send, CatchUpError> {
         Ok(&mut self.store)
     }
+    async fn fix_answer(&mut self, id: StartId) -> Result<Option<Tx>, CatchUpError> {
+        Ok(crate::work_close::answer(&mut self.store, &self.signer, id).await?)
+    }
 }
 
-impl ClientEndpoint {
+impl PaidEndpoint {
     /// Release a locally owned channel after its observer and requests stop.
     pub async fn close(&mut self) -> Result<(), WorkStoreError> {
+        self.accepting = false;
+        self.stop_work();
         self.store.close().await
     }
 
@@ -1787,7 +1461,7 @@ async fn execute<B: WorkBackend>(
     backend.execute_stream(input, prefix).await
 }
 
-/// What [`ProviderEndpoint::begin_run`] found, and what may be done next.
+/// What [`PaidEndpoint::begin_run`] found, and what may be done next.
 #[derive(Debug)]
 pub enum RunAdmission {
     /// The marker is durable and the backend has not been called.
@@ -1798,7 +1472,7 @@ pub enum RunAdmission {
     /// A signed result already exists.
     Ready {
         /// The result.
-        result: PaidJobResultV1,
+        result: Box<WorkResult>,
         /// The provider's signature over its digest.
         signature: Sig,
     },
@@ -1825,14 +1499,14 @@ pub enum RunOutcome {
     /// This call invoked the backend and recorded its terminal.
     Completed {
         /// The result, now durable.
-        result: PaidJobResultV1,
+        result: WorkResult,
         /// The provider's signature over its digest.
         signature: Sig,
     },
     /// A signed result was already durable.
     Ready {
         /// The result.
-        result: PaidJobResultV1,
+        result: WorkResult,
         /// The provider's signature over its digest.
         signature: Sig,
     },
@@ -1916,7 +1590,7 @@ pub type AcceptExecution = Box<
 /// journaled, the journal's error is returned in place of the fault:
 /// a job left running by a store that will not take its ending is the
 /// more urgent fact, and it is the one an operator must see. Whatever
-/// [`ProviderEndpoint::begin_run`] and [`ProviderEndpoint::record_result`]
+/// [`PaidEndpoint::begin_run`] and [`PaidEndpoint::record_result`]
 /// raise otherwise.
 pub async fn run_accepted_work<B>(
     service: &WorkService,
@@ -1934,7 +1608,10 @@ where
         RunAdmission::Running => return Ok(RunOutcome::Running),
         RunAdmission::Indeterminate => return Ok(RunOutcome::Indeterminate),
         RunAdmission::Ready { result, signature } => {
-            return Ok(RunOutcome::Ready { result, signature });
+            return Ok(RunOutcome::Ready {
+                result: *result,
+                signature,
+            });
         }
     };
     let input = if let Some(permit) = permit {
@@ -1946,7 +1623,12 @@ where
         .invocation_policy()
         .admit(
             input.invocation(),
-            &hellas_auth::PublicKey::Secp256k1(ready.channel().client_key().to_bytes()),
+            &hellas_auth::PublicKey::Secp256k1(
+                service
+                    .with_state(|s| s.channel().signer(s.side().other()))
+                    .await?
+                    .to_bytes(),
+            ),
         )
         .map_err(PaidWorkError::from)?;
     let progress_service = service.clone();
@@ -1983,7 +1665,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     /// The provider's signed result.
-    pub result: PaidJobResultV1,
+    pub result: WorkResult,
     /// The provider's signature over its digest.
     pub signature: Sig,
     /// The encoded transcript, as [`decode_transcript`](crate::model::work::decode_transcript) reads it.
@@ -2168,8 +1850,8 @@ impl From<PaymentError> for Refusal {
 }
 
 /// Reads one kernel certificate from exactly its canonical bytes.
-fn earned_certificate(bytes: &[u8]) -> Option<EarnedCertificate> {
-    let (certificate, consumed) = EarnedCertificate::decode(bytes).ok()?;
+fn earned_certificate(bytes: &[u8]) -> Option<LaneCert> {
+    let (certificate, consumed) = LaneCert::decode(bytes).ok()?;
     (consumed == bytes.len()).then_some(certificate)
 }
 
@@ -2211,9 +1893,10 @@ async fn end_failed(service: &WorkService, work_id: Digest, fault: RunError) -> 
 /// about a close consults that option.
 #[derive(Clone, Debug)]
 pub struct WorkService {
-    endpoint: Arc<EndpointLock<ProviderEndpoint>>,
+    endpoint: Arc<EndpointLock<PaidEndpoint>>,
     driving: Arc<AtomicBool>,
     changed: Arc<tokio::sync::Notify>,
+    readiness_changed: Arc<tokio::sync::watch::Sender<()>>,
     progress: Arc<Mutex<std::collections::BTreeMap<Digest, stream::Progress>>>,
 }
 
@@ -2250,7 +1933,7 @@ impl ChannelDriver<'_> {
     /// close start if it has not landed, and answers a contest opened
     /// below what this endpoint holds.
     ///
-    /// The same one step [`ProviderEndpoint::advance_close`] is, in the
+    /// The same one step [`PaidEndpoint::advance_close`] is, in the
     /// borrow shape a served channel has: the journal is taken for the
     /// read and for the record that fixes the answer, and it is not held
     /// across the sink's wait. So a close drives while this channel's
@@ -2274,15 +1957,15 @@ impl ChannelDriver<'_> {
 
 /// A journal projection that retains endpoint ownership and panic handling.
 enum ChannelStoreGuard<'a> {
-    Provider(EndpointGuard<'a, ProviderEndpoint>),
-    Client(EndpointGuard<'a, ClientEndpoint>),
+    Provider(EndpointGuard<'a, PaidEndpoint>),
+    Client(EndpointGuard<'a, PaidEndpoint>),
 }
 
 impl Deref for ChannelStoreGuard<'_> {
     type Target = ChannelStore;
     fn deref(&self) -> &ChannelStore {
         match self {
-            Self::Provider(endpoint) => &endpoint.close.store,
+            Self::Provider(endpoint) => &endpoint.store,
             Self::Client(endpoint) => &endpoint.store,
         }
     }
@@ -2291,7 +1974,7 @@ impl Deref for ChannelStoreGuard<'_> {
 impl DerefMut for ChannelStoreGuard<'_> {
     fn deref_mut(&mut self) -> &mut ChannelStore {
         match self {
-            Self::Provider(endpoint) => &mut endpoint.close.store,
+            Self::Provider(endpoint) => &mut endpoint.store,
             Self::Client(endpoint) => &mut endpoint.store,
         }
     }
@@ -2313,19 +1996,32 @@ impl CloseChannel for ChannelDriver<'_> {
             .endpoint()
             .await
             .map_err(|_| CatchUpError::Busy)?;
-        Ok(endpoint.close.fix_close_answer(start_id).await?)
+        endpoint.fix_answer(start_id).await
     }
 }
 
 impl WorkService {
     /// Wraps one provider endpoint as a dispatchable service.
     #[must_use]
-    pub fn new(endpoint: ProviderEndpoint) -> Self {
+    pub fn new(endpoint: PaidEndpoint) -> Self {
         Self {
             endpoint: Arc::new(EndpointLock::new(endpoint)),
             driving: Arc::new(AtomicBool::new(false)),
             changed: Arc::new(tokio::sync::Notify::new()),
+            readiness_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             progress: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        }
+    }
+
+    /// Payment, incoming work and the watcher borrow this same endpoint and driver slot.
+    pub fn payer(&self) -> ClientService {
+        ClientService {
+            worker: self.clone(),
+            observer: ClientObserver {
+                endpoint: self.endpoint.clone(),
+                driving: self.driving.clone(),
+                changed: self.readiness_changed.clone(),
+            },
         }
     }
 
@@ -2334,13 +2030,13 @@ impl WorkService {
     ///
     /// This is the mount a channel gets when
     /// [`WorkChannelDescriptor::check_ready`](crate::model::setup::WorkChannelDescriptor::check_ready)
-    /// has nothing to say: a contest is open, the bond edge is gone, or
+    /// has nothing to say: a contest is open, the channel is settled, or
     /// the admission horizon has passed. Every one of those is a state a
     /// close driver exists for, and none of them is a readiness
     /// decision, so there is none to pass.
     #[must_use]
     pub fn close_only(endpoint: CloseEndpoint) -> Self {
-        Self::new(ProviderEndpoint::close_only(endpoint))
+        Self::new(PaidEndpoint::close_only(endpoint))
     }
 
     /// Admits new work under a fresh readiness decision.
@@ -2362,7 +2058,8 @@ impl WorkService {
 
     /// Requires a live background observer before accepting or releasing work.
     pub async fn require_observer(&self) -> Result<(), EndpointError> {
-        self.endpoint().await?.observation = Some(Observation::default());
+        let mut endpoint = self.endpoint().await?;
+        endpoint.observation = Some(Observation::default());
         Ok(())
     }
 
@@ -2373,33 +2070,35 @@ impl WorkService {
     ///
     /// [`EndpointError::CatchingUp`] when the decision is newer than the
     /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
-    /// is older than [`MAX_CERTIFIED_AGE`], and the binding errors.
-    pub async fn observe_ready(&self, ready: ReadyChannel) -> Result<(), EndpointError> {
+    /// is older than the channel's freshness bound, and the binding errors.
+    pub async fn observe_ready(
+        &self,
+        ready: ReadyChannel,
+        certified_at_ms: u64,
+    ) -> Result<(), EndpointError> {
         let mut endpoint = self.endpoint().await?;
         if ready.check_caught_up(endpoint.state().cursor().0).is_err() {
             return Err(EndpointError::CatchingUp);
         }
         let height = ready.finalized_height();
-        let certified_at_ms = endpoint.state().certified_at_ms();
         endpoint.admit_new_work(ready)?;
         let confirmed = endpoint
             .observation
-            .get_or_insert_with(Observation::default)
+            .get_or_insert_default()
             .confirm(height, certified_at_ms);
         drop(endpoint);
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         confirmed
     }
 
     /// Withdraws release permission after a coherent finalized readiness denial.
     /// The last policy remains available for recording completed upstream work.
     pub async fn observe_unavailable(&self, height: u64) -> Result<(), EndpointError> {
-        self.endpoint()
-            .await?
-            .observation
-            .get_or_insert_with(Observation::default)
-            .reject(height);
+        let mut endpoint = self.endpoint().await?;
+        endpoint.observation.get_or_insert_default().reject(height);
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         Ok(())
     }
 
@@ -2407,29 +2106,27 @@ impl WorkService {
     /// after request execution and observation have drained.
     pub async fn close(&self) -> Result<(), WorkStoreError> {
         let mut endpoint = self.endpoint.lock_for_shutdown().await;
-        endpoint.accepting = false;
+        let result = endpoint.close().await;
         self.changed.notify_waiters();
-        endpoint.close.store.close().await
+        self.readiness_changed.send_replace(());
+        result
     }
 
     /// Stop new acceptances while admitted execution and delivery retain their policy.
     pub async fn quiesce(&self) -> Result<(), EndpointError> {
         self.endpoint().await?.accepting = false;
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         Ok(())
     }
 
     /// Ends admission and delivery while retaining the journal and close duties.
     pub async fn stop(&self) -> Result<(), EndpointError> {
         let mut endpoint = self.endpoint().await?;
-        let height = endpoint.state().cursor().0;
-        endpoint.ready = None;
-        endpoint
-            .observation
-            .get_or_insert_with(Observation::default)
-            .reject(height);
+        endpoint.stop_work();
         drop(endpoint);
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         Ok(())
     }
 
@@ -2449,6 +2146,7 @@ impl WorkService {
         if let Some(observation) = self.endpoint().await?.observation.as_mut() {
             observation.suspend();
             self.changed.notify_waiters();
+            self.readiness_changed.send_replace(());
         }
         Ok(())
     }
@@ -2468,7 +2166,7 @@ impl WorkService {
     /// [`EndpointError::Poisoned`] after a handler panicked while
     /// holding it. The state is not recovered, because a panic mid-
     /// commit is a bug whose durable effect this type cannot know.
-    async fn endpoint(&self) -> Result<EndpointGuard<'_, ProviderEndpoint>, EndpointError> {
+    async fn endpoint(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
         self.endpoint
             .lock()
             .await
@@ -2500,9 +2198,10 @@ impl WorkService {
             .state()
             .jobs()
             .filter(|job| {
-                job.phase() == JobPhase::Accepted
-                    && (job.authorization().retention != hellas_rpc::Retention::Retain
-                        || endpoint.close.store.contents.contains_key(&job.work_id()))
+                job.authorization().worker == endpoint.state().side()
+                    && job.phase() == JobPhase::Accepted
+                    && (!job.authorization().retention.should_retain()
+                        || endpoint.store.contents.contains_key(&job.work_id()))
             })
             .map(|job| job.work_id())
             .collect())
@@ -2532,10 +2231,11 @@ impl WorkService {
     /// # Errors
     ///
     /// [`CloseError::Endpoint`] when the endpoint is unreachable, and
-    /// whatever [`ProviderEndpoint::prepare_close`] raises otherwise.
-    pub async fn prepare_close(&self) -> Result<PaymentCloseStart, CloseError> {
+    /// whatever [`PaidEndpoint::prepare_close`] raises otherwise.
+    pub async fn prepare_close(&self) -> Result<Move, CloseError> {
         let result = self.endpoint().await?.prepare_close().await;
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         result
     }
 
@@ -2545,12 +2245,9 @@ impl WorkService {
     /// # Errors
     ///
     /// [`CloseError::Endpoint`] when the endpoint is unreachable, and
-    /// whatever [`ProviderEndpoint::adjudicated_close`] raises otherwise.
-    pub async fn adjudicated_close(
-        &self,
-        observed: &ObservedChannel<'_>,
-    ) -> Result<Tx, CloseError> {
-        self.endpoint().await?.adjudicated_close(observed)
+    /// whatever [`PaidEndpoint::contested_close`] raises otherwise.
+    pub async fn contested_close(&self, observed: &ObservedChannel<'_>) -> Result<Tx, CloseError> {
+        self.endpoint().await?.contested_close(observed)
     }
 
     /// Applies one certified read and services whatever close duty it
@@ -2577,6 +2274,7 @@ impl WorkService {
         let progress = driver.advance_close(observed, sink).await;
         drop(driver);
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         progress
     }
 
@@ -2592,10 +2290,31 @@ impl WorkService {
     // together, is the only operation that couples the three, and there
     // is one driver of this channel at a time. A caller holding the
     // endpoint itself can still build a response with
-    // [`ProviderEndpoint::respond_to_close`] — that is not the claim
+    // [`PaidEndpoint::respond_to_close`] — that is not the claim
     // here; the claim is that *this service* hands out no submittable
     // answer, only a driver that offers one and then records what
     // became of it.
+
+    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<(), EndpointError> {
+        tokio::time::timeout(OBSERVATION_MAX_AGE, async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let endpoint = self.endpoint().await?;
+                if !endpoint.accepting || endpoint.state().is_closing() {
+                    return Err(EndpointError::NotAdmitting);
+                }
+                if endpoint.state().cursor().0 >= anchor.height.get() {
+                    return Ok(());
+                }
+                drop(endpoint);
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| EndpointError::CatchingUp)?
+    }
 
     /// Keep the authenticated proposal pending while certified progress is
     /// unavailable. Retained signatures and permanent refusals do not wait.
@@ -2604,6 +2323,21 @@ impl WorkService {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
     ) -> AcceptWorkResponse {
+        self.accept_with_anchor(request, execution, |_| core::future::ready(false))
+            .await
+    }
+
+    /// Admits a proposal, authenticating older finalized anchors with the caller's chain source.
+    pub async fn accept_with_anchor<F, Fut>(
+        &self,
+        request: &AcceptWorkRequest,
+        execution: Option<AcceptExecution>,
+        verify_anchor: F,
+    ) -> AcceptWorkResponse
+    where
+        F: Fn(WorkAnchor) -> Fut + Send + Sync,
+        Fut: Future<Output = bool> + Send,
+    {
         let proposal = match self.endpoint().await {
             Ok(endpoint) => endpoint.authenticate_proposal(request),
             Err(error) => Err(Refusal::new(endpoint_refusal(error), error.to_string())),
@@ -2612,6 +2346,7 @@ impl WorkService {
             Ok(proposal) => proposal,
             Err(refusal) => return acceptance_response(Err(refusal)),
         };
+        let mut verified = false;
         let (endpoint, ready) = loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -2627,11 +2362,39 @@ impl WorkService {
                         && !endpoint.state().is_closing()
                         && matches!(endpoint.prior_acceptance(&proposal.0, proposal.2), Ok(None))
                 });
-            if !waiting {
-                break (endpoint, ready);
+            if waiting {
+                drop(endpoint);
+                changed.await;
+                continue;
             }
-            drop(endpoint);
-            changed.await;
+            if let (Ok(held), Ok(ready)) = (&endpoint, &ready)
+                && !verified
+                && matches!(held.prior_acceptance(&proposal.0, proposal.2), Ok(None))
+            {
+                let (height, payload) = held.state().cursor();
+                let anchor = proposal.0.anchor;
+                let current =
+                    anchor.height.get() == height && anchor.payload.as_bytes() == &payload;
+                if !current && ready.check_caught_up(height).is_ok() {
+                    drop(endpoint);
+                    if !verify_anchor(anchor).await {
+                        return acceptance_response(Err(Refusal::invalid(
+                            "proposal anchor is not a certified block",
+                        )));
+                    }
+                    if anchor.height.get() > height
+                        && let Err(error) = self.wait_for_anchor(anchor).await
+                    {
+                        return acceptance_response(Err(Refusal::new(
+                            endpoint_refusal(error),
+                            error.to_string(),
+                        )));
+                    }
+                    verified = true;
+                    continue;
+                }
+            }
+            break (endpoint, ready);
         };
         let result = match endpoint {
             Ok(mut endpoint) => {
@@ -2668,7 +2431,7 @@ impl WorkService {
     /// # Errors
     ///
     /// [`RunError::Endpoint`] when the endpoint is unreachable, and
-    /// whatever [`ProviderEndpoint::begin_run`] raises otherwise.
+    /// whatever [`PaidEndpoint::begin_run`] raises otherwise.
     pub async fn begin_run(
         &self,
         work_id: Digest,
@@ -2685,6 +2448,7 @@ impl WorkService {
             input.bind_scope(self.content_scope(input.content().1.clone(), authorization));
         }
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         result
     }
 
@@ -2693,12 +2457,12 @@ impl WorkService {
     /// # Errors
     ///
     /// [`RunError::Endpoint`] when the endpoint is unreachable, and
-    /// whatever [`ProviderEndpoint::record_result`] raises otherwise.
+    /// whatever [`PaidEndpoint::record_result`] raises otherwise.
     pub async fn record_result(
         &self,
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
-    ) -> Result<(PaidJobResultV1, Sig), RunError> {
+    ) -> Result<(WorkResult, Sig), RunError> {
         let result = self
             .endpoint()
             .await?
@@ -2712,6 +2476,7 @@ impl WorkService {
             Ok(completed)
         });
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         result
     }
 
@@ -2720,7 +2485,7 @@ impl WorkService {
     /// # Errors
     ///
     /// [`RunError::Endpoint`] when the endpoint is unreachable, and
-    /// whatever [`ProviderEndpoint::end_run`] raises otherwise.
+    /// whatever [`PaidEndpoint::end_run`] raises otherwise.
     pub async fn end_run(&self, work_id: Digest) -> Result<(), RunError> {
         let result = self.endpoint().await?.end_run(work_id).await;
         let cleanup = self
@@ -2731,6 +2496,7 @@ impl WorkService {
             })
             .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)));
         self.changed.notify_waiters();
+        self.readiness_changed.send_replace(());
         result.and(cleanup)
     }
 
@@ -2760,6 +2526,7 @@ impl WorkService {
         &self,
         request: &StreamResultRequest,
         context: &TransportContext,
+        frame: StreamFrame,
     ) -> Result<Delivery, Refusal> {
         let exporter = context
             .open_exporter
@@ -2769,18 +2536,16 @@ impl WorkService {
             .await
             .map_err(|e| Refusal::new(endpoint_refusal(e), e.to_string()))?;
         let work_id = endpoint
-            .reserve_ready_release(request, &exporter)
+            .reserve_ready_release(request, &exporter, frame)
             .await
             .map_err(Refusal::from)?;
         endpoint
-            .close
             .store
             .load_retained_input(work_id)
             .await
             .map_err(|e| Refusal::from(DeliverError::from(e)))?;
         let facts = endpoint.job_facts(work_id).map_err(Refusal::from)?;
         endpoint
-            .close
             .store
             .load_retained_transcript(work_id, facts.max_spool_bytes, false)
             .await
@@ -2802,11 +2567,11 @@ impl WorkService {
 
     /// Admits one payment, or says why not.
     ///
-    /// The answer is produced after [`ProviderEndpoint::admit`] returns,
+    /// The answer is produced after [`PaidEndpoint::admit`] returns,
     /// which is after its record is committed. Nothing on this path can
     /// acknowledge a payment the disk does not hold.
     async fn credit(&self, request: &AdmitCertificateRequest) -> AdmitCertificateResponse {
-        let deadline = tokio::time::Instant::now() + MAX_CERTIFIED_AGE;
+        let started = tokio::time::Instant::now();
         let outcome = loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -2815,6 +2580,7 @@ impl WorkService {
                 Ok(endpoint) => endpoint,
                 Err(error) => break Err(PaymentError::from(error)),
             };
+            let deadline = started + OBSERVATION_MAX_AGE;
             let result = endpoint.admit(request).await;
             // Only this typed refusal precedes any payment write. Retry the same
             // request against the updated journal after releasing its lock.
@@ -2865,6 +2631,39 @@ const fn endpoint_refusal(error: EndpointError) -> WorkRefusal {
 }
 
 impl WorkHandler for WorkService {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        let _ = context;
+        let denied = || {
+            WireStatus::new(
+                hellas_wire::WireCode::FailedPrecondition,
+                "consent does not match the channel's finalized state",
+            )
+        };
+        let other =
+            crate::work_close::AgreedConsent::decode(&request.consent).ok_or_else(denied)?;
+        let mut endpoint = self.endpoint().await.map_err(|_| denied())?;
+        if !request
+            .route
+            .is_some_and(|r| r.selects_payment(endpoint.state().channel().id()))
+        {
+            return Err(denied());
+        }
+        let consent = endpoint
+            .agree_close(Some(&other))
+            .await
+            .map_err(|_| denied())?;
+        Ok(hellas_rpc::pb::work::AgreeCloseResponse {
+            consent: consent.encode(),
+        })
+    }
+
     async fn get_standing(
         &self,
         _request: hellas_rpc::pb::work::GetStandingRequest,
@@ -2926,8 +2725,6 @@ fn work_id_bytes(bytes: &[u8]) -> Option<Digest> {
 pub struct JobProposal {
     /// The inputs the job runs on.
     pub prepared_input: PreparedInvocation,
-    /// The three heights the job is bound by.
-    pub deadlines: JobDeadlines,
 }
 
 /// Why a client could not complete one acceptance exchange.
@@ -2980,50 +2777,17 @@ pub enum ProposeError {
 /// The client half of the acceptance exchange.
 ///
 /// It owns one channel's journal and proposes on that channel alone.
-#[derive(Debug)]
-pub struct ClientEndpoint {
-    ready: Option<ReadyChannel>,
-    observation: Option<Observation>,
-    store: ChannelStore,
-    signer: Secp256k1Signer,
-}
-
-impl ClientEndpoint {
-    /// Builds the client endpoint for one ready channel.
-    ///
-    /// # Errors
-    ///
-    /// [`EndpointError`] when the store, the readiness decision, and the
-    /// key are not all the client's view of the same channel.
-    pub fn new(
-        ready: ReadyChannel,
-        store: ChannelStore,
-        signer: Secp256k1Signer,
-    ) -> Result<Self, EndpointError> {
-        bind(&ready, &store, &signer, Role::Client)?;
-        Ok(Self {
-            ready: Some(ready),
-            observation: None,
-            store,
-            signer,
-        })
-    }
-
+impl PaidEndpoint {
     /// Reopens accounting and close duties without requiring an open channel.
     pub fn recover(store: ChannelStore, signer: Secp256k1Signer) -> Result<Self, EndpointError> {
-        bind_store(&store, &signer, Role::Client)?;
+        bind_store(&store, &signer)?;
         Ok(Self {
             ready: None,
             observation: None,
+            accepting: true,
             store,
             signer,
         })
-    }
-
-    /// Returns what this endpoint durably knows.
-    #[must_use]
-    pub const fn state(&self) -> &Channel {
-        self.store.state()
     }
 
     /// Reconstructs the upload content a retained job still needs from this
@@ -3083,24 +2847,25 @@ impl ClientEndpoint {
         if let Some(observation) = &self.observation {
             observation.check()?;
         }
-        let (cursor_height, _) = self.state().cursor();
+        let (cursor_height, payload) = self.state().cursor();
         let ready = self.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
         let policy = ready.invocation_policy();
 
         let mut retry = None;
         for job in self
             .state()
-            .jobs()
+            .jobs_paid_by(self.state().side())
             .filter(|job| job.phase() == JobPhase::HalfSigned)
         {
             let retained = *job.authorization();
             let rebuilt = crate::job::propose(
                 self.state().channel(),
+                retained.worker,
                 policy,
-                ready.payment_policy(),
+                ready.fixed_price(),
                 &proposal.prepared_input,
                 retained.proposal_nonce,
-                proposal.deadlines,
+                retained.anchor,
             )?;
             if rebuilt != retained {
                 continue;
@@ -3123,20 +2888,27 @@ impl ClientEndpoint {
         // Nonces form a durable high-water mark. Accepted executions overlap; acceptance proposals wait for a reply.
         // No crash or reordered response can make
         // the sequence move backwards or reuse a number.
-        let proposal_nonce = self.state().proposal_nonce_high_water().saturating_add(1);
+        let proposal_nonce = self
+            .state()
+            .proposal_nonce_high_water(self.state().side())
+            .saturating_add(1);
         let authorization = crate::job::propose(
             self.state().channel(),
+            self.state().side().other(),
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             &proposal.prepared_input,
             proposal_nonce,
-            proposal.deadlines,
+            WorkAnchor {
+                height: hellas_kernel::BlockHeight::new(cursor_height),
+                payload: hellas_kernel::PayloadHash::from_bytes(payload),
+            },
         )?;
         crate::job::check_authorization(
             self.state().channel(),
             &authorization,
             policy,
-            ready.payment_policy(),
+            ready.fixed_price(),
             cursor_height,
         )?;
         crate::job::check_paid_input(
@@ -3145,13 +2917,9 @@ impl ClientEndpoint {
             policy,
             &proposal.prepared_input,
         )?;
-        ready.check_signable(
-            cursor_height,
-            authorization.terminal_deadline,
-            authorization.payment_deadline,
-        )?;
+        ready.check_caught_up(cursor_height)?;
         self.state()
-            .check_capacity(authorization.price)
+            .check_capacity(authorization.worker.other(), authorization.price)
             .map_err(WorkStoreError::from)?;
         let prepared_input = proposal
             .prepared_input
@@ -3170,7 +2938,11 @@ impl ClientEndpoint {
             if let Some(proposed) = proposed {
                 proposed.store(true, Ordering::Release);
             }
-            let signature = self.signer.sign(signing_hash(work_id));
+            let signature = self.signer.sign(
+                self.state()
+                    .channel()
+                    .job_consent(work_id, self.state().side()),
+            );
             self.store
                 .commit(
                     ChannelRecord::JobProposed {
@@ -3368,7 +3140,7 @@ impl ClientEndpoint {
     }
 }
 
-impl ClientEndpoint {
+impl PaidEndpoint {
     /// Signs the close start that spends this channel's certificate,
     /// and retains its exact bytes before returning them.
     ///
@@ -3377,7 +3149,7 @@ impl ClientEndpoint {
     /// funded payment edge locked up, and the only thing that unlocks
     /// it is a close this client opens itself. The certificate it
     /// carries is the client's own last payment, because opening below
-    /// what one has already signed for is what the omission bond
+    /// what one has already signed for is what its understatement penalty
     /// exists to punish — and the client is the party that would be
     /// punished for it.
     ///
@@ -3388,7 +3160,7 @@ impl ClientEndpoint {
     /// job's terminal deadline. A job holding a result is still the
     /// client's to verify and pay, so it keeps the channel open.
     ///
-    /// Everything else is [`ProviderEndpoint::prepare_close`]'s: the
+    /// Everything else is [`PaidEndpoint::prepare_close`]'s: the
     /// journal takes the bytes before they are returned, a start that
     /// can still be included is offered again rather than replaced,
     /// and the record is what shuts this channel to new work.
@@ -3398,29 +3170,8 @@ impl ClientEndpoint {
     /// [`CloseError::Store`] when a job holding a result is still open, a
     /// contest is already live, or the journal refuses the record, and the
     /// window errors [`close_start`] raises.
-    pub async fn prepare_close(&mut self) -> Result<PaymentCloseStart, CloseError> {
-        let (height, payload) = self.state().cursor();
-        if let Some(retained) = self.state().includable_close_start(height) {
-            return Ok(retained.clone());
-        }
-        if self.state().jobs().all(|job| job.result().is_none()) {
-            crate::work_close::end_open_jobs(
-                &mut self.store,
-                height,
-                payload,
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        }
-        let start = close_start(
-            self.state().channel(),
-            Party::Maker,
-            height,
-            self.state().executable_certificate(),
-            &self.signer,
-        )?;
-        retain_close_start(&mut self.store, &start).await?;
-        Ok(start)
+    pub async fn prepare_close(&mut self) -> Result<Move, CloseError> {
+        crate::work_close::prepare_start(&mut self.store, &self.signer).await
     }
 
     /// Applies one certified read and resubmits this endpoint's retained
@@ -3441,6 +3192,39 @@ impl ClientEndpoint {
         advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
     }
 
+    async fn witness_result(
+        &mut self,
+        work_id: Digest,
+        result: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(), DeliverError> {
+        if self.state().channel().payment_terms().side[self.state().side().other().index()]
+            .penalty
+            .violation
+            == 0
+        {
+            return Ok(());
+        }
+        let record = <WorkResult as PrivateRecord>::decode(result)?;
+        if record.work_id != work_id {
+            return Err(DeliverError::Malformed("signed result work ID"));
+        }
+        let signature =
+            signature(signature_bytes).ok_or(DeliverError::Malformed("provider signature"))?;
+        self.store
+            .commit(
+                ChannelRecord::ResultWitnessed {
+                    signed: hellas_kernel::SignedWorkResult {
+                        result: record,
+                        signature,
+                    },
+                },
+                &Secp256k1Verifier::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Accepts a complete stream only after its EOF, trailer and signed result verify.
     async fn receive_stream(
         &mut self,
@@ -3449,16 +3233,10 @@ impl ClientEndpoint {
         delivered: &ResultTranscript,
         input: &PreparedInvocation,
     ) -> Result<Delivery, DeliverError> {
-        bind(ready, &self.store, &self.signer, Role::Client)?;
-        let job = self
-            .state()
+        bind(ready, &self.store, &self.signer)?;
+        self.state()
             .job_by_id(work_id)
             .ok_or(DeliverError::NoSuchJob)?;
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
         if ready.invocation_policy()
             != self
                 .ready
@@ -3469,7 +3247,7 @@ impl ClientEndpoint {
             return Err(DeliverError::Policy);
         }
         ready.check_caught_up(self.state().cursor().0)?;
-        let result = PaidJobResultV1::decode(&delivered.result)?;
+        let result = <WorkResult as PrivateRecord>::decode(&delivered.result)?;
         let signature = signature(&delivered.provider_signature)
             .ok_or(DeliverError::Malformed("provider signature"))?;
         self.store
@@ -3578,7 +3356,7 @@ impl ClientEndpoint {
     /// Signs the payment for one checked job, and returns the request
     /// that carries it only once it is on the disk.
     ///
-    /// This is the only place an [`EarnedCertificate`] is built outside
+    /// This is the only place an [`LaneCert`] is built outside
     /// a test, and neither it nor the binding beside it is a choice:
     /// both come out of [`next_payment`], from this client's own
     /// credited total and the price its own authorization fixed. There
@@ -3608,6 +3386,9 @@ impl ClientEndpoint {
         if let Some(retained) = self.state().payment(work_id) {
             return Ok(admit_request(self.state().channel().id(), &retained));
         }
+        if self.state().signatures_frozen() {
+            return Err(EndpointError::NotAdmitting.into());
+        }
         if let Some(observation) = &self.observation {
             observation.check()?;
         }
@@ -3625,8 +3406,9 @@ impl ClientEndpoint {
             self.state().channel(),
             &authorization,
             &result,
-            self.state().ledger().credited_cumulative(),
-            self.state().settlement(),
+            self.state()
+                .ledger(authorization.worker.other())
+                .credited_cumulative(),
         )?;
         let binding_signature = self.signer.sign(signing_hash(payment_binding_digest(
             self.state().channel(),
@@ -3700,7 +3482,7 @@ impl ClientEndpoint {
             .payment(work_id)
             .ok_or(PaymentError::NoSuchJob)?
             .certificate
-            .earned_cumulative();
+            .cumulative;
         if credited == signed {
             Ok(credited)
         } else {
@@ -3713,7 +3495,7 @@ impl ClientEndpoint {
 /// transport.
 ///
 /// The order is the durability rule at its last step: the certificate
-/// is committed by [`ClientEndpoint::pay`] before the request is built,
+/// is committed by [`PaidEndpoint::pay`] before the request is built,
 /// and the provider commits its own copy before the answer this reads is
 /// produced. A transport fault leaves a durable, unsent payment;
 /// calling this again re-sends exactly those bytes.
@@ -3721,7 +3503,7 @@ impl ClientEndpoint {
 /// # Errors
 ///
 /// [`PaymentError::Transport`] when the call does not complete, and
-/// whatever [`ClientEndpoint::pay`] or [`ClientEndpoint::acknowledged`]
+/// whatever [`PaidEndpoint::pay`] or [`PaidEndpoint::acknowledged`]
 /// raises.
 pub async fn admit_payment<T>(
     client: &WorkClientImpl<T>,
@@ -3748,7 +3530,7 @@ where
 /// # Errors
 ///
 /// [`ProposeError::Transport`] when the call does not complete, and
-/// whatever [`ClientService::propose`] or [`ClientEndpoint::accepted`]
+/// whatever [`ClientService::propose`] or [`PaidEndpoint::accepted`]
 /// raises.
 pub async fn propose_work<T>(
     transport: T,
@@ -3773,8 +3555,8 @@ where
 /// Resend a retained proposal over a live transport and journal its answer.
 ///
 /// # Errors
-/// Returns transport errors and errors from [`ClientEndpoint::resume_proposal`]
-/// or [`ClientEndpoint::accepted`].
+/// Returns transport errors and errors from [`PaidEndpoint::resume_proposal`]
+/// or [`PaidEndpoint::accepted`].
 pub async fn resume_work_proposal<T>(
     transport: T,
     endpoint: &mut impl ClientChannel,
@@ -3813,7 +3595,7 @@ fn acceptance_response(result: Result<(Digest, Sig), Refusal>) -> AcceptWorkResp
 }
 
 fn wire_request(
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     client_signature: Sig,
     prepared_input: Vec<u8>,
 ) -> AcceptWorkRequest {

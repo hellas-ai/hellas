@@ -105,6 +105,21 @@ impl WorkSetupHandler for UnmountedWork {
 }
 
 impl WorkHandler for UnmountedWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        let _ = (request, context);
+        Err::<hellas_rpc::pb::work::AgreeCloseResponse, _>(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::FailedPrecondition,
+            "a paid channel is required",
+        ))
+    }
+
     async fn get_standing(
         &self,
         _request: GetStandingRequest,
@@ -142,6 +157,20 @@ impl WorkHandler for UnmountedWork {
 }
 
 impl WorkHandler for ConnectionWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        match self.handler(&context, request.route.as_ref()).await? {
+            Handler::Payment(service) => wt(service.agree_close(request, context)).await,
+            _ => wt(UnmountedWork.agree_close(request, context)).await,
+        }
+    }
+
     async fn get_standing(
         &self,
         request: GetStandingRequest,

@@ -144,8 +144,37 @@ pub(crate) async fn connect_until(
             return Err(invalid(error));
         }
         tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + hellas_channel::work::SETUP_POLL),
+            deadline
+                .min(tokio::time::Instant::now() + hellas_channel::work::OBSERVATION_SETUP_POLL),
         )
         .await;
     }
+}
+
+/// Mean interval over the last sixteen certified blocks available to this client.
+pub(crate) async fn observed_block_ms<C: hellas_chain::LightClient>(chain: &C) -> Option<u64> {
+    observed_block_ms_at(chain, hellas_chain::FinalizedBlockQuery::Latest).await
+}
+
+pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
+    chain: &C,
+    query: hellas_chain::FinalizedBlockQuery,
+) -> Option<u64> {
+    use hellas_chain::{FinalizedBlockQuery, FinalizedBlockView};
+    let tip = chain.get_finalized_block(query).await.ok()??;
+    let tip = FinalizedBlockView::decode(&tip).ok()?;
+    let span = tip.height().saturating_sub(1).min(16);
+    if span == 0 {
+        return None;
+    }
+    let past = chain
+        .get_finalized_block(FinalizedBlockQuery::Height(tip.height() - span))
+        .await
+        .ok()??;
+    let past = FinalizedBlockView::decode(&past).ok()?;
+    if past.height() != tip.height() - span {
+        return None;
+    }
+    let duration = tip.timestamp().checked_sub(past.timestamp())? / span;
+    (duration > 0).then_some(duration)
 }

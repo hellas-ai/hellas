@@ -135,6 +135,7 @@ async fn paid_concurrency(cancel: bool) {
             .content_store();
         let session = Arc::new(Mutex::new(PaidWorkSession {
             provider_assurance: Assurance::ProducerSigned,
+            setup_id: fixture.proposal.setup_id(),
             args: PaidWorkOptions {
                 content,
                 config: fixture.config.clone(),
@@ -143,9 +144,7 @@ async fn paid_concurrency(cancel: bool) {
                 apple_policy: Default::default(),
                 assurance: Assurance::ProducerSigned,
                 expected_price: PRICE,
-                acceptance_blocks: 49,
-                terminal_blocks: 99,
-                payment_blocks: 199,
+                max_lock: Default::default(),
                 timeout: None,
             },
             descriptor: fixture.descriptor.clone(),
@@ -214,14 +213,17 @@ async fn paid_concurrency(cancel: bool) {
             .lock()
             .await
             .with_state(|state| {
-                assert_eq!(state.proposal_nonce_high_water(), 2);
+                assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 2);
                 let mut nonces = state
                     .jobs()
                     .map(|j| j.authorization().proposal_nonce)
                     .collect::<Vec<_>>();
                 nonces.sort_unstable();
                 assert_eq!(nonces, [1, 2]);
-                assert_eq!(state.ledger().credited_cumulative(), 0);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    0
+                );
                 assert_eq!(
                     state.jobs().map(|j| j.authorization().price).sum::<u64>(),
                     2 * PRICE
@@ -241,7 +243,10 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(second.credited_cumulative, PRICE);
         provider
             .with_state(|state| {
-                assert_eq!(state.ledger().credited_cumulative(), PRICE);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    PRICE
+                );
                 assert_eq!(state.jobs().count(), 1);
             })
             .await
@@ -263,8 +268,11 @@ async fn paid_concurrency(cancel: bool) {
             .lock()
             .await
             .with_state(|state| {
-                assert_eq!(state.proposal_nonce_high_water(), 3);
-                assert_eq!(state.ledger().credited_cumulative(), PRICE);
+                assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 3);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    PRICE
+                );
                 assert_eq!(state.jobs().count(), 1);
                 assert_eq!(state.terminals().count(), 2);
             })
@@ -276,7 +284,10 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(first.credited_cumulative, 2 * PRICE);
         provider
             .with_state(|state| {
-                assert_eq!(state.ledger().credited_cumulative(), 2 * PRICE);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    2 * PRICE
+                );
                 assert_eq!(state.jobs().count(), 0);
                 assert_eq!(state.terminals().count(), 3);
             })
@@ -295,12 +306,11 @@ async fn paid_concurrency(cancel: bool) {
 
 #[tokio::test]
 async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
-    use hellas_channel::model::work::signing_hash;
     use hellas_rpc::pb::work::{AcceptWorkResponse, WorkAccepted, accept_work_response};
     let fixture = PaidFixture::new();
     let mut client = fixture.client().await;
     let limit = client
-        .with_state(|state| state.settlement().capacity() / PRICE)
+        .with_state(|state| state.channel().payment_terms().side[state.side().index()].cap / PRICE)
         .await
         .unwrap();
     let content = empty_content();
@@ -313,13 +323,21 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         assert!(proposed.load(Ordering::Acquire));
         let id = client
             .with_state(|state| {
-                assert_eq!(state.proposal_nonce_high_water(), nonce);
+                assert_eq!(
+                    state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                    nonce
+                );
                 state.job_book().pending_proposal().unwrap()
             })
             .await
             .unwrap();
         // Co-sign without executing: every open job must keep its reservation.
-        let signature = crate::test_support::signer(2).sign(signing_hash(id));
+        let signature = crate::test_support::signer(2).sign(
+            fixture
+                .ready
+                .channel()
+                .job_consent(id, hellas_kernel::Side::B),
+        );
         client
             .client()
             .await
@@ -349,10 +367,16 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
     assert!(!proposed.load(Ordering::Acquire));
     client
         .with_state(|state| {
-            assert_eq!(state.proposal_nonce_high_water(), limit);
+            assert_eq!(
+                state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                limit
+            );
             assert!(state.job_book().pending_proposal().is_none());
             assert_eq!(state.jobs().count() as u64, limit);
-            assert_eq!(state.ledger().credited_cumulative(), 0);
+            assert_eq!(
+                state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                0
+            );
         })
         .await
         .unwrap();
@@ -361,7 +385,12 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
     let reopened = fixture
         .store(hellas_channel::work_store::Role::Client)
         .await;
-    assert_eq!(reopened.state().proposal_nonce_high_water(), limit);
+    assert_eq!(
+        reopened
+            .state()
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
+        limit
+    );
     assert_eq!(reopened.state().jobs().count() as u64, limit);
 }
 
@@ -472,9 +501,7 @@ pub(crate) async fn cached_paid_backend() -> (
         apple_policy: Default::default(),
         assurance: Assurance::ProducerSigned,
         expected_price: PRICE,
-        acceptance_blocks: 49,
-        terminal_blocks: 99,
-        payment_blocks: 199,
+        max_lock: Default::default(),
         timeout: None,
     };
     let owner = Arc::new(
@@ -498,6 +525,7 @@ pub(crate) async fn cached_paid_backend() -> (
     let cached = paid.session.clone();
     *cached.lock().await = Some(PaidWorkSession {
         provider_assurance: Assurance::ProducerSigned,
+        setup_id: fixture.proposal.setup_id(),
         dialer: Arc::new(ProviderDialer::new(
             endpoint.id(),
             vec![],

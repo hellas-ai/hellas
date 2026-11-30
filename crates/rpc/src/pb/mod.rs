@@ -150,12 +150,12 @@ mod id_pins {
     #[test]
     fn work_ids_are_stable() {
         use super::services::work::{
-            AcceptWork, AdmitCertificate, GetStanding, Open, StreamResult, Work,
+            AcceptWork, AdmitCertificate, AgreeClose, GetStanding, Open, StreamResult, Work,
         };
-        // Removing GrantRefusalCode::Credential rotates Work and every method
-        // whose response contains WorkRefused. Open has no refusal and stays stable.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xcc363e2b);
+        // AgreeClose adds one authenticated method to the running channel.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xf26d7edc);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
+        assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
         assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x2148fd40);
         assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x6f6bc033);
         assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0xe127ef67);
@@ -173,12 +173,11 @@ mod id_pins {
     #[test]
     fn work_setup_ids_are_stable() {
         use super::services::work_setup::{ExchangeSetup, Open, RequestOffer, WorkSetup};
-        // ExchangeSetup carries WorkRefused, so removing the credential refusal
-        // rotates its method and service IDs. Open and RequestOffer stay stable.
-        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x402f81f7);
+        // RequestOffer carries the bilateral terms, funding and observed height.
+        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x2cad156f);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0xcbe4ebd5);
         assert_eq!(<ExchangeSetup as MethodMarker>::METHOD_ID, 0x22ad0cc7);
-        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0x97c491fd);
+        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0xab43e231);
     }
 
     #[cfg(feature = "host-control")]
@@ -198,23 +197,18 @@ mod id_pins {
 
     #[cfg(feature = "chain")]
     #[test]
-    fn edge_index_schema_three_ids_are_stable() {
+    fn edge_index_schema_four_ids_are_stable() {
         use super::services::edge_index::{
             EdgeIndex, GetEdgeDetail, GetWorkChannelDetail, ListEdgeEvents, ListEdges,
         };
-        // Schema 3, after the response window became block time: the
-        // terms no longer carry `omit_response_blocks` and the pending
-        // projection reports `response_deadline_ms`, which changes the
-        // descriptor the service, detail and channel IDs are derived from.
-        // That is the point of pinning them: a wire-visible change must be a
-        // deliberate edit here, never a silent reshuffle.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x394c580c);
-        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x8bc7cf02);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x75dbc64d);
+        // Scoped payout descriptors are shared by the two detail responses.
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x2162e9fd);
+        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x0daf71d4);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x84f292c2);
         assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0x26e6be03
+            0xd8e3f735
         );
     }
 

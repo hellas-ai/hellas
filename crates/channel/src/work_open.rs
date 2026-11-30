@@ -1,15 +1,7 @@
-//! Posting the two Opens: the driver that turns a completed handshake
-//! into a channel on chain.
-//!
-//! Signed revisions and submission markers are durable before export or
-//! broadcast. Each step decides from one certified read of the setup's
-//! objects, taken by the caller; the setup journal keeps only what those
-//! reads taught it and the handshake's outcomes. The channel begins at
-//! the first read that shows its payment edge live and leased.
-
+//! Atomic payment channel opening and recovery.
 use std::collections::BTreeSet;
 
-use hellas_kernel::{CoinId, Edge, EdgeId, LeaseSlots, PendingSlot, SigVerifier, Terms, Tx};
+use hellas_kernel::{ChannelRecord, CoinId, Edge, EdgeId, SigVerifier};
 
 use crate::model::setup::ObservedChannel;
 use crate::work_close::{BlockSourceError, TxSink, observe};
@@ -18,110 +10,50 @@ use crate::work_store::{
     SetupRecord, SetupState, SetupStore, WorkStoreError,
 };
 
-/// Which channel a setup read answers for, and which coins it must
-/// answer for at the same state.
-///
-/// The coins are the two retained Opens' funding, and they are part of
-/// the question rather than a second call for the reason
-/// [`SetupState::decide`] takes them in one struct: the branch that
-/// locks a provider's stake has their liveness as a premise, and a
-/// premise read at a different state than the edges is a premise about
-/// a state the decision is not being made at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupQuery {
-    /// The tag-4 work-stake bond this setup opens.
-    pub bond_edge: EdgeId,
-    /// The tag-2 payment edge it opens over that bond.
-    pub payment_edge: Option<EdgeId>,
-    /// Every coin the two retained Opens spend.
+    pub payment_edge: EdgeId,
     pub funding: BTreeSet<CoinId>,
 }
 
-/// One coherent certified read a setup decision is made from.
-///
-/// Owned, where [`ObservedSetup`] borrows, because this is what crosses
-/// from whatever holds the chain. It carries the question it answers,
-/// so a step can refuse an answer to a question its journal no longer
-/// asks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizedSetup {
-    /// What this read was asked.
     pub query: SetupQuery,
-    /// Certified height every field below was read at.
     pub height: u64,
-    /// That block's payload digest.
     pub payload: [u8; 32],
-    /// That block's timestamp, in milliseconds.
-    pub certified_at_ms: u64,
-    /// The bond edge, or its absence.
-    pub bond: Option<Edge>,
-    /// The payment edge, or its absence.
     pub payment: Option<Edge>,
-    /// What the bond's lease slots held.
-    pub lease: LeaseSlots,
-    /// What the payment edge's pending-close slot held.
-    pub pending: PendingSlot,
-    /// Which of the query's coins are still live.
+    pub record: Option<ChannelRecord>,
     pub live_funding: BTreeSet<CoinId>,
 }
 
 impl FinalizedSetup {
-    /// Returns this read as the decision's input.
-    #[must_use]
     pub fn observed(&self) -> ObservedSetup<'_> {
         ObservedSetup {
             height: self.height,
-            bond: self.bond.as_ref(),
             payment: self.payment.as_ref(),
-            lease: self.lease,
             live_funding: &self.live_funding,
         }
     }
-
-    /// Returns this read as the channel journal's first observation.
-    #[must_use]
     pub fn observed_channel(&self) -> ObservedChannel<'_> {
         ObservedChannel {
             height: self.height,
             payload: self.payload,
-            certified_at_ms: self.certified_at_ms,
-            bond: self.bond.as_ref(),
             payment: self.payment.as_ref(),
-            lease: self.lease,
-            pending: self.pending,
+            record: self.record.as_ref(),
         }
     }
-}
-
-/// Which of the two Opens was handed to consensus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetupStep {
-    /// The provider's tag-4 stake bond.
-    Bond,
-    /// The client's tag-2 payment channel over it.
-    Payment,
 }
 
 /// How far one step of the driver got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupProgress {
-    /// Both edges and this channel's lease are live, the journal records
-    /// where this endpoint first saw them, and the channel is mounted at
+    /// The channel edge is live, the journal records
+    /// where this endpoint first saw it, and the channel is mounted at
     /// that origin in [`SetupAdvance::mounted`].
     Complete(SetupOrigin),
-    /// The payment edge is live but its bond is gone, so the channel
-    /// admits nothing and is mounted only to be closed.
-    CloseOnly {
-        /// Where this endpoint first saw the payment edge.
-        origin: SetupOrigin,
-        /// Whether the mount's first read already shows the edge closed.
-        settled: bool,
-    },
     /// A retained Open was journaled and handed to consensus. It is not
     /// included until a read shows it.
     Submitted {
-        /// Which of the two.
-        step: SetupStep,
         /// What the node did with the transaction.
         outcome: hellas_rpc::SubmitTxOutcome,
     },
@@ -132,14 +64,6 @@ pub enum SetupProgress {
     /// The read answers a question this journal no longer asks, and
     /// nothing was decided from it.
     AwaitingFinalizedState,
-    /// The bond is live and unleased and this channel cannot use it.
-    /// Its Timeout is immediate, and nothing here sends one.
-    TimeoutBond,
-    /// The deterministic bond Timeout was journaled and submitted.
-    BondTimeoutSubmitted {
-        /// What the node did with the transaction.
-        outcome: hellas_rpc::SubmitTxOutcome,
-    },
     /// Setup stopped with the provider's coins unspent, and the journal
     /// records it.
     Aborted(SetupAbort),
@@ -215,26 +139,11 @@ pub enum SetupDriveError {
     /// A step could not be made durable, or the journal refused it.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
-    /// The journal has no executable transaction for a step it just
-    /// accepted a marker for.
-    ///
-    /// Unreachable through [`advance_setup`]: `decide` proposes neither
-    /// submission before both Opens are executable, and
-    /// `SetupStore::commit` refuses both markers for the same reason.
-    /// Named so the match is total; no test reaches it, and none claims
-    /// to.
-    #[error("the journal retains no {step:?} open to submit")]
-    NothingRetained {
-        /// Step whose transaction was missing.
-        step: SetupStep,
-    },
+    #[error("the channel open is missing")]
+    NothingRetained,
     /// An executable authorization escaped without its recovery descriptor.
     #[error("the setup journal has no armed close descriptor")]
     CloseNotArmed,
-    /// The retained executable bundle did not contain a timeout-closeable
-    /// bond Open.
-    #[error("the setup journal cannot reconstruct the deterministic bond Timeout")]
-    TimeoutUnavailable,
 }
 
 /// Returns what to read for this setup, once it names a payment edge.
@@ -245,10 +154,8 @@ pub enum SetupDriveError {
 /// a convenient one.
 #[must_use]
 pub fn setup_query(state: &SetupState) -> Option<SetupQuery> {
-    state.bundle()?;
     Some(SetupQuery {
-        bond_edge: state.bond_edge(),
-        payment_edge: state.payment_edge(),
+        payment_edge: state.payment_edge()?,
         funding: state.funding_coins(),
     })
 }
@@ -347,26 +254,18 @@ where
     }
     let decision = store.state().decide(&observed);
     match decision {
-        SetupDecision::SubmitBond | SetupDecision::SubmitPayment => {
-            let (step, record) = match decision {
-                SetupDecision::SubmitBond => (SetupStep::Bond, SetupRecord::BondSubmitted),
-                _ => (SetupStep::Payment, SetupRecord::PaymentSubmitted),
-            };
-            // Persist the submission marker before handing the Open to consensus.
-            let state = store.commit(record, verifier).await?;
-            let tx = match step {
-                SetupStep::Bond => state.bond_open(),
-                SetupStep::Payment => state.payment_open(),
-            }
-            .ok_or(SetupDriveError::NothingRetained { step })?;
+        SetupDecision::SubmitPayment => {
+            let state = store
+                .commit(SetupRecord::PaymentSubmitted, verifier)
+                .await?;
+            let tx = state
+                .payment_open()
+                .ok_or(SetupDriveError::NothingRetained)?;
             drop(store);
             let outcome = sink.submit(tx).await?;
-            Ok(SetupAdvance::bare(SetupProgress::Submitted {
-                step,
-                outcome,
-            }))
+            Ok(SetupAdvance::bare(SetupProgress::Submitted { outcome }))
         }
-        SetupDecision::Complete | SetupDecision::CloseOnly => {
+        SetupDecision::Complete => {
             let payment_edge = store
                 .state()
                 .payment_edge()
@@ -389,16 +288,8 @@ where
                 )
                 .await?;
             let channel = mount(&store, verifier, origin, read).await?;
-            let progress = if matches!(decision, SetupDecision::Complete) {
-                SetupProgress::Complete(origin)
-            } else {
-                SetupProgress::CloseOnly {
-                    origin,
-                    settled: channel.state().close_settled().is_some(),
-                }
-            };
             Ok(SetupAdvance {
-                progress,
+                progress: SetupProgress::Complete(origin),
                 mounted: Some(channel),
             })
         }
@@ -423,26 +314,6 @@ where
                 )
                 .await?;
             Ok(SetupAdvance::bare(SetupProgress::Faulted(fault)))
-        }
-        SetupDecision::TimeoutBond => {
-            let tx = store
-                .state()
-                .bundle()
-                .and_then(|bundle| {
-                    Tx::timeout_close(
-                        store.state().bond_edge(),
-                        &Terms::work_stake_bond(bundle.bond_terms().clone()),
-                    )
-                })
-                .ok_or(SetupDriveError::TimeoutUnavailable)?;
-            store
-                .commit(SetupRecord::BondTimeoutSubmitted, verifier)
-                .await?;
-            drop(store);
-            let outcome = sink.submit(tx).await?;
-            Ok(SetupAdvance::bare(SetupProgress::BondTimeoutSubmitted {
-                outcome,
-            }))
         }
         SetupDecision::AwaitingCounterparty => {
             Ok(SetupAdvance::bare(SetupProgress::AwaitingCounterparty))
@@ -470,23 +341,10 @@ fn mount<'a, V: SigVerifier>(
             .state()
             .close_descriptor()
             .ok_or(SetupDriveError::CloseNotArmed)?;
-        let to_store =
-            |error| WorkStoreError::Setup(crate::work_store::SetupStateError::Descriptor(error));
-        // A surviving edge settles what it holds. The edge id is a hash over
-        // the funding *coins* and the terms, not over their values, so the
-        // client that named those coins decides the number and the
-        // provider's configured expectation is only ever what it hoped for.
-        // The expectation is the fallback for a consumed edge alone, where
-        // there is no longer anything coherent to read it from.
-        let settlement = match read.payment.as_ref() {
-            None => descriptor.expected_settlement().map_err(to_store)?,
-            Some(payment) => descriptor.funded_settlement(payment).map_err(to_store)?,
-        };
         let mut channel = ChannelStore::open(
             store.root(),
             descriptor.channel().clone(),
-            settlement,
-            store.role(),
+            store.side(),
             origin,
             store.content_store()?,
             verifier,

@@ -161,7 +161,7 @@ mod tests {
         request.kind = Some("unknown".into());
         assert!(request.validate().is_err());
         request.kind = None;
-        request.role = Some("maker".into());
+        request.role = Some("side_a".into());
         assert!(request.validate().is_err());
         request.role = None;
         request.schema_version = 1;

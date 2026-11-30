@@ -66,11 +66,8 @@ pub(crate) fn decode_cursor(
     validate_id(&value.p).map_err(str::to_owned)?;
     validate_id(&value.a).map_err(str::to_owned)?;
     if !matches!(value.f.s.as_str(), "open" | "closed" | "all")
-        || !matches!(
-            value.f.k.as_deref(),
-            None | Some("basic" | "work-payment" | "work-stake-bond")
-        )
-        || !matches!(value.f.r.as_str(), "any" | "maker" | "taker")
+        || !matches!(value.f.k.as_deref(), None | Some("basic" | "channel"))
+        || !matches!(value.f.r.as_str(), "any" | "side_a" | "side_b")
     {
         return Err("cursor contains unknown filters".into());
     }
@@ -352,7 +349,7 @@ mod tests {
             p: payload.clone(),
             f: Filters {
                 s: "open".into(),
-                k: Some("work-payment".into()),
+                k: Some("channel".into()),
                 p: None,
                 r: "any".into(),
             },
@@ -373,7 +370,7 @@ mod tests {
         let normalized =
             normalize_list_request(request.clone(), "test-network", &genesis, &trust).unwrap();
         assert_eq!(normalized.payload, Some(payload));
-        assert_eq!(normalized.kind, Some("work-payment".into()));
+        assert_eq!(normalized.kind, Some("channel".into()));
         assert_eq!(normalized.limit, Some(64));
         assert!(
             normalize_list_request(request.clone(), "another-network", &genesis, &trust).is_err()
@@ -388,7 +385,7 @@ mod tests {
             let mut forged = cursor.clone();
             match mutation {
                 0 => forged.f.s = "unknown".into(),
-                1 => forged.f.r = "maker".into(),
+                1 => forged.f.r = "side_a".into(),
                 2 => forged.f.p = Some("1".into()),
                 3 => forged.h = Some(1),
                 _ => forged.f.k = Some("unknown".into()),
@@ -423,7 +420,7 @@ mod tests {
             "limit=65",
             "limit=01",
             "state=invalid",
-            "role=maker",
+            "role=side_a",
             "limit=1&limit=2",
             "unknown=1",
             "schema_version=1",

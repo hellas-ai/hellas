@@ -202,7 +202,7 @@ fn indexes_a_delegating_reshape_with_its_delegate() {
         indexer.get_coin(&ids[0]),
         Ok(Some(Coin {
             owner: settlement(1),
-            delegate: Some(node),
+            delegation: hellas_kernel::CoinDelegation::Plain(node.into_kernel()),
             value: 70,
         }))
     );
@@ -250,11 +250,15 @@ fn indexes_kernel_edge_parties_and_coin_transitions() {
         Some(indexed_edge)
     );
     assert_eq!(
-        indexer.get_edges_by_owner(&SettlementKey::from(indexed_edge.maker().owner())),
+        indexer.get_edges_by_owner(&SettlementKey::from(
+            indexed_edge.get(hellas_kernel::Side::A).owner()
+        )),
         vec![(edge_id, indexed_edge)]
     );
     assert_eq!(
-        indexer.get_edges_by_owner(&SettlementKey::from(indexed_edge.taker().owner())),
+        indexer.get_edges_by_owner(&SettlementKey::from(
+            indexed_edge.get(hellas_kernel::Side::B).owner()
+        )),
         vec![(edge_id, indexed_edge)]
     );
     assert_eq!(indexer.get_coin(&genesis_object_id(0)), Ok(None));
@@ -279,12 +283,16 @@ fn indexes_kernel_edge_parties_and_coin_transitions() {
     assert_eq!(indexer.all_edges_for_test().get(&edge_id).copied(), None);
     assert!(
         indexer
-            .get_edges_by_owner(&SettlementKey::from(indexed_edge.maker().owner()))
+            .get_edges_by_owner(&SettlementKey::from(
+                indexed_edge.get(hellas_kernel::Side::A).owner()
+            ))
             .is_empty()
     );
     assert!(
         indexer
-            .get_edges_by_owner(&SettlementKey::from(indexed_edge.taker().owner()))
+            .get_edges_by_owner(&SettlementKey::from(
+                indexed_edge.get(hellas_kernel::Side::B).owner()
+            ))
             .is_empty()
     );
     for (id, payout) in fixture.payout_ids().iter().zip(&fixture.outputs) {
@@ -323,10 +331,10 @@ fn same_party_edge_has_one_owner_membership_and_closes_cleanly() {
         funding,
         terms.clone(),
         PartyAuth::owner(Auth::webauthn(
-            passkey.sign(open_hash).expect("maker assertion"),
+            passkey.sign(open_hash).expect("party_a assertion"),
         )),
         PartyAuth::owner(Auth::webauthn(
-            passkey.sign(open_hash).expect("taker assertion"),
+            passkey.sign(open_hash).expect("party_b assertion"),
         )),
     );
     let close_hash = Tx::payload_hash(
@@ -340,10 +348,10 @@ fn same_party_edge_has_one_owner_membership_and_closes_cleanly() {
         edge,
         Proof::mutual(
             PartyAuth::owner(Auth::webauthn(
-                passkey.sign(close_hash).expect("maker close assertion"),
+                passkey.sign(close_hash).expect("party_a close assertion"),
             )),
             PartyAuth::owner(Auth::webauthn(
-                passkey.sign(close_hash).expect("taker close assertion"),
+                passkey.sign(close_hash).expect("party_b close assertion"),
             )),
         ),
         outputs,
@@ -389,7 +397,7 @@ fn duplicate_kernel_open_is_atomic_output_collision() {
     let cursor = indexer.cursor();
     let edge_id = edge_object_id(fixture.edge);
     let edge = indexer.all_edges_for_test().get(&edge_id).copied();
-    let maker_edges = indexer.get_edges_by_owner(&fixture.maker);
+    let party_a_edges = indexer.get_edges_by_owner(&fixture.party_a);
 
     let duplicate = block(&open_block, vec![Transaction::Kernel(fixture.open)]);
     assert_eq!(
@@ -398,7 +406,7 @@ fn duplicate_kernel_open_is_atomic_output_collision() {
     );
     assert_eq!(indexer.cursor(), cursor);
     assert_eq!(indexer.all_edges_for_test().get(&edge_id).copied(), edge);
-    assert_eq!(indexer.get_edges_by_owner(&fixture.maker), maker_edges);
+    assert_eq!(indexer.get_edges_by_owner(&fixture.party_a), party_a_edges);
 }
 
 #[test]
@@ -419,7 +427,7 @@ fn close_of_unknown_edge_is_typed_and_does_not_mutate() {
     );
     assert_eq!(indexer.cursor().height, 0);
     assert_eq!(indexer.all_edges_for_test().get(&edge_id).copied(), None);
-    assert!(indexer.get_edges_by_owner(&fixture.maker).is_empty());
+    assert!(indexer.get_edges_by_owner(&fixture.party_a).is_empty());
 }
 
 #[test]

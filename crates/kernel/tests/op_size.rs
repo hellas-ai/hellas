@@ -12,17 +12,7 @@ use hellas_kernel::{Auth, Funding, Payout, Proof, Terms, Tx, WebAuthnAssertion};
 
 #[test]
 fn tx_size_within_envelope() {
-    // The 6 KiB cap on `Tx` is a sanity guard, not a target. Opens and
-    // mutual closes deliberately carry bounded browser assertion bytes
-    // inline. Stack frames for `List<Tx, N>` scale linearly here.
-    //
-    // The cap was 5 KiB until the work-channel terms landed: a work
-    // payment carries a complete bond body inside its own, which is
-    // also why the encoded `Terms` maximum went from 335 to 555 bytes
-    // there. The cutover to one stake shape then brought that maximum
-    // back down to 360 and left this cap where it stood. Two deliberate
-    // steps, both pinned by the canonical goldens — this cap has only
-    // ever been widened, and 6 KiB is now slack rather than a fit.
+    // Both witnesses and the terms reveal are carried inline.
     assert!(
         size_of::<Tx>() <= 6 * 1024,
         "Tx size {} exceeds 6 KiB cap",
@@ -37,7 +27,7 @@ fn component_sizes() {
     // Mutual carries two inline Auth witnesses, so Proof is sized by the
     // WebAuthn worst case just like Tx::Open.
     assert!(
-        size_of::<Proof>() <= 2 * 2304 + 128,
+        size_of::<Proof>() <= 2 * 2304 + 1024,
         "Proof size {}",
         size_of::<Proof>()
     );
@@ -52,17 +42,15 @@ fn component_sizes() {
         "Funding size {}",
         size_of::<Funding>(),
     );
-    // An owner, an optional delegate and a value: the delegate took the
-    // cap from 64 to 96 bytes.
+    // A scoped delegate adds a price and expiry to a payout.
     assert!(
-        size_of::<Payout>() <= 96,
+        size_of::<Payout>() <= 152,
         "Payout size {}",
         size_of::<Payout>(),
     );
-    // A work payment holds a whole bond body, so `Terms` is sized by
-    // that nesting rather than by its own fields.
+    // Paid terms determine the bounded maximum encoded size.
     assert!(
-        size_of::<Terms>() <= 768,
+        size_of::<Terms>() <= 1056,
         "Terms size {}",
         size_of::<Terms>()
     );

@@ -2,10 +2,10 @@
 //! Consensus verification belongs to the chain client, not this transport module.
 include!(concat!(env!("OUT_DIR"), "/hellas_edge_index_aliases.rs"));
 pub use crate::pb::chain::{
-    edge_index_lease_answer::Answer as LeaseState, edge_index_object_answer::Answer as ObjectState,
+    edge_index_object_answer::Answer as ObjectState,
     edge_index_pending_answer::Answer as PendingState, edge_index_public_terms::Terms as TermsKind,
 };
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const PROOF_SCHEMA_VERSION: u32 = 1;
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -165,15 +165,12 @@ impl ListEdgesRequest {
         ) {
             return Err("unknown state");
         }
-        if !matches!(
-            self.kind.as_deref(),
-            None | Some("basic" | "work-payment" | "work-stake-bond")
-        ) {
+        if !matches!(self.kind.as_deref(), None | Some("basic" | "channel")) {
             return Err("unknown kind");
         }
         if !matches!(
             self.role.as_deref().unwrap_or("any"),
-            "any" | "maker" | "taker"
+            "any" | "side_a" | "side_b"
         ) {
             return Err("unknown role");
         }

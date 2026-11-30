@@ -574,6 +574,37 @@ mod genesis_allocation_tests {
     use crate::domain::SettlementKey;
 
     #[test]
+    fn shipped_devnet_payload_matches_genesis() {
+        crate::execution::test_support::run_qmdb(|runtime| async move {
+            let profile = hellas_genesis::ChainProfile::known(hellas_genesis::Chain::Devnet);
+            let genesis = profile.genesis();
+            let leader = genesis
+                .validators
+                .iter()
+                .map(|validator| {
+                    PublicKey::decode(hex::decode(&validator.public_key).unwrap().as_slice())
+                        .unwrap()
+                })
+                .min()
+                .unwrap();
+            let app = Application::new(
+                runtime.child("shipped_genesis"),
+                crate::domain::network_id(genesis).unwrap(),
+                crate::genesis_digest(genesis),
+                leader,
+                crate::config::genesis_allocations(genesis).unwrap(),
+                "chain",
+                ApplicationConfig::default(),
+            )
+            .await;
+            assert_eq!(
+                hex::encode(app.genesis_block().digest()),
+                hellas_genesis::HELLAS_DEVNET_GENESIS_PAYLOAD.trim(),
+            );
+        });
+    }
+
+    #[test]
     fn generated_network_exports_public_trust_bound_to_exact_genesis() {
         use commonware_cryptography::{Hasher as _, Sha256};
         let directory = tempfile::tempdir().unwrap();

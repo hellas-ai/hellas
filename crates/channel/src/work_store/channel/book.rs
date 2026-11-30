@@ -9,7 +9,7 @@ pub struct JobBook<F: Funding> {
     pub pending_proposal: Option<Digest>,
     pub jobs: BTreeMap<Digest, JobState<F>>,
     pub terminals: BTreeMap<Digest, JobTerminal<F>>,
-    pub proposal_nonce_high_water: u64,
+    pub proposal_nonces: BTreeMap<<F::Authorization as JobAuthorization>::Payer, u64>,
     pub(in crate::work_store) indeterminate: BTreeSet<Digest>,
 }
 
@@ -19,7 +19,7 @@ impl<F: Funding> Default for JobBook<F> {
             pending_proposal: None,
             jobs: BTreeMap::new(),
             terminals: BTreeMap::new(),
-            proposal_nonce_high_water: 0,
+            proposal_nonces: BTreeMap::new(),
             indeterminate: BTreeSet::new(),
         }
     }
@@ -43,8 +43,11 @@ impl<F: Funding> JobBook<F> {
         self.terminals.values()
     }
     /// Highest nonce ever proposed, including jobs that have ended.
-    pub const fn proposal_nonce_high_water(&self) -> u64 {
-        self.proposal_nonce_high_water
+    pub fn proposal_nonce_high_water(
+        &self,
+        payer: <F::Authorization as JobAuthorization>::Payer,
+    ) -> u64 {
+        self.proposal_nonces.get(&payer).copied().unwrap_or(0)
     }
 
     /// Proposal whose reply is still uncertain. Retrying preserves its exact bytes.
@@ -153,8 +156,9 @@ impl<F: Funding> JobBook<F> {
             };
         }
         self.refuse_if_terminated(job.work_id, "proposing a job")?;
+        let payer = job.authorization.payer();
         let nonce = job.authorization.proposal_nonce();
-        if nonce <= self.proposal_nonce_high_water {
+        if nonce <= self.proposal_nonce_high_water(payer) {
             return Err(ChannelStateError::WrongChannel {
                 field: "proposal_nonce",
             });
@@ -168,15 +172,13 @@ impl<F: Funding> JobBook<F> {
             self.pending_proposal = Some(job.work_id);
         }
         self.jobs.insert(job.work_id, job);
-        self.proposal_nonce_high_water = nonce;
+        self.proposal_nonces.insert(payer, nonce);
         Ok(Applied::Changed)
     }
     pub fn accept(
         &mut self,
         id: Digest,
         signature: F::Signature,
-        now: F::Clock,
-        role: Role,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "co-signing a job")?;
         if job.provider_signature == Some(signature) {
@@ -188,12 +190,6 @@ impl<F: Funding> JobBook<F> {
                 phase: job.phase.name(),
             });
         }
-        if role == Role::Provider && now > job.authorization.acceptance_deadline() {
-            return Err(ChannelStateError::AcceptanceLate {
-                now: now.diagnostic(),
-                deadline: job.authorization.acceptance_deadline().diagnostic(),
-            });
-        }
         job.provider_signature = Some(signature);
         job.phase = JobPhase::Accepted;
         if self.pending_proposal == Some(id) {
@@ -201,7 +197,12 @@ impl<F: Funding> JobBook<F> {
         }
         Ok(Applied::Changed)
     }
-    pub fn run(&mut self, id: Digest, now: F::Clock) -> Result<Applied, ChannelStateError> {
+    pub fn run(
+        &mut self,
+        id: Digest,
+        now: F::Clock,
+        deadline: F::Clock,
+    ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "a running marker")?;
         match job.phase {
             JobPhase::Running | JobPhase::Streaming => return Ok(Applied::Redundant),
@@ -213,10 +214,10 @@ impl<F: Funding> JobBook<F> {
                 });
             }
         }
-        if now > job.authorization.terminal_deadline() {
+        if now > deadline {
             return Err(ChannelStateError::DispatchLate {
                 now: now.diagnostic(),
-                deadline: job.authorization.terminal_deadline().diagnostic(),
+                deadline: deadline.diagnostic(),
             });
         }
         job.phase = JobPhase::Running;

@@ -14,6 +14,9 @@ import "hellas/v1/hellas.proto";
 service Work {
   rpc Open(.hellas.v1.OpenRequest) returns (.hellas.v1.OpenResponse);
 
+  // The receiver verifies the caller's consent before journaling its own.
+  rpc AgreeClose(AgreeCloseRequest) returns (AgreeCloseResponse);
+
   // One bilateral acceptance. The client sends the authorization it has
   // already signed; the provider answers with its co-signature or with
   // one refusal code.
@@ -44,34 +47,12 @@ service Work {
   rpc AdmitCertificate(AdmitCertificateRequest) returns (AdmitCertificateResponse);
 }
 
-// The carrier for the offline two-Open handshake: how the bond and the
-// payment channel that every call above presumes get opened by two
-// endpoints that have never met.
-//
-// A separate service from `Work` because it is a separate lifetime. The
-// handler here owns a setup journal and no channel; the handler there
-// owns a channel and no setup journal. Folding them into one service
-// would make every paid method answer for a channel that does not exist
-// yet, and every setup method answer for one that already does.
+// Exchanges the two consents for one funded channel open.
 service WorkSetup {
   rpc Open(.hellas.v1.OpenRequest) returns (.hellas.v1.OpenResponse);
   rpc RequestOffer(RequestOfferRequest) returns (RequestOfferResponse);
 
-  // One step of the handshake: the caller offers the revision it holds,
-  // and is answered with the revision that extends it.
-  //
-  // Symmetric in shape and asymmetric in who acts. The client drives,
-  // because the client dials: it asks with nothing and is given the
-  // provider's bond proposal, it asks with its own countersigned
-  // payment proposal and is given the provider's countersignature.
-  //
-  // The provider journals every revision — the one it imports and the
-  // one it signs — before either leaves the process, which is
-  // `SetupStore`'s rule and the reason this is not a function that
-  // signs in the handler.
-  //
-  // A replay of the same call returns the same bytes and writes
-  // nothing: the journal recognises a revision it already holds.
+  // Each endpoint journals a revision before returning it.
   rpc ExchangeSetup(ExchangeSetupRequest) returns (ExchangeSetupResponse);
 }
 
@@ -80,6 +61,8 @@ message RequestOfferRequest {
   bytes client_key = 2;
   repeated bytes funding_coins = 3;
   bytes signature = 4;
+  // Canonical terms accepted from the quote, empty for a fresh quote.
+  bytes quoted_terms = 5;
 }
 
 message RequestOfferResponse {
@@ -92,18 +75,10 @@ message RequestOfferResponse {
 
 message Quote {
   bytes provider_channel_policy = 1;
-  PaymentEdgeValues required = 2;
-  uint64 omission_bond = 3;
-  uint64 funding_value = 4;
-}
-
-message PaymentEdgeValues {
-  uint64 value = 1;
-  uint64 reserve = 2;
-  uint64 base_fee = 3;
-  uint64 slot_fee = 4;
-  uint64 proof_fee = 5;
-  uint64 lifetime_fee = 6;
+  bytes channel_terms = 2;
+  uint64 funding_value = 3;
+  uint64 observed_height = 4;
+  uint32 input_count = 5;
 }
 
 message OfferGranted { bytes offer = 1; }
@@ -117,14 +92,14 @@ enum OfferRefusalCode {
   OFFER_REFUSAL_CODE_UNSPECIFIED = 0;
   OFFER_REFUSAL_CODE_NO_POLICY = 1;
   OFFER_REFUSAL_CODE_NEEDS_FUNDING = 2;
-  OFFER_REFUSAL_CODE_NO_STAKE_AVAILABLE = 3;
+  OFFER_REFUSAL_CODE_NO_FUNDING_AVAILABLE = 3;
   OFFER_REFUSAL_CODE_OFFER_LIMIT = 4;
 }
 
 message ExchangeSetupRequest {
   // Required even when bundle is empty; checked against the selected journal.
-  bytes bond_edge = 2;
-  // Canonical `WorkChannelSetupBundleV2` the caller has journaled, or
+  bytes setup_id = 2;
+  // Canonical `ChannelSetup` the caller has journaled, or
   // empty to ask for the provider's own proposal.
   //
   // Empty is unambiguous rather than a sentinel: no revision encodes to
@@ -132,7 +107,7 @@ message ExchangeSetupRequest {
   // with.
   //
   // The selector only chooses a journal. Bundle terms and signatures must
-  // independently agree with that journal's authenticated bond and parties.
+  // independently agree with that journal's authenticated terms and parties.
   bytes bundle = 1;
 }
 
@@ -144,7 +119,7 @@ message ExchangeSetupResponse {
 }
 
 message SetupAdvanced {
-  // Canonical `WorkChannelSetupBundleV2`: the revision the answering
+  // Canonical `ChannelSetup`: the revision the answering
   // endpoint has journaled, which is the caller's own plus whatever
   // this endpoint added to it.
   bytes bundle = 1;
@@ -160,6 +135,15 @@ enum FundingKind {
 message WorkRoute {
   FundingKind funding_kind = 1;
   bytes channel_id = 2; // Exactly 32 bytes; required on every Work request.
+}
+
+message AgreeCloseRequest {
+  WorkRoute route = 1;
+  bytes consent = 2;
+}
+
+message AgreeCloseResponse {
+  bytes consent = 1;
 }
 
 message GetStandingRequest {

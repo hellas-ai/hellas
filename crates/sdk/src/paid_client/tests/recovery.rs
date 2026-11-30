@@ -174,7 +174,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 .await
                 .unwrap()
                 .state()
-                .last_payment()
+                .last_payment(hellas_kernel::Side::A)
                 .is_none()
         );
         assert_no_payloads(fixture.root.path());
@@ -233,7 +233,10 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         for restart in 0..2 {
             let store = fixture.store(Role::Client).await;
             assert!(store.state().job_by_id(lost).is_some());
-            assert_eq!(store.state().last_payment().is_some(), restart == 1);
+            assert_eq!(
+                store.state().last_payment(hellas_kernel::Side::A).is_some(),
+                restart == 1
+            );
             for job in store.state().jobs() {
                 assert!(job.prepared_input().is_empty());
                 assert!(job.transcript().is_empty());
@@ -250,10 +253,13 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 );
             }
             let content = store.content_store();
-            let client = ClientService::new(ClientEndpoint::recover(store, signer(1)).unwrap());
+            let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
             client
                 .observer()
-                .observe_ready(fixture.ready.clone())
+                .observe_ready(
+                    fixture.ready.clone(),
+                    hellas_channel::test_support::channel::now_ms(),
+                )
                 .await
                 .unwrap();
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
@@ -261,6 +267,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 .unwrap();
             let mut session = PaidWorkSession {
                 provider_assurance: Assurance::ProducerSigned,
+                setup_id: fixture.proposal.setup_id(),
                 args: PaidWorkOptions {
                     content,
                     config: fixture.config.clone(),
@@ -269,9 +276,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     apple_policy: Default::default(),
                     assurance: Assurance::ProducerSigned,
                     expected_price: PRICE,
-                    acceptance_blocks: 50,
-                    terminal_blocks: 100,
-                    payment_blocks: 200,
+                    max_lock: Default::default(),
                     timeout: Some(Duration::from_secs(5)),
                 },
                 descriptor: fixture.descriptor.clone(),
@@ -301,7 +306,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             assert!(!session.needs_recovery);
             assert_eq!(
                 provider
-                    .with_state(|state| state.ledger().credited_cumulative())
+                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
                     .await
                     .unwrap(),
                 PRICE

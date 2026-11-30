@@ -14,7 +14,6 @@ use hellas_admission::{Ask, Book, Discharged};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
 use hellas_auth::authority::{ResourceId, Revision, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
-use hellas_channel::model::work::bound_result_digest;
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{
     Applied, Channel, JobBook, JobPhase, JobState, JobTerminal, Role,
@@ -329,7 +328,7 @@ impl State {
                     client,
                 },
                 ledger: (),
-                role: Role::Provider,
+                side: Role::Provider,
                 book: JobBook::default(),
             },
         );
@@ -681,7 +680,7 @@ impl State {
                     },
                     Role::Provider,
                 )?;
-                book.accept(id, *provider_signature, now, Role::Provider)?;
+                book.accept(id, *provider_signature)?;
                 if self
                     .admissions
                     .insert(
@@ -726,6 +725,7 @@ impl State {
                     .and_then(|c| c.job_book().job_by_id(*work))
                     .ok_or(GrantError::OutOfScope)?;
                 self.check_resource(job.authorization())?;
+                let deadline = job.authorization().terminal_deadline_ms;
                 execution.replay(self, grant, now)?;
                 self.grants
                     .get(&grant)
@@ -736,7 +736,7 @@ impl State {
                     .get_mut(&channel.0)
                     .ok_or(GrantError::Unauthorized)?
                     .book
-                    .run(*work, now)?
+                    .run(*work, now, deadline)?
                     == Applied::Redundant
                 {
                     return Err(NodeStoreError::Malformed);
@@ -902,7 +902,7 @@ impl State {
         }
         if let Some(r) = &result {
             if r.result.work_id != work
-                || (r.result.outcome == hellas_channel::model::work::ResultOutcome::Finished)
+                || (r.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished)
                     != (outcome == GrantOutcome::Finished)
                 || matches!(
                     outcome,
@@ -914,7 +914,7 @@ impl State {
             verify(
                 provider_key,
                 r.signature,
-                bound_result_digest(self.network, channel.0, &r.result),
+                r.result.digest(self.network, channel.0),
             )?;
         } else if outcome == GrantOutcome::Finished {
             return Err(NodeStoreError::Malformed);
@@ -1050,7 +1050,7 @@ impl State {
                 .map(|c| {
                     Ok(StoredChannel {
                         identity: c.funding.clone(),
-                        nonce: c.book.proposal_nonce_high_water(),
+                        nonce: c.book.proposal_nonce_high_water(()),
                         jobs: c
                             .book
                             .jobs()
@@ -1243,7 +1243,7 @@ impl State {
                     verify(
                         grant_producer(state.provider()?)?,
                         r.signature,
-                        bound_result_digest(state.network, id.0, &r.result),
+                        r.result.digest(state.network, id.0),
                     )?;
                 }
                 if book.jobs.contains_key(&work)
@@ -1262,7 +1262,7 @@ impl State {
                     return Err(NodeStoreError::Malformed);
                 }
             }
-            book.proposal_nonce_high_water = c.nonce;
+            book.proposal_nonces.insert((), c.nonce);
             if state
                 .channels
                 .insert(
@@ -1270,7 +1270,7 @@ impl State {
                     Channel {
                         funding: c.identity,
                         ledger: (),
-                        role: Role::Provider,
+                        side: Role::Provider,
                         book,
                     },
                 )
@@ -1380,14 +1380,14 @@ impl State {
                         matches!(terminal.phase, JobPhase::Running | JobPhase::Streaming)
                             && t.result.as_ref().is_some_and(|r| {
                                 r.result.outcome
-                                    == hellas_channel::model::work::ResultOutcome::Finished
+                                    == hellas_channel::model::work::WorkResultOutcome::Finished
                             })
                     }
                     GrantOutcome::Failed => {
                         matches!(terminal.phase, JobPhase::Running | JobPhase::Streaming)
                             && t.result.as_ref().is_none_or(|r| {
                                 r.result.outcome
-                                    == hellas_channel::model::work::ResultOutcome::Failed
+                                    == hellas_channel::model::work::WorkResultOutcome::Failed
                             })
                     }
                 };

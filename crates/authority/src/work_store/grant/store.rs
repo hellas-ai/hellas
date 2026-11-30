@@ -19,7 +19,7 @@ use hellas_auth::authority::{Revision, UnixMillis};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
 use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
-use hellas_channel::work_store::{Applied, JobPhase, Role};
+use hellas_channel::work_store::{Applied, JobPhase};
 use hellas_kernel::NetworkId;
 use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
@@ -32,7 +32,7 @@ pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
 mod tests;
 
 // Includes a maximum-depth dispatch audit record and terminal/accounting growth.
-pub(super) const TERMINAL_HEADROOM: usize = 5120;
+pub(super) const TERMINAL_HEADROOM: usize = 5376;
 pub(crate) const MAX_OPEN_JOBS: usize = ledger::MAX_CONCURRENT as usize;
 // Every admitted job can still require Dispatch + Terminal, plus the frame
 // crossing the soft boundary. These metadata records fit the common byte tail.

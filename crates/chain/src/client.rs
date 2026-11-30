@@ -3,7 +3,7 @@ use crate::{
     ConsensusInfo, FinalizedBlock, FinalizedBlockQuery, LatestBlock, LightClient, ObjectSnapshot,
     QueryError, Verified,
 };
-use hellas_kernel::{Encode as _, Move as KernelMove, Tx as KernelTx};
+use hellas_kernel::Encode as _;
 use hellas_rpc::{
     SubmitTxOutcome as DomainSubmitTxOutcome,
     call::StreamingCall,
@@ -70,6 +70,15 @@ pub struct RemoteLightClient {
 impl RemoteLightClient {
     pub(crate) fn pinned_network(&self) -> hellas_kernel::NetworkId {
         self.proof_verifier.network()
+    }
+
+    /// The first `next` subscribes and immediately wakes the caller for a verified
+    /// read. An observer can race even subscription establishment against its health timer.
+    pub fn watch_finalized(&self) -> FinalizedBlocks {
+        FinalizedBlocks {
+            stream: None,
+            client: self.clone(),
+        }
     }
 
     /// Follows finalized blocks from now on. Take it before the read whose
@@ -183,11 +192,8 @@ async fn submit_over(
     client: &LightClientClientImpl<MuxTransport>,
     tx: Transaction,
 ) -> Result<DomainSubmitTxOutcome, QueryError> {
-    if let Transaction::Kernel(KernelTx::Move {
-        action: KernelMove::RespondPaymentClose(response),
-    }) = tx
-    {
-        let mut bytes = vec![0_u8; hellas_kernel::PaymentCloseResponse::MAX_ENCODED_SIZE];
+    if let Some(response) = tx.response() {
+        let mut bytes = vec![0_u8; response.encoded_size()];
         let written = response.write_to(&mut bytes);
         bytes.truncate(written);
         let response = client
@@ -401,12 +407,7 @@ impl LightClient for RemoteLightClient {
             // and `validation_ms` run inside this interval rather than
             // beside it, so adding all three over-counts — which is the
             // safe direction for a floor that fails closed.
-            let responding = matches!(
-                &tx,
-                Transaction::Kernel(KernelTx::Move {
-                    action: KernelMove::RespondPaymentClose(_),
-                })
-            );
+            let responding = tx.response().is_some();
             let called = Timing::start();
             let outcome = match this.rpc().await {
                 Ok(client) => submit_over(&client, tx).await,

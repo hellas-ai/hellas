@@ -31,7 +31,7 @@ use crate::{
 ///
 /// `owner` is the key that controls the coin outright. `delegate`, when
 /// present, is the one other key that may spend it — and only to fund a
-/// work open or bond under its own signature, never to produce a coin.
+/// channel open under its own signature, never to produce a coin.
 /// Only the owner can set or clear it, and only by consuming the coin in
 /// a [`crate::Reshape`].
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -143,25 +143,9 @@ pub struct PartyKeys {
 }
 
 impl PartyKeys {
-    /// Commits the ordinary funding delegation for this party.
-    #[must_use]
-    pub const fn new(owner: Key, signer: Key, delegate: Option<Key>) -> Self {
-        Self::with_delegation(owner, signer, crate::CoinDelegation::plain(delegate))
-    }
-
-    /// Returns the node authorized by the payout delegation.
-    #[must_use]
-    pub const fn payout_delegate(self) -> Option<Key> {
-        self.payout_delegation.key()
-    }
-
     /// Creates a party's committed keys.
     #[must_use]
-    pub const fn with_delegation(
-        owner: Key,
-        signer: Key,
-        payout_delegation: crate::CoinDelegation,
-    ) -> Self {
+    pub const fn new(owner: Key, signer: Key, payout_delegation: crate::CoinDelegation) -> Self {
         Self {
             owner,
             signer,
@@ -173,7 +157,7 @@ impl PartyKeys {
     /// same key and its payouts are undelegated.
     #[must_use]
     pub const fn sole(key: Key) -> Self {
-        Self::new(key, key, None)
+        Self::new(key, key, crate::CoinDelegation::None)
     }
 
     /// Returns the owning principal.
@@ -263,55 +247,33 @@ impl Decode for PartyKeys {
         let owner = decode_field(buf, &mut consumed)?;
         let signer = decode_field(buf, &mut consumed)?;
         let payout_delegate = decode_field(buf, &mut consumed)?;
-        Ok((
-            Self::with_delegation(owner, signer, payout_delegate),
-            consumed,
-        ))
+        Ok((Self::new(owner, signer, payout_delegate), consumed))
     }
 }
 
 /// Positional party keys committed by an edge.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub struct Parties {
-    maker: PartyKeys,
-    taker: PartyKeys,
-}
+pub struct Parties([PartyKeys; 2]);
 
 impl Parties {
-    /// Returns the keys bound to a stable funded slot.
+    /// Returns the keys bound to this side.
     #[must_use]
-    pub const fn get(&self, side: crate::Side) -> PartyKeys {
-        match side {
-            crate::Side::A => self.maker,
-            crate::Side::B => self.taker,
-        }
+    pub const fn get(self, side: crate::Side) -> PartyKeys {
+        *side.get(&self.0)
     }
 
-    /// Creates the positional parties for a bilateral edge.
+    /// Creates both sides in their canonical order.
     #[must_use]
-    pub const fn new(maker: PartyKeys, taker: PartyKeys) -> Self {
-        Self { maker, taker }
+    pub const fn new(a: PartyKeys, b: PartyKeys) -> Self {
+        Self([a, b])
     }
 
-    /// Returns the maker's committed keys.
-    #[must_use]
-    pub const fn maker(self) -> PartyKeys {
-        self.maker
-    }
-
-    /// Returns the taker's committed keys.
-    #[must_use]
-    pub const fn taker(self) -> PartyKeys {
-        self.taker
-    }
-
-    /// True when `payout` lands exactly at one of the two committed
-    /// destinations. Which one, and how often, is free: multiplicity is
-    /// not a rule, and zero-value payouts are legal.
+    /// Whether either side committed this payout destination.
     #[must_use]
     pub fn is_destination(self, payout: Payout, owner_signed: bool) -> bool {
-        self.maker.is_destination(payout, owner_signed)
-            || self.taker.is_destination(payout, owner_signed)
+        self.0
+            .iter()
+            .any(|party| party.is_destination(payout, owner_signed))
     }
 }
 
@@ -319,22 +281,23 @@ impl Encode for Parties {
     const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE + 2 * PartyKeys::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        ENVELOPE_SIZE + self.maker.encoded_size() + self.taker.encoded_size()
+        ENVELOPE_SIZE + self.0.iter().map(Encode::encoded_size).sum::<usize>()
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::PARTIES);
-        self.maker.encode_to(writer);
-        self.taker.encode_to(writer);
+        for party in &self.0 {
+            party.encode_to(writer);
+        }
     }
 }
 
 impl Decode for Parties {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut consumed = decode_envelope(buf, tag::PARTIES)?;
-        let maker = decode_field(buf, &mut consumed)?;
-        let taker = decode_field(buf, &mut consumed)?;
-        Ok((Self::new(maker, taker), consumed))
+        let a = decode_field(buf, &mut consumed)?;
+        let b = decode_field(buf, &mut consumed)?;
+        Ok((Self::new(a, b), consumed))
     }
 }
 
@@ -351,6 +314,10 @@ pub struct Edge {
 }
 
 impl Edge {
+    #[allow(
+        clippy::large_types_passed_by_value,
+        reason = "edge owns the copied parties"
+    )]
     const fn new(
         value: u64,
         reserve: u64,
@@ -378,6 +345,10 @@ impl Edge {
     /// projection prices an open it has not submitted, and holds funding
     /// values without holding [`Coin`]s. Summing is the caller's; what
     /// the sum buys is here.
+    #[allow(
+        clippy::large_types_passed_by_value,
+        reason = "edge owns the copied parties"
+    )]
     pub(super) fn open(
         total: u64,
         parties: Parties,
@@ -404,23 +375,18 @@ impl Edge {
     /// open-time close reserve not consumed by this close kind. The committed
     /// close fee is priced by the fee schedule stored on the edge at open time,
     /// so current block fees cannot make an already-open edge unclosable.
-    ///
-    /// The distributed total is returned rather than discarded because
-    /// the work-payment proofs derive their payout split from it, and a
-    /// second [`Self::close_value`] call there would be a second place
-    /// for the two to disagree.
     pub(super) fn closes<const N: usize>(
         self,
         coins: &List<(CoinId, Coin), N>,
         close_cost: Cost,
-    ) -> Result<u64, InvalidCloseReason> {
+    ) -> Result<(), InvalidCloseReason> {
         let expected = self
             .close_value(close_cost)
             .ok_or(InvalidCloseReason::ReserveTooSmall)?;
         match Self::total(coins) {
             None => Err(InvalidCloseReason::PayoutOverflow),
             Some(total) if total != expected => Err(InvalidCloseReason::ValueMismatch),
-            Some(_) => Ok(expected),
+            Some(_) => Ok(()),
         }
     }
 
@@ -430,7 +396,7 @@ impl Edge {
 
     /// Returns the three numbers a close distributes from.
     ///
-    /// The projection exists because the work-payment settlement
+    /// The projection exists because paid channel settlement
     /// arithmetic is public and an endpoint cannot hold an [`Edge`]: it
     /// reads a finalized edge's values from a light client. Keeping the
     /// formula on the values, and this type as the only way to reach it,
@@ -640,7 +606,7 @@ mod tests {
         let owner = Key::from_bytes([1; Key::LENGTH]);
         let signer = Key::from_bytes([2; Key::LENGTH]);
         let foreign = Key::from_bytes([3; Key::LENGTH]);
-        let split = PartyKeys::new(owner, signer, Some(signer));
+        let split = PartyKeys::new(owner, signer, crate::CoinDelegation::Plain(signer));
         assert_eq!(split.authority_of(owner), Some(Authority::Owner));
         assert_eq!(split.authority_of(signer), Some(Authority::Signer));
         assert_eq!(split.authority_of(foreign), None);
@@ -684,7 +650,22 @@ mod tests {
         );
         let mut delegated_buf = [0; Coin::MAX_ENCODED_SIZE + 1];
         assert_canonical_round_trip(delegated, &mut delegated_buf);
-        assert_eq!(delegated.encoded_size(), Coin::MAX_ENCODED_SIZE);
+        let scoped = Coin::with_delegation(
+            coin.owner(),
+            crate::CoinDelegation::Scoped(
+                Key::from_bytes([9; Key::LENGTH]),
+                crate::DepositScope {
+                    max_deposit: 2,
+                    max_award: 1,
+                    remainder: crate::PayloadHash::default(),
+                    max_job_price: 5,
+                    expiry: BlockHeight::new(100),
+                },
+            ),
+            23,
+        );
+        assert_canonical_round_trip(scoped, &mut delegated_buf);
+        assert_eq!(scoped.encoded_size(), Coin::MAX_ENCODED_SIZE);
 
         let edge = Edge::new(
             100,
@@ -696,7 +677,7 @@ mod tests {
                 PartyKeys::new(
                     Key::from_bytes([3; Key::LENGTH]),
                     Key::from_bytes([5; Key::LENGTH]),
-                    Some(Key::from_bytes([6; Key::LENGTH])),
+                    crate::CoinDelegation::Plain(Key::from_bytes([6; Key::LENGTH])),
                 ),
             ),
             TermsHash::from_bytes([4; TermsHash::LENGTH]),

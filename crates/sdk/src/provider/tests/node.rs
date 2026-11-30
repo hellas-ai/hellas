@@ -6,7 +6,7 @@ use hellas_channel::test_support::channel::{
 use hellas_channel::work::WorkBackend;
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint};
-use hellas_channel::work_store::{ChannelStore, JobPhase, Role, SetupStore};
+use hellas_channel::work_store::{ChannelStore, JobPhase, SetupStore};
 use hellas_kernel::{EdgeId, NetworkId, PartyKeys, Secp256k1Signer, Secp256k1Verifier};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{
@@ -31,12 +31,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hellas_auth::Digest;
 use hellas_auth::ProducerSigningKey;
 use hellas_chain::{LatestBlock, QueryError, WorkChannelQuery, WorkChannelSnapshot};
-use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
+use hellas_channel::model::bundle::ChannelSetup;
 use hellas_channel::model::setup::ProviderChannelPolicy;
 use hellas_channel::model::work::{
-    JobDeadlines, PaidChannelPolicyV1, PaidJobAuthorizationV2, PrivateRecord as _,
-    decode_transcript, delivery_request_digest, encode_transcript, next_payment,
-    payment_binding_digest, private_policy_commitment, result_digest, signing_hash, work_id,
+    PrivateRecord as _, WorkAuthorization, decode_transcript, delivery_request_digest,
+    encode_transcript, next_payment, payment_binding_digest, result_digest, signing_hash, work_id,
 };
 use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
@@ -45,10 +44,9 @@ use hellas_channel::work_store::{
     Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, TerminalOutcome,
 };
 use hellas_kernel::{
-    Auth, BlockHeight, BufferWriter, CoinId, Decode as _, Edge, EdgeValues, Encode as _, Fees,
-    Funding, LeaseSlots, List, MAX_PARTY_INPUTS, MAX_START_VALIDITY_BLOCKS, Move, Parties, Party,
-    Payout, PendingPaymentClose, Proof, RegistryChunk, RegistryNamespace, RegistryRecordTag,
-    StartId, Terms, Tx, WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms, Writer as _,
+    Auth, BlockHeight, BufferWriter, ChannelAction, ChannelRecord as Contest, ChannelTerms, CoinId,
+    Decode as _, Edge, Encode as _, Fees, Funding, List, MAX_PARTY_INPUTS, Move, Parties, Proof,
+    RegistryChunk, Side, StartId, StartKind, Terms, Tx, Writer as _,
 };
 use hellas_rpc::call::WithTrailer;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
@@ -210,7 +208,7 @@ async fn work_setup_routes_only_the_vouched_dialling_peer() {
         .expect("the client dials the WorkSetup ALPN");
     WorkSetupClientImpl::new(IrohTransport::new(connection))
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: proposed().setup_id().as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await
@@ -319,7 +317,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
     let first = tokio::spawn(async move {
         WorkSetupClientImpl::new(first_transport)
             .exchange_setup(ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: proposed().setup_id().as_bytes().to_vec(),
                 bundle: Vec::new(),
             })
             .await
@@ -332,7 +330,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
     let second = tokio::spawn(async move {
         WorkSetupClientImpl::new(second_transport)
             .exchange_setup(ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: proposed().setup_id().as_bytes().to_vec(),
                 bundle: Vec::new(),
             })
             .await
@@ -367,7 +365,7 @@ async fn exchange_routed_setup(
     setup: &MountedSetup,
     content: hellas_store::content::DiskStore,
     client_secret: u8,
-    selected_bond: EdgeId,
+    setup_id: hellas_channel::model::bundle::SetupId,
 ) -> ExchangeSetupResponse {
     let local_peer = PeerId::from_bytes(*server.id().as_bytes());
     let directory = Arc::new(PeerDirectory::with_config(
@@ -426,7 +424,7 @@ async fn exchange_routed_setup(
         .expect("the routed setup client dials");
     let response = WorkSetupClientImpl::new(IrohTransport::new(connection.clone()))
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: selected_bond.as_bytes().to_vec(),
+            setup_id: setup_id.as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await
@@ -437,11 +435,11 @@ async fn exchange_routed_setup(
     response
 }
 
-fn advanced_setup_bundle(response: ExchangeSetupResponse) -> WorkChannelSetupBundleV2 {
+fn advanced_setup_bundle(response: ExchangeSetupResponse) -> ChannelSetup {
     let Some(exchange_setup_response::Outcome::Advanced(advanced)) = response.outcome else {
         panic!("a configured peer receives its setup proposal")
     };
-    match WorkChannelSetupBundleV2::decode(&advanced.bundle) {
+    match ChannelSetup::decode(&advanced.bundle) {
         Ok(bundle) => bundle,
         Err(error) => panic!("the routed setup proposal decodes: {error}"),
     }
@@ -515,7 +513,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             first_secret,
-            first.bond_edge(),
+            first.proposed().setup_id(),
         )
         .await,
     );
@@ -526,7 +524,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             second_secret,
-            second.bond_edge(),
+            second.proposed().setup_id(),
         )
         .await,
     );
@@ -537,19 +535,19 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
         "the two peers do not receive one global first mount",
     );
     assert_eq!(
-        first_bundle.bond_terms().parties.taker().signer(),
+        first_bundle.parties().get(Side::A).signer(),
         first.client().party_key(),
         "the first peer reaches the journal configured for its client",
     );
     assert_eq!(
-        second_bundle.bond_terms().parties.taker().signer(),
+        second_bundle.parties().get(Side::A).signer(),
         second.client().party_key(),
         "the second peer reaches the journal configured for its client",
     );
 
     assert!(
         setup_mount
-            .service(&TransportContext::default(), first.bond_edge())
+            .service(&TransportContext::default(), first.proposed().setup_id())
             .unwrap()
             .is_none(),
         "an absent identity has no route",
@@ -561,7 +559,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
                     peer: Some(PeerIdentity(first_peer.into_bytes())),
                     ..TransportContext::default()
                 },
-                first.bond_edge()
+                first.proposed().setup_id()
             )
             .unwrap()
             .is_none(),
@@ -571,25 +569,25 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
         setup_mount
             .service(
                 &vouched_context(PeerId::from_bytes([0xff; 32])),
-                first.bond_edge()
+                first.proposed().setup_id()
             )
             .unwrap()
             .is_none(),
         "an unknown vouched peer has no route",
     );
     let exact_first = setup_mount
-        .service(&vouched_context(first_peer), first.bond_edge())
+        .service(&vouched_context(first_peer), first.proposed().setup_id())
         .unwrap()
         .expect("the first route owns one exact setup service");
     assert!(
         setup_mount
-            .mount(first_peer, first.bond_edge(), &exact_first)
+            .mount(first_peer, first.proposed().setup_id(), &exact_first)
             .is_err(),
         "a duplicate mount is refused without replacing the original",
     );
     assert!(
         setup_mount
-            .service(&vouched_context(first_peer), first.bond_edge())
+            .service(&vouched_context(first_peer), first.proposed().setup_id())
             .unwrap()
             .is_some(),
         "the original mount remains usable",
@@ -629,7 +627,7 @@ fn upload_messages(
     AcceptWorkRequest,
     Vec<hellas_rpc::pb::content::UploadRequest>,
 ) {
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let key = [OfferFixture::first(), OfferFixture::second()]
         .into_iter()
         .find(|offer| offer.descriptor().channel().id() == authorization.channel_id)
@@ -709,7 +707,7 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
         setup_mount
             .service(
                 &vouched_context(first_route_peer()),
-                OfferFixture::first().bond_edge()
+                OfferFixture::first().proposed().setup_id()
             )
             .unwrap()
             .is_none(),
@@ -758,14 +756,14 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     let second_setup = setup_mount
         .service(
             &vouched_context(second_route_peer()),
-            OfferFixture::second().bond_edge(),
+            OfferFixture::second().proposed().setup_id(),
         )
         .unwrap()
         .expect("B's setup route remains mounted");
     let response: WithTrailer<ExchangeSetupResponse> = second_setup
         .exchange_setup(
             ExchangeSetupRequest {
-                bond_edge: second.bond_edge().as_bytes().to_vec(),
+                setup_id: second.payment_edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             },
             vouched_context(second_route_peer()),
@@ -776,7 +774,7 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     let proposal = advanced_setup_bundle(response.response);
     assert_eq!(proposal.revision(), 1, "B remains at revision one");
     assert_eq!(
-        proposal.bond_terms().parties.taker().signer(),
+        proposal.parties().get(Side::A).signer(),
         second.client().party_key(),
         "B still receives B's configured proposal",
     );
@@ -836,7 +834,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     source.block_next_read(BlockedRead {
-        bond: first.bond_edge(),
+        edge: first.payment_edge(),
         entered: entered.clone(),
         release: release.clone(),
     });
@@ -856,7 +854,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
 
     let mut expired_authorization = first.authorization();
     expired_authorization.proposal_nonce = 2;
-    expired_authorization.acceptance_deadline = ORIGIN - 1;
+    expired_authorization.anchor = anchor(1);
     let expired_id = work_id(first.descriptor().channel(), &expired_authorization);
     let expired = AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -865,17 +863,25 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
         authorization: expired_authorization.encode(),
         client_signature: first
             .client()
-            .sign(signing_hash(expired_id))
+            .sign(
+                first
+                    .descriptor()
+                    .channel()
+                    .job_consent(expired_id, Side::A),
+            )
             .as_bytes()
             .to_vec(),
         prepared_input: first_request.prepared_input.clone(),
     };
-    let response = tokio::time::timeout(
-        HANG_GUARD,
-        accept_mounted_route(&work_mount, first_route_peer(), expired),
-    )
-    .await
-    .expect("known expiry does not wait for admission");
+    let response =
+        tokio::time::timeout(
+            HANG_GUARD,
+            service.accept_with_anchor(&expired, None, |candidate| async move {
+                candidate == anchor(1)
+            }),
+        )
+        .await
+        .expect("known expiry does not wait for admission");
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
@@ -896,7 +902,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
         authorization: fresh_authorization.encode(),
         client_signature: first
             .client()
-            .sign(signing_hash(fresh_id))
+            .sign(first.descriptor().channel().job_consent(fresh_id, Side::A))
             .as_bytes()
             .to_vec(),
         prepared_input: first_request.prepared_input,
@@ -953,12 +959,8 @@ async fn an_unanswered_submission_fails_the_source_instead_of_stalling_the_clock
     second.write_completed_setup(dir.path()).await;
     write_contested_channel(dir.path()).await;
     let source = UnansweredSubmissions(Chain::routed([
-        first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
-        second.channel_snapshot(
-            second.bond_terms().timeout.get(),
-            Some(second.live_bond()),
-            None,
-        ),
+        first.ready_snapshot(RESPONSE_HEIGHT, Some(pending_contest(false))),
+        second.ready_snapshot(second.payment_terms().horizon.get(), None),
     ]));
     let work_mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
@@ -986,12 +988,8 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     second.write_completed_setup(dir.path()).await;
     let start_id = write_contested_channel(dir.path()).await;
     let source = Chain::routed([
-        first.channel_snapshot(RESPONSE_HEIGHT, None, Some(pending_contest(false))),
-        second.channel_snapshot(
-            second.bond_terms().timeout.get(),
-            Some(second.live_bond()),
-            None,
-        ),
+        first.ready_snapshot(RESPONSE_HEIGHT, Some(pending_contest(false))),
+        second.ready_snapshot(second.payment_terms().horizon.get(), None),
     ]);
     let work_mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
@@ -1003,12 +1001,11 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
         runner.tick(&source).await,
         "the one source answers both clocks"
     );
-    source.set_snapshot(first.channel_snapshot(
-        RESPONSE_HEIGHT + 1,
-        None,
+    source.set_snapshot(first.ready_snapshot(
+        CONTEST_HEIGHT + payment_terms().timing.evidence,
         Some(pending_contest(true)),
     ));
-    source.set_snapshot(second.channel_snapshot(second.bond_terms().timeout.get(), None, None));
+    source.set_snapshot(second.ready_snapshot(second.payment_terms().horizon.get(), None));
     assert!(
         runner.tick(&source).await,
         "the next tick advances A through its finalized response to adjudication"
@@ -1021,22 +1018,9 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
                 tx,
                 Tx::Close {
                     input,
-                    proof: Proof::Adjudicated { .. },
+                    proof: Proof::Contested { .. },
                     ..
                 } if *input == first.payment_edge()
-            )
-        })
-        .count();
-    let timeouts = submitted
-        .iter()
-        .filter(|tx| {
-            matches!(
-                tx,
-                Tx::Close {
-                    input,
-                    proof: Proof::Timeout { .. },
-                    ..
-                } if *input == second.bond_edge()
             )
         })
         .count();
@@ -1046,8 +1030,8 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
             matches!(
                 tx,
                 Tx::Move {
-                    action: Move::RespondPaymentClose(response),
-                } if response.start_id() == start_id
+                    action: Move { action: ChannelAction::Respond { start_id: found, .. }, .. },
+                } if *found == start_id
             )
         })
         .count();
@@ -1056,12 +1040,30 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
         "A's answer is sent until a read shows it landed"
     );
     assert_eq!(adjudications, 1, "A's adjudication is submitted");
-    assert_eq!(timeouts, 1, "B's bond timeout is submitted");
+    let starts = submitted
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::Move {
+                action:
+                    action @ Move {
+                        edge,
+                        action: ChannelAction::Expire | ChannelAction::Start { .. },
+                        ..
+                    },
+            } if *edge == second.payment_edge() => Some(action),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        submitted.len(),
-        3,
-        "one tick submits all three exact duties"
+        starts.len(),
+        2,
+        "B's live payment requires a close at its horizon"
     );
+    assert_eq!(
+        starts[0], starts[1],
+        "the second read resubmits the same start"
+    );
+    assert_eq!(submitted.len(), 4);
     assert_eq!(
         runner.journal_count(),
         2,
@@ -1074,7 +1076,7 @@ async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
     let setup: WithTrailer<ExchangeSetupResponse> = UnmountedWork
         .exchange_setup(
             ExchangeSetupRequest {
-                bond_edge: bond_edge().as_bytes().to_vec(),
+                setup_id: proposed().setup_id().as_bytes().to_vec(),
                 bundle: Vec::new(),
             },
             TransportContext::default(),
@@ -1119,12 +1121,8 @@ async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
 // or for the kernel: what is stood in for is consensus, which is one
 // finalized read and one sink that keeps what it was handed.
 
-const SALT: [u8; 32] = [0x5a; 32];
-/// One over half the funding, so the bond exceeds the capacity it
-/// leaves behind at zero fees.
-const OMISSION_BOND: u64 = 601;
-const PAYMENT_VALUE: u64 = 1_000;
-const PAYMENT_RESERVE: u64 = 200;
+const PAYMENT_VALUE: u64 = hellas_channel::test_support::channel::PAYMENT_VALUE;
+const PAYMENT_RESERVE: u64 = 0;
 /// The finalized block this channel's payment Open landed in, and so
 /// the cursor every mount of it starts at.
 const ORIGIN: u64 = 44;
@@ -1137,16 +1135,6 @@ const FLOOR: u64 = 7;
 
 /// The block time the fixture contest was accepted at: this process's
 /// first ask, so every read the tests take is inside its window.
-fn contest_time_ms() -> u64 {
-    static TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *TIME.get_or_init(hellas_channel::test_support::channel::now_ms)
-}
-
-/// Block time at which the fixture contest's response window shuts.
-fn response_deadline_ms() -> u64 {
-    contest_time_ms() + hellas_kernel::RESPONSE_WINDOW_MS
-}
-
 fn network() -> NetworkId {
     let Some(network) = NetworkId::new("test-network") else {
         panic!("a short ascii id is a network id");
@@ -1206,57 +1194,18 @@ fn coins(ids: &[u8]) -> List<CoinId, MAX_PARTY_INPUTS> {
     List::take(slots, ids.len())
 }
 
-fn bond_terms() -> WorkStakeBondTerms {
-    hellas_channel::test_support::channel::bond_terms_for(
-        Parties::new(
-            PartyKeys::sole(provider().party_key()),
-            PartyKeys::sole(client().party_key()),
-        ),
-        BlockHeight::new(500),
-        Payout::new(provider().party_key(), 64),
-        40,
-    )
-}
-
-fn bond_funding() -> Funding {
-    Funding::new(coins(&[0xa1]), coins(&[]))
-}
-
-fn payment_funding() -> Funding {
-    Funding::new(coins(&[0xb1]), coins(&[]))
-}
-
-fn channel_policy() -> PaidChannelPolicyV1 {
-    hellas_channel::test_support::channel::credit_policy(40, 40)
-}
-
-fn payment_terms() -> WorkPaymentTerms {
-    hellas_channel::test_support::channel::payment_terms_for(
-        bond_edge(),
-        bond_terms(),
-        private_policy_commitment(network(), &SALT, &channel_policy()),
-        MAX_START_VALIDITY_BLOCKS,
-        OMISSION_BOND,
-    )
+fn payment_terms() -> ChannelTerms {
+    OfferFixture::first().payment_terms()
 }
 
 fn provider_policy() -> ProviderChannelPolicy {
     ProviderChannelPolicy {
-        payment_policy: payment_policy(),
         network: network(),
-        policy_salt: SALT,
-        channel_policy: channel_policy(),
-        invocation_policy: work_policy(),
-        expected_payment_values: EdgeValues::new(PAYMENT_VALUE, PAYMENT_RESERVE, Fees::ZERO),
+        ..hellas_channel::test_support::channel::provider_policy()
     }
 }
 
-fn recorded_offer(
-    one: WorkChannelSetupBundleV2,
-    peer: PeerId,
-    payment_funding: Funding,
-    policy: ProviderChannelPolicy,
-) -> SetupRecord {
+fn recorded_offer(one: ChannelSetup, peer: PeerId, policy: ProviderChannelPolicy) -> SetupRecord {
     let key = provider_producer();
     let provider = hellas_channel::test_support::enrollment(&key, &key, [0x63; 32], [3; 32]);
     let offer = hellas_channel::model::offer::SignedPaidOffer::sign(
@@ -1264,8 +1213,6 @@ fn recorded_offer(
             provider,
             proposal: one,
             policy,
-            omission_bond: OMISSION_BOND,
-            payment_funding,
             addresses: vec![],
         },
         &self::provider(),
@@ -1283,45 +1230,14 @@ fn admits() -> PaymentAdmission {
 
 // ── The handshake this journal retains ────────────────────────────
 
-fn proposed() -> WorkChannelSetupBundleV2 {
-    let hash = Tx::open_hash(
-        network(),
-        &bond_funding(),
-        &Terms::work_stake_bond(bond_terms()),
-    );
-    match WorkChannelSetupBundleV2::propose_bond(
-        network(),
-        bond_funding(),
-        bond_terms(),
-        hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
-    ) {
-        Ok(bundle) => bundle,
-        Err(error) => panic!("the fixture bond proposes: {error}"),
-    }
+fn proposed() -> ChannelSetup {
+    OfferFixture::first().proposed()
 }
-
-fn bond_edge() -> EdgeId {
-    Tx::edge_id_of(&bond_funding(), &Terms::work_stake_bond(bond_terms()))
-}
-
 fn payment_edge() -> EdgeId {
-    Tx::edge_id_of(&payment_funding(), &Terms::work_payment(payment_terms()))
+    OfferFixture::first().payment_edge()
 }
-
-/// The channel the retained descriptor names, which is the one the
-/// runner's mount must open.
-fn descriptor() -> hellas_channel::model::setup::CloseDescriptor {
-    match provider_policy().describe_close(payment_edge(), payment_terms()) {
-        Ok(descriptor) => descriptor,
-        Err(error) => panic!("the fixture close descriptor opens: {error}"),
-    }
-}
-
-fn settlement() -> WorkPaymentSettlement {
-    match descriptor().expected_settlement() {
-        Ok(settlement) => settlement,
-        Err(error) => panic!("the fixture edge prices both exits: {error}"),
-    }
+fn descriptor() -> hellas_channel::model::setup::WorkChannelDescriptor {
+    OfferFixture::first().descriptor()
 }
 
 /// The payload digest of the synthetic block at `height`.
@@ -1362,8 +1278,7 @@ async fn open_channel(root: &Path) -> ChannelStore {
     let store = ChannelStore::open(
         &location,
         descriptor().channel().clone(),
-        settlement(),
-        Role::Provider,
+        Side::B,
         origin(),
         content.clone(),
         &Secp256k1Verifier::new(),
@@ -1380,22 +1295,22 @@ pub(crate) fn bundle() -> PreparedInvocation {
     hellas_channel::test_support::channel::bundle(0x9e)
 }
 
-fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 50,
-        terminal: 100,
-        payment: 200,
+fn anchor(height: u64) -> hellas_kernel::WorkAnchor {
+    hellas_kernel::WorkAnchor {
+        height: BlockHeight::new(height),
+        payload: hellas_kernel::PayloadHash::from_bytes(payload_at(height)),
     }
 }
 
-fn authorization() -> PaidJobAuthorizationV2 {
+fn authorization() -> WorkAuthorization {
     match hellas_channel::job::propose(
         descriptor().channel(),
+        Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(),
         1,
-        deadlines(),
+        anchor(ORIGIN),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -1524,7 +1439,7 @@ async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
         store,
         ChannelRecord::JobProposed {
             authorization: job,
-            client_signature: client().sign(signing_hash(id)),
+            client_signature: client().sign(channel.job_consent(id, Side::A)),
             prepared_input: match bundle().canonical_bytes() {
                 Ok(bytes) => bytes.into(),
                 Err(error) => panic!("the fixture bundle encodes: {error}"),
@@ -1538,7 +1453,7 @@ async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
         store,
         ChannelRecord::JobAccepted {
             work_id: id,
-            provider_signature: provider().sign(signing_hash(id)),
+            provider_signature: provider().sign(channel.job_consent(id, Side::B)),
 
             retained_tree: None,
         },
@@ -1595,7 +1510,7 @@ async fn write_contested_channel(root: &Path) -> StartId {
     )
     .await;
     commit(&mut store, ChannelRecord::PlaintextReleased { work_id: id }).await;
-    let (certificate, binding) = match next_payment(&channel, &job, &result, 0, settlement()) {
+    let (certificate, binding) = match next_payment(&channel, &job, &result, 0) {
         Ok(paid) => paid,
         Err(error) => panic!("the fixture payment builds: {error}"),
     };
@@ -1617,230 +1532,67 @@ async fn write_contested_channel(root: &Path) -> StartId {
         },
     )
     .await;
-    let start_id = contest_start_id();
-    commit(
-        &mut store,
-        ChannelRecord::CloseOpened {
-            start_id,
-            opener: Party::Maker,
-            response_deadline_ms: response_deadline_ms(),
-            claimed: 0,
-        },
-    )
-    .await;
-    let pending = PendingPaymentClose::from_accepted_start(
-        network(),
-        CONTEST_HEIGHT,
-        contest_time_ms(),
-        &contest_start(),
-    )
-    .expect("the fixture contest start creates pending state");
+    let pending = contest(false);
     commit(
         &mut store,
         ChannelRecord::Anchored {
             height: CONTEST_HEIGHT,
             payload: payload_at(CONTEST_HEIGHT),
-            certified_at_ms: contest_time_ms(),
             pending: Some(pending),
         },
     )
     .await;
     store.content_store().close().await;
-    start_id
+    pending.start_id
 }
 
-fn contest_start() -> hellas_kernel::PaymentCloseStart {
-    hellas_channel::work_close::close_start(
-        descriptor().channel(),
-        Party::Maker,
-        ORIGIN,
-        None,
-        &client(),
-    )
-    .expect("the fixture close start builds")
+fn answer_id(answer: &Move) -> Option<StartId> {
+    match answer.action {
+        ChannelAction::Respond { start_id, .. } | ChannelAction::Concede { start_id, .. } => {
+            Some(start_id)
+        }
+        _ => None,
+    }
 }
 
 fn contest_start_id() -> StartId {
-    let start = contest_start();
-    hellas_kernel::start_id(
-        hellas_channel::work_close::start_body_digest(descriptor().channel(), &start),
-        CONTEST_HEIGHT,
-    )
+    StartId::from_bytes([0x9a; 32])
 }
 
-/// The coherent finalized view the clock asks this fixture chain for.
-fn channel_snapshot(
-    height: u64,
-    bond: Option<Edge>,
-    pending: Option<RegistryChunk>,
-) -> WorkChannelSnapshot {
-    WorkChannelSnapshot::new(
-        WorkChannelQuery {
-            bond_edge: bond_edge(),
-            payment_edge: Some(payment_edge()),
-            funding: BTreeSet::new(),
-        },
-        LatestBlock {
-            height,
-            payload: hellas_chain::domain::Digest::from(payload_at(height)),
-            state_root: hellas_chain::domain::Digest::from([0xd0; 32]),
-            finalization: Vec::new(),
-        },
-        hellas_channel::test_support::channel::now_ms(),
-        bond,
-        Some(live_payment()),
-        [None, None],
-        pending,
-        BTreeSet::new(),
-    )
+fn contest(responded: bool) -> Contest {
+    Contest {
+        edge: payment_edge(),
+        start_height: CONTEST_HEIGHT,
+        start_id: contest_start_id(),
+        kind: StartKind::By(Side::A),
+        claim: 0,
+        lanes: [if responded { fixed_price() } else { 0 }, 0],
+        spoke: [true, responded],
+        slashed: [false; 2],
+        exit: [true, responded],
+    }
 }
 
-/// Canonical pending-close bytes for the fixture contest.
-///
-/// Written field by field because the kernel deliberately exposes the
-/// consensus record for reading, not for callers to manufacture. The
-/// decode at the end proves this literal is its canonical shape.
+/// The canonical contest slot served by the fixture chain.
 fn pending_contest(responded: bool) -> RegistryChunk {
-    let mut value = Vec::with_capacity(PendingPaymentClose::ENCODED_SIZE);
-    value.extend_from_slice(&[1, 23, 4]); // envelope and pending-close version
-    value.extend_from_slice(payment_edge().as_bytes());
-    value.push(Party::Maker.tag());
-    value.extend_from_slice(&contest_start_id().to_bytes());
-    value.extend_from_slice(&response_deadline_ms().to_be_bytes());
-    value.extend_from_slice(&0_u64.to_be_bytes());
-    let final_cumulative = if responded {
-        payment_policy().fixed_price
-    } else {
-        0
-    };
-    value.extend_from_slice(&final_cumulative.to_be_bytes());
-    value.push(u8::from(responded));
-    value.push(u8::from(responded));
-    value.extend_from_slice(&OMISSION_BOND.to_be_bytes());
-    value.extend_from_slice(&[1, u8::from(responded)]); // maker/taker owner_signed
-    assert_eq!(value.len(), PendingPaymentClose::ENCODED_SIZE);
-    let record = match PendingPaymentClose::decode_exact(&value) {
-        Ok(record) => record,
-        Err(error) => panic!("the fixture pending-close bytes decode: {error:?}"),
-    };
-    assert_eq!(record.responded(), responded);
-    match RegistryChunk::split(
-        RegistryNamespace::PaymentClose,
-        RegistryRecordTag::PaymentPending,
-        &value,
-        0,
-    ) {
-        Some(chunk) => chunk,
-        None => panic!("one pending close fits one registry chunk"),
-    }
-}
-
-/// One readable live edge under the fixture bond's committed terms.
-fn live_bond() -> Edge {
-    let terms = Terms::work_stake_bond(bond_terms());
-    let mut encoded = vec![0_u8; Edge::MAX_ENCODED_SIZE];
-    let written = {
-        let mut writer = BufferWriter::new(&mut encoded);
-        writer.write(&[1, 5]); // canonical Edge envelope
-        64_u64.encode_to(&mut writer);
-        0_u64.encode_to(&mut writer);
-        Fees::ZERO.encode_to(&mut writer);
-        terms.timeout().encode_to(&mut writer);
-        terms.parties().encode_to(&mut writer);
-        terms.hash().encode_to(&mut writer);
-        terms.allowed_closes().encode_to(&mut writer);
-        writer.position()
-    };
-    match Edge::decode_exact(&encoded[..written]) {
-        Ok(edge) => edge,
-        Err(error) => panic!("the fixture live bond decodes: {error:?}"),
-    }
+    contest(responded).to_chunk().unwrap()
 }
 
 /// The live payment edge at the values the measured artifact admitted.
 fn live_payment() -> Edge {
-    let terms = Terms::work_payment(payment_terms());
-    let mut encoded = vec![0_u8; Edge::MAX_ENCODED_SIZE];
-    let written = {
-        let mut writer = BufferWriter::new(&mut encoded);
-        writer.write(&[1, 5]); // canonical Edge envelope
-        PAYMENT_VALUE.encode_to(&mut writer);
-        PAYMENT_RESERVE.encode_to(&mut writer);
-        Fees::ZERO.encode_to(&mut writer);
-        terms.timeout().encode_to(&mut writer);
-        terms.parties().encode_to(&mut writer);
-        terms.hash().encode_to(&mut writer);
-        terms.allowed_closes().encode_to(&mut writer);
-        writer.position()
-    };
-    match Edge::decode_exact(&encoded[..written]) {
-        Ok(edge) => edge,
-        Err(error) => panic!("the fixture live payment decodes: {error:?}"),
-    }
+    OfferFixture::first().live_payment()
 }
 
-/// Canonical registry chunks for this payment channel's bond lease.
-fn live_lease_slots() -> [Option<RegistryChunk>; 2] {
-    let terms = payment_terms();
-    let mut value = vec![1, 31, 2]; // envelope, BondLease tag, body version
-    value.extend_from_slice(&bond_edge().to_bytes());
-    value.extend_from_slice(&payment_edge().to_bytes());
-    value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
-    value.extend_from_slice(&terms.private_policy_commitment);
-    value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
-    assert!(
-        matches!(
-            hellas_kernel::parse_bond_lease(slots, bond_edge()),
-            LeaseSlots::Present(_)
-        ),
-        "the fixture lease is canonical",
-    );
-    slots
-}
-
-/// A coherent readable channel, optionally with a contest opened after
-/// it was mounted.
 fn ready_channel_snapshot(height: u64, pending: Option<RegistryChunk>) -> WorkChannelSnapshot {
-    WorkChannelSnapshot::new(
-        WorkChannelQuery {
-            bond_edge: bond_edge(),
-            payment_edge: Some(payment_edge()),
-            funding: BTreeSet::new(),
-        },
-        LatestBlock {
-            height,
-            payload: hellas_chain::domain::Digest::from(payload_at(height)),
-            state_root: hellas_chain::domain::Digest::from([0xd1; 32]),
-            finalization: Vec::new(),
-        },
-        hellas_channel::test_support::channel::now_ms(),
-        Some(live_bond()),
-        Some(live_payment()),
-        live_lease_slots(),
-        pending,
-        BTreeSet::new(),
-    )
+    OfferFixture::first().ready_snapshot(height, pending)
 }
 
-// ── The chain a test writes down ──────────────────────────────────
-
-/// One certified source written down by a test: the coherent read it answers
-/// for each channel, and a sink that keeps what it was handed. It has no routing opinion — queries select by their signed channel
-/// identity — so one channel and several are the same fixture.
 #[derive(Clone)]
 struct Chain(Arc<Mutex<ChainState>>);
 
 /// One coherent read the source holds until the test releases it.
 struct BlockedRead {
-    bond: EdgeId,
+    edge: EdgeId,
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
 }
@@ -1925,7 +1677,7 @@ impl Chain {
         self.held().snapshot_reads
     }
 
-    /// Holds the next read of `read.bond` until the test releases it.
+    /// Holds the next read of `read.edge` until the test releases it.
     fn block_next_read(&self, read: BlockedRead) {
         self.held().next_read = Some(read);
     }
@@ -1946,7 +1698,7 @@ impl Chain {
 
 /// Whether two queries name the same channel, whatever coins they ask about.
 fn same_channel(held: &WorkChannelQuery, asked: &WorkChannelQuery) -> bool {
-    held.bond_edge == asked.bond_edge && held.payment_edge == asked.payment_edge
+    held.edge == asked.edge
 }
 
 /// The chain as an offer nobody has answered sees it: nothing opened, and
@@ -1964,10 +1716,9 @@ fn unanswered_offer(query: WorkChannelQuery) -> WorkChannelSnapshot {
         hellas_channel::test_support::channel::now_ms(),
         None,
         None,
-        [None, None],
-        None,
         live,
     )
+    .unwrap()
 }
 
 /// `snapshot` as the answer to `query`: the same objects, `later` blocks on,
@@ -1988,12 +1739,11 @@ fn answering(
         query,
         block,
         certified_at_ms,
-        snapshot.bond().copied(),
-        snapshot.payment().copied(),
-        *snapshot.lease_slots(),
-        snapshot.pending_slot(),
+        snapshot.edge().copied(),
+        snapshot.record().and_then(Contest::to_chunk),
         BTreeSet::new(),
     )
+    .unwrap()
 }
 
 impl FinalizedWorkView for Chain {
@@ -2007,7 +1757,7 @@ impl FinalizedWorkView for Chain {
             if held
                 .next_read
                 .as_ref()
-                .is_some_and(|gate| gate.bond == query.bond_edge)
+                .is_some_and(|gate| gate.edge == query.edge)
             {
                 held.next_read.take()
             } else {
@@ -2041,11 +1791,12 @@ impl FinalizedWorkView for Chain {
         let answer = match found {
             Some(snapshot) => {
                 let now = hellas_channel::test_support::channel::now_ms();
-                let half_age =
-                    u64::try_from(hellas_channel::work::MAX_CERTIFIED_AGE.as_millis()).unwrap() / 2;
+                let half_age = u64::try_from(hellas_channel::work::OBSERVATION_MAX_AGE.as_millis())
+                    .unwrap()
+                    / 2;
                 let (later, stamp) = held
                     .stamps
-                    .entry((query.bond_edge, snapshot.block().height))
+                    .entry((query.edge, snapshot.block().height))
                     .or_insert((0, now));
                 if now.saturating_sub(*stamp) > half_age {
                     *later += 1;
@@ -2077,9 +1828,7 @@ struct NodeChainState {
     height: u64,
     /// The timestamp the block at `height` carries.
     stamped_at: u64,
-    bond: Option<Edge>,
     payment: Option<Edge>,
-    lease_slots: [Option<RegistryChunk>; 2],
     pending: Option<RegistryChunk>,
     live_funding: BTreeSet<CoinId>,
     opens: usize,
@@ -2097,9 +1846,7 @@ impl NodeChain {
         Self(Arc::new(Mutex::new(NodeChainState {
             height: FLOOR,
             stamped_at: hellas_channel::test_support::channel::now_ms(),
-            bond: None,
             payment: None,
-            lease_slots: [None, None],
             pending: None,
             live_funding,
             opens: 0,
@@ -2123,7 +1870,11 @@ impl NodeChain {
         let mut held = self.held();
         held.height += 1;
         held.stamped_at = hellas_channel::test_support::channel::now_ms();
-        held.pending = Some(pending_contest(false));
+        let record = Contest {
+            start_height: held.height,
+            ..contest(false)
+        };
+        held.pending = record.to_chunk();
         held.height
     }
 }
@@ -2133,7 +1884,7 @@ impl FinalizedWorkView for NodeChain {
         &self,
         query: WorkChannelQuery,
     ) -> Result<Option<hellas_chain::Verified<WorkChannelSnapshot>>, QueryError> {
-        if query.bond_edge != bond_edge() || query.payment_edge != Some(payment_edge()) {
+        if query.edge != payment_edge() {
             return Err(QueryError::StateUnavailable(
                 "the fixture was asked for another work channel".to_string(),
             ));
@@ -2154,12 +1905,11 @@ impl FinalizedWorkView for NodeChain {
                     finalization: Vec::new(),
                 },
                 held.stamped_at,
-                held.bond,
                 held.payment,
-                held.lease_slots,
                 held.pending,
                 live_funding,
-            ),
+            )
+            .unwrap(),
         )))
     }
 }
@@ -2177,24 +1927,9 @@ impl TxSink for NodeChain {
         held.height += 1;
         held.stamped_at = hellas_channel::test_support::channel::now_ms();
         held.opens += 1;
-        match held.opens {
-            1 => {
-                held.bond = Some(live_bond());
-                held.live_funding = [CoinId::from_bytes([0xb1; CoinId::LENGTH])]
-                    .into_iter()
-                    .collect();
-            }
-            2 => {
-                held.payment = Some(live_payment());
-                held.lease_slots = live_lease_slots();
-                held.live_funding = BTreeSet::new();
-            }
-            other => {
-                return Err(BlockSourceError::new(format!(
-                    "the fixture received unexpected setup Open {other}",
-                )));
-            }
-        }
+        assert_eq!(held.opens, 1);
+        held.payment = Some(live_payment());
+        held.live_funding.clear();
         Ok(SubmitTxOutcome::Enqueued)
     }
 }
@@ -2225,13 +1960,17 @@ fn responded(chain: &Chain) -> StartId {
     let submitted = chain.submitted();
     let [
         Tx::Move {
-            action: Move::RespondPaymentClose(response),
+            action:
+                Move {
+                    action: ChannelAction::Respond { start_id, .. },
+                    ..
+                },
         },
     ] = submitted.as_slice()
     else {
         panic!("the clock submits exactly one contest answer: {submitted:?}");
     };
-    response.start_id()
+    *start_id
 }
 
 fn adjudicated_payment_closes(chain: &Chain) -> usize {
@@ -2243,7 +1982,7 @@ fn adjudicated_payment_closes(chain: &Chain) -> usize {
                 tx,
                 Tx::Close {
                     input,
-                    proof: Proof::Adjudicated { .. },
+                    proof: Proof::Contested { .. },
                     ..
                 } if *input == payment_edge()
             )
@@ -2259,8 +1998,8 @@ async fn seed_provider_offer(root: &Path, admission: PaymentAdmission) {
     let mut store = SetupStore::open(
         &location,
         network(),
-        bond_edge(),
-        Role::Provider,
+        proposed().setup_id(),
+        Side::B,
         &Secp256k1Verifier::new(),
     )
     .await
@@ -2268,7 +2007,7 @@ async fn seed_provider_offer(root: &Path, admission: PaymentAdmission) {
     let peer = PeerId::from_bytes(*SecretKey::from_bytes(&[0x62; 32]).public().as_bytes());
     store
         .commit(
-            recorded_offer(proposed(), peer, payment_funding(), *policy),
+            recorded_offer(proposed(), peer, *policy),
             &Secp256k1Verifier::new(),
         )
         .await
@@ -2278,7 +2017,7 @@ async fn seed_provider_offer(root: &Path, admission: PaymentAdmission) {
 #[derive(Clone, Copy)]
 struct OfferFixture {
     client_seed: u8,
-    bond_coin: u8,
+    provider_coin: u8,
     payment_coin: u8,
 }
 
@@ -2286,7 +2025,7 @@ impl OfferFixture {
     const fn first() -> Self {
         Self {
             client_seed: 0x21,
-            bond_coin: 0xa1,
+            provider_coin: 0xa1,
             payment_coin: 0xb1,
         }
     }
@@ -2294,7 +2033,7 @@ impl OfferFixture {
     const fn second() -> Self {
         Self {
             client_seed: 0x23,
-            bond_coin: 0xa2,
+            provider_coin: 0xa2,
             payment_coin: 0xb2,
         }
     }
@@ -2303,99 +2042,46 @@ impl OfferFixture {
         signer(self.client_seed)
     }
 
-    fn bond_funding(self) -> Funding {
-        Funding::new(coins(&[self.bond_coin]), coins(&[]))
-    }
-
-    fn bond_terms(self) -> WorkStakeBondTerms {
-        hellas_channel::test_support::channel::bond_terms_for(
-            Parties::new(
-                PartyKeys::sole(provider().party_key()),
-                PartyKeys::sole(self.client().party_key()),
-            ),
-            BlockHeight::new(500),
-            Payout::new(provider().party_key(), 64),
-            40,
-        )
-    }
-
-    fn bond_edge(self) -> EdgeId {
-        Tx::edge_id_of(
-            &self.bond_funding(),
-            &Terms::work_stake_bond(self.bond_terms()),
-        )
-    }
-
     fn payment_funding(self) -> Funding {
-        Funding::new(coins(&[self.payment_coin]), coins(&[]))
+        Funding::new(coins(&[self.payment_coin]), coins(&[self.provider_coin]))
     }
-
-    fn payment_terms(self) -> WorkPaymentTerms {
-        hellas_channel::test_support::channel::payment_terms_for(
-            self.bond_edge(),
-            self.bond_terms(),
-            private_policy_commitment(network(), &SALT, &channel_policy()),
-            MAX_START_VALIDITY_BLOCKS,
-            OMISSION_BOND,
-        )
+    fn payment_terms(self) -> ChannelTerms {
+        ChannelTerms {
+            parties: Parties::new(
+                PartyKeys::sole(self.client().party_key()),
+                PartyKeys::sole(provider().party_key()),
+            ),
+            private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
+                network(),
+                &provider_policy().policy_salt,
+                &provider_policy().channel_policy,
+            ),
+            ..hellas_channel::test_support::channel::payment_terms()
+        }
     }
-
     fn payment_edge(self) -> EdgeId {
-        Tx::edge_id_of(
-            &self.payment_funding(),
-            &Terms::work_payment(self.payment_terms()),
-        )
+        self.proposed().edge()
+    }
+    fn proposed(self) -> ChannelSetup {
+        ChannelSetup::offer(network(), self.payment_funding(), self.payment_terms()).unwrap()
+    }
+    fn countersigned(self, bundle: ChannelSetup) -> ChannelSetup {
+        let sig = self
+            .client()
+            .sign(bundle.consent(Side::A, hellas_kernel::Authority::Signer));
+        bundle
+            .sign(Side::A, hellas_kernel::PartyAuth::signer(Auth::native(sig)))
+            .unwrap()
+    }
+    fn completed(self, bundle: ChannelSetup) -> ChannelSetup {
+        let sig = provider().sign(bundle.consent(Side::B, hellas_kernel::Authority::Signer));
+        bundle
+            .sign(Side::B, hellas_kernel::PartyAuth::signer(Auth::native(sig)))
+            .unwrap()
     }
 
-    fn proposed(self) -> WorkChannelSetupBundleV2 {
-        let hash = Tx::open_hash(
-            network(),
-            &self.bond_funding(),
-            &Terms::work_stake_bond(self.bond_terms()),
-        );
-        match WorkChannelSetupBundleV2::propose_bond(
-            network(),
-            self.bond_funding(),
-            self.bond_terms(),
-            hellas_kernel::PartyAuth::signer(Auth::native(provider().sign(hash))),
-        ) {
-            Ok(bundle) => bundle,
-            Err(error) => panic!("the routed bond proposes: {error}"),
-        }
-    }
-
-    fn countersigned(self, bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
-        let bond_hash = bundle.bond_open_hash();
-        let payment_hash = Tx::open_hash(
-            network(),
-            &self.payment_funding(),
-            &Terms::work_payment(self.payment_terms()),
-        );
-        match bundle.countersign_bond_and_propose_payment(
-            hellas_kernel::PartyAuth::signer(Auth::native(self.client().sign(bond_hash))),
-            self.payment_funding(),
-            self.payment_terms(),
-            hellas_kernel::PartyAuth::signer(Auth::native(self.client().sign(payment_hash))),
-        ) {
-            Ok(bundle) => bundle,
-            Err(error) => panic!("the routed payment proposes: {error}"),
-        }
-    }
-
-    fn completed(self, bundle: WorkChannelSetupBundleV2) -> WorkChannelSetupBundleV2 {
-        let Some(hash) = bundle.payment_open_hash() else {
-            panic!("the routed payment has an open hash");
-        };
-        match bundle.countersign_payment(hellas_kernel::PartyAuth::signer(Auth::native(
-            provider().sign(hash),
-        ))) {
-            Ok(bundle) => bundle,
-            Err(error) => panic!("the routed payment countersigns: {error}"),
-        }
-    }
-
-    fn descriptor(self) -> hellas_channel::model::setup::CloseDescriptor {
-        match provider_policy().describe_close(self.payment_edge(), self.payment_terms()) {
+    fn descriptor(self) -> hellas_channel::model::setup::WorkChannelDescriptor {
+        match provider_policy().admit(self.payment_edge(), self.payment_terms()) {
             Ok(descriptor) => descriptor,
             Err(error) => panic!("the routed close descriptor opens: {error}"),
         }
@@ -2418,8 +2104,8 @@ impl OfferFixture {
         let mut store = match SetupStore::open(
             &location,
             network(),
-            self.bond_edge(),
-            Role::Provider,
+            self.proposed().setup_id(),
+            Side::B,
             &verifier,
         )
         .await
@@ -2432,7 +2118,7 @@ impl OfferFixture {
         let three = self.completed(two.clone());
         let close_descriptor = self.descriptor();
         for record in [
-            recorded_offer(one.clone(), peer, self.payment_funding(), provider_policy()),
+            recorded_offer(one.clone(), peer, provider_policy()),
             SetupRecord::Bundle {
                 bundle: two.encode(),
             },
@@ -2457,8 +2143,8 @@ impl OfferFixture {
         let mut store = SetupStore::open(
             &StoreLocation::for_test(root),
             network(),
-            self.bond_edge(),
-            Role::Client,
+            self.proposed().setup_id(),
+            Side::A,
             &verifier,
         )
         .await
@@ -2466,12 +2152,7 @@ impl OfferFixture {
         let one = self.proposed();
         let two = self.countersigned(one.clone());
         let three = self.completed(two.clone());
-        let offer = recorded_offer(
-            one,
-            first_route_peer(),
-            self.payment_funding(),
-            provider_policy(),
-        );
+        let offer = recorded_offer(one, first_route_peer(), provider_policy());
         for record in [
             offer,
             SetupRecord::ArmedBundle {
@@ -2495,14 +2176,15 @@ impl OfferFixture {
         hellas_channel::test_support::channel::bundle(self.client_seed)
     }
 
-    fn authorization(self) -> PaidJobAuthorizationV2 {
+    fn authorization(self) -> WorkAuthorization {
         match hellas_channel::job::propose(
             self.descriptor().channel(),
+            Side::B,
             &work_policy(),
-            &payment_policy(),
+            fixed_price(),
             &self.prepared_bundle(),
             1,
-            deadlines(),
+            anchor(ORIGIN),
         ) {
             Ok(authorization) => authorization,
             Err(error) => panic!("the routed authorization builds: {error}"),
@@ -2510,14 +2192,21 @@ impl OfferFixture {
     }
 
     fn signed_accept_request(self) -> AcceptWorkRequest {
-        let authorization = self.authorization();
+        self.sign_accept_request(self.authorization())
+    }
+
+    fn sign_accept_request(self, authorization: WorkAuthorization) -> AcceptWorkRequest {
         let id = work_id(self.descriptor().channel(), &authorization);
         AcceptWorkRequest {
             route: Some(hellas_rpc::pb::work::WorkRoute::payment(
                 authorization.channel_id,
             )),
             authorization: authorization.encode(),
-            client_signature: self.client().sign(signing_hash(id)).as_bytes().to_vec(),
+            client_signature: self
+                .client()
+                .sign(self.descriptor().channel().job_consent(id, Side::A))
+                .as_bytes()
+                .to_vec(),
             prepared_input: match self.prepared_bundle().canonical_bytes() {
                 Ok(bytes) => bytes,
                 Err(error) => panic!("the routed prepared input encodes: {error}"),
@@ -2525,38 +2214,13 @@ impl OfferFixture {
         }
     }
 
-    fn live_bond(self) -> Edge {
-        let terms = Terms::work_stake_bond(self.bond_terms());
-        let mut encoded = vec![0_u8; Edge::MAX_ENCODED_SIZE];
-        let written = {
-            let mut writer = BufferWriter::new(&mut encoded);
-            writer.write(&[1, 5]);
-            64_u64.encode_to(&mut writer);
-            0_u64.encode_to(&mut writer);
-            Fees::ZERO.encode_to(&mut writer);
-            terms.timeout().encode_to(&mut writer);
-            terms.parties().encode_to(&mut writer);
-            terms.hash().encode_to(&mut writer);
-            terms.allowed_closes().encode_to(&mut writer);
-            writer.position()
-        };
-        match Edge::decode_exact(&encoded[..written]) {
-            Ok(edge) => edge,
-            Err(error) => panic!("the routed live bond decodes: {error:?}"),
-        }
-    }
-
     fn live_payment(self) -> Edge {
-        self.live_payment_value(PAYMENT_VALUE)
-    }
-
-    fn live_payment_value(self, value: u64) -> Edge {
-        let terms = Terms::work_payment(self.payment_terms());
+        let terms = Terms::channel(self.payment_terms());
         let mut encoded = vec![0_u8; Edge::MAX_ENCODED_SIZE];
         let written = {
             let mut writer = BufferWriter::new(&mut encoded);
             writer.write(&[1, 5]);
-            value.encode_to(&mut writer);
+            PAYMENT_VALUE.encode_to(&mut writer);
             PAYMENT_RESERVE.encode_to(&mut writer);
             Fees::ZERO.encode_to(&mut writer);
             terms.timeout().encode_to(&mut writer);
@@ -2571,59 +2235,6 @@ impl OfferFixture {
         }
     }
 
-    fn live_lease_slots(self) -> [Option<RegistryChunk>; 2] {
-        let terms = self.payment_terms();
-        let mut value = vec![1, 31, 2];
-        value.extend_from_slice(&self.bond_edge().to_bytes());
-        value.extend_from_slice(&self.payment_edge().to_bytes());
-        value.extend_from_slice(Terms::work_payment(terms.clone()).hash().as_bytes());
-        value.extend_from_slice(&terms.private_policy_commitment);
-        value.extend_from_slice(&terms.admission_horizon().get().to_be_bytes());
-        let slots = [0, 1].map(|index| {
-            RegistryChunk::split(
-                RegistryNamespace::BondLease,
-                RegistryRecordTag::BondLease,
-                &value,
-                index,
-            )
-        });
-        assert!(
-            matches!(
-                hellas_kernel::parse_bond_lease(slots, self.bond_edge()),
-                LeaseSlots::Present(_)
-            ),
-            "the routed lease is canonical",
-        );
-        slots
-    }
-
-    fn channel_snapshot(
-        self,
-        height: u64,
-        bond: Option<Edge>,
-        pending: Option<RegistryChunk>,
-    ) -> WorkChannelSnapshot {
-        WorkChannelSnapshot::new(
-            WorkChannelQuery {
-                bond_edge: self.bond_edge(),
-                payment_edge: Some(self.payment_edge()),
-                funding: BTreeSet::new(),
-            },
-            LatestBlock {
-                height,
-                payload: hellas_chain::domain::Digest::from(payload_at(height)),
-                state_root: hellas_chain::domain::Digest::from([0xd2; 32]),
-                finalization: Vec::new(),
-            },
-            hellas_channel::test_support::channel::now_ms(),
-            bond,
-            Some(self.live_payment()),
-            [None, None],
-            pending,
-            BTreeSet::new(),
-        )
-    }
-
     fn ready_snapshot(self, height: u64, pending: Option<RegistryChunk>) -> WorkChannelSnapshot {
         self.ready_snapshot_payment(height, pending, self.live_payment())
     }
@@ -2636,8 +2247,7 @@ impl OfferFixture {
     ) -> WorkChannelSnapshot {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                bond_edge: self.bond_edge(),
-                payment_edge: Some(self.payment_edge()),
+                edge: self.payment_edge(),
                 funding: BTreeSet::new(),
             },
             LatestBlock {
@@ -2647,12 +2257,11 @@ impl OfferFixture {
                 finalization: Vec::new(),
             },
             hellas_channel::test_support::channel::now_ms(),
-            Some(self.live_bond()),
             Some(payment),
-            self.live_lease_slots(),
             pending,
             BTreeSet::new(),
         )
+        .unwrap()
     }
 
     async fn seed_provider_offer(self, root: &Path, admission: PaymentAdmission, peer: PeerId) {
@@ -2663,15 +2272,15 @@ impl OfferFixture {
         let mut store = SetupStore::open(
             &location,
             network(),
-            self.bond_edge(),
-            Role::Provider,
+            self.proposed().setup_id(),
+            Side::B,
             &Secp256k1Verifier::new(),
         )
         .await
         .unwrap();
         store
             .commit(
-                recorded_offer(self.proposed(), peer, self.payment_funding(), *policy),
+                recorded_offer(self.proposed(), peer, *policy),
                 &Secp256k1Verifier::new(),
             )
             .await
@@ -2684,8 +2293,8 @@ async fn client_setup(root: &Path, policy: ProviderChannelPolicy) -> SetupEndpoi
     let store = match SetupStore::open(
         &location,
         network(),
-        bond_edge(),
-        Role::Client,
+        proposed().setup_id(),
+        Side::A,
         &Secp256k1Verifier::new(),
     )
     .await
@@ -2701,14 +2310,20 @@ async fn client_setup(root: &Path, policy: ProviderChannelPolicy) -> SetupEndpoi
 }
 
 fn signed_accept_request() -> AcceptWorkRequest {
-    let authorization = authorization();
+    sign_request(authorization())
+}
+
+fn sign_request(authorization: WorkAuthorization) -> AcceptWorkRequest {
     let id = work_id(descriptor().channel(), &authorization);
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
         )),
         authorization: authorization.encode(),
-        client_signature: client().sign(signing_hash(id)).as_bytes().to_vec(),
+        client_signature: client()
+            .sign(descriptor().channel().job_consent(id, Side::A))
+            .as_bytes()
+            .to_vec(),
         prepared_input: match bundle().canonical_bytes() {
             Ok(bytes) => bytes,
             Err(error) => panic!("the prepared fixture input encodes: {error}"),
@@ -2860,7 +2475,7 @@ impl RunningPaidNode {
             runner
                 .run_over(stopped, move || {
                     let source = source.clone();
-                    async move { Some(source) }
+                    async move { Some((source, None)) }
                 })
                 .await
                 .unwrap();
@@ -3035,10 +2650,11 @@ impl RunningPaidNode {
 
     /// Polls through the wire's retryable `NotReady` until the detached
     /// invocation has made its signed terminal durable.
-    async fn wait_for_result(&self, work_id: Digest) -> Vec<OutputEventEnvelope> {
+    async fn wait_for_result(&self, authorization: &WorkAuthorization) -> Vec<OutputEventEnvelope> {
+        let id = work_id(descriptor().channel(), authorization);
         let delivered = tokio::time::timeout(HANG_GUARD, async {
             loop {
-                if let Some(delivered) = self.stream_result(work_id).await {
+                if let Some(delivered) = self.stream_result(id).await {
                     break delivered;
                 }
                 tokio::task::yield_now().await;
@@ -3050,7 +2666,7 @@ impl RunningPaidNode {
         };
         let expected = match hellas_channel::job::paid_terminal_result(
             descriptor().channel(),
-            &authorization(),
+            authorization,
             &work_policy(),
             &bundle(),
             &answer_transcript(),
@@ -3086,7 +2702,7 @@ impl RunningPaidNode {
                     .is_some()
                     && self
                         .setup_mount
-                        .service(&self.context(), bond_edge())
+                        .service(&self.context(), proposed().setup_id())
                         .unwrap()
                         .is_none()
                 {
@@ -3099,7 +2715,7 @@ impl RunningPaidNode {
         assert!(mounted.is_ok(), "the production clock mounts the channel");
         assert!(
             self.setup_mount
-                .service(&self.context(), bond_edge())
+                .service(&self.context(), proposed().setup_id())
                 .unwrap()
                 .is_none(),
             "the matching setup is cleared when its channel mounts",
@@ -3153,7 +2769,7 @@ async fn run_advertised_paid_exchange(
     let node = RunningPaidNode::start(root, source.clone()).await;
     assert!(
         node.setup_mount
-            .service(&node.context(), bond_edge())
+            .service(&node.context(), proposed().setup_id())
             .unwrap()
             .is_some(),
         "the runner mounts the exact setup it drives before the first dial",
@@ -3162,17 +2778,14 @@ async fn run_advertised_paid_exchange(
     let mut caller = client_setup(client_root, policy).await;
     let first = node
         .exchange_setup(ExchangeSetupRequest {
-            bond_edge: bond_edge().as_bytes().to_vec(),
+            setup_id: proposed().setup_id().as_bytes().to_vec(),
             bundle: Vec::new(),
         })
         .await;
     if let Err(error) = apply_setup_exchange(&mut caller, first).await {
         panic!("WorkSetup round 1 imports the driven provider offer: {error}");
     }
-    if let Err(error) = caller
-        .propose_payment(payment_funding(), payment_terms())
-        .await
-    {
+    if let Err(error) = caller.propose_payment().await {
         panic!("the client journals its payment proposal: {error}");
     }
     let second = node.exchange_setup(prepare_setup_exchange(&caller)).await;
@@ -3193,8 +2806,8 @@ async fn run_advertised_paid_exchange(
         .filter(|tx| matches!(tx, Tx::Open { .. }))
         .count();
     assert_eq!(
-        setup_opens, 2,
-        "the production clock submits and finalizes both setup Opens",
+        setup_opens, 1,
+        "the production clock submits and finalizes the channel Open",
     );
 
     // The observer must publish readiness before the first request. Request
@@ -3219,7 +2832,11 @@ async fn run_advertised_paid_exchange(
         let contest_height = source.open_contest();
         node.wait_for_cursor(contest_height).await;
     }
-    let response = node.accept_work(signed_accept_request()).await;
+    let authorization = WorkAuthorization {
+        anchor: anchor(source.held().height),
+        ..authorization()
+    };
+    let response = node.accept_work(sign_request(authorization)).await;
     if contested {
         let Some(accept_work_response::Outcome::Refused(refusal)) = response.outcome else {
             panic!(
@@ -3237,9 +2854,8 @@ async fn run_advertised_paid_exchange(
             response.outcome,
         );
     } else {
-        let id = work_id(descriptor().channel(), &authorization());
         assert_eq!(
-            node.wait_for_result(id).await,
+            node.wait_for_result(&authorization).await,
             answer_transcript(),
             "the real delivery seam returns the executed transcript",
         );
@@ -3322,21 +2938,24 @@ async fn a_restart_with_an_open_contest_is_answered_on_the_clock() {
     else {
         panic!("the tick that answered the contest mounted its channel")
     };
-    let read_at = match service.with_state(|state| state.certified_at_ms()).await {
+    let read_at = match service.with_state(|state| state.cursor().0).await {
         Ok(read_at) => read_at,
         Err(error) => panic!("the mounted channel is readable: {error}"),
     };
     assert!(
-        read_at < response_deadline_ms(),
+        read_at < (CONTEST_HEIGHT + payment_terms().timing.response),
         "the answer was submitted at block time {read_at}, past the deadline {}",
-        response_deadline_ms(),
+        (CONTEST_HEIGHT + payment_terms().timing.response),
     );
-    let responded = match service.with_state(|state| state.close_responded()).await {
+    let responded = match service
+        .with_state(|state| state.close_responded().and_then(answer_id))
+        .await
+    {
         Ok(responded) => responded,
         Err(error) => panic!("the mounted channel is readable: {error}"),
     };
     assert_eq!(
-        responded.map(|contest| contest.start_id),
+        responded,
         Some(start_id),
         "the answer is on the disk before it reaches a sink",
     );
@@ -3372,7 +2991,7 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
     };
     assert_eq!(
         service
-            .with_state(|state| state.close_responded().map(|held| held.start_id))
+            .with_state(|state| state.close_responded().and_then(answer_id))
             .await
             .unwrap_or_else(|error| panic!("the mounted channel is readable: {error}")),
         Some(start_id),
@@ -3390,7 +3009,7 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
     );
 
     chain.set_snapshot(ready_channel_snapshot(
-        RESPONSE_HEIGHT + 1,
+        CONTEST_HEIGHT + payment_terms().timing.evidence,
         Some(pending_contest(true)),
     ));
     assert!(runner.tick(&chain).await, "the responded read answers");
@@ -3402,38 +3021,15 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
 }
 
 #[tokio::test]
-async fn the_paid_work_clock_returns_the_completed_bond_at_its_horizon() {
+async fn the_paid_work_clock_starts_an_expired_channel() {
     let dir = temp();
     write_setup_journal(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
     let chain = Chain::single();
-    chain.set_snapshot(channel_snapshot(
-        bond_terms().timeout.get(),
-        Some(live_bond()),
-        None,
-    ));
-
-    assert!(runner.tick(&chain).await, "the horizon read answers");
-    let submitted = chain.submitted();
-    let timeouts = submitted
-        .iter()
-        .filter(|tx| {
-            matches!(
-                tx,
-                Tx::Close {
-                    input,
-                    proof: Proof::Timeout { .. },
-                    ..
-                } if *input == bond_edge()
-            )
-        })
-        .count();
-    assert_eq!(
-        timeouts, 1,
-        "the live completed bond is returned by one deterministic timeout",
-    );
-    assert_eq!(submitted.len(), 1, "no other transaction is submitted");
+    chain.set_snapshot(ready_channel_snapshot(payment_terms().horizon.get(), None));
+    assert!(runner.tick(&chain).await);
+    assert!(chain.submitted().iter().any(|tx| matches!(tx,Tx::Move {action:Move{edge, action:ChannelAction::Expire|ChannelAction::Start{..}, ..}} if *edge==payment_edge())));
 }
 
 /// The runner mounts what it is handed, and `Work` answers from it.
@@ -3923,7 +3519,7 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
             runner
                 .run_over(stopped, move || {
                     let chain = chain.clone();
-                    async move { Some(chain) }
+                    async move { Some((chain, None)) }
                 })
                 .await
                 .unwrap();
@@ -3968,8 +3564,8 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     let setup = match SetupStore::open(
         &location,
         network(),
-        bond_edge(),
-        Role::Provider,
+        proposed().setup_id(),
+        Side::B,
         &Secp256k1Verifier::new(),
     )
     .await
@@ -3981,7 +3577,7 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
 
     let channel = open_channel(dir.path()).await;
     assert_eq!(
-        channel.state().close_responded().map(|held| held.start_id),
+        channel.state().close_responded().and_then(answer_id),
         Some(start_id),
         "the answer the clock fixed replays",
     );
@@ -4004,7 +3600,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     source.block_next_read(BlockedRead {
-        bond: first.bond_edge(),
+        edge: first.payment_edge(),
         entered: entered.clone(),
         release,
     });
@@ -4017,7 +3613,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         runner
             .run_over(stopped, move || {
                 let source = source.clone();
-                async move { Some(source) }
+                async move { Some((source, None)) }
             })
             .await
             .unwrap();
@@ -4027,36 +3623,40 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         .unwrap()
         .unwrap()
         .forget();
-    tokio::time::timeout(HANG_GUARD, async {
+    let held = tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Some(service) = mount
                 .service(
                     &vouched_context(second_route_peer()),
-                    OfferFixture::second().descriptor().channel().id(),
+                    second.descriptor().channel().id(),
                 )
                 .unwrap()
                 && service.readiness().await.is_ok()
             {
-                break;
+                break service;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the second channel advances once the held read is abandoned");
-    let response =
-        accept_mounted_route(&mount, second_route_peer(), second.signed_accept_request()).await;
-    assert!(matches!(
+    let mut authorization = second.authorization();
+    let height = held.with_state(|state| state.cursor().0).await.unwrap();
+    authorization.anchor = anchor(height);
+    let response = accept_mounted_route(
+        &mount,
+        second_route_peer(),
+        second.sign_accept_request(authorization),
+    )
+    .await;
+    assert!(
+        matches!(
+            response.outcome,
+            Some(accept_work_response::Outcome::Accepted(_))
+        ),
+        "the second channel accepts a job at its observed tip: {:?}",
         response.outcome,
-        Some(accept_work_response::Outcome::Accepted(_))
-    ));
-    let held = mount
-        .service(
-            &vouched_context(second_route_peer()),
-            OfferFixture::second().descriptor().channel().id(),
-        )
-        .unwrap()
-        .unwrap();
+    );
     stop.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, observing)
         .await
@@ -4077,13 +3677,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn fixed_price() -> u64 {
+    10
 }
 
 #[tokio::test]
@@ -4514,8 +4109,8 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     let setup = SetupStore::open(
         &journals,
         network(),
-        offer.bond_edge(),
-        Role::Provider,
+        offer.proposed().setup_id(),
+        Side::B,
         &Secp256k1Verifier::new(),
     )
     .await
@@ -4524,15 +4119,12 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     drop(setup);
     let descriptor = offer.descriptor();
     let channel = descriptor.channel().clone();
-    let payment = offer.live_payment_value(PAYMENT_VALUE + 1);
-    let actual = descriptor.funded_settlement(&payment).unwrap();
-    assert_ne!(actual, descriptor.expected_settlement().unwrap());
+    let payment = offer.live_payment();
     let node = hellas_channel::test_support::channel::content_store(root.path()).await;
     let mut journal = ChannelStore::open(
         &journals,
         channel.clone(),
-        actual,
-        Role::Provider,
+        Side::B,
         origin,
         node.clone(),
         &Secp256k1Verifier::new(),
@@ -4554,7 +4146,9 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         .commit(
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: offer.client().sign(signing_hash(work)),
+                client_signature: offer
+                    .client()
+                    .sign(offer.descriptor().channel().job_consent(work, Side::A)),
                 prepared_input: input.clone().into(),
                 retained_tree: None,
             },
@@ -4567,7 +4161,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         &work_policy(),
         prepared.manifest(),
         &environment,
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let tree = Tree::new(
@@ -4582,7 +4176,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     let (_, scope) = journal
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             work_policy().limits.max_upload_bytes,
         )
@@ -4615,7 +4209,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         &stem,
         JournalId {
             kind: JournalKind::Channel,
-            role: Role::Provider,
+            side: hellas_kernel::Side::B,
             key,
         },
     )
@@ -4625,7 +4219,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         .append(
             &ChannelRecord::JobAccepted {
                 work_id: work,
-                provider_signature: provider().sign(signing_hash(work)),
+                provider_signature: provider().sign(channel.job_consent(work, Side::B)),
                 retained_tree: Some(tree_ref),
             }
             .encode(),
@@ -4685,13 +4279,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     let source = Chain::routed([snapshot]);
     assert!(runner.tick(&source).await);
     assert!(service.readiness().await.is_ok());
-    assert_eq!(
-        service
-            .with_state(|state| state.settlement())
-            .await
-            .unwrap(),
-        actual
-    );
+
     let ready = service.readiness().await.unwrap();
     let hellas_channel::work::RunAdmission::Invoke(admitted) =
         service.begin_run(work, &ready).await.unwrap()
@@ -4703,7 +4291,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         hellas_channel::content::read(
             local,
             scope,
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
             input.len() as u64
         )
         .await
@@ -4771,20 +4359,21 @@ async fn write_half_signed_client_job(
 ) {
     let verifier = Secp256k1Verifier::new();
     offer.write_completed_client_setup(path).await;
-    let setup =
-        SetupStore::open_existing(path, network(), offer.bond_edge(), Role::Client, &verifier)
-            .await
-            .unwrap();
+    let setup = SetupStore::open_existing(
+        path,
+        network(),
+        offer.proposed().setup_id(),
+        Side::A,
+        &verifier,
+    )
+    .await
+    .unwrap();
     let origin = setup.state().origin().unwrap();
     drop(setup);
     let mut journal = ChannelStore::open(
         path,
         offer.descriptor().channel().clone(),
-        offer
-            .descriptor()
-            .funded_settlement(&offer.live_payment_value(PAYMENT_VALUE + 1))
-            .unwrap(),
-        Role::Client,
+        Side::A,
         origin,
         node.clone(),
         &verifier,
@@ -4792,7 +4381,10 @@ async fn write_half_signed_client_job(
     .await
     .unwrap();
     let authorization = offer.authorization();
-    assert_eq!(authorization.retention, hellas_rpc::Retention::Retain);
+    assert_eq!(
+        authorization.retention,
+        hellas_kernel::WorkRetention::Retain
+    );
     let input = offer.prepared_bundle().canonical_bytes().unwrap();
     hellas_channel::test_support::channel::seed_content(
         &mut journal,
@@ -4805,7 +4397,9 @@ async fn write_half_signed_client_job(
         .commit(
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: offer.client().sign(signing_hash(work)),
+                client_signature: offer
+                    .client()
+                    .sign(offer.descriptor().channel().job_consent(work, Side::A)),
                 prepared_input: input.into(),
                 retained_tree: None,
             },
@@ -4883,18 +4477,19 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
     // Offline handles are gone. Canonical online reopening reuses reservations
     // rather than doubling them; no chain source was contacted to reach this gate.
     for (offer, path) in offers.into_iter().zip(&paths) {
-        let setup =
-            SetupStore::open_existing(path, network(), offer.bond_edge(), Role::Client, &verifier)
-                .await
-                .unwrap();
+        let setup = SetupStore::open_existing(
+            path,
+            network(),
+            offer.proposed().setup_id(),
+            Side::A,
+            &verifier,
+        )
+        .await
+        .unwrap();
         let journal = ChannelStore::open_existing(
             path,
             offer.descriptor().channel().clone(),
-            offer
-                .descriptor()
-                .funded_settlement(&offer.live_payment_value(PAYMENT_VALUE + 1))
-                .unwrap(),
-            Role::Client,
+            Side::A,
             setup.state().origin().unwrap(),
             node.clone(),
             &verifier,
@@ -4909,7 +4504,7 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
     drop(node);
     let orphan = OfferFixture {
         client_seed: 0x25,
-        bond_coin: 0xa3,
+        provider_coin: 0xa3,
         payment_coin: 0xb3,
     };
     let node = DiskStore::open(
@@ -4925,8 +4520,7 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
     let journal = ChannelStore::open(
         &paths[1],
         orphan.descriptor().channel().clone(),
-        orphan.descriptor().expected_settlement().unwrap(),
-        Role::Client,
+        Side::A,
         hellas_channel::work_store::SetupOrigin {
             payment_edge: orphan.payment_edge(),
             height: ORIGIN,
@@ -4967,7 +4561,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
             runner
                 .run_over(stopped, move || {
                     let source = source.clone();
-                    async move { Some(source) }
+                    async move { Some((source, None)) }
                 })
                 .await
         })
@@ -4990,7 +4584,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     .await
     .unwrap();
     let (request, frames) = upload_messages(signed_accept_request(), [7; 32]);
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(descriptor().channel(), &authorization);
     let connection = hellas_channel::work::admission::Cancellation::new();
     let mut context = vouched_context(default_route_peer());
@@ -5092,7 +4686,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     restarted
         .run_over(stopped, move || {
             let source = source.clone();
-            async move { Some(source) }
+            async move { Some((source, None)) }
         })
         .await
         .unwrap();

@@ -10,7 +10,7 @@ use crate::model::grant::{
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::bound_result_digest;
+
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::journal::{
     Journal, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Replay,
@@ -226,7 +226,7 @@ impl GrantClientStore {
             .into());
         }
         self.book()
-            .proposal_nonce_high_water()
+            .proposal_nonce_high_water(())
             .checked_add(1)
             .ok_or_else(|| GrantError::StateCapacity.into())
     }
@@ -360,7 +360,7 @@ impl GrantClientStore {
         let a = job.authorization();
         if hellas_channel::job::policy_digest(self.context.network, self.context.channel, policy)?
             != a.work_policy_digest
-            || hellas_channel::job::terminal_result(
+            || hellas_channel::job::grant_terminal_result(
                 &self.context,
                 work,
                 &a.into(),
@@ -430,7 +430,7 @@ impl GrantClientStore {
         Snapshot {
             namespace: NAMESPACE.into(),
             now: state.now,
-            nonce: state.book.proposal_nonce_high_water(),
+            nonce: state.book.proposal_nonce_high_water(()),
             pending: state.book.pending_proposal(),
             jobs: state
                 .book
@@ -519,9 +519,7 @@ impl GrantReplayer {
             Change::Exchange { work, pending } => state.book.proposal_exchange(*work, *pending)?,
             Change::Accepted { work, signature } => {
                 verify(self.context.provider, signature, *work)?;
-                state
-                    .book
-                    .accept(*work, *signature, frame.now, Role::Client)?
+                state.book.accept(*work, *signature)?
             }
             Change::Result { work, signed } => {
                 if signed.result.work_id != *work {
@@ -530,7 +528,9 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    bound_result_digest(self.context.network, self.context.channel, &signed.result),
+                    signed
+                        .result
+                        .digest(self.context.network, self.context.channel),
                 )?;
                 if let Some(old) = state.book.job_by_id(*work).and_then(|j| j.result()) {
                     if old != &(signed.result, signed.signature) {
@@ -581,7 +581,9 @@ impl GrantReplayer {
                 verify(
                     self.context.provider,
                     &signed.signature,
-                    bound_result_digest(self.context.network, self.context.channel, &signed.result),
+                    signed
+                        .result
+                        .digest(self.context.network, self.context.channel),
                 )?;
             }
             let phase = if j.result.is_some() {
@@ -605,7 +607,7 @@ impl GrantReplayer {
                 },
             );
         }
-        state.book.proposal_nonce_high_water = snapshot.nonce;
+        state.book.proposal_nonces.insert((), snapshot.nonce);
         state.book.pending_proposal = snapshot.pending;
         state.book.revalidate_exchange(Role::Client)?;
         Ok(state)
@@ -615,7 +617,7 @@ impl GrantReplayer {
 fn journal_id(channel: &GrantChannelState) -> JournalId {
     JournalId {
         kind: JournalKind::Grant,
-        role: Role::Client,
+        side: hellas_kernel::Side::A,
         key: *channel.id.0.as_bytes(),
     }
 }
@@ -705,7 +707,8 @@ mod tests {
     /// rotation must reach exactly the live state.
     #[tokio::test]
     async fn checkpoint_bound_covers_every_client_commit_and_replay_matches_live_state() {
-        use hellas_channel::model::work::{PaidJobResultV1, ResultOutcome};
+        use hellas_channel::model::work::WorkResult;
+        use hellas_channel::model::work::WorkResultOutcome;
         let directory = tempfile::tempdir().unwrap();
         let (provider, _) = setup(&directory.path().join("provider")).await;
         let (template, _, _) = proposal(&provider, 1);
@@ -770,16 +773,20 @@ mod tests {
                         .map(|j| j.work_id)
                         .collect::<Vec<_>>();
                     let work = accepted[next(accepted.len() as u64) as usize];
-                    let result = PaidJobResultV1 {
+                    let result = WorkResult {
                         work_id: work,
-                        terminal_transcript_commitment: hellas_rpc::EventCommitment::from_digest(
-                            Digest::hash(b"terminal"),
-                        ),
+                        terminal_transcript_commitment: Digest::hash(b"terminal"),
                         canonical_output_digest: Digest::hash(b"output"),
-                        outcome: ResultOutcome::Finished,
-                        transcript_content: hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                        outcome: WorkResultOutcome::Finished,
+                        transcript_content: hellas_channel::model::work::work_content(
+                            hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                        ),
+                        request_commitment: Digest::hash(b"request"),
+                        environment_commitment: Digest::hash(b"environment"),
+                        route_commitment: Digest::hash(b"route"),
+                        contract_commitment: Digest::hash(b"contract"),
                     };
-                    let digest = bound_result_digest(network(), store.context.channel, &result);
+                    let digest = result.digest(network(), store.context.channel);
                     let signed = SignedResult {
                         result,
                         signature: provider_sign(digest),

@@ -1,14 +1,14 @@
 //! Canonical private authorization, result, and payment records.
 //!
 //! Both parties sign the authorization; the provider signs the result;
-//! the client signs the payment binding and kernel [`EarnedCertificate`].
+//! the client signs the payment binding and kernel [`LaneCert`].
 //! Digests bind the network and channel. Consensus settles the cumulative
 //! certificate, while these private records identify the job it paid for.
 //!
 //! [`CreditLedger`] checks cumulative payment arithmetic. Durable endpoint
 //! state in `hellas-channel` prevents duplicate job payments across restarts.
 //! Payment requires an authenticated result that obeys the declared stop rule.
-//! These records grant no correctness-challenge or slashing right.
+//! The shared authorization and result also support signed violation evidence.
 //!
 //! Fixed-width preimages use [`SingleChunkHasher`] with compile-time bounds
 //! below [`hellas_xet::MIN_CHUNK_SIZE`]. Variable-width preimages use
@@ -16,14 +16,31 @@
 //! their canonical encoding; changing a domain or encoding changes signatures.
 
 use hellas_kernel::{
-    BufferWriter, EarnedCertificate, EdgeId, Encode, Key, NetworkId, PayloadHash, Terms, TermsHash,
-    WorkPaymentSettlement, WorkPaymentTerms,
+    BufferWriter, ChannelTerms, Decode, DecodeError, EdgeId, Encode, Key, LaneCert, NetworkId,
+    PayloadHash, Side, TermsHash, WorkContentRef, WorkJobDeadlines,
 };
+pub use hellas_kernel::{WorkAnchor, WorkAuthorization, WorkResult, WorkResultOutcome};
 use hellas_xet::{MIN_CHUNK_SIZE, SingleChunkHasher, XetFileHasher};
 
 use hellas_auth::Digest;
 use hellas_rpc::protocol::value::{CanonicalDecodeError, canonical_dag_cbor, decode_dag_cbor};
-use hellas_rpc::{ContentId, EventCommitment, OutputEventEnvelope, RequestCommitment, Retention};
+use hellas_rpc::{ContentId, OutputEventEnvelope};
+
+/// Converts an invocation content reference to its fixed-width signed form.
+pub const fn work_content(reference: hellas_rpc::ContentRef) -> WorkContentRef {
+    WorkContentRef {
+        id: reference.id().digest(),
+        bytes: reference.bytes(),
+    }
+}
+
+/// Converts fixed-width signed content back to the invocation API's type.
+pub const fn rpc_content(reference: WorkContentRef) -> hellas_rpc::ContentRef {
+    hellas_rpc::ContentRef::new(
+        ContentId::from_bytes(reference.id.into_bytes()),
+        reference.bytes,
+    )
+}
 
 /// Allocating encoding for native/wire consumers; the kernel remains allocation-free.
 pub fn encode_kernel<E: Encode>(value: &E) -> Vec<u8> {
@@ -40,16 +57,11 @@ pub fn encode_kernel<E: Encode>(value: &E) -> Vec<u8> {
 // digest computed under it, which is why they are written once here and
 // never spelled at a call site.
 
-/// Channel identity domain.
-const CHANNEL: &[u8] = b"hellas.work.channel.v2";
 /// Salted commitment to the static channel credit policy.
-const PAID_CHANNEL_POLICY: &[u8] = b"hellas.work.paid-channel-policy.v1";
+const PAID_CHANNEL_POLICY: &[u8] = b"hellas.work.paid-channel-policy.v2";
 
 /// The job authorization, whose digest is the `work_id`.
-const JOB_PAYMENT_POLICY: &[u8] = b"hellas.work.job-payment-policy.v2";
-const PAID_JOB_AUTHORIZE: &[u8] = b"hellas.work.paid-job-authorize.v2";
 /// The provider's signed result.
-const PAID_JOB_RESULT: &[u8] = b"hellas.work.paid-job-result.v1";
 /// The client's binding of one certificate to one job's result.
 const PAYMENT_BINDING: &[u8] = b"hellas.work.payment-binding.v1";
 /// The client's request that one job's plaintext be released to it, on
@@ -65,10 +77,7 @@ const FORMAT_VERSION: u8 = 1;
 pub(crate) mod tag {
     // Tags 1, 2 and 5 are reserved.
     pub(crate) const PAID_CHANNEL_POLICY: u8 = 0;
-    pub(crate) const PAID_JOB_RESULT: u8 = 3;
     pub(crate) const PAYMENT_BINDING: u8 = 4;
-    pub(crate) const JOB_PAYMENT_POLICY_V2: u8 = 8;
-    pub(crate) const PAID_JOB_AUTHORIZATION_V2: u8 = 9;
     pub(crate) const GRANT_JOB_AUTHORIZATION_V1: u8 = 10;
 }
 
@@ -80,6 +89,9 @@ const ENVELOPE_SIZE: usize = 2;
 /// Why a paid-work record was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PaidWorkError {
+    /// A shared kernel record did not decode canonically.
+    #[error("paid-work record: {0:?}")]
+    CanonicalRecord(DecodeError),
     /// The envelope's first byte was not the format version `1`.
     #[error("private-work format version {actual} is not {FORMAT_VERSION}")]
     UnknownFormatVersion {
@@ -108,28 +120,13 @@ pub enum PaidWorkError {
         /// Which field disagreed.
         field: &'static str,
     },
-    /// The price was zero or above the bond's cover.
+    /// The price was zero or above the quoted price limit.
     #[error("price {price} is outside 1..={max_job_price}")]
     PriceOutOfRange {
         /// Price the authorization named.
         price: u64,
-        /// Largest price the tag-4 bond covers.
+        /// Largest price the worker committed to cover.
         max_job_price: u64,
-    },
-    /// The four deadlines were not strictly increasing.
-    #[error(
-        "deadlines must satisfy acceptance {acceptance} < terminal {terminal} \
-         < payment {payment} < admission horizon {horizon}"
-    )]
-    DeadlineOrder {
-        /// Last height the authorization may be signed at.
-        acceptance: u64,
-        /// Last height a terminal result is owed by.
-        terminal: u64,
-        /// Last height payment is owed by.
-        payment: u64,
-        /// Height after which the channel admits no work.
-        horizon: u64,
     },
     /// The signing height was already past the acceptance deadline.
     #[error("finalized height {height} is past the acceptance deadline {deadline}")]
@@ -185,277 +182,147 @@ pub enum PaidWorkError {
 
 // ── Records ───────────────────────────────────────────────────────────
 
-/// One fixed-width private record: an envelope and a body.
-///
-/// The trait exists so the envelope, the exact-length rule, and the
-/// unknown-tag rejection are written once. Independent copies of "check the
-/// version, check the tag, check the length" are separate chances to write
-/// one of them differently.
+/// A fixed-width record used by the channel journal and wire messages.
 pub trait PrivateRecord: Sized {
-    /// This record's tag byte.
-    const TAG: u8;
-    /// Bytes the body occupies. Every record here is fixed-width.
-    const BODY_SIZE: usize;
-    /// Bytes the envelope and body occupy together.
-    const ENCODED_SIZE: usize = ENVELOPE_SIZE + Self::BODY_SIZE;
+    const ENCODED_SIZE: usize;
 
-    /// Appends the body's canonical bytes.
-    fn encode_body(&self, out: &mut Vec<u8>);
+    fn encode(&self) -> Vec<u8>;
 
-    /// Reads a body from exactly [`Self::BODY_SIZE`] bytes.
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError>;
-
-    /// Returns the canonical encoding, envelope included.
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::ENCODED_SIZE);
-        out.push(FORMAT_VERSION);
-        out.push(Self::TAG);
-        self.encode_body(&mut out);
-        debug_assert_eq!(out.len(), Self::ENCODED_SIZE);
-        out
-    }
-
-    /// Decodes exactly one record, rejecting any other spelling.
-    ///
-    /// The length is checked first and exactly: these records are
-    /// fixed-width, so a truncated body and a trailing byte are the same
-    /// mistake and get the same refusal.
-    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
-        if bytes.len() != Self::ENCODED_SIZE {
-            return Err(PaidWorkError::RecordLength {
-                expected: Self::ENCODED_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let (envelope, body) = bytes.split_at(ENVELOPE_SIZE);
-        match envelope {
-            [FORMAT_VERSION, tag] if *tag == Self::TAG => {}
-            [FORMAT_VERSION, tag] => {
-                return Err(PaidWorkError::WrongRecordTag {
-                    expected: Self::TAG,
-                    actual: *tag,
-                });
-            }
-            [version, _] => {
-                return Err(PaidWorkError::UnknownFormatVersion { actual: *version });
-            }
-            _ => {
-                return Err(PaidWorkError::RecordLength {
-                    expected: Self::ENCODED_SIZE,
-                    actual: bytes.len(),
-                });
-            }
-        }
-        let mut reader = BodyReader { bytes: body };
-        let record = Self::decode_body(&mut reader)?;
-        // Unreachable while every `decode_body` reads exactly
-        // `BODY_SIZE` bytes, which is what the length check above
-        // already guaranteed it was handed. It is kept because that is a
-        // property of separate implementations rather than of this
-        // one: a field dropped from a `decode_body` whose `BODY_SIZE`
-        // was left alone leaves bytes here, and this is the only place
-        // that would notice. No test isolates it, and none claims to.
-        if reader.bytes.is_empty() {
-            Ok(record)
-        } else {
-            Err(PaidWorkError::RecordLength {
-                expected: Self::ENCODED_SIZE,
-                actual: bytes.len(),
-            })
-        }
-    }
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError>;
 }
 
-/// Static per-channel credit policy, committed at channel setup.
-///
-/// It is checked once, before any job exists, and its commitment
-/// occupies `WorkPaymentTerms.private_policy_commitment`. Per-job data
-/// cannot live there: the commitment is fixed by the payment edge's id,
-/// so a per-job body would mean a new edge — and a new channel — for
-/// every job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) fn record_buffer(tag: u8, size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&[FORMAT_VERSION, tag]);
+    bytes
+}
+
+pub(crate) fn record_body(
+    bytes: &[u8],
+    tag: u8,
+    size: usize,
+) -> Result<BodyReader<'_>, PaidWorkError> {
+    if bytes.len() != size {
+        return Err(PaidWorkError::RecordLength {
+            expected: size,
+            actual: bytes.len(),
+        });
+    }
+    let version = bytes[0];
+    if version != FORMAT_VERSION {
+        return Err(PaidWorkError::UnknownFormatVersion { actual: version });
+    }
+    let actual = bytes[1];
+    if actual != tag {
+        return Err(PaidWorkError::WrongRecordTag {
+            expected: tag,
+            actual,
+        });
+    }
+    Ok(BodyReader {
+        bytes: &bytes[ENVELOPE_SIZE..],
+    })
+}
+
+/// Exposure limits for jobs authorized by one payer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PaidChannelPolicyV1 {
-    /// Compute the provider may lose to a defaulting client before it
-    /// stops working for that client.
+pub struct CreditLimits {
     pub compute_credit_limit: u64,
-    /// Plaintext value the provider may deliver unpaid before it stops
-    /// delivering to that client.
     pub delivery_credit_limit: u64,
 }
 
-impl PrivateRecord for PaidChannelPolicyV1 {
-    const TAG: u8 = tag::PAID_CHANNEL_POLICY;
-    const BODY_SIZE: usize = 2 * 8;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        put_u64(out, self.compute_credit_limit);
-        put_u64(out, self.delivery_credit_limit);
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            compute_credit_limit: reader.u64()?,
-            delivery_credit_limit: reader.u64()?,
-        })
-    }
+/// The private credit limits for each payer, signed at channel setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidChannelPolicy {
+    pub a: CreditLimits,
+    pub b: CreditLimits,
 }
 
-/// V2 payment authorization binds separate execution and payment policies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaidJobAuthorizationV2 {
-    /// Channel this job belongs to.
-    pub channel_id: Digest,
-    /// Commitment to the execution policy in force.
-    pub work_policy_digest: Digest,
-    /// Commitment to the separate job payment policy.
-    pub payment_policy_digest: Digest,
-    /// Commitment to the prepared input bundle.
-    pub input_content: hellas_rpc::ContentRef,
-    pub prepared_input_digest: Digest,
-    /// Client-chosen nonce making this proposal unique.
-    ///
-    /// Freshness is the client's own duty, and cannot be anything else:
-    /// nothing in one authorization distinguishes a fresh nonce from a
-    /// repeated one, and by the time a ledger could say, the job is
-    /// already accepted. Repeating it is not a payment risk — two
-    /// proposals identical in every field are one `work_id`, and
-    /// [`CreditLedger`] pays a `work_id` once — it is a delivery risk:
-    /// the client has ordered one job and will be paid one job's
-    /// answer.
-    pub proposal_nonce: u64,
-    /// Last height at which this authorization may be signed.
-    pub acceptance_deadline: u64,
-    /// The invocation request commitment this job computes.
-    pub request_commitment: RequestCommitment,
-    /// Content id of the environment manifest it runs in.
-    pub environment_commitment: ContentId,
-    /// Price of the accepted terminal result.
-    pub price: u64,
-    /// Last height a terminal result is owed by.
-    pub terminal_deadline: u64,
-    /// Last height payment is owed by.
-    pub payment_deadline: u64,
-    /// Per-job content retention, fixed before the first upload chunk.
-    pub retention: Retention,
-}
-
-impl PrivateRecord for PaidJobAuthorizationV2 {
-    const TAG: u8 = tag::PAID_JOB_AUTHORIZATION_V2;
-    const BODY_SIZE: usize = 6 * 32 + 5 * 8 + 40 + 1;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.channel_id.as_bytes());
-        out.extend_from_slice(self.work_policy_digest.as_bytes());
-        out.extend_from_slice(self.payment_policy_digest.as_bytes());
-        out.extend_from_slice(&hellas_rpc::protocol::content::encode_reference(
-            self.input_content,
-        ));
-        out.extend_from_slice(self.prepared_input_digest.as_bytes());
-        put_u64(out, self.proposal_nonce);
-        put_u64(out, self.acceptance_deadline);
-        out.extend_from_slice(self.request_commitment.as_bytes());
-        out.extend_from_slice(self.environment_commitment.as_bytes());
-        put_u64(out, self.price);
-        put_u64(out, self.terminal_deadline);
-        put_u64(out, self.payment_deadline);
-        out.push(match self.retention {
-            Retention::Ephemeral => 0,
-            Retention::Retain => 1,
-        });
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            channel_id: Digest::from_bytes(reader.bytes32()?),
-            work_policy_digest: Digest::from_bytes(reader.bytes32()?),
-            payment_policy_digest: Digest::from_bytes(reader.bytes32()?),
-            input_content: hellas_rpc::ContentRef::new(
-                ContentId::from_bytes(reader.bytes32()?),
-                reader.u64()?,
-            ),
-            prepared_input_digest: Digest::from_bytes(reader.bytes32()?),
-            proposal_nonce: reader.u64()?,
-            acceptance_deadline: reader.u64()?,
-            request_commitment: RequestCommitment::from_digest(Digest::from_bytes(
-                reader.bytes32()?,
-            )),
-            environment_commitment: ContentId::from_bytes(reader.bytes32()?),
-            price: reader.u64()?,
-            terminal_deadline: reader.u64()?,
-            payment_deadline: reader.u64()?,
-            retention: match reader.take::<1>()?[0] {
-                0 => Retention::Ephemeral,
-                1 => Retention::Retain,
-                _ => return Err(PaidWorkError::Mismatch { field: "retention" }),
+impl PaidChannelPolicy {
+    pub const fn one_way(compute_credit_limit: u64, delivery_credit_limit: u64) -> Self {
+        Self {
+            a: CreditLimits {
+                compute_credit_limit,
+                delivery_credit_limit,
             },
-        })
-    }
-}
-
-/// Classification authenticated by the invocation terminal. A failed job is
-/// never payable, including after payload-free journal replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResultOutcome {
-    Finished,
-    Failed,
-}
-
-/// Provider-signed invocation evidence. The outcome and exact transcript
-/// reference remain available during metadata-only replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaidJobResultV1 {
-    /// The authorization digest this result answers.
-    pub work_id: Digest,
-    /// Event commitment of the one valid terminal envelope, exactly as
-    /// the verified transcript produced it.
-    pub terminal_transcript_commitment: EventCommitment,
-    /// Digest of the authenticated normalized invocation output.
-    pub canonical_output_digest: Digest,
-    /// Whether the authenticated terminal completed successfully.
-    pub outcome: ResultOutcome,
-    /// Exact canonical signed envelopes, independently of normalized output.
-    pub transcript_content: hellas_rpc::ContentRef,
-}
-
-impl PrivateRecord for PaidJobResultV1 {
-    const TAG: u8 = tag::PAID_JOB_RESULT;
-    const BODY_SIZE: usize = 3 * 32 + 1 + 40;
-
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.work_id.as_bytes());
-        out.extend_from_slice(self.terminal_transcript_commitment.as_bytes());
-        out.extend_from_slice(self.canonical_output_digest.as_bytes());
-        out.push(match self.outcome {
-            ResultOutcome::Finished => 0,
-            ResultOutcome::Failed => 1,
-        });
-        out.extend_from_slice(&hellas_rpc::protocol::content::encode_reference(
-            self.transcript_content,
-        ));
-    }
-
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            work_id: Digest::from_bytes(reader.bytes32()?),
-            terminal_transcript_commitment: EventCommitment::from_digest(Digest::from_bytes(
-                reader.bytes32()?,
-            )),
-            canonical_output_digest: Digest::from_bytes(reader.bytes32()?),
-            outcome: match reader.take::<1>()?[0] {
-                0 => ResultOutcome::Finished,
-                1 => ResultOutcome::Failed,
-                _ => {
-                    return Err(PaidWorkError::Mismatch {
-                        field: "result outcome",
-                    });
-                }
+            b: CreditLimits {
+                compute_credit_limit: 0,
+                delivery_credit_limit: 0,
             },
-            transcript_content: hellas_rpc::ContentRef::new(
-                ContentId::from_bytes(reader.bytes32()?),
-                reader.u64()?,
-            ),
+        }
+    }
+
+    pub const fn for_payer(self, payer: hellas_kernel::Side) -> CreditLimits {
+        match payer {
+            hellas_kernel::Side::A => self.a,
+            hellas_kernel::Side::B => self.b,
+        }
+    }
+
+    /// Whether every funded lane can carry one job at `price`.
+    pub fn admits_price(self, price: u64, sides: &[hellas_kernel::SideTerms; 2]) -> bool {
+        hellas_kernel::Side::ALL.into_iter().all(|payer| {
+            let lane = sides[payer.index()];
+            let limits = self.for_payer(payer);
+            lane.cap == 0
+                || (price <= lane.cap
+                    && price <= sides[payer.other().index()].job_price_max
+                    && price <= limits.compute_credit_limit
+                    && price <= limits.delivery_credit_limit)
         })
+    }
+}
+
+impl PrivateRecord for PaidChannelPolicy {
+    const ENCODED_SIZE: usize = ENVELOPE_SIZE + 4 * 8;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = record_buffer(tag::PAID_CHANNEL_POLICY, Self::ENCODED_SIZE);
+        for limits in [self.a, self.b] {
+            put_u64(&mut out, limits.compute_credit_limit);
+            put_u64(&mut out, limits.delivery_credit_limit);
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        let mut reader = record_body(bytes, tag::PAID_CHANNEL_POLICY, Self::ENCODED_SIZE)?;
+        let mut limits = || -> Result<CreditLimits, PaidWorkError> {
+            Ok(CreditLimits {
+                compute_credit_limit: reader.u64()?,
+                delivery_credit_limit: reader.u64()?,
+            })
+        };
+        Ok(Self {
+            a: limits()?,
+            b: limits()?,
+        })
+    }
+}
+
+impl PrivateRecord for WorkAuthorization {
+    const ENCODED_SIZE: usize = Self::MAX_ENCODED_SIZE;
+
+    fn encode(&self) -> Vec<u8> {
+        encode_kernel(self)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        Self::decode_exact(bytes).map_err(PaidWorkError::CanonicalRecord)
+    }
+}
+
+impl PrivateRecord for WorkResult {
+    const ENCODED_SIZE: usize = Self::MAX_ENCODED_SIZE;
+
+    fn encode(&self) -> Vec<u8> {
+        encode_kernel(self)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        Self::decode_exact(bytes).map_err(PaidWorkError::CanonicalRecord)
     }
 }
 
@@ -491,16 +358,18 @@ pub struct PaymentBindingV1 {
 }
 
 impl PrivateRecord for PaymentBindingV1 {
-    const TAG: u8 = tag::PAYMENT_BINDING;
-    const BODY_SIZE: usize = 3 * 32;
+    const ENCODED_SIZE: usize = ENVELOPE_SIZE + 3 * 32;
 
-    fn encode_body(&self, out: &mut Vec<u8>) {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = record_buffer(tag::PAYMENT_BINDING, Self::ENCODED_SIZE);
         out.extend_from_slice(self.work_id.as_bytes());
         out.extend_from_slice(self.result_digest.as_bytes());
         out.extend_from_slice(self.certificate_digest.as_bytes());
+        out
     }
 
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        let mut reader = record_body(bytes, tag::PAYMENT_BINDING, Self::ENCODED_SIZE)?;
         Ok(Self {
             work_id: Digest::from_bytes(reader.bytes32()?),
             result_digest: Digest::from_bytes(reader.bytes32()?),
@@ -623,11 +492,10 @@ const fn wider(a: usize, b: usize) -> usize {
 /// Maximum over every fixed-width funding record.
 const WIDEST_RECORD: usize = {
     let widths = [
-        PaidChannelPolicyV1::ENCODED_SIZE,
-        JobPaymentPolicyV2::ENCODED_SIZE,
-        PaidJobAuthorizationV2::ENCODED_SIZE,
+        PaidChannelPolicy::ENCODED_SIZE,
+        WorkAuthorization::ENCODED_SIZE,
+        WorkResult::ENCODED_SIZE,
         crate::model::grant::GrantJobAuthorizationV1::ENCODED_SIZE,
-        PaidJobResultV1::ENCODED_SIZE,
         PaymentBindingV1::ENCODED_SIZE,
     ];
     let mut max = 0;
@@ -641,10 +509,7 @@ const WIDEST_RECORD: usize = {
 const LONGEST_DOMAIN: usize = {
     let domains = [
         PAID_CHANNEL_POLICY,
-        JOB_PAYMENT_POLICY,
         crate::model::grant::GRANT_JOB_AUTHORIZE,
-        PAID_JOB_AUTHORIZE,
-        PAID_JOB_RESULT,
         PAYMENT_BINDING,
     ];
     let mut max = 0;
@@ -671,55 +536,28 @@ const _: () = assert!(
     WIDEST_XH_PREIMAGE < MIN_CHUNK_SIZE,
     "a single-chunk preimage that reaches MIN_CHUNK_SIZE panics the hasher"
 );
-// `domain || network || payment_edge || payment_terms || bond_edge ||
-// bond_terms`: the channel id is derived before a channel id exists, so
-// it is the one preimage with no channel field.
-const _: () = assert!(
-    CHANNEL.len() + ENCODED_NETWORK + 4 * 32 < MIN_CHUNK_SIZE,
-    "channel id preimage must stay under MIN_CHUNK_SIZE"
-);
 
 // ── The channel ───────────────────────────────────────────────────────
 
-/// The payment channel a paid job belongs to: its two kernel edges,
-/// their terms, and the id derived from them.
-///
-/// Every digest in this module takes the network and the channel id from
-/// here rather than from a caller's own copy. The id has one derivation
-/// and the terms it was derived from travel with it, so no call site can
-/// hash a channel id against terms that do not produce it.
+/// A funded channel and the private policy committed by its terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaidChannel {
     network: NetworkId,
     payment_edge: EdgeId,
-    payment_terms: WorkPaymentTerms,
+    payment_terms: ChannelTerms,
     payment_terms_hash: TermsHash,
-    channel_policy: PaidChannelPolicyV1,
+    channel_policy: PaidChannelPolicy,
     id: Digest,
 }
 
 impl PaidChannel {
-    /// Derives a channel from its payment edge, that edge's terms, and
-    /// the credit policy those terms commit to.
-    ///
-    /// The bond edge and bond terms hash are read out of the payment
-    /// terms rather than passed in: the payment body already embeds the
-    /// complete bond, so a separately supplied bond could only ever be
-    /// the wrong one.
-    ///
-    /// The credit policy is opened here, once, against
-    /// `private_policy_commitment`, and then travels with the channel.
-    /// A policy checked at a call site is a policy some other call site
-    /// can decline to check; a channel that cannot be constructed
-    /// without opening its own commitment has no such call site. The
-    /// commitment is salted because the credit domain is small enough to
-    /// enumerate.
+    /// Checks the private policy against the commitment in the funded terms.
     pub fn new(
         network: NetworkId,
         payment_edge: EdgeId,
-        payment_terms: WorkPaymentTerms,
+        payment_terms: ChannelTerms,
         salt: &[u8; 32],
-        channel_policy: PaidChannelPolicyV1,
+        channel_policy: PaidChannelPolicy,
     ) -> Result<Self, PaidWorkError> {
         if private_policy_commitment(network, salt, &channel_policy)
             != payment_terms.private_policy_commitment
@@ -728,19 +566,8 @@ impl PaidChannel {
                 field: "private_policy_commitment",
             });
         }
-        let payment_terms_hash = Terms::work_payment(payment_terms.clone()).hash();
-        let bond_terms_hash = payment_terms.bond_terms_hash();
-        let network_bytes = EncodedNetwork::new(network);
-        let id = xh(
-            CHANNEL,
-            &[
-                network_bytes.as_slice(),
-                payment_edge.as_bytes(),
-                payment_terms_hash.as_bytes(),
-                payment_terms.bond_edge.as_bytes(),
-                bond_terms_hash.as_bytes(),
-            ],
-        );
+        let payment_terms_hash = payment_terms.hash();
+        let id = hellas_kernel::channel_id(network, payment_edge, payment_terms_hash);
         Ok(Self {
             network,
             payment_edge,
@@ -773,25 +600,39 @@ impl PaidChannel {
     }
 
     /// Returns the payment terms.
-    pub const fn payment_terms(&self) -> &WorkPaymentTerms {
+    pub const fn payment_terms(&self) -> &ChannelTerms {
         &self.payment_terms
     }
 
+    /// Derives all deadlines from this proposal's signed finalized anchor.
+    pub fn deadlines(
+        &self,
+        authorization: &WorkAuthorization,
+    ) -> Result<WorkJobDeadlines, PaidWorkError> {
+        self.payment_terms
+            .timing
+            .deadlines(authorization.anchor.height, self.payment_terms.horizon)
+            .ok_or(PaidWorkError::Mismatch {
+                field: "job deadlines do not fit before the admission horizon",
+            })
+    }
+
     /// Returns the credit policy this channel's terms commit to.
-    pub const fn channel_policy(&self) -> &PaidChannelPolicyV1 {
+    pub const fn channel_policy(&self) -> &PaidChannelPolicy {
         &self.channel_policy
     }
 
-    /// Returns the key that signs for the client: the payment edge
-    /// maker's signer.
-    pub const fn client_key(&self) -> Key {
-        self.payment_terms.parties().maker().signer()
+    pub const fn signer(&self, side: Side) -> Key {
+        self.payment_terms.parties.get(side).signer()
     }
 
-    /// Returns the key that signs for the provider: the payment edge
-    /// taker's signer.
-    pub const fn provider_key(&self) -> Key {
-        self.payment_terms.parties().taker().signer()
+    pub fn job_consent(&self, work_id: Digest, side: Side) -> PayloadHash {
+        hellas_kernel::consent_digest(
+            self.network,
+            signing_hash(work_id),
+            side,
+            hellas_kernel::Authority::Signer,
+        )
     }
 
     pub(crate) fn network_bytes(&self) -> EncodedNetwork {
@@ -802,7 +643,7 @@ impl PaidChannel {
 // ── Digests ───────────────────────────────────────────────────────────
 
 /// Returns the commitment that occupies
-/// `WorkPaymentTerms.private_policy_commitment`.
+/// `ChannelTerms.private_policy_commitment`.
 ///
 /// Salted, because the credit domain is small enough to enumerate: an
 /// unsalted commitment to two integers is a commitment anyone can invert
@@ -810,7 +651,7 @@ impl PaidChannel {
 pub fn private_policy_commitment(
     network: NetworkId,
     salt: &[u8; 32],
-    policy: &PaidChannelPolicyV1,
+    policy: &PaidChannelPolicy,
 ) -> [u8; 32] {
     let network_bytes = EncodedNetwork::new(network);
     xh(
@@ -821,30 +662,13 @@ pub fn private_policy_commitment(
 }
 
 /// Returns the `work_id`: the digest both parties sign to accept a job.
-pub fn work_id(channel: &PaidChannel, authorization: &PaidJobAuthorizationV2) -> Digest {
-    paid_work_v2_id(channel.network(), channel.id(), authorization)
+pub fn work_id(channel: &PaidChannel, authorization: &WorkAuthorization) -> Digest {
+    authorization.work_id(channel.network(), channel.id())
 }
 
 /// Returns the digest the provider signs to deliver a result.
-pub fn result_digest(channel: &PaidChannel, result: &PaidJobResultV1) -> Digest {
-    bound_result_digest(channel.network(), channel.id(), result)
-}
-
-/// The shared digest domain, bound to a funding-separated channel identity.
-pub fn bound_result_digest(
-    network: NetworkId,
-    channel: Digest,
-    result: &PaidJobResultV1,
-) -> Digest {
-    let network_bytes = EncodedNetwork::new(network);
-    xh(
-        PAID_JOB_RESULT,
-        &[
-            network_bytes.as_slice(),
-            channel.as_bytes(),
-            &result.encode(),
-        ],
-    )
+pub fn result_digest(channel: &PaidChannel, result: &WorkResult) -> Digest {
+    result.digest(channel.network(), channel.id())
 }
 
 /// Returns the digest the client signs beside its certificate.
@@ -905,27 +729,6 @@ pub fn bound_delivery_request_digest(
 
 // ── Checks ────────────────────────────────────────────────────────────
 
-/// The three heights one job is bound by.
-///
-/// A struct rather than three positional `u64`s, which are ordered,
-/// interchangeable, and a signature whose mistakes compile.
-///
-/// None of the three is derived from the execution policy, and that is
-/// deliberate: the policy measures *margins* — dispatch, delivery,
-/// oracle grace — and a margin is how much room a deadline needs, never
-/// which height a client wants its answer by. Where the two meet is
-/// `ReadyChannel::check_signable`, which refuses deadlines the measured
-/// margins cannot fit inside.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JobDeadlines {
-    /// Last height at which this authorization may be signed.
-    pub acceptance: u64,
-    /// Last height a terminal result is owed by.
-    pub terminal: u64,
-    /// Last height payment is owed by.
-    pub payment: u64,
-}
-
 /// Returns the kernel payload hash one of this module's digests is
 /// signed as.
 ///
@@ -935,99 +738,6 @@ pub struct JobDeadlines {
 #[must_use]
 pub const fn signing_hash(digest: Digest) -> PayloadHash {
     PayloadHash::from_bytes(digest.into_bytes())
-}
-
-/// Funding arithmetic shared by every paid invocation. Application admission
-/// separately opens the signed policy and prepared-input commitments.
-pub(crate) fn check_authorization_core(
-    channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
-    policy_digest: Digest,
-    payment: &JobPaymentPolicyV2,
-    finalized_height: u64,
-) -> Result<Digest, PaidWorkError> {
-    payment.check()?;
-    let terms = channel.payment_terms();
-    let expected = [
-        (
-            "channel_id",
-            authorization.channel_id.as_bytes() == channel.id.as_bytes(),
-        ),
-        (
-            "work_policy_digest",
-            authorization.work_policy_digest.as_bytes() == policy_digest.as_bytes(),
-        ),
-        (
-            "payment_policy_digest",
-            authorization.payment_policy_digest
-                == job_payment_policy_digest(channel.network(), channel.id(), payment),
-        ),
-    ];
-    for (field, holds) in expected {
-        if !holds {
-            return Err(PaidWorkError::Mismatch { field });
-        }
-    }
-
-    let max_job_price = terms.bond_terms.max_job_price;
-    if authorization.price == 0 || authorization.price > max_job_price {
-        return Err(PaidWorkError::PriceOutOfRange {
-            price: authorization.price,
-            max_job_price,
-        });
-    }
-    if authorization.price != payment.fixed_price {
-        return Err(PaidWorkError::Mismatch { field: "price" });
-    }
-
-    // The policy is per-authorization and only its digest is
-    // signed, so a channel may see many of them. The credit limits are
-    // per-channel and are opened once, at construction. That is why the
-    // two are compared here, against this job's price, rather than once
-    // at setup against whichever policy happened to be in hand: a
-    // defaulting client's gain is bounded by these two limits, so a
-    // limit below one job's price is a job's worth of value the ledger
-    // never accounted for.
-    let credit = channel.channel_policy();
-    for (field, limit) in [
-        (
-            "price against compute_credit_limit",
-            credit.compute_credit_limit,
-        ),
-        (
-            "price against delivery_credit_limit",
-            credit.delivery_credit_limit,
-        ),
-    ] {
-        if limit < authorization.price {
-            return Err(PaidWorkError::OverEnvelope {
-                field,
-                actual: authorization.price,
-                limit,
-            });
-        }
-    }
-
-    if finalized_height > authorization.acceptance_deadline {
-        return Err(PaidWorkError::AcceptanceExpired {
-            height: finalized_height,
-            deadline: authorization.acceptance_deadline,
-        });
-    }
-    let horizon = terms.admission_horizon().get();
-    if !(authorization.acceptance_deadline < authorization.terminal_deadline
-        && authorization.terminal_deadline < authorization.payment_deadline
-        && authorization.payment_deadline < horizon)
-    {
-        return Err(PaidWorkError::DeadlineOrder {
-            acceptance: authorization.acceptance_deadline,
-            terminal: authorization.terminal_deadline,
-            payment: authorization.payment_deadline,
-            horizon,
-        });
-    }
-
-    Ok(work_id(channel, authorization))
 }
 
 // ── Carrying a transcript ─────────────────────────────────────────────
@@ -1073,7 +783,7 @@ pub fn decode_transcript(
 pub fn check_result(
     channel: &PaidChannel,
     work_id: Digest,
-    result: &PaidJobResultV1,
+    result: &WorkResult,
 ) -> Result<Digest, PaidWorkError> {
     if result.work_id.as_bytes() != work_id.as_bytes() {
         return Err(PaidWorkError::Mismatch { field: "work_id" });
@@ -1104,13 +814,7 @@ pub fn check_result(
 /// [`CreditLedger::credit_payment`] is where a job is paid for at most
 /// once.
 ///
-/// The capacity bound is the kernel's own [`WorkPaymentSettlement`], not
-/// a number this module derives. A certificate above the smaller of the
-/// two route totals, less the omission bond, is one no close will pay,
-/// and `EdgeState.value` is not that bound. Taking the settlement rather
-/// than a bare integer is what stops an endpoint from supplying its own
-/// arithmetic here.
-///
+/// The payer's cap is committed in the channel terms.
 /// # Errors
 ///
 /// [`PaidWorkError::Mismatch`] when the result does not answer this
@@ -1119,12 +823,11 @@ pub fn check_result(
 /// this edge can settle.
 pub fn next_payment(
     channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
-    result: &PaidJobResultV1,
+    authorization: &WorkAuthorization,
+    result: &WorkResult,
     credited: u64,
-    settlement: WorkPaymentSettlement,
-) -> Result<(EarnedCertificate, PaymentBindingV1), PaidWorkError> {
-    if result.outcome != ResultOutcome::Finished {
+) -> Result<(LaneCert, PaymentBindingV1), PaidWorkError> {
+    if result.outcome != WorkResultOutcome::Finished {
         return Err(PaidWorkError::Mismatch {
             field: "failed result is not payable",
         });
@@ -1137,14 +840,20 @@ pub fn next_payment(
         .ok_or(PaidWorkError::Overflow {
             field: "earned cumulative",
         })?;
-    if cumulative > settlement.capacity() {
+    let payer = authorization.worker.other();
+    let capacity = channel.payment_terms.side[payer.index()].cap;
+    if cumulative > capacity {
         return Err(PaidWorkError::OverCapacity {
             cumulative,
-            capacity: settlement.capacity(),
+            capacity,
         });
     }
-    let certificate =
-        EarnedCertificate::new(channel.payment_edge, channel.payment_terms_hash, cumulative);
+    let certificate = LaneCert {
+        edge: channel.payment_edge,
+        terms_hash: channel.payment_terms_hash,
+        payer,
+        cumulative,
+    };
     let binding = PaymentBindingV1 {
         work_id,
         result_digest,
@@ -1157,63 +866,40 @@ pub fn next_payment(
 ///
 /// Every open job holds its price against the channel's limits until its
 /// terminal, and the terminal moves that reservation to exactly one of two
-/// places: a payment adds it to the credited cumulative, which its
-/// certificate must settle; any other ending of an accepted job adds it to
-/// the lost compute — and, if plaintext had left, the lost delivery. A
-/// loss is never given back, so a channel's credit limits bound what the
-/// provider can lose over the channel's life rather than at one time.
+/// places. A payment increases the credited cumulative. A proven
+/// client default consumes the same price against both credit limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreditLedger {
     credited_cumulative: u64,
-    lost_compute: u64,
-    lost_delivery: u64,
+    defaulted: u64,
 }
 
 impl CreditLedger {
-    /// A channel that has credited nothing.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Restores checkpointed totals.
-    ///
-    /// A journal checkpoint carries these across a rotation. The store
-    /// validates the credited total against its retained payment terminals
-    /// before it is trusted; this constructor only restores the numbers.
+    /// Restores totals checked against the retained terminals.
     #[must_use]
-    pub const fn restore(credited_cumulative: u64, lost_compute: u64, lost_delivery: u64) -> Self {
+    pub const fn restore(credited_cumulative: u64, defaulted: u64) -> Self {
         Self {
             credited_cumulative,
-            lost_compute,
-            lost_delivery,
+            defaulted,
         }
     }
 
-    /// Returns the cumulative amount already credited.
     pub const fn credited_cumulative(&self) -> u64 {
         self.credited_cumulative
     }
 
-    /// Returns the summed price of accepted jobs that ended unpaid.
-    pub const fn lost_compute(&self) -> u64 {
-        self.lost_compute
+    /// Amount lost to provable client nonpayment.
+    pub const fn defaulted(&self) -> u64 {
+        self.defaulted
     }
 
-    /// Returns the summed price of jobs whose plaintext left unpaid.
-    pub const fn lost_delivery(&self) -> u64 {
-        self.lost_delivery
-    }
-
-    /// Records one job that ended without payment. Compute is lost once the
-    /// provider co-signed it, delivery once its plaintext left.
-    pub const fn lose(&mut self, price: u64, accepted: bool, delivered: bool) {
-        if accepted {
-            self.lost_compute = self.lost_compute.saturating_add(price);
-        }
-        if delivered {
-            self.lost_delivery = self.lost_delivery.saturating_add(price);
-        }
+    pub(crate) const fn charge_default(&mut self, price: u64) {
+        self.defaulted = self.defaulted.saturating_add(price);
     }
 
     /// Checks that a certificate and its binding pay for exactly this
@@ -1239,39 +925,30 @@ impl CreditLedger {
     pub fn credit_payment(
         &mut self,
         channel: &PaidChannel,
-        authorization: &PaidJobAuthorizationV2,
-        result: &PaidJobResultV1,
+        authorization: &WorkAuthorization,
+        result: &WorkResult,
         binding: &PaymentBindingV1,
-        certificate: &EarnedCertificate,
-        settlement: WorkPaymentSettlement,
+        certificate: &LaneCert,
     ) -> Result<(), PaidWorkError> {
-        let (expected_certificate, expected_binding) = next_payment(
-            channel,
-            authorization,
-            result,
-            self.credited_cumulative,
-            settlement,
-        )?;
+        let (expected_certificate, expected_binding) =
+            next_payment(channel, authorization, result, self.credited_cumulative)?;
 
-        // The certificate's three fields, each against what this channel
-        // and this ledger position fix. All three together are the whole
-        // of an `EarnedCertificate`, which is what makes the binding
-        // check below a statement about *this* certificate rather than
-        // about some certificate with the same digest field.
         let expected = [
             (
-                "certificate payment_edge",
-                certificate.payment_edge().as_bytes()
-                    == expected_certificate.payment_edge().as_bytes(),
+                "certificate edge",
+                certificate.edge == expected_certificate.edge,
             ),
             (
-                "certificate payment_terms_hash",
-                certificate.payment_terms_hash().as_bytes()
-                    == expected_certificate.payment_terms_hash().as_bytes(),
+                "certificate terms",
+                certificate.terms_hash == expected_certificate.terms_hash,
             ),
             (
-                "certificate earned_cumulative",
-                certificate.earned_cumulative() == expected_certificate.earned_cumulative(),
+                "certificate payer",
+                certificate.payer == expected_certificate.payer,
+            ),
+            (
+                "certificate cumulative",
+                certificate.cumulative == expected_certificate.cumulative,
             ),
             (
                 "binding work_id",
@@ -1293,109 +970,19 @@ impl CreditLedger {
             }
         }
 
-        self.credited_cumulative = expected_certificate.earned_cumulative();
+        self.credited_cumulative = expected_certificate.cumulative;
         Ok(())
     }
 }
-
-/// The price and block margins of payment-funded execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobPaymentPolicyV2 {
-    /// Price of one accepted terminal result.
-    pub fixed_price: u64,
-    /// Acceptance-to-terminal budget in finalized blocks.
-    pub dispatch_margin_blocks: u64,
-    /// Result transfer budget in finalized blocks.
-    pub delivery_margin_blocks: u64,
-    /// Payment and admission budget in finalized blocks.
-    pub oracle_grace_blocks: u64,
-}
-impl PrivateRecord for JobPaymentPolicyV2 {
-    const TAG: u8 = tag::JOB_PAYMENT_POLICY_V2;
-    const BODY_SIZE: usize = 4 * 8;
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        put_u64(out, self.fixed_price);
-        put_u64(out, self.dispatch_margin_blocks);
-        put_u64(out, self.delivery_margin_blocks);
-        put_u64(out, self.oracle_grace_blocks);
-    }
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
-        Ok(Self {
-            fixed_price: reader.u64()?,
-            dispatch_margin_blocks: reader.u64()?,
-            delivery_margin_blocks: reader.u64()?,
-            oracle_grace_blocks: reader.u64()?,
-        })
-    }
-}
-impl JobPaymentPolicyV2 {
-    /// Rejects free jobs and zero-length payment windows.
-    pub fn check(&self) -> Result<(), PaidWorkError> {
-        for (field, value) in [
-            ("fixed_price", self.fixed_price),
-            ("dispatch_margin_blocks", self.dispatch_margin_blocks),
-            ("delivery_margin_blocks", self.delivery_margin_blocks),
-            ("oracle_grace_blocks", self.oracle_grace_blocks),
-        ] {
-            if value == 0 {
-                return Err(PaidWorkError::PolicyZero { field });
-            }
-        }
-        Ok(())
-    }
-    /// The three positive block margins in dispatch/delivery/oracle order.
-    pub const fn margins(&self) -> (u64, u64, u64) {
-        (
-            self.dispatch_margin_blocks,
-            self.delivery_margin_blocks,
-            self.oracle_grace_blocks,
-        )
-    }
-}
-
-/// Network- and channel-bound payment terms digest.
-pub fn job_payment_policy_digest(
-    network: NetworkId,
-    channel: Digest,
-    policy: &JobPaymentPolicyV2,
-) -> Digest {
-    versioned_record_digest(JOB_PAYMENT_POLICY, network, channel, &policy.encode())
-}
-
-/// Checks the payment terms retained for an accepted job, without reapplying
-/// its acceptance deadline during execution or delivery.
-pub fn check_payment_policy_binding(
-    channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
-    payment: &JobPaymentPolicyV2,
-) -> Result<(), PaidWorkError> {
-    payment.check()?;
-    if authorization.payment_policy_digest
-        != job_payment_policy_digest(channel.network(), channel.id(), payment)
-    {
-        return Err(PaidWorkError::Mismatch {
-            field: "payment_policy_digest",
+pub(crate) fn check_fixed_price(price: u64) -> Result<(), PaidWorkError> {
+    if price == 0 {
+        return Err(PaidWorkError::PolicyZero {
+            field: "fixed_price",
         });
-    }
-    if authorization.price != payment.fixed_price {
-        return Err(PaidWorkError::Mismatch { field: "price" });
     }
     Ok(())
 }
-/// The V2 work id signed by both payment parties.
-pub fn paid_work_v2_id(
-    network: NetworkId,
-    channel: Digest,
-    authorization: &PaidJobAuthorizationV2,
-) -> Digest {
-    versioned_record_digest(
-        PAID_JOB_AUTHORIZE,
-        network,
-        channel,
-        &authorization.encode(),
-    )
-}
+
 pub(crate) fn versioned_record_digest(
     domain: &[u8],
     network: NetworkId,

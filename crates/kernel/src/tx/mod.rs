@@ -1,12 +1,6 @@
 //! Transaction vocabulary, events, and the validate-then-fold transition machinery.
-//!
-//! Abstract counterpart: the actions in `models/l1.qnt` (`openEdge`,
-//! `closeEdge`, `tick`, `idle`) and `models/delegation.qnt` (`reshape`,
-//! the authority-classified opens and closes), and the `step` relations
-//! that dispatch over them. `apply` here implements the same
-//! validate-then-fold discipline the models capture by primed-variable
-//! assignments inside an `action` block.
 
+mod action;
 mod auth;
 mod funding;
 mod open;
@@ -18,22 +12,20 @@ mod work;
 use hellas_xet::SingleChunkHasher;
 
 pub use self::{
+    action::{ChannelAction, Move},
     auth::{Auth, Authority, PartyAuth, WebAuthnAssertion, WebAuthnData},
     funding::Funding,
     open::{OpenFunding, OpenProjection, open_projection},
     payout::Payout,
-    proof::{CloseKind, CloseKindSet, PaymentContestCommitment, Proof},
+    proof::{CloseKind, CloseKindSet, Proof},
     reshape::Reshape,
-    work::check_response,
 };
 
-use self::open::{
-    FundingShape, check_timeout_payout, check_work_profile_open, open_cost, open_debits,
-};
+use self::open::{check_channel_funding, check_timeout_payout, open_cost, open_debits};
 use crate::{
     canonical::{
         Decode, DecodeError, ENVELOPE_SIZE, Encode, Writer, decode_envelope, decode_field,
-        encode_envelope, peek_envelope_tag, tag,
+        encode_envelope, tag,
     },
     consts::{MAX_EDGE_INPUTS, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS},
     context::{Context, Cost},
@@ -47,7 +39,6 @@ use crate::{
     store::Batch,
     terms::{Terms, TermsProfile},
     verifier::SigVerifier,
-    work::{PaymentCloseResponse, PaymentCloseStart, work_payment_close_cost},
 };
 
 const OPEN_TAG: u8 = 0;
@@ -76,13 +67,8 @@ pub enum Tx {
         funding: Funding,
         /// Concrete terms committing the produced edge.
         terms: Terms,
-        /// Maker's authorization over [`Tx::open_hash`]. Required even when
-        /// the maker funding list is empty — opening an edge that names
-        /// the maker as a party requires the maker's consent.
-        maker_auth: PartyAuth,
-        /// Taker's authorization over [`Tx::open_hash`]. Same
-        /// authorization rule as `maker_auth`.
-        taker_auth: PartyAuth,
+        /// Consents in side order, including any side contributing no input.
+        auth: [PartyAuth; 2],
     },
 
     /// Close one edge into bounded coin payouts.
@@ -112,106 +98,24 @@ pub enum Tx {
     Owner(Reshape),
 }
 
-/// One action under [`Tx::Move`].
-///
-/// Dispatched on the nested envelope tag rather than on a variant byte:
-/// each action body is already a complete tagged composite, and a second
-/// discriminant beside its tag would be a redundant encoding with two
-/// ways to disagree.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a close start carries the revealed payment terms inline in this no-alloc kernel"
-)]
-#[derive(Debug, Clone, Eq, Hash, PartialEq)]
-pub enum Move {
-    /// Opens the bounded payment-close contest.
-    StartPaymentClose(PaymentCloseStart),
-
-    /// The beneficiary's one bounded answer to an open contest.
-    RespondPaymentClose(PaymentCloseResponse),
-}
-
-impl Move {
-    /// Returns the deterministic resource cost of this action.
-    #[must_use]
-    pub const fn cost(&self) -> Cost {
-        match self {
-            Self::StartPaymentClose(start) => start.cost(),
-            Self::RespondPaymentClose(response) => response.cost(),
-        }
-    }
-
-    fn apply<B, V>(&self, context: Context, verifier: &V, batch: &B) -> KernelResult<Change>
-    where
-        B: Batch,
-        V: SigVerifier + ?Sized,
-    {
-        match self {
-            Self::StartPaymentClose(start) => work::apply_start(start, context, verifier, batch),
-            Self::RespondPaymentClose(response) => {
-                work::apply_response(response, context, verifier, batch)
-            }
-        }
-    }
-}
-
-impl Encode for Move {
-    const MAX_ENCODED_SIZE: usize = {
-        let start = PaymentCloseStart::MAX_ENCODED_SIZE;
-        let response = PaymentCloseResponse::MAX_ENCODED_SIZE;
-        if start > response { start } else { response }
-    };
-
-    fn encoded_size(&self) -> usize {
-        match self {
-            Self::StartPaymentClose(start) => start.encoded_size(),
-            Self::RespondPaymentClose(response) => response.encoded_size(),
-        }
-    }
-
-    fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
-        match self {
-            Self::StartPaymentClose(start) => start.encode_to(writer),
-            Self::RespondPaymentClose(response) => response.encode_to(writer),
-        }
-    }
-}
-
-impl Decode for Move {
-    fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
-        match peek_envelope_tag(buf)? {
-            tag::PAYMENT_CLOSE_START => {
-                let (start, consumed) = PaymentCloseStart::decode(buf)?;
-                Ok((Self::StartPaymentClose(start), consumed))
-            }
-            tag::PAYMENT_CLOSE_RESPONSE => {
-                let (response, consumed) = PaymentCloseResponse::decode(buf)?;
-                Ok((Self::RespondPaymentClose(response), consumed))
-            }
-            tag => Err(DecodeError::InvalidTag { tag }),
-        }
-    }
-}
-
 impl Tx {
     /// Creates an open transaction from concrete terms and party-key
     /// authorization witnesses.
     ///
-    /// `maker_auth` and `taker_auth` are each checked against the one key
+    /// `a_auth` and `b_auth` are each checked against the one key
     /// their [`Authority`] names among that party's committed keys, even
     /// when that party contributes no funding input.
     #[must_use]
     pub const fn open(
         funding: Funding,
         terms: Terms,
-        maker_auth: PartyAuth,
-        taker_auth: PartyAuth,
+        a_auth: PartyAuth,
+        b_auth: PartyAuth,
     ) -> Self {
         Self::Open {
             funding,
             terms,
-            maker_auth,
-            taker_auth,
+            auth: [a_auth, b_auth],
         }
     }
 
@@ -245,11 +149,7 @@ impl Tx {
     #[must_use]
     pub fn timeout_close(edge: EdgeId, terms: &Terms) -> Option<Self> {
         let outputs = terms.timeout_outputs()?.clone();
-        Some(Self::close(
-            edge,
-            Proof::timeout(terms.clone(), None),
-            outputs,
-        ))
+        Some(Self::close(edge, Proof::timeout(terms.clone()), outputs))
     }
 
     /// Predicts the edge id that [`Tx::open`] would produce for `funding` and
@@ -327,7 +227,7 @@ impl Tx {
     #[must_use]
     pub fn cost(&self) -> Cost {
         match self {
-            Self::Open { funding, terms, .. } => open_cost(funding.len(), terms),
+            Self::Open { funding, .. } => open_cost(funding.len()),
             Self::Close { proof, outputs, .. } => close_cost(outputs.len(), proof),
             Self::Move { action } => action.cost(),
             Self::Owner(reshape) => reshape.cost(),
@@ -348,17 +248,14 @@ impl Tx {
             Self::Open {
                 funding,
                 terms,
-                maker_auth,
-                taker_auth,
-            } => apply_open(
-                funding, terms, maker_auth, taker_auth, context, verifier, batch,
-            ),
+                auth: [a_auth, b_auth],
+            } => apply_open(funding, terms, a_auth, b_auth, context, verifier, batch),
             Self::Close {
                 input,
                 proof,
                 outputs,
             } => apply_close(*input, proof, outputs, context, verifier, batch),
-            Self::Move { action } => action.apply(context, verifier, batch),
+            Self::Move { action } => work::apply_move(action, context, verifier, batch),
             Self::Owner(reshape) => reshape.apply(context, verifier, batch),
         }
     }
@@ -386,13 +283,12 @@ impl Encode for Tx {
                 Self::Open {
                     funding,
                     terms,
-                    maker_auth,
-                    taker_auth,
+                    auth: [a_auth, b_auth],
                 } => {
                     funding.encoded_size()
                         + terms.encoded_size()
-                        + maker_auth.encoded_size()
-                        + taker_auth.encoded_size()
+                        + a_auth.encoded_size()
+                        + b_auth.encoded_size()
                 }
                 Self::Close {
                     input,
@@ -410,14 +306,13 @@ impl Encode for Tx {
             Self::Open {
                 funding,
                 terms,
-                maker_auth,
-                taker_auth,
+                auth: [a_auth, b_auth],
             } => {
                 OPEN_TAG.encode_to(writer);
                 funding.encode_to(writer);
                 terms.encode_to(writer);
-                maker_auth.encode_to(writer);
-                taker_auth.encode_to(writer);
+                a_auth.encode_to(writer);
+                b_auth.encode_to(writer);
             }
             Self::Close {
                 input,
@@ -449,9 +344,9 @@ impl Decode for Tx {
             OPEN_TAG => {
                 let funding = decode_field(buf, &mut consumed)?;
                 let terms = decode_field(buf, &mut consumed)?;
-                let maker_auth = decode_field(buf, &mut consumed)?;
-                let taker_auth = decode_field(buf, &mut consumed)?;
-                Ok((Self::open(funding, terms, maker_auth, taker_auth), consumed))
+                let a_auth = decode_field(buf, &mut consumed)?;
+                let b_auth = decode_field(buf, &mut consumed)?;
+                Ok((Self::open(funding, terms, a_auth, b_auth), consumed))
             }
             CLOSE_TAG => {
                 let input = decode_field(buf, &mut consumed)?;
@@ -472,61 +367,16 @@ impl Decode for Tx {
     }
 }
 
-/// Slots a tag-4 timeout touches beyond its payouts: the edge it
-/// consumes, both lease chunks, and the payment edge a present lease
-/// names. Every tag-4 timeout reads the lease — that read, and whether
-/// the channel it names still exists, is what decides whether the
-/// immediate exit is open — so the price does not depend on what it
-/// finds.
-const WORK_BOND_TIMEOUT_EXTRA_SLOTS: u64 = 4;
-
-/// One slot per payout output plus one for the consumed edge — except
-/// for the work-payment exits, whose slot count is fixed by profile.
-///
-/// The close kind is what selects between them, and it can: `Freeze` and
-/// `Adjudicated` are members of exactly one committed close-kind set, so
-/// a proof of either kind names a work-payment edge structurally. The
-/// fixed count is what lets an open commit a capacity every close route
-/// honours.
 fn close_cost(outputs: usize, proof: &Proof) -> Cost {
-    match proof {
-        // Only the timeout's price depends on the profile, and only a
-        // timeout reveals the terms that name one. Every other kind is
-        // priced by its kind alone.
-        Proof::Timeout { terms, .. } => timeout_close_cost(outputs, is_work_bond(terms)),
-        Proof::Mutual { .. } | Proof::Freeze { .. } | Proof::Adjudicated { .. } => {
-            kind_close_cost(outputs, proof.kind())
-        }
-    }
+    proof.kind().close_cost(outputs)
 }
-
-/// True when `terms` are a tag-4 work bond, whose timeout reads lease
-/// state no other shape has.
-const fn is_work_bond(terms: &Terms) -> bool {
-    matches!(terms.profile(), TermsProfile::WorkStakeBond(_))
-}
-
-/// A timeout's slots: its payouts, the edge it consumes, and — for a
-/// tag-4 bond — both chunks of the lease it has to read before it can
-/// know which height rule governs it.
-fn timeout_close_cost(outputs: usize, work_bond: bool) -> Cost {
-    let extra = if work_bond {
-        WORK_BOND_TIMEOUT_EXTRA_SLOTS
-    } else {
-        1
-    };
-    Cost::new(
-        1,
-        units(outputs).saturating_add(extra),
-        CloseKind::Timeout.proofs(),
-    )
-}
-
-fn kind_close_cost(outputs: usize, kind: CloseKind) -> Cost {
-    match kind {
-        CloseKind::Freeze | CloseKind::Adjudicated => work_payment_close_cost(kind),
-        CloseKind::Mutual | CloseKind::Timeout => {
-            Cost::new(1, units(outputs).saturating_add(1), kind.proofs())
+impl CloseKind {
+    pub(crate) fn close_cost(self, outputs: usize) -> Cost {
+        match self {
+            Self::Agreed | Self::Contested => Cost::new(1, 6, self.proofs()),
+            Self::Mutual | Self::Timeout => {
+                Cost::new(1, units(outputs).saturating_add(1), self.proofs())
+            }
         }
     }
 }
@@ -534,8 +384,8 @@ fn kind_close_cost(outputs: usize, kind: CloseKind) -> Cost {
 fn apply_open<B, V>(
     funding: &Funding,
     terms: &Terms,
-    maker_auth: &PartyAuth,
-    taker_auth: &PartyAuth,
+    a_auth: &PartyAuth,
+    b_auth: &PartyAuth,
     context: Context,
     verifier: &V,
     batch: &B,
@@ -561,7 +411,7 @@ where
     // ECDSA); under DoS pressure we don't want a tx that fails
     // cheaply on owner-match or insufficient funding to also pay for
     // crypto.
-    check_funding_ownership(output, &coins, funding.maker_len(), parties)?;
+    check_funding_ownership(output, &coins, funding.get(crate::Side::A).len(), &parties)?;
     // The same arithmetic `open_projection` performs for an endpoint
     // holding no store, and the only implementation of it.
     let debits = open_debits(
@@ -574,46 +424,44 @@ where
     .map_err(|reason| invalid_open(output, reason))?;
     let edge = debits.edge;
     check_timeout_payout(&debits, terms).map_err(|reason| invalid_open(output, reason))?;
-    check_open_authority(terms, (&coins, funding.maker_len()), maker_auth, taker_auth)
-        .map_err(|reason| invalid_open(output, reason))?;
-    check_work_profile_open(&edge, FundingShape::of(funding), terms)
-        .map_err(|reason| invalid_open(output, reason))?;
-    // Before the verifier, like every other structural check: a payment
-    // naming a bond that is absent, wrong, or already leased must not
-    // also pay for signature verification.
-    let registry = work::open_bond_lease(output, terms, context, batch)?;
+    check_open_authority(
+        terms,
+        (&coins, funding.get(crate::Side::A).len()),
+        a_auth,
+        b_auth,
+        context.block_height(),
+    )
+    .map_err(|reason| invalid_open(output, reason))?;
+    let (a, b) = coins.as_slice().split_at(funding.get(crate::Side::A).len());
+    let sum = |xs: &[(CoinId, Coin)]| {
+        xs.iter()
+            .try_fold(0u64, |n, (_, c)| n.checked_add(c.value()))
+    };
+    check_channel_funding(terms, &debits, [sum(a), sum(b)]).map_err(|r| invalid_open(output, r))?;
     check_open_auth(
         context.network(),
         output,
         funding,
         terms,
-        maker_auth,
-        taker_auth,
+        a_auth,
+        b_auth,
         verifier,
     )?;
-    // One `Change`, so the edge and the lease it takes out commit or
-    // fail together. A block that persisted the payment edge without
-    // its lease would have created exactly the unbonded channel this
-    // path exists to refuse.
-    Ok(Change::open(&coins, &(output, edge)).with_registry(&registry))
+    Ok(Change::open(&coins, &(output, edge)))
 }
 
-/// Every coin in `funding.maker` must be owned by the maker's committed
-/// owner; same for the taker. The kernel reads each coin's `owner()` from
-/// the staged batch and compares against the matching party's owner —
-/// the authentication check that complements the open signatures. A
-/// party's coins therefore share one owner, whichever of its keys signs.
+/// Each supplied coin must belong to the owner committed for its funding slot.
 fn check_funding_ownership(
     output: EdgeId,
     coins: &OpenCoins,
-    maker_len: usize,
-    parties: crate::object::Parties,
+    first_count: usize,
+    parties: &crate::object::Parties,
 ) -> KernelResult<()> {
     for (index, (_, coin)) in coins.as_slice().iter().enumerate() {
-        let expected = if index < maker_len {
-            parties.maker()
+        let expected = if index < first_count {
+            parties.get(crate::Side::A)
         } else {
-            parties.taker()
+            parties.get(crate::Side::B)
         };
         if coin.owner() != expected.owner() {
             return Err(invalid_open(output, InvalidOpenReason::FundingUnauthorized));
@@ -622,52 +470,54 @@ fn check_funding_ownership(
     Ok(())
 }
 
-/// What each party's witness class permits it to commit.
-///
-/// A basic edge admits owners only. Its committed timeout outputs pay
-/// with no signature at all, so a delegate able to open one could park
-/// its owner's coins until a height of its choosing with no exit the
-/// owner controls; every work shape, by contrast, leaves the owner a
-/// bounded exit (a payment's contest, a bond's timeout once its channel
-/// is gone).
-///
-/// A signer-authorized party may spend only coins delegated to that
-/// signer, and may commit only itself or nobody as its payout delegate.
-/// An owner may spend any of its coins whatever they are delegated to,
-/// and commit any payout delegate. The destination's owner is not a
-/// choice for either: it is the party's owner by construction.
 fn check_open_authority(
     terms: &Terms,
     funding: (&OpenCoins, usize),
-    maker_auth: &PartyAuth,
-    taker_auth: &PartyAuth,
+    a: &PartyAuth,
+    b: &PartyAuth,
+    now: crate::BlockHeight,
 ) -> Result<(), InvalidOpenReason> {
-    let (coins, maker_len) = funding;
-    if matches!(terms.profile(), TermsProfile::Basic)
-        && !(maker_auth.is_owner() && taker_auth.is_owner())
-    {
-        return Err(InvalidOpenReason::BasicAuthNotOwner);
-    }
-    let parties = terms.parties();
-    let (maker_coins, taker_coins) = coins.as_slice().split_at(maker_len.min(coins.len()));
-    check_party_authority(parties.maker(), maker_auth, maker_coins)?;
-    check_party_authority(parties.taker(), taker_auth, taker_coins)
-}
-
-fn check_party_authority(
-    party: PartyKeys,
-    auth: &PartyAuth,
-    coins: &[(CoinId, Coin)],
-) -> Result<(), InvalidOpenReason> {
-    if auth.is_owner() {
-        return Ok(());
-    }
-    let signer = Some(party.signer());
-    if coins.iter().any(|(_, coin)| coin.delegate() != signer) {
-        return Err(InvalidOpenReason::FundingNotDelegated);
-    }
-    if party.payout_delegate().is_some() && party.payout_delegate() != signer {
-        return Err(InvalidOpenReason::PayoutDelegateNotSigner);
+    use crate::{CoinDelegation, Side};
+    let TermsProfile::Channel(channel) = terms.profile() else {
+        return if a.is_owner() && b.is_owner() {
+            Ok(())
+        } else {
+            Err(InvalidOpenReason::BasicAuthNotOwner)
+        };
+    };
+    let (left, right) = funding.0.as_slice().split_at(funding.1);
+    for (side, auth, coins) in [(Side::A, a, left), (Side::B, b, right)] {
+        let party = channel.parties.get(side);
+        if coins.is_empty() && party.payout_delegation() != CoinDelegation::None {
+            return Err(InvalidOpenReason::UnfundedPayoutDelegation);
+        }
+        if auth.is_owner() {
+            continue;
+        }
+        let common = coins
+            .first()
+            .map_or(CoinDelegation::None, |(_, coin)| coin.delegation());
+        for (_, coin) in coins {
+            if coin.delegate() != Some(party.signer()) {
+                return Err(InvalidOpenReason::FundingNotDelegated);
+            }
+            if coin.delegation() != common {
+                return Err(InvalidOpenReason::MixedDelegation);
+            }
+        }
+        if party.payout_delegation() != CoinDelegation::None && party.payout_delegation() != common
+        {
+            return Err(InvalidOpenReason::PayoutDelegationMismatch);
+        }
+        let t = *side.get(&channel.side);
+        if t.deposit > 0
+            && !common
+                .scope()
+                .zip(channel.rent_until())
+                .is_some_and(|(scope, end)| scope.admits(&t, now, end))
+        {
+            return Err(InvalidOpenReason::DepositScopeMismatch);
+        }
     }
     Ok(())
 }
@@ -677,16 +527,22 @@ fn check_open_auth<V: SigVerifier + ?Sized>(
     output: EdgeId,
     funding: &Funding,
     terms: &Terms,
-    maker_auth: &PartyAuth,
-    taker_auth: &PartyAuth,
+    a_auth: &PartyAuth,
+    b_auth: &PartyAuth,
     verifier: &V,
 ) -> KernelResult<()> {
     let hash = Tx::open_hash(network, funding, terms);
     let parties = terms.parties();
-    if !verify_party(verifier, maker_auth, parties.maker(), hash)
-        || !verify_party(verifier, taker_auth, parties.taker(), hash)
-    {
-        return Err(invalid_open(output, InvalidOpenReason::BadSignature));
+    for (side, auth) in [(crate::Side::A, a_auth), (crate::Side::B, b_auth)] {
+        let digest = match terms.profile() {
+            TermsProfile::Channel(_) => {
+                crate::consent_digest(network, hash, side, auth.authority())
+            }
+            TermsProfile::Basic => hash,
+        };
+        if !verify_party(verifier, auth, parties.get(side), digest) {
+            return Err(invalid_open(output, InvalidOpenReason::BadSignature));
+        }
     }
     Ok(())
 }
@@ -728,159 +584,24 @@ where
     // edge opened, while `Tx::cost()` still counts close resources for block
     // admission. Signature verification comes last so a close that fails a
     // trivial check never pays for it.
-    let total = edge
-        .closes(&coins, close_cost(outputs.len(), proof))
+    edge.closes(&coins, close_cost(outputs.len(), proof))
         .map_err(|reason| invalid_close(input, reason))?;
-    let subject = work::CloseSubject {
-        input,
-        edge: &edge,
-        total,
-        outputs,
-    };
-    let staged = check_proof(subject, proof, context, verifier, batch)
+    let staged = check_proof(input, &edge, outputs, proof, context, verifier, batch)
         .map_err(|reason| ApplyError::InvalidProof { input, reason })?;
-
-    // Every close that touches registry state retires state belonging
-    // to the edge it just consumed: the work-payment exits retire the
-    // contest they settled, and a leased bond's timeout retires the
-    // lease. Anything left behind would be a record about an edge that
-    // no longer exists.
-    let mut registry = RegistryDiff::empty();
-    for mutation in staged.into_iter().flatten() {
-        registry
-            .push(mutation)
-            .map_err(|reason| ApplyError::RegistryDiffRejected { reason })?;
-    }
-    Ok(Change::close(&(input, edge), &coins).with_registry(&registry))
+    Ok(Change::close(&(input, edge), &coins).with_registry(&RegistryDiff::from(staged)))
 }
 
-/// Registry writes one close stages.
-///
-/// Two is the widest any close in this kernel makes: a leased tag-4
-/// bond's timeout deletes both chunks of the lease. The work-payment
-/// exits stage one, and the rest stage none.
-type StagedCloseRegistry = [Option<RegistryMutation>; 2];
-
-fn check_timeout<B: Batch, V: SigVerifier + ?Sized>(
-    close: work::CloseSubject<'_>,
-    terms: &Terms,
-    owner: Option<&PartyAuth>,
-    context: Context,
-    verifier: &V,
-    batch: &B,
-) -> Result<StagedCloseRegistry, InvalidProofReason> {
-    let work::CloseSubject {
-        input,
-        edge,
-        outputs,
-        ..
-    } = close;
-    if terms.hash() != edge.terms() {
-        return Err(InvalidProofReason::TermsMismatch);
-    }
-    // Only a tag-4 bond has lease state, so only a tag-4 bond
-    // pays to read it. Both slots are consulted, and anything
-    // that is not exactly a whole lease or exactly nothing is a
-    // rejection: reading a half-written record as "unleased"
-    // would open the immediate exit under a live channel's
-    // recourse.
-    let lease = if is_work_bond(terms) {
-        crate::lease::read_bond_lease(batch, context.network(), input)
-            .map_err(|fault| InvalidProofReason::BondLeaseFault { fault })?
-    } else {
-        None
-    };
-    // A lease whose payment edge is gone insures nothing. The
-    // channel it backed has settled, so nobody holds recourse
-    // through it, and holding the stake to the horizon would only
-    // let whoever opened that channel lock the bond for as long
-    // as it chose — at the cost of the channel's dust. The lease
-    // is created in the same change as its payment edge, so a
-    // present lease naming an absent edge always means "closed",
-    // never "not yet opened".
-    let live_lease = lease.filter(|lease| batch.edge(lease.payment_edge()).is_some());
-    // An unleased bond is the one shape whose timeout does not
-    // wait. Nobody holds recourse against it, so there is
-    // nothing for the horizon to protect — and consuming it is
-    // what makes a delayed payment open fail its live-bond
-    // check instead of leasing stake the provider has already
-    // given up on. Every other shape, this one leased by a live
-    // channel and every edge that is not a tag-4 bond at all,
-    // waits.
-    if !(is_work_bond(terms) && live_lease.is_none()) && context.block_height() < edge.timeout() {
-        return Err(InvalidProofReason::TimeoutNotReached);
-    }
-    // Shapes with no committed timeout payout do not admit this
-    // close at all, so this is unreachable through a live edge;
-    // it stays a rejection rather than a payout of the caller's
-    // choosing.
-    let Some(committed) = terms.timeout_outputs() else {
-        return Err(InvalidProofReason::PayoutMismatch);
-    };
-    if let Some(auth) = owner {
-        if !is_work_bond(terms) || !auth.is_owner() {
-            return Err(InvalidProofReason::BadSignature);
-        }
-        let hash = Tx::payload_hash(
-            context.network(),
-            input,
-            CloseKind::Timeout,
-            edge.terms(),
-            outputs,
-        );
-        if !verify_party(verifier, auth, edge.parties().maker(), hash) {
-            return Err(InvalidProofReason::BadSignature);
-        }
-    }
-    if committed.len() != outputs.len()
-        || committed.iter().zip(outputs).any(|(expected, actual)| {
-            let expected = if owner.is_some() {
-                Payout::new(expected.owner(), expected.value())
-            } else {
-                *expected
-            };
-            expected != *actual
-        })
-    {
-        return Err(InvalidProofReason::PayoutMismatch);
-    }
-    // A leased bond's timeout takes the lease with it, live or
-    // stale. The channel it insured keeps its own exits — a
-    // payment edge outlives the admission horizon — but nothing
-    // may still be reached through a bond that no longer exists.
-    Ok(lease.map_or(NO_STAGED_REGISTRY, |_| {
-        crate::lease::delete_mutations(context.network(), input).map(Some)
-    }))
-}
-
-/// Checks the close witness and returns the registry slots the close
-/// writes, if it writes any.
-///
-/// Timeout checks terms binding, height and payout shape, plus the optional
-/// bond-owner witness through the shared party verifier. It reads
-/// the staged batch for one profile: a tag-4 bond's height rule is
-/// decided by whether a lease exists. The two work-payment kinds read it
-/// too — their payout is derived from the contest record, not carried by
-/// the transaction.
-fn check_proof<B, V>(
-    close: work::CloseSubject<'_>,
+fn check_proof<B: Batch, V: SigVerifier + ?Sized>(
+    input: EdgeId,
+    edge: &crate::Edge,
+    outputs: &Payouts,
     proof: &Proof,
     context: Context,
     verifier: &V,
     batch: &B,
-) -> Result<StagedCloseRegistry, InvalidProofReason>
-where
-    B: Batch,
-    V: SigVerifier + ?Sized,
-{
-    let work::CloseSubject {
-        input,
-        edge,
-        outputs,
-        ..
-    } = close;
+) -> Result<Option<RegistryMutation>, InvalidProofReason> {
     match proof {
-        Proof::Mutual { maker, taker } => {
+        Proof::Mutual { auth } => {
             if context.block_height() >= edge.timeout() {
                 return Err(InvalidProofReason::ProofExpired);
             }
@@ -890,8 +611,11 @@ where
             // a reshape's job, and a delegate co-signing with a colluding
             // counterparty must not get a third destination out of it.
             if !outputs.iter().all(|payout| {
-                parties.maker().is_destination(*payout, maker.is_owner())
-                    || parties.taker().is_destination(*payout, taker.is_owner())
+                crate::Side::ALL.into_iter().any(|side| {
+                    parties
+                        .get(side)
+                        .is_destination(*payout, side.get(auth).is_owner())
+                })
             }) {
                 return Err(InvalidProofReason::PayoutNotCommitted);
             }
@@ -902,52 +626,64 @@ where
                 edge.terms(),
                 outputs,
             );
-            if verify_party(verifier, maker, parties.maker(), hash)
-                && verify_party(verifier, taker, parties.taker(), hash)
+            if crate::Side::ALL
+                .into_iter()
+                .all(|side| verify_party(verifier, side.get(auth), parties.get(side), hash))
             {
-                Ok(NO_STAGED_REGISTRY)
+                Ok(None)
             } else {
                 Err(InvalidProofReason::BadSignature)
             }
         }
-        Proof::Timeout { terms, owner } => {
-            check_timeout(close, terms, owner.as_ref(), context, verifier, batch)
+        Proof::Timeout { terms } => {
+            if terms.hash() != edge.terms() {
+                return Err(InvalidProofReason::TermsMismatch);
+            }
+            if context.block_height() < edge.timeout() {
+                return Err(InvalidProofReason::TimeoutNotReached);
+            }
+            if terms.timeout_outputs() != Some(outputs) {
+                return Err(InvalidProofReason::PayoutMismatch);
+            }
+            Ok(None)
         }
-        // Neither work-payment exit expires at the admission horizon. That
-        // horizon buys admission and rent, not a refund, and a channel
-        // that stopped being settleable once it stopped admitting jobs
-        // would strand every amount already earned against it.
-        Proof::Freeze {
-            earned,
-            valid_from_height,
-            valid_through_height,
-            maker,
-            taker,
-        } => work::check_freeze(
-            close,
-            (
-                *earned,
-                (*valid_from_height, *valid_through_height),
-                maker,
-                taker,
-            ),
+        Proof::Agreed {
+            terms,
+            contest,
+            lanes,
+            validity,
+            auth,
+        } => work::check_close(
+            input,
+            edge,
+            outputs,
+            work::ChannelClose {
+                terms,
+                commitment: *contest,
+                resolution: work::Resolution::Agreed {
+                    lanes: *lanes,
+                    validity: *validity,
+                    auth,
+                },
+            },
             context,
             verifier,
             batch,
-        )
-        .map(one_staged),
-        Proof::Adjudicated { contest_commitment } => {
-            work::check_adjudicated(close, *contest_commitment, context, batch).map(one_staged)
-        }
+        ),
+        Proof::Contested { terms, contest } => work::check_close(
+            input,
+            edge,
+            outputs,
+            work::ChannelClose {
+                terms,
+                commitment: *contest,
+                resolution: work::Resolution::Contested,
+            },
+            context,
+            verifier,
+            batch,
+        ),
     }
-}
-
-/// A close that stages nothing.
-const NO_STAGED_REGISTRY: StagedCloseRegistry = [None, None];
-
-/// Widens the one mutation a work-payment exit stages, or none.
-const fn one_staged(mutation: Option<RegistryMutation>) -> StagedCloseRegistry {
-    [mutation, None]
 }
 
 fn open_inputs(funding: &Funding) -> List<CoinId, MAX_EDGE_INPUTS> {
@@ -991,8 +727,8 @@ fn edge_id(funding: &Funding, terms_hash: TermsHash) -> EdgeId {
     let mut hasher = SingleChunkHasher::new();
     hasher.update(crate::consts::EDGE_OPEN);
     terms_hash.encode_to(&mut hasher);
-    funding.maker().encode_to(&mut hasher);
-    funding.taker().encode_to(&mut hasher);
+    funding.get(crate::Side::A).encode_to(&mut hasher);
+    funding.get(crate::Side::B).encode_to(&mut hasher);
     EdgeId::from_bytes(hasher.finalize().into_bytes())
 }
 
@@ -1019,100 +755,5 @@ fn duplicate<T: Copy + Eq>(items: &[T]) -> Option<T> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::open::open_reserve_cost;
-    use super::*;
-    use crate::{object::Parties, primitive::Key, terms::WorkStakeBondTerms};
-
-    /// A profile's reserve has to cover every close its *own* set
-    /// admits, at every fanout. A kind an edge can admit but its reserve
-    /// cannot pay for is a stranded edge (`ReserveTooSmall`); fail here
-    /// instead.
-    ///
-    /// Enumerated from [`CloseKind::ALL`] against each profile's set
-    /// rather than from a list written here: a kind added to a set
-    /// without being priced is exactly the kind that would strand one.
-    /// The `work_bond` flag is carried alongside the set because one
-    /// kind — `Timeout` — costs a different number of slots on a tag-4
-    /// bond than on any other shape, and a reserve checked against the
-    /// cheaper spelling would pass while the edge stranded.
-    #[test]
-    fn every_profile_reserve_covers_its_own_close_set_at_every_fanout() {
-        let profiles = [
-            (
-                CloseKindSet::BASIC,
-                kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual),
-                false,
-            ),
-            (
-                CloseKindSet::WORK_STAKE_BOND,
-                open_reserve_cost(&work_bond_terms()),
-                true,
-            ),
-            (
-                CloseKindSet::WORK_PAYMENT,
-                crate::work::work_payment_reserve_cost(),
-                false,
-            ),
-        ];
-
-        for (set, reserve, work_bond) in profiles {
-            for kind in CloseKind::ALL {
-                if !set.contains(kind) {
-                    continue;
-                }
-                for outputs in 0..=MAX_EDGE_OUTPUTS {
-                    let cost = if matches!(kind, CloseKind::Timeout) {
-                        timeout_close_cost(outputs, work_bond)
-                    } else {
-                        kind_close_cost(outputs, kind)
-                    };
-                    assert!(
-                        cost.fits(reserve),
-                        "close_cost({outputs}, {kind:?}) exceeds the {set:?} reserve",
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn timeout_price_covers_optional_owner_signature() {
-        let terms = work_bond_terms();
-        let owner = PartyAuth::owner(crate::Auth::native(crate::Sig::placeholder(
-            terms.parties().maker().owner(),
-            crate::PayloadHash::from_bytes([0; 32]),
-        )));
-        let unsigned = close_cost(1, &Proof::timeout(terms.clone(), None));
-        let signed = close_cost(1, &Proof::timeout(terms, Some(owner)));
-        assert_eq!(unsigned, signed);
-        assert_eq!(signed.proofs(), 1);
-    }
-
-    /// Basic keeps the generic maximum. The two work profiles each
-    /// reserve their own — the payment its fixed four-slot exits, the
-    /// bond its lease-reading timeout.
-    #[test]
-    fn each_profile_reserves_its_own_worst_close() {
-        let generic = kind_close_cost(MAX_EDGE_OUTPUTS, CloseKind::Mutual);
-        assert_eq!(generic, Cost::new(1, 5, 2));
-        assert_eq!(open_reserve_cost(&work_bond_terms()), Cost::new(1, 8, 2));
-        assert_eq!(crate::work::work_payment_reserve_cost(), Cost::new(1, 4, 2));
-    }
-
-    /// A tag-4 bond, in the least interesting shape that is one: these
-    /// tests read only its profile, and the reserve rule they check is
-    /// the profile's, not this bond's.
-    fn work_bond_terms() -> Terms {
-        Terms::work_stake_bond(WorkStakeBondTerms {
-            parties: Parties::new(
-                PartyKeys::sole(Key::from_bytes([1; Key::LENGTH])),
-                PartyKeys::sole(Key::from_bytes([2; Key::LENGTH])),
-            ),
-            timeout: crate::context::BlockHeight::new(10),
-            timeout_outputs: List::take([Payout::default(); MAX_EDGE_OUTPUTS], 0),
-            max_job_price: 1,
-        })
-    }
-}
+// The RPC transport bounds complete encoded transactions, including both WebAuthn witnesses.
+const _: () = assert!(Tx::MAX_ENCODED_SIZE <= 65_536);

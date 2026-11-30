@@ -46,7 +46,7 @@ fn a_passkey_spends_on_all_six_validators() {
             ] {
                 let coin = coin(&client, CoinId::from_bytes(output.0)).await.unwrap();
                 assert_eq!(
-                    (coin.owner, coin.value, coin.delegate),
+                    (coin.owner, coin.value, coin.delegate()),
                     (owner, value, None)
                 );
             }

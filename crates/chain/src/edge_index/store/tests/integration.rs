@@ -3,13 +3,13 @@ use super::*;
 #[test]
 fn inconsistent_persisted_edge_is_corruption_not_catch_up() {
     crate::execution::test_support::run_qmdb(|context| async move {
-        let maker = hellas_kernel::Secp256k1Signer::from_secret_scalar([19; 32]).unwrap();
-        let taker = hellas_kernel::Secp256k1Signer::from_secret_scalar([20; 32]).unwrap();
-        let owner = crate::domain::SettlementKey::from(maker.party_key());
+        let side_a = hellas_kernel::Secp256k1Signer::from_secret_scalar([19; 32]).unwrap();
+        let side_b = hellas_kernel::Secp256k1Signer::from_secret_scalar([20; 32]).unwrap();
+        let owner = crate::domain::SettlementKey::from(side_a.party_key());
         let mut h =
             crate::edge_index::IndexedNodeHarness::new(context, vec![(owner, 100)], "corrupt-edge")
                 .await;
-        let (_, _, tx) = crate::edge_index::indexed_basic(h.network, 0, &maker, &taker);
+        let (_, _, tx) = crate::edge_index::indexed_basic(h.network, 0, &side_a, &side_b);
         h.append(vec![Transaction::Kernel(tx)]).await;
         let page = h
             .index

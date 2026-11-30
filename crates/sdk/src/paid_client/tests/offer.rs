@@ -27,13 +27,9 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let signed = SignedPaidOffer::sign(
             PaidOffer {
                 provider: bundle.clone(),
+
                 proposal: fixture.proposal.clone(),
                 policy: fixture.policy.clone(),
-                omission_bond: 601,
-                payment_funding: Funding::new(
-                    hellas_kernel::List::take([hellas_kernel::CoinId::from_bytes([1; 32]); 4], 1),
-                    hellas_kernel::List::empty(hellas_kernel::CoinId::from_bytes([0; 32])),
-                ),
                 addresses: server
                     .bound_sockets()
                     .iter()
@@ -45,8 +41,8 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         .unwrap();
         let imported = SignedPaidOffer::decode(&signed.encode().unwrap()).unwrap();
         assert_eq!(
-            imported.offer().proposal.bond_edge(),
-            fixture.descriptor.bond_edge()
+            imported.offer().proposal.edge(),
+            fixture.descriptor.channel().payment_edge()
         );
         let trust = hellas_client::ProviderTrustAnchor::new(imported.offer().provider.content_id(), Assurance::ProducerSigned, Default::default(), crate::identity::assertion_counters(fixture.root.path()));
         trust.verify_enrollment(&imported.offer().provider).unwrap();
@@ -112,6 +108,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             grant.id,
         )
         .await;
+        let payment = mount.clone();
         let mount = crate::work_router::WorkRouter::both(mount, grants.clone());
         let offer = SignedOffer::sign(
             Offer {
@@ -131,7 +128,9 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             .pin(&trust)
             .unwrap();
         let interrupt_payment = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let observe_upload = Arc::new(std::sync::OnceLock::<std::sync::mpsc::Sender<Vec<u8>>>::new());
         let serving = tokio::spawn({
+            let observe_upload = observe_upload.clone();
             let interrupt_payment = interrupt_payment.clone();
             let server = server.clone();
             async move {
@@ -141,7 +140,9 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                     let bundle = bundle.clone();
                     let producer = producer.clone();
                     let mount = mount.clone();
-                                    let interrupt_payment = interrupt_payment.clone();
+                    let interrupt_payment = interrupt_payment.clone();
+                    let payment = payment.clone();
+                    let observe_upload = observe_upload.clone();
                     tasks.spawn(async move {
                         let transport = IrohTransport::new(connection);
                         if index == 3 {
@@ -172,7 +173,22 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                         };
                         while let Ok(Some(inbound)) = transport.accept().await {
                             assert!(index < 2, "failed Open must not disclose a Work request");
-                            if inbound.method_id == hellas_rpc::services::work::AdmitCertificate::METHOD_ID
+                            if index == 0 && inbound.method_id == hellas_rpc::services::content::Upload::METHOD_ID
+                                && let Some(observed) = observe_upload.get() {
+                                use futures::TryStreamExt as _;
+                                let context = inbound.context.clone();
+                                let observed = observed.clone();
+                                hellas_rpc::call::dispatch_bidi_streaming::<IrohTransport, hellas_rpc::services::content::Upload, _, _, _>(
+                                    inbound, |requests| async {
+                                        let requests = requests.inspect_ok(move |frame| {
+                                            if let Some(hellas_rpc::pb::content::upload_request::Part::Open(open)) = &frame.part {
+                                                observed.send(open.source_hints.clone()).unwrap();
+                                            }
+                                        });
+                                        payment.upload_stream(Box::pin(requests), context, hellas_channel::work::admission::Cancellation::new()).await
+                                    },
+                                ).await.unwrap();
+                            } else if inbound.method_id == hellas_rpc::services::work::AdmitCertificate::METHOD_ID
                                 && interrupt_payment.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 // A crash can leave the client's certificate
                                 // durable while the provider has never seen it.
@@ -195,13 +211,15 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         });
         let client_store = fixture.store(hellas_channel::work_store::Role::Client).await;
         let content = client_store.content_store();
-        let client = ClientService::new(hellas_channel::work::ClientEndpoint::new(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
+        let client = ClientService::new(hellas_channel::work::PaidEndpoint::new(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
         client
             .observer()
-            .observe_ready(fixture.ready.clone())
+            .observe_ready(fixture.ready.clone(), hellas_channel::test_support::channel::now_ms())
             .await
             .unwrap();
-        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned,
+        let mut session = PaidWorkSession {
+            provider_assurance: Assurance::ProducerSigned,
+            setup_id: fixture.proposal.setup_id(),
             args: PaidWorkOptions {
                 content,
                 config: fixture.config.clone(),
@@ -210,9 +228,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 apple_policy: Default::default(),
                 assurance: Assurance::ProducerSigned,
                 expected_price: crate::test_support::PRICE,
-                acceptance_blocks: 49,
-                terminal_blocks: 99,
-                payment_blocks: 199,
+                max_lock: Default::default(),
                 timeout: Some(Duration::from_secs(5)),
             },
             descriptor: fixture.descriptor.clone(),
@@ -230,11 +246,11 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let error = session.run(Some(fixture.proposal().prepared_input), &hellas_channel::test_support::channel::program_content().await, false, None).await.err().expect("interrupted before acknowledgement");
         assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(status)) if status.code() == hellas_wire::WireCode::Cancelled));
         let first = session.with_state(|state| {
-            assert_eq!(state.proposal_nonce_high_water(), 1);
-            assert_eq!(state.ledger().credited_cumulative(), crate::test_support::PRICE);
-            state.last_payment().unwrap().work_id
+            assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
+            assert_eq!(state.ledger(hellas_kernel::Side::A).credited_cumulative(), crate::test_support::PRICE);
+            state.last_payment(hellas_kernel::Side::A).unwrap().work_id
         }).await.unwrap();
-        assert_eq!(service.with_state(|state| state.ledger().credited_cumulative()).await.unwrap(), 0);
+        assert_eq!(service.with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative()).await.unwrap(), 0);
         session.shutdown().await;
         session.args.content.close().await;
         let mut args = session.args.clone();
@@ -244,10 +260,17 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         drop(session);
         let store = fixture.store(Role::Client).await;
         args.content = store.content_store();
-        let client = ClientService::new(ClientEndpoint::recover(store, signer(1)).unwrap());
-        client.observer().observe_ready(fixture.ready.clone()).await.unwrap();
-        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
+        let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
+        client.observer().observe_ready(fixture.ready.clone(), hellas_channel::test_support::channel::now_ms()).await.unwrap();
+        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
         let job = crate::job::Job::fetch(crate::test_support::PRICE, hellas_channel::test_support::test_responses_contract(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
+        let hints = hellas_store::content::SourceHints::new([(
+            job.manifest().root(),
+            vec!["https://example.test/model".parse().unwrap()],
+        )].into()).unwrap();
+        let job = job.with_source_hints(hints.clone());
+        let (report, received_hints) = std::sync::mpsc::channel();
+        observe_upload.set(report).unwrap();
         // The acceptance is reported once, before any output, and names the
         // work and the provider whose transcript the result carries.
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -262,6 +285,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             ..Default::default()
         };
         let result = crate::transact::transact(&mut session, &job, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), options).await.unwrap();
+        assert_eq!(received_hints.try_recv().unwrap(), hints.encode());
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert!(seen.len() > 1, "acceptance and output were reported");
         assert_eq!(
@@ -274,9 +298,9 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         }
         assert_ne!(result.work_id, first);
         assert_eq!(result.credited_cumulative, 2 * crate::test_support::PRICE);
-        assert_eq!(session.with_state(|state| state.proposal_nonce_high_water()).await.unwrap(), 2);
+        assert_eq!(session.with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A)).await.unwrap(), 2);
         service.with_state(|state| {
-            assert_eq!(state.ledger().credited_cumulative(), 2 * crate::test_support::PRICE);
+            assert_eq!(state.ledger(hellas_kernel::Side::A).credited_cumulative(), 2 * crate::test_support::PRICE);
             for id in [first, result.work_id] {
                 assert!(matches!(state.terminal_by_id(id).unwrap().outcome, hellas_channel::work_store::TerminalOutcome::Certified { .. }));
             }
@@ -360,7 +384,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         assert!(dialer.work().await.is_err());
         assert_eq!(
             service
-                .with_state(|s| s.ledger().credited_cumulative())
+                .with_state(|s| s.ledger(hellas_kernel::Side::A).credited_cumulative())
                 .await
                 .unwrap(),
             2 * crate::test_support::PRICE

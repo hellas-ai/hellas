@@ -279,11 +279,9 @@ async fn local_grant_session_executes_without_http() {
     hellas_auth::signature::verify_digest_signature(
         &result.provider_key,
         &result.result_signature,
-        hellas_channel::model::work::bound_result_digest(
-            network(),
-            session.store().channel().id.0,
-            &result.result,
-        ),
+        result
+            .result
+            .digest(network(), session.store().channel().id.0),
     )
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);

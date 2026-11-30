@@ -275,8 +275,9 @@ impl ClientOwner {
         if record.need == 0
             || reshape.inputs().is_empty()
             || !(1..=2).contains(&outputs.len())
-            || outputs[0]
-                != hellas_kernel::Payout::delegated(self.owner, Some(self.delegate), record.need)
+            || outputs[0].owner() != self.owner
+            || outputs[0].delegate() != Some(self.delegate)
+            || outputs[0].value() != record.need
             || outputs.get(1).is_some_and(|change| {
                 change.owner() != self.owner || change.delegate().is_some() || change.value() == 0
             })
@@ -331,10 +332,11 @@ impl ClientOwner {
             if found != path {
                 continue;
             }
-            if funding
-                != &one_coin(
+            if funding.get(hellas_kernel::Side::A)
+                != one_coin(
                     Reshape::output_ids(network, reshape.inputs(), reshape.outputs()).as_slice()[0],
                 )
+                .get(hellas_kernel::Side::A)
             {
                 return Err(ClientOwnerError::Record("offer funding differs"));
             }
@@ -365,6 +367,7 @@ impl ClientOwner {
         .await
     }
 
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn fund_with_approval<'a>(
         &'a self,
         chain: &'a RemoteLightClient,
@@ -372,16 +375,30 @@ impl ClientOwner {
         need: u64,
         controls: FundingControls<'a>,
     ) -> impl Future<Output = Result<Funding, ClientOwnerError>> + 'a {
-        Box::pin(self.fund_with_approval_inner(chain, provider, need, controls))
+        self.fund_scoped(
+            chain,
+            provider,
+            need,
+            hellas_kernel::CoinDelegation::Plain(self.delegate),
+            controls,
+        )
     }
 
-    async fn fund_with_approval_inner(
+    pub(crate) async fn fund_scoped(
         &self,
         chain: &RemoteLightClient,
         provider: iroh::EndpointId,
         need: u64,
+        delegation: hellas_kernel::CoinDelegation,
         controls: FundingControls<'_>,
     ) -> Result<Funding, ClientOwnerError> {
+        if need == 0 && delegation == hellas_kernel::CoinDelegation::None {
+            let empty = List::empty(CoinId::from_bytes([0; CoinId::LENGTH]));
+            return Ok(Funding::new(empty.clone(), empty));
+        }
+        if delegation.key() != Some(self.delegate) {
+            return Err(ClientOwnerError::Record("funding delegation"));
+        }
         let network = self.chain.network();
         let FundingControls {
             deadline,
@@ -403,9 +420,10 @@ impl ClientOwner {
                         Reshape::MAX_ENCODED_SIZE * 2 + 1024,
                     )?;
                     let record: Record = serde_json::from_slice(&bytes)?;
-                    let (record_network, record_provider, _) = self.decode(&record)?;
+                    let (record_network, record_provider, archived) = self.decode(&record)?;
                     if record_network != network
                         || record_provider != provider
+                        || archived.outputs().as_slice()[0].delegation() != delegation
                         || record.need != need
                         || record.reservation != Some(reservation)
                         || record.state != FundingState::Pending
@@ -463,6 +481,13 @@ impl ClientOwner {
                     .as_slice()[0];
                 if found == path {
                     if record.state == FundingState::Pending {
+                        if reshape.outputs().as_slice()[0].delegation() != delegation
+                            || record.need != need
+                        {
+                            return Err(ClientOwnerError::Record(
+                                "pending funding differs from quote",
+                            ));
+                        }
                         if let Some(gate) = approval {
                             let reservation = record
                                 .reservation
@@ -508,12 +533,7 @@ impl ClientOwner {
                 let mut blocks = chain.finalized_blocks().await?;
                 loop {
                     match OwnerReshape::split_avoiding(
-                        chain,
-                        network,
-                        self.owner,
-                        need,
-                        self.delegate,
-                        &reserved,
+                        chain, network, self.owner, need, delegation, &reserved,
                     )
                     .await
                     {
@@ -621,7 +641,7 @@ impl ClientOwner {
             if let Some(actual) = snapshot.coin(coin)? {
                 let expected = reshape.outputs().as_slice()[0];
                 if actual.owner != self.owner.into()
-                    || actual.delegate != Some(self.delegate.into())
+                    || actual.delegation != expected.delegation()
                     || actual.value != expected.value()
                 {
                     return Err(ClientOwnerError::Record("finalized funding output"));

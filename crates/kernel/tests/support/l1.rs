@@ -18,14 +18,12 @@ use hellas_kernel::{
 pub(crate) const CONTEXT: Context = Context::new(
     super::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 pub(crate) const TIMEOUT: BlockHeight = BlockHeight::new(2);
 pub(crate) const TIMEOUT_CONTEXT: Context = Context::new(
     super::NETWORK,
     TIMEOUT,
-    TIMEOUT.get() * 1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 pub(crate) const MAKER: Key = Key::from_bytes([7; Key::LENGTH]);
@@ -255,10 +253,10 @@ fn proof_for(edge: EdgeKey, proof: ProofKey, outputs: &List<Payout, MAX_EDGE_OUT
     let terms = terms();
     match proof {
         ProofKey::Mutual => placeholder_mutual(edge_id(edge), terms.hash(), outputs, MAKER, TAKER),
-        ProofKey::Timeout | ProofKey::EarlyTimeout => Proof::timeout(terms, None),
+        ProofKey::Timeout | ProofKey::EarlyTimeout => Proof::timeout(terms),
         // Submitting a Timeout proof whose terms don't match the edge's terms
         // commitment triggers `TermsMismatch` in the verifier.
-        ProofKey::WrongTerms => Proof::timeout(other_terms(), None),
+        ProofKey::WrongTerms => Proof::timeout(other_terms()),
     }
 }
 

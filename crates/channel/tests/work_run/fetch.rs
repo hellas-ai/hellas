@@ -3,7 +3,7 @@ use hellas_channel::model::work::PrivateRecord as _;
 use hellas_channel::test_support::HANG_GUARD;
 use hellas_channel::test_support::channel::accept_uploaded_client;
 use hellas_channel::work::{
-    Admitted, ClientChannel as _, ClientEndpoint, ClientService, JobProposal, fetch_result_stream,
+    Admitted, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, fetch_result_stream,
 };
 use hellas_private::StoreLocation;
 use hellas_rpc::fetch::{
@@ -60,7 +60,6 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         let service = service(provider_dir.path()).await;
         let proposal = JobProposal {
             prepared_input: input_with_assurance(Retention::Ephemeral, assurance),
-            deadlines: deadlines(),
         };
         let request = client
             .propose(
@@ -189,15 +188,24 @@ async fn invalid_paid_authorizations_never_invoke_fetch() {
             )
             .await
             .unwrap();
-        let mut authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+        let mut authorization = WorkAuthorization::decode(&request.authorization).unwrap();
         match invalid {
             "price" => authorization.price += 1,
-            "deadline" => authorization.acceptance_deadline = CURSOR - 1,
+            "deadline" => {
+                authorization.anchor = hellas_channel::test_support::channel::anchor_at(0);
+                authorization.anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x55; 32]);
+            }
             _ => {}
         }
         let id = work_id(fetch_ready().channel(), &authorization);
         request.authorization = authorization.encode();
-        request.client_signature = super::client().sign(signing_hash(id)).as_bytes().to_vec();
+        request.client_signature = super::client()
+            .sign(hellas_channel::test_support::channel::job_consent(
+                id,
+                hellas_kernel::Side::A,
+            ))
+            .as_bytes()
+            .to_vec();
         if invalid == "signature" {
             request.client_signature[0] ^= 1;
         }
@@ -329,21 +337,23 @@ async fn receive(
 fn proposal() -> JobProposal {
     JobProposal {
         prepared_input: input(Retention::Ephemeral),
-        deadlines: deadlines(),
     }
 }
 
 async fn metadata_store(root: &std::path::Path) -> ChannelStore {
-    store_for(root, &fetch_ready(), Role::Provider).await
+    store_for(root, &fetch_ready(), hellas_kernel::Side::B).await
 }
 
-async fn store_for(root: &std::path::Path, ready: &ReadyChannel, role: Role) -> ChannelStore {
+async fn store_for(
+    root: &std::path::Path,
+    ready: &ReadyChannel,
+    role: hellas_kernel::Side,
+) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
     let mut store = ChannelStore::open(
         &location,
         ready.channel().clone(),
-        settlement(),
         role,
         origin(),
         content.clone(),
@@ -358,14 +368,14 @@ async fn store_for(root: &std::path::Path, ready: &ReadyChannel, role: Role) -> 
 
 async fn service(root: &std::path::Path) -> WorkService {
     WorkService::new(
-        ProviderEndpoint::new(fetch_ready(), metadata_store(root).await, provider()).unwrap(),
+        PaidEndpoint::new(fetch_ready(), metadata_store(root).await, provider()).unwrap(),
     )
 }
 
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
-    let store = store_for(root, &fetch_ready(), Role::Client).await;
+    let store = store_for(root, &fetch_ready(), hellas_kernel::Side::A).await;
     hellas_channel::test_support::channel::client_service(
-        ClientEndpoint::new(fetch_ready(), store, client()).unwrap(),
+        PaidEndpoint::new(fetch_ready(), store, client()).unwrap(),
         fetch_ready(),
     )
     .await
@@ -419,9 +429,9 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     let client_dir = temp();
     let provider_dir = temp();
     let mut client = hellas_channel::test_support::channel::client_service(
-        ClientEndpoint::new(
+        PaidEndpoint::new(
             ready.clone(),
-            store_for(client_dir.path(), &ready, Role::Client).await,
+            store_for(client_dir.path(), &ready, hellas_kernel::Side::A).await,
             super::client(),
         )
         .unwrap(),
@@ -429,9 +439,9 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     )
     .await;
     let service = WorkService::new(
-        ProviderEndpoint::new(
+        PaidEndpoint::new(
             ready.clone(),
-            store_for(provider_dir.path(), &ready, Role::Provider).await,
+            store_for(provider_dir.path(), &ready, hellas_kernel::Side::B).await,
             provider(),
         )
         .unwrap(),
@@ -441,7 +451,6 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         .propose(
             &JobProposal {
                 prepared_input: prepared.clone(),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
@@ -568,7 +577,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
         }
         let source_terminal = source_terminal.unwrap();
         let delivered = hellas_channel::work::Delivery {
-            result: hellas_channel::model::work::PaidJobResultV1::decode(&source_terminal.result)
+            result: hellas_channel::model::work::WorkResult::decode(&source_terminal.result)
                 .unwrap(),
             signature: hellas_kernel::Sig::from_bytes(
                 source_terminal.provider_signature.try_into().unwrap(),
@@ -781,8 +790,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
             .is_empty()
     );
     assert!(store.state().job_by_id(id).unwrap().transcript().is_empty());
-    let recovered =
-        WorkService::new(ProviderEndpoint::new(fetch_ready(), store, provider()).unwrap());
+    let recovered = WorkService::new(PaidEndpoint::new(fetch_ready(), store, provider()).unwrap());
     use futures::StreamExt as _;
     use hellas_rpc::services::work::WorkHandler as _;
     let mut frames = recovered
@@ -807,7 +815,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     drop(frames);
     close_content(&recovered).await;
     drop(recovered);
-    let mut recovered = ProviderEndpoint::new(
+    let mut recovered = PaidEndpoint::new(
         fetch_ready(),
         metadata_store(provider_dir.path()).await,
         provider(),
@@ -857,7 +865,6 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     let mut client = client_endpoint(client_dir.path()).await;
     let retained = JobProposal {
         prepared_input: input(Retention::Retain),
-        deadlines: deadlines(),
     };
     assert!(
         client
@@ -873,22 +880,42 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     // A peer bypassing the client API cannot obtain a provider acceptance either.
     let provider_dir = temp();
     let channel = fetch_ready();
-    let authorization = propose_authorization(
+    let mut authorization = propose_authorization(
         channel.channel(),
+        hellas_kernel::Side::B,
         &policy(),
-        channel.payment_policy(),
-        &retained.prepared_input,
+        channel.fixed_price(),
+        &input(Retention::Ephemeral),
         1,
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     )
     .unwrap();
+    authorization.retention = hellas_kernel::WorkRetention::Retain;
+    authorization.input_content = hellas_channel::model::work::work_content(
+        hellas_rpc::ContentRef::for_bytes(&retained.prepared_input.canonical_bytes().unwrap()),
+    );
+    authorization.prepared_input_digest =
+        hellas_channel::job::prepared_input_digest(channel.channel(), &retained.prepared_input)
+            .unwrap();
+    authorization.request_commitment = retained
+        .prepared_input
+        .request
+        .commitment()
+        .unwrap()
+        .digest();
     let id = work_id(channel.channel(), &authorization);
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
         )),
         authorization: authorization.encode(),
-        client_signature: super::client().sign(signing_hash(id)).as_bytes().to_vec(),
+        client_signature: super::client()
+            .sign(hellas_channel::test_support::channel::job_consent(
+                id,
+                hellas_kernel::Side::A,
+            ))
+            .as_bytes()
+            .to_vec(),
         prepared_input: retained.prepared_input.canonical_bytes().unwrap(),
     };
     let service = service(provider_dir.path()).await;
@@ -901,16 +928,16 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
 
 #[test]
 fn fetch_close_descriptor_round_trips_and_rejects_profile_version_confusion() {
-    use hellas_channel::model::setup::CloseDescriptor;
-    let descriptor = descriptor_with(policy()).close_descriptor();
+    use hellas_channel::model::setup::WorkChannelDescriptor;
+    let descriptor = descriptor_with(policy());
     let bytes = descriptor.encode().unwrap();
-    assert_eq!(CloseDescriptor::decode(&bytes).unwrap(), descriptor);
+    assert_eq!(WorkChannelDescriptor::decode(&bytes).unwrap(), descriptor);
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(CloseDescriptor::decode(&trailing).is_err());
+    assert!(WorkChannelDescriptor::decode(&trailing).is_err());
     let mut wrong_version = bytes;
-    wrong_version[0] = 1;
-    assert!(CloseDescriptor::decode(&wrong_version).is_err());
+    wrong_version[0] ^= 0xff;
+    assert!(WorkChannelDescriptor::decode(&wrong_version).is_err());
 }
 
 #[tokio::test]
@@ -996,7 +1023,6 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
     let service = service(provider_dir.path()).await;
     let proposal = JobProposal {
         prepared_input: input_with_assurance(Retention::Ephemeral, Assurance::AppleAppAttest),
-        deadlines: deadlines(),
     };
     let request = client
         .propose(

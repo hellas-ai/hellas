@@ -1,106 +1,17 @@
-//! The two-Open handshake on the wire: how two endpoints that have
-//! never met get a channel to do paid work on.
-//!
-//! # What this is, and what it is not
-//!
-//! [`crate::model::bundle`] is the artifact, and it says of
-//! itself that "somebody has to carry half-signed bytes between the two
-//! processes". [`crate::work_store::setup`] is the journal that commits
-//! each revision before the signature it carries is exported. This is
-//! the carrier those two were written for, and it adds no rule to
-//! either: every check here is one of theirs, run by
-//! [`SetupStore::commit`], and this module's whole content is who calls
-//! it and in what order.
-//!
-//! # The order
-//!
-//! One method, two round trips, and the client drives both because the
-//! client is the party that dials.
-//!
-//! 1. The client asks with nothing. The provider answers with the
-//!    revision-1 bond proposal its own journal already holds — already
-//!    signed, already durable, because the step that signed it
-//!    (`SetupEndpoint::propose_bond`) journaled it first.
-//! 2. The client journals that proposal, countersigns the bond, names
-//!    the funding and terms of the payment channel it wants over it,
-//!    and journals *that* — revision 2 — before it is sent.
-//! 3. The provider journals the arriving revision 2, countersigns the
-//!    payment, journals revision 3, and only then answers with it.
-//!
-//! Both transactions are now executable and only the provider holds
-//! them both, which is what `SetupState::decide` resumes from.
-//!
-//! The rule this obeys is `work_store`'s and it bites hardest at step
-//! 3: the co-signature is inside the record, so committing the record
-//! first is the whole of what stops a signature leaving a process that
-//! has no memory of making it. There is no signing in the handler and
-//! then a write afterwards, and there is nothing here that could be
-//! reordered into one.
-//!
-//! # Why no connection binding
-//!
-//! `StreamResult` needs one because a `work_id` is an identifier: it
-//! travels, and anyone holding one could make the provider release
-//! plaintext and debit the real client's credit. Nothing here has that
-//! shape. The request carries no identifier — it carries the artifact
-//! itself, and every signature in that artifact is verified against the
-//! party its own terms name before a byte of the answer is produced.
-//!
-//! So the two things a bearer capability would give an attacker are
-//! both absent. A stranger cannot make the provider countersign
-//! anything, because a revision 2 requires the client's signature over
-//! both open hashes and those hashes are over this bond's terms, this
-//! funding, and this network. And replaying a captured revision gains
-//! nothing: the journal recognises what it already holds, writes
-//! nothing, and returns the bytes it had already given the party that
-//! signed them.
-//!
-//! # Who may sign what
-//!
-//! Not decided here either. `WorkChannelSetupBundleV2::check` reads the
-//! signing party out of `bond_terms.parties` — maker is the provider,
-//! taker is the client — so a client that tried to propose a bond, or a
-//! provider that tried to propose a payment, fails its own journal's
-//! commit. There is no role argument on any function below, because a
-//! role argument would be a second answer to a question the signatures
-//! already answer.
-//!
-//! # What the provider will sign it over
-//!
-//! That *is* decided here, and it is the one judgement this module
-//! makes. Revision 2 is the client's, and three of the fields in it are
-//! the client's free choice: `private_policy_commitment`,
-//! `omission_bond`, and `start_validity_blocks`. A provider that countersigned whatever
-//! arrived would be staking on terms it had never checked.
-//!
-//! So [`PaymentAdmission`] carries the provider's own configuration and
-//! [`ProviderChannelPolicy::admit`] runs the gates
-//! `WorkChannelDescriptor::open` already had — the credit-policy
-//! commitment against this provider's salt, the execution policy, the
-//! settleability of the funding it expects, and the omission
-//! economics — before the countersignature is made. No gate is spelled
-//! a second time here.
-//!
-//! What that refusal costs a provider that skips it is bounded rather
-//! than fatal: `check_ready` re-runs the economics against the funded
-//! edge, so terms that fail them yield a channel this endpoint will
-//! never admit work over. It is bounded by the stake sitting locked
-//! until the horizon, and no automatic step returns it — see
-//! `hellas_channel::work_open`'s note on `SetupDecision::TimeoutBond`.
+//! Exchange the revisions for one bilateral channel open. The offer commits both funding
+//! lists and all terms. Side A journals its consent first and Side B journals the completed
+//! transaction before replying. Replays return the durable revision.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::endpoint_lock::{EndpointGuard, EndpointLock};
 
-use hellas_kernel::{
-    EdgeId, Funding, NetworkId, PartyAuth, PartyKeys, PayloadHash, Secp256k1Signer,
-    Secp256k1Verifier, Terms, Tx, WorkPaymentTerms, WorkStakeBondTerms,
-};
+use hellas_kernel::{ChannelTerms, EdgeId, PartyAuth, Secp256k1Signer, Secp256k1Verifier, Side};
 use hellas_wire::{StreamTransport, TransportContext, WireStatus};
 
-use crate::model::bundle::{SetupBundleError, WorkChannelSetupBundleV2};
-use crate::model::setup::{CloseDescriptor, ProviderChannelPolicy, WorkChannelDescriptor};
+use crate::model::bundle::{ChannelSetup, SetupBundleError};
+use crate::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
 use crate::work::{Refusal, WorkRefusal};
 use crate::work_close::TxSink;
 use crate::work_open::{
@@ -121,7 +32,7 @@ use hellas_rpc::services::work_setup::{WorkSetupClientImpl, WorkSetupHandler};
 /// The split that matters is whose fault it is. Everything a
 /// [`SetupStateError`] grades is a judgement about the bytes the caller
 /// sent — a signature that is not the named party's, a revision that
-/// does not extend the retained one, a bundle over another bond — and
+/// does not extend the retained one, a bundle over another channel — and
 /// all of it is permanent for those bytes, which is what `Invalid`
 /// means. The two exceptions are about state rather than bytes: a
 /// handshake that has already ended will not take another revision
@@ -203,20 +114,22 @@ pub struct SetupEndpoint {
 impl SetupEndpoint {
     fn authorize(
         &self,
-        party: PartyKeys,
-        hash: PayloadHash,
-        slot: &'static str,
-        party_name: &'static str,
+        bundle: &ChannelSetup,
+        side: Side,
     ) -> Result<PartyAuth, SetupExchangeError> {
-        let authority = party.authority_of(self.signer.party_key()).ok_or_else(|| {
-            WorkStoreError::Setup(SetupStateError::Bundle(
-                SetupBundleError::BadAuthorization {
-                    slot,
-                    party: party_name,
-                },
-            ))
-        })?;
-        Ok(PartyAuth::new(authority, self.signer.sign(hash).into()))
+        let authority = bundle
+            .parties()
+            .get(side)
+            .authority_of(self.signer.party_key())
+            .ok_or_else(|| {
+                WorkStoreError::Setup(SetupStateError::Bundle(SetupBundleError::BadAuthorization(
+                    side,
+                )))
+            })?;
+        Ok(PartyAuth::new(
+            authority,
+            self.signer.sign(bundle.consent(side, authority)).into(),
+        ))
     }
 
     /// Takes one setup journal, the settlement key its revisions are
@@ -241,110 +154,18 @@ impl SetupEndpoint {
         self.store.state()
     }
 
-    /// Signs the bond this endpoint will stake, and journals it before
-    /// there is anything to export.
-    ///
-    /// The provider's first step, and the only one that is not a reply.
-    /// Called again with the same funding and terms it writes nothing:
-    /// the journal recognises the revision it already holds, and the
-    /// signature is deterministic, so the second call reproduces the
-    /// first one's bytes rather than replacing them.
-    ///
-    /// # Errors
-    ///
-    /// [`SetupExchangeError::Store`] when the bond is not one this
-    /// signer may propose — the bundle's own check requires the
-    /// signature to be the maker's, which is the staking party — when
-    /// the bundle is over another network or bond than this journal is
-    /// keyed to, when the handshake has already moved past its first
-    /// revision, or when the record cannot be made durable.
-    pub async fn propose_bond(
-        &mut self,
-        network: NetworkId,
-        bond_funding: Funding,
-        bond_terms: WorkStakeBondTerms,
-    ) -> Result<&SetupState, SetupExchangeError> {
-        // The kernel's own open hash, which is the same function
-        // `WorkChannelSetupBundleV2::bond_open_hash` calls. It is
-        // reached directly here only because the bundle that would
-        // expose it is the thing this signature is being made to build.
-        let hash = Tx::open_hash(
-            network,
-            &bond_funding,
-            &Terms::work_stake_bond(bond_terms.clone()),
-        );
-        let auth = self.authorize(
-            bond_terms.parties.maker(),
-            hash,
-            "bond open",
-            "the provider",
-        )?;
-        let bundle =
-            WorkChannelSetupBundleV2::propose_bond(network, bond_funding, bond_terms, auth)
-                .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
-        self.commit(&bundle).await
-    }
-
-    /// Countersigns the retained bond and names the payment channel to
-    /// open over it, journaling both before either signature can leave.
-    ///
-    /// The client's step, and it fixes both of the client's own choices
-    /// in the revision that releases its bond countersignature — which
-    /// is `work_bundle`'s rule, not a convenience: no endpoint stakes a
-    /// signature on a bond and only afterwards learns what channel it
-    /// will be asked to fund over it.
-    ///
-    /// # Errors
-    ///
-    /// [`SetupExchangeError::NothingHeld`] before the provider's
-    /// proposal has been imported, and [`SetupExchangeError::Store`]
-    /// when the payment terms are not over the retained bond, when a
-    /// coin funds both opens, when this signer is not the party the
-    /// bond terms name as taker, or when the record cannot be made
-    /// durable.
-    pub async fn propose_payment(
-        &mut self,
-        payment_funding: Funding,
-        payment_terms: WorkPaymentTerms,
-    ) -> Result<&SetupState, SetupExchangeError> {
-        let held = self
+    pub async fn propose_payment(&mut self) -> Result<&SetupState, SetupExchangeError> {
+        let bundle = self
             .state()
             .bundle()
             .ok_or(SetupExchangeError::NothingHeld)?
             .clone();
-        let descriptor = self.proposal_descriptor(
-            Tx::edge_id_of(
-                &payment_funding,
-                &Terms::work_payment(payment_terms.clone()),
-            ),
-            payment_terms.clone(),
-        )?;
-        let payment_hash = Tx::open_hash(
-            held.network(),
-            &payment_funding,
-            &Terms::work_payment(payment_terms.clone()),
-        );
-        let bond_auth = self.authorize(
-            held.bond_terms().parties.taker(),
-            held.bond_open_hash(),
-            "bond open",
-            "the client",
-        )?;
-        let payment_auth = self.authorize(
-            payment_terms.parties().maker(),
-            payment_hash,
-            "payment open",
-            "the client",
-        )?;
-        let bundle = held
-            .countersign_bond_and_propose_payment(
-                bond_auth,
-                payment_funding,
-                payment_terms,
-                payment_auth,
-            )
-            .map_err(|error| WorkStoreError::Setup(SetupStateError::Bundle(error)))?;
-        self.commit_armed(&bundle, descriptor).await
+        let descriptor = self.proposal_descriptor(bundle.edge(), *bundle.terms())?;
+        let auth = self.authorize(&bundle, Side::A)?;
+        let signed = bundle
+            .sign(Side::A, auth)
+            .map_err(|err| WorkStoreError::Setup(SetupStateError::Bundle(err)))?;
+        self.commit_armed(&signed, descriptor).await
     }
 
     /// Takes one revision a peer answered with.
@@ -352,7 +173,7 @@ impl SetupEndpoint {
     /// Every rule is the journal's: the signatures are verified against
     /// the parties the terms name, the revision must extend the one
     /// held without rewriting it, and the bundle must be over this
-    /// journal's own network and bond.
+    /// journal's own network and channel.
     ///
     /// # Errors
     ///
@@ -417,39 +238,15 @@ impl SetupEndpoint {
                 .map_err(|error| refuse(&error))?;
         }
 
-        // The one revision that asks this endpoint for a signature.
-        // `payment_open_hash`, `payment_edge`, and `payment_terms` are
-        // `Some` exactly when a payment leg exists, which is what
-        // revision 2 means, so all three are read through their
-        // accessors rather than respelled here.
-        let proposal = self
-            .state()
-            .bundle()
-            .filter(|bundle| bundle.revision() == 2)
-            .and_then(|bundle| {
-                Some((
-                    bundle.clone(),
-                    bundle.payment_open_hash()?,
-                    bundle.payment_edge()?,
-                    bundle.payment_terms()?.clone(),
-                ))
-            });
-        if let Some((bundle, hash, payment_edge, terms)) = proposal {
-            // Before the signature, and that order is the whole of it: a
-            // refusal here is a refusal this endpoint made with nothing
-            // signed and nothing written.
-            let party = terms.parties().taker();
-            let descriptor = self.admit(payment_edge, terms)?;
+        if let Some(bundle) = self.state().bundle().filter(|b| b.revision() == 2).cloned() {
+            let descriptor = self.admit(bundle.edge(), *bundle.terms())?;
             let auth = self
-                .authorize(party, hash, "payment open", "the provider")
-                .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;
-            // `countersign_payment` refuses every stage but the second,
-            // and the filter above is that stage. Mapped so the match
-            // is total; no test reaches it, and none claims to.
+                .authorize(&bundle, Side::B)
+                .map_err(|e| Refusal::new(WorkRefusal::Invalid, e.to_string()))?;
             let next = bundle
-                .countersign_payment(auth)
-                .map_err(|error| Refusal::new(WorkRefusal::Invalid, error.to_string()))?;
-            self.commit_armed(&next, descriptor.close_descriptor())
+                .sign(Side::B, auth)
+                .map_err(|e| Refusal::new(WorkRefusal::Invalid, e.to_string()))?;
+            self.commit_armed(&next, descriptor)
                 .await
                 .map_err(|error| match error {
                     SetupExchangeError::Store(store) => refuse(&store),
@@ -478,7 +275,7 @@ impl SetupEndpoint {
     fn admit(
         &self,
         payment_edge: EdgeId,
-        terms: WorkPaymentTerms,
+        terms: ChannelTerms,
     ) -> Result<WorkChannelDescriptor, Refusal> {
         match &self.admission {
             PaymentAdmission::Proposes(_) => Err(Refusal::new(
@@ -495,8 +292,8 @@ impl SetupEndpoint {
     fn proposal_descriptor(
         &self,
         payment_edge: EdgeId,
-        terms: WorkPaymentTerms,
-    ) -> Result<CloseDescriptor, SetupExchangeError> {
+        terms: ChannelTerms,
+    ) -> Result<WorkChannelDescriptor, SetupExchangeError> {
         let PaymentAdmission::Proposes(policy) = &self.admission else {
             return Err(SetupExchangeError::Store(WorkStoreError::Setup(
                 SetupStateError::WrongRole {
@@ -504,36 +301,17 @@ impl SetupEndpoint {
                 },
             )));
         };
-        policy.describe_close(payment_edge, terms).map_err(|error| {
+        policy.admit(payment_edge, terms).map_err(|error| {
             SetupExchangeError::Store(WorkStoreError::Setup(SetupStateError::Descriptor(error)))
         })
-    }
-
-    /// Journals one revision this endpoint built.
-    ///
-    /// The bytes committed are the encoding, because a revision this
-    /// endpoint made has no earlier bytes to be faithful to.
-    async fn commit(
-        &mut self,
-        bundle: &WorkChannelSetupBundleV2,
-    ) -> Result<&SetupState, SetupExchangeError> {
-        Ok(self
-            .store
-            .commit(
-                SetupRecord::Bundle {
-                    bundle: bundle.encode(),
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?)
     }
 
     /// Journals an executable revision and its close-only recovery data in
     /// one committed record.
     async fn commit_armed(
         &mut self,
-        bundle: &WorkChannelSetupBundleV2,
-        close_descriptor: CloseDescriptor,
+        bundle: &ChannelSetup,
+        close_descriptor: WorkChannelDescriptor,
     ) -> Result<&SetupState, SetupExchangeError> {
         Ok(self
             .store
@@ -552,7 +330,7 @@ impl SetupEndpoint {
 
 /// The generated `WorkSetup` handler over one endpoint's setup journal.
 ///
-/// Cheap to clone and shared by every connection, because one bond has
+/// Cheap to clone and shared by every connection, because one setup has
 /// one journal however many peers dial it. The lock serialises the
 /// concurrent calls of one process; the journal's own exclusive lock is
 /// what excludes a second process. Acquiring the lock yields to other tasks.
@@ -715,10 +493,10 @@ impl SetupService {
         let outcome = match self.store().await {
             Ok(mut held) => {
                 let endpoint = &mut held.0;
-                if request.bond_edge != endpoint.state().bond_edge().as_bytes() {
+                if request.setup_id != endpoint.state().setup_id().as_bytes() {
                     Err(Refusal::new(
                         WorkRefusal::Invalid,
-                        "setup route names another bond",
+                        "setup route names another channel",
                     ))
                 } else {
                     endpoint.advance(&request.bundle).await
@@ -793,7 +571,7 @@ impl WorkSetupHandler for SetupService {
 #[must_use]
 pub fn prepare_setup_exchange(endpoint: &SetupEndpoint) -> ExchangeSetupRequest {
     ExchangeSetupRequest {
-        bond_edge: endpoint.state().bond_edge().as_bytes().to_vec(),
+        setup_id: endpoint.state().setup_id().as_bytes().to_vec(),
         bundle: endpoint
             .state()
             .bundle_bytes()

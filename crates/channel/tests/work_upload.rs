@@ -4,14 +4,14 @@ use hellas_auth::Digest;
 use hellas_channel::{
     model::{
         setup::ReadyChannel,
-        work::{PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id},
+        work::{PrivateRecord as _, WorkAuthorization, signing_hash, work_id},
     },
     test_support::{channel::*, drive_upload, upload_frames},
     work::{
-        ClientChannel as _, ClientEndpoint, ClientService, JobProposal, ProviderEndpoint,
-        RunAdmission, WorkService, admission::Cancellation,
+        ClientChannel as _, ClientService, JobProposal, PaidEndpoint, RunAdmission, WorkService,
+        admission::Cancellation,
     },
-    work_store::{ChannelRecord, ChannelStore, Role},
+    work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::{Secp256k1Verifier, Sig};
 use hellas_rpc::{
@@ -26,10 +26,10 @@ use hellas_store::content::*;
 use hellas_wire::TransportContext;
 
 async fn service(root: &std::path::Path, ready: &ReadyChannel) -> (WorkService, DiskStore) {
-    let journal = store_at(root, ready, Role::Provider, CURSOR).await;
+    let journal = store_at(root, ready, hellas_kernel::Side::B, CURSOR).await;
     let node = journal.content_store();
     (
-        WorkService::new(ProviderEndpoint::new(ready.clone(), journal, provider()).unwrap()),
+        WorkService::new(PaidEndpoint::new(ready.clone(), journal, provider()).unwrap()),
         node,
     )
 }
@@ -39,9 +39,9 @@ async fn proposal(
     mut input: PreparedInvocation,
     source: &(LocalStore, Scope),
 ) -> (ClientService, AcceptWorkRequest, Vec<u8>) {
-    let endpoint = ClientEndpoint::new(
+    let endpoint = PaidEndpoint::new(
         ready.clone(),
-        store_at(root, ready, Role::Client, CURSOR).await,
+        store_at(root, ready, hellas_kernel::Side::A, CURSOR).await,
         client(),
     )
     .unwrap();
@@ -53,7 +53,6 @@ async fn proposal(
         .propose(
             &JobProposal {
                 prepared_input: input,
-                deadlines: deadlines(),
             },
             source,
             None,
@@ -171,11 +170,14 @@ async fn foreign_first_object_and_opening_replayed_under_another_job_stage_nothi
             });
         } else {
             let mut other = request.clone();
-            let mut authorization = PaidJobAuthorizationV2::decode(&other.authorization).unwrap();
+            let mut authorization = WorkAuthorization::decode(&other.authorization).unwrap();
             authorization.proposal_nonce += 1;
             other.authorization = authorization.encode();
             other.client_signature = client()
-                .sign(signing_hash(work_id(ready.channel(), &authorization)))
+                .sign(ready.channel().job_consent(
+                    work_id(ready.channel(), &authorization),
+                    hellas_kernel::Side::A,
+                ))
                 .as_bytes()
                 .to_vec();
             // The job authorization remains valid, but the old opening signature
@@ -273,7 +275,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
     let (_, frames) = input_uploads(ready.channel(), &request, &bytes);
     let connection = Cancellation::new();
     upload(&service, frames.clone(), &connection).await.unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let job = JobId {
         channel: ready.channel().id(),
         id: work_id(ready.channel(), &authorization),
@@ -481,8 +483,7 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
     let mut journal = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(&provider_root),
         ready.channel().clone(),
-        settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         origin(),
         node.clone(),
         &Secp256k1Verifier::new(),
@@ -525,7 +526,6 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
         .propose(
             &JobProposal {
                 prepared_input: input,
-                deadlines: deadlines(),
             },
             &source,
             None,
@@ -673,7 +673,7 @@ async fn unseen_program_requires_complete_verified_source_and_asset_closure() {
         shutdown(service, node).await;
         let (service, _node) = self::service(&provider_root, &ready).await;
         if matches!(fault, "complete" | "jobs-pin") {
-            let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+            let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
             let work = work_id(ready.channel(), &authorization);
             let RunAdmission::Invoke(input) = service.begin_run(work, &ready).await.unwrap() else {
                 panic!("accepted closure dispatches after restart")
@@ -718,14 +718,19 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
     let authorization = authorization();
     let work = work_id(ready.channel(), &authorization);
     let body = bundle(NONCE).canonical_bytes().unwrap();
-    let mut store = store_at(root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut store = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let node = store.content_store();
     seed_content(&mut store, authorization, body.clone().into()).await;
     store
         .commit(
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: client().sign(signing_hash(work)),
+                client_signature: client().sign(
+                    hellas_channel::test_support::channel::job_consent(
+                        work,
+                        hellas_kernel::Side::A,
+                    ),
+                ),
                 prepared_input: body.into(),
                 retained_tree: None,
             },
@@ -752,13 +757,24 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
     )
     .await
     .unwrap();
-    let expired = authorization.acceptance_deadline + 1;
+    let expired = ready
+        .channel()
+        .deadlines(&authorization)
+        .unwrap()
+        .acceptance
+        .get()
+        + 1;
     journal
         .append(
             &ChannelRecord::JobTerminated {
                 work_id: work,
                 outcome: TerminalOutcome::Expired {
-                    deadline: authorization.acceptance_deadline,
+                    deadline: ready
+                        .channel()
+                        .deadlines(&authorization)
+                        .unwrap()
+                        .acceptance
+                        .get(),
                     height: expired,
                     payload: payload_at(expired),
                 },
@@ -772,7 +788,7 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
             &ChannelRecord::Anchored {
                 height: expired,
                 payload: payload_at(expired),
-                certified_at_ms: hellas_channel::test_support::channel::now_ms(),
+
                 pending: None,
             }
             .encode(),
@@ -788,8 +804,7 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
         let store = ChannelStore::open(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            settlement(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             origin(),
             node.clone(),
             &Secp256k1Verifier::new(),
@@ -835,11 +850,14 @@ async fn a_valid_second_proposal_cannot_replace_the_first_completed_unaccepted_s
     let (_, second, second_body) =
         proposal(&root.path().join("client-b"), &ready, bundle(2), &source).await;
     let mut second = second;
-    let mut authorization = PaidJobAuthorizationV2::decode(&second.authorization).unwrap();
+    let mut authorization = WorkAuthorization::decode(&second.authorization).unwrap();
     authorization.proposal_nonce += 1;
     second.authorization = authorization.encode();
     second.client_signature = client()
-        .sign(signing_hash(work_id(ready.channel(), &authorization)))
+        .sign(ready.channel().job_consent(
+            work_id(ready.channel(), &authorization),
+            hellas_kernel::Side::A,
+        ))
         .as_bytes()
         .to_vec();
     let (_, frames) = input_uploads(ready.channel(), &second, &second_body);
@@ -866,7 +884,7 @@ async fn a_valid_second_proposal_cannot_replace_the_first_completed_unaccepted_s
         service
             .with_state(
                 |state| state.job_by_id(work).unwrap().authorization().input_content
-                    == ContentRef::for_bytes(&bytes)
+                    == hellas_channel::model::work::work_content(ContentRef::for_bytes(&bytes))
                     && state.jobs().len() == 1
             )
             .await
@@ -963,8 +981,8 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
                 "deadline" => {
                     hellas_channel::test_support::channel::observe_service(
                         &service,
-                        deadlines().acceptance + 1,
-                        hellas_kernel::PendingSlot::Absent,
+                        deadlines().acceptance.get() + 1,
+                        None,
                     )
                     .await;
                 }

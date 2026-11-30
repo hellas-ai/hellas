@@ -121,7 +121,6 @@ impl Fixture {
             hellas_kernel::Context::with_fees(
                 crate::domain::network_id(self.config.genesis()).unwrap(),
                 hellas_kernel::BlockHeight::new(height),
-                height * 1_000,
                 hellas_kernel::BlockHash::from_bytes(self.head.digest().0),
                 domain::KERNEL_FEES,
             ),

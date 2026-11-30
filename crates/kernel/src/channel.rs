@@ -227,16 +227,38 @@ fields!(SideTerms {
     route: PenaltyRoute
 });
 
+/// What a side's terms lack to be [`SideTerms::covered`].
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct Shortfall {
+    /// Deposit missing to pay every simultaneously provable fault in full.
+    pub deposit: u64,
+    /// Violation penalty missing to deter a self-slash below the understatement penalty.
+    pub violation: u64,
+}
+
 impl SideTerms {
+    /// What these terms lack to be covered.
+    #[must_use]
+    pub fn shortfall(self) -> Shortfall {
+        let p = self.penalty;
+        Shortfall {
+            // Above `u64::MAX` the need exceeds any deposit, so the clamp stays non-zero.
+            deposit: u64::try_from(
+                (u128::from(p.understate.max(p.miss)) + u128::from(p.violation))
+                    .saturating_sub(u128::from(self.deposit)),
+            )
+            .unwrap_or(u64::MAX),
+            violation: if p.violation == 0 {
+                0
+            } else {
+                p.understate.saturating_sub(p.violation)
+            },
+        }
+    }
     /// Whether all simultaneously provable faults retain their full nominal charge.
     #[must_use]
     pub fn covered(self) -> bool {
-        let p = self.penalty;
-        p.understate
-            .max(p.miss)
-            .checked_add(p.violation)
-            .is_some_and(|n| n <= self.deposit)
-            && (p.violation == 0 || p.violation >= p.understate)
+        self.shortfall() == Shortfall::default()
     }
     /// Funding excluding rent and fees.
     #[must_use]

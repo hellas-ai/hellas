@@ -10,7 +10,7 @@ pub trait ClientChannel: Send {
     fn client(
         &mut self,
     ) -> impl core::future::Future<
-        Output = Result<impl DerefMut<Target = ClientEndpoint> + Send, EndpointError>,
+        Output = Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError>,
     > + Send;
 
     /// Commits one payment before its certificate leaves the endpoint.
@@ -30,13 +30,13 @@ pub trait ClientChannel: Send {
     ) -> impl core::future::Future<Output = Result<u64, CatchUpError>> + Send;
 }
 
-impl ClientChannel for ClientEndpoint {
+impl ClientChannel for PaidEndpoint {
     async fn client(&mut self) -> Result<impl DerefMut<Target = Self> + Send, EndpointError> {
         Ok(self)
     }
 
     async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
-        Ok(ClientEndpoint::observe(self, observed).await?.cursor().0)
+        Ok(PaidEndpoint::observe(self, observed).await?.cursor().0)
     }
 }
 
@@ -44,32 +44,26 @@ impl ClientChannel for ClientEndpoint {
 /// exchanges; result collectors and the observer take only short journal locks.
 #[derive(Clone, Debug)]
 pub struct ClientService {
-    observer: ClientObserver,
+    pub(super) observer: ClientObserver,
+    pub(super) worker: WorkService,
 }
 
 impl ClientService {
     /// Release the journal once the request owner has joined its observer.
     pub async fn close(&mut self) -> Result<(), WorkStoreError> {
-        self.observer
-            .endpoint
-            .lock_for_shutdown()
-            .await
-            .store
-            .close()
-            .await
+        self.worker.close().await
     }
 
     /// Starts sharing an already opened journal with its observer.
     #[must_use]
-    pub fn new(mut endpoint: ClientEndpoint) -> Self {
+    pub fn new(mut endpoint: PaidEndpoint) -> Self {
         endpoint.observation = Some(Observation::default());
-        Self {
-            observer: ClientObserver {
-                endpoint: Arc::new(EndpointLock::new(endpoint)),
-                driving: Arc::new(AtomicBool::new(false)),
-                changed: Arc::new(tokio::sync::watch::Sender::new(())),
-            },
-        }
+        WorkService::new(endpoint).payer()
+    }
+
+    /// Serve jobs for the opposite payment lane using this session's journal.
+    pub fn worker(&self) -> WorkService {
+        self.worker.clone()
     }
 
     /// Own preparation and its journal decision even if the requesting future ends.
@@ -127,7 +121,7 @@ impl ClientService {
         input: &hellas_rpc::protocol::invocation::PreparedInvocation,
     ) -> Result<(), DeliverError> {
         let mut endpoint = self.observer.endpoint().await?;
-        bind(ready, &endpoint.store, &endpoint.signer, Role::Client)?;
+        bind(ready, &endpoint.store, &endpoint.signer)?;
         let job = endpoint
             .state()
             .job_by_id(work_id)
@@ -155,15 +149,15 @@ impl ClientService {
 /// Cloning this handle cannot create another payer. Driving remains exclusive.
 #[derive(Clone, Debug)]
 pub struct ClientObserver {
-    endpoint: Arc<EndpointLock<ClientEndpoint>>,
-    driving: Arc<AtomicBool>,
+    pub(super) endpoint: Arc<EndpointLock<PaidEndpoint>>,
+    pub(super) driving: Arc<AtomicBool>,
     /// Marks every change to readiness: a confirmation, a suspension, or a
     /// certified read applied by the driver.
-    changed: Arc<tokio::sync::watch::Sender<()>>,
+    pub(super) changed: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl ClientObserver {
-    async fn endpoint(&self) -> Result<EndpointGuard<'_, ClientEndpoint>, EndpointError> {
+    async fn endpoint(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
         self.endpoint
             .lock()
             .await
@@ -186,14 +180,17 @@ impl ClientObserver {
     /// [`EndpointError::CatchingUp`] when the decision is newer than the
     /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
     /// is too old, and the binding errors.
-    pub async fn observe_ready(&self, ready: ReadyChannel) -> Result<(), EndpointError> {
+    pub async fn observe_ready(
+        &self,
+        ready: ReadyChannel,
+        certified_at_ms: u64,
+    ) -> Result<(), EndpointError> {
         let mut endpoint = self.endpoint().await?;
-        bind(&ready, &endpoint.store, &endpoint.signer, Role::Client)?;
+        bind(&ready, &endpoint.store, &endpoint.signer)?;
         if ready.check_caught_up(endpoint.state().cursor().0).is_err() {
             return Err(EndpointError::CatchingUp);
         }
         let height = ready.finalized_height();
-        let certified_at_ms = endpoint.state().certified_at_ms();
         endpoint
             .observation
             .as_mut()
@@ -275,7 +272,7 @@ impl ClientObserver {
 impl ClientChannel for ClientService {
     async fn client(
         &mut self,
-    ) -> Result<impl DerefMut<Target = ClientEndpoint> + Send, EndpointError> {
+    ) -> Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError> {
         self.observer.endpoint().await
     }
 
@@ -328,6 +325,14 @@ impl CloseChannel for ClientDriver<'_> {
                 .map_err(|_| CatchUpError::Busy)?,
         ))
     }
+    async fn fix_answer(&mut self, id: StartId) -> Result<Option<Tx>, CatchUpError> {
+        self.service
+            .endpoint()
+            .await
+            .map_err(|_| CatchUpError::Busy)?
+            .fix_answer(id)
+            .await
+    }
 }
 
 impl ClientDriver<'_> {
@@ -364,7 +369,7 @@ mod proposal_tests {
         let (service, content, capacity) = unobserved_service(root).await;
         service
             .observer()
-            .observe_ready(fixture::ready())
+            .observe_ready(fixture::ready(), crate::test_support::channel::now_ms())
             .await
             .unwrap();
         (service, content, capacity)
@@ -377,11 +382,12 @@ mod proposal_tests {
         let root_bytes = fixture::environment().canonical_bytes().unwrap();
         let authorization = crate::job::propose(
             ready.channel(),
+            hellas_kernel::Side::B,
             ready.invocation_policy(),
-            ready.payment_policy(),
+            ready.fixed_price(),
             &input,
             1,
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
         let facts = crate::job::check_paid_input(
@@ -412,8 +418,7 @@ mod proposal_tests {
         let mut store = ChannelStore::open(
             &location,
             ready.channel().clone(),
-            fixture::settlement(),
-            Role::Client,
+            hellas_kernel::Side::A,
             fixture::origin(),
             content.clone(),
             &Secp256k1Verifier::new(),
@@ -422,9 +427,8 @@ mod proposal_tests {
         .unwrap();
         content.finish_recovery().await.unwrap();
         fixture::advance(&mut store, fixture::CURSOR).await;
-        let service = ClientService::new(
-            ClientEndpoint::new(ready.clone(), store, fixture::client()).unwrap(),
-        );
+        let service =
+            ClientService::new(PaidEndpoint::new(ready.clone(), store, fixture::client()).unwrap());
         (service, content, capacity)
     }
 
@@ -439,7 +443,10 @@ mod proposal_tests {
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
-        observer.observe_ready(fixture::ready()).await.unwrap();
+        observer
+            .observe_ready(fixture::ready(), crate::test_support::channel::now_ms())
+            .await
+            .unwrap();
         assert_eq!(waiting.await.unwrap(), Ok(fixture::ready()));
     }
 
@@ -471,7 +478,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: input,
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,
@@ -497,7 +503,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(2),
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,
@@ -550,7 +555,6 @@ mod proposal_tests {
         let observer = client.observer();
         let proposal = JobProposal {
             prepared_input: fixture::bundle(1),
-            deadlines: fixture::deadlines(),
         };
         let mut request = Box::pin(client.propose(&proposal, &source, None));
         assert!(futures::poll!(request.as_mut()).is_pending());
@@ -576,7 +580,6 @@ mod proposal_tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(2),
-                    deadlines: fixture::deadlines(),
                 },
                 &source,
                 None,

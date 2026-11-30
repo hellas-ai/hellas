@@ -118,7 +118,7 @@ fn prefix_batches(
         Some(batch)
     })
 }
-impl ProviderEndpoint {
+impl PaidEndpoint {
     pub(super) fn job_facts(&self, work_id: Digest) -> Result<AdmissionFacts, DeliverError> {
         let job = self
             .state()
@@ -140,9 +140,10 @@ impl ProviderEndpoint {
         &mut self,
         request: &StreamResultRequest,
         exporter: &[u8; 32],
+        frame: StreamFrame,
     ) -> Result<(), DeliverError> {
         // This authenticates route, caller and connection before any phase is disclosed.
-        match self.reserve_ready_release(request, exporter).await {
+        match self.reserve_ready_release(request, exporter, frame).await {
             Ok(_) => return Ok(()),
             Err(DeliverError::NoResult {
                 phase: JobPhase::Running | JobPhase::Streaming,
@@ -161,7 +162,12 @@ impl ProviderEndpoint {
                     .ok_or(EndpointError::NotAdmitting)?
                     .check_releasable(
                         self.state().cursor().0,
-                        job.authorization().terminal_deadline,
+                        self.state()
+                            .channel()
+                            .deadlines(job.authorization())?
+                            .terminal
+                            .get(),
+                        frame,
                     )?;
                 return Err(EndpointError::ObservationStale.into());
             }
@@ -176,17 +182,16 @@ impl ProviderEndpoint {
         if self.state().job_is_indeterminate(work_id) {
             return Err(DeliverError::NoSuchJob);
         }
-        crate::model::work::check_payment_policy_binding(
-            ready.channel(),
-            job.authorization(),
-            ready.payment_policy(),
-        )?;
-        let terminal_deadline = job.authorization().terminal_deadline;
-        ready.check_releasable(self.state().cursor().0, terminal_deadline)?;
-        self.close.store.load_retained_input(work_id).await?;
+        let terminal_deadline = self
+            .state()
+            .channel()
+            .deadlines(job.authorization())?
+            .terminal
+            .get();
+        ready.check_releasable(self.state().cursor().0, terminal_deadline, frame)?;
+        self.store.load_retained_input(work_id).await?;
         self.job_facts(work_id)?;
-        self.close
-            .store
+        self.store
             .commit(
                 ChannelRecord::PlaintextReleased { work_id },
                 &Secp256k1Verifier::new(),
@@ -200,7 +205,8 @@ impl WorkService {
         &self,
         request: &StreamResultRequest,
         exporter: &[u8; 32],
-    ) -> Result<crate::endpoint_lock::OwnedEndpointGuard<ProviderEndpoint>, DeliverError> {
+        frame: StreamFrame,
+    ) -> Result<crate::endpoint_lock::OwnedEndpointGuard<PaidEndpoint>, DeliverError> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -213,7 +219,7 @@ impl WorkService {
             let (request, exporter) = (request.clone(), *exporter);
             // A started SQLite append outlives its RPC. Acquire first to bound detached tasks.
             let reserved = tokio::spawn(async move {
-                endpoint.reserve_stream(&request, &exporter).await?;
+                endpoint.reserve_stream(&request, &exporter, frame).await?;
                 Ok(endpoint)
             })
             .await
@@ -231,8 +237,9 @@ impl WorkService {
         &self,
         request: &StreamResultRequest,
         exporter: &[u8; 32],
+        frame: StreamFrame,
     ) -> Result<(), WireStatus> {
-        self.reserve_stream_durably(request, exporter)
+        self.reserve_stream_durably(request, exporter, frame)
             .await
             .map(|_| ())
             .map_err(|error| WireStatus::new(hellas_wire::WireCode::Unavailable, error.to_string()))
@@ -280,8 +287,8 @@ impl WorkService {
             loop {
                 let changed = service.changed.notified(); tokio::pin!(changed); changed.as_mut().enable();
                 let reserved = async {
-                    let mut endpoint = service.reserve_stream_durably(&request, &exporter).await?;
-                    endpoint.close.store.load_retained_input(work_id).await?;
+                    let mut endpoint = service.reserve_stream_durably(&request, &exporter, StreamFrame::after(position != 0)).await?;
+                    endpoint.store.load_retained_input(work_id).await?;
                     endpoint.job_facts(work_id)
                 }.await;
                 let facts = match reserved {
@@ -297,7 +304,7 @@ impl WorkService {
                         })) }); return;
                     }
                 };
-                match service.retained_delivery(&request, &context).await {
+                match service.retained_delivery(&request, &context, StreamFrame::after(position != 0)).await {
                     Ok(delivery) => {
                         let events = match decode_transcript(&delivery.transcript, facts.max_spool_bytes as usize) {
                             Ok(events) => events,
@@ -307,8 +314,8 @@ impl WorkService {
                             yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "result shorter than streamed prefix")); return;
                         };
                         let delivered = ResultTranscript { result: delivery.result.encode(), provider_signature: delivery.signature.as_bytes().to_vec(), transcript: Vec::new() };
-                        for frame in result_frames(&delivered, tail, facts.max_encoded_result_frame) {
-                            if let Err(error) = service.check_stream_release(&request, &exporter).await { yield Err(error); return; }
+                        for (index,frame) in result_frames(&delivered, tail, facts.max_encoded_result_frame).enumerate() {
+                            if let Err(error) = service.check_stream_release(&request, &exporter, StreamFrame::after(position != 0 || index != 0)).await { yield Err(error); return; }
                             match frame {
                                 Ok(frame) if frame.encoded_len() <= facts.max_encoded_result_frame as usize => yield Ok(frame),
                                 _ => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "result frame exceeds bound")); return; }
@@ -316,7 +323,7 @@ impl WorkService {
                         }
                         // A released failure is never paid for; end it now
                         // rather than hold its price until the payment deadline.
-                        if delivery.result.outcome == ResultOutcome::Failed
+                        if delivery.result.outcome == WorkResultOutcome::Failed
                             && let Err(error) = service.end_failed_delivery(work_id).await
                         {
                             tracing::warn!(target: TARGET, %error, "a released failed result stays open until its deadline");
@@ -337,7 +344,7 @@ impl WorkService {
                     Err(_) => { yield Err(WireStatus::new(hellas_wire::WireCode::Unavailable, "progress lock poisoned")); return; }
                 };
                 for batch in prefix_batches(&pending, facts.max_encoded_result_frame) {
-                    if let Err(error) = service.check_stream_release(&request, &exporter).await { yield Err(error); return; }
+                    if let Err(error) = service.check_stream_release(&request, &exporter, StreamFrame::after(position != 0)).await { yield Err(error); return; }
                     match encode_transcript(batch) {
                         Ok(prefix) => {
                             let frame = WorkStreamEvent { outcome: Some(work_stream_event::Outcome::Prefix(prefix)) };
@@ -370,7 +377,7 @@ where
         .context()
         .open_exporter
         .ok_or(DeliverError::Unbindable)?;
-    let (request, prepared, facts) = {
+    let (request, prepared, facts, worker) = {
         let mut endpoint = endpoint.client().await?;
         endpoint.load_retained_input(work_id).await?;
         let job = endpoint
@@ -392,11 +399,12 @@ where
             endpoint.request_delivery(work_id, &exporter)?,
             prepared,
             facts,
+            job.authorization().worker,
         )
     };
     let mut verifier = output::StreamVerifier::new(
         prepared.request.clone(),
-        hellas_auth::PublicKey::Secp256k1(ready.channel().provider_key().to_bytes()),
+        hellas_auth::PublicKey::Secp256k1(ready.channel().signer(worker).to_bytes()),
         facts.max_transcript_payload_bytes as usize,
     )
     .map_err(PaidWorkError::from)?;
@@ -416,6 +424,11 @@ where
         let (bytes, terminal) = match frame.outcome {
             Some(work_stream_event::Outcome::Prefix(bytes)) => (bytes, None),
             Some(work_stream_event::Outcome::Terminal(terminal)) => {
+                endpoint
+                    .client()
+                    .await?
+                    .witness_result(work_id, &terminal.result, &terminal.provider_signature)
+                    .await?;
                 (terminal.terminal_transcript.clone(), Some(terminal))
             }
             Some(work_stream_event::Outcome::Refused(refused)) => {
@@ -458,8 +471,10 @@ where
             prepared
                 .verify_output(
                     ready.invocation_policy(),
-                    &hellas_auth::PublicKey::Secp256k1(ready.channel().client_key().to_bytes()),
-                    &hellas_auth::PublicKey::Secp256k1(ready.channel().provider_key().to_bytes()),
+                    &hellas_auth::PublicKey::Secp256k1(
+                        ready.channel().signer(worker.other()).to_bytes(),
+                    ),
+                    &hellas_auth::PublicKey::Secp256k1(ready.channel().signer(worker).to_bytes()),
                     &events,
                 )
                 .map_err(PaidWorkError::from)?;
@@ -515,14 +530,21 @@ mod tests {
             &fixture::descriptor_with(fixture::fetch_policy()),
             fixture::CURSOR,
         );
-        let journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+        let journal =
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
         let node = journal.content_store();
         let service = WorkService::new(
-            ProviderEndpoint::new(ready.clone(), journal, fixture::provider()).unwrap(),
+            PaidEndpoint::new(ready.clone(), journal, fixture::provider()).unwrap(),
         );
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
@@ -531,7 +553,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
@@ -591,7 +612,6 @@ mod tests {
             .endpoint()
             .await
             .unwrap()
-            .close
             .store
             .pause_next_statement_for_test()
             .await;
@@ -654,7 +674,7 @@ mod tests {
         async fn reopen(
             root: &std::path::Path,
             ready: &ReadyChannel,
-            role: Role,
+            role: hellas_kernel::Side,
             bytes: u64,
         ) -> ChannelStore {
             let location = StoreLocation::for_test(root);
@@ -671,7 +691,6 @@ mod tests {
             let store = ChannelStore::open(
                 &location,
                 ready.channel().clone(),
-                fixture::settlement(),
                 role,
                 fixture::origin(),
                 content.clone(),
@@ -712,18 +731,24 @@ mod tests {
         )
         .unwrap();
         let input_len = input.canonical_bytes().unwrap().len() as u64;
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
-        let mut provider = ProviderEndpoint::new(
+        let mut provider = PaidEndpoint::new(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
                 &ready,
-                Role::Provider,
+                hellas_kernel::Side::B,
                 fixture::CURSOR,
             )
             .await,
@@ -734,15 +759,14 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
             .await
             .unwrap();
-        let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+        let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
         fixture::seed_content(
-            &mut provider.close.store,
+            &mut provider.store,
             authorization,
             input.canonical_bytes().unwrap().into(),
         )
@@ -773,7 +797,7 @@ mod tests {
         provider.record_result(work, &transcript).await.unwrap();
         let pool_bytes = input_len + transcript_len - 1;
         assert!(input_len < pool_bytes && transcript_len < pool_bytes);
-        let provider_node = provider.close.store.content_store();
+        let provider_node = provider.store.content_store();
         let client_node = client.store.content_store();
         drop(provider);
         drop(service);
@@ -783,15 +807,26 @@ mod tests {
         drop(provider_node);
         drop(client_node);
 
-        let provider = reopen(provider_root.path(), &ready, Role::Provider, pool_bytes).await;
+        let provider = reopen(
+            provider_root.path(),
+            &ready,
+            hellas_kernel::Side::B,
+            pool_bytes,
+        )
+        .await;
         let node = provider.content_store();
         let service = WorkService::new(
-            ProviderEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
+            PaidEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
         );
-        let client_store = reopen(client_root.path(), &ready, Role::Client, pool_bytes).await;
+        let client_store = reopen(
+            client_root.path(),
+            &ready,
+            hellas_kernel::Side::A,
+            pool_bytes,
+        )
+        .await;
         let client_node = client_store.content_store();
-        let mut client =
-            ClientEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
+        let mut client = PaidEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
         let (transport, server) = crate::test_support::transport::transport_pair();
         let serving = fixture::serve_work(server, service.clone());
         let delivery =
@@ -807,10 +842,15 @@ mod tests {
 
         // Ready recovery validates against the caller's original input while
         // a charged transcript snapshot outlives the endpoint's cache changes.
-        let client_store = reopen(client_root.path(), &ready, Role::Client, pool_bytes).await;
+        let client_store = reopen(
+            client_root.path(),
+            &ready,
+            hellas_kernel::Side::A,
+            pool_bytes,
+        )
+        .await;
         let client_node = client_store.content_store();
-        let mut client =
-            ClientEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
+        let mut client = PaidEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
         client.load_retained_transcript(work, &input).await.unwrap();
         let retained = client.state().job_by_id(work).unwrap().transcript.clone();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
@@ -828,7 +868,7 @@ mod tests {
         client.verified(work, &input).await.unwrap();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
         assert_eq!(
-            ContentRef::for_bytes(&retained),
+            crate::model::work::work_content(ContentRef::for_bytes(&retained)),
             client
                 .state()
                 .job_by_id(work)
@@ -857,21 +897,27 @@ mod tests {
         let mut policy = fixture::work_policy();
         policy.admissions.extend(fixture::fetch_policy().admissions);
         let ready = fixture::ready_of(&fixture::descriptor_with(policy.clone()), fixture::CURSOR);
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
                 &ready,
-                Role::Provider,
+                hellas_kernel::Side::B,
                 fixture::CURSOR,
             )
             .await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
@@ -887,15 +933,14 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
                 .await
                 .unwrap();
-            let authorization = PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap();
+            let authorization = WorkAuthorization::decode_exact(&proposal.authorization).unwrap();
             fixture::seed_content(
-                &mut service.endpoint().await.unwrap().close.store,
+                &mut service.endpoint().await.unwrap().store,
                 authorization,
                 input.canonical_bytes().unwrap().into(),
             )
@@ -912,15 +957,9 @@ mod tests {
             )
             .await
             .unwrap();
-        provider
-            .close
-            .store
-            .load_retained_input(ids[0])
-            .await
-            .unwrap();
+        provider.store.load_retained_input(ids[0]).await.unwrap();
         let facts = provider.job_facts(ids[0]).unwrap();
         provider
-            .close
             .store
             .load_retained_transcript(ids[0], facts.max_spool_bytes, false)
             .await
@@ -980,15 +1019,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await,
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
@@ -1001,15 +1046,14 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
                 .await
                 .unwrap();
             fixture::seed_content(
-                &mut service.endpoint().await.unwrap().close.store,
-                PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+                &mut service.endpoint().await.unwrap().store,
+                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
@@ -1022,21 +1066,11 @@ mod tests {
             jobs.push(work);
         }
         let mut provider = service.endpoint().await.unwrap();
-        provider
-            .close
-            .store
-            .load_retained_content(jobs[0])
-            .await
-            .unwrap();
+        provider.store.load_retained_content(jobs[0]).await.unwrap();
         let job = provider.state().job_by_id(jobs[0]).unwrap();
         let expected = job.result().unwrap().0.transcript_content;
         let snapshot = job.transcript.clone();
-        provider
-            .close
-            .store
-            .load_retained_content(jobs[1])
-            .await
-            .unwrap();
+        provider.store.load_retained_content(jobs[1]).await.unwrap();
         assert!(
             provider
                 .state()
@@ -1045,9 +1079,12 @@ mod tests {
                 .transcript()
                 .is_empty()
         );
-        assert_eq!(ContentRef::for_bytes(&snapshot), expected);
+        assert_eq!(
+            crate::model::work::work_content(ContentRef::for_bytes(&snapshot)),
+            expected
+        );
         let current = provider.state().job_by_id(jobs[1]).unwrap();
-        let pool = provider.close.store.content_store().ram_pool();
+        let pool = provider.store.content_store().ram_pool();
         assert_eq!(
             pool.held(),
             snapshot.len() as u64
@@ -1076,15 +1113,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await,
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
@@ -1097,15 +1140,14 @@ mod tests {
                 .propose(
                     &JobProposal {
                         prepared_input: input.clone(),
-                        deadlines: fixture::deadlines(),
                     },
                     &content,
                 )
                 .await
                 .unwrap();
             fixture::seed_content(
-                &mut service.endpoint().await.unwrap().close.store,
-                PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+                &mut service.endpoint().await.unwrap().store,
+                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
@@ -1114,12 +1156,7 @@ mod tests {
         }
         let mut provider = service.endpoint().await.unwrap();
         provider.begin_run(jobs[0], &ready).await.unwrap();
-        provider
-            .close
-            .store
-            .load_retained_content(jobs[1])
-            .await
-            .unwrap();
+        provider.store.load_retained_content(jobs[1]).await.unwrap();
         assert!(
             provider
                 .state()
@@ -1131,15 +1168,10 @@ mod tests {
         let request = client.request_delivery(jobs[0], &[7; 32]).unwrap();
         drop(provider);
         let mut reserved = service
-            .reserve_stream_durably(&request, &[7; 32])
+            .reserve_stream_durably(&request, &[7; 32], StreamFrame::First)
             .await
             .unwrap();
-        reserved
-            .close
-            .store
-            .load_retained_input(jobs[0])
-            .await
-            .unwrap();
+        reserved.store.load_retained_input(jobs[0]).await.unwrap();
         assert!(reserved.job_facts(jobs[0]).unwrap().max_spool_bytes > 0);
         drop(reserved);
         let endpoint = service.endpoint().await.unwrap();
@@ -1168,32 +1200,36 @@ mod tests {
     #[tokio::test]
     async fn disconnect_during_plaintext_append_cannot_poison_the_provider_journal() {
         use crate::test_support::channel as fixture;
-        use hellas_kernel::PendingSlot;
         let provider_root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::descriptor()
             .check_ready(&fixture::observed_at(
                 fixture::CURSOR,
-                &fixture::bond_object(),
                 &fixture::payment_object(),
-                PendingSlot::Absent,
+                None,
             ))
             .unwrap();
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
                 &ready,
-                Role::Provider,
+                hellas_kernel::Side::B,
                 fixture::CURSOR,
             )
             .await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = ClientEndpoint::new(
+        let mut client = PaidEndpoint::new(
             ready.clone(),
-            fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+            fixture::store_at(
+                client_root.path(),
+                &ready,
+                hellas_kernel::Side::A,
+                fixture::CURSOR,
+            )
+            .await,
             fixture::client(),
         )
         .unwrap();
@@ -1201,7 +1237,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: fixture::bundle(1),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
             )
@@ -1209,8 +1244,8 @@ mod tests {
             .unwrap();
         let service = WorkService::new(provider);
         fixture::seed_content(
-            &mut service.endpoint().await.unwrap().close.store,
-            PaidJobAuthorizationV2::decode(&proposal.authorization).unwrap(),
+            &mut service.endpoint().await.unwrap().store,
+            WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
             fixture::bundle(1).canonical_bytes().unwrap().into(),
         )
         .await;
@@ -1222,12 +1257,11 @@ mod tests {
             .endpoint()
             .await
             .unwrap()
-            .close
             .store
             .pause_next_statement_for_test()
             .await;
         {
-            let reserve = service.reserve_stream_durably(&request, &[7; 32]);
+            let reserve = service.reserve_stream_durably(&request, &[7; 32], StreamFrame::First);
             tokio::pin!(reserve);
             tokio::select! {
                 result = &mut reserve => panic!("append completed before cancellation: {:?}", result.err()),
@@ -1238,13 +1272,12 @@ mod tests {
         tokio::time::timeout(crate::test_support::HANG_GUARD, async {
             let mut endpoint = service.endpoint().await.unwrap();
             endpoint
-                .close
                 .store
                 .commit(
                     ChannelRecord::Anchored {
                         height: fixture::CURSOR + 1,
                         payload: fixture::payload_at(fixture::CURSOR + 1),
-                        certified_at_ms: fixture::now_ms(),
+
                         pending: None,
                     },
                     &Secp256k1Verifier::new(),
@@ -1263,7 +1296,6 @@ mod tests {
             .endpoint()
             .await
             .unwrap()
-            .close
             .store
             .content_store()
             .close()
@@ -1272,7 +1304,7 @@ mod tests {
         let store = fixture::store_at(
             provider_root.path(),
             &ready,
-            Role::Provider,
+            hellas_kernel::Side::B,
             fixture::CURSOR + 1,
         )
         .await;
@@ -1315,12 +1347,12 @@ mod tests {
         let ready = fixture::ready_of(&descriptor, fixture::CURSOR);
         let mut input = fixture::fetch_bundle(1);
         input.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
                 &ready,
-                Role::Provider,
+                hellas_kernel::Side::B,
                 fixture::CURSOR,
             )
             .await,
@@ -1328,9 +1360,15 @@ mod tests {
         )
         .unwrap();
         let mut client = fixture::client_service(
-            ClientEndpoint::new(
+            PaidEndpoint::new(
                 ready.clone(),
-                fixture::store_at(client_root.path(), &ready, Role::Client, fixture::CURSOR).await,
+                fixture::store_at(
+                    client_root.path(),
+                    &ready,
+                    hellas_kernel::Side::A,
+                    fixture::CURSOR,
+                )
+                .await,
                 fixture::client(),
             )
             .unwrap(),
@@ -1341,7 +1379,6 @@ mod tests {
             .propose(
                 &JobProposal {
                     prepared_input: input.clone(),
-                    deadlines: fixture::deadlines(),
                 },
                 &fixture::program_content().await,
                 None,
@@ -1359,7 +1396,10 @@ mod tests {
             .unwrap();
         service.begin_run(work, &ready).await.unwrap();
         let facts = service.endpoint().await.unwrap().job_facts(work).unwrap();
-        service.observe_ready(ready.clone()).await.unwrap();
+        service
+            .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
+            .await
+            .unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                 status: 200,
@@ -1432,7 +1472,10 @@ mod tests {
             "stale observation must expose neither plaintext nor a terminal refusal"
         );
         assert!(
-            service.observe_ready(ready.clone()).await.is_err(),
+            service
+                .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
+                .await
+                .is_err(),
             "rereading the old certified height must not restore freshness"
         );
         assert!(
@@ -1443,36 +1486,19 @@ mod tests {
         );
 
         let height = if matches!(after, AfterPause::Expire) {
-            fixture::deadlines().terminal - 1
+            fixture::deadlines().terminal.get() + 1
         } else {
             fixture::CURSOR + 1
         };
-        use hellas_kernel::PendingSlot;
-        let pending = if matches!(after, AfterPause::Close) {
-            let start = crate::work_close::close_start(
-                ready.channel(),
-                hellas_kernel::Party::Maker,
-                fixture::CURSOR,
-                None,
-                &fixture::client(),
-            )
-            .unwrap();
-            PendingSlot::Present(
-                hellas_kernel::PendingPaymentClose::from_accepted_start(
-                    ready.channel().network(),
-                    height,
-                    fixture::now_ms(),
-                    &start,
-                )
-                .unwrap(),
-            )
-        } else {
-            PendingSlot::Absent
-        };
-        fixture::observe_service(&service, height, pending).await;
+        let pending = matches!(after, AfterPause::Close)
+            .then(|| fixture::contest_at(ready.channel().payment_edge(), height));
+        fixture::observe_service(&service, height, pending.as_ref()).await;
         if matches!(after, AfterPause::Resume) {
             service
-                .observe_ready(fixture::ready_of(&descriptor, height))
+                .observe_ready(
+                    fixture::ready_of(&descriptor, height),
+                    crate::test_support::channel::now_ms(),
+                )
                 .await
                 .unwrap();
         }
@@ -1505,7 +1531,7 @@ mod tests {
             assert!(stream.next().await.is_none());
             assert_eq!(
                 service
-                    .with_state(|state| state.ledger().credited_cumulative())
+                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
                     .await
                     .unwrap(),
                 0
@@ -1577,7 +1603,10 @@ mod tests {
         );
         service
             .with_state(|state| {
-                assert_eq!(state.ledger().credited_cumulative(), fixture::PRICE);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    fixture::PRICE
+                );
                 assert_eq!(state.jobs().count(), 0);
                 assert!(matches!(
                     state.terminal_by_id(work).unwrap().outcome,

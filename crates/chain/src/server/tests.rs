@@ -2,8 +2,8 @@ use super::*;
 use crate::{Mempool, light_client::QueryError};
 use bytes::Bytes;
 use hellas_channel::test_support::HANG_GUARD;
+use hellas_kernel::Encode as _;
 use hellas_kernel::test_support::valid_open_tx;
-use hellas_kernel::{EdgeId, Encode as _, PartyAuth};
 use hellas_rpc::pb::services::light_client::LightClientClientImpl;
 use hellas_wire::DefaultClock;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role as MuxRole};
@@ -71,7 +71,7 @@ impl LightClientApi for MempoolClient {
         if let Some(outcome) = *self.forced_submit_outcome.lock().unwrap() {
             return Ok(outcome);
         }
-        if payment_close_response(&tx).is_some()
+        if tx.response().is_some()
             && let Some(blocker) = &self.response_blocker
         {
             blocker.started.fetch_add(1, Ordering::SeqCst);
@@ -152,20 +152,9 @@ fn transport_pair_with_context(context: TransportContext) -> (MuxTransport, MuxT
 }
 
 fn synthetic_response_request() -> SubmitWorkResponseRequest {
-    use hellas_kernel::{EarnedCertificate, Party, PaymentCloseResponse, Sig, StartId, TermsHash};
-
-    let edge = EdgeId::from_bytes([0x31; EdgeId::LENGTH]);
-    let response = PaymentCloseResponse::new(
-        edge,
-        StartId::from_bytes([0x32; StartId::LENGTH]),
-        Party::Taker,
-        (
-            EarnedCertificate::new(edge, TermsHash::from_bytes([0x33; 32]), 9),
-            PartyAuth::owner(Sig::from_bytes([0x34; Sig::LENGTH])),
-        ),
-        PartyAuth::owner(Sig::from_bytes([0x35; Sig::LENGTH])),
-    );
-    let mut bytes = vec![0; PaymentCloseResponse::MAX_ENCODED_SIZE];
+    let fixture = crate::domain::test_channel::TestChannel::new(0);
+    let response = fixture.response(hellas_kernel::StartId::default(), hellas_kernel::Side::B, 9);
+    let mut bytes = vec![0; response.encoded_size()];
     let written = response.write_to(&mut bytes);
     bytes.truncate(written);
     SubmitWorkResponseRequest { response: bytes }

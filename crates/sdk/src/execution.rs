@@ -412,7 +412,7 @@ pub enum ExecutionResult {
 pub struct PaidReceipt {
     pub price: u64,
     pub channel_id: Digest,
-    pub bond_edge: hellas_kernel::EdgeId,
+    pub setup_id: hellas_channel::model::bundle::SetupId,
     /// Provider payout once the caller settled the channel.
     pub settled: Option<u64>,
 }
@@ -600,7 +600,7 @@ pub async fn open_paid_session(
         session.shutdown().await;
         return Err(ExecutionError::Identity);
     };
-    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge()) {
+    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), session.setup_id()) {
         session.shutdown().await;
         return Err(error.into());
     }
@@ -655,7 +655,7 @@ impl ExecutionAttempt {
         }
         self.newly_bound = false;
         let descriptor = session.descriptor();
-        purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge())?;
+        purchase.ensure_channel(descriptor.channel().id(), session.setup_id())?;
         Ok(purchase)
     }
 
@@ -850,7 +850,7 @@ pub(crate) async fn run_paid(
     }
     // The proposal nonce is journaled before its signature is released.
     let floor = session
-        .with_state(|state| state.proposal_nonce_high_water())
+        .with_state(|state| state.proposal_nonce_high_water(state.side()))
         .await
         .map_err(pre)?;
     let result = before_proposal(
@@ -874,7 +874,7 @@ pub(crate) async fn run_paid(
                 )
             );
             let after = session
-                .with_state(|state| state.proposal_nonce_high_water())
+                .with_state(|state| state.proposal_nonce_high_water(state.side()))
                 .await
                 .ok();
             return Err(
@@ -915,7 +915,7 @@ pub(crate) async fn run_paid(
                 true,
                 completed.paid.map(|paid| PaidDelivery {
                     channel_id: paid.channel_id,
-                    bond_edge: paid.bond_edge.to_bytes(),
+                    setup_id: paid.setup_id.to_bytes(),
                     provider_key: completed.provider_key,
                 }),
             )
@@ -933,7 +933,7 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
         paid: Some(PaidReceipt {
             price: result.job_price,
             channel_id: result.channel_id,
-            bond_edge: result.bond_edge,
+            setup_id: result.setup_id,
             settled: None,
         }),
         live: Some(ExecutionResult::Paid(Box::new(result))),
@@ -1029,7 +1029,8 @@ pub(crate) async fn run_grant(
         .await?
         .map_err(committed)?;
     drop(held);
-    let finished = result.result.outcome == hellas_channel::model::work::ResultOutcome::Finished;
+    let finished =
+        result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
     let completed = grant_completed(result)?;
     if let Some(attempt) = attempt {
         attempt
@@ -1088,7 +1089,7 @@ pub struct RetainedExecutionResult {
 #[derive(Clone, Serialize, Deserialize)]
 struct PaidDelivery {
     channel_id: Digest,
-    bond_edge: [u8; 32],
+    setup_id: [u8; 32],
     provider_key: hellas_auth::PublicKey,
 }
 
@@ -1231,8 +1232,8 @@ impl ExecutionAttempt {
         let AttemptRecord::Paid(purchase) = &self.record else {
             return Err(ExecutionError::Identity);
         };
-        let bond_edge = hellas_kernel::EdgeId::from_bytes(paid.bond_edge);
-        if purchase.bound_channel() != Some((paid.channel_id, bond_edge)) {
+        let setup_id = hellas_channel::model::bundle::SetupId::from_bytes(paid.setup_id);
+        if purchase.bound_channel() != Some((paid.channel_id, setup_id)) {
             return Err(ExecutionError::Identity);
         }
         Ok(Some(Completed {
@@ -1243,7 +1244,7 @@ impl ExecutionAttempt {
             paid: Some(PaidReceipt {
                 price,
                 channel_id: paid.channel_id,
-                bond_edge,
+                setup_id,
                 settled: None,
             }),
             live: None,
@@ -1453,7 +1454,7 @@ impl<'a> ExecutionSession<'a> {
                         }
                         if let Some(outcome) = terminal {
                             facts.terminal = if outcome
-                                == hellas_channel::model::work::ResultOutcome::Finished
+                                == hellas_channel::model::work::WorkResultOutcome::Finished
                             {
                                 Terminal::Verified
                             } else {
@@ -1553,7 +1554,7 @@ impl ExecutionAttempt {
             }
             if let Some(result) = observed.result {
                 facts.terminal = if result.result.outcome
-                    == hellas_channel::model::work::ResultOutcome::Finished
+                    == hellas_channel::model::work::WorkResultOutcome::Finished
                 {
                     Terminal::Verified
                 } else {

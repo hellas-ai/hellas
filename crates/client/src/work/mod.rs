@@ -1,7 +1,7 @@
 //! Collect and authenticate the selected provider's signed invocation result.
 pub mod payment;
 use hellas_channel::model::setup::ReadyChannel;
-use hellas_channel::model::work::PaidJobResultV1;
+use hellas_channel::model::work::WorkResult;
 use hellas_channel::work::{ClientChannel, DeliverError, fetch_result_stream};
 use hellas_wire::StreamTransport;
 
@@ -14,7 +14,7 @@ use hellas_wire::StreamTransport;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectedResult {
     /// The provider's signed result.
-    pub result: PaidJobResultV1,
+    pub result: Box<WorkResult>,
     /// The signed events it summarises, as delivered.
     pub transcript: Vec<u8>,
 }
@@ -84,11 +84,16 @@ where
     let (deadline, height) = {
         let client = endpoint.client().await.map_err(DeliverError::from)?;
         let state = client.state();
-        let deadline = state
+        let authorization = state
             .job_by_id(work_id)
             .ok_or(DeliverError::NoSuchJob)?
-            .authorization()
-            .payment_deadline;
+            .authorization();
+        let deadline = state
+            .channel()
+            .deadlines(authorization)
+            .map_err(DeliverError::from)?
+            .payment
+            .get();
         (deadline, state.cursor().0)
     };
     if height > deadline {
@@ -96,7 +101,7 @@ where
     }
 
     Ok(CollectResultOutcome::Collected(CollectedResult {
-        result: delivery.result,
+        result: Box::new(delivery.result),
         transcript: delivery.transcript.to_vec(),
     }))
 }

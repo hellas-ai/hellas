@@ -7,7 +7,7 @@ mod ownership;
 const fn id() -> JournalId {
     JournalId {
         kind: JournalKind::Setup,
-        role: Role::Client,
+        side: hellas_kernel::Side::A,
         key: [0x5a; 32],
     }
 }
@@ -313,7 +313,7 @@ async fn failed_header_validation_releases_the_writer_before_returning() {
     original.append(b"authoritative").await.unwrap();
     original.close().await;
     let wrong = JournalId {
-        role: Role::Provider,
+        side: hellas_kernel::Side::B,
         ..id()
     };
     assert!(matches!(

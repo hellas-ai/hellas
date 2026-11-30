@@ -59,12 +59,12 @@ pub const MAX_EDGE_INPUTS: usize = MAX_PARTY_INPUTS * 2;
 
 /// Maximum coins that can be produced by one v1 edge close.
 ///
-/// Four outputs leaves room for maker, taker, and small protocol-defined
+/// Four outputs leave room for both sides and their two
 /// splits without making every close pay for an unbounded payout
 /// fanout. Raising this is also a chain-version change.
 pub const MAX_EDGE_OUTPUTS: usize = 4;
 
-// ── Block time ────────────────────────────────────────────────────────
+// ── Work-channel bounds ───────────────────────────────────────────────
 
 /// The skew bound: furthest a certified block's timestamp may lead real
 /// time.
@@ -74,42 +74,8 @@ pub const MAX_EDGE_OUTPUTS: usize = 4;
 /// every honest validator reaches the same verdict whatever its clock.
 pub const MAX_BLOCK_TIME_LEAD_MS: u64 = 5_000;
 
-// ── Work-channel bounds ───────────────────────────────────────────────
-
-/// The close response window, in certified block time.
-///
-/// A start accepted in a block stamped `t` opens a contest whose answer
-/// must land in a block stamped before `t + RESPONSE_WINDOW_MS`, and
-/// whose adjudicated close is admissible from that time on. Time, not
-/// blocks: a remote watcher polls on a clock, and a block count says
-/// nothing about how long a block takes.
-///
-/// The omission theorem pays the provider its greatest admitted
-/// certificate only if it can notice the start and get its answer
-/// included inside this window. A watcher spends at most a poll interval
-/// plus a certified-age bound noticing (both derived from this const by
-/// the channel crate), a certified block's timestamp leads real time by
-/// at most [`MAX_BLOCK_TIME_LEAD_MS`] — validators wait out a later
-/// stamp — and at least half the window is left for submission and
-/// inclusion through leader timeouts.
-/// Two minutes also lets the chain halt for about a minute without
-/// costing an honest responder its answer: a halt consumes the window,
-/// because the first block after it carries the time it was made.
-pub const RESPONSE_WINDOW_MS: u64 = 120_000;
-
-/// Largest inclusion window a signed work-payment close start may claim.
-///
-/// A start authorization is replayable for exactly this many blocks, so
-/// it bounds how stale a signed close attempt may be when it lands.
+/// Maximum distance between the first and last valid heights of a signed close intent.
 pub const MAX_START_VALIDITY_BLOCKS: u64 = 64;
-
-/// Largest inclusion window a signed cooperative freeze may claim.
-///
-/// Same role as [`MAX_START_VALIDITY_BLOCKS`] for the other terminal
-/// authorization: signing a freeze is terminal for an honest endpoint, so
-/// the signed height interval bounds how long that commitment stays
-/// spendable.
-pub const MAX_FREEZE_AUTH_BLOCKS: u64 = 64;
 
 // ── Registry bounds ───────────────────────────────────────────────────
 
@@ -127,23 +93,8 @@ pub const REGISTRY_CHUNK_DATA_CAPACITY: usize = 120;
 /// representable limit rather than a policy choice.
 pub const MAX_REGISTRY_CHUNKS: usize = u8::MAX as usize;
 
-/// Registry chunk slots one applied operation may write.
-///
-/// This one *is* a policy choice: it is the width of the
-/// [`crate::RegistryDiff`] every apply returns, so it bounds the host's
-/// per-operation replay work and the memory an operation's result costs.
-/// A transition that needs a third slot is a chain-version change, not a
-/// wider array — the point of a fixed bound is that no operation can
-/// make the host do unpriced work.
-///
-/// Two is what the widest transition in this kernel actually writes: a
-/// payment open creates both chunks of a [`crate::BondLease`], and a
-/// leased bond's timeout deletes both. `lease.rs` asserts that
-/// correspondence at compile time, so the bound cannot quietly become
-/// smaller than the record it is bounding. A bound above the widest
-/// reachable write is not headroom, it is an array every applied
-/// operation carries and no transition can fill.
-pub const MAX_REGISTRY_MUTATIONS: usize = 2;
+/// A paid-channel transition writes at most one registry slot per operation.
+pub const MAX_REGISTRY_MUTATIONS: usize = 1;
 
 // ── Domain separators (Xet binding prefixes) ─────────────────────────
 //
@@ -159,13 +110,12 @@ pub(crate) const COIN_GENESIS: &[u8] = b"hellas.edge.genesis.v1";
 /// owner key.
 pub(crate) const COIN_PAYOUT: &[u8] = b"hellas.edge.coin.v1";
 
-/// Prefix for edge id derivation. Inputs: terms hash, maker funding ids,
-/// taker funding ids.
+/// Prefix for edge id derivation. Inputs: terms hash and each side's funding IDs in A/B order.
 pub(crate) const EDGE_OPEN: &[u8] = b"hellas.edge.edge.v1";
 
 /// Prefix for open payload hash. Inputs: edge id (which already binds
 /// funding ids and terms hash via [`Self::EDGE_OPEN`] domain separation).
-/// Maker and taker both sign this hash to authorize one open.
+/// Both sides sign the open payload, binding their slots on paid channels.
 pub(crate) const OPEN: &[u8] = b"hellas.edge.open.v1";
 
 /// Prefix for close payload hash. Inputs: edge id, close kind tag,
@@ -176,62 +126,6 @@ pub(crate) const CLOSE: &[u8] = b"hellas.edge.close.v1";
 /// parties (each `{ owner, signer, payout_delegate }`), timeout height,
 /// timeout payouts.
 pub(crate) const TERMS_BASIC: &[u8] = b"hellas.terms.basic.v2";
-
-/// Prefix for the work-payment terms commitment. Inputs: the complete
-/// canonical tag-2 terms body.
-pub(crate) const TERMS_WORK_PAYMENT: &[u8] = b"hellas.terms.work-payment.v4";
-
-/// Prefix for the work-stake-bond terms commitment. Inputs: the
-/// complete canonical tag-4 terms bytes, envelope and variant included,
-/// so an embedded bond witness and a standalone bond commit to the same
-/// hash.
-pub(crate) const TERMS_WORK_STAKE_BOND: &[u8] = b"hellas.terms.work-stake-bond.v4";
-
-/// Prefix for the earned-certificate digest the client signs. Inputs:
-/// network id, payment edge, payment terms hash, and the complete
-/// canonical certificate body.
-pub(crate) const WORK_EARNED_CERTIFICATE: &[u8] = b"hellas.work.earned-cumulative.v2";
-
-/// Prefix for the constant that stands in for an absent certificate in a
-/// close start. Inputs: payment edge, payment terms hash.
-///
-/// A distinct constant rather than a zero-valued certificate: zero is the
-/// implicit certificate, and encoding it as a body would give the same
-/// state two spellings.
-pub(crate) const WORK_NO_EARNED_CERTIFICATE: &[u8] = b"hellas.work.no-earned-certificate.v2";
-
-/// Prefix for the 32-byte canonical settlement state. Inputs: network id,
-/// payment edge, payment terms hash, cumulative amount.
-pub(crate) const WORK_SETTLEMENT_STATE: &[u8] = b"hellas.work.settlement-state.v2";
-
-/// Prefix for the close-start digest the opener signs. Inputs: network
-/// id, payment edge, payment terms hash, opener role, validity bounds,
-/// and the earned digest or its absent constant.
-pub(crate) const WORK_START_PAYMENT_CLOSE: &[u8] = b"hellas.work.start-payment-close.v2";
-
-/// Prefix for the accepted start's identifier. Inputs: start digest,
-/// inclusion height.
-///
-/// The inclusion height is in the preimage so a start signature that is
-/// replayable across its validity window still names exactly one accepted
-/// contest.
-pub(crate) const WORK_START_PAYMENT_CLOSE_ID: &[u8] = b"hellas.work.start-payment-close-id.v2";
-
-/// Prefix for the close-response digest the provider signs. Inputs:
-/// network id, payment edge, payment terms hash, start id, responder
-/// role, earned digest.
-pub(crate) const WORK_RESPOND_PAYMENT_CLOSE: &[u8] = b"hellas.work.respond-payment-close.v2";
-
-/// Prefix for the adjudicated-close contest commitment. Inputs: network
-/// id, payment edge, payment terms hash, and the complete pending record
-/// the contest ended in.
-pub(crate) const WORK_ADJUDICATED_PAYMENT_CLOSE: &[u8] =
-    b"hellas.work.adjudicated-payment-close.v4";
-
-/// Prefix for the cooperative freeze digest both parties sign. Inputs:
-/// network id, payment edge, payment terms hash, settlement commitment,
-/// validity bounds.
-pub(crate) const WORK_FREEZE_CLOSE: &[u8] = b"hellas.work.freeze-close.v2";
 
 /// Prefix for the payload hash an owner signs to reshape its coins.
 /// Inputs: network id, then the canonical reshape body — its input ids
@@ -262,7 +156,8 @@ pub(crate) const REGISTRY_CHUNK_ID: &[u8] = b"hellas.registry.chunk-id.v2";
 #[cfg(any(test, feature = "placeholders"))]
 pub(crate) const SIG_PLACEHOLDER: &[u8] = b"hellas.sig.placeholder.v1";
 
-/// Longest prepaid edge lifetime at open.
+/// Maximum prepaid channel lifetime in finalized blocks.
 pub const MAX_EDGE_LIFETIME_BLOCKS: u64 = 1_000_000;
-/// Domain for paid bilateral terms.
+
+/// Domain for the canonical symmetric channel terms commitment.
 pub(crate) const CHANNEL_TERMS_DOMAIN: &[u8] = b"hellas.terms.channel.v1";

@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_support::enrollment;
 use futures::StreamExt as _;
+use hellas_channel::work_store::Role;
+use hellas_kernel::{BlockHeight, Side};
 use hellas_private::StoreLocation;
 pub(crate) mod concurrency;
 mod offer;
@@ -9,6 +11,96 @@ use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_rpc::pb::execute::{OpenRequest, OpenResponse, open_response};
 use hellas_rpc::{Assurance, ProviderEnrollmentBundle};
 use hellas_wire::{MethodMarker, StreamTransport, WireStatus};
+
+#[tokio::test]
+async fn immediate_filing_offers_retained_proof_and_keeps_it_on_submission_error() {
+    use hellas_channel::model::work::{result_digest, signing_hash, work_id};
+    use hellas_channel::test_support::channel as fixture;
+    use hellas_channel::work_close::{BlockSourceError, TxSink};
+    use hellas_channel::work_store::ChannelRecord;
+    use hellas_kernel::{SignedWorkResult, Tx, WorkViolation, WorkViolationKind};
+
+    let root = tempfile::tempdir().unwrap();
+    let ready = fixture::ready();
+    let channel = ready.channel();
+    let authorization = fixture::authorization();
+    let checked = fixture::checked_job().await;
+    let mut result = checked
+        .client
+        .state()
+        .job_by_id(checked.id)
+        .unwrap()
+        .result()
+        .unwrap()
+        .0;
+    result.transcript_content.bytes = authorization.max_transcript_bytes + 1;
+    let id = work_id(channel, &authorization);
+    let evidence = WorkViolation {
+        authorization,
+        signatures: [
+            fixture::client().sign(channel.job_consent(id, Side::A)),
+            fixture::provider().sign(channel.job_consent(id, Side::B)),
+        ],
+        first: SignedWorkResult {
+            result,
+            signature: fixture::provider().sign(signing_hash(result_digest(channel, &result))),
+        },
+        kind: WorkViolationKind::TermsViolation,
+    };
+
+    let mut store =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::A, fixture::CURSOR).await;
+    fixture::accept(&mut [&mut store]).await;
+    store
+        .commit(
+            ChannelRecord::ResultWitnessed {
+                signed: evidence.first,
+            },
+            &Secp256k1Verifier::new(),
+        )
+        .await
+        .unwrap();
+    let client =
+        ClientService::new(PaidEndpoint::new(ready.clone(), store, fixture::client()).unwrap());
+
+    #[derive(Default)]
+    struct FullMempool(std::sync::Mutex<Option<Tx>>);
+    impl TxSink for FullMempool {
+        async fn submit(
+            &self,
+            tx: Tx,
+        ) -> std::result::Result<hellas_rpc::SubmitTxOutcome, BlockSourceError> {
+            *self.0.lock().unwrap() = Some(tx);
+            Ok(hellas_rpc::SubmitTxOutcome::Full)
+        }
+    }
+    let sink = FullMempool::default();
+    let payment = fixture::payment_object();
+    let observed = fixture::observed_at(fixture::CURSOR + 1, &payment, None);
+    let error = submit_retained_violation(&client, &observed, &sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PaidClientError::CatchUp(_)));
+    assert!(error.to_string().contains("mempool full"));
+    assert_eq!(
+        sink.0.into_inner().unwrap(),
+        Some(Tx::move_action(hellas_kernel::Move {
+            edge: channel.payment_edge(),
+            terms: hellas_kernel::Terms::channel(*channel.payment_terms()),
+            action: hellas_kernel::ChannelAction::Violate {
+                against: Side::B,
+                evidence
+            },
+        }))
+    );
+    assert_eq!(
+        client
+            .with_state(|state| state.violation(Side::B).copied())
+            .await
+            .unwrap(),
+        Some(evidence)
+    );
+}
 
 #[tokio::test]
 async fn paid_image_burst_is_verified_and_delivered() {
@@ -189,10 +281,8 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
 }
 
 #[tokio::test]
-async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_journal() {
-    let (mut policy, _, _) = fetch_request(Assurance::ProducerSigned);
-    policy.expected_payment_values =
-        hellas_kernel::EdgeValues::new(1000, 0, hellas_kernel::Fees::ZERO);
+async fn a_quote_checks_collateral_price_and_lock_duration_before_funding() {
+    let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
     let fixture = crate::test_support::PaidFixture::on_network(policy.network);
     let config = fixture.config.clone();
     let provider = crate::test_support::address(SecretKey::generate().public());
@@ -204,40 +294,84 @@ async fn insufficient_quoted_collateral_is_rejected_before_a_bond_request_or_jou
         provider_addrs: vec![],
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
-        expected_price: policy.payment_policy.fixed_price,
-        acceptance_blocks: 300,
-        terminal_blocks: 3000,
-        payment_blocks: 600,
+        expected_price: policy.fixed_price,
+        max_lock: Default::default(),
         timeout: Some(Duration::from_secs(30)),
     };
-    assert!(matches!(
-        super::offer::check_policy(&args, &policy, 51),
-        Err(PaidClientError::WorkSetup(
-            hellas_channel::model::setup::WorkSetupError::Undercollateralised {
-                bond: 51,
-                capacity: 949
-            }
-        ))
-    ));
-    // The requested price is a ceiling: a cheaper quote passes this check,
-    // a dearer one is refused before anything is signed.
-    let price = policy.payment_policy.fixed_price;
-    let higher = PaidWorkOptions {
-        expected_price: price + 1,
+    let mut terms = policy.payment_terms(
+        fixture.proposal.parties(),
+        BlockHeight::new(500),
+        fixture.proposal.terms().side,
+        Side::A,
+    );
+    terms.side[0].penalty.miss = 0;
+    let deadlines = super::offer::check_policy(&args, &policy, &terms).unwrap();
+    let exact = LockLimit {
+        payment_blocks: deadlines.payment.get(),
+        close_window: terms.timing.response.max(terms.timing.evidence),
+        ..Default::default()
+    };
+    let at = PaidWorkOptions {
+        max_lock: exact,
+        ..args.clone()
+    };
+    assert_eq!(
+        super::offer::check_policy(&at, &policy, &terms).unwrap(),
+        deadlines
+    );
+    for bound in [
+        LockLimit {
+            payment_blocks: exact.payment_blocks - 1,
+            ..exact
+        },
+        LockLimit {
+            close_window: exact.close_window - 1,
+            ..exact
+        },
+        LockLimit {
+            min_filing_blocks: terms.timing.filing + 1,
+            ..exact
+        },
+    ] {
+        assert!(
+            super::offer::check_policy(
+                &PaidWorkOptions {
+                    max_lock: bound,
+                    ..args.clone()
+                },
+                &policy,
+                &terms
+            )
+            .is_err()
+        );
+    }
+    let cheaper = PaidWorkOptions {
+        expected_price: policy.fixed_price - 1,
         ..args.clone()
     };
     assert!(matches!(
-        super::offer::check_policy(&higher, &policy, 51),
-        Err(PaidClientError::WorkSetup(_))
+        super::offer::check_policy(&cheaper, &policy, &terms),
+        Err(PaidClientError::PriceAbove { .. })
     ));
-    let lower = PaidWorkOptions {
-        expected_price: price - 1,
-        ..args
-    };
-    assert!(matches!(
-        super::offer::check_policy(&lower, &policy, 51),
-        Err(PaidClientError::PriceAbove { quoted, maximum }) if quoted == price && maximum == price - 1
-    ));
+    terms.side[0].penalty.miss = 1;
+    assert!(super::offer::check_policy(&at, &policy, &terms).is_err());
+    terms.side[0].penalty.miss = 0;
+    terms.side[1].deposit = 1;
+    assert!(super::offer::check_policy(&at, &policy, &terms).is_err());
+    assert!(
+        super::offer::check_policy(
+            &PaidWorkOptions {
+                max_lock: LockLimit {
+                    allow_uncovered_deposit: true,
+                    ..exact
+                },
+                ..at
+            },
+            &policy,
+            &terms
+        )
+        .is_ok()
+    );
     assert!(!journal_root.exists());
 }
 
@@ -438,7 +572,7 @@ fn fetch_events(
 }
 
 fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvocation, PublicKey) {
-    use hellas_channel::model::work::PaidChannelPolicyV1;
+    use hellas_channel::model::work::PaidChannelPolicy;
     let invocation_policy = crate::test_support::work_policy();
     let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
         &fetch_events(assurance, hellas_rpc::Retention::Ephemeral),
@@ -451,19 +585,12 @@ fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvoca
     )
     .unwrap();
     let policy = ProviderChannelPolicy {
-        payment_policy: payment_policy(),
+        timing: hellas_channel::test_support::channel::TEST_TIMING,
+        fixed_price: fixed_price(),
         network: hellas_kernel::NetworkId::new("paid-client-test").unwrap(),
         policy_salt: [8; 32],
-        channel_policy: PaidChannelPolicyV1 {
-            compute_credit_limit: 40,
-            delivery_credit_limit: 40,
-        },
+        channel_policy: PaidChannelPolicy::one_way(40, 40),
         invocation_policy,
-        expected_payment_values: hellas_kernel::EdgeValues::new(
-            1000,
-            200,
-            hellas_kernel::Fees::ZERO,
-        ),
     };
     let caller = ProducerSigningKey::from_secret_bytes([7; 32])
         .unwrap()
@@ -508,13 +635,8 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
     );
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 10,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn fixed_price() -> u64 {
+    10
 }
 
 use hellas_channel::test_support::test_responses_contract;
@@ -523,8 +645,8 @@ use hellas_channel::test_support::test_responses_contract;
 async fn client_checks_live_owner_and_own_payout_before_countersigning() {
     use crate::test_support::{PaidFixture, signer};
     use hellas_auth::test_support::actors::{FRIEND, ROOT};
-    use hellas_channel::model::bundle::WorkChannelSetupBundleV2;
-    use hellas_kernel::{Auth, Key, Parties, PartyAuth, PartyKeys, Terms, Tx};
+    use hellas_channel::model::bundle::ChannelSetup;
+    use hellas_kernel::{Key, Parties, PartyKeys};
 
     let root = tempfile::tempdir().unwrap();
     let peer = SecretKey::from_bytes(&[71; 32]).public();
@@ -553,34 +675,27 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             None,
         ),
     ] {
-        let mut bond_terms = fixture.proposal.bond_terms().clone();
-        bond_terms.parties = Parties::new(
-            PartyKeys::sole(provider.party_key()),
+        let mut terms = *fixture.proposal.terms();
+        terms.parties = Parties::new(
             PartyKeys::new(
                 Key::from_bytes(*owner.as_bytes()),
                 client.party_key(),
-                delegate,
+                hellas_kernel::CoinDelegation::plain(delegate),
             ),
+            PartyKeys::sole(provider.party_key()),
         );
-        let funding = fixture.proposal.bond_funding().clone();
-        let hash = Tx::open_hash(
+        let proposal = ChannelSetup::offer(
             fixture.config.network(),
-            &funding,
-            &Terms::work_stake_bond(bond_terms.clone()),
-        );
-        let proposal = WorkChannelSetupBundleV2::propose_bond(
-            fixture.config.network(),
-            funding.clone(),
-            bond_terms,
-            PartyAuth::owner(Auth::native(provider.sign(hash))),
+            fixture.proposal.funding().clone(),
+            terms,
         )
         .unwrap();
         let location = StoreLocation::for_test(&root.path().join(name));
         let store = SetupStore::open(
             &location,
             fixture.config.network(),
-            proposal.bond_edge(),
-            Role::Client,
+            proposal.setup_id(),
+            hellas_kernel::Side::A,
             &Secp256k1Verifier::new(),
         )
         .await
@@ -592,22 +707,8 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             PaymentAdmission::Proposes(Box::new(policy.clone())),
         );
         setup.import(&proposal.encode()).await.unwrap();
-        let terms = payment_terms(&fixture.config, &policy, &proposal, 601);
-        let payment_funding = Funding::new(
-            hellas_kernel::List::take(
-                [hellas_kernel::CoinId::from_bytes([91; 32]); hellas_kernel::MAX_PARTY_INPUTS],
-                1,
-            ),
-            hellas_kernel::List::empty(hellas_kernel::CoinId::from_bytes([0; 32])),
-        );
-        let result = propose_client_payment(
-            &mut setup,
-            authority.owner().await.unwrap(),
-            &client,
-            payment_funding,
-            terms,
-        )
-        .await;
+        let result =
+            propose_client_payment(&mut setup, authority.owner().await.unwrap(), &client).await;
         if let Some(reason) = refusal {
             assert!(
                 matches!(result, Err(PaidClientError::InputMismatch(actual)) if actual == reason)
@@ -624,14 +725,10 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
 #[tokio::test]
 async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
     use hellas_gateway::{WorkExecutionBackend, WorkFetchRequest, WorkGatewayError};
-    use hellas_rpc::pb::work::{
-        PaymentEdgeValues, Quote, RequestOfferResponse, request_offer_response,
-    };
+    use hellas_rpc::pb::work::{Quote, RequestOfferResponse, request_offer_response};
     use hellas_rpc::services::work_setup::{Open, RequestOffer, WorkSetup};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let (mut policy, _, _) = fetch_request(Assurance::ProducerSigned);
-    let fees = hellas_chain::domain::KERNEL_FEES;
-    policy.expected_payment_values = hellas_kernel::EdgeValues::new(1000, 0, fees);
+    let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
     let fixture = crate::test_support::PaidFixture::on_network(policy.network);
     let server = Endpoint::builder(presets::Minimal)
         .alpns(vec![WorkSetup::ALPN.as_bytes().to_vec()])
@@ -673,15 +770,47 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
                                         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
                                     )
                                     .unwrap(),
-                                required: Some(PaymentEdgeValues {
-                                    value: 1000,
-                                    reserve: 0,
-                                    base_fee: fees.base(),
-                                    slot_fee: fees.slot(),
-                                    proof_fee: fees.proof(),
-                                    lifetime_fee: fees.lifetime(),
-                                }),
-                                omission_bond: 601,
+                                observed_height: 1,
+                                input_count: 1,
+                                channel_terms: {
+                                    let principal = hellas_kernel::Key::from_bytes(
+                                        request.client_principal.as_slice().try_into().unwrap(),
+                                    );
+                                    let signer = hellas_kernel::Key::from_bytes(
+                                        request.client_key.as_slice().try_into().unwrap(),
+                                    );
+                                    let mut sides =
+                                        hellas_channel::test_support::channel::payment_terms().side;
+                                    sides[0].penalty.miss = 0;
+                                    let parties = hellas_kernel::Parties::new(
+                                        hellas_kernel::PartyKeys::new(
+                                            principal,
+                                            signer,
+                                            hellas_channel::model::setup::funding_delegation(
+                                                1000,
+                                                sides[0],
+                                                signer,
+                                                hellas_kernel::BlockHeight::new(
+                                                    500 + policy
+                                                        .timing
+                                                        .response
+                                                        .max(policy.timing.evidence),
+                                                ),
+                                            ),
+                                        ),
+                                        hellas_kernel::PartyKeys::sole(
+                                            crate::test_support::signer(2).party_key(),
+                                        ),
+                                    );
+                                    hellas_channel::model::work::encode_kernel(
+                                        &policy.payment_terms(
+                                            parties,
+                                            hellas_kernel::BlockHeight::new(500),
+                                            sides,
+                                            Side::A,
+                                        ),
+                                    )
+                                },
                                 funding_value: 1000,
                             })),
                         })
@@ -701,10 +830,8 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         provider_addrs: server.bound_sockets().to_vec(),
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
-        expected_price: policy.payment_policy.fixed_price,
-        acceptance_blocks: 300,
-        terminal_blocks: 3000,
-        payment_blocks: 600,
+        expected_price: policy.fixed_price,
+        max_lock: Default::default(),
         timeout: None,
     };
     let settlement = crate::test_support::signer(1);

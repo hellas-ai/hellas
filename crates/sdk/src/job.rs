@@ -417,10 +417,10 @@ impl Job {
         &self,
         policy: &hellas_channel::model::setup::ProviderChannelPolicy,
     ) -> Result<()> {
-        if self.price != policy.payment_policy.fixed_price {
+        if self.price != policy.fixed_price {
             return Err(invalid(format!(
                 "provider charges {} per job; this job says {}. Nothing was signed or paid.",
-                policy.payment_policy.fixed_price, self.price
+                policy.fixed_price, self.price
             )));
         }
         self.input.admits(&policy.invocation_policy, true)

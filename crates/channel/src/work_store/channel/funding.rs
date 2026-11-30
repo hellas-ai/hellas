@@ -1,7 +1,8 @@
 //! Funding types bind a job's authorization, clock and terminal obligations.
 
 use super::{PaymentState, TerminalOutcome};
-use crate::model::work::{CreditLedger, PaidJobAuthorizationV2, PaidJobResultV1};
+use crate::model::work::WorkResult;
+use crate::model::work::{CreditLedger, WorkAuthorization};
 use hellas_kernel::Sig;
 use std::fmt::{self, Debug};
 
@@ -53,24 +54,20 @@ impl Clock for FinalizedHeight {
 pub trait JobAuthorization: sealed::Authorization + Clone + Debug + Eq {
     /// Deadline unit fixed by the funding model.
     type Clock: Clock;
+    type Payer: Copy + Debug + Ord;
+    fn payer(&self) -> Self::Payer;
     /// Monotone proposal sequence within its channel.
     fn proposal_nonce(&self) -> u64;
-    /// Last instant at which a provider may accept new work.
-    fn acceptance_deadline(&self) -> Self::Clock;
-    /// Last instant at which a terminal result is owed.
-    fn terminal_deadline(&self) -> Self::Clock;
 }
-impl sealed::Authorization for PaidJobAuthorizationV2 {}
-impl JobAuthorization for PaidJobAuthorizationV2 {
+impl sealed::Authorization for WorkAuthorization {}
+impl JobAuthorization for WorkAuthorization {
     type Clock = FinalizedHeight;
+    type Payer = hellas_kernel::Side;
+    fn payer(&self) -> Self::Payer {
+        self.worker.other()
+    }
     fn proposal_nonce(&self) -> u64 {
         self.proposal_nonce
-    }
-    fn acceptance_deadline(&self) -> FinalizedHeight {
-        FinalizedHeight(self.acceptance_deadline)
-    }
-    fn terminal_deadline(&self) -> FinalizedHeight {
-        FinalizedHeight(self.terminal_deadline)
     }
 }
 
@@ -92,6 +89,7 @@ pub trait Funding: sealed::Funding + Copy + Debug + Eq {
     type Authorization: JobAuthorization<Clock = Self::Clock>;
     /// Deadline unit associated with the authorization.
     type Clock: Clock;
+    type Endpoint: Copy + Debug + Eq;
     /// Funding-specific channel identity, observation and close state.
     type State: Clone + Debug + Eq;
     /// Funding-specific credit or reservation ledger.
@@ -109,11 +107,12 @@ pub trait Funding: sealed::Funding + Copy + Debug + Eq {
 pub enum PaymentFunding {}
 impl sealed::Funding for PaymentFunding {}
 impl Funding for PaymentFunding {
-    type Authorization = PaidJobAuthorizationV2;
+    type Authorization = WorkAuthorization;
     type Clock = FinalizedHeight;
+    type Endpoint = hellas_kernel::Side;
     type State = PaymentState;
-    type Ledger = CreditLedger;
-    type Result = PaidJobResultV1;
+    type Ledger = [CreditLedger; 2];
+    type Result = hellas_kernel::WorkResult;
     type Signature = Sig;
     type Terminal = TerminalOutcome;
 }
@@ -128,14 +127,10 @@ impl Clock for hellas_auth::authority::UnixMillis {
 impl sealed::Authorization for crate::model::grant::GrantJobAuthorizationV1 {}
 impl JobAuthorization for crate::model::grant::GrantJobAuthorizationV1 {
     type Clock = hellas_auth::authority::UnixMillis;
+    type Payer = ();
+    fn payer(&self) {}
     fn proposal_nonce(&self) -> u64 {
         self.proposal_nonce
-    }
-    fn acceptance_deadline(&self) -> Self::Clock {
-        self.acceptance_deadline_ms
-    }
-    fn terminal_deadline(&self) -> Self::Clock {
-        self.terminal_deadline_ms
     }
 }
 /// Uninhabited marker: grant channels have no financial state or certificates.
@@ -145,10 +140,11 @@ impl sealed::Funding for GrantFunding {}
 impl Funding for GrantFunding {
     type Authorization = crate::model::grant::GrantJobAuthorizationV1;
     type Clock = hellas_auth::authority::UnixMillis;
+    type Endpoint = crate::work_store::Role;
     type State = crate::work_store::grant::GrantChannelState;
     // Shared ancestor accounting is owned once by the provider journal.
     type Ledger = ();
-    type Result = PaidJobResultV1;
+    type Result = WorkResult;
     type Signature = hellas_auth::Signature;
     type Terminal = crate::work_store::grant::GrantTerminal;
 }

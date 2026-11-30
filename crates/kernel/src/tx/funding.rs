@@ -17,43 +17,28 @@ use crate::{
 
 /// Funding consumed by an edge open.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
-pub struct Funding {
-    maker: PartyCoins,
-    taker: PartyCoins,
-}
+pub struct Funding([PartyCoins; 2]);
 
 impl Funding {
-    /// Creates bilateral edge funding.
+    /// Creates the input lists in canonical side order.
     #[must_use]
-    pub const fn new(
-        maker: List<CoinId, MAX_PARTY_INPUTS>,
-        taker: List<CoinId, MAX_PARTY_INPUTS>,
-    ) -> Self {
-        Self { maker, taker }
+    pub const fn new(a: PartyCoins, b: PartyCoins) -> Self {
+        Self([a, b])
     }
 
-    /// Returns the maker funding inputs.
+    /// Returns the funding input IDs of one side.
     #[must_use]
-    pub const fn maker(&self) -> &List<CoinId, MAX_PARTY_INPUTS> {
-        &self.maker
-    }
-
-    /// Returns the taker funding inputs.
-    #[must_use]
-    pub const fn taker(&self) -> &List<CoinId, MAX_PARTY_INPUTS> {
-        &self.taker
+    pub const fn get(&self, side: crate::Side) -> &List<CoinId, MAX_PARTY_INPUTS> {
+        side.get(&self.0)
     }
 
     pub(super) const fn len(&self) -> usize {
-        self.maker.len() + self.taker.len()
-    }
-
-    pub(super) const fn maker_len(&self) -> usize {
-        self.maker.len()
+        let [a, b] = &self.0;
+        a.len() + b.len()
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = CoinId> + '_ {
-        self.maker.iter().chain(self.taker.iter()).copied()
+        self.0.iter().flat_map(|coins| coins.iter().copied())
     }
 }
 
@@ -61,21 +46,22 @@ impl Encode for Funding {
     const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE + 2 * <PartyCoins as Encode>::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        ENVELOPE_SIZE + self.maker.encoded_size() + self.taker.encoded_size()
+        ENVELOPE_SIZE + self.0.iter().map(Encode::encoded_size).sum::<usize>()
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::FUNDING);
-        self.maker.encode_to(writer);
-        self.taker.encode_to(writer);
+        for coins in &self.0 {
+            coins.encode_to(writer);
+        }
     }
 }
 
 impl Decode for Funding {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let mut consumed = decode_envelope(buf, tag::FUNDING)?;
-        let maker = decode_field(buf, &mut consumed)?;
-        let taker = decode_field(buf, &mut consumed)?;
-        Ok((Self::new(maker, taker), consumed))
+        let a = decode_field(buf, &mut consumed)?;
+        let b = decode_field(buf, &mut consumed)?;
+        Ok((Self::new(a, b), consumed))
     }
 }

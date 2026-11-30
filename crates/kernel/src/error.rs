@@ -1,7 +1,7 @@
 //! Kernel error vocabulary.
 
 use crate::primitive::{CoinId, EdgeId};
-use crate::registry::{RegistryChunkId, RegistryDiffError};
+use crate::registry::RegistryChunkId;
 
 /// Public kernel result type.
 pub type KernelResult<T, E = ApplyError> = core::result::Result<T, E>;
@@ -159,16 +159,6 @@ pub enum ApplyError {
         reason: InvalidReshapeReason,
     },
 
-    /// A transition produced a registry diff its own bound refuses.
-    ///
-    /// A transition bug, not user input: an operation decides which slots
-    /// it writes before it writes any of them, so neither a duplicate nor
-    /// an overflow is reachable from a payload.
-    RegistryDiffRejected {
-        /// Reason the mutation could not join the diff.
-        reason: RegistryDiffError,
-    },
-
     /// The backing store rejected a coin insertion.
     CoinInsertRejected {
         /// Coin id that could not be inserted.
@@ -197,10 +187,6 @@ pub enum ApplyError {
 /// Specific reason an [`ApplyError::InvalidOpen`] was raised.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidOpenReason {
-    /// The signed bilateral policy has inadmissible economics.
-    ChannelPolicy,
-    /// The signed bilateral timing cannot produce the required windows.
-    ChannelTiming,
     /// `context.fee(open.cost())` overflowed.
     FeeOverflow,
     /// `context.fee(open.reserve_cost())` overflowed.
@@ -220,10 +206,7 @@ pub enum InvalidOpenReason {
     /// edge principal plus timeout reserve surplus under the open-time close
     /// fee schedule.
     TermsValueMismatch,
-    /// A funding coin's owner is not its party's committed owner. The
-    /// maker funding list must contain coins owned by
-    /// `terms.parties().maker().owner()`; the taker funding list, by the
-    /// taker's.
+    /// A funding coin has a different owner than its committed slot.
     FundingUnauthorized,
     /// A signer-authorized party spends a coin not delegated to that
     /// signer. A delegate reaches exactly the coins its owner delegated
@@ -232,8 +215,6 @@ pub enum InvalidOpenReason {
     /// A signer-authorized party commits a payout delegate other than
     /// itself or none. A delegate may keep its earnings spendable by
     /// itself, but may never hand them to another key.
-    PayoutDelegateNotSigner,
-    /// The committed payout delegation differs from the common funding delegation.
     PayoutDelegationMismatch,
     /// An unfunded side commits a payout delegation.
     UnfundedPayoutDelegation,
@@ -252,81 +233,15 @@ pub enum InvalidOpenReason {
     /// of the two parties' committed destinations.
     TimeoutPayoutNotCommitted,
     /// One of the open signatures was rejected by the configured
-    /// `SigVerifier`. Both maker and taker must sign the canonical open
+    /// `SigVerifier`. Both parties must sign the canonical open
     /// hash for the produced edge.
     BadSignature,
-    /// A work-stake-bond open locks no value. The edge's value is the
-    /// stake, so a zero-value object is not a stake bond.
-    WorkStakeValueZero,
-    /// Work-stake-bond terms commit a zero `max_job_price`: the bond
-    /// covers no job (a price is at least 1), so it insures nothing.
-    JobPriceCapZero,
-    /// Work-stake-bond timeout payouts are empty or pay a key other
-    /// than the provider. An unleased bond times out permissionlessly,
-    /// so any other routing would let the stake return to the wrong
-    /// party.
-    WorkStakeReturnRouting,
-    /// A work-stake-bond open carries no maker funding. The bond is the
-    /// provider's stake, and its owner is proved by the coins that fund
-    /// it.
-    WorkStakeMakerUnfunded,
-    /// A work-stake-bond open carries taker funding. The bond is the
-    /// provider's stake alone; a client contribution would be
-    /// transferred to the provider by a permissionless unleased
-    /// timeout.
-    WorkStakeTakerFunded,
-    /// A work-payment open carries taker funding. The client funds the
-    /// channel; the provider's stake is the bond.
-    WorkPaymentTakerFunded,
-    /// A work-payment open carries no maker funding. The client's
-    /// owner is proved by the coins that fund the channel.
-    WorkPaymentMakerUnfunded,
-    /// Work-payment terms commit a zero or over-long start validity
-    /// window.
-    WorkStartValidityOutOfRange,
-    /// A work-payment open locks a reserve that does not cover both of
-    /// its close routes, so one of its two exits could never be taken.
-    WorkPaymentReserveTooSmall,
-    /// A work-payment open leaves no capacity: the omission bond meets
-    /// or exceeds the value the cheaper close route distributes, so no
-    /// certificate could ever be admitted against it.
-    WorkPaymentCapacityUnfunded,
-    /// The live edge named as the bond does not commit the terms the
-    /// payment embeds. The embedded witness is the bond's own canonical
-    /// bytes, so a mismatch means the payment named some other edge —
-    /// a legacy bond, a different bond, or an unrelated channel.
-    WorkBondTermsMismatch,
-    /// The named bond is already leased. A bond insures one payment
-    /// channel at a time: a second channel would be priced against
-    /// stake the first can still consume.
-    WorkBondAlreadyLeased,
-    /// The named bond's lease slots hold something that is not a lease.
-    WorkBondLeaseFault {
-        /// How the stored value failed to be a lease.
-        fault: BondLeaseFault,
-    },
-}
-
-/// Why a present bond-lease registry slot pair is not a readable lease.
-///
-/// Every variant is an invalid transaction, never absence. Absence is a
-/// permission — it lets a payment open take the lease and lets a bond
-/// take its immediate timeout — so anything that could be mistaken for
-/// it has to be refused.
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum BondLeaseFault {
-    /// Exactly one of the two derived slots is occupied. A lease is
-    /// written whole, so this is state no kernel transition produced.
-    Partial,
-    /// A stored chunk is not its half of a whole lease: wrong
-    /// namespace, wrong record kind, wrong chunk count or index, or a
-    /// value length that is not this record's width.
-    Shape,
-    /// The reassembled bytes are not a canonical lease record.
-    Body,
-    /// The lease names a different bond than the slots it was read
-    /// from.
-    Edge,
+    /// An invalid margin, window, lifetime or evidence-coverage bound.
+    ChannelTiming,
+    /// The committed cap, deposit, job price or route is invalid.
+    ChannelPolicy,
+    /// A party's actual contribution differs from its exact obligation.
+    ChannelFunding,
 }
 
 /// Why a present pending-close registry slot is not a readable record.
@@ -335,7 +250,7 @@ pub enum BondLeaseFault {
 /// read a corrupted record as "no contest is live" would hand a fresh
 /// start to whoever corrupted it.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum PendingCloseFault {
+pub enum RecordFault {
     /// The stored chunk is not a whole single-chunk pending record: wrong
     /// namespace, wrong record kind, wrong chunk count or index, or a
     /// value length that is not this record's width.
@@ -350,82 +265,49 @@ pub enum PendingCloseFault {
 /// Specific reason an [`ApplyError::InvalidMove`] was raised.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidMoveReason {
+    /// The revealed terms do not commit the edge the move names.
+    TermsMismatch,
+    /// The edge does not use bilateral channel terms.
+    NotAChannel,
+    /// The signed interval is invalid or does not cover this block.
+    OutsideValidityWindow,
+    /// A first record already exists.
+    RecordExists,
+    /// A record is required.
+    NoRecord,
+    /// The statement addresses a different contest.
+    StartIdMismatch,
+    /// The side spoke or its deadline passed.
+    TurnClosed,
+    /// The certificate names another lane, edge or policy.
+    CertificateNotBound,
+    /// The new certificate cannot raise the floor.
+    CertificateNotIncreasing,
+    /// A stated debt exceeds its lane cap.
+    CertificateOverCapacity,
+    /// The opener claimed an own debt above its cap.
+    ClaimOverCap,
+    /// A first record would imply an unrepresentable deadline.
+    DeadlineOverflow,
+    /// The move witness is invalid.
+    BadSignature,
+    /// The payer did not authorize the certificate.
+    BadCertificateSignature,
+    /// The channel horizon has not been reached.
+    HorizonNotReached,
     /// The worker already has a recorded violation.
     AlreadySlashed,
+    /// The owner already exited.
+    AlreadyExited,
     /// The worker, anchor, deadlines or price fall outside coverage.
     UncoveredJob,
     /// The signed evidence does not establish a violation.
     InvalidViolation,
-
-    /// A first record already exists.
-    RecordExists,
-    /// The channel horizon has not been reached.
-    HorizonNotReached,
-    /// The owner already exited.
-    AlreadyExited,
-    /// The opener claimed an own debt above its cap.
-    ClaimOverCap,
-    /// The side spoke or its deadline passed.
-    TurnClosed,
-    /// A record is required.
-    NoRecord,
-
-    /// The revealed terms do not commit the edge the move names.
-    TermsMismatch,
-    /// The edge is not a work-payment channel, so it has no close
-    /// contest to open or answer.
-    NotAPaymentChannel,
-    /// The move's inclusion height is outside the signed validity
-    /// window.
-    OutsideValidityWindow,
-    /// The signed validity window is wider than the terms allow, so the
-    /// authorization would stay includable longer than the channel
-    /// agreed to.
-    ValiditySpanTooWide,
-    /// A contest is already live on this edge. A second start by either
-    /// role is refused without mutation: the first start's deadline is
-    /// the one the response is bound to, and extending it is exactly the
-    /// attack the window exists to stop.
-    ClosePending,
-    /// No contest is live on this edge, so there is nothing to answer.
-    ClosePendingMissing,
-    /// The pending slot holds something that is not this edge's record.
-    ClosePendingFault {
-        /// How the stored value failed to be a record.
-        fault: PendingCloseFault,
+    /// The registry contains an invalid record.
+    InvalidRecord {
+        /// Record parsing failure.
+        fault: RecordFault,
     },
-    /// The response names a contest other than the live one. A racing
-    /// party must answer the start that won, not the one it submitted.
-    StartIdMismatch,
-    /// The response was signed by a role other than the certificate's
-    /// beneficiary.
-    ResponderNotBeneficiary,
-    /// The one legal response has already landed.
-    AlreadyResponded,
-    /// The response window has shut.
-    ResponseWindowClosed,
-    /// A certificate names a different payment edge or terms than the
-    /// move that carries it.
-    CertificateNotBound,
-    /// A start encodes a present certificate for zero. Zero has only the
-    /// implicit absent encoding.
-    CertificateNotPositive,
-    /// A response certificate does not strictly exceed the amount the
-    /// contest already settles at.
-    CertificateNotIncreasing,
-    /// A certificate names more than the channel's payment capacity.
-    CertificateOverCapacity,
-    /// The edge's reserve does not price its close routes, so no
-    /// capacity can be derived.
-    ReserveTooSmall,
-    /// Adding the committed response window to the current height
-    /// overflowed. The work profile is disabled this close to the height
-    /// ceiling rather than wrapping a deadline into the past.
-    DeadlineOverflow,
-    /// A signature on the move payload was rejected.
-    BadSignature,
-    /// A client certificate signature was rejected.
-    BadCertificateSignature,
 }
 
 /// Specific reason an [`ApplyError::InvalidClose`] was raised.
@@ -442,8 +324,7 @@ pub enum InvalidCloseReason {
     /// the selected close path.
     ValueMismatch,
     /// The close kind is not in the edge's committed [`crate::CloseKindSet`].
-    /// Raised before any witness check — e.g. a `Mutual` close of a stake
-    /// bond is rejected even with both parties' valid signatures.
+    /// Checked before verifying any close signatures.
     KindForbidden,
 }
 
@@ -454,11 +335,8 @@ pub enum InvalidCloseReason {
 /// structural checks.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidProofReason {
-    /// The signed authorization and results do not establish a violation.
+    /// The signed job and result records do not establish a violation on this channel.
     InvalidViolation,
-    /// A proposed lane lies below the recorded floor or above its cap.
-    LaneOutOfRange,
-
     /// The proof's terms commitment does not match the edge's `TermsHash`.
     TermsMismatch,
     /// A signature on the close payload was rejected.
@@ -469,8 +347,7 @@ pub enum InvalidProofReason {
     /// A `Proof::Timeout` was submitted before the committed timeout height.
     TimeoutNotReached,
     /// A `Proof::Timeout` carries payouts that do not equal
-    /// `Terms::timeout_outputs`, or a work-payment exit carries payouts
-    /// other than the exact split its contest or freeze settles.
+    /// `Terms::timeout_outputs`, or paid outputs differ from the signed or contested settlement.
     PayoutMismatch,
     /// A mutual close pays somewhere other than exactly one of the two
     /// committed destinations, with the delegate stripped when either
@@ -478,35 +355,21 @@ pub enum InvalidProofReason {
     PayoutNotCommitted,
     /// An adjudicated close names an edge with no live contest. The
     /// contest *is* the proof, so its absence leaves nothing adjudicated.
-    ClosePendingMissing,
+    NoRecord,
     /// The pending slot holds something that is not this edge's record.
-    ClosePendingFault {
+    InvalidRecord {
         /// How the stored value failed to be a record.
-        fault: PendingCloseFault,
+        fault: RecordFault,
     },
-    /// An adjudicated close was submitted while the response window is
-    /// still open and no response has landed.
-    ResponseWindowOpen,
-    /// An adjudicated close carries a contest commitment that is not
-    /// the one this contest's record derives.
+    /// The turns or the evidence period have not matured.
+    ContestImmature,
+    /// The record facts differ from the signed commitment.
     ContestMismatch,
-    /// A freeze's inclusion height is outside its signed validity
-    /// window, or that window is wider than consensus allows.
-    FreezeOutsideValidityWindow,
-    /// A freeze settles below the amount its edge's live contest has
-    /// already reached.
-    FreezeBelowSettled,
-    /// A tag-4 bond close read lease slots holding something that is
-    /// not a lease. Never read as "unleased": that answer is what
-    /// decides whether the immediate timeout exit is open.
-    BondLeaseFault {
-        /// How the stored value failed to be a lease.
-        fault: BondLeaseFault,
-    },
-    /// The provider's total exceeds the value the close distributes.
-    /// Unreachable for amounts admitted under the open-time capacity
-    /// rule, and a rejection rather than a wrapping subtraction because
-    /// the alternative is paying the client from nothing.
+    /// The signed close has expired or has excessive validity.
+    OutsideValidityWindow,
+    /// A proposed lane lies below the recorded floor or above its cap.
+    LaneOutOfRange,
+    /// The per-side settlement does not fit the funded value or output bounds.
     PayoutOverCapacity,
 }
 

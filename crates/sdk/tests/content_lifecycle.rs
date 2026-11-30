@@ -1,9 +1,9 @@
 //! Abrupt process loss through actual paid journals and SDK mounted delivery.
 use hellas_channel::{
-    model::work::{PrivateRecord as _, signing_hash, work_id},
+    model::work::{PrivateRecord as _, work_id},
     test_support::channel as fixture,
-    work::{ClientEndpoint, CloseEndpoint, ProviderEndpoint, WorkService, fetch_result_stream},
-    work_store::{ChannelRecord, ChannelStore, Role},
+    work::{CloseEndpoint, PaidEndpoint, WorkService, fetch_result_stream},
+    work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
@@ -31,12 +31,17 @@ async fn child(root: &Path, phase: &str) -> ! {
     let mut provider = fixture::store_at(
         &root.join("provider"),
         &ready,
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::CURSOR,
     )
     .await;
-    let mut client =
-        fixture::store_at(&root.join("client"), &ready, Role::Client, fixture::CURSOR).await;
+    let mut client = fixture::store_at(
+        &root.join("client"),
+        &ready,
+        hellas_kernel::Side::A,
+        fixture::CURSOR,
+    )
+    .await;
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
     for store in [&mut provider, &mut client] {
@@ -44,7 +49,8 @@ async fn child(root: &Path, phase: &str) -> ! {
             store,
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: fixture::client().sign(signing_hash(work)),
+                client_signature: fixture::client()
+                    .sign(ready.channel().job_consent(work, hellas_kernel::Side::A)),
                 prepared_input: fixture::bundle_bytes(fixture::NONCE).into(),
                 retained_tree: None,
             },
@@ -57,7 +63,8 @@ async fn child(root: &Path, phase: &str) -> ! {
                 store,
                 ChannelRecord::JobAccepted {
                     work_id: work,
-                    provider_signature: fixture::provider().sign(signing_hash(work)),
+                    provider_signature: fixture::provider()
+                        .sign(ready.channel().job_consent(work, hellas_kernel::Side::B)),
                     retained_tree: None,
                 },
             )
@@ -65,7 +72,7 @@ async fn child(root: &Path, phase: &str) -> ! {
         }
     }
     if phase == "terminal-checkpoint" {
-        fixture::advance(&mut provider, fixture::deadlines().terminal + 1).await;
+        fixture::advance(&mut provider, fixture::deadlines().terminal.get() + 1).await;
         provider.rotate().await.unwrap();
         assert!(provider.state().job_by_id(work).is_none());
         assert!(!provider.state().retained_roots().is_empty());
@@ -75,7 +82,7 @@ async fn child(root: &Path, phase: &str) -> ! {
     let roots = |store: &ChannelStore| store.state().retained_roots().values().copied().collect();
     let provider_roots = if phase == "result" {
         let service = WorkService::new(
-            ProviderEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
+            PaidEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
         );
         fixture::run_to_result(&service, &ready, work).await;
         let roots = service
@@ -106,7 +113,7 @@ async fn child(root: &Path, phase: &str) -> ! {
     std::future::pending().await
 }
 
-async fn recover(root: &Path, role: Role) -> (ChannelStore, DiskStore) {
+async fn recover(root: &Path, role: hellas_kernel::Side) -> (ChannelStore, DiskStore) {
     let ready = fixture::ready();
     let location = hellas_private::StoreLocation::for_test(root);
     let content = DiskStore::open(
@@ -204,8 +211,8 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             let expected: Expected = serde_json::from_slice(&std::fs::read(root.path().join("ready")).unwrap()).unwrap();
             child.kill().await.unwrap();
             assert!(!child.wait().await.unwrap().success());
-            let (provider, node) = recover(&root.path().join("provider"), Role::Provider).await;
-            let (client, client_node) = recover(&root.path().join("client"), Role::Client).await;
+            let (provider, node) = recover(&root.path().join("provider"), hellas_kernel::Side::B).await;
+            let (client, client_node) = recover(&root.path().join("client"), hellas_kernel::Side::A).await;
             assert_eq!(provider.state().retained_roots().values().copied().collect::<Vec<_>>(), expected.provider_roots);
             assert_eq!(client.state().retained_roots().values().copied().collect::<Vec<_>>(), expected.client_roots);
             assert_eq!(node.stats().unwrap().outstanding,
@@ -222,12 +229,12 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 if phase == "proposal" { 0 } else { expected.provider_allowance });
             let ready = fixture::ready();
             let work = work_id(ready.channel(), &fixture::authorization());
-            let mut client = ClientEndpoint::new(ready.clone(), client, fixture::client()).unwrap();
+            let mut client = PaidEndpoint::new(ready.clone(), client, fixture::client()).unwrap();
             if phase == "proposal" {
                 assert_eq!(node.stats().unwrap().used, 0);
                 let resumed = client.resume_proposal(work).await.unwrap();
                 assert_eq!(resumed.authorization, fixture::authorization().encode());
-                assert_eq!(resumed.client_signature, fixture::client().sign(signing_hash(work)).as_bytes());
+                assert_eq!(resumed.client_signature, fixture::client().sign(ready.channel().job_consent(work, hellas_kernel::Side::A)).as_bytes());
                 assert!(!expected.client_roots.is_empty());
                 return;
             }
@@ -254,7 +261,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 hellas_rpc::pb::work::AcceptWorkRequest {
                     route: Some(hellas_rpc::pb::work::WorkRoute::payment(ready.channel().id())),
                     authorization: next.encode(),
-                    client_signature: fixture::client().sign(signing_hash(next_id)).as_bytes().to_vec(),
+                    client_signature: fixture::client().sign(ready.channel().job_consent(next_id,hellas_kernel::Side::A)).as_bytes().to_vec(),
                     prepared_input: hellas_rpc::protocol::content::encode_reference(ContentRef::for_bytes(&fixture::bundle_bytes(fixture::NONCE))),
                 }, context.clone()).await.unwrap().into();
             assert!(matches!(refused.response.outcome, Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(refusal))
@@ -269,7 +276,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 }
             });
             let delivery = fetch_result_stream(transport, &mut client, &ready, work, |_| Ok(())).await.unwrap();
-            assert_eq!(ContentRef::for_bytes(&delivery.transcript), delivery.result.transcript_content);
+            assert_eq!(ContentRef::for_bytes(&delivery.transcript), hellas_channel::model::work::rpc_content(delivery.result.transcript_content));
             client.verified(work, &fixture::bundle(fixture::NONCE)).await.unwrap();
             let paid = client.pay(work).await.unwrap();
             let credited: hellas_rpc::call::WithTrailer<_> = handler.admit_certificate(paid.clone(), TransportContext::default()).await.unwrap().into();

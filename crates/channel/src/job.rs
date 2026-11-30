@@ -1,12 +1,11 @@
 //! Invocation binding shared by paid and granted jobs.
 use crate::model::grant::GrantJobAuthorizationV1;
 use crate::model::work::{
-    EncodedNetwork, JobDeadlines, JobPaymentPolicyV2, PaidChannel, PaidJobAuthorizationV2,
-    PaidJobResultV1, PaidWorkError, ResultOutcome, check_authorization_core,
-    job_payment_policy_digest, work_id, xfh,
+    EncodedNetwork, PaidChannel, PaidWorkError, WorkAnchor, WorkAuthorization, WorkResult,
+    WorkResultOutcome, rpc_content, work_content, work_id, xfh,
 };
 use hellas_auth::{Digest, PublicKey};
-use hellas_kernel::{Key, NetworkId};
+use hellas_kernel::{Key, NetworkId, Side, WorkRetention};
 use hellas_rpc::protocol::invocation::{AdmissionFacts, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{
     ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, RequestCommitment, Retention,
@@ -22,13 +21,13 @@ pub struct WorkContext {
     pub client: Key,
     pub provider: Key,
 }
-impl From<&PaidChannel> for WorkContext {
-    fn from(channel: &PaidChannel) -> Self {
+impl WorkContext {
+    pub fn paid(channel: &PaidChannel, worker: Side) -> Self {
         Self {
             network: channel.network(),
             channel: channel.id(),
-            client: channel.client_key(),
-            provider: channel.provider_key(),
+            client: channel.signer(worker.other()),
+            provider: channel.signer(worker),
         }
     }
 }
@@ -43,15 +42,15 @@ pub struct JobInputBinding {
     pub environment_commitment: ContentId,
     pub retention: Retention,
 }
-impl From<&PaidJobAuthorizationV2> for JobInputBinding {
-    fn from(a: &PaidJobAuthorizationV2) -> Self {
+impl From<&WorkAuthorization> for JobInputBinding {
+    fn from(a: &WorkAuthorization) -> Self {
         Self {
             work_policy_digest: a.work_policy_digest,
-            input_content: a.input_content,
+            input_content: rpc_content(a.input_content),
             prepared_input_digest: a.prepared_input_digest,
-            request_commitment: a.request_commitment,
-            environment_commitment: a.environment_commitment,
-            retention: a.retention,
+            request_commitment: RequestCommitment::from_digest(a.request_commitment),
+            environment_commitment: ContentId::from_bytes(a.environment_commitment.into_bytes()),
+            retention: Retention::from(a.retention.should_retain()),
         }
     }
 }
@@ -108,47 +107,106 @@ pub fn prepared_input_digest(
 /// Derive the proposed bytes; the receiver independently admits their contents.
 pub fn propose(
     channel: &PaidChannel,
+    worker: Side,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicyV2,
+    fixed_price: u64,
     input: &PreparedInvocation,
     proposal_nonce: u64,
-    deadlines: JobDeadlines,
-) -> Result<PaidJobAuthorizationV2, PaidWorkError> {
-    Ok(PaidJobAuthorizationV2 {
+    anchor: WorkAnchor,
+) -> Result<WorkAuthorization, PaidWorkError> {
+    let facts = policy.admit(
+        input,
+        &PublicKey::Secp256k1(channel.signer(worker.other()).to_bytes()),
+    )?;
+    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
+    Ok(WorkAuthorization {
+        worker,
         channel_id: channel.id(),
         work_policy_digest: policy_digest(channel.network(), channel.id(), policy)?,
-        payment_policy_digest: job_payment_policy_digest(channel.network(), channel.id(), payment),
-        input_content: ContentRef::for_bytes(&input.canonical_bytes()?),
+        input_content: work_content(ContentRef::for_bytes(&input.canonical_bytes()?)),
         prepared_input_digest: prepared_input_digest(channel, input)?,
         proposal_nonce,
-        acceptance_deadline: deadlines.acceptance,
-        request_commitment: input.request.commitment()?,
-        environment_commitment: input.request.execution_environment,
-        price: payment.fixed_price,
-        terminal_deadline: deadlines.terminal,
-        payment_deadline: deadlines.payment,
-        retention: if input.request.retain {
-            Retention::Retain
+        anchor,
+        request_commitment: input.request.commitment()?.digest(),
+        environment_commitment: input.request.execution_environment.digest(),
+        route_commitment,
+        contract_commitment,
+        max_transcript_bytes: facts.max_spool_bytes,
+        price: fixed_price,
+        retention: if facts.retention.should_retain() {
+            WorkRetention::Retain
         } else {
-            Retention::Ephemeral
+            WorkRetention::Ephemeral
         },
     })
 }
 
+/// Checks the signed terms, credit and acceptance window of a paid proposal.
 pub fn check_authorization(
     channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     policy: &InvocationPolicy,
-    payment: &JobPaymentPolicyV2,
-    height: u64,
+    fixed_price: u64,
+    finalized_height: u64,
 ) -> Result<Digest, PaidWorkError> {
-    check_authorization_core(
-        channel,
-        a,
-        policy_digest(channel.network(), channel.id(), policy)?,
-        payment,
-        height,
-    )
+    if authorization.channel_id != channel.id() {
+        return Err(PaidWorkError::Mismatch {
+            field: "channel_id",
+        });
+    }
+    if authorization.work_policy_digest != policy_digest(channel.network(), channel.id(), policy)? {
+        return Err(PaidWorkError::Mismatch {
+            field: "work_policy_digest",
+        });
+    }
+
+    let max_job_price = channel.payment_terms().side[authorization.worker.index()].job_price_max;
+    if authorization.price == 0 || authorization.price > max_job_price {
+        return Err(PaidWorkError::PriceOutOfRange {
+            price: authorization.price,
+            max_job_price,
+        });
+    }
+    if authorization.price != fixed_price {
+        return Err(PaidWorkError::Mismatch { field: "price" });
+    }
+
+    let credit = channel
+        .channel_policy()
+        .for_payer(authorization.worker.other());
+    for (field, limit) in [
+        (
+            "price against compute_credit_limit",
+            credit.compute_credit_limit,
+        ),
+        (
+            "price against delivery_credit_limit",
+            credit.delivery_credit_limit,
+        ),
+    ] {
+        if limit < authorization.price {
+            return Err(PaidWorkError::OverEnvelope {
+                field,
+                actual: authorization.price,
+                limit,
+            });
+        }
+    }
+
+    let deadlines = channel.deadlines(authorization)?;
+    if finalized_height < authorization.anchor.height.get() {
+        return Err(PaidWorkError::Mismatch {
+            field: "proposal anchor is in the future",
+        });
+    }
+    if finalized_height > deadlines.acceptance.get() {
+        return Err(PaidWorkError::AcceptanceExpired {
+            height: finalized_height,
+            deadline: deadlines.acceptance.get(),
+        });
+    }
+
+    Ok(work_id(channel, authorization))
 }
 
 /// Every input byte, identity, policy and funded retention rule is authenticated
@@ -206,22 +264,76 @@ pub fn check_input(
 /// Paid acceptance checks app retention again even when uploads were already held.
 pub fn check_paid_input(
     channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
+    a: &WorkAuthorization,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
 ) -> Result<AdmissionFacts, PaidWorkError> {
-    let facts = check_input(&channel.into(), &a.into(), policy, input)?;
-    if a.retention != facts.retention {
-        return Err(PaidWorkError::Mismatch {
-            field: "paid content retention",
-        });
+    let facts = check_input(
+        &WorkContext::paid(channel, a.worker),
+        &a.into(),
+        policy,
+        input,
+    )?;
+    let (route, contract) = execution_commitments(input, facts)?;
+    for (field, matches) in [
+        (
+            "paid content retention",
+            a.retention.should_retain() == facts.retention.should_retain(),
+        ),
+        ("route commitment", a.route_commitment == route),
+        ("contract commitment", a.contract_commitment == contract),
+        (
+            "encoded transcript ceiling",
+            a.max_transcript_bytes == facts.max_spool_bytes,
+        ),
+    ] {
+        if !matches {
+            return Err(PaidWorkError::Mismatch { field });
+        }
     }
     Ok(facts)
 }
 
+fn execution_commitments(
+    input: &PreparedInvocation,
+    facts: AdmissionFacts,
+) -> Result<(Digest, Digest), PaidWorkError> {
+    let application = input.manifest().application();
+    let contract = hellas_auth::hash_tuple(
+        "hellas.work.execution-contract.v1",
+        &[
+            application.evaluator().as_bytes(),
+            application.adaptor().as_bytes(),
+            input.request.execution_environment.as_bytes(),
+        ],
+    );
+    let route = match facts.capacity_domain {
+        hellas_rpc::protocol::invocation::CapacityDomain::Gpu => hellas_auth::hash_tuple(
+            "hellas.work.compute-route.v1",
+            &[input.request.execution_environment.as_bytes()],
+        ),
+        hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
+            let [artifact] = input.input.artifacts.as_slice() else {
+                return Err(PaidWorkError::Mismatch {
+                    field: "fetch route",
+                });
+            };
+            let events: Vec<hellas_rpc::InputEventEnvelope> =
+                hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())?;
+            let request = hellas_rpc::fetch::verify_input_events(&events)
+                .map_err(|error| PaidWorkError::Transcript(error.to_string()))?;
+            hellas_auth::hash_tuple(
+                "hellas.work.fetch-route.v1",
+                &[request.service.as_bytes(), request.method.as_bytes()],
+            )
+        }
+    };
+    Ok((route, contract))
+}
+
 pub(crate) fn job_facts(
     channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     input: &PreparedInvocation,
 ) -> Result<(InvocationPolicy, AdmissionFacts), PaidWorkError> {
     let policy = InvocationPolicy::from_canonical_bytes(input.application_policy.as_bytes())?;
@@ -229,16 +341,14 @@ pub(crate) fn job_facts(
     Ok((policy, facts))
 }
 
-/// The only invocation-to-receipt conversion, used for both funding models.
-pub fn terminal_result(
+fn terminal_result(
     context: &WorkContext,
     work: Digest,
-    binding: &JobInputBinding,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
-    check_input(context, binding, policy, input)?;
+    facts: AdmissionFacts,
+) -> Result<WorkResult, PaidWorkError> {
     let verified = input.verify_output(
         policy,
         &PublicKey::Secp256k1(context.client.to_bytes()),
@@ -248,47 +358,67 @@ pub fn terminal_result(
     let terminal = events
         .last()
         .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
-    Ok(PaidJobResultV1 {
+    let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
+    let outcome = if verified.output.is_success() {
+        WorkResultOutcome::Finished
+    } else {
+        WorkResultOutcome::Failed
+    };
+    Ok(WorkResult {
         work_id: work,
-        terminal_transcript_commitment: terminal.event_commitment(),
-        canonical_output_digest: Digest::from_bytes(*verified.output_id.as_bytes()),
-        outcome: if verified.output.is_success() {
-            ResultOutcome::Finished
-        } else {
-            ResultOutcome::Failed
-        },
-        transcript_content: verified.transcript,
+        terminal_transcript_commitment: terminal.event_commitment().digest(),
+        canonical_output_digest: verified.output_id.digest(),
+        outcome,
+        transcript_content: work_content(verified.transcript),
+        request_commitment: terminal.event().body().input().digest(),
+        environment_commitment: input.request.execution_environment.digest(),
+        route_commitment,
+        contract_commitment,
     })
 }
 
-pub fn paid_terminal_result(
-    channel: &PaidChannel,
-    a: &PaidJobAuthorizationV2,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
-    check_paid_input(channel, a, policy, input)?;
-    terminal_result(
-        &channel.into(),
-        work_id(channel, a),
-        &a.into(),
-        policy,
-        input,
-        events,
-    )
-}
-
-pub fn check_result(
+/// Builds a grant result in the kernel's signed work format.
+pub fn grant_terminal_result(
     context: &WorkContext,
     work: Digest,
     binding: &JobInputBinding,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
-    result: &PaidJobResultV1,
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_input(context, binding, policy, input)?;
+    terminal_result(context, work, policy, input, events, facts)
+}
+
+/// Builds a paid result in the kernel's signed work format.
+pub fn paid_terminal_result(
+    channel: &PaidChannel,
+    a: &WorkAuthorization,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_paid_input(channel, a, policy, input)?;
+    terminal_result(
+        &WorkContext::paid(channel, a.worker),
+        work_id(channel, a),
+        policy,
+        input,
+        events,
+        facts,
+    )
+}
+
+pub fn check_grant_result(
+    context: &WorkContext,
+    work: Digest,
+    binding: &JobInputBinding,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+    result: &WorkResult,
 ) -> Result<(), PaidWorkError> {
-    if terminal_result(context, work, binding, policy, input, events)? != *result {
+    if grant_terminal_result(context, work, binding, policy, input, events)? != *result {
         return Err(PaidWorkError::Mismatch {
             field: "result against its transcript",
         });

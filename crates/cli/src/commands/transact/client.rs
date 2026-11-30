@@ -41,7 +41,7 @@ pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()
         )?;
         if channel_is_settled(
             &options,
-            channel.bond,
+            channel.setup_id,
             owner,
             context.settlement.party_key(),
         )
@@ -49,7 +49,8 @@ pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()
         {
             continue;
         }
-        let receipt = settle_channel(&options, channel.bond, owner, &context.settlement).await?;
+        let receipt =
+            settle_channel(&options, channel.setup_id, owner, &context.settlement).await?;
         println!(
             "settled channel {}: provider payout {}",
             receipt.channel, receipt.provider_payout

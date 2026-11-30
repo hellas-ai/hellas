@@ -1,5 +1,4 @@
 use super::*;
-use hellas_kernel::PartyAuth;
 
 impl Channel<PaymentFunding> {
     pub(super) fn restore_input(
@@ -20,12 +19,12 @@ impl Channel<PaymentFunding> {
     fn check_result_payload(
         &self,
         job: &JobState,
-        result: &PaidJobResultV1,
+        result: &WorkResult,
         transcript: &[u8],
         replaying: bool,
         supplied: Option<&PreparedInvocation>,
     ) -> Result<(), ChannelStateError> {
-        if result.work_id != job.work_id {
+        if result.work_id != job.work_id || result.violates(&job.authorization) {
             return Err(ChannelStateError::WrongChannel {
                 field: "result work_id",
             });
@@ -70,27 +69,26 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    pub(super) fn new(
-        channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
-        origin: SetupOrigin,
-    ) -> Self {
+    pub(super) fn new(channel: PaidChannel, side: Side, origin: SetupOrigin) -> Self {
         Self {
             funding: PaymentState {
                 channel,
-                settlement,
+                origin_height: origin.height,
                 cursor: (origin.height, origin.payload),
-                certified_at_ms: 0,
                 pending: None,
                 close_prepared: None,
-                close_opened: None,
+                unpaid_through: 0,
+                close_intent: None,
+                agreed_consent: None,
                 close_responded: None,
                 close_settled: None,
                 retained_roots: BTreeMap::new(),
+                contest_jobs: BTreeMap::new(),
+                result_witnesses: BTreeMap::new(),
+                violation: [None, None],
             },
-            role,
-            ledger: CreditLedger::new(),
+            side,
+            ledger: Default::default(),
             book: JobBook::default(),
         }
     }
@@ -105,11 +103,10 @@ impl Channel<PaymentFunding> {
     pub(super) fn from_checkpoint<V: SigVerifier>(
         bytes: &[u8],
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
         verifier: &V,
     ) -> Result<Self, ChannelStateError> {
-        let state = Self::decode_checkpoint(bytes, channel, settlement, role)?;
+        let state = Self::decode_checkpoint(bytes, channel, side)?;
         state.revalidate(verifier, true)?;
         Ok(state)
     }
@@ -140,14 +137,20 @@ impl Channel<PaymentFunding> {
         verifier: &V,
         metadata_only: bool,
     ) -> Result<(), ChannelStateError> {
-        self.book.revalidate_exchange(self.role)?;
+        if let Some(id) = self.book.pending_proposal {
+            let job = self.book.open_job(id, "replaying pending proposal")?;
+            self.book
+                .revalidate_exchange(self.job_role(job.authorization.worker))?;
+        }
         if let Some(pending) = self.funding.pending {
             self.check_pending(&pending)?;
         }
         // The one number consensus sees, against the one terminal that
         // could have moved it. A ledger the terminal does not produce is
         // a channel that would credit a second payment.
-        if self.ledger.credited_cumulative() != self.max_executable_certificate() {
+        if [Side::A, Side::B].into_iter().any(|payer| {
+            self.ledger(payer).credited_cumulative() != self.max_executable_certificate(payer)
+        }) {
             return Err(ChannelStateError::WrongChannel {
                 field: "credited cumulative against the terminal",
             });
@@ -157,7 +160,10 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::WrongChannel { field: "work_id" });
             }
             self.check_authorization(&job.authorization, &job.prepared_input, metadata_only)?;
-            if job.phase.only_role().is_some_and(|role| role != self.role)
+            if job
+                .phase
+                .only_role()
+                .is_some_and(|role| role != self.job_role(job.authorization.worker))
                 || job.provider_signature.is_some() != (job.phase != JobPhase::HalfSigned)
                 || job.result.is_some() != job.phase.has_result()
             {
@@ -168,8 +174,9 @@ impl Channel<PaymentFunding> {
             }
             if !verifier.verify_sig(
                 job.client_signature,
-                self.client_key(),
-                signing_hash(job.work_id),
+                self.channel().signer(job.authorization.worker.other()),
+                self.channel()
+                    .job_consent(job.work_id, job.authorization.worker.other()),
             ) {
                 return Err(ChannelStateError::BadSignature {
                     slot: "authorization",
@@ -179,8 +186,9 @@ impl Channel<PaymentFunding> {
             if let Some(provider_signature) = job.provider_signature
                 && !verifier.verify_sig(
                     provider_signature,
-                    self.provider_key(),
-                    signing_hash(job.work_id),
+                    self.channel().signer(job.authorization.worker),
+                    self.channel()
+                        .job_consent(job.work_id, job.authorization.worker),
                 )
             {
                 return Err(ChannelStateError::BadSignature {
@@ -189,7 +197,8 @@ impl Channel<PaymentFunding> {
                 });
             }
             if let Some((result, provider_signature)) = &job.result {
-                if job.phase == JobPhase::Verified && result.outcome != ResultOutcome::Finished {
+                if job.phase == JobPhase::Verified && result.outcome != WorkResultOutcome::Finished
+                {
                     return Err(ChannelStateError::WrongChannel {
                         field: "verified failed result",
                     });
@@ -197,7 +206,7 @@ impl Channel<PaymentFunding> {
                 self.check_result_payload(job, result, &job.transcript, metadata_only, None)?;
                 if !verifier.verify_sig(
                     *provider_signature,
-                    self.provider_key(),
+                    self.channel().signer(job.authorization.worker),
                     signing_hash(result_digest(&self.funding.channel, result)),
                 ) {
                     return Err(ChannelStateError::BadSignature {
@@ -205,6 +214,34 @@ impl Channel<PaymentFunding> {
                         party: "the provider",
                     });
                 }
+            }
+        }
+        let mut losses = [0_u64; 2];
+        for (id, (authorization, signatures)) in &self.funding.contest_jobs {
+            let eligible = self
+                .pending()
+                .is_some_and(|r| self.contest_job_eligible(authorization, &r));
+            if !eligible
+                || Side::ALL.into_iter().any(|s| {
+                    !verifier.verify_sig(
+                        signatures[s.index()],
+                        self.channel().signer(s),
+                        self.channel().job_consent(*id, s),
+                    )
+                })
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        }
+        for signed in self.funding.result_witnesses.values() {
+            self.check_result_witness(signed, verifier)?;
+        }
+        for side in Side::ALL {
+            if let Some(evidence) = &self.funding.violation[side.index()]
+                && (evidence.authorization.worker != side
+                    || !self.valid_violation(evidence, verifier))
+            {
+                return Err(ChannelStateError::Malformed);
             }
         }
         if (self.funding.close_settled.is_some() && !self.funding.retained_roots.is_empty())
@@ -221,6 +258,12 @@ impl Channel<PaymentFunding> {
                     outcome: terminal.outcome.name(),
                 });
             }
+            if let TerminalOutcome::PayerDefaulted { payer, price, .. } = &terminal.outcome {
+                if terminal.phase != JobPhase::Delivered {
+                    return Err(ChannelStateError::Malformed);
+                }
+                losses[payer.index()] = losses[payer.index()].saturating_add(*price);
+            }
             if let TerminalOutcome::Certified {
                 signed_result,
                 certificate,
@@ -230,13 +273,13 @@ impl Channel<PaymentFunding> {
             } = &terminal.outcome
             {
                 let (result, signature) = **signed_result;
-                if result.outcome != ResultOutcome::Finished
+                if result.outcome != WorkResultOutcome::Finished
                     || result.work_id != terminal.work_id
                     || binding.work_id != terminal.work_id
                     || binding.result_digest != result_digest(&self.funding.channel, &result)
                     || !verifier.verify_sig(
                         signature,
-                        self.provider_key(),
+                        self.channel().signer(certificate.payer.other()),
                         signing_hash(result_digest(&self.funding.channel, &result)),
                     )
                 {
@@ -256,7 +299,11 @@ impl Channel<PaymentFunding> {
                         certificate.digest(self.network()),
                     ),
                 ] {
-                    if !verifier.verify_sig(signature, self.client_key(), hash) {
+                    if !verifier.verify_sig(
+                        signature,
+                        self.channel().signer(certificate.payer),
+                        hash,
+                    ) {
                         return Err(ChannelStateError::BadSignature {
                             slot,
                             party: "the client",
@@ -265,36 +312,22 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
-        if let Some(start) = &self.funding.close_prepared {
-            self.check_close_start(start)?;
+        if losses != self.ledger.each_ref().map(CreditLedger::defaulted) {
+            return Err(ChannelStateError::Malformed);
         }
-        if let Some(answer) = self.funding.close_responded {
-            let Some(contest) = self
-                .funding
-                .close_opened
-                .filter(|contest| contest.start_id == answer.start_id)
-            else {
-                return Err(ChannelStateError::WrongChannel {
-                    field: "close response start_id",
-                });
-            };
-            let Some((certificate, _)) = self.executable_certificate() else {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "replaying a fixed contest answer",
-                    phase: "owed no answer",
-                });
-            };
-            if answer.response_digest
-                != crate::work_close::response_body_digest(
-                    &self.funding.channel,
-                    contest.start_id,
-                    &certificate,
-                )
-            {
-                return Err(ChannelStateError::WrongChannel {
-                    field: "close response digest",
-                });
-            }
+
+        if let Some(consent) = self.agreed_consent()
+            && (consent.side != self.side
+                || !consent.check(self.channel(), verifier)
+                || self.funding.close_intent != Some(consent.validity))
+        {
+            return Err(ChannelStateError::Malformed);
+        }
+        if let Some(start) = &self.funding.close_prepared {
+            self.check_close_start(start, verifier)?;
+        }
+        if let Some(answer) = &self.funding.close_responded {
+            self.check_answer(answer, verifier)?;
         }
         Ok(())
     }
@@ -307,8 +340,8 @@ impl Channel<PaymentFunding> {
 
     /// Returns what this endpoint has credited.
     #[must_use]
-    pub const fn ledger(&self) -> &CreditLedger {
-        &self.ledger
+    pub const fn ledger(&self, payer: Side) -> &CreditLedger {
+        &self.ledger[payer.index()]
     }
 
     /// Retained evidence outlives active jobs and bounded terminal metadata.
@@ -354,8 +387,16 @@ impl Channel<PaymentFunding> {
 
     /// Returns which half of the channel this journal is.
     #[must_use]
-    pub const fn role(&self) -> Role {
-        self.role
+    pub const fn side(&self) -> Side {
+        self.side
+    }
+
+    pub fn job_role(&self, worker: Side) -> Role {
+        if self.side == worker {
+            Role::Provider
+        } else {
+            Role::Client
+        }
     }
 
     /// Returns what the funded payment edge can settle.
@@ -365,12 +406,6 @@ impl Channel<PaymentFunding> {
     /// readiness decision taken at other funding would bound its
     /// payments by a different number than this one.
     #[must_use]
-    pub const fn settlement(&self) -> WorkPaymentSettlement {
-        self.funding.settlement
-    }
-
-    /// Returns one active job by its stable identifier.
-    #[must_use]
     pub fn job_by_id(&self, work_id: Digest) -> Option<&JobState> {
         self.book.jobs.get(&work_id)
     }
@@ -378,6 +413,12 @@ impl Channel<PaymentFunding> {
     /// Iterates all active jobs in deterministic work-id order.
     pub fn jobs(&self) -> impl ExactSizeIterator<Item = &JobState> {
         self.book.jobs.values()
+    }
+
+    /// Open jobs authorized by this payer, independent of which side owns the journal.
+    pub fn jobs_paid_by(&self, payer: Side) -> impl Iterator<Item = &JobState> {
+        self.jobs()
+            .filter(move |job| job.authorization.worker.other() == payer)
     }
 
     /// Returns an archived terminal by work ID.
@@ -393,8 +434,8 @@ impl Channel<PaymentFunding> {
 
     /// Returns the largest proposal nonce ever admitted.
     #[must_use]
-    pub const fn proposal_nonce_high_water(&self) -> u64 {
-        self.book.proposal_nonce_high_water
+    pub fn proposal_nonce_high_water(&self, payer: Side) -> u64 {
+        self.book.proposal_nonce_high_water(payer)
     }
 
     /// Returns the retained payment with the largest cumulative amount.
@@ -404,12 +445,13 @@ impl Channel<PaymentFunding> {
     /// what was agreed, and offering them again is idempotent rather than
     /// a second payment.
     #[must_use]
-    pub fn last_payment(&self) -> Option<PaidCertificate> {
+    pub fn last_payment(&self, payer: Side) -> Option<PaidCertificate> {
         self.book
             .terminals
             .values()
             .filter_map(Self::payment_from_terminal)
-            .max_by_key(|payment| payment.certificate.earned_cumulative())
+            .filter(|payment| payment.certificate.payer == payer)
+            .max_by_key(|payment| payment.certificate.cumulative)
     }
 
     /// Returns the retained payment for one work ID.
@@ -469,9 +511,9 @@ impl Channel<PaymentFunding> {
     ///
     /// Selects the largest cumulative certificate across completed jobs.
     #[must_use]
-    pub fn max_executable_certificate(&self) -> u64 {
-        self.last_payment()
-            .map_or(0, |payment| payment.certificate.earned_cumulative())
+    pub fn max_executable_certificate(&self, payer: Side) -> u64 {
+        self.last_payment(payer)
+            .map_or(0, |payment| payment.certificate.cumulative)
     }
 
     /// Returns the certified block this endpoint last read its channel
@@ -486,125 +528,83 @@ impl Channel<PaymentFunding> {
         self.funding.cursor
     }
 
-    /// Returns the timestamp of the cursor's block, in milliseconds:
-    /// the clock close deadlines are measured on. Zero before the first
-    /// read.
-    #[must_use]
-    pub const fn certified_at_ms(&self) -> u64 {
-        self.funding.certified_at_ms
-    }
-
-    /// Returns the pending-close slot as the cursor's block held it.
-    #[must_use]
-    pub const fn pending(&self) -> Option<PendingPaymentClose> {
+    pub const fn pending(&self) -> Option<Contest> {
         self.funding.pending
     }
 
-    /// Returns the close start this endpoint signed and retains.
-    ///
-    /// What a resubmission sends, and only while
-    /// [`Self::includable_close_start`] still offers it: the record
-    /// itself is never taken back — nothing on this journal is — but a
-    /// signature whose window has passed is history rather than a
-    /// pending close.
-    #[must_use]
-    pub const fn close_prepared(&self) -> Option<&PaymentCloseStart> {
-        match &self.funding.close_prepared {
-            Some(start) => Some(start),
-            None => None,
+    pub fn agreed_consent(&self) -> Option<&crate::work_close::AgreedConsent> {
+        self.funding.agreed_consent.as_deref()
+    }
+
+    pub(crate) fn check_agreed_lanes(&self, lanes: [u64; 2]) -> Result<(), ChannelStateError> {
+        for payer in Side::ALL {
+            let i = payer.index();
+            if lanes[i] > self.channel().payment_terms().side[i].cap
+                || lanes[i] < self.max_executable_certificate(payer)
+                || self.pending().is_some_and(|r| lanes[i] < r.lanes[i])
+            {
+                return Err(ChannelStateError::Malformed);
+            }
         }
-    }
-
-    /// Returns the retained close start while `height` is still inside
-    /// the window it could be included in.
-    ///
-    /// The one predicate that decides both halves of a resubmission: it
-    /// is why an endpoint offers the retained bytes again instead of
-    /// signing, and it is why the journal refuses to replace them. A
-    /// second spelling of it would let the two disagree about which
-    /// start this channel is closing with.
-    #[must_use]
-    pub fn includable_close_start(&self, height: u64) -> Option<&PaymentCloseStart> {
-        self.funding
-            .close_prepared
-            .as_deref()
-            .filter(|start| height <= start.valid_through_height())
-    }
-
-    /// Returns the finalized contest on this channel's payment edge,
-    /// and the party that opened it.
-    #[must_use]
-    pub const fn close_opened(&self) -> Option<(StartId, Party)> {
-        match self.funding.close_opened {
-            Some(contest) => Some((contest.start_id, contest.opener)),
-            None => None,
+        if lanes[self.side.index()]
+            != self
+                .max_executable_certificate(self.side)
+                .max(self.pending().map_or(0, |r| r.lanes[self.side.index()]))
+        {
+            return Err(ChannelStateError::Malformed);
         }
+        Ok(())
     }
 
-    /// The journaled contest on this edge.
-    #[must_use]
-    pub const fn open_contest(&self) -> Option<OpenContest> {
-        self.funding.close_opened
+    pub(crate) fn check_drained(&self) -> Result<(), ChannelStateError> {
+        if self.funding.unpaid_through != 0 && self.cursor().0 <= self.funding.unpaid_through {
+            return Err(ChannelStateError::WrongPhase {
+                step: "draining payer jobs",
+                phase: "unpaid",
+            });
+        }
+        for job in self
+            .jobs()
+            .filter(|j| j.authorization().worker != self.side)
+        {
+            if self.channel().deadlines(job.authorization())?.payment.get() >= self.cursor().0 {
+                return Err(ChannelStateError::WrongPhase {
+                    step: "draining payer jobs",
+                    phase: job.phase().name(),
+                });
+            }
+        }
+        Ok(())
     }
 
-    /// Returns the answer this endpoint has already fixed for the
-    /// contest on this edge, if it has fixed one.
-    ///
-    /// Present says the answer is chosen, not that anyone has it: the
-    /// record is on the disk before the submission it authorises, so a
-    /// crash in between leaves this present and consensus empty. What it
-    /// is for is refusing a *different* answer to the same contest —
-    /// [`Self::answerable_contest`] is what says whether one is still
-    /// owed.
-    #[must_use]
-    pub const fn close_responded(&self) -> Option<RespondedContest> {
-        self.funding.close_responded
-    }
-
-    /// Returns the contest this endpoint owes an answer to, with the
-    /// certificate that answers it.
-    ///
-    /// Five conditions, and every one of them is frozen the moment the
-    /// contest is journaled — which is why an endpoint that fails them
-    /// gains nothing by waiting, and must not stop reading blocks over
-    /// an answer it will never be able to give:
-    ///
-    /// - this journal is the provider's, because only a certificate's
-    ///   beneficiary may spend it;
-    /// - the edge has not already settled;
-    /// - the opener is the client, since a contest this endpoint opened
-    ///   is one it already put its own evidence into;
-    /// - no answer has landed, and the cursor's block time is strictly
-    ///   inside the response window, the kernel's own rule for a late
-    ///   answer;
-    /// - and the certificate on this disk strictly exceeds what the
-    ///   contest claims, or the one answer the window admits would buy
-    ///   nothing.
-    ///
-    /// The certificate rides along because the answer is not a choice:
-    /// these two values determine it, so every caller that derives the
-    /// answer derives the same one.
-    #[must_use]
-    pub fn answerable_contest(&self) -> Option<(OpenContest, (EarnedCertificate, Sig))> {
-        if self.role != Role::Provider
-            || self.funding.close_settled.is_some()
+    pub fn signatures_frozen(&self) -> bool {
+        let now = hellas_kernel::BlockHeight::new(self.cursor().0);
+        self.pending().is_some()
+            || self.close_settled().is_some()
+            || self.includable_close_start(now.get()).is_some()
             || self
-                .funding
-                .pending
-                .is_some_and(|pending| pending.responded())
-        {
-            return None;
-        }
-        let contest = self.funding.close_opened?;
-        if contest.opener != Party::Maker
-            || self.funding.certified_at_ms >= contest.response_deadline_ms
-        {
-            return None;
-        }
-        let certificate = self
-            .executable_certificate()
-            .filter(|(certificate, _)| certificate.earned_cumulative() > contest.claimed)?;
-        Some((contest, certificate))
+                .agreed_consent()
+                .is_some_and(|s| s.validity.contains(now))
+    }
+
+    pub fn close_prepared(&self) -> Option<&Move> {
+        self.funding.close_prepared.as_deref()
+    }
+
+    pub fn close_intent(&self) -> Option<Validity> {
+        self.funding
+            .close_intent
+            .filter(|v| self.cursor().0 <= v.through)
+    }
+
+    pub fn includable_close_start(&self, height: u64) -> Option<&Move> {
+        self.close_prepared().filter(
+            |m| matches!(m.action, ChannelAction::Start{validity,..} if height<=validity.through),
+        )
+    }
+
+    pub fn close_responded(&self) -> Option<&Move> {
+        self.funding.close_responded.as_deref()
     }
 
     /// Returns the finalized close of this channel's payment edge.
@@ -620,33 +620,20 @@ impl Channel<PaymentFunding> {
     /// [`Self::max_executable_certificate`] answers "how much", and this
     /// answers "with what".
     #[must_use]
-    pub fn executable_certificate(&self) -> Option<(EarnedCertificate, Sig)> {
-        self.last_payment()
+    pub fn executable_certificate(&self, payer: Side) -> Option<(LaneCert, Sig)> {
+        self.last_payment(payer)
             .map(|payment| (payment.certificate, payment.certificate_signature))
     }
 
-    /// Whether this channel is closing now.
-    ///
-    /// True while a close start of this endpoint's could still be
-    /// included, and from the moment a contest is finalized on this
-    /// edge or the edge is gone. It is the cutoff: while it holds, no
-    /// job is admitted and no certificate is credited, because a close
-    /// cannot carry what it did not know about.
-    ///
-    /// A start that can no longer be included is not a closing channel,
-    /// and that is [`Self::includable_close_start`]'s judgement rather
-    /// than a second one. The cursor is contiguous, so every block in
-    /// that start's window was read: had it opened a contest,
-    /// [`Self::close_opened`] would say so. It did not, it never will,
-    /// and a channel shut for good by a signature that reached no block
-    /// is a channel whose certificate can never be spent — the endpoint
-    /// would have to close it to be paid, and closing is the thing it
-    /// could no longer do.
+    /// New work stops during a drain, during a live consent or Start, and after a contest begins.
     #[must_use]
     pub fn is_closing(&self) -> bool {
-        self.funding.close_opened.is_some()
+        self.funding.pending.is_some()
             || self.funding.close_settled.is_some()
-            || self.includable_close_start(self.funding.cursor.0).is_some()
+            || self.close_intent().is_some()
+            || (self.funding.close_intent.is_some()
+                && self.funding.close_prepared.is_none()
+                && self.agreed_consent().is_none())
     }
 
     fn refuse_if_closing(&self, step: &'static str) -> Result<(), ChannelStateError> {
@@ -656,20 +643,18 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    const fn client_key(&self) -> Key {
-        self.funding.channel.client_key()
-    }
-
-    const fn provider_key(&self) -> Key {
-        self.funding.channel.provider_key()
-    }
-
     const fn network(&self) -> NetworkId {
         self.funding.channel.network()
     }
 
-    fn require_role(&self, step: &'static str, role: Role) -> Result<(), ChannelStateError> {
-        if self.role == role {
+    fn require_role(
+        &self,
+        id: Digest,
+        step: &'static str,
+        role: Role,
+    ) -> Result<(), ChannelStateError> {
+        let job = self.book.open_job(id, step)?;
+        if self.job_role(job.authorization.worker) == role {
             Ok(())
         } else {
             Err(ChannelStateError::WrongRole {
@@ -694,12 +679,9 @@ impl Channel<PaymentFunding> {
             // the per-frame hot path. The arms mirror apply_plaintext:
             // any doubt falls through to the full apply and its refusal.
             ChannelRecord::PlaintextReleased { work_id } => {
-                self.role == Role::Provider
-                    && self
-                        .book
-                        .jobs
-                        .get(work_id)
-                        .is_some_and(|job| job.phase.delivered())
+                self.book.jobs.get(work_id).is_some_and(|job| {
+                    job.authorization.worker == self.side && job.phase.delivered()
+                })
             }
             _ => false,
         }
@@ -728,15 +710,14 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         match record {
             ChannelRecord::ProposalExchange { work_id, pending } => {
-                self.require_role("recording proposal exchange", Role::Client)?;
+                self.require_role(*work_id, "recording proposal exchange", Role::Client)?;
                 self.book.proposal_exchange(*work_id, *pending)
             }
             ChannelRecord::Anchored {
                 height,
                 payload,
-                certified_at_ms,
                 pending,
-            } => self.apply_anchored(*height, payload, *certified_at_ms, pending.as_ref()),
+            } => self.apply_anchored(*height, payload, *pending),
             ChannelRecord::JobProposed {
                 authorization,
                 client_signature,
@@ -749,8 +730,13 @@ impl Channel<PaymentFunding> {
                     .jobs
                     .get(&work)
                     .is_some_and(|job| job.result.is_some());
-                self.validate_root(work, authorization.retention, *retained_tree, later)?;
-                if retained_tree.is_some() && self.role != Role::Client {
+                self.validate_root(
+                    work,
+                    hellas_rpc::Retention::from(authorization.retention.should_retain()),
+                    *retained_tree,
+                    later,
+                )?;
+                if retained_tree.is_some() && authorization.worker == self.side {
                     return Err(ChannelStateError::Malformed);
                 }
                 let applied = self.apply_proposed(
@@ -775,7 +761,12 @@ impl Channel<PaymentFunding> {
                     return self.apply_accepted(*work_id, *provider_signature, verifier);
                 };
                 let later = job.result.is_some();
-                self.validate_root(*work_id, job.authorization.retention, *retained_tree, later)?;
+                self.validate_root(
+                    *work_id,
+                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
+                    *retained_tree,
+                    later,
+                )?;
                 let applied = self.apply_accepted(*work_id, *provider_signature, verifier)?;
                 Ok(if later {
                     applied
@@ -803,7 +794,7 @@ impl Channel<PaymentFunding> {
                 };
                 self.validate_root(
                     *work_id,
-                    job.authorization.retention,
+                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
                     *retained_tree,
                     job.result.is_none(),
                 )?;
@@ -818,6 +809,9 @@ impl Channel<PaymentFunding> {
                 Ok(self.record_root(*work_id, *retained_tree, applied))
             }
             ChannelRecord::PlaintextReleased { work_id } => self.apply_plaintext(*work_id),
+            ChannelRecord::ResultWitnessed { signed } => {
+                self.apply_result_witness(*signed, verifier)
+            }
             ChannelRecord::ResultVerified { work_id } => {
                 self.apply_verified(*work_id, metadata_only, supplied)
             }
@@ -828,30 +822,54 @@ impl Channel<PaymentFunding> {
                     .get(work_id)
                     .is_some_and(|job| job.provider_signature.is_none());
                 let applied = self.apply_terminated(*work_id, outcome, verifier)?;
+                if !self.funding.contest_jobs.contains_key(work_id) {
+                    self.funding.result_witnesses.remove(work_id);
+                }
                 if unaccepted {
                     self.funding.retained_roots.remove(work_id);
                 }
                 Ok(applied)
             }
-            ChannelRecord::ClosePrepared { start } => self.apply_close_prepared(start),
-            ChannelRecord::CloseOpened {
-                start_id,
-                opener,
-                response_deadline_ms,
-                claimed,
-            } => self.apply_close_opened(OpenContest {
-                start_id: *start_id,
-                opener: *opener,
-                response_deadline_ms: *response_deadline_ms,
-                claimed: *claimed,
-            }),
-            ChannelRecord::CloseResponded {
-                start_id,
-                response_digest,
-            } => self.apply_close_responded(RespondedContest {
-                start_id: *start_id,
-                response_digest: *response_digest,
-            }),
+            ChannelRecord::CloseIntent { validity } => {
+                if self.close_intent() == Some(*validity) {
+                    return Ok(Applied::Redundant);
+                }
+                if !validity.contains(hellas_kernel::BlockHeight::new(self.cursor().0))
+                    || (self.close_intent().is_some()
+                        && (self.close_prepared().is_some() || self.agreed_consent().is_some()))
+                    || self.close_settled().is_some()
+                {
+                    return Err(ChannelStateError::Closing {
+                        step: "recording close intent",
+                    });
+                }
+                self.funding.close_intent = Some(*validity);
+                self.funding.close_prepared = None;
+                self.funding.agreed_consent = None;
+                Ok(Applied::Changed)
+            }
+            ChannelRecord::AgreedConsent { consent } => {
+                if self.agreed_consent() == Some(consent.as_ref()) {
+                    return Ok(Applied::Redundant);
+                }
+                if self.close_settled().is_some()
+                    || self.agreed_consent().is_some()
+                    || self.close_intent() != Some(consent.validity)
+                    || consent.side != self.side
+                    || consent.contest != crate::work_close::agreed_facts(self)
+                    || !consent.check(self.channel(), verifier)
+                {
+                    return Err(ChannelStateError::Malformed);
+                }
+                self.check_agreed_lanes(consent.lanes)?;
+                self.check_drained()?;
+                self.funding.agreed_consent = Some(consent.clone());
+                Ok(Applied::Changed)
+            }
+            ChannelRecord::ClosePrepared { start } => self.apply_close_prepared(start, verifier),
+            ChannelRecord::CloseResponded { answer } => {
+                self.apply_close_responded(answer, verifier)
+            }
             ChannelRecord::CloseSettled { height, payload } => {
                 self.apply_close_settled(CloseSettlement {
                     height: *height,
@@ -861,77 +879,61 @@ impl Channel<PaymentFunding> {
         }
     }
 
-    /// The pending slot a read reports must be the journaled contest's,
-    /// as consensus advances it: same contest, same deadline and claim,
-    /// within this edge's capacity.
-    fn check_pending(&self, pending: &PendingPaymentClose) -> Result<(), ChannelStateError> {
-        let contest = self
-            .funding
-            .close_opened
-            .ok_or(ChannelStateError::Malformed)?;
-        if pending.payment_edge() != self.channel().payment_edge()
-            || pending.start_id() != contest.start_id
-            || pending.opener_role() != contest.opener
-            || pending.response_deadline_ms() != contest.response_deadline_ms
-            || pending.start_cumulative() != contest.claimed
-            || pending.final_cumulative() < contest.claimed
-            || pending.final_cumulative() > self.settlement().capacity()
-            || pending.penalty_amount() != self.channel().payment_terms().omission_bond
+    fn check_pending(&self, pending: &Contest) -> Result<(), ChannelStateError> {
+        if pending.edge != self.channel().payment_edge()
+            || Side::ALL.into_iter().any(|side| {
+                pending.lanes[side.index()] > self.channel().payment_terms().side[side.index()].cap
+            })
         {
             return Err(ChannelStateError::Malformed);
         }
         Ok(())
     }
 
-    /// Moves the cursor forward to a certified read of this channel.
-    ///
-    /// The rule is [`Self::anchoring`]. The slot it carries must be the
-    /// journaled contest, and it can only advance: an answer once seen
-    /// stays answered, the settled amount never falls, and an owner
-    /// action once taken is not undone. A slot that has gone while the
-    /// edge stands is a contest consensus never closes that way.
     fn apply_anchored(
         &mut self,
         height: u64,
         payload: &[u8; 32],
-        certified_at_ms: u64,
-        pending: Option<&PendingPaymentClose>,
+        pending: Option<Contest>,
     ) -> Result<Applied, ChannelStateError> {
         let applied = self.anchoring(height, payload)?;
-        match (pending, self.funding.pending) {
-            (Some(next), previous) => {
-                self.check_pending(next)?;
-                if previous.is_some_and(|held| {
-                    (held.responded() && !next.responded())
-                        || next.final_cumulative() < held.final_cumulative()
-                        || held
-                            .owner_signed()
-                            .iter()
-                            .zip(next.owner_signed())
-                            .any(|(before, after)| *before && !after)
-                }) {
-                    return Err(ChannelStateError::Malformed);
-                }
-            }
-            (None, _) => {
-                if self.funding.close_opened.is_some() && self.funding.close_settled.is_none() {
-                    return Err(ChannelStateError::Malformed);
-                }
+        if let Some(record) = pending {
+            self.check_pending(&record)?;
+        }
+        if let Some(previous) = self.funding.pending {
+            match pending {
+                Some(next)
+                    if next.start_id == previous.start_id
+                        && next.start_height == previous.start_height
+                        && next.kind == previous.kind
+                        && next.claim == previous.claim
+                        && Side::ALL.into_iter().all(|s| {
+                            let i = s.index();
+                            next.lanes[i] >= previous.lanes[i]
+                                && (!previous.spoke[i] || next.spoke[i])
+                                && (!previous.exit[i] || next.exit[i])
+                                && (!previous.slashed[i] || next.slashed[i])
+                        }) => {}
+                None if self.funding.close_settled.is_some() => {}
+                _ => return Err(ChannelStateError::Malformed),
             }
         }
-        if applied == Applied::Redundant
-            && (certified_at_ms != self.funding.certified_at_ms
-                || pending.copied() != self.funding.pending)
+        if self.pending().is_none()
+            && let Some(record) = pending
         {
-            return Err(ChannelStateError::Malformed);
-        }
-        if certified_at_ms < self.funding.certified_at_ms {
-            return Err(ChannelStateError::Malformed);
+            self.funding.contest_jobs = self
+                .jobs()
+                .filter(|job| self.contest_job_eligible(&job.authorization, &record))
+                .filter_map(|job| Self::signed_job(job).map(|signed| (job.work_id, signed)))
+                .collect();
         }
         self.funding.cursor = (height, *payload);
-        self.funding.certified_at_ms = certified_at_ms;
-        self.funding.pending = pending.copied();
-        Ok(applied)
+        let changed = self.funding.pending != pending;
+        self.funding.pending = pending;
+        if pending.is_none() && self.funding.close_settled.is_some() {
+            self.funding.close_responded = None;
+        }
+        Ok(if changed { Applied::Changed } else { applied })
     }
 
     /// Whether a certified read at `height` may move this journal's
@@ -955,12 +957,7 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         let (held_height, held_payload) = self.funding.cursor;
         if (height, *payload) == (held_height, held_payload) {
-            // The origin block itself, before any read was recorded at it.
-            return Ok(if self.funding.certified_at_ms == 0 {
-                Applied::Changed
-            } else {
-                Applied::Redundant
-            });
+            return Ok(Applied::Redundant);
         }
         if height < held_height {
             return Err(ChannelStateError::CursorBehind {
@@ -974,156 +971,134 @@ impl Channel<PaymentFunding> {
         Ok(Applied::Changed)
     }
 
-    /// Retains this endpoint's own signed close start, and shuts the
-    /// channel.
-    ///
-    /// A start already held is returned as the retry it is. A
-    /// *different* start replaces it only when the cursor has passed
-    /// the last height the held one could have been included at — and
-    /// that is not an approximation of the three facts §12 asks a
-    /// snapshot for, it is those facts. The cursor is contiguous, so
-    /// every block up to it was read: had any contest opened on this
-    /// edge, [`ChannelRecord::CloseOpened`] would be on this disk, and
-    /// had the edge been closed, [`ChannelRecord::CloseSettled`] would
-    /// be. Both refuse below. What remains — the held signature can no
-    /// longer be included anywhere — is exactly what the cursor says.
-    fn apply_close_prepared(
+    fn apply_close_prepared<V: SigVerifier>(
         &mut self,
-        start: &PaymentCloseStart,
+        start: &Move,
+        verifier: &V,
     ) -> Result<Applied, ChannelStateError> {
-        if self.funding.close_prepared.as_deref() == Some(start) {
+        if self.close_prepared() == Some(start) {
             return Ok(Applied::Redundant);
         }
-        if self.funding.close_opened.is_some() || self.funding.close_settled.is_some() {
-            return Err(ChannelStateError::Closing {
-                step: "signing a close start",
-            });
+        self.check_close_start(start, verifier)?;
+        let ChannelAction::Start {
+            validity,
+            opener,
+            own,
+            owed,
+            ..
+        } = &start.action
+        else {
+            return Err(ChannelStateError::Malformed);
+        };
+        let received = self.executable_certificate(opener.other());
+        if self.close_intent() != Some(*validity)
+            || self.pending().is_some()
+            || self.close_settled().is_some()
+            || self.close_prepared().is_some()
+            || *own != self.max_executable_certificate(*opener)
+            || owed.as_ref().map(|s| s.cert) != received.map(|(c, _)| c)
+        {
+            return Err(ChannelStateError::Malformed);
         }
-        if let Some(job) = self.book.jobs.values().next() {
-            return Err(ChannelStateError::WrongPhase {
-                step: "signing a close start",
-                phase: job.phase.name(),
-            });
-        }
-        // The start is about this channel, and it is this endpoint's to
-        // sign. Only the beneficiary of a certificate can be the
-        // provider, so a journal signing in the other role would be
-        // building a close for the other party.
-        self.check_close_start(start)?;
-        let (cursor_height, _) = self.funding.cursor;
-        if self.includable_close_start(cursor_height).is_some() {
-            return Err(ChannelStateError::Conflict {
-                what: "a close start that can still be included",
-            });
-        }
+        self.check_drained()?;
         self.funding.close_prepared = Some(Box::new(start.clone()));
         Ok(Applied::Changed)
     }
 
-    /// Records the contest a finalized start opened, and who opened it.
-    ///
-    /// Refused once the edge is gone, and that is the rule that makes
-    /// the watcher's ordering visible: a block carrying a start and the
-    /// close that ends it is one history read in the validator's order
-    /// and another read backwards, and only one of them is a history
-    /// this journal takes.
-    ///
-    /// Refused too while a job is open, and that is the cutoff itself.
-    /// Nothing after this record credits a certificate, so a job still
-    /// in flight is a job that can no longer be paid for, and leaving
-    /// it open would leave an endpoint holding a result it may still
-    /// release for a payment that can never arrive. The watcher ends it
-    /// first — see `work_close::observe` — and this refusal is what
-    /// makes that the only order a journal can be written or replayed
-    /// in.
-    fn apply_close_opened(&mut self, contest: OpenContest) -> Result<Applied, ChannelStateError> {
-        if self.funding.close_opened == Some(contest) {
-            return Ok(Applied::Redundant);
-        }
-        if self.funding.close_settled.is_some() {
-            return Err(ChannelStateError::Closing {
-                step: "opening a close contest",
-            });
-        }
-        if self.funding.close_opened.is_some() {
-            return Err(ChannelStateError::Conflict {
-                what: "this edge's close contest",
-            });
-        }
-        self.refuse_open_job("opening a close contest")?;
-        self.funding.close_opened = Some(contest);
-        Ok(Applied::Changed)
-    }
-
-    /// Records the one answer this endpoint gives the open contest.
-    ///
-    /// The answer is checked, not taken on trust, and against the two
-    /// things that fix it: [`Self::answerable_contest`] must still owe
-    /// one — provider role, client opener, open window, a superior
-    /// certificate — and the digest must be the one those two derive.
-    /// An arbitrary digest accepted here would be worse than useless:
-    /// it would say this contest is answered while the answer that
-    /// actually spends the certificate is still unsent, and the journal
-    /// would then refuse that answer as a disagreement.
-    ///
-    /// The same answer again is the retry it is: an endpoint that died
-    /// between this write and the submission it authorises re-derives
-    /// the answer from the contest and the certificate — both of which
-    /// are frozen by [`Self::apply_close_opened`], which shuts the
-    /// channel to new work — and offers exactly these bytes again. A
-    /// *different* answer to the same contest is refused, because the
-    /// window admits one and a second would be this endpoint disagreeing
-    /// with itself about what it already sent.
-    fn apply_close_responded(
-        &mut self,
-        answer: RespondedContest,
-    ) -> Result<Applied, ChannelStateError> {
-        if self.funding.close_responded == Some(answer) {
-            return Ok(Applied::Redundant);
-        }
-        if self.funding.close_responded.is_some() {
-            return Err(ChannelStateError::Conflict {
-                what: "this contest's answer",
-            });
-        }
-        self.require_role("answering a close contest", Role::Provider)?;
-        if self.funding.close_settled.is_some() {
-            return Err(ChannelStateError::Closing {
-                step: "answering a close contest",
-            });
-        }
-        let Some((contest, certificate)) = self.answerable_contest() else {
-            return Err(ChannelStateError::WrongPhase {
-                step: "answering a close contest",
-                phase: "owed no answer",
-            });
+    fn check_answer<V: SigVerifier>(
+        &self,
+        answer: &Move,
+        verifier: &V,
+    ) -> Result<(), ChannelStateError> {
+        use hellas_kernel::{concede_digest, respond_digest, verify_party};
+        let channel = self.channel();
+        let n = channel.network();
+        let e = channel.payment_edge();
+        let t = channel.payment_terms_hash();
+        let (id, side, auth, digest) = match &answer.action {
+            ChannelAction::Respond {
+                start_id,
+                side,
+                cert,
+                auth,
+            } if cert.cert.payer == side.other()
+                && cert.cert.edge == e
+                && cert.cert.terms_hash == t
+                && verify_party(
+                    verifier,
+                    &cert.auth,
+                    channel.payment_terms().parties.get(cert.cert.payer),
+                    cert.cert.digest(n),
+                ) =>
+            {
+                (
+                    *start_id,
+                    *side,
+                    auth,
+                    respond_digest(n, e, t, *start_id, *side, &cert.cert),
+                )
+            }
+            ChannelAction::Concede {
+                start_id,
+                side,
+                auth,
+            } => (
+                *start_id,
+                *side,
+                auth,
+                concede_digest(n, e, t, *start_id, *side),
+            ),
+            _ => return Err(ChannelStateError::Malformed),
         };
-        if contest.start_id != answer.start_id {
-            return Err(ChannelStateError::WrongChannel {
-                field: "close response start_id",
-            });
-        }
-        if answer.response_digest
-            != crate::work_close::response_body_digest(
-                &self.funding.channel,
-                answer.start_id,
-                &certificate.0,
+        if answer.edge != e
+            || answer.terms.hash() != t
+            || side != self.side
+            || self.pending().is_none_or(|r| r.start_id != id)
+            || !verify_party(
+                verifier,
+                auth,
+                channel.payment_terms().parties.get(side),
+                digest,
             )
         {
-            return Err(ChannelStateError::WrongChannel {
-                field: "close response digest",
-            });
+            return Err(ChannelStateError::Malformed);
         }
-        self.funding.close_responded = Some(answer);
+        Ok(())
+    }
+
+    fn apply_close_responded<V: SigVerifier>(
+        &mut self,
+        answer: &Move,
+        verifier: &V,
+    ) -> Result<Applied, ChannelStateError> {
+        if self.close_responded() == Some(answer) {
+            return Ok(Applied::Redundant);
+        }
+        self.check_answer(answer, verifier)?;
+        let record = self.pending().ok_or(ChannelStateError::Malformed)?;
+        let incoming = self.side.other();
+        let floor = record.lanes[incoming.index()];
+        let highest = self.max_executable_certificate(incoming);
+        if self.close_responded().is_some()
+            || record.turn(
+                self.side,
+                hellas_kernel::BlockHeight::new(self.cursor().0),
+                self.channel().payment_terms().timing.response,
+            ) != hellas_kernel::TurnStatus::Open
+            || !match &answer.action {
+                ChannelAction::Respond { cert, .. } => {
+                    cert.cert.cumulative == highest && highest > floor
+                }
+                ChannelAction::Concede { .. } => highest <= floor,
+                _ => false,
+            }
+        {
+            return Err(ChannelStateError::Malformed);
+        }
+        self.funding.close_responded = Some(Box::new(answer.clone()));
         Ok(Applied::Changed)
     }
 
-    /// Records the close that consumed this edge.
-    ///
-    /// It refuses an open job for the reason above, and it is a
-    /// separate arrival rather than a consequence of one: a cooperative
-    /// freeze consumes the edge with no contest in front of it, so this
-    /// is reachable without [`Self::apply_close_opened`] ever running.
     fn apply_close_settled(
         &mut self,
         settlement: CloseSettlement,
@@ -1138,6 +1113,8 @@ impl Channel<PaymentFunding> {
         }
         self.refuse_open_job("closing the payment edge")?;
         self.funding.close_settled = Some(settlement);
+        self.funding.contest_jobs.clear();
+        self.funding.result_witnesses.clear();
         self.funding.retained_roots.clear();
         Ok(Applied::Changed)
     }
@@ -1161,9 +1138,23 @@ impl Channel<PaymentFunding> {
     /// price against the finalized height — are `check_authorization`'s,
     /// and a second spelling of them here would be a second chance to
     /// spell them differently.
+    fn check_job_anchor(&self, anchor: hellas_kernel::WorkAnchor) -> Result<(), ChannelStateError> {
+        let height = anchor.height.get();
+        let (cursor, payload) = self.cursor();
+        if height < self.funding.origin_height
+            || height > cursor
+            || (height == cursor && anchor.payload.as_bytes() != &payload)
+        {
+            return Err(ChannelStateError::WrongChannel {
+                field: "proposal anchor",
+            });
+        }
+        Ok(())
+    }
+
     fn check_authorization(
         &self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         prepared_input: &[u8],
         replaying: bool,
     ) -> Result<(), ChannelStateError> {
@@ -1172,6 +1163,8 @@ impl Channel<PaymentFunding> {
                 field: "channel_id",
             });
         }
+        self.check_job_anchor(authorization.anchor)?;
+        self.funding.channel.deadlines(authorization)?;
         if replaying {
             return if prepared_input.is_empty() {
                 Ok(())
@@ -1188,62 +1181,61 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    /// Checks one retained close start against the channel and role it
-    /// was signed for.
-    ///
-    /// One spelling, asked when the start is signed and again when a
-    /// checkpoint carrying it is opened. It does not ask whether the
-    /// start may still be *included* — that is the cursor's judgement
-    /// and it moves — only whether it is this endpoint's start for this
-    /// channel over the certificate this journal holds.
-    fn check_close_start(&self, start: &PaymentCloseStart) -> Result<(), ChannelStateError> {
-        let certificate = self
-            .executable_certificate()
-            .map(|(certificate, sig)| {
-                let channel = &self.funding.channel;
-                let authority = channel
-                    .payment_terms()
-                    .parties()
-                    .maker()
-                    .authority_of(channel.client_key())
-                    .ok_or(ChannelStateError::WrongChannel {
-                        field: "close start certificate signer",
-                    })?;
-                Ok::<_, ChannelStateError>((certificate, PartyAuth::new(authority, sig.into())))
+    fn check_close_start<V: SigVerifier>(
+        &self,
+        start: &Move,
+        verifier: &V,
+    ) -> Result<(), ChannelStateError> {
+        let ChannelAction::Start {
+            opener,
+            own,
+            owed,
+            validity,
+            auth,
+        } = &start.action
+        else {
+            return Err(ChannelStateError::Malformed);
+        };
+        let channel = self.channel();
+        let t = channel.payment_terms_hash();
+        let e = channel.payment_edge();
+        let n = channel.network();
+        let parties = channel.payment_terms().parties;
+        if start.edge != e
+            || start.terms.hash() != t
+            || *opener != self.side
+            || owed.as_ref().is_some_and(|s| {
+                s.cert.edge != e
+                    || s.cert.terms_hash != t
+                    || s.cert.payer != opener.other()
+                    || !hellas_kernel::verify_party(
+                        verifier,
+                        &s.auth,
+                        parties.get(s.cert.payer),
+                        s.cert.digest(n),
+                    )
             })
-            .transpose()?;
-        for (field, holds) in [
-            (
-                "close start payment_edge",
-                start.payment_edge() == self.funding.channel.payment_edge(),
-            ),
-            (
-                "close start payment_terms_hash",
-                start.terms().hash() == self.funding.channel.payment_terms_hash(),
-            ),
-            (
-                "close start opener_role",
-                start.opener_role()
-                    == match self.role {
-                        Role::Client => Party::Maker,
-                        Role::Provider => Party::Taker,
-                    },
-            ),
-            (
-                "close start certificate",
-                start.certificate().cloned() == certificate,
-            ),
-        ] {
-            if !holds {
-                return Err(ChannelStateError::WrongChannel { field });
-            }
+        {
+            return Err(ChannelStateError::Malformed);
+        }
+        let digest = hellas_kernel::start_digest(
+            n,
+            e,
+            t,
+            *opener,
+            *own,
+            owed.as_ref().map(|s| &s.cert),
+            *validity,
+        );
+        if !hellas_kernel::verify_party(verifier, auth, parties.get(*opener), digest) {
+            return Err(ChannelStateError::Malformed);
         }
         Ok(())
     }
 
     fn apply_proposed<V: SigVerifier>(
         &mut self,
-        authorization: &PaidJobAuthorizationV2,
+        authorization: &WorkAuthorization,
         client_signature: Sig,
         prepared_input: &bytes::Bytes,
         verifier: &V,
@@ -1272,12 +1264,12 @@ impl Channel<PaymentFunding> {
         self.refuse_if_closing("proposing a job")?;
 
         self.check_authorization(authorization, prepared_input, metadata_only)?;
-        if authorization.proposal_nonce <= self.book.proposal_nonce_high_water {
-            return Err(ChannelStateError::WrongChannel {
-                field: "proposal_nonce",
-            });
-        }
-        if !verifier.verify_sig(client_signature, self.client_key(), signing_hash(work_id)) {
+        if !verifier.verify_sig(
+            client_signature,
+            self.channel().signer(authorization.worker.other()),
+            self.channel()
+                .job_consent(work_id, authorization.worker.other()),
+        ) {
             return Err(ChannelStateError::BadSignature {
                 slot: "authorization",
                 party: "the client",
@@ -1289,9 +1281,9 @@ impl Channel<PaymentFunding> {
         // only the provider's: the client is the party that would default
         // on it. Every open job holds its price against both until its
         // terminal, so concurrent jobs cannot over-commit either.
-        self.check_capacity(authorization.price)?;
-        if self.role == Role::Provider {
-            self.check_compute_limit(authorization.price)?;
+        self.check_capacity(authorization.worker.other(), authorization.price)?;
+        if self.side == authorization.worker {
+            self.check_compute_limit(authorization.worker.other(), authorization.price)?;
         }
 
         self.book.propose(
@@ -1305,7 +1297,7 @@ impl Channel<PaymentFunding> {
                 result: None,
                 transcript: bytes::Bytes::new(),
             },
-            self.role,
+            self.job_role(authorization.worker),
         )
     }
 
@@ -1326,37 +1318,49 @@ impl Channel<PaymentFunding> {
             });
         }
         let (height, _) = self.funding.cursor;
+        let acceptance = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .acceptance
+            .get();
         // The provider must journal its signature before the deadline. The
         // client may recover that already released signature after a lost
         // response; recording evidence does not authorize new provider work.
-        if self.role == Role::Provider && height > job.authorization.acceptance_deadline {
+        if self.side == job.authorization.worker && height > acceptance {
             return Err(ChannelStateError::AcceptanceLate {
                 now: FinalizedHeight(height).diagnostic(),
-                deadline: FinalizedHeight(job.authorization.acceptance_deadline).diagnostic(),
+                deadline: FinalizedHeight(acceptance).diagnostic(),
             });
         }
         if !verifier.verify_sig(
             provider_signature,
-            self.provider_key(),
-            signing_hash(job.work_id),
+            self.channel().signer(job.authorization.worker),
+            self.channel()
+                .job_consent(job.work_id, job.authorization.worker),
         ) {
             return Err(ChannelStateError::BadSignature {
                 slot: "authorization",
                 party: "the provider",
             });
         }
-        self.book.accept(
-            work_id,
-            provider_signature,
-            FinalizedHeight(height),
-            self.role,
-        )
+        self.book.accept(work_id, provider_signature)
     }
 
     fn apply_running(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
-        self.require_role("a running marker", Role::Provider)?;
-        self.book
-            .run(work_id, FinalizedHeight(self.funding.cursor.0))
+        self.require_role(work_id, "a running marker", Role::Provider)?;
+        let job = self.book.open_job(work_id, "a running marker")?;
+        let dispatch = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .dispatch
+            .get();
+        self.book.run(
+            work_id,
+            FinalizedHeight(self.funding.cursor.0),
+            FinalizedHeight(dispatch),
+        )
     }
 
     /// Records the provider's signed result and the transcript it
@@ -1377,7 +1381,7 @@ impl Channel<PaymentFunding> {
     fn apply_result<V: SigVerifier>(
         &mut self,
         work_id: Digest,
-        signed: (&PaidJobResultV1, Sig),
+        signed: (&WorkResult, Sig),
         transcript: &bytes::Bytes,
         verifier: &V,
         metadata_only: bool,
@@ -1389,7 +1393,7 @@ impl Channel<PaymentFunding> {
             if held == result && *signature == provider_signature && job.transcript == transcript {
                 return Ok(Applied::Redundant);
             }
-            if self.role == Role::Client
+            if self.side != job.authorization.worker
                 && !metadata_only
                 && held == result
                 && *signature == provider_signature
@@ -1416,12 +1420,12 @@ impl Channel<PaymentFunding> {
         // The provider may only record a result for an invocation it
         // marked; the client never sees that marker, and records the
         // result it was sent against the job it accepted.
-        let expected = match self.role {
+        let expected = match self.job_role(job.authorization.worker) {
             Role::Provider => JobPhase::Running,
             Role::Client => JobPhase::Accepted,
         };
         if job.phase != expected
-            && !(self.role == Role::Provider && job.phase == JobPhase::Streaming)
+            && !(self.side == job.authorization.worker && job.phase == JobPhase::Streaming)
         {
             return Err(ChannelStateError::WrongPhase {
                 step: "recording a result",
@@ -1443,17 +1447,20 @@ impl Channel<PaymentFunding> {
         // client for. Late compute is the provider's own loss, and this
         // is where that is decided.
         let (height, _) = self.funding.cursor;
-        if height > job.authorization.terminal_deadline {
-            return Err(ChannelStateError::ReceiptLate {
-                height,
-                deadline: job.authorization.terminal_deadline,
-            });
+        let deadline = self
+            .funding
+            .channel
+            .deadlines(&job.authorization)?
+            .terminal
+            .get();
+        if height > deadline {
+            return Err(ChannelStateError::ReceiptLate { height, deadline });
         }
 
         self.check_result_payload(&job, result, transcript, metadata_only, supplied)?;
         if !verifier.verify_sig(
             provider_signature,
-            self.provider_key(),
+            self.channel().signer(job.authorization.worker),
             signing_hash(result_digest(&self.funding.channel, result)),
         ) {
             return Err(ChannelStateError::BadSignature {
@@ -1472,7 +1479,7 @@ impl Channel<PaymentFunding> {
         replaying: bool,
         supplied: Option<&PreparedInvocation>,
     ) -> Result<Applied, ChannelStateError> {
-        self.require_role("recording a verified result", Role::Client)?;
+        self.require_role(work_id, "recording a verified result", Role::Client)?;
         let job = self.book.open_job(work_id, "recording a verified result")?;
         let Some((result, _)) = &job.result else {
             return Err(ChannelStateError::WrongPhase {
@@ -1480,7 +1487,7 @@ impl Channel<PaymentFunding> {
                 phase: job.phase.name(),
             });
         };
-        if result.outcome != ResultOutcome::Finished {
+        if result.outcome != WorkResultOutcome::Finished {
             return Err(ChannelStateError::WrongChannel {
                 field: "verified failed result",
             });
@@ -1494,8 +1501,145 @@ impl Channel<PaymentFunding> {
         self.book.mark_verified(work_id)
     }
 
+    /// Returns evidence retained until the stake filing cutoff.
+    #[must_use]
+    pub fn violation(&self, against: Side) -> Option<&WorkViolation> {
+        self.funding.violation[against.index()].as_deref()
+    }
+
+    fn valid_violation<V: SigVerifier>(&self, evidence: &WorkViolation, verifier: &V) -> bool {
+        self.channel().payment_terms().side[evidence.authorization.worker.index()]
+            .penalty
+            .violation
+            > 0
+            && evidence
+                .verify(
+                    verifier,
+                    self.network(),
+                    self.channel().id(),
+                    self.channel().payment_terms().parties,
+                )
+                .is_ok()
+    }
+
+    fn contest_job_eligible(&self, authorization: &WorkAuthorization, record: &Contest) -> bool {
+        let worker = authorization.worker;
+        worker != self.side
+            && self.channel().payment_terms().side[worker.index()]
+                .penalty
+                .violation
+                > 0
+            && (self.funding.origin_height..record.start_height)
+                .contains(&authorization.anchor.height.get())
+    }
+    fn signed_job(job: &JobState) -> Option<(WorkAuthorization, [Sig; 2])> {
+        let worker = job.provider_signature?;
+        let payer = job.client_signature;
+        Some((
+            job.authorization,
+            match job.authorization.worker {
+                Side::A => [worker, payer],
+                Side::B => [payer, worker],
+            },
+        ))
+    }
+    fn check_result_witness<V: SigVerifier>(
+        &self,
+        signed: &SignedWorkResult,
+        verifier: &V,
+    ) -> Result<(WorkAuthorization, [Sig; 2]), ChannelStateError> {
+        let work = signed.result.work_id;
+        let job = self
+            .book
+            .jobs
+            .get(&work)
+            .and_then(Self::signed_job)
+            .or_else(|| self.funding.contest_jobs.get(&work).copied())
+            .ok_or(ChannelStateError::Malformed)?;
+        let worker = job.0.worker;
+        if worker == self.side
+            || self.channel().payment_terms().side[worker.index()]
+                .penalty
+                .violation
+                == 0
+        {
+            return Err(ChannelStateError::WrongChannel {
+                field: "result evidence",
+            });
+        }
+        if !verifier.verify_sig(
+            signed.signature,
+            self.channel().signer(worker),
+            signing_hash(result_digest(self.channel(), &signed.result)),
+        ) {
+            return Err(ChannelStateError::BadSignature {
+                slot: "result evidence",
+                party: "the provider",
+            });
+        }
+        Ok(job)
+    }
+
+    fn apply_result_witness<V: SigVerifier>(
+        &mut self,
+        signed: SignedWorkResult,
+        verifier: &V,
+    ) -> Result<Applied, ChannelStateError> {
+        let (authorization, signatures) = self.check_result_witness(&signed, verifier)?;
+        let work = signed.result.work_id;
+        if self.violation(authorization.worker).is_some() {
+            return Ok(Applied::Redundant);
+        }
+        let earlier = self.funding.result_witnesses.get(&work);
+        let kind = if signed.result.violates(&authorization) {
+            hellas_kernel::WorkViolationKind::TermsViolation
+        } else if let Some(earlier) = earlier {
+            if earlier.result == signed.result {
+                return Ok(Applied::Redundant);
+            }
+            hellas_kernel::WorkViolationKind::Equivocation(*earlier)
+        } else {
+            self.funding.result_witnesses.insert(work, signed);
+            return Ok(Applied::Changed);
+        };
+        let evidence = WorkViolation {
+            authorization,
+            signatures,
+            first: signed,
+            kind,
+        };
+        if !self.valid_violation(&evidence, verifier) {
+            return Err(ChannelStateError::Malformed);
+        }
+        self.funding.violation[authorization.worker.index()] = Some(Box::new(evidence));
+        Ok(Applied::Changed)
+    }
+
+    /// The default terminal for a job whose payment deadline a timely
+    /// observation at `height` passed, if it owes payment: its payable
+    /// result was released, and no close superseded the deadline.
+    pub(crate) fn default_at(
+        &self,
+        job: &JobState,
+        height: u64,
+        payload: [u8; 32],
+    ) -> Option<TerminalOutcome> {
+        let (result, _) = job.result.as_ref()?;
+        (self.side == job.authorization.worker
+            && !self.is_closing()
+            && job.phase == JobPhase::Delivered
+            && result.outcome == WorkResultOutcome::Finished
+            && !result.violates(&job.authorization))
+        .then_some(TerminalOutcome::PayerDefaulted {
+            payer: job.authorization.worker.other(),
+            height,
+            payload,
+            price: job.authorization.price,
+        })
+    }
+
     fn apply_plaintext(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
-        self.require_role("releasing plaintext", Role::Provider)?;
+        self.require_role(work_id, "releasing plaintext", Role::Provider)?;
         let job = self.book.open_job(work_id, "releasing plaintext")?;
         if job.phase.delivered() {
             return Ok(Applied::Redundant);
@@ -1506,7 +1650,7 @@ impl Channel<PaymentFunding> {
                 phase: job.phase.name(),
             });
         }
-        self.check_delivery_limit(job.authorization.price)?;
+        self.check_delivery_limit(job.authorization.worker.other(), job.authorization.price)?;
         self.book.release(work_id)
     }
 
@@ -1566,7 +1710,7 @@ impl Channel<PaymentFunding> {
                 result_digest: named,
                 ..
             } => {
-                self.require_role("refuting a result", Role::Client)?;
+                self.require_role(work_id, "refuting a result", Role::Client)?;
                 if job.phase != JobPhase::Ready {
                     return Err(ChannelStateError::WrongPhase {
                         step: "refuting a result",
@@ -1586,32 +1730,53 @@ impl Channel<PaymentFunding> {
                         field: "rejected result_digest",
                     });
                 }
-                self.rest_unpaid(&job, outcome.clone());
+                self.rest_unpaid(&job, outcome.clone())?;
+                Ok(Applied::Changed)
+            }
+            TerminalOutcome::PayerDefaulted {
+                payer: _,
+                height,
+                payload,
+                price,
+            } => {
+                self.anchoring(*height, payload)?;
+                let payment = self.channel().deadlines(&job.authorization)?.payment.get();
+                if *height <= payment
+                    || self.default_at(&job, *height, *payload).as_ref() != Some(outcome)
+                {
+                    return Err(ChannelStateError::WrongChannel {
+                        field: "proved client default",
+                    });
+                }
+                self.ledger[job.authorization.worker.other().index()].charge_default(*price);
+                self.rest_unpaid(&job, outcome.clone())?;
                 Ok(Applied::Changed)
             }
             TerminalOutcome::Expired { .. }
             | TerminalOutcome::Failed { .. }
             | TerminalOutcome::Indeterminate => {
-                self.rest_unpaid(&job, outcome.clone());
+                self.rest_unpaid(&job, outcome.clone())?;
                 Ok(Applied::Changed)
             }
         }
     }
 
-    /// Rests a job at an unpaid terminal and moves its reservation to the
-    /// loss totals: compute once it was co-signed, delivery once its
-    /// plaintext left. Nothing it held stays reserved.
-    fn rest_unpaid(&mut self, job: &JobState, outcome: TerminalOutcome) {
-        self.ledger.lose(
-            job.authorization.price,
-            job.provider_signature.is_some(),
-            job.phase.delivered(),
-        );
+    /// Removes the open reservation at an unpaid terminal.
+    fn rest_unpaid(
+        &mut self,
+        job: &JobState,
+        outcome: TerminalOutcome,
+    ) -> Result<(), ChannelStateError> {
+        if job.authorization.worker.other() == self.side {
+            let deadline = self.channel().deadlines(&job.authorization)?.payment.get();
+            self.funding.unpaid_through = self.funding.unpaid_through.max(deadline);
+        }
         self.book.rest_at(JobTerminal {
             work_id: job.work_id,
             phase: job.phase,
             outcome,
         });
+        Ok(())
     }
 
     /// Credits one client payment and rests the job at a certified
@@ -1623,8 +1788,8 @@ impl Channel<PaymentFunding> {
     fn terminate_certified<V: SigVerifier>(
         &mut self,
         job: &JobState,
-        signed_result: &(PaidJobResultV1, Sig),
-        certificate: &EarnedCertificate,
+        signed_result: &(WorkResult, Sig),
+        certificate: &LaneCert,
         binding: &PaymentBindingV1,
         binding_signature: Sig,
         certificate_signature: Sig,
@@ -1632,7 +1797,12 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         // A provider credits only output it released. A client must durably
         // verify the complete signed invocation result before issuing payment.
-        let payable = match self.role {
+        if job.authorization.worker.other() == self.side && self.signatures_frozen() {
+            return Err(ChannelStateError::Closing {
+                step: "certifying a job",
+            });
+        }
+        let payable = match self.job_role(job.authorization.worker) {
             Role::Provider => job.phase == JobPhase::Delivered,
             Role::Client => job.phase == JobPhase::Verified,
         };
@@ -1665,13 +1835,16 @@ impl Channel<PaymentFunding> {
         // stops it crediting a late payment is that the job's terminal
         // is the only step left, and whichever terminal reaches the disk
         // first is the one that happened.
-        if self.role == Role::Client {
+        if self.side != job.authorization.worker {
             let (height, _) = self.funding.cursor;
-            if height > job.authorization.payment_deadline {
-                return Err(ChannelStateError::PaymentLate {
-                    height,
-                    deadline: job.authorization.payment_deadline,
-                });
+            let deadline = self
+                .funding
+                .channel
+                .deadlines(&job.authorization)?
+                .payment
+                .get();
+            if height > deadline {
+                return Err(ChannelStateError::PaymentLate { height, deadline });
             }
         }
         for (slot, signature, hash) in [
@@ -1686,7 +1859,11 @@ impl Channel<PaymentFunding> {
                 certificate.digest(self.network()),
             ),
         ] {
-            if !verifier.verify_sig(signature, self.client_key(), hash) {
+            if !verifier.verify_sig(
+                signature,
+                self.channel().signer(job.authorization.worker.other()),
+                hash,
+            ) {
                 return Err(ChannelStateError::BadSignature {
                     slot,
                     party: "the client",
@@ -1697,13 +1874,12 @@ impl Channel<PaymentFunding> {
         // The rule that joins the private evidence to the one number
         // consensus sees. It runs here, on commit and on replay both,
         // over the job this journal itself recorded.
-        self.ledger.credit_payment(
+        self.ledger[job.authorization.worker.other().index()].credit_payment(
             &self.funding.channel,
             &job.authorization,
             &result,
             binding,
             certificate,
-            self.funding.settlement,
         )?;
 
         self.book.rest_at(JobTerminal {
@@ -1723,48 +1899,53 @@ impl Channel<PaymentFunding> {
     /// Reserves this job's price against the payment edge's funded
     /// capacity. A payment moves an open job's reservation into the
     /// credited total; an expiry releases it.
-    pub(crate) fn check_capacity(&self, price: u64) -> Result<(), ChannelStateError> {
-        let reserved = self.reserved(|_| true);
-        let used = self.ledger.credited_cumulative();
+    pub(crate) fn check_capacity(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
         reserve(
             "capacity",
-            used,
-            reserved,
+            self.ledger(payer).credited_cumulative(),
+            self.reserved(payer, |_| true),
             price,
-            self.funding.settlement.capacity(),
+            self.channel().payment_terms().side[payer.index()].cap,
         )
     }
 
-    /// Reserves this job's price against the compute credit: what was lost
-    /// to unpaid jobs plus what the open jobs hold.
-    fn check_compute_limit(&self, price: u64) -> Result<(), ChannelStateError> {
-        let limit = self.funding.channel.channel_policy().compute_credit_limit;
-        let lost = self.ledger.lost_compute();
-        reserve("compute", lost, self.reserved(|_| true), price, limit)
-    }
-
-    /// Reserves this job's price against the delivery credit: what was lost
-    /// to unpaid deliveries plus what the open delivered jobs hold.
-    fn check_delivery_limit(&self, price: u64) -> Result<(), ChannelStateError> {
-        let limit = self.funding.channel.channel_policy().delivery_credit_limit;
-        let reserved = self.reserved(|job| job.phase.delivered());
+    fn check_compute_limit(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
+        let limit = self
+            .channel()
+            .channel_policy()
+            .for_payer(payer)
+            .compute_credit_limit;
         reserve(
-            "delivery",
-            self.ledger.lost_delivery(),
-            reserved,
+            "compute",
+            self.ledger(payer).defaulted(),
+            self.reserved(payer, |_| true),
             price,
             limit,
         )
     }
 
-    /// The summed price of the open jobs `held` selects.
-    fn reserved(&self, held: impl Fn(&JobState) -> bool) -> u64 {
+    fn check_delivery_limit(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
+        let limit = self
+            .channel()
+            .channel_policy()
+            .for_payer(payer)
+            .delivery_credit_limit;
+        reserve(
+            "delivery",
+            self.ledger(payer).defaulted(),
+            self.reserved(payer, |job| job.phase.delivered()),
+            price,
+            limit,
+        )
+    }
+
+    fn reserved(&self, payer: Side, held: impl Fn(&JobState) -> bool) -> u64 {
         self.book
             .jobs
             .values()
-            .filter(|job| held(job))
+            .filter(|job| job.authorization.worker.other() == payer && held(job))
             .map(|job| job.authorization.price)
-            .fold(0_u64, u64::saturating_add)
+            .sum()
     }
 }
 
@@ -1776,7 +1957,7 @@ fn reserve(
     price: u64,
     limit: u64,
 ) -> Result<(), ChannelStateError> {
-    if used.saturating_add(reserved).saturating_add(price) > limit {
+    if price > limit.saturating_sub(used).saturating_sub(reserved) {
         return Err(ChannelStateError::OverCredit {
             ledger,
             used,
@@ -1798,7 +1979,8 @@ mod tests {
     async fn signed_failed_receipts_remain_unpayable_after_metadata_rotation_and_replay() {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let mut store = fixture::store_at(root.path(), &ready, Role::Client, fixture::CURSOR).await;
+        let mut store =
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::A, fixture::CURSOR).await;
         let id = fixture::accept(&mut [&mut store]).await;
         let authorization = *store.state().job_by_id(id).unwrap().authorization();
         let input = fixture::bundle(1);
@@ -1836,7 +2018,8 @@ mod tests {
         store.rotate().await.unwrap();
         store.content_store().close().await;
         drop(store);
-        let mut store = fixture::store_at(root.path(), &ready, Role::Client, fixture::CURSOR).await;
+        let mut store =
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::A, fixture::CURSOR).await;
         assert_eq!(
             store
                 .state()
@@ -1846,7 +2029,7 @@ mod tests {
                 .unwrap()
                 .0
                 .outcome,
-            ResultOutcome::Failed
+            WorkResultOutcome::Failed
         );
         let before = store.len();
         assert!(
@@ -1865,18 +2048,46 @@ mod tests {
             Channel::from_checkpoint(
                 &forged.checkpoint_for_storage(),
                 ready.channel().clone(),
-                fixture::settlement(),
-                Role::Client,
+                hellas_kernel::Side::A,
                 &hellas_kernel::Secp256k1Verifier::new()
             )
             .is_err()
         );
-        let mut endpoint =
-            crate::work::ClientEndpoint::new(ready, store, fixture::client()).unwrap();
+        let mut endpoint = crate::work::PaidEndpoint::new(ready, store, fixture::client()).unwrap();
         assert!(endpoint.pay(id).await.is_err());
-        assert_eq!(endpoint.state().ledger().credited_cumulative(), 0);
+        assert_eq!(
+            endpoint
+                .state()
+                .ledger(hellas_kernel::Side::A)
+                .credited_cumulative(),
+            0
+        );
         assert!(endpoint.state().payment(id).is_none());
     }
+    #[tokio::test]
+    async fn checkpoint_rejects_a_witness_for_a_different_job() {
+        let checked = fixture::checked_job().await;
+        let mut state = checked.client.state().clone();
+        let ready = checked.ready;
+        let verifier = hellas_kernel::Secp256k1Verifier::new();
+        let restore = |state: &Channel| {
+            Channel::from_checkpoint(
+                &state.checkpoint_for_storage(),
+                ready.channel().clone(),
+                hellas_kernel::Side::A,
+                &verifier,
+            )
+        };
+        assert!(restore(&state).is_ok());
+
+        let signed = state.funding.result_witnesses.get_mut(&checked.id).unwrap();
+        signed.result.work_id = Digest::from_bytes([0xd7; 32]);
+        signed.signature =
+            fixture::provider().sign(signing_hash(result_digest(ready.channel(), &signed.result)));
+
+        assert!(matches!(restore(&state), Err(ChannelStateError::Malformed)));
+    }
+
     #[tokio::test]
     async fn certified_checkpoint_rechecks_the_provider_signed_success_receipt() {
         let checked = fixture::checked_job().await;
@@ -1923,8 +2134,7 @@ mod tests {
             Channel::from_checkpoint(
                 &state.checkpoint_for_storage(),
                 ready.channel().clone(),
-                fixture::settlement(),
-                Role::Client,
+                hellas_kernel::Side::A,
                 &hellas_kernel::Secp256k1Verifier::new()
             )
             .is_err()
@@ -1938,21 +2148,17 @@ mod retained_tests {
     use crate::test_support::channel as fixture;
     use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
-    fn setup(role: Role) -> (Channel, PaidJobAuthorizationV2, Vec<u8>, ContentRef) {
+    fn setup(role: hellas_kernel::Side) -> (Channel, WorkAuthorization, Vec<u8>, ContentRef) {
         let ready = fixture::ready();
-        let state = Channel::new(
-            ready.channel().clone(),
-            fixture::settlement(),
-            role,
-            fixture::origin(),
-        );
-        let authorization = fixture::authorization();
+        let state = Channel::new(ready.channel().clone(), role, fixture::origin());
+        let mut authorization = fixture::authorization();
+        authorization.anchor = fixture::anchor_at(0);
         let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
         let closure = crate::job::content_closure(
             &fixture::work_policy(),
             &fixture::manifest(),
             &fixture::environment().canonical_bytes().unwrap(),
-            authorization.input_content,
+            crate::model::work::rpc_content(authorization.input_content),
         )
         .unwrap();
         let tree = crate::content::job_tree(&closure, None).unwrap().root;
@@ -1961,24 +2167,26 @@ mod retained_tests {
     #[test]
     fn retained_root_survives_result_terminal_and_bodyless_checkpoint_then_finalized_close_releases_it()
      {
-        for role in [Role::Provider, Role::Client] {
+        for role in [hellas_kernel::Side::B, hellas_kernel::Side::A] {
             let (mut state, authorization, input, root) = setup(role);
             let verifier = hellas_kernel::Secp256k1Verifier::new();
             let id = work_id(state.channel(), &authorization);
             let proposed = ChannelRecord::JobProposed {
                 authorization,
-                client_signature: fixture::client().sign(signing_hash(id)),
+                client_signature: fixture::client()
+                    .sign(fixture::job_consent(id, hellas_kernel::Side::A)),
                 prepared_input: input.into(),
-                retained_tree: (role == Role::Client).then_some(root),
+                retained_tree: (role == hellas_kernel::Side::A).then_some(root),
             };
             let accepted = ChannelRecord::JobAccepted {
                 work_id: id,
-                provider_signature: fixture::provider().sign(signing_hash(id)),
+                provider_signature: fixture::provider()
+                    .sign(fixture::job_consent(id, hellas_kernel::Side::B)),
                 retained_tree: Some(root),
             };
             state.apply(&proposed, &verifier, false).unwrap();
             state.apply(&accepted, &verifier, false).unwrap();
-            if role == Role::Provider {
+            if role == hellas_kernel::Side::B {
                 state
                     .apply(&ChannelRecord::JobRunning { work_id: id }, &verifier, false)
                     .unwrap();
@@ -2004,7 +2212,7 @@ mod retained_tests {
                 &fixture::work_policy(),
                 &fixture::manifest(),
                 &fixture::environment().canonical_bytes().unwrap(),
-                authorization.input_content,
+                crate::model::work::rpc_content(authorization.input_content),
             )
             .unwrap();
             let finished =
@@ -2028,7 +2236,7 @@ mod retained_tests {
                 state.apply(&accepted, &verifier, false).unwrap(),
                 Applied::Redundant
             );
-            if role == Role::Client {
+            if role == hellas_kernel::Side::A {
                 assert_eq!(
                     state.apply(&proposed, &verifier, false).unwrap(),
                     Applied::Redundant
@@ -2056,7 +2264,6 @@ mod retained_tests {
             let mut reopened = Channel::from_checkpoint(
                 &state.checkpoint_for_storage(),
                 ready.channel().clone(),
-                fixture::settlement(),
                 role,
                 &verifier,
             )
@@ -2073,14 +2280,15 @@ mod retained_tests {
     }
     #[test]
     fn unaccepted_client_proposal_root_is_removed_on_refusal() {
-        let (mut state, authorization, input, root) = setup(Role::Client);
+        let (mut state, authorization, input, root) = setup(hellas_kernel::Side::A);
         let verifier = hellas_kernel::Secp256k1Verifier::new();
         let id = work_id(state.channel(), &authorization);
         state
             .apply(
                 &ChannelRecord::JobProposed {
                     authorization,
-                    client_signature: fixture::client().sign(signing_hash(id)),
+                    client_signature: fixture::client()
+                        .sign(fixture::job_consent(id, hellas_kernel::Side::A)),
                     prepared_input: input.into(),
                     retained_tree: Some(root),
                 },

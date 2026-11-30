@@ -14,8 +14,7 @@ pub(super) async fn channel_read(
 ) -> Result<hellas_chain::WorkChannelSnapshot> {
     Ok(chain
         .work_channel_snapshot(WorkChannelQuery {
-            bond_edge: channel.payment_terms().bond_edge,
-            payment_edge: Some(channel.payment_edge()),
+            edge: channel.payment_edge(),
             funding: Default::default(),
         })
         .await?
@@ -96,7 +95,7 @@ where
 
 /// One read, one close step, and a start signed and sent if none is live.
 /// Returns whether the close is settled; the read that shows it settled
-/// also submits the bond Timeout that returns the provider's stake.
+/// can also submit stake recovery after the evidence filing cutoff.
 async fn close_step<C>(client: &mut C, chain: &WorkBlocks<RemoteLightClient>) -> Result<bool>
 where
     C: ClientChannel + Send,
@@ -109,28 +108,19 @@ where
         .advance_close(&snapshot.observed_channel(), chain)
         .await?;
     if endpoint.state().close_settled().is_some() {
-        // The settled channel's bond is free at once; return the provider's
-        // stake now rather than wait for its own clock to see the close.
-        let bond_timeout = hellas_channel::work_close::due_bond_timeout(
-            endpoint.state(),
-            &snapshot.observed_channel(),
-        )?;
-        drop(endpoint);
-        if let Some(tx) = bond_timeout {
-            chain
-                .submit(tx)
-                .await
-                .map_err(hellas_channel::work_close::CatchUpError::from)?;
-        }
         return Ok(true);
     }
-    if !endpoint.state().is_closing() {
-        let start = endpoint.prepare_close().await?;
+    if snapshot.record().is_none()
+        && snapshot.block().height < channel.payment_terms().horizon.get()
+        && !endpoint.state().signatures_frozen()
+    {
+        let start = match endpoint.prepare_close().await {
+            Err(hellas_channel::work_close::CloseError::Draining) => return Ok(false),
+            result => result?,
+        };
         drop(endpoint);
         chain
-            .submit(hellas_kernel::Tx::move_action(
-                hellas_kernel::Move::StartPaymentClose(start),
-            ))
+            .submit(hellas_kernel::Tx::move_action(start))
             .await
             .map_err(hellas_channel::work_close::CatchUpError::from)?;
     }
@@ -141,19 +131,21 @@ where
 pub struct FinalizedChannelSettlement {
     pub network: NetworkId,
     pub channel: Digest,
-    pub bond_edge: EdgeId,
+    pub setup_id: SetupId,
     pub payment_edge: EdgeId,
     pub height: u64,
     pub payload: [u8; 32],
     pub funding_value: u64,
+    /// Total value paid to the client owner by the finalized close, across its outputs.
     pub client_returned: u64,
+    /// Total value paid to the provider owner by the finalized close, across its outputs.
     pub provider_payout: u64,
 }
 
 /// A retained client channel identified from its signed setup journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSettlementChannel {
-    pub bond: EdgeId,
+    pub setup_id: SetupId,
     pub price: u64,
     pub assurance: hellas_rpc::Assurance,
 }
@@ -174,10 +166,19 @@ pub async fn retained_settlement_channels(
     }
     let verifier = Secp256k1Verifier::new();
     let mut channels = Vec::new();
-    for entry in found.setups.into_iter().filter(|s| s.role == Role::Client) {
-        let setup =
-            SetupStore::open_existing(root, network, entry.bond_edge, Role::Client, &verifier)
-                .await?;
+    for entry in found
+        .setups
+        .into_iter()
+        .filter(|s| s.side == hellas_kernel::Side::A)
+    {
+        let setup = SetupStore::open_existing(
+            root,
+            network,
+            entry.setup_id,
+            hellas_kernel::Side::A,
+            &verifier,
+        )
+        .await?;
         let setup = setup.into_state().await;
         let (_, signed) = setup
             .offer()
@@ -196,7 +197,7 @@ pub async fn retained_settlement_channels(
         ) {
             continue;
         }
-        checked_descriptor(&setup, entry.bond_edge, owner, delegate)?;
+        checked_descriptor(&setup, entry.setup_id, owner, delegate)?;
         let assurance = signed
             .offer()
             .provider
@@ -205,8 +206,8 @@ pub async fn retained_settlement_channels(
             .root_kind
             .assurance();
         channels.push(RetainedSettlementChannel {
-            bond: entry.bond_edge,
-            price: signed.offer().policy.payment_policy.fixed_price,
+            setup_id: entry.setup_id,
+            price: signed.offer().policy.fixed_price,
             assurance,
         });
     }
@@ -218,12 +219,12 @@ pub async fn retained_settlement_channels(
 /// Stop/drop any session owning this channel before calling this function.
 pub fn channel_is_settled(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> impl Future<Output = Result<bool>> {
     Box::pin(async move {
-        let mut recovery = open_settlement(args, bond, owner, delegate).await?;
+        let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
         let result = observe_settlement(&mut recovery).await;
         let closed = recovery.journal.close().await;
         result?;
@@ -239,22 +240,22 @@ pub fn channel_is_settled(
 /// Stop/drop any session owning this channel before calling this function.
 pub fn finalized_channel_settlement(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> impl std::future::Future<Output = Result<Option<FinalizedChannelSettlement>>> {
     Box::pin(finalized_channel_settlement_inner(
-        args, bond, owner, delegate,
+        args, setup_id, owner, delegate,
     ))
 }
 
 async fn finalized_channel_settlement_inner(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Option<FinalizedChannelSettlement>> {
-    let mut recovery = open_settlement(args, bond, owner, delegate).await?;
+    let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
     let result = async {
         observe_settlement(&mut recovery).await?;
         settlement_receipt(&recovery).await
@@ -275,28 +276,24 @@ async fn finalized_channel_settlement_inner(
 /// state must not be composed inline in theirs.
 pub fn settle_channel(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> impl Future<Output = Result<FinalizedChannelSettlement>> {
-    Box::pin(settle_channel_inner(args, bond, owner, signer))
+    Box::pin(settle_channel_inner(args, setup_id, owner, signer))
 }
 
 async fn settle_channel_inner(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> Result<FinalizedChannelSettlement> {
-    let recovery = open_settlement(args, bond, owner, signer.party_key()).await?;
-    let mut endpoint = ClientEndpoint::recover(recovery.journal, signer.clone())?;
+    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
+    let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
-        let chain = settle_close(
-            &mut endpoint,
-            &args.config,
-            super::read_timeout(args.timeout),
-        )
-        .await?;
+        let timeout = super::read_timeout(args.timeout);
+        let chain = settle_close(&mut endpoint, &args.config, timeout).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let channel = endpoint.state().channel();
@@ -307,8 +304,9 @@ async fn settle_channel_inner(
         receipt(
             &chain,
             channel,
-            recovery.bond,
+            recovery.setup_id,
             recovery.funding_value,
+            recovery.origin_height,
             settled,
         )
         .await
@@ -327,11 +325,11 @@ pub(crate) async fn settle_attempt(
     owner: PrincipalId,
     signer: &Secp256k1Signer,
 ) -> Result<()> {
-    let Some((channel, bond)) = purchase.bound_channel() else {
+    let Some((channel, setup_id)) = purchase.bound_channel() else {
         return Ok(());
     };
-    let recovery = open_settlement(args, bond, owner, signer.party_key()).await?;
-    let mut endpoint = ClientEndpoint::recover(recovery.journal, signer.clone())?;
+    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
+    let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result: Result<()> = async {
         if endpoint.state().channel().id() != channel {
             return Err(PaidClientError::InputMismatch("attempt channel"));
@@ -339,12 +337,8 @@ pub(crate) async fn settle_attempt(
         // Persist the signed acceptance before closing can archive its active job.
         purchase.reconcile(endpoint.state())?;
         if purchase.outcome().is_none() {
-            settle_close(
-                &mut endpoint,
-                &args.config,
-                super::read_timeout(args.timeout),
-            )
-            .await?;
+            let timeout = super::read_timeout(args.timeout);
+            settle_close(&mut endpoint, &args.config, timeout).await?;
             purchase.reconcile(endpoint.state())?;
         }
         Ok(())
@@ -359,26 +353,31 @@ pub(crate) async fn settle_attempt(
 struct SettlementRecovery {
     journal: ChannelStore,
     chain: WorkBlocks<RemoteLightClient>,
-    bond: EdgeId,
+    setup_id: SetupId,
     funding_value: u64,
+    origin_height: u64,
 }
 
 fn checked_descriptor(
     setup: &hellas_channel::work_store::SetupState,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
-) -> Result<&hellas_channel::model::setup::CloseDescriptor> {
+) -> Result<&hellas_channel::model::setup::WorkChannelDescriptor> {
     let descriptor = setup
         .close_descriptor()
         .ok_or(PaidClientError::MissingState(
             "settlement channel descriptor",
         ))?;
-    let client = descriptor.channel().payment_terms().parties().maker();
+    let client = descriptor
+        .channel()
+        .payment_terms()
+        .parties
+        .get(hellas_kernel::Side::A);
     if client.owner().to_bytes() != *owner.as_bytes()
         || client.signer() != delegate
-        || client.payout_delegate() != Some(delegate)
-        || descriptor.bond_edge() != bond
+        || client.payout_delegation().key() != Some(delegate)
+        || setup.setup_id() != setup_id
     {
         return Err(PaidClientError::InputMismatch("settlement client identity"));
     }
@@ -390,7 +389,7 @@ fn checked_descriptor(
 
 async fn open_settlement(
     args: &PaidWorkOptions,
-    bond: EdgeId,
+    setup_id: SetupId,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<SettlementRecovery> {
@@ -402,7 +401,7 @@ async fn open_settlement(
         || !found
             .setups
             .iter()
-            .any(|s| s.role == Role::Client && s.bond_edge == bond)
+            .any(|s| s.side == hellas_kernel::Side::A && s.setup_id == setup_id)
     {
         return Err(PaidClientError::MissingState("settlement setup journal"));
     }
@@ -410,8 +409,8 @@ async fn open_settlement(
     let setup = SetupStore::open_existing(
         &args.journal_root(),
         args.config.network(),
-        bond,
-        Role::Client,
+        setup_id,
+        hellas_kernel::Side::A,
         &verifier,
     )
     .await?;
@@ -424,21 +423,25 @@ async fn open_settlement(
     if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
         return Err(PaidClientError::RetainedEnrollment(args.provider));
     }
-    let descriptor = checked_descriptor(&setup, bond, owner, delegate)?;
+    let descriptor = checked_descriptor(&setup, setup_id, owner, delegate)?;
     let channel = descriptor.channel().clone();
-    let values = signed.offer().policy.expected_payment_values;
-    let funding_value = values
-        .value()
-        .checked_add(values.reserve())
-        .ok_or(PaidClientError::InputMismatch("settlement funding value"))?;
     let origin = setup
         .origin()
         .ok_or(PaidClientError::MissingState("settlement channel origin"))?;
+    let inputs = signed.offer().proposal.funding();
+    let funding_value = channel
+        .payment_terms()
+        .funding_value(
+            hellas_kernel::Side::A,
+            hellas_kernel::BlockHeight::new(origin.height),
+            inputs.get(hellas_kernel::Side::A).len() + inputs.get(hellas_kernel::Side::B).len(),
+            hellas_chain::domain::KERNEL_FEES,
+        )
+        .map_err(|_| PaidClientError::InputMismatch("settlement funding value"))?;
     let mut journal = ChannelStore::open_existing(
         &args.journal_root(),
         channel.clone(),
-        descriptor.expected_settlement()?,
-        Role::Client,
+        hellas_kernel::Side::A,
         origin,
         args.content.clone(),
         &verifier,
@@ -463,8 +466,9 @@ async fn open_settlement(
     Ok(SettlementRecovery {
         journal,
         chain,
-        bond,
+        setup_id,
         funding_value,
+        origin_height: origin.height,
     })
 }
 
@@ -492,8 +496,9 @@ async fn settlement_receipt(
     receipt(
         &recovery.chain,
         recovery.journal.state().channel(),
-        recovery.bond,
+        recovery.setup_id,
         recovery.funding_value,
+        recovery.origin_height,
         settled,
     )
     .await
@@ -503,122 +508,70 @@ async fn settlement_receipt(
 async fn receipt(
     chain: &WorkBlocks<RemoteLightClient>,
     channel: &hellas_channel::model::work::PaidChannel,
-    bond: EdgeId,
+    setup_id: SetupId,
     funding_value: u64,
+    origin_height: u64,
     settled: hellas_channel::work_store::CloseSettlement,
 ) -> Result<FinalizedChannelSettlement> {
-    let (client_returned, provider_payout) = close_payouts(chain, channel).await?;
+    let (height, payload, client_returned, provider_payout) =
+        close_payouts(chain, channel, origin_height, settled).await?;
     Ok(FinalizedChannelSettlement {
         network: channel.network(),
         channel: channel.id(),
-        bond_edge: bond,
+        setup_id,
         payment_edge: channel.payment_edge(),
-        height: settled.height,
-        payload: settled.payload,
+        height,
+        payload,
         funding_value,
         client_returned,
         provider_payout,
     })
 }
 
-/// What a closed payment edge paid each party, read from the two coins its
-/// close issues at fixed ids: the provider's at index 0 and the client's at
-/// index 1, whatever route closed it.
-///
-/// A coin already spent leaves nothing to read, and that is an error rather
-/// than a zero.
-pub(super) async fn close_payouts(
+/// Read payouts from the actual included close, including zero returns and outputs already spent.
+/// The journal can first observe absence several blocks after the close. Follow certified parents
+/// back to the block that consumed the edge.
+async fn close_payouts(
     chain: &WorkBlocks<RemoteLightClient>,
     channel: &hellas_channel::model::work::PaidChannel,
-) -> Result<(u64, u64)> {
-    use hellas_chain::LightClient as _;
-    let ids = payout_coin_ids(channel);
-    let read = chain
-        .client()
-        .get_objects(ids.map(hellas_chain::domain::ObjectKey::Coin).to_vec())
-        .await?
-        .ok_or(PaidClientError::MissingState(
-            "no certified state for the payouts",
-        ))?;
-    let value = |id| {
-        read.coin(id)?
-            .map(|coin| coin.value)
-            .ok_or(PaidClientError::MissingState(
-                "settlement payout already spent",
-            ))
-    };
-    Ok((value(ids[1])?, value(ids[0])?))
-}
-
-/// The two coins every close of `channel`'s payment edge issues: the
-/// provider's at index 0, the client's at index 1. A payout's id is fixed
-/// by the edge, its index and its owner, never by its value or delegate.
-fn payout_coin_ids(
-    channel: &hellas_channel::model::work::PaidChannel,
-) -> [hellas_kernel::CoinId; 2] {
-    let parties = channel.payment_terms().parties();
-    let edge = channel.payment_edge();
-    [
-        parties.taker().payout(0, false).id(edge, 0),
-        parties.maker().payout(0, false).id(edge, 1),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hellas_channel::test_support::channel::{
-        HORIZON, OMISSION_BOND, STAKE, bond_edge, bond_terms_for, channel_policy, payment_edge,
-        payment_terms_for, signer,
-    };
-    use hellas_kernel::{BlockHeight, List, MAX_EDGE_OUTPUTS, Parties, PartyKeys, Payout, Tx};
-
-    /// The receipt reads the coins a close issued by id, without the close
-    /// itself. That holds only if those ids are the ones the kernel derives
-    /// for the close's outputs, whatever they pay and to whichever delegate.
-    #[test]
-    fn payout_coin_ids_are_the_ones_any_close_issues() {
-        let owner = signer(0x31).party_key();
-        let delegate = signer(0x32).party_key();
-        let provider = signer(0x33).party_key();
-        let parties = Parties::new(
-            PartyKeys::sole(provider),
-            PartyKeys::new(owner, delegate, Some(delegate)),
-        );
-        let terms = payment_terms_for(
-            bond_edge(),
-            bond_terms_for(
-                parties,
-                BlockHeight::new(HORIZON),
-                Payout::new(provider, STAKE),
-                40,
-            ),
-            hellas_channel::model::work::private_policy_commitment(
-                hellas_channel::test_support::channel::network(),
-                &hellas_channel::test_support::channel::SALT,
-                &channel_policy(),
-            ),
-            8,
-            OMISSION_BOND,
-        );
-        let channel = hellas_channel::model::work::PaidChannel::new(
-            hellas_channel::test_support::channel::network(),
-            payment_edge(),
-            terms,
-            &hellas_channel::test_support::channel::SALT,
-            channel_policy(),
-        )
-        .unwrap();
-        let parties = channel.payment_terms().parties();
-        for (paid, returned, owner_signed) in [
-            (40, 60, [false, false]),
-            (0, 100, [true, true]),
-            (75, 25, [true, false]),
-        ] {
-            let mut outputs = [parties.taker().payout(paid, owner_signed[1]); MAX_EDGE_OUTPUTS];
-            outputs[1] = parties.maker().payout(returned, owner_signed[0]);
-            let issued = Tx::close_output_ids(channel.payment_edge(), &List::take(outputs, 2));
-            assert_eq!(issued.as_slice(), payout_coin_ids(&channel).as_slice());
+    origin_height: u64,
+    settled: hellas_channel::work_store::CloseSettlement,
+) -> Result<(u64, [u8; 32], u64, u64)> {
+    use hellas_chain::{FinalizedBlockQuery, FinalizedBlockView, domain::Transaction};
+    let parties = channel.payment_terms().parties;
+    let mut expected = hellas_chain::domain::Digest::from(settled.payload);
+    for height in (origin_height..=settled.height).rev() {
+        let block = chain
+            .client()
+            .get_finalized_block(FinalizedBlockQuery::Payload(expected))
+            .await?
+            .ok_or(PaidClientError::MissingState("certified close history"))?;
+        let view = FinalizedBlockView::decode(&block)
+            .map_err(|_| PaidClientError::InputMismatch("certified close history"))?;
+        if view.height() != height || view.payload() != expected {
+            return Err(PaidClientError::InputMismatch("close history parent"));
         }
+        for transaction in view.txs() {
+            if let Transaction::Kernel(hellas_kernel::Tx::Close { input, outputs, .. }) =
+                transaction
+                && *input == channel.payment_edge()
+            {
+                let paid_to = |owner| {
+                    outputs
+                        .iter()
+                        .filter(|p| p.owner() == owner)
+                        .try_fold(0u64, |sum, p| sum.checked_add(p.value()))
+                        .ok_or(PaidClientError::InputMismatch("total close payout"))
+                };
+                return Ok((
+                    height,
+                    view.payload().into(),
+                    paid_to(parties.get(hellas_kernel::Side::A).owner())?,
+                    paid_to(parties.get(hellas_kernel::Side::B).owner())?,
+                ));
+            }
+        }
+        expected = view.parent();
     }
+    Err(PaidClientError::MissingState("included channel close"))
 }

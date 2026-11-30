@@ -41,6 +41,9 @@ pub enum ChainCommand {
         /// Create up to three delegated coins of this value, leaving undelegated change.
         #[arg(long)]
         split: Option<u64>,
+        /// Optional owner-approved limits for posting this coin as channel collateral.
+        #[command(flatten)]
+        deposit: DepositBounds,
     },
     /// Reclaim selected coins without a delegate using the global owner passkey
     Sweep(OwnerCoinArgs),
@@ -72,6 +75,63 @@ pub enum ChainCommand {
     },
 }
 
+#[derive(Debug, Args, Default)]
+pub struct DepositBounds {
+    /// Largest deposit a channel may lock from this owner's coins.
+    #[arg(long, requires_all = ["deposit_max_award", "deposit_max_job_price", "deposit_expiry"])]
+    deposit_max: Option<u64>,
+    /// Maximum forfeiture that may go to the other party.
+    #[arg(long, requires = "deposit_max")]
+    deposit_max_award: Option<u64>,
+    /// Authorized remainder destination (base58 owner, or hex canonical destination with delegation).
+    #[arg(long, requires = "deposit_max", value_parser = parse_remainder)]
+    deposit_remainder: Option<hellas_kernel::PayoutDestination>,
+    /// Highest price of a job backed by the deposit.
+    #[arg(long, requires = "deposit_max")]
+    deposit_max_job_price: Option<u64>,
+    /// Finalized height by which a contest started by the horizon must mature.
+    #[arg(long, requires = "deposit_max")]
+    deposit_expiry: Option<u64>,
+}
+
+fn parse_remainder(value: &str) -> Result<hellas_kernel::PayoutDestination, String> {
+    if let Ok(owner) = value.parse::<SettlementKey>() {
+        return Ok(hellas_kernel::PayoutDestination {
+            owner: owner.into_kernel(),
+            delegation: hellas_kernel::CoinDelegation::None,
+        });
+    }
+    let bytes = hex::decode(value)
+        .map_err(|_| "expected a settlement owner or canonical destination hex".to_owned())?;
+    hellas_kernel::PayoutDestination::decode_exact(&bytes)
+        .map_err(|_| "invalid canonical payout destination".to_owned())
+}
+
+impl DepositBounds {
+    fn delegation(&self, key: hellas_kernel::Key) -> CliResult<hellas_kernel::CoinDelegation> {
+        let Some(max_deposit) = self.deposit_max else {
+            return Ok(hellas_kernel::CoinDelegation::Plain(key));
+        };
+        Ok(hellas_kernel::CoinDelegation::Scoped(
+            key,
+            hellas_kernel::DepositScope {
+                max_deposit,
+                max_award: self
+                    .deposit_max_award
+                    .context("--deposit-max-award is required")?,
+                remainder: hellas_kernel::PayoutDestination::commitment(self.deposit_remainder),
+                max_job_price: self
+                    .deposit_max_job_price
+                    .context("--deposit-max-job-price is required")?,
+                expiry: BlockHeight::new(
+                    self.deposit_expiry
+                        .context("--deposit-expiry is required")?,
+                ),
+            },
+        ))
+    }
+}
+
 #[derive(Args)]
 pub struct OwnerCoinArgs {
     #[arg(long)]
@@ -86,24 +146,24 @@ pub struct OpenArgs {
     /// Chain light-client RPC endpoint
     #[arg(long)]
     rpc: Option<String>,
-    /// Maker secret-scalar file path (32 raw bytes or 64 hex digits)
+    /// Side A secret-scalar file path (32 raw bytes or 64 hex digits)
     #[arg(long)]
-    maker_key: PathBuf,
-    /// Maker authorization scheme
+    side_a_key: PathBuf,
+    /// Side A authorization scheme
     #[arg(long, value_enum)]
-    maker_auth: AuthScheme,
-    /// Taker secret-scalar file path (32 raw bytes or 64 hex digits)
+    side_a_auth: AuthScheme,
+    /// Side B secret-scalar file path (32 raw bytes or 64 hex digits)
     #[arg(long)]
-    taker_key: PathBuf,
-    /// Taker authorization scheme
+    side_b_key: PathBuf,
+    /// Side B authorization scheme
     #[arg(long, value_enum)]
-    taker_auth: AuthScheme,
-    /// Maker funding coin ID; repeat or comma-separate values
-    #[arg(long = "maker-funding", value_delimiter = ',')]
-    maker_funding: Vec<String>,
-    /// Taker funding coin ID; repeat or comma-separate values
-    #[arg(long = "taker-funding", value_delimiter = ',')]
-    taker_funding: Vec<String>,
+    side_b_auth: AuthScheme,
+    /// Side A funding coin ID; repeat or comma-separate values
+    #[arg(long = "side-a-funding", value_delimiter = ',')]
+    side_a_funding: Vec<String>,
+    /// Side B funding coin ID; repeat or comma-separate values
+    #[arg(long = "side-b-funding", value_delimiter = ',')]
+    side_b_funding: Vec<String>,
     /// Chain-version-local protocol code
     #[arg(long)]
     protocol: u8,
@@ -132,18 +192,18 @@ pub struct CloseArgs {
     /// Close payout as SETTLEMENT_KEY:VALUE; repeat or comma-separate values
     #[arg(long = "payout", value_delimiter = ',')]
     payouts: Vec<String>,
-    /// Maker secret-scalar file path; required for a mutual close
+    /// Side A secret-scalar file path; required for a mutual close
     #[arg(long)]
-    maker_key: Option<PathBuf>,
-    /// Maker authorization scheme; required for a mutual close
+    side_a_key: Option<PathBuf>,
+    /// Side A authorization scheme; required for a mutual close
     #[arg(long, value_enum)]
-    maker_auth: Option<AuthScheme>,
-    /// Taker secret-scalar file path; required for a mutual close
+    side_a_auth: Option<AuthScheme>,
+    /// Side B secret-scalar file path; required for a mutual close
     #[arg(long)]
-    taker_key: Option<PathBuf>,
-    /// Taker authorization scheme; required for a mutual close
+    side_b_key: Option<PathBuf>,
+    /// Side B authorization scheme; required for a mutual close
     #[arg(long, value_enum)]
-    taker_auth: Option<AuthScheme>,
+    side_b_auth: Option<AuthScheme>,
     /// Canonical Terms file written by Open; required for a timeout close
     #[arg(long)]
     terms_file: Option<PathBuf>,
@@ -338,22 +398,36 @@ pub async fn run(
     _home: &hellas_private::StoreLocation,
 ) -> CliResult {
     match command {
-        ChainCommand::Delegate { coins, node, split } => {
+        ChainCommand::Delegate {
+            coins,
+            node,
+            split,
+            deposit,
+        } => {
             anyhow::ensure!(
                 hellas_kernel::Secp256k1Verifier::is_valid_key(node.into_kernel()),
                 "delegate must be a valid secp256k1 node key"
             );
-            run_owner_coins(coins, Some(node.into_kernel()), split, None, owner, profile).await
+            let delegation = deposit.delegation(node.into_kernel())?;
+            run_owner_coins(coins, delegation, split, None, owner, profile).await
         }
         ChainCommand::Sweep(coins) => {
-            run_owner_coins(coins, None, None, None, owner, profile).await
+            run_owner_coins(
+                coins,
+                hellas_kernel::CoinDelegation::None,
+                None,
+                None,
+                owner,
+                profile,
+            )
+            .await
         }
         ChainCommand::Send { coins, to, amount } => {
             anyhow::ensure!(amount > 0, "amount must be positive");
             hellas_sdk::coin_owner::OwnerReshape::validate_recipient(to.into_kernel())?;
             run_owner_coins(
                 coins,
-                None,
+                hellas_kernel::CoinDelegation::None,
                 None,
                 Some((to.into_kernel(), amount)),
                 owner,
@@ -377,7 +451,7 @@ pub async fn run(
 
 async fn run_owner_coins(
     args: OwnerCoinArgs,
-    delegate: Option<hellas_kernel::Key>,
+    delegation: hellas_kernel::CoinDelegation,
     split: Option<u64>,
     payment: Option<(hellas_kernel::Key, u64)>,
     owner: Option<&hellas_kernel::SoftPasskey>,
@@ -406,7 +480,7 @@ async fn run_owner_coins(
             network,
             key,
             selected.as_slice(),
-            delegate,
+            delegation,
             split,
         )
         .await?
@@ -598,8 +672,8 @@ async fn run_object_query(reader: ObjectReader, query: QueryCommand) -> CliResul
                     println!("close_fee_proof {}", edge.close_fees.proof());
                     println!("close_fee_lifetime {}", edge.close_fees.lifetime());
                     println!("timeout {}", edge.timeout.get());
-                    println!("maker {}", edge.maker);
-                    println!("taker {}", edge.taker);
+                    println!("side_a {}", edge.side_a);
+                    println!("side_b {}", edge.side_b);
                     println!("terms_hash {}", hex::encode(edge.terms_hash.to_bytes()));
                 }
                 None => println!("none"),
@@ -632,8 +706,8 @@ async fn run_object_query(reader: ObjectReader, query: QueryCommand) -> CliResul
                     println!(
                         "{} {} {}",
                         hex::encode(id.to_bytes()),
-                        edge.maker,
-                        edge.taker
+                        edge.side_a,
+                        edge.side_b
                     );
                 }
             }
@@ -644,18 +718,18 @@ async fn run_object_query(reader: ObjectReader, query: QueryCommand) -> CliResul
 }
 
 async fn run_open(args: OpenArgs, profile: &ChainProfile) -> CliResult {
-    let maker = DevSigner::load(args.maker_auth, &args.maker_key)?;
-    let taker = DevSigner::load(args.taker_auth, &args.taker_key)?;
+    let side_a = DevSigner::load(args.side_a_auth, &args.side_a_key)?;
+    let side_b = DevSigner::load(args.side_b_auth, &args.side_b_key)?;
     let funding = Funding::new(
-        parse_coin_ids(&args.maker_funding, "maker funding")?,
-        parse_coin_ids(&args.taker_funding, "taker funding")?,
+        parse_coin_ids(&args.side_a_funding, "side_a funding")?,
+        parse_coin_ids(&args.side_b_funding, "side_b funding")?,
     );
     let timeout_outputs = parse_payouts(&args.timeout_payouts, "timeout payout")?;
     let terms = Terms::basic(
         ProtocolCode::new(args.protocol),
         Parties::new(
-            PartyKeys::sole(maker.party_key()?),
-            PartyKeys::sole(taker.party_key()?),
+            PartyKeys::sole(side_a.party_key()?),
+            PartyKeys::sole(side_b.party_key()?),
         ),
         BlockHeight::new(args.timeout),
         timeout_outputs,
@@ -668,8 +742,8 @@ async fn run_open(args: OpenArgs, profile: &ChainProfile) -> CliResult {
     let tx = Tx::open(
         funding,
         terms.clone(),
-        PartyAuth::owner(maker.sign(open_hash).await?),
-        PartyAuth::owner(taker.sign(open_hash).await?),
+        PartyAuth::owner(side_a.sign(open_hash).await?),
+        PartyAuth::owner(side_b.sign(open_hash).await?),
     );
 
     // Persist the reveal before submission. A failed submission leaves only a
@@ -683,8 +757,8 @@ async fn run_open(args: OpenArgs, profile: &ChainProfile) -> CliResult {
 
     println!("edge_id {}", hex::encode(edge_id.to_bytes()));
     println!("terms_hash {}", hex::encode(terms.hash().to_bytes()));
-    println!("maker {}", SettlementKey::from(maker.party_key()?));
-    println!("taker {}", SettlementKey::from(taker.party_key()?));
+    println!("side_a {}", SettlementKey::from(side_a.party_key()?));
+    println!("side_b {}", SettlementKey::from(side_b.party_key()?));
     Ok(())
 }
 
@@ -701,13 +775,15 @@ async fn run_close(args: CloseArgs, profile: &ChainProfile) -> CliResult {
             if args.terms_file.is_some() {
                 anyhow::bail!("--terms-file is only valid with --kind timeout");
             }
-            let maker = load_mutual_signer("maker", args.maker_auth, args.maker_key.as_deref())?;
-            let taker = load_mutual_signer("taker", args.taker_auth, args.taker_key.as_deref())?;
-            if SettlementKey::from(maker.party_key()?) != edge.maker {
-                anyhow::bail!("maker key file does not control the live edge maker");
+            let side_a =
+                load_mutual_signer("side_a", args.side_a_auth, args.side_a_key.as_deref())?;
+            let side_b =
+                load_mutual_signer("side_b", args.side_b_auth, args.side_b_key.as_deref())?;
+            if SettlementKey::from(side_a.party_key()?) != edge.side_a {
+                anyhow::bail!("side_a key file does not control the live edge side_a");
             }
-            if SettlementKey::from(taker.party_key()?) != edge.taker {
-                anyhow::bail!("taker key file does not control the live edge taker");
+            if SettlementKey::from(side_b.party_key()?) != edge.side_b {
+                anyhow::bail!("side_b key file does not control the live edge side_b");
             }
             let hash = Tx::payload_hash(
                 network,
@@ -717,15 +793,15 @@ async fn run_close(args: CloseArgs, profile: &ChainProfile) -> CliResult {
                 &outputs,
             );
             Proof::mutual(
-                PartyAuth::owner(maker.sign(hash).await?),
-                PartyAuth::owner(taker.sign(hash).await?),
+                PartyAuth::owner(side_a.sign(hash).await?),
+                PartyAuth::owner(side_b.sign(hash).await?),
             )
         }
         CloseKind::Timeout => {
-            if args.maker_key.is_some()
-                || args.maker_auth.is_some()
-                || args.taker_key.is_some()
-                || args.taker_auth.is_some()
+            if args.side_a_key.is_some()
+                || args.side_a_auth.is_some()
+                || args.side_b_key.is_some()
+                || args.side_b_auth.is_some()
             {
                 anyhow::bail!("signer options are only valid with --kind mutual");
             }
@@ -740,7 +816,7 @@ async fn run_close(args: CloseArgs, profile: &ChainProfile) -> CliResult {
             if terms.timeout_outputs() != Some(&outputs) {
                 anyhow::bail!("timeout payouts do not match the committed Terms file");
             }
-            Proof::timeout(terms, None)
+            Proof::timeout(terms)
         }
     };
 
@@ -1085,6 +1161,7 @@ mod tests {
         let error = run(
             ChainCommand::Delegate {
                 split: None,
+                deposit: DepositBounds::default(),
                 coins: OwnerCoinArgs {
                     rpc: Some("invalid".into()),
                     coins: vec!["01".repeat(32)],
@@ -1128,7 +1205,7 @@ mod tests {
     #[test]
     fn funding_and_payout_parsers_enforce_kernel_bounds() {
         let too_many = vec!["00".repeat(CoinId::LENGTH); MAX_PARTY_INPUTS + 1];
-        assert!(parse_coin_ids::<MAX_PARTY_INPUTS>(&too_many, "maker funding").is_err());
+        assert!(parse_coin_ids::<MAX_PARTY_INPUTS>(&too_many, "side_a funding").is_err());
 
         let owner = SettlementKey::from(Key::from_bytes([2; Key::LENGTH]));
         let too_many = vec![format!("{owner}:1"); MAX_EDGE_OUTPUTS + 1];

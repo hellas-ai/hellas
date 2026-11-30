@@ -109,14 +109,12 @@ message EdgeIndexGetWorkChannelDetailRequest {
 message EdgeIndexEdgeSummary {
  string edge_id = 1;
  string kind = 2;
- bytes maker = 3;
- bytes taker = 4;
+ bytes side_a = 3;
+ bytes side_b = 4;
  EdgeIndexTransactionRef opened = 5;
  optional EdgeIndexTransactionRef closed = 6;
  string lifecycle = 7;
  string terms_hash = 8;
- optional string bond_edge_id = 9;
- optional string payment_edge_id = 10;
  reserved 11; // Hypermedia links: URLs are a client concern, derived from edge_id.
 }
 
@@ -137,8 +135,8 @@ message EdgeIndexEdgeProjection {
  uint64 reserve = 2;
  EdgeIndexCloseFees close_fees = 3;
  uint64 timeout = 4;
- bytes maker = 5;
- bytes taker = 6;
+ bytes side_a = 5;
+ bytes side_b = 6;
  string terms_hash = 7;
  repeated string allowed_close_kinds = 8;
 }
@@ -153,47 +151,69 @@ message EdgeIndexAbsentObject {
  string provenance = 1;
 }
 
+message EdgeIndexDepositScope {
+ uint64 max_deposit = 1;
+ uint64 max_award = 2;
+ bytes remainder_commitment = 3;
+ uint64 max_job_price = 4;
+ uint64 expiry = 5;
+}
+
+message EdgeIndexDestination {
+ bytes owner = 1;
+ optional bytes delegate = 2;
+ optional EdgeIndexDepositScope deposit_scope = 3;
+}
+
 message EdgeIndexPublicPayout {
  bytes owner = 1;
  uint64 value = 2;
+ optional bytes delegate = 3;
+ optional EdgeIndexDepositScope deposit_scope = 4;
 }
 
 message EdgeIndexBasicTerms {
  uint32 protocol = 1;
- bytes maker = 2;
- bytes taker = 3;
+ bytes side_a = 2;
+ bytes side_b = 3;
  uint64 timeout = 4;
  repeated EdgeIndexPublicPayout timeout_payouts = 5;
 }
 
-message EdgeIndexWorkStakeBondTerms {
- bytes maker = 1;
- bytes taker = 2;
- uint64 timeout = 3;
- repeated EdgeIndexPublicPayout timeout_payouts = 4;
- uint64 max_job_price = 5;
+message EdgeIndexChannelSide {
+ bytes owner = 1;
+ bytes signer = 2;
+ EdgeIndexDestination payout = 3;
+ uint64 cap = 4;
+ uint64 deposit = 5;
+ uint64 understate = 6;
+ uint64 violation = 7;
+ uint64 miss = 8;
+ uint64 job_price_max = 9;
+ uint64 award = 10;
+ optional EdgeIndexDestination remainder = 11;
 }
 
-message EdgeIndexWorkPaymentTerms {
- string bond_edge_id = 1;
- bytes canonical_bond_terms = 2;
- EdgeIndexWorkStakeBondTerms bond_terms = 3;
- string bond_terms_hash = 4;
- bytes maker = 5;
- bytes taker = 6;
- uint64 admission_horizon = 7;
- string private_policy_commitment = 8;
- uint64 omission_bond = 9;
- reserved 10; // The response window is the kernel const RESPONSE_WINDOW_MS.
- uint64 start_validity_blocks = 11;
- repeated string allowed_close_kinds = 12;
+message EdgeIndexChannelTerms {
+ EdgeIndexChannelSide a = 1;
+ EdgeIndexChannelSide b = 2;
+ string fee_payer = 3;
+ string private_policy_commitment = 4;
+ uint64 horizon = 5;
+ uint64 admission = 6;
+ uint64 dispatch = 7;
+ uint64 delivery = 8;
+ uint64 grace = 9;
+ uint64 response = 10;
+ uint64 evidence = 11;
+ uint64 filing = 12;
 }
 
 message EdgeIndexOpening {
  EdgeIndexTransactionRef transaction = 1;
  reserved 2; // Evidence is resolved by transaction.payload in the response metadata.
- repeated string funding_maker = 3;
- repeated string funding_taker = 4;
+ repeated string funding_side_a = 3;
+ repeated string funding_side_b = 4;
  bytes canonical_terms = 5;
  EdgeIndexPublicTerms terms = 6;
 }
@@ -203,17 +223,11 @@ message EdgeIndexClosing {
  reserved 2; // Evidence is resolved by transaction.payload in the response metadata.
 }
 
-message EdgeIndexRelatedEdges {
- optional string bond_edge_id = 1;
- optional string payment_edge_id = 2;
-}
-
 message EdgeIndexEdgeDetail {
  EdgeIndexEdgeSummary summary = 1;
  EdgeIndexObjectAnswer object_at_snapshot = 2;
  EdgeIndexOpening opening = 3;
  optional EdgeIndexClosing closing = 4;
- EdgeIndexRelatedEdges related = 5;
  reserved 6; // Events link: the events route is derivable from edge_id.
 }
 
@@ -234,25 +248,23 @@ message EdgeIndexRegistrySlot {
  optional bytes chunk = 2;
 }
 
-message EdgeIndexLeaseProjection {
- string bond_edge_id = 1;
- string payment_edge_id = 2;
- string payment_terms_hash = 3;
- string private_policy_commitment = 4;
- uint64 admission_horizon = 5;
+message EdgeIndexContestSide {
+ uint64 floor = 1;
+ string turn = 2;
+ bool slashed = 3;
+ bool exit = 4;
 }
 
 message EdgeIndexPendingProjection {
- string payment_edge_id = 1;
- string opener_role = 2;
- string start_id = 3;
- reserved 4; // Was a block height; the deadline is block time now.
- uint64 response_deadline_ms = 10;
- uint64 start_cumulative = 5;
- uint64 final_cumulative = 6;
- bool responded = 7;
- bool penalty_due = 8;
- uint64 penalty_amount = 9;
+ string edge_id = 1;
+ string start_id = 2;
+ uint64 start_height = 3;
+ string kind = 4;
+ uint64 claim = 5;
+ EdgeIndexContestSide a = 6;
+ EdgeIndexContestSide b = 7;
+ uint64 turn_deadline = 8;
+ uint64 evidence_maturity = 9;
 }
 
 message EdgeIndexParserAbsent {
@@ -264,15 +276,11 @@ message EdgeIndexParserInvalid {
 
 message EdgeIndexWorkChannelDetail {
  EdgeIndexEdgeDetail payment = 1;
- EdgeIndexEdgeDetail bond = 2;
  repeated string funding_query = 3;
  repeated string live_funding = 4;
- repeated EdgeIndexRegistrySlot lease_slots = 5;
  EdgeIndexRegistrySlot pending_slot = 6;
- EdgeIndexLeaseAnswer lease = 7;
  EdgeIndexPendingAnswer pending = 8;
  string admission = 9;
- string bond_state = 10;
 }
 
 message EdgeIndexListEdgesResponse {
@@ -305,16 +313,7 @@ message EdgeIndexObjectAnswer {
 message EdgeIndexPublicTerms {
  oneof terms {
  EdgeIndexBasicTerms basic = 1;
- EdgeIndexWorkPaymentTerms work_payment = 2;
- EdgeIndexWorkStakeBondTerms work_stake_bond = 3;
- }
-}
-
-message EdgeIndexLeaseAnswer {
- oneof answer {
- EdgeIndexLeaseProjection present = 1;
- EdgeIndexParserAbsent absent = 2;
- EdgeIndexParserInvalid invalid = 3;
+ EdgeIndexChannelTerms channel = 2;
  }
 }
 

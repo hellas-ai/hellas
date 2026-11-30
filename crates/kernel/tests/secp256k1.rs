@@ -30,7 +30,6 @@ const TIMEOUT: BlockHeight = BlockHeight::new(2);
 const CONTEXT: Context = Context::new(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 
@@ -207,6 +206,6 @@ fn forged_signature_is_rejected_by_real_verifier() {
 fn close_kind_tags_are_the_assigned_numbers() {
     assert_eq!(CloseKind::Mutual.tag(), 0);
     assert_eq!(CloseKind::Timeout.tag(), 1);
-    assert_eq!(CloseKind::Freeze.tag(), 3);
-    assert_eq!(CloseKind::Adjudicated.tag(), 4);
+    assert_eq!(CloseKind::Agreed.tag(), 2);
+    assert_eq!(CloseKind::Contested.tag(), 3);
 }

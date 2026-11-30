@@ -198,17 +198,6 @@ impl EdgeIndex {
                         .height,
                 );
             }
-            if let Some(payment_id) = &detail
-                .related
-                .as_ref()
-                .expect("constructed related edges")
-                .payment_edge_id
-            {
-                let payment = read.edge(payment_id).map_err(storage)?.ok_or_else(|| {
-                    EdgeIndexError::corrupt("associated payment is missing from indexed history")
-                })?;
-                heights.insert(payment.opened.height);
-            }
         }
         heights.remove(&read.proof.height);
         let mut envelope = self.metadata(read);
@@ -244,14 +233,11 @@ impl EdgeIndex {
         };
         let limit = validate_limit(request.limit).map_err(EdgeIndexError::bad)? as usize;
         let prefix = if let Some(party) = &filters.p {
-            format!(
-                "{}/{party}/",
-                match filters.r.as_str() {
-                    "maker" => "m",
-                    "taker" => "t",
-                    _ => "p",
-                }
-            )
+            let role = match filters.r.as_str() {
+                "any" => "p",
+                side => side,
+            };
+            format!("{role}/{party}/")
         } else if let Some(kind) = &filters.k {
             format!("k/{kind}/")
         } else {
@@ -310,7 +296,6 @@ impl EdgeIndex {
             edge.closed.as_ref(),
             &funding,
             &terms,
-            edge.payment_edge_id.as_deref(),
             &read.proof.payload,
         )
         .map_err(storage)
@@ -335,7 +320,6 @@ impl EdgeIndex {
             edge.closed.as_ref(),
             &funding,
             &terms,
-            edge.payment_edge_id.as_deref(),
             &read.proof.payload,
         )
         .map_err(storage)?;
@@ -361,10 +345,6 @@ impl EdgeIndex {
                 })
             })
             .transpose()?;
-        let related = RelatedEdges {
-            bond_edge_id: summary.bond_edge_id.clone(),
-            payment_edge_id: summary.payment_edge_id.clone(),
-        };
         Ok(EdgeDetail {
             summary: Some(summary),
             object_at_snapshot: Some(object_answer(object.as_ref())),
@@ -372,7 +352,6 @@ impl EdgeIndex {
                 opening_projection(edge.opened.clone(), &funding, &terms).map_err(storage)?,
             ),
             closing,
-            related: Some(related),
         })
     }
     pub fn get_work_channel_detail(
@@ -385,27 +364,18 @@ impl EdgeIndex {
         let payment_opening = payment.opening.as_ref().expect("constructed opening");
         let terms = decode_canonical::<hellas_kernel::Terms>(&payment_opening.canonical_terms)
             .map_err(storage)?;
-        let TermsProfile::WorkPayment(work) = terms.profile() else {
+        let TermsProfile::Channel(channel) = terms.profile() else {
             return Err(EdgeIndexError::bad("edge is not a work payment"));
         };
-        let bond_id = hex::encode(work.bond_edge.as_bytes());
-        let bond = self.detail(&read, &bond_id)?;
-        let bond_opening = bond.opening.as_ref().expect("constructed opening");
-        let bond_summary = bond.summary.as_ref().expect("constructed summary");
-        if bond_summary.terms_hash != hex::encode(work.bond_terms_hash().as_bytes()) {
-            return Err(EdgeIndexError::corrupt("bond does not match payment terms"));
-        }
         let funding_query = match request.funding {
             Some(query) => {
                 super::query::validate_funding(&query.coins).map_err(EdgeIndexError::bad)?;
                 query.coins
             }
             None => payment_opening
-                .funding_maker
+                .funding_side_a
                 .iter()
-                .chain(&payment_opening.funding_taker)
-                .chain(&bond_opening.funding_maker)
-                .chain(&bond_opening.funding_taker)
+                .chain(&payment_opening.funding_side_b)
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
@@ -429,48 +399,30 @@ impl EdgeIndex {
         let payment_id = hellas_kernel::EdgeId::from_bytes(
             hellas_auth::hex::parse(&request.payment_edge_id).map_err(EdgeIndexError::bad)?,
         );
-        let mut raw_slots = [None; hellas_kernel::BOND_LEASE_CHUNKS as usize];
-        let mut lease_slots = Vec::new();
-        for (index, id) in hellas_kernel::bond_lease_slots(network, work.bond_edge)
-            .into_iter()
-            .enumerate()
-        {
-            let object_id = crate::domain::registry_chunk_object_id(id);
-            let chunk = registry_chunk(&read, object_id.as_ref())?;
-            raw_slots[index] = chunk;
-            lease_slots.push(RegistrySlot {
-                object_id: hex::encode(object_id),
-                chunk: chunk.as_ref().map(encode_kernel),
-            });
-        }
         let pending_id = crate::domain::registry_chunk_object_id(
-            hellas_kernel::pending_payment_close_slot(network, payment_id),
+            hellas_kernel::channel_record_slot(network, payment_id),
         );
         let raw_pending = registry_chunk(&read, pending_id.as_ref())?;
-        let lease = lease_projection(raw_slots, work.bond_edge, payment_id, &terms);
-        let pending = pending_projection(raw_pending, payment_id);
-        let admission = admission_at(read.proof.height, &terms).into();
-        let bond_state = if bond_summary.closed.is_some() {
-            "consumed"
-        } else {
-            "live"
-        }
+        let pending =
+            pending_projection(raw_pending, payment_id, read.proof.height, channel.timing);
+        let admission = admission_at(
+            read.proof.height,
+            &terms,
+            raw_pending.is_some(),
+            payment.closing.is_some(),
+        )
         .into();
-        let envelope = self.detail_metadata(&read, [&payment, &bond])?;
+        let envelope = self.detail_metadata(&read, [&payment])?;
         let data = WorkChannelDetail {
             payment: Some(payment),
-            bond: Some(bond),
             funding_query,
             live_funding,
-            lease_slots,
             pending_slot: Some(RegistrySlot {
                 object_id: hex::encode(pending_id),
                 chunk: raw_pending.as_ref().map(encode_kernel),
             }),
-            lease: Some(lease),
             pending: Some(pending),
             admission,
-            bond_state,
         };
         Ok(GetWorkChannelDetailResponse {
             envelope: Some(envelope),

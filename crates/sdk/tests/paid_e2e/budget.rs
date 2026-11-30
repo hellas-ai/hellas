@@ -74,7 +74,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 allocations: BTreeMap::new(),
                 calls: 0,
             })));
-            let mut bond = None;
+            let mut setup_id = None;
             for n in 0u64..10 {
                 // The SDK retries funding visibility on the same connection;
                 // a failed session open must fail the test, not start another.
@@ -85,13 +85,14 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     case.owner.clone(),
                     SessionOpenMode::Job(&job),
                     SessionFundingOptions {
+                        on_quote: None,
                         max_funding: Some(if n == 0 { 1000 } else { 0 }),
                         approval: Some(budget.clone()),
                     },
                 );
                 // Only the first opening funds a channel. Reconnecting to it
                 // needs no blocks: sealing on a wall-clock timer here would
-                // age the bond according to the CI runner's network speed.
+                // age the channel according to the CI runner's network speed.
                 let opened = if n == 0 {
                     sealing_while(&mut case.devnet, Duration::from_millis(100), open).await
                 } else {
@@ -101,8 +102,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 };
                 let mut session = opened.unwrap_or_else(|error| panic!("opening job {n}: {error}"));
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge()),
-                    session.descriptor().bond_edge()
+                    *setup_id.get_or_insert(session.setup_id()),
+                    session.setup_id()
                 );
                 let result = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -127,8 +128,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     .with_state(|state| {
                         assert_eq!(state.jobs().len(), 0);
                         assert_eq!(
-                            state.ledger().credited_cumulative() + PRICE
-                                > state.settlement().capacity(),
+                            state.ledger(hellas_kernel::Side::A).credited_cumulative() + PRICE
+                                > state.channel().payment_terms().side[0].cap,
                             n == 9
                         );
                     })
@@ -139,13 +140,13 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             eprintln!("retained-budget: ten paid jobs used one funding allocation");
             // Exhaustion does not allocate a replacement. Persist a close, interrupt
             // before any block finalizes it, and reopen that same closing channel.
-            let bond = bond.expect("ten jobs used one retained bond");
+            let setup_id = setup_id.expect("ten jobs used one retained payment channel");
             let verifier = hellas_kernel::Secp256k1Verifier::new();
             let setup = hellas_channel::work_store::SetupStore::open_existing(
                 &case.options.journal_root(),
                 case.options.config.network(),
-                bond,
-                hellas_channel::work_store::Role::Client,
+                setup_id,
+                hellas_kernel::Side::A,
                 &verifier,
             )
             .await
@@ -156,8 +157,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             let channel = hellas_channel::work_store::ChannelStore::open_existing(
                 &case.options.journal_root(),
                 descriptor.channel().clone(),
-                descriptor.expected_settlement().unwrap(),
-                hellas_channel::work_store::Role::Client,
+                hellas_kernel::Side::A,
                 origin,
                 case.options.content.clone(),
                 &verifier,
@@ -165,8 +165,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             .await
             .unwrap();
             let mut endpoint =
-                hellas_channel::work::ClientEndpoint::recover(channel, client_settlement())
-                    .unwrap();
+                hellas_channel::work::PaidEndpoint::recover(channel, client_settlement()).unwrap();
             endpoint.prepare_close().await.unwrap();
             drop(endpoint); // Crash after the close intent is durable, before submission.
             let mut session = PaidWorkSession::open(
@@ -176,13 +175,14 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
+                    on_quote: None,
                     max_funding: Some(0),
                     approval: Some(budget.clone()),
                 },
             )
             .await
             .unwrap();
-            assert_eq!(session.descriptor().bond_edge(), bond);
+            assert_eq!(session.setup_id(), setup_id);
             assert!(
                 session
                     .with_state(|state| state.is_closing())
@@ -199,7 +199,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 0
             );
             assert_eq!(budget.0.lock().unwrap().calls, 1);
-            let bond = session.descriptor().bond_edge();
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             assert_eq!(
@@ -208,7 +208,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     Duration::from_millis(100),
                     hellas_sdk::paid_client::settle_channel(
                         &case.options,
-                        bond,
+                        setup_id,
                         case.owner.principal(),
                         &client_settlement(),
                     )
@@ -233,15 +233,12 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     finalized.borrow_and_update();
                     let snapshot = chain
                         .work_channel_snapshot(hellas_chain::work_view::WorkChannelQuery {
-                            bond_edge: bond,
-                            payment_edge: Some(descriptor.channel().payment_edge()),
+                            edge: descriptor.channel().payment_edge(),
                             funding: Default::default(),
                         })
                         .await;
                     match snapshot {
-                        Ok(Some(snapshot))
-                            if snapshot.bond().is_none() && snapshot.payment().is_none() =>
-                        {
+                        Ok(Some(snapshot)) if snapshot.edge().is_none() => {
                             break;
                         }
                         Ok(_)
@@ -260,6 +257,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
+                    on_quote: None,
                     max_funding: Some(1000),
                     approval: Some(budget.clone()),
                 },

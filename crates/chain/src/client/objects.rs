@@ -42,15 +42,23 @@ pub(super) async fn read(
     if response.block.is_none() {
         return Ok(None);
     }
-    let verified = client
-        .proof_verifier
-        .verify_objects(
+    let verifier = client.proof_verifier.clone();
+    let verify = move || {
+        verifier.verify_objects(
             response,
             &keys,
             FinalizedBlockQuery::Latest,
             owner.map(|(owner, after)| (owner, after.map(|key| key.0))),
         )
-        .map_err(|error| QueryError::Remote(error.to_string()))?;
+    };
+    // Native proof checks decode certified transactions and verify signatures off the RPC task.
+    #[cfg(all(feature = "client", not(target_family = "wasm")))]
+    let checked = tokio::task::spawn_blocking(verify)
+        .await
+        .map_err(|error| QueryError::Remote(format!("object proof task failed: {error}")))?;
+    #[cfg(any(not(feature = "client"), target_family = "wasm"))]
+    let checked = verify();
+    let verified = checked.map_err(|error| QueryError::Remote(error.to_string()))?;
     record_progress(&client.applied_progress, verified.block.height, true)?;
     Ok(Some(verified))
 }

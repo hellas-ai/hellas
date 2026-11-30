@@ -1,39 +1,199 @@
-//! Owner-approved terms for automatic paid-channel offers.
+//! Owner-approved bounds for automatic paid-channel offers.
 use super::{setup::ProviderChannelPolicy, work::*};
 use hellas_auth::authority::Revision;
-use hellas_kernel::{EdgeValues, Fees, NetworkId, work_payment_settlement};
+use hellas_kernel::{
+    BlockHeight, ChannelTiming, NetworkId, PayoutDestination, Penalty, PenaltyRoute, Side,
+    SideTerms,
+};
 use hellas_rpc::protocol::invocation::InvocationPolicy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaidPolicy {
-    pub channel_policy: PaidChannelPolicyV1,
+    pub channel_policy: PaidChannelPolicy,
     pub invocation_policy: InvocationPolicy,
-    pub payment_policy: JobPaymentPolicyV2,
-    #[serde(with = "edge_values")]
-    pub expected_payment_values: EdgeValues,
-    #[serde(default = "default_jobs_per_channel")]
-    pub jobs_per_channel: u64,
+    pub fixed_price: u64,
+    pub timing: OfferTiming,
     pub offers: OfferPolicy,
 }
 
-const fn default_jobs_per_channel() -> u64 {
-    10
+/// Owner timing policy. Only offers and consents carry the resolved block counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfferTiming {
+    pub admission: u64,
+    pub dispatch: u64,
+    pub delivery: u64,
+    pub grace: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filing: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<u64>,
 }
-const fn redelegate() -> bool {
-    true
+
+impl From<ChannelTiming> for OfferTiming {
+    fn from(t: ChannelTiming) -> Self {
+        Self {
+            admission: t.admission,
+            dispatch: t.dispatch,
+            delivery: t.delivery,
+            grace: t.grace,
+            response: Some(t.response),
+            filing: Some(t.filing),
+            evidence: Some(t.evidence),
+        }
+    }
+}
+
+impl OfferTiming {
+    pub fn resolve(self, staked: bool, observed_block_ms: Option<u64>) -> Option<ChannelTiming> {
+        let blocks = |ms: u64| observed_block_ms.filter(|n| *n > 0).map(|n| ms.div_ceil(n));
+        let response = self.response.or_else(|| blocks(600_000))?;
+        let filing = if staked {
+            self.filing.or_else(|| blocks(3_600_000))?
+        } else {
+            self.filing.unwrap_or(0)
+        };
+        let evidence = if staked {
+            self.evidence.or_else(|| {
+                self.admission
+                    .checked_add(self.dispatch)?
+                    .checked_add(self.delivery)?
+                    .checked_add(filing)
+            })?
+        } else {
+            self.evidence.unwrap_or(0)
+        };
+        Some(ChannelTiming {
+            admission: self.admission,
+            dispatch: self.dispatch,
+            delivery: self.delivery,
+            grace: self.grace,
+            response,
+            filing,
+            evidence,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfferPolicy {
-    pub max_stake_per_client: u64,
-    pub bond_lifetime_blocks: u64,
+    pub channel_lifetime_blocks: u64,
     pub max_open_offers: u32,
-    pub omission_bond: u64,
+    #[serde(default = "default_fee_payer", with = "FeePayer")]
+    pub fee_payer: Side,
+    #[serde(with = "side_policy")]
+    pub a: SideTerms,
+    #[serde(with = "side_policy")]
+    pub b: SideTerms,
     #[serde(default = "redelegate")]
     pub redelegate_payout: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Side")]
+enum FeePayer {
+    A,
+    B,
+}
+
+const fn redelegate() -> bool {
+    true
+}
+const fn default_fee_payer() -> Side {
+    Side::A
+}
+
+mod side_policy {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        cap: u64,
+        #[serde(default)]
+        deposit: Option<u64>,
+        #[serde(with = "Penalties")]
+        penalty: Penalty,
+        job_price_max: u64,
+        #[serde(default)]
+        route: RouteInput,
+    }
+    #[derive(Serialize, Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    struct RouteInput {
+        #[serde(default)]
+        award: Option<u64>,
+        #[serde(default, with = "destination")]
+        remainder: Option<PayoutDestination>,
+    }
+    pub fn serialize<S: serde::Serializer>(x: &SideTerms, s: S) -> Result<S::Ok, S::Error> {
+        Input {
+            cap: x.cap,
+            deposit: Some(x.deposit),
+            penalty: x.penalty,
+            job_price_max: x.job_price_max,
+            route: RouteInput {
+                award: Some(x.route.award),
+                remainder: x.route.remainder,
+            },
+        }
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SideTerms, D::Error> {
+        let x = Input::deserialize(d)?;
+        let deposit = x
+            .deposit
+            .or_else(|| {
+                x.penalty
+                    .understate
+                    .max(x.penalty.miss)
+                    .checked_add(x.penalty.violation)
+            })
+            .ok_or_else(|| serde::de::Error::custom("deposit overflow"))?;
+        Ok(SideTerms {
+            cap: x.cap,
+            deposit,
+            penalty: x.penalty,
+            job_price_max: x.job_price_max,
+            route: PenaltyRoute {
+                award: x.route.award.unwrap_or(deposit),
+                remainder: x.route.remainder,
+            },
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Penalty", deny_unknown_fields)]
+struct Penalties {
+    understate: u64,
+    violation: u64,
+    miss: u64,
+}
+mod destination {
+    use super::*;
+    use hellas_kernel::Decode as _;
+    pub fn serialize<S: serde::Serializer>(
+        d: &Option<PayoutDestination>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        d.map(|d| hex::encode(encode_kernel(&d))).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<PayoutDestination>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| {
+                let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
+                PayoutDestination::decode_exact(&bytes)
+                    .map_err(|_| serde::de::Error::custom("invalid payout destination"))
+            })
+            .transpose()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,96 +205,102 @@ pub struct StoredPaidPolicy {
     pub policy: PaidPolicy,
 }
 
+/// Read the bounded channel policy authorized by the owner.
+pub fn deserialize_owner_config<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PaidPolicy, D::Error> {
+    let policy = PaidPolicy::deserialize(deserializer)?;
+    policy.check().map_err(serde::de::Error::custom)?;
+    Ok(policy)
+}
+
 impl PaidPolicy {
+    pub fn staked(&self) -> bool {
+        self.offers.a.penalty.violation > 0 || self.offers.b.penalty.violation > 0
+    }
+
     pub fn check(&self) -> Result<(), PaidWorkError> {
         self.invocation_policy.validate()?;
-        self.payment_policy.check()?;
-        let capacity = self
-            .jobs_per_channel
-            .checked_mul(self.payment_policy.fixed_price)
-            .filter(|n| *n > 0)
+        check_fixed_price(self.fixed_price)?;
+        let sides = [self.offers.a, self.offers.b];
+        SideTerms::validate_pair(&sides).map_err(|_| PaidWorkError::Mismatch {
+            field: "channel sides",
+        })?;
+        let horizon = BlockHeight::new(self.offers.channel_lifetime_blocks);
+        // Unknown rate-derived defaults are at least one block on a staked channel.
+        let staked = self.staked();
+        let minimum = OfferTiming {
+            response: Some(self.timing.response.unwrap_or(1)),
+            filing: Some(self.timing.filing.unwrap_or(u64::from(staked))),
+            ..self.timing
+        };
+        let timing = minimum
+            .resolve(staked, None)
             .ok_or(PaidWorkError::Mismatch {
-                field: "jobs_per_channel",
+                field: "offer timing",
             })?;
-        let settlement =
-            work_payment_settlement(self.expected_payment_values, self.offers.omission_bond)
-                .ok_or(PaidWorkError::Mismatch {
-                    field: "expected_payment_values",
-                })?;
-        if settlement.capacity() != capacity || self.offers.omission_bond <= capacity {
-            return Err(PaidWorkError::Mismatch {
-                field: "channel capacity or omission collateral",
-            });
-        }
-        if self.channel_policy.compute_credit_limit < self.payment_policy.fixed_price
-            || self.channel_policy.delivery_credit_limit < self.payment_policy.fixed_price
-            || self.offers.max_stake_per_client == 0
-            || self.offers.max_open_offers == 0
-            || !(1..=1_000_000).contains(&self.offers.bond_lifetime_blocks)
+        timing
+            .validate(horizon, BlockHeight::new(0), staked)
+            .map_err(|_| PaidWorkError::Mismatch {
+                field: "offer timing",
+            })?;
+        if self.offers.max_open_offers == 0
+            || timing.deadlines(BlockHeight::new(0), horizon).is_none()
         {
             return Err(PaidWorkError::Mismatch {
-                field: "offer policy bounds",
+                field: "offer policy",
+            });
+        }
+        if !self.channel_policy.admits_price(self.fixed_price, &sides) {
+            return Err(PaidWorkError::Mismatch {
+                field: "price and lane limits",
             });
         }
         Ok(())
     }
 }
-
 impl StoredPaidPolicy {
-    pub fn provider_policy(&self, network: NetworkId) -> ProviderChannelPolicy {
-        ProviderChannelPolicy {
+    pub fn provider_policy(
+        &self,
+        network: NetworkId,
+        observed_block_ms: Option<u64>,
+    ) -> Option<ProviderChannelPolicy> {
+        Some(ProviderChannelPolicy {
             network,
             policy_salt: self.policy_salt,
             channel_policy: self.policy.channel_policy,
             invocation_policy: self.policy.invocation_policy.clone(),
-            payment_policy: self.policy.payment_policy,
-            expected_payment_values: self.policy.expected_payment_values,
-        }
+            fixed_price: self.policy.fixed_price,
+            timing: self
+                .policy
+                .timing
+                .resolve(self.policy.staked(), observed_block_ms)?,
+        })
     }
 }
 
-pub(crate) mod edge_values {
+pub(crate) mod timing {
     use super::*;
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Values {
-        value: u64,
-        reserve: u64,
-        close_fees: CloseFees,
+    #[serde(remote = "ChannelTiming", deny_unknown_fields)]
+    pub(crate) struct Timing {
+        admission: u64,
+        dispatch: u64,
+        delivery: u64,
+        grace: u64,
+        response: u64,
+        filing: u64,
+        evidence: u64,
     }
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct CloseFees {
-        base: u64,
-        slot: u64,
-        proof: u64,
-        lifetime: u64,
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &ChannelTiming,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        Timing::serialize(value, s)
     }
-    pub fn serialize<S: serde::Serializer>(value: &EdgeValues, s: S) -> Result<S::Ok, S::Error> {
-        let fees = value.close_fees();
-        Values {
-            value: value.value(),
-            reserve: value.reserve(),
-            close_fees: CloseFees {
-                base: fees.base(),
-                slot: fees.slot(),
-                proof: fees.proof(),
-                lifetime: fees.lifetime(),
-            },
-        }
-        .serialize(s)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EdgeValues, D::Error> {
-        let v = Values::deserialize(d)?;
-        Ok(EdgeValues::new(
-            v.value,
-            v.reserve,
-            Fees::new(
-                v.close_fees.base,
-                v.close_fees.slot,
-                v.close_fees.proof,
-                v.close_fees.lifetime,
-            ),
-        ))
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<ChannelTiming, D::Error> {
+        Timing::deserialize(d)
     }
 }

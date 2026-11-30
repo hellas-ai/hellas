@@ -11,7 +11,7 @@ use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::PaidWorkOptions,
+    paid_client::{LockLimit, PaidWorkOptions},
 };
 use std::{
     io::Write as _,
@@ -162,15 +162,13 @@ pub struct ClientArgs {
     /// Without it, wait until the job is done.
     #[arg(long, value_parser = duration)]
     timeout: Option<Duration>,
-    /// Finalized blocks allowed for paid-job admission and input upload.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
-    acceptance_blocks: u64,
-    /// Finalized blocks after admission allowed for execution and delivery.
-    #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..))]
-    terminal_blocks: u64,
-    /// Finalized blocks after execution allowed for payment.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
-    payment_blocks: u64,
+    /// Refuse a provider whose payment deadline is more than this many
+    /// finalized blocks after a job's proposal.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
+    max_payment_blocks: u64,
+    /// Refuse a provider whose channel close window is longer than this.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().close_window)]
+    max_close_window: u64,
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
@@ -219,7 +217,7 @@ pub struct TransactArgs {
 pub(super) struct TargetArgs {
     /// The access file someone shared with you (`hellas share`); the job runs
     /// under its grant on the sharing node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses"])]
     access: Option<PathBuf>,
     /// Select a resource ID when the access file's offer has several.
     #[arg(long, requires = "access")]
@@ -230,7 +228,7 @@ pub(super) struct TargetArgs {
     /// Run on this machine's executor under your own limits; nothing is
     /// paid, granted or tracked.
     #[cfg(feature = "compute")]
-    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
+    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
     local: bool,
     #[cfg(feature = "compute")]
     #[command(flatten)]
@@ -308,9 +306,11 @@ impl ClientArgs {
             apple_policy: self.apple_policy()?,
             assurance,
             expected_price: price,
-            acceptance_blocks: self.acceptance_blocks,
-            terminal_blocks: self.terminal_blocks,
-            payment_blocks: self.payment_blocks,
+            max_lock: LockLimit {
+                payment_blocks: self.max_payment_blocks,
+                close_window: self.max_close_window,
+                ..LockLimit::default()
+            },
             timeout: self.timeout,
         })
     }
@@ -627,6 +627,24 @@ impl ResolvedBackend {
     }
 }
 
+fn quote_price(quote: Option<hellas_sdk::paid_client::PaidQuote>) -> u64 {
+    let Some(quote) = quote else {
+        return 0;
+    };
+    let price = quote.policy.fixed_price;
+    let deadlines = quote.deadline_offsets;
+    eprintln!(
+        "paid quote: {price} per job, {} funding, deadlines from proposal (finalized blocks) acceptance +{}, dispatch +{}, delivery +{}, payment +{}, close window {} blocks",
+        quote.funding_value,
+        deadlines.acceptance.get(),
+        deadlines.dispatch.get(),
+        deadlines.terminal.get(),
+        deadlines.payment.get(),
+        quote.terms.timing.response.max(quote.terms.timing.evidence),
+    );
+    price
+}
+
 /// A rendered model job at `price`.
 /// Helper commands quote first: resolve the target, take its price (a paid
 /// provider's quote, at most `pay`), build the job at that price, save it
@@ -655,7 +673,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
+            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -840,7 +858,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
+            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
             let policy = target.backend.policy().cloned();
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;

@@ -6,7 +6,7 @@ pub struct RecoveredFundingChannel {
     pub reservation: [u8; 16],
     pub network: hellas_kernel::NetworkId,
     pub channel: hellas_auth::Digest,
-    pub bond_edge: EdgeId,
+    pub setup_id: SetupId,
     pub payment_edge: EdgeId,
     pub funding_value: u64,
 }
@@ -81,12 +81,16 @@ async fn recover_funding_channels_inner(
     let verifier = Secp256k1Verifier::new();
     let mut recovered = Vec::new();
     let mut used = std::collections::BTreeSet::new();
-    for setup in found.setups.into_iter().filter(|s| s.role == Role::Client) {
+    for setup in found
+        .setups
+        .into_iter()
+        .filter(|s| s.side == hellas_kernel::Side::A)
+    {
         let store = SetupStore::open(
             &args.journal_root(),
             network,
-            setup.bond_edge,
-            Role::Client,
+            setup.setup_id,
+            hellas_kernel::Side::A,
             &verifier,
         )
         .await?;
@@ -104,7 +108,12 @@ async fn recover_funding_channels_inner(
             .filter(|i| {
                 i.network == network
                     && i.provider == args.provider.node
-                    && i.funding == signed.offer().payment_funding
+                    && i.funding.get(hellas_kernel::Side::A)
+                        == signed
+                            .offer()
+                            .proposal
+                            .funding()
+                            .get(hellas_kernel::Side::A)
             })
             .collect();
         if matches.is_empty() {
@@ -114,10 +123,6 @@ async fn recover_funding_channels_inner(
             return Err(PaidClientError::AmbiguousRecovery);
         }
         let intent = matches[0];
-        let values = signed.offer().policy.expected_payment_values;
-        if values.value().checked_add(values.reserve()) != Some(intent.amount) {
-            return Err(PaidClientError::InputMismatch("archived funding amount"));
-        }
         // Incomplete setups remain reserved until they produce a channel.
         let Some(descriptor) = store.close_descriptor() else {
             continue;
@@ -126,11 +131,11 @@ async fn recover_funding_channels_inner(
             continue;
         }
         let channel = descriptor.channel();
-        let client = channel.payment_terms().parties().maker();
+        let client = channel.payment_terms().parties.get(hellas_kernel::Side::A);
         if client.owner().to_bytes() != *owner.principal().as_bytes()
             || client.signer() != owner.delegate()
-            || client.payout_delegate() != Some(owner.delegate())
-            || descriptor.bond_edge() != setup.bond_edge
+            || client.payout_delegation().key() != Some(owner.delegate())
+            || store.setup_id() != setup.setup_id
         {
             return Err(PaidClientError::InputMismatch(
                 "archived funding client identity",
@@ -143,7 +148,7 @@ async fn recover_funding_channels_inner(
             reservation: intent.reservation,
             network,
             channel: channel.id(),
-            bond_edge: setup.bond_edge,
+            setup_id: setup.setup_id,
             payment_edge: channel.payment_edge(),
             funding_value: intent.amount,
         });

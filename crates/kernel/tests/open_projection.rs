@@ -39,11 +39,9 @@
 mod support;
 
 use hellas_kernel::{
-    ApplyError, ApplyOutcome, BOND_LEASE_CHUNKS, BlockHash, BlockHeight, CoinId, Context, EdgeId,
-    EventKind, Fees, Genesis, InvalidOpenReason, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-    OpenFunding, OpenProjection, Parties, PartyKeys, Payout, ProtocolCode, RegistryChunkId, State,
-    Terms, TermsProfile, Tx, WorkPaymentTerms, WorkStakeBondTerms, bond_lease_slots,
-    open_projection, work_payment_settlement,
+    ApplyError, ApplyOutcome, BlockHash, BlockHeight, CoinId, Context, EdgeId, EventKind, Fees,
+    Genesis, InvalidOpenReason, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, OpenFunding,
+    OpenProjection, Parties, PartyKeys, Payout, ProtocolCode, State, Terms, Tx, open_projection,
 };
 use support::{FAKE_VERIFIER, FixedStore, NETWORK, coin_id, key, open, state};
 
@@ -56,14 +54,6 @@ const PROTOCOL: ProtocolCode = ProtocolCode::new(1);
 const MAKER_COINS: [CoinId; 3] = [coin_id(0x11), coin_id(0x12), coin_id(0x13)];
 /// Funding owned by the case's taker.
 const TAKER_COINS: [CoinId; 2] = [coin_id(0x21), coin_id(0x22)];
-/// The provider's stake, spent by the bond a payment channel leases.
-const BOND_COIN: CoinId = coin_id(0x31);
-const BOND_FUNDING: u64 = 900;
-
-/// Inside `(0, MAX_START_VALIDITY_BLOCKS]`: this suite is about
-/// arithmetic, and a window rejection would hide it.
-const START_VALIDITY_BLOCKS: u64 = 8;
-const OMISSION_BOND: u64 = 2;
 
 /// The fee schedules every shape is opened under.
 ///
@@ -93,12 +83,7 @@ const FANOUTS: [(&[u64], &[u64]); 5] = [
     (&[100, 200, 300], &[150, 150]),
 ];
 
-/// The same totals for the shapes that admit maker funding only.
-const MAKER_FANOUTS: [&[u64]; 3] = [&[900], &[400, 500], &[100, 200, 300]];
-
-/// Six coin slots, two edges — the open's own and the bond a payment
-/// leases — and the bond's two lease chunks.
-type CaseStore = FixedStore<6, 2, { BOND_LEASE_CHUNKS as usize }>;
+type CaseStore = FixedStore<5, 1>;
 
 // ── The differential ──────────────────────────────────────────────────
 
@@ -116,78 +101,12 @@ fn projection_matches_apply_for_basic_opens() {
     }
 }
 
-/// A tag-4 bond: provider-funded only, every payout back to the
-/// provider, and a timeout that reads both lease chunks and so costs
-/// more slots than any other shape's.
-#[test]
-fn projection_matches_apply_for_work_stake_bonds() {
-    for fees in SCHEDULES {
-        for maker in MAKER_FANOUTS {
-            for payouts in 1..=MAX_EDGE_OUTPUTS {
-                let terms = bond_terms(fees, &funding_of(maker, &[]), payouts);
-                assert_projection_matches_apply(fees, maker, &[], &terms);
-            }
-        }
-    }
-}
-
-/// A tag-2 payment edge, against a bond posted first under the same
-/// schedule. No timeout payout to require, four fixed close slots to
-/// reserve, and a capacity the projection's values have to reproduce
-/// through the landed settlement helper.
-#[test]
-fn projection_matches_apply_for_work_payments() {
-    for fees in SCHEDULES {
-        for maker in MAKER_FANOUTS {
-            let bond_funding = priced_one(BOND_COIN, BOND_FUNDING);
-            let bond = bond_terms(fees, &bond_funding, 1);
-            let bond_edge = Tx::edge_id_of(&bond_funding.funding(), &bond);
-            let terms = payment_terms(bond_edge, &bond);
-
-            let funding = funding_of(maker, &[]);
-            let projection = project(fees, &funding, &terms);
-            let mut state = case_state(&terms, projection.edge(), bond_edge, maker, &[]);
-            let Ok(_posted) =
-                state.apply(context(fees), &FAKE_VERIFIER, &signed(&bond_funding, &bond))
-            else {
-                panic!("the bond a payment leases opens first");
-            };
-
-            let outcome = apply_open(&mut state, fees, &funding, &terms);
-            assert_edge_matches(&state, &outcome, &projection);
-            assert_debits_account_for(&projection, total(maker, &[]));
-            assert_eq!(
-                projection.timeout_payout(),
-                None,
-                "a payment has no timeout"
-            );
-
-            // The reason an endpoint asks for a projection at all: it
-            // must know the capacity before it signs anything, and
-            // capacity is read off exactly these three numbers.
-            let Some(settlement) = work_payment_settlement(projection.values(), OMISSION_BOND)
-            else {
-                panic!("a live payment edge settles");
-            };
-            assert!(
-                settlement.capacity() > 0,
-                "an admitted payment channel has capacity",
-            );
-        }
-    }
-}
-
-/// The timeout payout is a requirement, not a suggestion: the total the
-/// projection names opens, and the two totals either side of it are
-/// refused as [`InvalidOpenReason::TermsValueMismatch`].
-///
-/// This is what makes the number trustworthy to a caller writing terms
-/// it has not signed yet.
+/// The projection determines the exact amount a Basic timeout must pay.
 #[test]
 fn projection_names_the_exact_timeout_payout_apply_requires() {
     for fees in SCHEDULES {
         for payouts in 1..=MAX_EDGE_OUTPUTS {
-            let maker = MAKER_FANOUTS[0];
+            let maker = &[900];
             let funding = funding_of(maker, &[]);
             let terms = basic_terms(fees, &funding, payouts);
             let projection = project(fees, &funding, &terms);
@@ -206,7 +125,6 @@ fn projection_names_the_exact_timeout_payout_apply_requires() {
                 let mut state = case_state(
                     &terms,
                     Tx::edge_id_of(&funding.funding(), &terms),
-                    unused_edge(),
                     maker,
                     &[],
                 );
@@ -292,7 +210,6 @@ fn projection_returns_the_rejection_apply_returns() {
         let mut state = case_state(
             &terms,
             Tx::edge_id_of(&funding.funding(), &terms),
-            unused_edge(),
             maker,
             &[],
         );
@@ -317,7 +234,7 @@ fn projection_matches_apply_at_the_funding_boundary() {
 }
 
 /// The open fee, lifetime rent, reserve, principal and timeout payout of
-/// three opens, every number computed here from the schedule rather
+/// a Basic open, every number computed here from the schedule rather
 /// than read back from the kernel.
 ///
 /// This is the half a shared implementation cannot check against itself.
@@ -342,62 +259,8 @@ fn projected_numbers_match_independently_computed_vectors() {
     assert_eq!(projection.values().reserve(), 41);
     assert_eq!(projection.values().value(), 9);
     assert_eq!(projection.timeout_payout(), Some(26));
-
-    // The same funding as a tag-4 bond at (1,3,0,3) with a horizon of 5.
-    // A bond is charged two proof units, reserves eight slots because
-    // its timeout reads both lease chunks and the payment edge a lease
-    // names, and here commits one payout: open 1 + 3*3 = 10, rent
-    // 3*4 = 12, reserve 1 + 3*8 = 25, principal 114 - 10 - 12 - 25 = 67.
-    // Its one-payout timeout costs 1 + 3*(1+4) = 16, so it distributes
-    // 67 + (25 - 16) = 76.
-    let terms = Terms::work_stake_bond(WorkStakeBondTerms {
-        parties: parties(),
-        timeout: BlockHeight::new(5),
-        timeout_outputs: payouts_summing_to(76, 1, CLIENT),
-        max_job_price: 4,
-    });
-    let projection = project(Fees::new(1, 3, 0, 3), &funding, &terms);
-    assert_eq!(projection.open_fee(), 10);
-    assert_eq!(projection.lifetime_fee(), 12);
-    assert_eq!(projection.values().reserve(), 25);
-    assert_eq!(projection.values().value(), 67);
-    assert_eq!(projection.timeout_payout(), Some(76));
-
-    // A payment against a bond expiring at 5, at (2,5,7,11): its open
-    // touches four more slots than a basic one, 2 + 5*5 + 14 = 41; rent
-    // 11*4 = 44; reserve is its dearer exit {1, 4, 2} = 2 + 20 + 14 = 36.
-    // Principal 500 - 41 - 44 - 36 = 379. Freeze verifies two signatures
-    // and Adjudicated one, so the routes distribute 379 + (36 - 36) and
-    // 379 + (36 - 29); capacity is the smaller, less the bond.
-    //
-    // Projection only: no bond is posted here, because none of this
-    // arithmetic reads one. The chain's live-bond and lease rules are
-    // exercised by the differential above.
-    let terms = payment_terms(
-        unused_edge(),
-        &Terms::work_stake_bond(WorkStakeBondTerms {
-            parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
-            timeout: BlockHeight::new(5),
-            timeout_outputs: payouts_summing_to(1, 1, PROVIDER),
-            max_job_price: 4,
-        }),
-    );
-    let projection = project(Fees::new(2, 5, 7, 11), &funding_of(&[500], &[]), &terms);
-    assert_eq!(projection.open_fee(), 41);
-    assert_eq!(projection.lifetime_fee(), 44);
-    assert_eq!(projection.values().reserve(), 36);
-    assert_eq!(projection.values().value(), 379);
-    assert_eq!(projection.timeout_payout(), None);
-    let Some(settlement) = work_payment_settlement(projection.values(), OMISSION_BOND) else {
-        panic!("the payment vector settles");
-    };
-    assert_eq!(settlement.freeze_total(), 379);
-    assert_eq!(settlement.adjudicated_total(), 386);
-    assert_eq!(settlement.capacity(), 379 - OMISSION_BOND);
 }
 
-/// The id an endpoint signs against is the id the chain derives, and it
-/// moves with the funding order as well as with the terms.
 #[test]
 fn projected_edge_id_is_the_derived_edge_id() {
     let fees = Fees::new(2, 5, 7, 11);
@@ -434,7 +297,6 @@ const fn context(fees: Fees) -> Context {
     Context::with_fees(
         NETWORK,
         HEIGHT,
-        HEIGHT.get() * 1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
         fees,
     )
@@ -446,10 +308,6 @@ fn total(maker: &[u64], taker: &[u64]) -> u64 {
 
 fn funding_of(maker: &[u64], taker: &[u64]) -> OpenFunding {
     OpenFunding::new(priced(&MAKER_COINS, maker), priced(&TAKER_COINS, taker))
-}
-
-fn priced_one(id: CoinId, value: u64) -> OpenFunding {
-    OpenFunding::new(priced(&[id], &[value]), priced(&[], &[]))
 }
 
 fn priced(ids: &[CoinId], values: &[u64]) -> List<(CoinId, u64), MAX_PARTY_INPUTS> {
@@ -477,38 +335,7 @@ fn basic_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
     body(payouts_summing_to(required, payouts, CLIENT))
 }
 
-/// A tag-4 bond, whose payouts must return the whole stake to the
-/// provider and to nobody else.
-fn bond_terms(fees: Fees, funding: &OpenFunding, payouts: usize) -> Terms {
-    let body = |outputs| {
-        Terms::work_stake_bond(WorkStakeBondTerms {
-            parties: Parties::new(PartyKeys::sole(PROVIDER), PartyKeys::sole(CLIENT)),
-            timeout: HORIZON,
-            timeout_outputs: outputs,
-            max_job_price: 4,
-        })
-    };
-    let draft = body(payouts_summing_to(0, payouts, PROVIDER));
-    let required = required_payout(fees, funding, &draft);
-    body(payouts_summing_to(required, payouts, PROVIDER))
-}
-
-/// The payment edge insured by `bond`, whose complete body it embeds.
-fn payment_terms(bond_edge: EdgeId, bond: &Terms) -> Terms {
-    let TermsProfile::WorkStakeBond(body) = bond.profile() else {
-        panic!("a payment is insured by a bond");
-    };
-    Terms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: body.clone(),
-        private_policy_commitment: [4; 32],
-        start_validity_blocks: START_VALIDITY_BLOCKS,
-        omission_bond: OMISSION_BOND,
-    })
-}
-
-/// The timeout payout a draft's shape requires, read from the projection
-/// rather than recomputed here.
+/// The timeout amount for the provisional terms.
 fn required_payout(fees: Fees, funding: &OpenFunding, draft: &Terms) -> u64 {
     let Some(required) = project(fees, funding, draft).timeout_payout() else {
         panic!("this shape commits a timeout payout");
@@ -542,50 +369,47 @@ fn project(fees: Fees, funding: &OpenFunding, terms: &Terms) -> OpenProjection {
     }
 }
 
-/// An edge id no case opens, for the store slot a shape without a bond
-/// leaves unused.
-const fn unused_edge() -> EdgeId {
-    EdgeId::from_bytes([0xee; EdgeId::LENGTH])
-}
-
-fn lease_slots(bond_edge: EdgeId) -> [RegistryChunkId; BOND_LEASE_CHUNKS as usize] {
-    bond_lease_slots(NETWORK, bond_edge)
-}
-
-/// The store one case runs against: its own edge, the bond it may
-/// lease, the six coins any case names, and the bond's two lease chunks.
-///
-/// Funding ownership follows the terms rather than a fixed table, so
-/// every shape's coins belong to the party its own body names.
-fn case_state(
-    terms: &Terms,
-    edge: EdgeId,
-    bond_edge: EdgeId,
-    maker: &[u64],
-    taker: &[u64],
-) -> State<CaseStore> {
-    let store = FixedStore::empty_with_registry(
+/// The store has a slot for each funding input and the resulting edge.
+fn case_state(terms: &Terms, edge: EdgeId, maker: &[u64], taker: &[u64]) -> State<CaseStore> {
+    let store = FixedStore::empty(
         [
             MAKER_COINS[0],
             MAKER_COINS[1],
             MAKER_COINS[2],
             TAKER_COINS[0],
             TAKER_COINS[1],
-            BOND_COIN,
         ],
-        [edge, bond_edge],
-        lease_slots(bond_edge),
+        [edge],
     );
     let parties = terms.parties();
     state(
         store,
         [
-            Genesis::coin(MAKER_COINS[0], parties.maker().owner(), at(maker, 0)),
-            Genesis::coin(MAKER_COINS[1], parties.maker().owner(), at(maker, 1)),
-            Genesis::coin(MAKER_COINS[2], parties.maker().owner(), at(maker, 2)),
-            Genesis::coin(TAKER_COINS[0], parties.taker().owner(), at(taker, 0)),
-            Genesis::coin(TAKER_COINS[1], parties.taker().owner(), at(taker, 1)),
-            Genesis::coin(BOND_COIN, PROVIDER, BOND_FUNDING),
+            Genesis::coin(
+                MAKER_COINS[0],
+                parties.get(hellas_kernel::Side::A).owner(),
+                at(maker, 0),
+            ),
+            Genesis::coin(
+                MAKER_COINS[1],
+                parties.get(hellas_kernel::Side::A).owner(),
+                at(maker, 1),
+            ),
+            Genesis::coin(
+                MAKER_COINS[2],
+                parties.get(hellas_kernel::Side::A).owner(),
+                at(maker, 2),
+            ),
+            Genesis::coin(
+                TAKER_COINS[0],
+                parties.get(hellas_kernel::Side::B).owner(),
+                at(taker, 0),
+            ),
+            Genesis::coin(
+                TAKER_COINS[1],
+                parties.get(hellas_kernel::Side::B).owner(),
+                at(taker, 1),
+            ),
         ],
     )
 }
@@ -602,11 +426,11 @@ fn signed(funding: &OpenFunding, terms: &Terms) -> Tx {
         funding.funding(),
         terms.clone(),
         (
-            hellas_kernel::PartyKeys::sole(parties.maker().owner()),
+            hellas_kernel::PartyKeys::sole(parties.get(hellas_kernel::Side::A).owner()),
             hellas_kernel::Authority::Owner,
         ),
         (
-            hellas_kernel::PartyKeys::sole(parties.taker().owner()),
+            hellas_kernel::PartyKeys::sole(parties.get(hellas_kernel::Side::B).owner()),
             hellas_kernel::Authority::Owner,
         ),
     )
@@ -641,7 +465,7 @@ fn reject(
 fn assert_projection_matches_apply(fees: Fees, maker: &[u64], taker: &[u64], terms: &Terms) {
     let funding = funding_of(maker, taker);
     let projection = project(fees, &funding, terms);
-    let mut state = case_state(terms, projection.edge(), unused_edge(), maker, taker);
+    let mut state = case_state(terms, projection.edge(), maker, taker);
     let outcome = apply_open(&mut state, fees, &funding, terms);
 
     assert_edge_matches(&state, &outcome, &projection);

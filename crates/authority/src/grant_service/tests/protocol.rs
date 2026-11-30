@@ -16,6 +16,7 @@ mod usage;
 
 use crate::test_support::*;
 use hellas_authority::{grant_service::GrantService, work_store::grant::*};
+use hellas_channel::model::work::WorkResult;
 use hellas_channel::test_support::transport;
 use hellas_rpc::{pb::work::*, *};
 use hellas_wire::{

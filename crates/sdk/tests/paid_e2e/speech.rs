@@ -403,7 +403,10 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 .with_state(|state| {
                     assert_eq!(state.jobs().count(), 0);
                     assert_eq!(state.terminals().count(), 4);
-                    assert_eq!(state.ledger().credited_cumulative(), 4 * PRICE);
+                    assert_eq!(
+                        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                        4 * PRICE
+                    );
                 })
                 .await
                 .unwrap();

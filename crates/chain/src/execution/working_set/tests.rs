@@ -18,18 +18,18 @@ fn party_one(id: CoinId) -> List<CoinId, MAX_PARTY_INPUTS> {
     List::new([id; MAX_PARTY_INPUTS], 1).expect("one-coin party")
 }
 
-fn payouts(maker_value: u64, taker_value: u64) -> List<Payout, MAX_EDGE_OUTPUTS> {
-    let payout = Payout::new(MAKER, maker_value);
+fn payouts(party_a_value: u64, party_b_value: u64) -> List<Payout, MAX_EDGE_OUTPUTS> {
+    let payout = Payout::new(MAKER, party_a_value);
     let mut buf = [payout; MAX_EDGE_OUTPUTS];
-    buf[1] = Payout::new(TAKER, taker_value);
+    buf[1] = Payout::new(TAKER, party_b_value);
     List::new(buf, 2).expect("two payouts")
 }
 
 #[test]
 fn load_apply_replay_round_trip() {
     // -- 1. Genesis: two coins in the durable store, conceptually.
-    let maker_coin = CoinId::from_bytes([0x01; CoinId::LENGTH]);
-    let taker_coin = CoinId::from_bytes([0x02; CoinId::LENGTH]);
+    let party_a_coin = CoinId::from_bytes([0x01; CoinId::LENGTH]);
+    let party_b_coin = CoinId::from_bytes([0x02; CoinId::LENGTH]);
 
     // -- 2. Build a block: open the edge, immediately mutual-close
     // back to the same parties. Walk the block to enumerate every
@@ -40,7 +40,7 @@ fn load_apply_replay_round_trip() {
         hellas_kernel::BlockHeight::new(2),
         payouts(10, 5),
     );
-    let funding = Funding::new(party_one(maker_coin), party_one(taker_coin));
+    let funding = Funding::new(party_one(party_a_coin), party_one(party_b_coin));
     let edge = Tx::edge_id_of(&funding, &terms);
 
     let open_hash = Tx::open_hash(crate::domain::TEST_NETWORK, &funding, &terms);
@@ -70,8 +70,8 @@ fn load_apply_replay_round_trip() {
     );
 
     let mut working = BlockWorkingSet::new();
-    working.insert_coin_slot(maker_coin, None);
-    working.insert_coin_slot(taker_coin, None);
+    working.insert_coin_slot(party_a_coin, None);
+    working.insert_coin_slot(party_b_coin, None);
     working.insert_edge_slot(edge, None);
     for id in close_output_ids.iter() {
         working.insert_coin_slot(*id, None);
@@ -82,15 +82,14 @@ fn load_apply_replay_round_trip() {
     let mut state = State::genesis(
         working,
         &[
-            Genesis::coin(maker_coin, MAKER, 10),
-            Genesis::coin(taker_coin, TAKER, 5),
+            Genesis::coin(party_a_coin, MAKER, 10),
+            Genesis::coin(party_b_coin, TAKER, 5),
         ],
     )
     .expect("genesis seeds the working set");
     let ctx = hellas_kernel::Context::new(
         crate::domain::TEST_NETWORK,
         hellas_kernel::BlockHeight::new(1),
-        1_000,
         hellas_kernel::BlockHash::from_bytes([0; hellas_kernel::BlockHash::LENGTH]),
     );
     state
@@ -112,12 +111,12 @@ fn load_apply_replay_round_trip() {
 
     // Input coins are gone.
     assert!(
-        final_set.coin(maker_coin).is_none(),
-        "maker_coin should be consumed"
+        final_set.coin(party_a_coin).is_none(),
+        "party_a_coin should be consumed"
     );
     assert!(
-        final_set.coin(taker_coin).is_none(),
-        "taker_coin should be consumed"
+        final_set.coin(party_b_coin).is_none(),
+        "party_b_coin should be consumed"
     );
 }
 

@@ -536,7 +536,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
     let target = GrantTarget::from_offer(&f.options().target).unwrap();
     let signature = principal(2)
         .1
-        .sign_digest(bound_result_digest(network(), channel.0, &output.result))
+        .sign_digest(output.result.digest(network(), channel.0))
         .unwrap();
     let refused = WorkRefused {
         code: WorkRefusalCode::Declined as i32,

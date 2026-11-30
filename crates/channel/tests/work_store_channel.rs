@@ -15,20 +15,19 @@ use hellas_rpc::protocol::invocation::{InvocationRequest, PreparedInvocation};
 
 use hellas_auth::Digest;
 use hellas_channel::model::work::{
-    PaidChannel, PaidChannelPolicyV1, PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError,
-    PaymentBindingV1, PrivateRecord as _, decode_transcript, encode_transcript, next_payment,
+    PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1, PrivateRecord as _,
+    WorkAuthorization, WorkResult, decode_transcript, encode_transcript, next_payment,
     payment_binding_digest, private_policy_commitment, result_digest, work_id,
 };
 use hellas_channel::work_store::channel::funding::{Clock, FinalizedHeight};
 use hellas_channel::work_store::journal::{Journal, JournalError};
 use hellas_channel::work_store::{
-    ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, Role, SetupOrigin,
+    ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, SetupOrigin,
     TerminalOutcome, WorkStoreError,
 };
 use hellas_kernel::{
-    BlockHeight, EarnedCertificate, EdgeId, EdgeValues, Encode as _, Fees, Parties, Party,
-    PartyAuth, PartyKeys, PayloadHash, Payout, Secp256k1Verifier, Sig, TermsHash,
-    WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms, work_payment_settlement,
+    ChannelTerms, EdgeId, Encode as _, LaneCert, PartyAuth, PayloadHash, Secp256k1Verifier, Side,
+    Sig, TermsHash,
 };
 use hellas_rpc::OutputEventEnvelope;
 
@@ -37,44 +36,27 @@ use support::temp;
 
 // ── Fixture ───────────────────────────────────────────────────────────
 
-const HORIZON: u64 = 500;
 const PRICE: u64 = 10;
 /// Two jobs' worth of credit, and not three: a limit that is a multiple
 /// of the price cannot tell "at the limit" from "one job short of it".
 const COMPUTE_LIMIT: u64 = 25;
 const DELIVERY_LIMIT: u64 = 25;
-const OMISSION_BOND: u64 = 4;
 const PAYMENT_VALUE: u64 = 1_000;
 const SALT: [u8; 32] = [0x5a; 32];
 
-fn channel_policy() -> PaidChannelPolicyV1 {
+fn channel_policy() -> PaidChannelPolicy {
     limits(COMPUTE_LIMIT, DELIVERY_LIMIT)
 }
 
-const fn limits(compute: u64, delivery: u64) -> PaidChannelPolicyV1 {
+const fn limits(compute: u64, delivery: u64) -> PaidChannelPolicy {
     hellas_channel::test_support::channel::credit_policy(compute, delivery)
 }
 
-fn bond_terms() -> WorkStakeBondTerms {
-    hellas_channel::test_support::channel::bond_terms_for(
-        Parties::new(
-            PartyKeys::sole(provider().party_key()),
-            PartyKeys::sole(client().party_key()),
-        ),
-        BlockHeight::new(HORIZON),
-        Payout::new(provider().party_key(), 64),
-        40,
-    )
-}
-
-fn terms_for(policy: PaidChannelPolicyV1) -> WorkPaymentTerms {
-    hellas_channel::test_support::channel::payment_terms_for(
-        EdgeId::from_bytes([0xb0; 32]),
-        bond_terms(),
-        private_policy_commitment(network(), &SALT, &policy),
-        8,
-        OMISSION_BOND,
-    )
+fn terms_for(policy: PaidChannelPolicy) -> ChannelTerms {
+    let mut terms = fixture::payment_terms();
+    terms.side[0].cap = PAYMENT_VALUE;
+    terms.private_policy_commitment = private_policy_commitment(network(), &SALT, &policy);
+    terms
 }
 
 fn channel_on(payment_edge: EdgeId) -> PaidChannel {
@@ -83,8 +65,12 @@ fn channel_on(payment_edge: EdgeId) -> PaidChannel {
 
 /// A channel whose credit policy is the one it commits to, so a test
 /// can move one limit without moving the other.
-fn channel_with(payment_edge: EdgeId, policy: PaidChannelPolicyV1) -> PaidChannel {
-    match PaidChannel::new(network(), payment_edge, terms_for(policy), &SALT, policy) {
+fn channel_with(payment_edge: EdgeId, policy: PaidChannelPolicy) -> PaidChannel {
+    let mut terms = terms_for(policy);
+    terms.timing.admission = 160;
+    terms.timing.dispatch = 38;
+    terms.timing.evidence = 201;
+    match PaidChannel::new(network(), payment_edge, terms, &SALT, policy) {
         Ok(channel) => channel,
         Err(error) => panic!("the fixture channel opens: {error}"),
     }
@@ -94,28 +80,14 @@ fn channel() -> PaidChannel {
     channel_on(EdgeId::from_bytes([0xe1; 32]))
 }
 
-fn settlement() -> WorkPaymentSettlement {
-    let Some(settlement) =
-        work_payment_settlement(EdgeValues::new(PAYMENT_VALUE, 0, Fees::ZERO), OMISSION_BOND)
-    else {
-        panic!("a funded edge prices both exits");
-    };
-    settlement
-}
-
-async fn open(root: &std::path::Path, role: Role) -> ChannelStore {
+async fn open(root: &std::path::Path, role: hellas_kernel::Side) -> ChannelStore {
     open_on(root, channel(), role).await
 }
 
-async fn open_on(root: &std::path::Path, channel: PaidChannel, role: Role) -> ChannelStore {
-    open_funded(root, channel, settlement(), role).await
-}
-
-async fn open_funded(
+async fn open_on(
     root: &std::path::Path,
     channel: PaidChannel,
-    settlement: WorkPaymentSettlement,
-    role: Role,
+    role: hellas_kernel::Side,
 ) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let origin = origin_of(&channel);
@@ -123,7 +95,6 @@ async fn open_funded(
     let store = match ChannelStore::open(
         &location,
         channel,
-        settlement,
         role,
         origin,
         content.clone(),
@@ -169,9 +140,9 @@ fn bundle(nonce: u64) -> PreparedInvocation {
 }
 fn terminal_result(
     channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
+    authorization: &WorkAuthorization,
     events: &[OutputEventEnvelope],
-) -> Result<PaidJobResultV1, PaidWorkError> {
+) -> Result<WorkResult, PaidWorkError> {
     hellas_channel::job::paid_terminal_result(
         channel,
         authorization,
@@ -198,34 +169,62 @@ fn spool(transcript: &[OutputEventEnvelope]) -> Vec<u8> {
 /// Everything one job's records are built from, at one ledger position.
 struct Job {
     input: Vec<u8>,
-    authorization: PaidJobAuthorizationV2,
+    authorization: WorkAuthorization,
     work_id: Digest,
-    result: PaidJobResultV1,
+    consents: [PayloadHash; 2],
+    result: WorkResult,
     transcript: Vec<OutputEventEnvelope>,
     binding: PaymentBindingV1,
-    certificate: EarnedCertificate,
+    certificate: LaneCert,
 }
 
 fn job_at(channel: &PaidChannel, nonce: u64, credited: u64) -> Job {
-    let authorization = authorization_for(channel, nonce);
+    job_for(channel, Side::B, nonce, PRICE, credited)
+}
+
+fn job_for(channel: &PaidChannel, worker: Side, nonce: u64, price: u64, credited: u64) -> Job {
+    let producer = hellas_auth::ProducerSigningKey::from_secret_bytes(
+        [if worker == Side::A { 0x21 } else { 0x22 }; 32],
+    )
+    .unwrap();
+    let mut input = bundle(nonce);
+    input.request.runner_public_key = producer.public_key();
+    let policy = fixture::work_policy();
+    let authorization = hellas_channel::job::propose(
+        channel,
+        worker,
+        &policy,
+        price,
+        &input,
+        nonce,
+        fixture::anchor_at(origin_of(channel).height),
+    )
+    .unwrap();
     let work_id = work_id(channel, &authorization);
-    // The result is derived from a real transcript rather than made up:
-    // the store rebuilds it from the stored events, so a hand-written
-    // pair of digests is not a result any journal here would take.
-    let transcript = transcript_of(&invocation_request(nonce), &[101, 102, 103]);
-    let result = match terminal_result(channel, &authorization, &transcript) {
-        Ok(result) => result,
-        Err(error) => panic!("the fixture transcript is a terminal: {error}"),
+    let transcript = fixture::transcript_chunks(
+        &input.request,
+        &[&[101, 102, 103]],
+        &producer,
+        fixture::PROMPT_TOKENS,
+        Digest::from_bytes([0x77; 32]),
+    );
+    let result = hellas_channel::job::paid_terminal_result(
+        channel,
+        &authorization,
+        &policy,
+        &input,
+        &transcript,
+    )
+    .unwrap();
+    let (certificate, binding) = match next_payment(channel, &authorization, &result, credited) {
+        Ok(payment) => payment,
+        Err(error) => panic!("the fixture payment builds: {error}"),
     };
-    let (certificate, binding) =
-        match next_payment(channel, &authorization, &result, credited, settlement()) {
-            Ok(payment) => payment,
-            Err(error) => panic!("the fixture payment builds: {error}"),
-        };
     Job {
-        input: bundle_bytes(nonce),
+        input: input.canonical_bytes().unwrap(),
         authorization,
         work_id,
+        consents: Side::ALL.map(|side| channel.job_consent(work_id, side)),
         result,
         transcript,
         binding,
@@ -233,38 +232,17 @@ fn job_at(channel: &PaidChannel, nonce: u64, credited: u64) -> Job {
     }
 }
 
-fn authorization_for(channel: &PaidChannel, nonce: u64) -> PaidJobAuthorizationV2 {
-    let mut authorization = hellas_channel::job::propose(
-        channel,
-        &fixture::work_policy(),
-        &fixture::payment_policy(),
-        &bundle(nonce),
-        nonce,
-        hellas_channel::model::work::JobDeadlines {
-            acceptance: 160,
-            terminal: 200,
-            payment: 300,
-        },
-    )
-    .unwrap();
-    authorization.payment_policy_digest = Digest::from_bytes([0xec; 32]);
-    authorization
-}
-
 fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
     let input = fixture::fetch_bundle(nonce);
     let transcript = fixture::fetch_transcript(&input);
     let authorization = hellas_channel::job::propose(
         channel,
+        hellas_kernel::Side::B,
         &fixture::fetch_policy(),
-        &fixture::payment_policy(),
+        fixture::fixed_price(),
         &input,
         u64::from(nonce),
-        hellas_channel::model::work::JobDeadlines {
-            acceptance: 160,
-            terminal: 200,
-            payment: 300,
-        },
+        fixture::anchor_at(origin_of(channel).height),
     )
     .unwrap();
     let work_id = work_id(channel, &authorization);
@@ -276,12 +254,12 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
         &transcript,
     )
     .unwrap();
-    let (certificate, binding) =
-        next_payment(channel, &authorization, &result, credited, settlement()).unwrap();
+    let (certificate, binding) = next_payment(channel, &authorization, &result, credited).unwrap();
     Job {
         input: input.canonical_bytes().unwrap(),
         authorization,
         work_id,
+        consents: Side::ALL.map(|side| channel.job_consent(work_id, side)),
         result,
         transcript,
         binding,
@@ -289,11 +267,19 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
     }
 }
 
+fn party_signer(side: Side) -> hellas_kernel::Secp256k1Signer {
+    match side {
+        Side::A => client(),
+        Side::B => provider(),
+    }
+}
+
 impl Job {
     fn proposed(&self) -> ChannelRecord {
         ChannelRecord::JobProposed {
             authorization: self.authorization,
-            client_signature: client().sign(payload(self.work_id)),
+            client_signature: party_signer(self.authorization.worker.other())
+                .sign(self.consents[self.authorization.worker.other().index()]),
             prepared_input: self.input.clone().into(),
 
             retained_tree: None,
@@ -303,7 +289,8 @@ impl Job {
     fn accepted(&self) -> ChannelRecord {
         ChannelRecord::JobAccepted {
             work_id: self.work_id,
-            provider_signature: provider().sign(payload(self.work_id)),
+            provider_signature: party_signer(self.authorization.worker)
+                .sign(self.consents[self.authorization.worker.index()]),
 
             retained_tree: None,
         }
@@ -313,7 +300,8 @@ impl Job {
         ChannelRecord::JobResult {
             work_id: self.work_id,
             result: self.result,
-            provider_signature: provider().sign(payload(result_digest(channel, &self.result))),
+            provider_signature: party_signer(self.authorization.worker)
+                .sign(payload(result_digest(channel, &self.result))),
             transcript: spool(&self.transcript).into(),
 
             retained_tree: None,
@@ -326,13 +314,15 @@ impl Job {
             outcome: TerminalOutcome::Certified {
                 signed_result: Box::new((
                     self.result,
-                    provider().sign(payload(result_digest(channel, &self.result))),
+                    party_signer(self.authorization.worker)
+                        .sign(payload(result_digest(channel, &self.result))),
                 )),
                 certificate: self.certificate,
                 binding: Box::new(self.binding),
-                binding_signature: client()
+                binding_signature: party_signer(self.authorization.worker.other())
                     .sign(payload(payment_binding_digest(channel, &self.binding))),
-                certificate_signature: client().sign(self.certificate.digest(channel.network())),
+                certificate_signature: party_signer(self.authorization.worker.other())
+                    .sign(self.certificate.digest(channel.network())),
             },
         }
     }
@@ -361,9 +351,9 @@ async fn provider_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecor
 /// late against, and a journal with no processed block cannot say.
 async fn client_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecord> {
     vec![
-        cursor_at(RECEIPT_HEIGHT),
         job.proposed(),
         job.accepted(),
+        cursor_at(RECEIPT_HEIGHT),
         job.result_record(channel),
         ChannelRecord::ResultVerified {
             work_id: job.work_id,
@@ -381,14 +371,14 @@ fn cursor_at(height: u64) -> ChannelRecord {
     ChannelRecord::Anchored {
         height,
         payload: payload_at(height),
-        certified_at_ms: height * 1_000,
+
         pending: None,
     }
 }
 
 /// Moves one store's cursor to `height` with one read.
 async fn advance(store: &mut ChannelStore, height: u64) {
-    if store.state().cursor().0 < height || store.state().certified_at_ms() == 0 {
+    if store.state().cursor().0 < height {
         commit_all(store, &[cursor_at(height)]).await;
     }
 }
@@ -431,8 +421,41 @@ async fn commit_all(store: &mut ChannelStore, records: &[ChannelRecord]) {
     }
 }
 
+#[tokio::test]
+async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotation() {
+    let mut policy = channel_policy();
+    policy.b = policy.a;
+    let mut terms = *channel().payment_terms();
+    terms.private_policy_commitment = private_policy_commitment(network(), &SALT, &policy);
+    terms.side[1].cap = 2 * PRICE;
+    terms.side[0].job_price_max = 2 * PRICE;
+    let channel =
+        PaidChannel::new(network(), channel().payment_edge(), terms, &SALT, policy).unwrap();
+    let root = temp();
+    let mut store = open_on(root.path(), channel.clone(), Side::B).await;
+    let work_b = job_for(&channel, Side::B, 1, PRICE, 0);
+    let work_a = job_for(&channel, Side::A, 1, 2 * PRICE, 0);
+    commit_all(&mut store, &provider_sequence(&channel, &work_b).await).await;
+    commit_all(&mut store, &client_sequence(&channel, &work_a).await).await;
+    store.rotate().await.unwrap();
+    store.content_store().close().await;
+    drop(store);
+    let store = open_on(root.path(), channel, Side::B).await;
+    for (payer, job) in [(Side::A, &work_b), (Side::B, &work_a)] {
+        assert_eq!(store.state().proposal_nonce_high_water(payer), 1);
+        assert_eq!(
+            store.state().ledger(payer).credited_cumulative(),
+            job.authorization.price
+        );
+        assert_eq!(
+            store.state().executable_certificate(payer).unwrap().0,
+            job.certificate
+        );
+    }
+}
+
 async fn open_metadata(root: &std::path::Path) -> ChannelStore {
-    open_on(root, channel(), Role::Provider).await
+    open_on(root, channel(), hellas_kernel::Side::B).await
 }
 
 fn assert_payloads_absent(root: &std::path::Path, needles: &[&[u8]]) {
@@ -487,7 +510,13 @@ async fn metadata_journal_never_writes_payloads_at_any_commit_or_rotation() {
             assert!(active.transcript().is_empty());
             assert_eq!(active.authorization(), &job.authorization);
         } else {
-            assert_eq!(reopened.state().ledger().credited_cumulative(), PRICE);
+            assert_eq!(
+                reopened
+                    .state()
+                    .ledger(hellas_kernel::Side::A)
+                    .credited_cumulative(),
+                PRICE
+            );
         }
     }
 }
@@ -509,7 +538,13 @@ async fn metadata_journal_can_credit_an_already_delivered_result_after_restart()
     )
     .await
     .unwrap();
-    assert_eq!(recovered.state().ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        recovered
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        PRICE
+    );
     recovered.rotate().await.unwrap();
     recovered.content_store().close().await;
     drop(recovered);
@@ -517,7 +552,7 @@ async fn metadata_journal_can_credit_an_already_delivered_result_after_restart()
         open_metadata(root.path())
             .await
             .state()
-            .ledger()
+            .ledger(hellas_kernel::Side::A)
             .credited_cumulative(),
         PRICE
     );
@@ -562,13 +597,16 @@ async fn one_paid_job_moves_every_ledger_once() {
     let dir = temp();
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
 
     commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
 
     let state = store.state();
     assert!(state.jobs().next().is_none(), "a paid job is closed");
-    assert_eq!(state.ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+        PRICE
+    );
     assert!(
         matches!(
             state.terminals().next().map(|terminal| &terminal.outcome),
@@ -576,7 +614,10 @@ async fn one_paid_job_moves_every_ledger_once() {
         ),
         "the one job rests at a certified terminal",
     );
-    assert_eq!(state.max_executable_certificate(), PRICE);
+    assert_eq!(
+        state.max_executable_certificate(hellas_kernel::Side::A),
+        PRICE
+    );
 }
 
 /// The same sequence on the client, whose one certificate credits the
@@ -586,12 +627,15 @@ async fn the_client_credits_the_same_payment_it_signed() {
     let dir = temp();
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Client).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
 
     commit_all(&mut store, &client_sequence(&channel, &job).await).await;
 
     let state = store.state();
-    assert_eq!(state.ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+        PRICE
+    );
     assert!(state.jobs().next().is_none());
     assert!(
         matches!(
@@ -614,13 +658,18 @@ async fn the_client_credits_the_same_payment_it_signed() {
 async fn proposal_nonces_advance_monotonically() {
     let dir = temp();
     let channel = channel();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
 
     // Any positive starting nonce is legal and establishes the high-water
     // mark.
     let other = job_at(&channel, 2, 0);
     commit_all(&mut store, &[other.proposed()]).await;
-    assert_eq!(store.state().proposal_nonce_high_water(), 2);
+    assert_eq!(
+        store
+            .state()
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
+        2
+    );
 
     // A lower nonce cannot be reused for another job.
     let job = job_at(&channel, 1, 0);
@@ -658,7 +707,7 @@ async fn a_result_must_be_the_transcript_it_is_stored_beside() {
     let channel = channel();
     let verifier = Secp256k1Verifier::new();
     let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
     commit_all(
         &mut store,
         &[
@@ -754,12 +803,12 @@ async fn a_restart_finds_the_transcript_the_result_was_derived_from() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
     {
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &provider_sequence(&channel, &job).await[..4]).await;
         store.content_store().close().await;
     }
 
-    let mut recovered = open(dir.path(), Role::Provider).await;
+    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
     assert!(
         recovered
             .state()
@@ -798,10 +847,14 @@ async fn a_restart_finds_the_transcript_the_result_was_derived_from() {
 async fn the_terminal_deadline_is_the_last_height_a_receipt_may_be_recorded_at() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let deadline = job.authorization.terminal_deadline;
+    let deadline = channel
+        .deadlines(&job.authorization)
+        .unwrap()
+        .terminal
+        .get();
     for (height, timely) in [(deadline, true), (deadline + 1, false)] {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Client).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
         commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
         advance(&mut store, height).await;
         let recorded = commit_with_content(
@@ -843,11 +896,26 @@ async fn round3_transition_consumes_post_boundary_cursor() {
     let verifier = Secp256k1Verifier::new();
 
     for (height, timely) in [
-        (job.authorization.acceptance_deadline, true),
-        (job.authorization.acceptance_deadline + 1, false),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .acceptance
+                .get(),
+            true,
+        ),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .acceptance
+                .get()
+                + 1,
+            false,
+        ),
     ] {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         advance(&mut store, height).await;
         commit_all(&mut store, &[job.proposed()]).await;
         let accepted = commit_with_content(&mut store, job.accepted(), &verifier).await;
@@ -869,17 +937,32 @@ async fn round3_transition_consumes_post_boundary_cursor() {
                     now,
                     deadline,
                 })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(job.authorization.acceptance_deadline).diagnostic()
+                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().acceptance.get()).diagnostic()
             ));
         }
     }
 
     for (height, timely) in [
-        (job.authorization.terminal_deadline, true),
-        (job.authorization.terminal_deadline + 1, false),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .dispatch
+                .get(),
+            true,
+        ),
+        (
+            channel
+                .deadlines(&job.authorization)
+                .unwrap()
+                .dispatch
+                .get()
+                + 1,
+            false,
+        ),
     ] {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
         advance(&mut store, height).await;
         let running = commit_with_content(
@@ -901,7 +984,7 @@ async fn round3_transition_consumes_post_boundary_cursor() {
                     now,
                     deadline,
                 })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(job.authorization.terminal_deadline).diagnostic()
+                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().dispatch.get()).diagnostic()
             ));
         }
     }
@@ -918,10 +1001,10 @@ async fn round3_transition_consumes_post_boundary_cursor() {
 async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let deadline = job.authorization.payment_deadline;
+    let deadline = channel.deadlines(&job.authorization).unwrap().payment.get();
     for (height, timely) in [(deadline, true), (deadline + 1, false)] {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Client).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
         let sequence = client_sequence(&channel, &job).await;
         commit_all(&mut store, &sequence[..5]).await;
         assert_eq!(
@@ -936,7 +1019,13 @@ async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
             if let Err(error) = paid {
                 panic!("a payment at {height} is timely: {error}");
             }
-            assert_eq!(store.state().ledger().credited_cumulative(), PRICE);
+            assert_eq!(
+                store
+                    .state()
+                    .ledger(hellas_kernel::Side::A)
+                    .credited_cumulative(),
+                PRICE
+            );
             continue;
         }
         let Err(error) = paid else {
@@ -953,7 +1042,10 @@ async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
             "unexpected error: {error}"
         );
         assert_eq!(
-            store.state().ledger().credited_cumulative(),
+            store
+                .state()
+                .ledger(hellas_kernel::Side::A)
+                .credited_cumulative(),
             0,
             "a refused payment credits nothing",
         );
@@ -969,7 +1061,7 @@ async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
 #[tokio::test]
 async fn a_store_opens_anchored_at_the_channels_origin() {
     let dir = temp();
-    let store = open(dir.path(), Role::Client).await;
+    let store = open(dir.path(), hellas_kernel::Side::A).await;
     assert_eq!(
         store.state().cursor(),
         (RECEIPT_HEIGHT - 1, payload_at(RECEIPT_HEIGHT - 1))
@@ -981,8 +1073,7 @@ async fn a_store_opens_anchored_at_the_channels_origin() {
     let error = ChannelStore::open(
         &location,
         channel(),
-        settlement(),
-        Role::Client,
+        hellas_kernel::Side::A,
         SetupOrigin {
             payment_edge: EdgeId::from_bytes([0x5e; 32]),
             height: RECEIPT_HEIGHT - 1,
@@ -1018,7 +1109,7 @@ async fn a_verdict_belongs_to_a_client_holding_a_result() {
     let job = job_at(&channel, 1, 0);
 
     // MUTATION: the provider's journal, which has no oracle.
-    let mut provider_store = open(dir.path(), Role::Provider).await;
+    let mut provider_store = open(dir.path(), hellas_kernel::Side::B).await;
     commit_all(
         &mut provider_store,
         &provider_sequence(&channel, &job).await[..4],
@@ -1046,7 +1137,7 @@ async fn a_verdict_belongs_to_a_client_holding_a_result() {
 
     // MUTATION: a client's journal, one step before the result.
     let other = temp();
-    let mut store = open(other.path(), Role::Client).await;
+    let mut store = open(other.path(), hellas_kernel::Side::A).await;
     let sequence = client_sequence(&channel, &job).await;
     commit_all(&mut store, &sequence[..3]).await;
     assert_eq!(
@@ -1105,7 +1196,7 @@ async fn an_authenticated_result_is_payable_without_reproduction() {
     let channel = channel();
     let verifier = Secp256k1Verifier::new();
     let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Client).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
     let sequence = client_sequence(&channel, &job).await;
     commit_all(&mut store, &sequence[..4]).await;
     assert_eq!(
@@ -1120,7 +1211,13 @@ async fn an_authenticated_result_is_payable_without_reproduction() {
             .is_err()
     );
     assert_eq!(store.len(), before);
-    assert_eq!(store.state().ledger().credited_cumulative(), 0);
+    assert_eq!(
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        0
+    );
     commit_with_content(
         &mut store,
         ChannelRecord::ResultVerified {
@@ -1133,7 +1230,13 @@ async fn an_authenticated_result_is_payable_without_reproduction() {
     if let Err(error) = commit_with_content(&mut store, job.paid(&channel), &verifier).await {
         panic!("an authenticated result is paid for: {error}");
     }
-    assert_eq!(store.state().ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        PRICE
+    );
 }
 
 /// Two jobs share one channel, may advance in a different order than
@@ -1145,7 +1248,7 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
     let first = job_at(&channel, 1, 0);
     let second = job_at(&channel, 2, PRICE);
     let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
 
     // Both reservations exist together. Follow-on records deliberately
     // arrive in the reverse proposal order.
@@ -1174,7 +1277,12 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
             .expect("the interleaving is valid");
     }
     assert_eq!(store.state().jobs().len(), 2);
-    assert_eq!(store.state().proposal_nonce_high_water(), 2);
+    assert_eq!(
+        store
+            .state()
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
+        2
+    );
 
     commit_with_content(&mut store, first.paid(&channel), &verifier)
         .await
@@ -1182,18 +1290,33 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
     commit_with_content(&mut store, second.paid(&channel), &verifier)
         .await
         .expect("the next cumulative pays");
-    assert_eq!(store.state().ledger().credited_cumulative(), 2 * PRICE);
+    assert_eq!(
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        2 * PRICE
+    );
     assert_eq!(store.state().jobs().len(), 0);
     assert_eq!(store.state().terminals().len(), 2);
     assert_eq!(
-        store.state().last_payment().map(|payment| payment.work_id),
+        store
+            .state()
+            .last_payment(hellas_kernel::Side::A)
+            .map(|payment| payment.work_id),
         Some(second.work_id),
     );
 
     store.content_store().close().await;
     drop(store);
-    let reopened = open(dir.path(), Role::Provider).await;
-    assert_eq!(reopened.state().ledger().credited_cumulative(), 2 * PRICE);
+    let reopened = open(dir.path(), hellas_kernel::Side::B).await;
+    assert_eq!(
+        reopened
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        2 * PRICE
+    );
     assert_eq!(reopened.state().terminals().len(), 2);
     assert!(reopened.state().terminal_by_id(first.work_id).is_some());
     assert!(reopened.state().terminal_by_id(second.work_id).is_some());
@@ -1201,7 +1324,7 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
         reopened
             .state()
             .payment(second.work_id)
-            .map(|payment| payment.certificate.earned_cumulative()),
+            .map(|payment| payment.certificate.cumulative),
         Some(2 * PRICE),
     );
 }
@@ -1216,13 +1339,13 @@ async fn re_sending_a_retained_payment_is_idempotent() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
     {
-        let mut store = open(dir.path(), Role::Client).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
         commit_all(&mut store, &client_sequence(&channel, &job).await).await;
         store.content_store().close().await;
     }
 
-    let mut recovered = open(dir.path(), Role::Client).await;
-    let Some(retained) = recovered.state().last_payment() else {
+    let mut recovered = open(dir.path(), hellas_kernel::Side::A).await;
+    let Some(retained) = recovered.state().last_payment(hellas_kernel::Side::A) else {
         panic!("the payment is retained for re-sending");
     };
     assert_eq!(retained.certificate, job.certificate);
@@ -1242,7 +1365,13 @@ async fn re_sending_a_retained_payment_is_idempotent() {
         panic!("re-sending the retained payment: {error}");
     }
     assert_eq!(recovered.len(), before, "nothing is written twice");
-    assert_eq!(recovered.state().ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        recovered
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        PRICE
+    );
 }
 
 // ── Crash points ──────────────────────────────────────────────────────
@@ -1269,11 +1398,11 @@ async fn every_provider_write_boundary_recovers_to_one_state() {
     for (index, (phase, credited)) in expected.into_iter().enumerate() {
         let dir = temp();
         {
-            let mut store = open(dir.path(), Role::Provider).await;
+            let mut store = open(dir.path(), hellas_kernel::Side::B).await;
             commit_all(&mut store, &sequence[..=index]).await;
             store.content_store().close().await;
         }
-        let recovered = open(dir.path(), Role::Provider).await;
+        let recovered = open(dir.path(), hellas_kernel::Side::B).await;
         let state = recovered.state();
         assert_eq!(
             state
@@ -1285,7 +1414,7 @@ async fn every_provider_write_boundary_recovers_to_one_state() {
             index + 1
         );
         assert_eq!(
-            state.ledger().credited_cumulative(),
+            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
             credited,
             "credited after {} records",
             index + 1
@@ -1306,12 +1435,12 @@ async fn a_half_signed_job_keeps_its_bytes() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
     {
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &[job.proposed()]).await;
         store.content_store().close().await;
     }
 
-    let mut recovered = open(dir.path(), Role::Provider).await;
+    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
     let Some(open_job) = recovered.state().jobs().next() else {
         panic!("the half-signed job survives");
     };
@@ -1319,7 +1448,7 @@ async fn a_half_signed_job_keeps_its_bytes() {
     assert_eq!(*open_job.authorization(), job.authorization);
     assert_eq!(
         open_job.client_signature(),
-        client().sign(payload(job.work_id)),
+        client().sign(job.consents[0]),
         "the client's exact signature is retained"
     );
     assert!(open_job.provider_signature().is_none());
@@ -1336,12 +1465,14 @@ async fn a_half_signed_job_keeps_its_bytes() {
 
     // The same nonce with different bytes is not a replay.
     let mut different = job.authorization;
-    different.terminal_deadline = 201;
+    advance(&mut recovered, RECEIPT_HEIGHT).await;
+    different.anchor = fixture::anchor_at(RECEIPT_HEIGHT);
     let error = commit_with_content(
         &mut recovered,
         ChannelRecord::JobProposed {
             authorization: different,
-            client_signature: client().sign(payload(work_id(&channel, &different))),
+            client_signature: client()
+                .sign(channel.job_consent(work_id(&channel, &different), Side::A)),
             prepared_input: bundle_bytes(different.proposal_nonce).into(),
 
             retained_tree: None,
@@ -1370,7 +1501,7 @@ async fn an_interrupted_invocation_stays_indeterminate() {
     let job = job_at(&channel, 1, 0);
     let verifier = Secp256k1Verifier::new();
     {
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(
             &mut store,
             &[
@@ -1385,7 +1516,7 @@ async fn an_interrupted_invocation_stays_indeterminate() {
         store.content_store().close().await;
     }
 
-    let mut recovered = open(dir.path(), Role::Provider).await;
+    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
     assert!(recovered.state().is_indeterminate());
     let error = commit_with_content(&mut recovered, job.result_record(&channel), &verifier)
         .await
@@ -1434,7 +1565,7 @@ async fn compute_credit_bounds_what_may_be_co_signed() {
     // A channel whose compute limit is one unit below the one job's price.
     let dir = temp();
     let channel = channel_with(EdgeId::from_bytes([0xe5; 32]), limits(PRICE - 1, 1_000));
-    let mut store = open_on(dir.path(), channel.clone(), Role::Provider).await;
+    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
     let job = job_at(&channel, 1, 0);
     let error = commit_with_content(&mut store, job.proposed(), &verifier)
         .await
@@ -1456,54 +1587,23 @@ async fn compute_credit_bounds_what_may_be_co_signed() {
     // The control: a limit that exactly fits the one job co-signs it.
     let roomy = channel_with(EdgeId::from_bytes([0xe6; 32]), limits(PRICE, 1_000));
     let other = temp();
-    let mut store = open_on(other.path(), roomy.clone(), Role::Provider).await;
+    let mut store = open_on(other.path(), roomy.clone(), hellas_kernel::Side::B).await;
     let job = job_at(&roomy, 1, 0);
     if let Err(error) = commit_with_content(&mut store, job.proposed(), &verifier).await {
         panic!("a job within the compute limit co-signs: {error}");
     }
 }
 
-/// A reservation leaves "reserved" exactly once: payment credits it, and
-/// every other ending of an accepted job loses it. Lost compute and lost
-/// delivery count against their limits for the channel's life, through a
-/// checkpoint rotation and a replay, so unpaid work never refills them.
-/// A proposal the provider never co-signed loses nothing.
+/// Only a released payable result left unpaid past its payment deadline
+/// consumes lifetime credit, and the charge survives restart.
 #[tokio::test]
-async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
+async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
     let verifier = Secp256k1Verifier::new();
     let dir = temp();
-    let channel = channel_with(EdgeId::from_bytes([0xe7; 32]), limits(2 * PRICE, 2 * PRICE));
-    let mut store = open_on(dir.path(), channel.clone(), Role::Provider).await;
-    let ledger = |store: &ChannelStore| {
-        let ledger = store.state().ledger();
-        (ledger.lost_compute(), ledger.lost_delivery())
-    };
+    let channel = channel_with(EdgeId::from_bytes([0xe7; 32]), limits(2 * PRICE, PRICE));
+    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
 
-    // Delivered, then never paid: compute and delivery are both lost.
-    let delivered = job_at(&channel, 1, 0);
-    commit_all(
-        &mut store,
-        &provider_sequence(&channel, &delivered).await[..5],
-    )
-    .await;
-    let expired = |job: &Job| ChannelRecord::JobTerminated {
-        work_id: job.work_id,
-        outcome: TerminalOutcome::Expired {
-            deadline: job.authorization.payment_deadline,
-            height: job.authorization.payment_deadline + 1,
-            payload: payload_at(job.authorization.payment_deadline + 1),
-        },
-    };
-    commit_all(&mut store, &[expired(&delivered)]).await;
-    assert_eq!(ledger(&store), (PRICE, PRICE));
-
-    // Never co-signed: nothing was spent, so nothing is lost.
-    let unsigned = job_at(&channel, 2, 0);
-    commit_all(&mut store, &[unsigned.proposed(), expired(&unsigned)]).await;
-    assert_eq!(ledger(&store), (PRICE, PRICE));
-
-    // Accepted and ended by the provider's own failure: compute is lost.
-    let failed = job_at(&channel, 3, 0);
+    let failed = job_at(&channel, 1, 0);
     commit_all(
         &mut store,
         &[
@@ -1511,47 +1611,67 @@ async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
             failed.accepted(),
             ChannelRecord::JobTerminated {
                 work_id: failed.work_id,
-                outcome: TerminalOutcome::Failed { code: 2 },
+                outcome: TerminalOutcome::Failed { code: 1 },
             },
         ],
     )
     .await;
-    assert_eq!(ledger(&store), (2 * PRICE, PRICE));
-    assert_eq!(store.state().jobs().len(), 0, "nothing stays reserved");
+    let unreleased = job_at(&channel, 2, 0);
+    commit_all(
+        &mut store,
+        &provider_sequence(&channel, &unreleased).await[..4],
+    )
+    .await;
+    let delivered = job_at(&channel, 3, 0);
+    commit_all(
+        &mut store,
+        &provider_sequence(&channel, &delivered).await[..5],
+    )
+    .await;
+    let height = channel
+        .deadlines(&delivered.authorization)
+        .unwrap()
+        .payment
+        .get()
+        + 1;
 
-    let refused = |error: &WorkStoreError| {
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::OverCredit {
-                ledger: "compute",
-                used,
-                reserved: 0,
-                price: PRICE,
-                limit,
-            }) if *used == 2 * PRICE && *limit == 2 * PRICE
-        )
+    store.rotate().await.unwrap();
+    store.content_store().close().await;
+    drop(store);
+    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
+    advance(&mut store, height - 1).await;
+    let payment = fixture::payment_object();
+    let observed = hellas_channel::model::setup::ObservedChannel {
+        height,
+        payload: payload_at(height),
+
+        payment: Some(&payment),
+        record: None,
     };
-    let next = job_at(&channel, 4, 0);
-    let error = commit_with_content(&mut store, next.proposed(), &verifier)
+    hellas_channel::work_close::observe(&mut store, &observed, &verifier)
         .await
-        .expect_err("lost compute fills the limit");
-    assert!(refused(&error), "unexpected error: {error}");
+        .unwrap();
+    assert_eq!(store.state().jobs().len(), 0);
+    assert_eq!(
+        store.state().ledger(hellas_kernel::Side::A).defaulted(),
+        PRICE
+    );
+    assert!(matches!(
+        store
+            .state()
+            .terminal_by_id(unreleased.work_id)
+            .unwrap()
+            .outcome,
+        TerminalOutcome::Expired { .. }
+    ));
 
-    // A replay of the records reaches the same totals, and so does a
-    // checkpoint that carries them across a rotation.
-    for rotate in [false, true] {
-        if rotate {
-            store.rotate().await.unwrap();
-        }
-        store.content_store().close().await;
-        drop(store);
-        store = open_on(dir.path(), channel.clone(), Role::Provider).await;
-        assert_eq!(ledger(&store), (2 * PRICE, PRICE));
-        let error = commit_with_content(&mut store, next.proposed(), &verifier)
-            .await
-            .expect_err("a restart does not refill the limit");
-        assert!(refused(&error), "unexpected error: {error}");
-    }
+    store.content_store().close().await;
+    drop(store);
+    let store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
+    assert_eq!(
+        store.state().ledger(hellas_kernel::Side::A).defaulted(),
+        PRICE
+    );
 }
 
 /// Every open job holds its price against the funded capacity from the
@@ -1561,14 +1681,7 @@ async fn unpaid_endings_are_lost_and_never_refill_the_credit_limits() {
 #[tokio::test]
 async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
     let verifier = Secp256k1Verifier::new();
-    let Some(funded) = work_payment_settlement(
-        EdgeValues::new(PRICE + PRICE / 2 + OMISSION_BOND, 0, Fees::ZERO),
-        OMISSION_BOND,
-    ) else {
-        panic!("a funded edge prices both exits");
-    };
-    let capacity = funded.capacity();
-    assert_eq!(capacity, PRICE + PRICE / 2, "room for one job, not two");
+    let capacity = PRICE + PRICE / 2;
     let over = |used, reserved| {
         move |error: &WorkStoreError| {
             matches!(
@@ -1585,8 +1698,18 @@ async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
     };
 
     let dir = temp();
-    let channel = channel();
-    let mut store = open_funded(dir.path(), channel.clone(), funded, Role::Provider).await;
+    let mut terms = *channel().payment_terms();
+    terms.side[0].cap = capacity;
+    terms.side[1].job_price_max = PRICE;
+    let channel = PaidChannel::new(
+        network(),
+        channel().payment_edge(),
+        terms,
+        &SALT,
+        channel_policy(),
+    )
+    .unwrap();
+    let mut store = open_on(dir.path(), channel.clone(), Side::B).await;
     let first = job_at(&channel, 1, 0);
     commit_all(&mut store, &[first.proposed()]).await;
     let second = job_at(&channel, 2, 0);
@@ -1601,18 +1724,40 @@ async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
         &[ChannelRecord::JobTerminated {
             work_id: first.work_id,
             outcome: TerminalOutcome::Expired {
-                deadline: first.authorization.acceptance_deadline,
-                height: first.authorization.acceptance_deadline + 1,
-                payload: payload_at(first.authorization.acceptance_deadline + 1),
+                deadline: channel
+                    .deadlines(&first.authorization)
+                    .unwrap()
+                    .acceptance
+                    .get(),
+                height: channel
+                    .deadlines(&first.authorization)
+                    .unwrap()
+                    .acceptance
+                    .get()
+                    + 1,
+                payload: payload_at(
+                    channel
+                        .deadlines(&first.authorization)
+                        .unwrap()
+                        .acceptance
+                        .get()
+                        + 1,
+                ),
             },
         }],
     )
     .await;
     commit_all(&mut store, &provider_sequence(&channel, &second).await).await;
-    assert_eq!(store.state().ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        PRICE
+    );
 
     // The paid job's price stays spent.
-    let third = job_at(&channel, 3, PRICE);
+    let third = job_at(&channel, 3, 0);
     let error = commit_with_content(&mut store, third.proposed(), &verifier)
         .await
         .expect_err("credited capacity is not released by payment");
@@ -1629,7 +1774,7 @@ async fn delivery_credit_bounds_what_may_be_released() {
     // one job's price.
     let dir = temp();
     let channel = channel_with(EdgeId::from_bytes([0xe3; 32]), limits(1_000, PRICE - 1));
-    let mut store = open_on(dir.path(), channel.clone(), Role::Provider).await;
+    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
     let job = job_at(&channel, 1, 0);
     commit_all(&mut store, &provider_sequence(&channel, &job).await[..4]).await;
     let error = commit_with_content(
@@ -1662,7 +1807,7 @@ async fn delivery_credit_bounds_what_may_be_released() {
     // The control: a limit that exactly fits releases the plaintext.
     let roomy = channel_with(EdgeId::from_bytes([0xe4; 32]), limits(1_000, PRICE));
     let other = temp();
-    let mut store = open_on(other.path(), roomy.clone(), Role::Provider).await;
+    let mut store = open_on(other.path(), roomy.clone(), hellas_kernel::Side::B).await;
     let job = job_at(&roomy, 1, 0);
     commit_all(&mut store, &provider_sequence(&roomy, &job).await[..5]).await;
     assert_eq!(
@@ -1688,7 +1833,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
             Vec::new(),
             ChannelRecord::JobProposed {
                 authorization: job.authorization,
-                client_signature: provider().sign(payload(job.work_id)),
+                client_signature: provider().sign(job.consents[0]),
                 prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
 
                 retained_tree: None,
@@ -1699,7 +1844,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
             vec![job.proposed()],
             ChannelRecord::JobAccepted {
                 work_id: job.work_id,
-                provider_signature: client().sign(payload(job.work_id)),
+                provider_signature: client().sign(job.consents[1]),
 
                 retained_tree: None,
             },
@@ -1734,7 +1879,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
                     )),
                     certificate: job.certificate,
                     binding: Box::new(job.binding),
-                    binding_signature: client().sign(payload(job.work_id)),
+                    binding_signature: client().sign(job.consents[0]),
                     certificate_signature: client().sign(job.certificate.digest(network())),
                 },
             },
@@ -1761,7 +1906,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
 
     for (label, prefix, record) in cases {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &prefix).await;
         let before = store.len();
         let error = commit_with_content(&mut store, record, &verifier)
@@ -1824,7 +1969,7 @@ async fn a_payment_must_be_the_one_this_position_admits() {
     ];
     for (label, field, binding) in bindings {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &provider_sequence(&channel, &job).await[..5]).await;
         let error = commit_with_content(
             &mut store,
@@ -1857,30 +2002,35 @@ async fn a_payment_must_be_the_one_this_position_admits() {
         );
     }
 
-    let certificates: Vec<(&str, &str, EarnedCertificate)> = vec![
+    let certificates: Vec<(&str, &str, LaneCert)> = vec![
         (
             "an amount this ledger did not arrive at",
-            "certificate earned_cumulative",
-            EarnedCertificate::new(
-                channel.payment_edge(),
-                channel.payment_terms_hash(),
-                PRICE + 1,
-            ),
+            "certificate cumulative",
+            LaneCert {
+                cumulative: PRICE + 1,
+                ..job.certificate
+            },
         ),
         (
             "another edge",
-            "certificate payment_edge",
-            EarnedCertificate::new(other_edge, channel.payment_terms_hash(), PRICE),
+            "certificate edge",
+            LaneCert {
+                edge: other_edge,
+                ..job.certificate
+            },
         ),
         (
             "another terms body",
-            "certificate payment_terms_hash",
-            EarnedCertificate::new(channel.payment_edge(), other_terms, PRICE),
+            "certificate terms",
+            LaneCert {
+                terms_hash: other_terms,
+                ..job.certificate
+            },
         ),
     ];
     for (label, field, certificate) in certificates {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &provider_sequence(&channel, &job).await[..5]).await;
         // The binding is left as the one this position expects, so the
         // check in front of the certificate passes and what refuses each
@@ -1926,7 +2076,7 @@ async fn a_record_for_another_channel_is_refused() {
     let dir = temp();
     let other = channel_on(EdgeId::from_bytes([0xe9; 32]));
     let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
 
     let elsewhere = job_at(&other, 1, 0);
     let error = commit_with_content(&mut store, elsewhere.proposed(), &verifier)
@@ -1949,7 +2099,7 @@ async fn role_scoped_steps_belong_to_one_role() {
     let verifier = Secp256k1Verifier::new();
     let job = job_at(&channel, 1, 0);
 
-    let mut client_store = open(dir.path(), Role::Client).await;
+    let mut client_store = open(dir.path(), hellas_kernel::Side::A).await;
     commit_all(&mut client_store, &[job.proposed(), job.accepted()]).await;
     for record in [
         ChannelRecord::JobRunning {
@@ -1982,7 +2132,7 @@ async fn role_scoped_steps_belong_to_one_role() {
 async fn the_cursor_only_moves_forward_to_a_certified_read() {
     let dir = temp();
     let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
     let anchor = RECEIPT_HEIGHT - 1;
     commit_all(&mut store, &[cursor_at(anchor + 1)]).await;
     assert_eq!(store.state().cursor(), (anchor + 1, payload_at(anchor + 1)));
@@ -2005,7 +2155,7 @@ async fn the_cursor_only_moves_forward_to_a_certified_read() {
         ChannelRecord::Anchored {
             height: anchor + 1,
             payload: [0x99; 32],
-            certified_at_ms: (anchor + 1) * 1_000,
+
             pending: None,
         },
         &verifier,
@@ -2027,63 +2177,45 @@ async fn the_cursor_only_moves_forward_to_a_certified_read() {
         store.state().cursor(),
         (anchor + 1_000, payload_at(anchor + 1_000))
     );
-    assert_eq!(store.state().certified_at_ms(), (anchor + 1_000) * 1_000);
 
     // The same read again is the same fact.
     let before = store.len();
     commit_all(&mut store, &[cursor_at(anchor + 1_000)]).await;
     assert_eq!(store.len(), before);
 
-    // A slot with no journaled contest is refused: the contest is
-    // committed before the read that carries it.
-    let error = commit_with_content(
+    // One proof observation carries the complete record. A later read cannot remove it before settlement.
+    let pending = pending_record(&channel());
+    commit_all(
         &mut store,
-        ChannelRecord::Anchored {
+        &[ChannelRecord::Anchored {
             height: anchor + 1_001,
             payload: payload_at(anchor + 1_001),
-            certified_at_ms: (anchor + 1_001) * 1_000,
-            pending: Some(pending_record(&channel())),
-        },
-        &verifier,
+            pending: Some(pending),
+        }],
     )
-    .await
-    .expect_err("a contest the journal has not recorded");
-    assert!(matches!(
-        error,
-        WorkStoreError::Channel(ChannelStateError::Malformed)
-    ));
+    .await;
+    assert!(
+        commit_with_content(&mut store, cursor_at(anchor + 1_002), &verifier)
+            .await
+            .is_err()
+    );
 }
 
 /// A pending-close record for the fixture channel, opened by the client.
-fn pending_record(channel: &PaidChannel) -> hellas_kernel::PendingPaymentClose {
-    let start = hellas_channel::work_close::close_start(
-        channel,
-        Party::Maker,
-        RECEIPT_HEIGHT,
-        None,
-        &fixture::client(),
-    )
-    .expect("the fixture start signs");
-    hellas_kernel::PendingPaymentClose::from_accepted_start(
-        channel.network(),
-        RECEIPT_HEIGHT + 1,
-        (RECEIPT_HEIGHT + 1) * 1_000,
-        &start,
-    )
-    .expect("the fixture contest opens")
+fn pending_record(channel: &PaidChannel) -> hellas_kernel::ChannelRecord {
+    fixture::contest_at(channel.payment_edge(), RECEIPT_HEIGHT)
 }
 
 /// Two processes over one channel: the second fails before it can act.
 #[tokio::test]
 async fn a_second_process_cannot_hold_the_same_channel() {
     let dir = temp();
-    let held = open(dir.path(), Role::Provider).await;
+    let held = open(dir.path(), hellas_kernel::Side::B).await;
     let location = StoreLocation::for_test(dir.path());
     let error = ChannelStore::open(
         &location,
         channel(),
-        settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         origin_of(&channel()),
         held.content_store(),
         &Secp256k1Verifier::new(),
@@ -2096,7 +2228,7 @@ async fn a_second_process_cannot_hold_the_same_channel() {
     );
     held.content_store().close().await;
     drop(held);
-    let _ = open(dir.path(), Role::Provider).await;
+    let _ = open(dir.path(), hellas_kernel::Side::B).await;
 }
 
 /// The stem of the one channel journal under a root.
@@ -2121,140 +2253,40 @@ fn the_record_codec_is_exact_and_ordered() {
     let cursor = ChannelRecord::Anchored {
         height: 0x0102_0304_0506_0708,
         payload: [0xab; 32],
-        certified_at_ms: 0x1112_1314_1516_1718,
+
         pending: None,
     };
     let bytes = cursor.encode();
-    // tag || height || payload || certified time || no slot — the two
-    // big-endian `u64`s around one digest. A round trip would pass with
-    // them transposed; these bytes do not.
+    // Tag, finalized height, payload and optional contest.
     let mut expected = vec![0_u8];
     expected.extend_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
     expected.extend_from_slice(&[0xab; 32]);
-    expected.extend_from_slice(&0x1112_1314_1516_1718_u64.to_be_bytes());
     expected.push(0);
     assert_eq!(bytes, expected);
     assert_eq!(ChannelRecord::decode(&bytes), Ok(cursor));
     let with_slot = ChannelRecord::Anchored {
         height: 7,
         payload: [0xab; 32],
-        certified_at_ms: 8,
+
         pending: Some(pending_record(&channel)),
     };
     assert_eq!(ChannelRecord::decode(&with_slot.encode()), Ok(with_slot));
 
-    let start = hellas_kernel::PaymentCloseStart::new(
-        channel.payment_edge(),
-        hellas_kernel::Terms::work_payment(channel.payment_terms().clone()),
-        hellas_kernel::Party::Taker,
-        (11, 18),
-        None,
-        PartyAuth::signer(provider().sign(payload(job.work_id))),
-    );
-    let prepared = ChannelRecord::ClosePrepared {
-        start: Box::new(start.clone()),
-    };
-    let bytes = prepared.encode();
-    // tag || the kernel's own encoding of the start, and nothing else:
-    // the journal holds the bytes consensus will read, not a second
-    // spelling of them.
-    let mut expected = vec![8_u8];
-    let mut body = vec![0_u8; start.encoded_size()];
-    let written = start.write_to(&mut body);
-    body.truncate(written);
-    expected.extend_from_slice(&body);
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(prepared));
-
-    // tag || contest id || opener || response deadline || claimed. The
-    // opener is one byte after the digest, and the two big-endian `u64`s
-    // follow it; a round trip would pass with any of them exchanged, and
-    // these bytes would not.
-    let opened = ChannelRecord::CloseOpened {
-        start_id: hellas_kernel::StartId::from_bytes([0xcd; 32]),
-        opener: Party::Maker,
-        response_deadline_ms: 0x3132_3334_3536_3738,
-        claimed: 0x4142_4344_4546_4748,
-    };
-    let bytes = opened.encode();
-    let mut expected = vec![9_u8];
-    expected.extend_from_slice(&[0xcd; 32]);
-    expected.push(0);
-    expected.extend_from_slice(&0x3132_3334_3536_3738_u64.to_be_bytes());
-    expected.extend_from_slice(&0x4142_4344_4546_4748_u64.to_be_bytes());
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(opened));
-
-    let opened = ChannelRecord::CloseOpened {
-        start_id: hellas_kernel::StartId::from_bytes([0xcd; 32]),
-        opener: Party::Taker,
-        response_deadline_ms: 0,
-        claimed: 0,
-    };
-    let bytes = opened.encode();
-    let mut expected = vec![9_u8];
-    expected.extend_from_slice(&[0xcd; 32]);
-    expected.push(1);
-    expected.extend_from_slice(&0_u64.to_be_bytes());
-    expected.extend_from_slice(&0_u64.to_be_bytes());
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(opened));
-
-    // And nothing else is a party.
-    let mut unknown = bytes;
-    unknown[33] = 2;
-    assert_eq!(
-        ChannelRecord::decode(&unknown),
-        Err(ChannelStateError::Malformed)
-    );
-
-    // tag || contest id || response digest. Two digests, and only their
-    // order tells them apart: a round trip would pass with them
-    // transposed, and a journal written that way would refuse the very
-    // answer it holds.
+    let contest = pending_record(&channel);
+    let answer = answer(&channel, &contest);
     let responded = ChannelRecord::CloseResponded {
-        start_id: hellas_kernel::StartId::from_bytes([0xcd; 32]),
-        response_digest: PayloadHash::from_bytes([0xce; 32]),
+        answer: Box::new(answer.clone()),
     };
-    let bytes = responded.encode();
-    let mut expected = vec![11_u8];
-    expected.extend_from_slice(&[0xcd; 32]);
-    expected.extend_from_slice(&[0xce; 32]);
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(responded));
-
-    // And it is exactly that long: a byte short and a byte over are both
-    // malformed, so a truncated tail cannot read as an answer.
-    assert_eq!(
-        ChannelRecord::decode(&bytes[..bytes.len() - 1]),
-        Err(ChannelStateError::Malformed)
-    );
-    let mut over = bytes;
-    over.push(0);
-    assert_eq!(
-        ChannelRecord::decode(&over),
-        Err(ChannelStateError::Malformed)
-    );
-
-    let settled = ChannelRecord::CloseSettled {
-        height: 0x1112_1314_1516_1718,
-        payload: [0xef; 32],
-    };
-    let bytes = settled.encode();
-    // tag || height || payload.
-    let mut expected = vec![10_u8];
-    expected.extend_from_slice(&0x1112_1314_1516_1718_u64.to_be_bytes());
-    expected.extend_from_slice(&[0xef; 32]);
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(settled));
-
-    // The nested bodies are their own canonical encodings, in the order
-    // the record names them.
+    let mut body = vec![0; answer.encoded_size()];
+    answer.write_to(&mut body);
+    let expected = [&[11][..], &body].concat();
+    assert_eq!(responded.encode(), expected);
+    assert_eq!(ChannelRecord::decode(&expected), Ok(responded));
     let proposed = job.proposed();
     let bytes = proposed.encode();
     let mut expected = vec![1_u8];
     expected.extend_from_slice(&job.authorization.encode());
-    expected.extend_from_slice(client().sign(payload(job.work_id)).as_bytes());
+    expected.extend_from_slice(client().sign(job.consents[0]).as_bytes());
     expected.push(0); // absent retained tree, before the trailing input body
     expected.extend_from_slice(&bundle_bytes(1));
     assert_eq!(bytes, expected);
@@ -2267,7 +2299,7 @@ fn the_record_codec_is_exact_and_ordered() {
     }
     let mut expected_tree = vec![1_u8];
     expected_tree.extend_from_slice(&job.authorization.encode());
-    expected_tree.extend_from_slice(client().sign(payload(job.work_id)).as_bytes());
+    expected_tree.extend_from_slice(client().sign(job.consents[0]).as_bytes());
     expected_tree.push(1);
     expected_tree.extend_from_slice(&[0x91; 32]);
     expected_tree.extend_from_slice(&123u64.to_be_bytes());
@@ -2341,9 +2373,9 @@ fn the_record_codec_is_exact_and_ordered() {
     assert_eq!(
         bytes.len(),
         2 + Digest::LEN
-            + PaidJobResultV1::ENCODED_SIZE
+            + WorkResult::ENCODED_SIZE
             + Sig::LENGTH
-            + EarnedCertificate::ENCODED_SIZE
+            + LaneCert::MAX_ENCODED_SIZE
             + PaymentBindingV1::ENCODED_SIZE
             + 2 * Sig::LENGTH
     );
@@ -2433,7 +2465,7 @@ async fn replay_checks_the_signatures_again() {
     let job = job_at(&channel, 1, 0);
     let forged = ChannelRecord::JobProposed {
         authorization: job.authorization,
-        client_signature: provider().sign(payload(job.work_id)),
+        client_signature: provider().sign(job.consents[0]),
         prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
 
         retained_tree: None,
@@ -2443,8 +2475,7 @@ async fn replay_checks_the_signatures_again() {
         let Ok(mut credulous) = ChannelStore::open(
             &location,
             channel.clone(),
-            settlement(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             origin_of(&channel),
             fixture::content_store(dir.path()).await,
             &AcceptAll,
@@ -2463,8 +2494,7 @@ async fn replay_checks_the_signatures_again() {
     let error = ChannelStore::open(
         &location,
         channel.clone(),
-        settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         origin_of(&channel),
         fixture::content_store(dir.path()).await,
         &Secp256k1Verifier::new(),
@@ -2501,7 +2531,7 @@ async fn a_result_needs_the_marker_that_says_the_backend_was_called() {
     let dir = temp();
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
     commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
 
     let error = commit_with_content(
@@ -2540,12 +2570,12 @@ async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
     {
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
         store.content_store().close().await;
     }
 
-    let mut recovered = open(dir.path(), Role::Provider).await;
+    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
     assert!(
         recovered
             .state()
@@ -2568,12 +2598,12 @@ async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
     // MUTATION of exactly one thing: another job's bundle, under this
     // job's authorization and this job's real client signature.
     let other = temp();
-    let mut fresh = open(other.path(), Role::Provider).await;
+    let mut fresh = open(other.path(), hellas_kernel::Side::B).await;
     let error = commit_with_content(
         &mut fresh,
         ChannelRecord::JobProposed {
             authorization: job.authorization,
-            client_signature: client().sign(payload(job.work_id)),
+            client_signature: client().sign(job.consents[0]),
             prepared_input: bundle_bytes(2).into(),
 
             retained_tree: None,
@@ -2593,7 +2623,7 @@ async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
         &mut fresh,
         ChannelRecord::JobProposed {
             authorization: job.authorization,
-            client_signature: client().sign(payload(job.work_id)),
+            client_signature: client().sign(job.consents[0]),
             prepared_input: vec![0xff; 8].into(),
 
             retained_tree: None,
@@ -2617,14 +2647,15 @@ async fn inputs_swapped_on_the_disk_are_not_a_job_to_execute() {
 
     for (bundle_nonce, readable) in [(1_u64, true), (2, false)] {
         let dir = temp();
-        let mut store = open(dir.path(), Role::Provider).await;
+        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
         commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
         store.content_store().close().await;
         drop(store);
-        let path = dir
-            .path()
-            .join("content/objects")
-            .join(job.authorization.input_content.id().to_string());
+        let path = dir.path().join("content/objects").join(
+            hellas_channel::model::work::rpc_content(job.authorization.input_content)
+                .id()
+                .to_string(),
+        );
         // Corrupt the private staged hard link too; a valid original must be recoverable.
         std::fs::write(&path, bundle_bytes(bundle_nonce)).unwrap();
         let content = hellas_store::content::DiskStore::open(
@@ -2648,8 +2679,7 @@ async fn inputs_swapped_on_the_disk_are_not_a_job_to_execute() {
         let opened = ChannelStore::open(
             &location,
             channel.clone(),
-            settlement(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             origin_of(&channel),
             content.clone(),
             &Secp256k1Verifier::new(),
@@ -2699,31 +2729,23 @@ async fn a_retained_close_start_admits_no_further_work() {
     let dir = temp();
     let channel = channel();
     let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
     commit_all(&mut store, &[cursor_at(RECEIPT_HEIGHT)]).await;
 
     // One paid job, which is the only way this journal comes to hold a
     // certificate at all.
     let paid = job_at(&channel, 1, 0);
     commit_all(&mut store, &provider_sequence(&channel, &paid).await).await;
-    assert_eq!(store.state().max_executable_certificate(), PRICE);
+    assert_eq!(
+        store
+            .state()
+            .max_executable_certificate(hellas_kernel::Side::A),
+        PRICE
+    );
 
-    let Ok(start) = hellas_channel::work_close::close_start(
-        &channel,
-        hellas_kernel::Party::Taker,
-        RECEIPT_HEIGHT,
-        store.state().executable_certificate(),
-        &provider(),
-    ) else {
-        panic!("a channel with a certificate builds a close start");
-    };
-    commit_all(
-        &mut store,
-        &[ChannelRecord::ClosePrepared {
-            start: Box::new(start),
-        }],
-    )
-    .await;
+    hellas_channel::work_close::prepare_start(&mut store, &provider())
+        .await
+        .unwrap();
     assert!(store.state().is_closing());
 
     // A later job would otherwise be valid, but the retained close is the
@@ -2742,7 +2764,9 @@ async fn a_retained_close_start_admits_no_further_work() {
         "unexpected error: {error}"
     );
     assert_eq!(
-        store.state().max_executable_certificate(),
+        store
+            .state()
+            .max_executable_certificate(hellas_kernel::Side::A),
         PRICE,
         "and it moves nothing",
     );
@@ -2764,15 +2788,15 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
     let result_digest = result_digest(&channel, &job.result);
     let evidence_digest = Digest::from_bytes([0xab; 32]);
 
-    let variants: Vec<(&str, Role, Vec<ChannelRecord>)> = vec![
+    let variants: Vec<(&str, Side, Vec<ChannelRecord>)> = vec![
         (
             "certified",
-            Role::Provider,
+            hellas_kernel::Side::B,
             provider_sequence(&channel, &job).await,
         ),
         (
             "rejected",
-            Role::Client,
+            hellas_kernel::Side::A,
             vec![
                 cursor_at(RECEIPT_HEIGHT),
                 job.proposed(),
@@ -2789,13 +2813,13 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
         ),
         (
             "expired",
-            Role::Provider,
+            hellas_kernel::Side::B,
             vec![
                 job.proposed(),
                 ChannelRecord::JobTerminated {
                     work_id: job.work_id,
                     outcome: TerminalOutcome::Expired {
-                        deadline: job.authorization.payment_deadline,
+                        deadline: channel.deadlines(&job.authorization).unwrap().payment.get(),
                         height: RECEIPT_HEIGHT - 1,
                         payload: payload_at(RECEIPT_HEIGHT - 1),
                     },
@@ -2804,7 +2828,7 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
         ),
         (
             "failed",
-            Role::Provider,
+            hellas_kernel::Side::B,
             vec![
                 job.proposed(),
                 ChannelRecord::JobTerminated {
@@ -2815,7 +2839,7 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
         ),
         (
             "indeterminate",
-            Role::Provider,
+            hellas_kernel::Side::B,
             vec![
                 job.proposed(),
                 ChannelRecord::JobTerminated {
@@ -2882,7 +2906,7 @@ async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
 async fn a_whole_job_opens_no_counterparty_loss_file() {
     let dir = temp();
     let channel = channel();
-    let mut store = open(dir.path(), Role::Provider).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
     let job = job_at(&channel, 1, 0);
     commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
     assert!(
@@ -2928,205 +2952,52 @@ async fn a_whole_job_opens_no_counterparty_loss_file() {
 /// state can take at all.
 #[tokio::test]
 async fn one_contest_admits_one_answer() {
-    let dir = temp();
+    let root = temp();
+    let ch = channel();
+    let mut store = open_on(root.path(), ch.clone(), Side::B).await;
+    let contest = pending_record(&ch);
+    let response = ChannelRecord::CloseResponded {
+        answer: Box::new(answer(&ch, &contest)),
+    };
     let verifier = Secp256k1Verifier::new();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), Role::Provider).await;
-    let start_id = hellas_kernel::StartId::from_bytes([0x7c; 32]);
-    let arbitrary = ChannelRecord::CloseResponded {
-        start_id,
-        response_digest: PayloadHash::from_bytes([0x7d; 32]),
-    };
-
-    // There is nothing to answer yet.
-    let early = commit_with_content(&mut store, arbitrary.clone(), &verifier).await;
-    assert!(
-        matches!(
-            early,
-            Err(WorkStoreError::Channel(
-                ChannelStateError::WrongPhase { .. }
-            ))
-        ),
-        "an answer names a contest this journal has read: {early:?}",
-    );
-
-    commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
-    commit_all(
-        &mut store,
-        &[ChannelRecord::CloseOpened {
-            start_id,
-            opener: Party::Maker,
-            response_deadline_ms: (RECEIPT_HEIGHT + 16) * 1_000,
-            claimed: 0,
-        }],
-    )
-    .await;
-
-    // A digest this contest and this certificate do not derive is not
-    // this endpoint's answer, whatever wrote it down.
-    let invented = commit_with_content(&mut store, arbitrary, &verifier).await;
-    assert!(
-        matches!(
-            invented,
-            Err(WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "close response digest"
-            }))
-        ),
-        "an invented answer is refused: {invented:?}",
-    );
-    assert_eq!(
-        store.state().close_responded(),
-        None,
-        "and left nothing behind to suppress the real one",
-    );
-
-    // The one answer those two derive.
-    let answer = ChannelRecord::CloseResponded {
-        start_id,
-        response_digest: hellas_channel::work_close::response_body_digest(
-            &channel,
-            start_id,
-            &job.certificate,
-        ),
-    };
-    commit_all(&mut store, std::slice::from_ref(&answer)).await;
-    assert_eq!(
-        store.state().close_responded().map(|held| held.start_id),
-        Some(start_id),
-    );
-
-    // The retry writes nothing.
-    let before = store.len();
-    commit_all(&mut store, &[answer]).await;
-    assert_eq!(store.len(), before, "the same answer is not written twice");
-
-    // A second, different answer to that same contest is not a retry.
-    let disagreement = commit_with_content(
-        &mut store,
-        ChannelRecord::CloseResponded {
-            start_id,
-            response_digest: PayloadHash::from_bytes([0x7e; 32]),
-        },
-        &verifier,
-    )
-    .await;
-    assert!(
-        matches!(
-            disagreement,
-            Err(WorkStoreError::Channel(ChannelStateError::Conflict { .. }))
-        ),
-        "one window, one answer: {disagreement:?}",
-    );
-
-    // Nor is an answer to some other contest.
-    let elsewhere = commit_with_content(
-        &mut store,
-        ChannelRecord::CloseResponded {
-            start_id: hellas_kernel::StartId::from_bytes([0x7f; 32]),
-            response_digest: PayloadHash::from_bytes([0x7d; 32]),
-        },
-        &verifier,
-    )
-    .await;
-    assert!(
-        matches!(
-            elsewhere,
-            Err(WorkStoreError::Channel(ChannelStateError::Conflict { .. }))
-        ),
-        "the answer this journal holds is the answer to its own contest: {elsewhere:?}",
-    );
-
-    // A contest this provider opened itself is not one it answers, and
-    // neither is one already at its own high-water. Both are frozen the
-    // moment they are journaled, so neither becomes answerable later.
-    for (opener, claimed, what) in [
-        (Party::Taker, 0, "a contest this endpoint opened"),
-        (
-            Party::Maker,
-            PRICE,
-            "a contest at this endpoint's high-water",
-        ),
-    ] {
-        let unowed = temp();
-        let mut store = open(unowed.path(), Role::Provider).await;
-        commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
-        commit_all(
-            &mut store,
-            &[ChannelRecord::CloseOpened {
-                start_id,
-                opener,
-                response_deadline_ms: (RECEIPT_HEIGHT + 16) * 1_000,
-                claimed,
-            }],
-        )
-        .await;
-        let refused = commit_with_content(
-            &mut store,
-            ChannelRecord::CloseResponded {
-                start_id,
-                response_digest: hellas_channel::work_close::response_body_digest(
-                    &channel,
-                    start_id,
-                    &job.certificate,
-                ),
+    assert!(store.commit(response.clone(), &verifier).await.is_err());
+    store
+        .commit(
+            ChannelRecord::Anchored {
+                height: RECEIPT_HEIGHT,
+                payload: payload_at(RECEIPT_HEIGHT),
+                pending: Some(contest),
             },
             &verifier,
         )
-        .await;
-        assert!(
-            matches!(
-                refused,
-                Err(WorkStoreError::Channel(
-                    ChannelStateError::WrongPhase { .. }
-                ))
-            ),
-            "{what} is owed no answer: {refused:?}",
-        );
-    }
-
-    // And a client has nothing to answer with.
-    let other = temp();
-    let mut client_store = open(other.path(), Role::Client).await;
-    commit_all(
-        &mut client_store,
-        &[ChannelRecord::CloseOpened {
-            start_id,
-            opener: Party::Maker,
-            response_deadline_ms: (RECEIPT_HEIGHT + 16) * 1_000,
-            claimed: 0,
-        }],
-    )
-    .await;
-    let wrong_role = commit_with_content(
-        &mut client_store,
-        ChannelRecord::CloseResponded {
-            start_id,
-            response_digest: PayloadHash::from_bytes([0x7d; 32]),
-        },
-        &verifier,
-    )
-    .await;
-    assert!(
-        matches!(
-            wrong_role,
-            Err(WorkStoreError::Channel(ChannelStateError::WrongRole { .. }))
-        ),
-        "only the certificate's beneficiary answers: {wrong_role:?}",
-    );
+        .await
+        .unwrap();
+    store.commit(response.clone(), &verifier).await.unwrap();
+    let len = store.len();
+    store.commit(response, &verifier).await.unwrap();
+    assert_eq!(len, store.len());
 }
 
-// ── Rotation ──────────────────────────────────────────────────────────
+fn answer(channel: &PaidChannel, record: &hellas_kernel::ChannelRecord) -> hellas_kernel::Move {
+    let edge = channel.payment_edge();
+    let terms = hellas_kernel::Terms::channel(*channel.payment_terms());
+    let digest =
+        hellas_kernel::concede_digest(network(), edge, terms.hash(), record.start_id, Side::B);
+    hellas_kernel::Move {
+        edge,
+        terms,
+        action: hellas_kernel::ChannelAction::Concede {
+            start_id: record.start_id,
+            side: Side::B,
+            auth: PartyAuth::owner(provider().sign(digest)),
+        },
+    }
+}
 
-/// A provider holding a delivered job that has not been paid for.
-///
-/// The half of the state a settled channel cannot hold: an open job,
-/// with its authorization, its inputs, both signatures, its signed
-/// result and the transcript that result was rebuilt from.
 async fn delivered_store(root: &std::path::Path) -> ChannelStore {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
-    let mut store = open_on(root, channel.clone(), Role::Provider).await;
+    let mut store = open_on(root, channel.clone(), hellas_kernel::Side::B).await;
     advance(&mut store, RECEIPT_HEIGHT).await;
     commit_all(
         &mut store,
@@ -3157,42 +3028,29 @@ async fn closed_store(root: &std::path::Path) -> ChannelStore {
     let mut store = delivered_store(root).await;
     commit_all(&mut store, &[job.paid(&channel)]).await;
 
-    let start = hellas_kernel::PaymentCloseStart::new(
-        channel.payment_edge(),
-        hellas_kernel::Terms::work_payment(channel.payment_terms().clone()),
-        Party::Taker,
-        (RECEIPT_HEIGHT + 1, RECEIPT_HEIGHT + 8),
-        Some((
-            job.certificate,
-            PartyAuth::owner(client().sign(job.certificate.digest(channel.network()))),
-        )),
-        // This reducer fixture retains a synthetic action signature; both parties are sole owners.
-        PartyAuth::owner(provider().sign(payload(job.work_id))),
-    );
-    let start_id = hellas_kernel::StartId::from_bytes([0x7c; 32]);
+    hellas_channel::work_close::prepare_start(&mut store, &provider())
+        .await
+        .unwrap();
+    let height = RECEIPT_HEIGHT + 1;
+    let record = hellas_kernel::ChannelRecord {
+        claim: PRICE,
+        lanes: [PRICE, 0],
+        ..fixture::contest_at(channel.payment_edge(), height)
+    };
     commit_all(
         &mut store,
         &[
-            ChannelRecord::ClosePrepared {
-                start: Box::new(start),
-            },
-            ChannelRecord::CloseOpened {
-                start_id,
-                opener: Party::Maker,
-                response_deadline_ms: (RECEIPT_HEIGHT + 16) * 1_000,
-                claimed: 0,
+            ChannelRecord::Anchored {
+                height,
+                payload: payload_at(height),
+                pending: Some(record),
             },
             ChannelRecord::CloseResponded {
-                start_id,
-                response_digest: hellas_channel::work_close::response_body_digest(
-                    &channel,
-                    start_id,
-                    &job.certificate,
-                ),
+                answer: Box::new(answer(&channel, &record)),
             },
             ChannelRecord::CloseSettled {
-                height: RECEIPT_HEIGHT + 20,
-                payload: payload_at(RECEIPT_HEIGHT + 20),
+                height: height + 20,
+                payload: payload_at(height + 20),
             },
         ],
     )
@@ -3218,7 +3076,7 @@ async fn proposal_ordering_survives_checkpoint_rotation() {
     let dir = temp();
     let verifier = Secp256k1Verifier::new();
     let job = job_at(&channel(), 1, 0);
-    let mut store = open(dir.path(), Role::Client).await;
+    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
     commit_with_content(&mut store, job.proposed(), &verifier)
         .await
         .unwrap();
@@ -3237,7 +3095,7 @@ async fn proposal_ordering_survives_checkpoint_rotation() {
         store.rotate().await.unwrap();
         store.content_store().close().await;
         drop(store);
-        store = open(dir.path(), Role::Client).await;
+        store = open(dir.path(), hellas_kernel::Side::A).await;
         assert_eq!(durable_state(store.state()), durable_state(&expected));
         assert_eq!(
             store.state().job_book().pending_proposal(),
@@ -3254,7 +3112,12 @@ async fn proposal_ordering_survives_checkpoint_rotation() {
                     .await
                     .is_err()
             );
-            assert_eq!(store.state().proposal_nonce_high_water(), 1);
+            assert_eq!(
+                store
+                    .state()
+                    .proposal_nonce_high_water(hellas_kernel::Side::A),
+                1
+            );
         }
     }
 }
@@ -3265,9 +3128,9 @@ async fn proposal_ordering_survives_checkpoint_rotation() {
 async fn invalid_pending_proposals_are_rejected_at_checkpoint_replay() {
     let verifier = Secp256k1Verifier::new();
     for (role, accepted, unknown) in [
-        (Role::Client, true, false),
-        (Role::Client, false, true),
-        (Role::Provider, false, false),
+        (hellas_kernel::Side::A, true, false),
+        (hellas_kernel::Side::A, false, true),
+        (hellas_kernel::Side::B, false, false),
     ] {
         let dir = temp();
         let channel = channel();
@@ -3311,7 +3174,6 @@ async fn invalid_pending_proposals_are_rejected_at_checkpoint_replay() {
             ChannelStore::open(
                 &location,
                 channel.clone(),
-                settlement(),
                 role,
                 origin_of(&channel),
                 fixture::content_store(dir.path()).await,
@@ -3351,7 +3213,7 @@ async fn a_checkpoint_replays_to_what_the_frames_replayed_to() {
             );
             store.content_store().close().await;
         }
-        let reopened = open(rotated.path(), Role::Provider).await;
+        let reopened = open(rotated.path(), hellas_kernel::Side::B).await;
         assert_eq!(
             durable_state(reopened.state()),
             durable_state(&expected),
@@ -3378,12 +3240,15 @@ async fn a_checkpoint_replays_to_what_the_frames_replayed_to() {
     let closed = closed.state();
     assert!(closed.jobs().next().is_none());
     assert!(closed.terminals().next().is_some());
-    assert_eq!(closed.ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        closed.ledger(hellas_kernel::Side::A).credited_cumulative(),
+        PRICE
+    );
     assert!(closed.close_prepared().is_some());
-    assert!(closed.close_opened().is_some());
+    assert!(closed.pending().is_some());
     assert!(closed.close_responded().is_some());
     assert!(closed.close_settled().is_some());
-    assert!(closed.last_payment().is_some());
+    assert!(closed.last_payment(hellas_kernel::Side::A).is_some());
 }
 
 /// A duty outlives the file it is written in, however many times that
@@ -3431,14 +3296,17 @@ async fn a_duty_survives_repeated_rotation() {
         "the live generation is bounded, not the block count: {bytes} bytes",
     );
 
-    let reopened = open(dir.path(), Role::Provider).await;
+    let reopened = open(dir.path(), hellas_kernel::Side::B).await;
     assert_eq!(durable_state(reopened.state()), durable_state(&expected));
     assert!(
-        reopened.state().last_payment().is_some(),
+        reopened
+            .state()
+            .last_payment(hellas_kernel::Side::A)
+            .is_some(),
         "the certificate a close still has to carry",
     );
     assert!(
-        reopened.state().close_responded().is_some(),
-        "and the one answer this endpoint fixed",
+        reopened.state().close_settled().is_some() && reopened.state().close_responded().is_none(),
+        "final settlement retires the pending answer",
     );
 }

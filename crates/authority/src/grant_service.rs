@@ -13,7 +13,8 @@ use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::{PrivateRecord, bound_result_digest, encode_transcript};
+
+use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
 use hellas_channel::work::{BackendFault, PaidProgress, PaidResultStream, WorkBackend};
 use hellas_rpc::OutputEventEnvelope;
@@ -851,7 +852,7 @@ impl GrantService {
                     id,
                     if completion.as_ref().is_some_and(|(_, signed, _)| {
                         signed.result.outcome
-                            == hellas_channel::model::work::ResultOutcome::Finished
+                            == hellas_channel::model::work::WorkResultOutcome::Finished
                     }) {
                         GrantOutcome::Finished
                     } else {
@@ -927,7 +928,7 @@ impl GrantService {
                     .map_err(|_| CompletionError::ProviderUnavailable)?,
             )?,
         };
-        let result = hellas_channel::job::terminal_result(
+        let result = hellas_channel::job::grant_terminal_result(
             &context,
             id,
             &a.into(),
@@ -935,11 +936,9 @@ impl GrantService {
             input,
             &events,
         )?;
-        let signature = self.signer.sign_digest(bound_result_digest(
-            context.network,
-            context.channel,
-            &result,
-        ))?;
+        let signature = self
+            .signer
+            .sign_digest(result.digest(context.network, context.channel))?;
         let verified = input
             .verify_output(
                 &live.policy.invocation_policy,
@@ -1204,6 +1203,21 @@ mod admin;
 pub use admin::WorkAdministration;
 
 impl hellas_rpc::services::work::WorkHandler for GrantWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        let _ = (request, context);
+        Err::<hellas_rpc::pb::work::AgreeCloseResponse, _>(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::FailedPrecondition,
+            "a paid channel is required",
+        ))
+    }
+
     async fn get_standing(
         &self,
         request: GetStandingRequest,

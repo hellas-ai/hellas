@@ -293,7 +293,7 @@ impl ObjectSnapshot {
     pub fn delegated_coins(&self, delegate: SettlementKey) -> Vec<(hellas_kernel::CoinId, Coin)> {
         self.listed()
             .filter_map(|(key, object)| match (key, object) {
-                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate == Some(delegate) => {
+                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate() == Some(delegate) => {
                     Some((id, *coin))
                 }
                 _ => None,
@@ -318,10 +318,10 @@ pub struct EdgeState {
     pub reserve: u64,
     pub close_fees: hellas_kernel::Fees,
     pub timeout: hellas_kernel::BlockHeight,
-    /// The maker's committed owner.
-    pub maker: SettlementKey,
-    /// The taker's committed owner.
-    pub taker: SettlementKey,
+    /// The owner committed for side A.
+    pub side_a: SettlementKey,
+    /// The owner committed for side B.
+    pub side_b: SettlementKey,
     pub terms_hash: hellas_kernel::TermsHash,
 }
 
@@ -333,8 +333,8 @@ impl From<hellas_kernel::Edge> for EdgeState {
             reserve: edge.reserve(),
             close_fees: edge.close_fees(),
             timeout: edge.timeout(),
-            maker: SettlementKey::from(parties.maker().owner()),
-            taker: SettlementKey::from(parties.taker().owner()),
+            side_a: SettlementKey::from(parties.get(hellas_kernel::Side::A).owner()),
+            side_b: SettlementKey::from(parties.get(hellas_kernel::Side::B).owner()),
             terms_hash: edge.terms(),
         }
     }

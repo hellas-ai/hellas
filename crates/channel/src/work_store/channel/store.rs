@@ -31,7 +31,11 @@ impl ChannelStore {
         let pending = self
             .contents
             .iter()
-            .filter(|_| self.state.role == Role::Provider)
+            .filter(|(id, _)| {
+                self.state
+                    .job_by_id(**id)
+                    .is_none_or(|job| job.authorization.worker == self.state.side)
+            })
             .filter_map(|(work, (_, scope, _))| {
                 if let hellas_store::content::ScopeKind::Work { reservation, .. } = scope.kind {
                     Some((*work, reservation))
@@ -84,24 +88,14 @@ impl ChannelStore {
     pub async fn open<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
         origin: SetupOrigin,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(
-            root,
-            channel,
-            Some(settlement),
-            role,
-            Some(origin),
-            content,
-            verifier,
-            false,
-        )
-        .await?
-        .ok_or_else(|| ChannelStateError::Malformed.into())
+        Self::open_inner(root, channel, side, Some(origin), content, verifier, false)
+            .await?
+            .ok_or_else(|| ChannelStateError::Malformed.into())
     }
 
     /// Replays an initialized channel without creating an empty replacement.
@@ -109,24 +103,14 @@ impl ChannelStore {
     pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
         origin: SetupOrigin,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(
-            root,
-            channel,
-            Some(settlement),
-            role,
-            Some(origin),
-            content,
-            verifier,
-            true,
-        )
-        .await?
-        .ok_or_else(|| ChannelStateError::Malformed.into())
+        Self::open_inner(root, channel, side, Some(origin), content, verifier, true)
+            .await?
+            .ok_or_else(|| ChannelStateError::Malformed.into())
     }
 
     /// Recover the journal's initialized funding binding without a chain read.
@@ -134,11 +118,11 @@ impl ChannelStore {
     pub async fn recover<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        role: Role,
+        side: Side,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Option<Self>, WorkStoreError> {
-        match Self::open_inner(root, channel, None, role, None, content, verifier, true).await {
+        match Self::open_inner(root, channel, side, None, content, verifier, true).await {
             Err(WorkStoreError::Journal(JournalError::Missing { .. })) => Ok(None),
             result => result,
         }
@@ -152,8 +136,7 @@ impl ChannelStore {
     async fn open_inner<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: Option<WorkPaymentSettlement>,
-        role: Role,
+        side: Side,
         origin: Option<SetupOrigin>,
         content: hellas_store::content::DiskStore,
         verifier: &V,
@@ -171,7 +154,7 @@ impl ChannelStore {
         let replayed = hellas_rpc::observe::Timing::start();
         let id = JournalId {
             kind: JournalKind::Channel,
-            role,
+            side,
             key,
         };
         let (mut journal, replay) = if existing {
@@ -180,20 +163,13 @@ impl ChannelStore {
             Journal::open_latest(root, &stem, id).await?
         };
         let mut state = match &replay.checkpoint {
-            Some(bytes) => {
-                let settlement = match settlement {
-                    Some(settlement) => settlement,
-                    None => Channel::checkpoint_settlement(bytes, &channel)?,
-                };
-                Channel::from_checkpoint(bytes, channel, settlement, role, verifier)?
-            }
+            Some(bytes) => Channel::from_checkpoint(bytes, channel, side, verifier)?,
             None if !replay.records.is_empty() => return Err(ChannelStateError::Malformed.into()),
             None => {
-                let Some(settlement) = settlement else {
+                let Some(origin) = origin else {
                     return Ok(None);
                 };
-                let origin = origin.ok_or(ChannelStateError::Malformed)?;
-                let state = Channel::new(channel, settlement, role, origin);
+                let state = Channel::new(channel, side, origin);
                 // Persist the actual funding binding before any channel effect.
                 journal.rotate(&state.checkpoint_for_storage()).await?;
                 state
@@ -222,9 +198,12 @@ impl ChannelStore {
         // land between the cursor record and the expiry, and a process from
         // before a conclusive rule existed may have advanced past a deadline
         // it never applied. The cursor block is the last finalized height
-        // this endpoint read, so it is what says the job is over now.
+        // this endpoint read, so it is what says the job is over now. That
+        // read's timeliness is not retained, so it releases credit.
         let (height, payload) = store.state().cursor();
-        for (work_id, outcome) in crate::work_close::expiry_at(store.state(), height, payload) {
+        for (work_id, outcome) in
+            crate::work_close::expiry_at(store.state(), height, payload, false)?
+        {
             store
                 .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
                 .await?;
@@ -249,9 +228,6 @@ impl ChannelStore {
         &mut self,
         verifier: &V,
     ) -> Result<(), WorkStoreError> {
-        if self.state.role() != Role::Client {
-            return Ok(());
-        }
         let Some(work_id) = self.state.job_book().pending_proposal() else {
             return Ok(());
         };
@@ -285,7 +261,11 @@ impl ChannelStore {
         work_id: Digest,
         bytes: Vec<u8>,
     ) -> Result<(), WorkStoreError> {
-        if self.state.role() != Role::Client {
+        if self
+            .state
+            .job_by_id(work_id)
+            .is_none_or(|job| job.authorization.worker == self.state.side())
+        {
             return Err(ChannelStateError::Malformed.into());
         }
         self.state.restore_input(work_id, bytes.into())?;
@@ -460,12 +440,7 @@ impl ChannelStore {
     }
 }
 
-/// Returns the key a channel journal is named and bound by.
-///
-/// The channel id, which already binds the network, both edges, and
-/// both terms bodies. A journal opened for a channel whose terms,
-/// edges, or network differ by one byte is a journal with another key,
-/// and the header check refuses it.
+/// The channel ID commits to its network, edge and terms hash.
 fn channel_key(channel: &PaidChannel) -> Digest {
     let mut hasher = XetFileHasher::new();
     hasher.update(CHANNEL_KEY);

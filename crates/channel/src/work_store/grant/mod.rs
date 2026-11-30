@@ -1,6 +1,6 @@
 use super::channel::funding::JobOutcome;
 use crate::model::grant::{ChannelClient, ChannelId, GrantJobAuthorizationV1};
-use crate::model::work::PaidJobResultV1;
+use crate::model::work::WorkResult;
 use hellas_auth::Signature;
 use hellas_auth::authority::GrantId;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub enum GrantOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedResult {
     #[serde(with = "codec::record")]
-    pub result: PaidJobResultV1,
+    pub result: WorkResult,
     pub signature: Signature,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

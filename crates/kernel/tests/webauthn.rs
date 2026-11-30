@@ -20,7 +20,6 @@ use support::{FixedStore, coin_id, list, state};
 const CONTEXT: Context = Context::new(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 const TIMEOUT: BlockHeight = BlockHeight::new(2);
@@ -277,8 +276,8 @@ fn bundled_verifier_accepts_passkey_open_and_mutual_close() {
 #[test]
 fn a_passkey_owner_delegates_to_a_native_node_that_stakes_under_it() {
     use hellas_kernel::{
-        ApplyOutcome, Authority, Coin, Edge, MAX_EDGE_INPUTS, Reshape, Secp256k1Signer,
-        Secp256k1Verifier, WorkStakeBondTerms,
+        ApplyOutcome, Authority, ChannelTerms, Coin, Edge, MAX_EDGE_INPUTS, Reshape,
+        Secp256k1Signer, Secp256k1Verifier, Side, SideTerms, consent_digest,
     };
 
     let verifier = Secp256k1Verifier::new();
@@ -306,24 +305,37 @@ fn a_passkey_owner_delegates_to_a_native_node_that_stakes_under_it() {
     assert_eq!(state.store().coin(coin), Some(Coin::issue(o, Some(n), 10)));
 
     // The node stakes it, as the owner's signer, back to itself.
-    let maker = PartyKeys::new(o, n, Some(n));
-    let bond = Terms::work_stake_bond(WorkStakeBondTerms {
+    let maker = PartyKeys::new(o, n, hellas_kernel::CoinDelegation::plain(Some(n)));
+    let channel = Terms::channel(ChannelTerms {
         parties: Parties::new(maker, PartyKeys::sole(client.party_key())),
-        timeout: TIMEOUT,
-        timeout_outputs: list(&[maker.payout(10, false)]),
-        max_job_price: 1,
+        horizon: TIMEOUT,
+        timing: support::TIMING,
+        side: [
+            SideTerms {
+                cap: 10,
+                ..SideTerms::default()
+            },
+            SideTerms::default(),
+        ],
+        fee_payer: Side::A,
+        private_policy_commitment: [0; 32],
     });
     let funding = Funding::new(list(&[coin]), list(&[]));
-    let open_hash = Tx::open_hash(support::NETWORK, &funding, &bond);
+    let open_hash = Tx::open_hash(support::NETWORK, &funding, &channel);
     let open = |maker_auth: PartyAuth| {
         Tx::open(
             funding.clone(),
-            bond.clone(),
+            channel.clone(),
             maker_auth,
-            PartyAuth::owner(client.sign(open_hash)),
+            PartyAuth::owner(client.sign(consent_digest(
+                support::NETWORK,
+                open_hash,
+                Side::B,
+                Authority::Owner,
+            ))),
         )
     };
-    let edge = Tx::edge_id_of(&funding, &bond);
+    let edge = Tx::edge_id_of(&funding, &channel);
 
     // The node's signature does not stand in for the owner's.
     assert_eq!(
@@ -332,7 +344,12 @@ fn a_passkey_owner_delegates_to_a_native_node_that_stakes_under_it() {
             &verifier,
             &open(PartyAuth::new(
                 Authority::Owner,
-                Auth::native(node.sign(open_hash))
+                Auth::native(node.sign(consent_digest(
+                    support::NETWORK,
+                    open_hash,
+                    Side::A,
+                    Authority::Signer
+                )))
             ))
         ),
         Err(ApplyError::InvalidOpen {
@@ -344,7 +361,12 @@ fn a_passkey_owner_delegates_to_a_native_node_that_stakes_under_it() {
         .apply(
             CONTEXT,
             &verifier,
-            &open(PartyAuth::signer(node.sign(open_hash))),
+            &open(PartyAuth::signer(node.sign(consent_digest(
+                support::NETWORK,
+                open_hash,
+                Side::A,
+                Authority::Signer,
+            )))),
         )
         .expect("the node stakes the coin delegated to it");
     assert_eq!(state.store().edge(edge).map(Edge::value), Some(10));

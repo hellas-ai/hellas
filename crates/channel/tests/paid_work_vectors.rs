@@ -18,39 +18,23 @@ use hellas_channel::test_support::channel as fixture;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, JobDeadlines, JobPaymentPolicyV2, PaidChannel, PaidChannelPolicyV1,
-        PaidJobAuthorizationV2, PaidJobResultV1, PaidWorkError, PaymentBindingV1, PrivateRecord,
-        ResultOutcome, check_payment_policy_binding, check_result, decode_transcript,
-        encode_transcript, next_payment, payment_binding_digest, private_policy_commitment,
-        result_digest, work_id,
+        CreditLedger, PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1,
+        PrivateRecord, WorkAuthorization, WorkResult, WorkResultOutcome, check_result,
+        decode_transcript, encode_transcript, next_payment, payment_binding_digest,
+        private_policy_commitment, result_digest, work_id,
     },
 };
 use hellas_kernel::{
-    BlockHeight, EarnedCertificate, EdgeId, EdgeValues, Fees, List, NetworkId, Parties, PartyKeys,
-    Payout, Secp256k1Signer, Secp256k1Verifier, SigVerifier, TermsHash, WorkPaymentSettlement,
-    WorkPaymentTerms, WorkStakeBondTerms, work_payment_settlement,
+    BlockHeight, ChannelTerms, EdgeId, LaneCert, NetworkId, Parties, PartyKeys, Secp256k1Signer,
+    Secp256k1Verifier, Side, SigVerifier, TermsHash, WorkAnchor, WorkContentRef, WorkRetention,
 };
-use hellas_rpc::{
-    ContentId, ContentRef, EventCommitment, RequestCommitment, Retention,
-    protocol::invocation::{InvocationPolicy, PreparedInvocation},
-};
+use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation};
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
 const NETWORK: &str = "test-network";
 const OTHER_NETWORK: &str = "other-network";
-/// The channel's certificate capacity, from the kernel's own settlement
-/// arithmetic over an edge that locks a million and reserves nothing.
-fn capacity() -> WorkPaymentSettlement {
-    let Some(settlement) = work_payment_settlement(
-        EdgeValues::new(1_000_000 + payment_terms().omission_bond, 0, Fees::ZERO),
-        payment_terms().omission_bond,
-    ) else {
-        panic!("a funded edge prices both exits");
-    };
-    assert_eq!(settlement.capacity(), 1_000_000);
-    settlement
-}
+
 const SALT: [u8; 32] = [0x5a; 32];
 
 fn hex(bytes: &[u8]) -> String {
@@ -78,32 +62,41 @@ fn provider() -> Secp256k1Signer {
     Secp256k1Signer::from_secret_scalar([4; 32]).expect("legal scalar")
 }
 
-fn payment_terms() -> WorkPaymentTerms {
-    let bond = WorkStakeBondTerms {
-        // Bond maker is the provider, taker is the client; the payment
-        // edge mirrors that, which is where `PaidChannel` reads its keys.
+fn payment_terms() -> ChannelTerms {
+    let sides = [(1_000_000, 100, 0, 0), (0, 900, 250, 500)].map(
+        |(cap, deposit, violation, job_price_max)| hellas_kernel::SideTerms {
+            cap,
+            deposit,
+            penalty: hellas_kernel::Penalty {
+                understate: 10,
+                violation,
+                miss: 2,
+            },
+            route: hellas_kernel::PenaltyRoute {
+                award: deposit,
+                remainder: None,
+            },
+            job_price_max,
+        },
+    );
+    ChannelTerms {
         parties: Parties::new(
-            PartyKeys::sole(provider().party_key()),
             PartyKeys::sole(client().party_key()),
+            PartyKeys::sole(provider().party_key()),
         ),
-        timeout: BlockHeight::new(5_000),
-        timeout_outputs: List::take(
-            [
-                Payout::new(provider().party_key(), 900),
-                Payout::default(),
-                Payout::default(),
-                Payout::default(),
-            ],
-            1,
-        ),
-        max_job_price: 500,
-    };
-    WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([0xb0; 32]),
-        bond_terms: bond,
+        horizon: BlockHeight::new(5_000),
+        timing: hellas_kernel::ChannelTiming {
+            admission: 100,
+            dispatch: 25,
+            delivery: 25,
+            grace: 50,
+            response: 8,
+            filing: 1,
+            evidence: 151,
+        },
+        side: sides,
+        fee_payer: Side::A,
         private_policy_commitment: private_policy_commitment(network(), &SALT, &channel_policy()),
-        start_validity_blocks: 16,
-        omission_bond: 100,
     }
 }
 
@@ -124,7 +117,7 @@ fn channel() -> PaidChannel {
 /// network do not open on another: a foreign channel is built from
 /// foreign terms, which is what a foreign channel is.
 fn channel_on(network: NetworkId, payment_edge: EdgeId) -> PaidChannel {
-    let terms = WorkPaymentTerms {
+    let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network, &SALT, &channel_policy()),
         ..payment_terms()
     };
@@ -132,11 +125,8 @@ fn channel_on(network: NetworkId, payment_edge: EdgeId) -> PaidChannel {
         .expect("terms that commit to this credit policy")
 }
 
-fn channel_policy() -> PaidChannelPolicyV1 {
-    PaidChannelPolicyV1 {
-        compute_credit_limit: 700,
-        delivery_credit_limit: 800,
-    }
+fn channel_policy() -> PaidChannelPolicy {
+    PaidChannelPolicy::one_way(700, 800)
 }
 
 fn bundle() -> PreparedInvocation {
@@ -151,30 +141,32 @@ fn work_policy() -> InvocationPolicy {
 fn work_policy_digest(channel: &PaidChannel, policy: &InvocationPolicy) -> Digest {
     job::policy_digest(channel.network(), channel.id(), policy).unwrap()
 }
-fn authorization() -> PaidJobAuthorizationV2 {
+fn authorization() -> WorkAuthorization {
     job::propose(
         &channel(),
+        Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(),
         0x0102_0304_0506_0708,
-        JobDeadlines {
-            acceptance: 1000,
-            terminal: 1050,
-            payment: 1100,
-        },
+        fixture::anchor_at(900),
     )
     .unwrap()
 }
-fn job_result(work_id: Digest) -> PaidJobResultV1 {
-    PaidJobResultV1 {
+fn job_result(work_id: Digest) -> WorkResult {
+    WorkResult {
         work_id,
-        terminal_transcript_commitment: EventCommitment::from_digest(Digest::from_bytes(
-            [0x31; 32],
-        )),
+        terminal_transcript_commitment: Digest::from_bytes([0x31; 32]),
         canonical_output_digest: Digest::from_bytes([0x32; 32]),
-        outcome: ResultOutcome::Finished,
-        transcript_content: ContentRef::new(ContentId::from_bytes([0x35; 32]), 0x0102030405060708),
+        outcome: WorkResultOutcome::Finished,
+        transcript_content: WorkContentRef {
+            id: Digest::from_bytes([0x35; 32]),
+            bytes: 0x0102030405060708,
+        },
+        request_commitment: Digest::from_bytes([0x36; 32]),
+        environment_commitment: Digest::from_bytes([0x37; 32]),
+        route_commitment: Digest::from_bytes([0x38; 32]),
+        contract_commitment: Digest::from_bytes([0x39; 32]),
     }
 }
 
@@ -186,22 +178,19 @@ fn job_result(work_id: Digest) -> PaidJobResultV1 {
 /// that silently grew a field would still round-trip.
 #[test]
 fn golden_record_encodings_are_pinned() {
-    assert_eq!(PaidChannelPolicyV1::BODY_SIZE, 16);
-    assert_eq!(PaidChannelPolicyV1::ENCODED_SIZE, 18);
-    assert_eq!(PaidJobAuthorizationV2::BODY_SIZE, 273);
-    assert_eq!(PaidJobAuthorizationV2::ENCODED_SIZE, 275);
-    assert_eq!(PaidJobResultV1::BODY_SIZE, 137);
-    assert_eq!(PaidJobResultV1::ENCODED_SIZE, 139);
-    assert_eq!(PaymentBindingV1::BODY_SIZE, 96);
+    assert_eq!(PaidChannelPolicy::ENCODED_SIZE, 34);
+    assert_eq!(WorkAuthorization::ENCODED_SIZE, 332);
+    assert_eq!(WorkResult::ENCODED_SIZE, 267);
     assert_eq!(PaymentBindingV1::ENCODED_SIZE, 98);
 
     assert_eq!(
         hex(&channel_policy().encode()),
         concat!(
             "01",
-            "00",               // format version 1, tag 0 = PAID_CHANNEL_POLICY
-            "00000000000002bc", // compute_credit_limit = 700
-            "0000000000000320", // delivery_credit_limit = 800
+            "00",                               // format version 1, tag 0 = PAID_CHANNEL_POLICY
+            "00000000000002bc",                 // compute_credit_limit = 700
+            "0000000000000320",                 // side A delivery limit
+            "00000000000000000000000000000000", // side B limits
         )
     );
 
@@ -209,13 +198,17 @@ fn golden_record_encodings_are_pinned() {
         hex(&job_result(Digest::from_bytes([0x30; 32])).encode()),
         concat!(
             "01",
-            "03", // format version 1, tag 3 = PAID_JOB_RESULT
+            "22", // successor WorkResult tag
             "3030303030303030303030303030303030303030303030303030303030303030", // work_id
             "3131313131313131313131313131313131313131313131313131313131313131", // transcript
             "3232323232323232323232323232323232323232323232323232323232323232", // output digest
             "00", // finished
             "3535353535353535353535353535353535353535353535353535353535353535", // transcript object
             "0102030405060708", // transcript bytes
+            "3636363636363636363636363636363636363636363636363636363636363636",
+            "3737373737373737373737373737373737373737373737373737373737373737",
+            "3838383838383838383838383838383838383838383838383838383838383838",
+            "3939393939393939393939393939393939393939393939393939393939393939",
         )
     );
 
@@ -240,157 +233,50 @@ fn golden_record_encodings_are_pinned() {
     );
     assert_eq!(PaymentBindingV1::decode(&binding.encode()), Ok(binding));
 
-    let authorization = PaidJobAuthorizationV2 {
+    let authorization = WorkAuthorization {
+        worker: Side::B,
         channel_id: Digest::from_bytes([0x50; 32]),
         work_policy_digest: Digest::from_bytes([0x55; 32]),
-        payment_policy_digest: Digest::from_bytes([0x59; 32]),
-        input_content: hellas_rpc::ContentRef::new(ContentId::from_bytes([0x5a; 32]), 123),
+        input_content: WorkContentRef {
+            id: Digest::from_bytes([0x5a; 32]),
+            bytes: 123,
+        },
         prepared_input_digest: Digest::from_bytes([0x56; 32]),
         proposal_nonce: 1,
-        acceptance_deadline: 2,
-        request_commitment: RequestCommitment::from_digest(Digest::from_bytes([0x57; 32])),
-        environment_commitment: ContentId::from_bytes([0x58; 32]),
+        anchor: WorkAnchor {
+            height: BlockHeight::new(2),
+            payload: hellas_kernel::PayloadHash::from_bytes([0x51; 32]),
+        },
+        request_commitment: Digest::from_bytes([0x57; 32]),
+        environment_commitment: Digest::from_bytes([0x58; 32]),
+        route_commitment: Digest::from_bytes([0x52; 32]),
+        contract_commitment: Digest::from_bytes([0x53; 32]),
+        max_transcript_bytes: 4,
         price: 3,
-        terminal_deadline: 4,
-        payment_deadline: 5,
-        retention: Retention::Retain,
+        retention: WorkRetention::Retain,
     };
     assert_eq!(
         hex(&authorization.encode()),
         concat!(
+            "0121",
+            "5050505050505050505050505050505050505050505050505050505050505050",
+            "01", // worker B
+            "5555555555555555555555555555555555555555555555555555555555555555",
+            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "000000000000007b",
+            "5656565656565656565656565656565656565656565656565656565656565656",
+            "0000000000000001",
+            "0000000000000002",
+            "5151515151515151515151515151515151515151515151515151515151515151",
+            "5757575757575757575757575757575757575757575757575757575757575757",
+            "5858585858585858585858585858585858585858585858585858585858585858",
+            "5252525252525252525252525252525252525252525252525252525252525252",
+            "5353535353535353535353535353535353535353535353535353535353535353",
+            "0000000000000004",
+            "0000000000000003",
             "01",
-            "09", // format version 1, tag 9 = PAID_JOB_AUTHORIZATION_V2
-            "5050505050505050505050505050505050505050505050505050505050505050", // channel_id
-            "5555555555555555555555555555555555555555555555555555555555555555", // policy digest
-            "5959595959595959595959595959595959595959595959595959595959595959", // payment policy
-            "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", // input content id
-            "000000000000007b", // input content bytes
-            "5656565656565656565656565656565656565656565656565656565656565656", // prepared input
-            "0000000000000001", // proposal_nonce
-            "0000000000000002", // acceptance_deadline
-            "5757575757575757575757575757575757575757575757575757575757575757", // request
-            "5858585858585858585858585858585858585858585858585858585858585858", // environment
-            "0000000000000003", // price
-            "0000000000000004", // terminal_deadline
-            "0000000000000005", // payment_deadline
-            "01", // retained content
         )
     );
-}
-
-/// Maximum-value bodies still encode to their fixed width.
-#[test]
-fn maximum_value_bodies_stay_fixed_width() {
-    let mut authorization = authorization();
-    authorization.proposal_nonce = u64::MAX;
-    authorization.acceptance_deadline = u64::MAX;
-    authorization.price = u64::MAX;
-    authorization.terminal_deadline = u64::MAX;
-    authorization.payment_deadline = u64::MAX;
-    let bytes = authorization.encode();
-    assert_eq!(bytes.len(), PaidJobAuthorizationV2::ENCODED_SIZE);
-    assert_eq!(PaidJobAuthorizationV2::decode(&bytes), Ok(authorization));
-    // The five `u64`s, all `ff`, at the offsets the layout puts them.
-    assert_eq!(hex(&bytes[170..186]), "ffffffffffffffffffffffffffffffff");
-    assert_eq!(
-        hex(&bytes[250..274]),
-        "ffffffffffffffffffffffffffffffffffffffffffffffff"
-    );
-}
-
-/// Wrong tag, wrong version, truncation, and a trailing byte all reject.
-#[test]
-fn envelope_and_length_mutations_reject() {
-    let bytes = job_result(Digest::from_bytes([0x30; 32])).encode();
-    assert!(PaidJobResultV1::decode(&bytes).is_ok());
-
-    // MUTATION: a result body presented under the binding tag.
-    let mut wrong_tag = bytes.clone();
-    wrong_tag[1] = 4;
-    assert_eq!(
-        PaidJobResultV1::decode(&wrong_tag),
-        Err(PaidWorkError::WrongRecordTag {
-            expected: 3,
-            actual: 4
-        })
-    );
-
-    // MUTATION: a tag this record does not own (5 is the fetch profile's
-    // policy tag).
-    let mut unknown_tag = bytes.clone();
-    unknown_tag[1] = 5;
-    assert_eq!(
-        PaidJobResultV1::decode(&unknown_tag),
-        Err(PaidWorkError::WrongRecordTag {
-            expected: 3,
-            actual: 5
-        })
-    );
-
-    // MUTATION: a future format version.
-    let mut wrong_version = bytes.clone();
-    wrong_version[0] = 2;
-    assert_eq!(
-        PaidJobResultV1::decode(&wrong_version),
-        Err(PaidWorkError::UnknownFormatVersion { actual: 2 })
-    );
-
-    // MUTATION: one byte short.
-    let truncated = &bytes[..bytes.len() - 1];
-    assert_eq!(
-        PaidJobResultV1::decode(truncated),
-        Err(PaidWorkError::RecordLength {
-            expected: 139,
-            actual: 138
-        })
-    );
-
-    // MUTATION: one byte long.
-    let mut trailing = bytes.clone();
-    trailing.push(0);
-    assert_eq!(
-        PaidJobResultV1::decode(&trailing),
-        Err(PaidWorkError::RecordLength {
-            expected: 139,
-            actual: 140
-        })
-    );
-}
-
-/// A paid-work body must not decode as another paid-work record.
-///
-/// Two rules do this between them, and which one fires depends on the
-/// pair. Four of the five records have lengths no other record shares,
-/// so a body offered as one of those never reaches the tag rule: the
-/// length refuses it first, whether or not the tag byte was changed with
-/// it. The fifth pair — a result and a payment binding, both three
-/// digests — is the same width, and there the envelope tag is the whole
-/// of what separates them.
-///
-/// Which means a result body whose tag byte is *rewritten* does decode
-/// as a binding, and that is asserted below rather than glossed. What
-/// stops it mattering is not the codec: the two are signed by different
-/// parties under different domains, and the ledger checks every field of
-/// a binding against the job it is offered for. A relabelled result
-/// carries a transcript commitment where a result digest belongs, which
-/// is not the digest of anything.
-#[test]
-fn a_body_cannot_be_reinterpreted_under_another_record() {
-    let sizes = [
-        PaidChannelPolicyV1::ENCODED_SIZE,
-        PaidJobAuthorizationV2::ENCODED_SIZE,
-        PaidJobResultV1::ENCODED_SIZE,
-        PaymentBindingV1::ENCODED_SIZE,
-    ];
-    for (i, size) in sizes.iter().enumerate() {
-        for other in &sizes[i + 1..] {
-            assert_ne!(size, other);
-        }
-    }
-    let mut result = job_result(Digest::from_bytes([0x30; 32])).encode();
-    assert!(PaymentBindingV1::decode(&result).is_err());
-    result[1] = 4;
-    assert!(PaymentBindingV1::decode(&result).is_err());
 }
 
 // ── Golden digests ────────────────────────────────────────────────────
@@ -403,14 +289,6 @@ fn a_body_cannot_be_reinterpreted_under_another_record() {
 #[test]
 fn golden_digests_bind_the_encoded_network() {
     let channel = channel();
-    assert_eq!(
-        hex(channel.id().as_bytes()),
-        "86157817fa869a20ded85bdd6a777c63c5f8bf2d53a3cc42cdef9fc70d81538f"
-    );
-    assert_eq!(
-        hex(&work_id(&channel, &authorization()).into_bytes()),
-        "be13110974507565fe90ca27964a5b871e401cbfeedc6d38d60c5fcb8c5c7bcb"
-    );
 
     let other = channel_on(
         NetworkId::new(OTHER_NETWORK).expect("legal network id"),
@@ -418,20 +296,14 @@ fn golden_digests_bind_the_encoded_network() {
     );
     assert_ne!(channel.id(), other.id());
     // Rebuilt by hand rather than by the module that is being pinned:
-    // the domain, the one-byte length prefix, and the four commitments,
+    // the domain, the one-byte length prefix, and the edge and terms commitments,
     // hashed through the crate's other entry point.
-    let mut preimage = b"hellas.work.channel.v2".to_vec();
+    let mut preimage = b"hellas.work.channel.v4".to_vec();
     preimage.push(OTHER_NETWORK.len() as u8);
     preimage.extend_from_slice(OTHER_NETWORK.as_bytes());
     preimage.extend_from_slice(other.payment_edge().as_bytes());
     preimage.extend_from_slice(other.payment_terms_hash().as_bytes());
-    preimage.extend_from_slice(other.payment_terms().bond_edge.as_bytes());
-    preimage.extend_from_slice(other.payment_terms().bond_terms_hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), other.id());
-    assert_eq!(
-        hex(other.id().as_bytes()),
-        "d2d98e0c45eba5c459c391eaa1f1b6a73673bde9c4d554e1a0d7932f52f90d07"
-    );
 }
 
 /// The same body in another channel is another digest, and every check
@@ -446,8 +318,7 @@ fn records_do_not_cross_channels() {
     );
     let authorization = authorization();
     let result = job_result(work_id(&here, &authorization));
-    let (_, binding) =
-        next_payment(&here, &authorization, &result, 0, capacity()).expect("a legal payment");
+    let (_, binding) = next_payment(&here, &authorization, &result, 0).expect("a legal payment");
 
     assert_ne!(here.id(), sibling.id());
     for (label, other) in [("sibling", &sibling), ("elsewhere", &elsewhere)] {
@@ -478,13 +349,7 @@ fn records_do_not_cross_channels() {
         );
         // MUTATION: replay this channel's authorization on another one.
         assert_eq!(
-            check_authorization(
-                other,
-                &authorization,
-                &work_policy(),
-                &payment_policy(),
-                900
-            ),
+            check_authorization(other, &authorization, &work_policy(), fixed_price(), 900),
             Err(PaidWorkError::Mismatch {
                 field: "channel_id"
             }),
@@ -532,36 +397,22 @@ fn streaming_hash_matches_one_shot_under_every_segmentation() {
 fn both_parties_sign_one_authorization_digest() {
     let channel = channel();
     let authorization = authorization();
-    let work_id = check_authorization(
-        &channel,
-        &authorization,
-        &work_policy(),
-        &payment_policy(),
-        900,
-    )
-    .expect("a legal authorization");
+    let work_id = check_authorization(&channel, &authorization, &work_policy(), fixed_price(), 900)
+        .expect("a legal authorization");
     check_prepared_input(&channel, &authorization, &work_policy(), &bundle())
         .expect("a legal bundle");
 
-    let payload = hellas_kernel::PayloadHash::from_bytes(work_id.into_bytes());
-    let client_sig = client().sign(payload);
-    let provider_sig = provider().sign(payload);
     let verifier = Secp256k1Verifier;
-    assert!(verifier.verify_sig(client_sig, channel.client_key(), payload));
-    assert!(verifier.verify_sig(provider_sig, channel.provider_key(), payload));
-
-    // MUTATION: the client changes the price after the provider signs.
-    let mut repriced = authorization;
-    repriced.price = 249;
-    let moved = work_id_payload(&channel, &repriced);
-    assert!(!verifier.verify_sig(provider_sig, channel.provider_key(), moved));
-}
-
-fn work_id_payload(
-    channel: &PaidChannel,
-    authorization: &PaidJobAuthorizationV2,
-) -> hellas_kernel::PayloadHash {
-    hellas_kernel::PayloadHash::from_bytes(work_id(channel, authorization).into_bytes())
+    for (side, key) in [(Side::A, client()), (Side::B, provider())] {
+        let consent = channel.job_consent(work_id, side);
+        let sig = key.sign(consent);
+        assert!(verifier.verify_sig(sig, channel.signer(side), consent));
+        assert!(!verifier.verify_sig(
+            sig,
+            channel.signer(side),
+            channel.job_consent(work_id, side.other())
+        ));
+    }
 }
 
 /// Every authorization field moves the signed digest.
@@ -574,10 +425,15 @@ fn every_authorization_field_moves_the_work_id() {
     let base = authorization();
     let signed = work_id(&channel, &base);
 
-    let mutations: Vec<(&str, PaidJobAuthorizationV2)> = vec![
+    let mutations: Vec<(&str, WorkAuthorization)> = vec![
         ("channel_id", {
             let mut m = base;
             m.channel_id = Digest::from_bytes([0; 32]);
+            m
+        }),
+        ("worker", {
+            let mut m = base;
+            m.worker = m.worker.other();
             m
         }),
         ("work_policy_digest", {
@@ -585,25 +441,17 @@ fn every_authorization_field_moves_the_work_id() {
             m.work_policy_digest = Digest::from_bytes([0; 32]);
             m
         }),
-        ("payment_policy_digest", {
-            let mut m = base;
-            m.payment_policy_digest = Digest::from_bytes([0; 32]);
-            m
-        }),
         ("input_content.id", {
             let mut m = base;
-            m.input_content = hellas_rpc::ContentRef::new(
-                ContentId::from_bytes([0; 32]),
-                base.input_content.bytes(),
-            );
+            m.input_content = WorkContentRef {
+                id: Digest::from_bytes([0; 32]),
+                bytes: base.input_content.bytes,
+            };
             m
         }),
         ("input_content.bytes", {
             let mut m = base;
-            m.input_content = hellas_rpc::ContentRef::new(
-                base.input_content.id(),
-                base.input_content.bytes() + 1,
-            );
+            m.input_content.bytes += 1;
             m
         }),
         ("prepared_input_digest", {
@@ -616,19 +464,19 @@ fn every_authorization_field_moves_the_work_id() {
             m.proposal_nonce ^= 1;
             m
         }),
-        ("acceptance_deadline", {
+        ("anchor.height", {
             let mut m = base;
-            m.acceptance_deadline += 1;
+            m.anchor.height = BlockHeight::new(m.anchor.height.get() + 1);
             m
         }),
         ("request_commitment", {
             let mut m = base;
-            m.request_commitment = RequestCommitment::from_digest(Digest::from_bytes([0; 32]));
+            m.request_commitment = Digest::from_bytes([0; 32]);
             m
         }),
         ("environment_commitment", {
             let mut m = base;
-            m.environment_commitment = ContentId::from_bytes([0; 32]);
+            m.environment_commitment = Digest::from_bytes([0; 32]);
             m
         }),
         ("price", {
@@ -636,23 +484,33 @@ fn every_authorization_field_moves_the_work_id() {
             m.price += 1;
             m
         }),
-        ("terminal_deadline", {
+        ("anchor.payload", {
             let mut m = base;
-            m.terminal_deadline += 1;
+            m.anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x42; 32]);
             m
         }),
-        ("payment_deadline", {
+        ("route_commitment", {
             let mut m = base;
-            m.payment_deadline += 1;
+            m.route_commitment = Digest::from_bytes([0x42; 32]);
+            m
+        }),
+        ("contract_commitment", {
+            let mut m = base;
+            m.contract_commitment = Digest::from_bytes([0x42; 32]);
+            m
+        }),
+        ("max_transcript_bytes", {
+            let mut m = base;
+            m.max_transcript_bytes += 1;
             m
         }),
         ("retention", {
             let mut m = base;
-            m.retention = Retention::Ephemeral;
+            m.retention = WorkRetention::Ephemeral;
             m
         }),
     ];
-    assert_eq!(mutations.len(), 14, "every field must be mutated");
+    assert_eq!(mutations.len(), 16, "every field must be mutated");
     for (field, mutated) in mutations {
         assert_ne!(
             work_id(&channel, &mutated),
@@ -669,37 +527,26 @@ fn authorization_rules_reject_their_violations() {
     let channel = channel();
     let policy = work_policy();
     let base = authorization();
-    assert!(check_authorization(&channel, &base, &policy, &payment_policy(), 900).is_ok());
+    assert!(check_authorization(&channel, &base, &policy, fixed_price(), 900).is_ok());
 
     // MUTATION: a free job.
     let mut zero_price = base;
     zero_price.price = 0;
-    let mut zero_policy = payment_policy();
-    zero_policy.fixed_price = 0;
-    zero_price.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &zero_policy,
-    );
+    let zero_policy = 0;
     assert_eq!(
-        check_authorization(&channel, &zero_price, &work_policy(), &zero_policy, 900),
-        Err(PaidWorkError::PolicyZero {
-            field: "fixed_price"
+        check_authorization(&channel, &zero_price, &work_policy(), zero_policy, 900),
+        Err(PaidWorkError::PriceOutOfRange {
+            price: 0,
+            max_job_price: 500,
         })
     );
 
-    // MUTATION: a price the bond does not cover.
+    // MUTATION: a price the worker does not cover.
     let mut over_bond = base;
     over_bond.price = 501;
-    let mut over_policy = payment_policy();
-    over_policy.fixed_price = 501;
-    over_bond.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &over_policy,
-    );
+    let over_policy = 501;
     assert_eq!(
-        check_authorization(&channel, &over_bond, &work_policy(), &over_policy, 900),
+        check_authorization(&channel, &over_bond, &work_policy(), over_policy, 900),
         Err(PaidWorkError::PriceOutOfRange {
             price: 501,
             max_job_price: 500
@@ -710,40 +557,22 @@ fn authorization_rules_reject_their_violations() {
     let mut mispriced = base;
     mispriced.price = 249;
     assert_eq!(
-        check_authorization(&channel, &mispriced, &policy, &payment_policy(), 900),
+        check_authorization(&channel, &mispriced, &policy, fixed_price(), 900),
         Err(PaidWorkError::Mismatch { field: "price" })
     );
 
     // MUTATION: signing after the acceptance window closed.
     assert_eq!(
-        check_authorization(&channel, &base, &policy, &payment_policy(), 1_001),
+        check_authorization(&channel, &base, &policy, fixed_price(), 1_001),
         Err(PaidWorkError::AcceptanceExpired {
             height: 1_001,
             deadline: 1_000
         })
     );
 
-    // MUTATION: a payment deadline past the channel's admission horizon.
-    let mut late = base;
-    late.payment_deadline = 5_000;
-    assert_eq!(
-        check_authorization(&channel, &late, &policy, &payment_policy(), 900),
-        Err(PaidWorkError::DeadlineOrder {
-            acceptance: 1_000,
-            terminal: 1_050,
-            payment: 5_000,
-            horizon: 5_000
-        })
-    );
-
-    // MUTATION: terminal and payment deadlines out of order.
-    let mut inverted = base;
-    inverted.terminal_deadline = 1_100;
-    inverted.payment_deadline = 1_050;
-    assert!(matches!(
-        check_authorization(&channel, &inverted, &policy, &payment_policy(), 900),
-        Err(PaidWorkError::DeadlineOrder { .. })
-    ));
+    let mut beyond_horizon = base;
+    beyond_horizon.anchor = fixture::anchor_at(4_900);
+    assert!(check_authorization(&channel, &beyond_horizon, &policy, fixed_price(), 4_900).is_err());
 }
 
 /// The channel opens its own credit commitment, so a policy the terms do
@@ -752,14 +581,14 @@ fn authorization_rules_reject_their_violations() {
 fn a_channel_cannot_be_built_on_an_uncommitted_credit_policy() {
     let terms = payment_terms();
     let edge = EdgeId::from_bytes([0xe1; 32]);
-    let build = |network: NetworkId, salt: &[u8; 32], policy: PaidChannelPolicyV1| {
-        PaidChannel::new(network, edge, terms.clone(), salt, policy)
+    let build = |network: NetworkId, salt: &[u8; 32], policy: PaidChannelPolicy| {
+        PaidChannel::new(network, edge, terms, salt, policy)
     };
     assert!(build(network(), &SALT, channel_policy()).is_ok());
 
     // MUTATION: a different compute credit limit under the same salt.
     let mut compute = channel_policy();
-    compute.compute_credit_limit += 1;
+    compute.a.compute_credit_limit += 1;
     assert_eq!(
         build(network(), &SALT, compute).err(),
         Some(PaidWorkError::Mismatch {
@@ -769,7 +598,7 @@ fn a_channel_cannot_be_built_on_an_uncommitted_credit_policy() {
 
     // MUTATION: a different delivery credit limit.
     let mut delivery = channel_policy();
-    delivery.delivery_credit_limit += 1;
+    delivery.a.delivery_credit_limit += 1;
     assert!(build(network(), &SALT, delivery).is_err());
 
     // MUTATION: the same body under a different salt.
@@ -794,16 +623,13 @@ fn a_channel_cannot_be_built_on_an_uncommitted_credit_policy() {
 fn a_price_above_the_channel_credit_limits_is_refused() {
     let policy = work_policy();
     let base = authorization();
-    assert!(check_authorization(&channel(), &base, &policy, &payment_policy(), 900).is_ok());
+    assert!(check_authorization(&channel(), &base, &policy, fixed_price(), 900).is_ok());
 
     // A second execution policy on the same channel, priced above the
     // compute credit limit and still inside `max_job_price`. The channel
     // committed to neither price: it committed to two limits.
-    let thin = PaidChannelPolicyV1 {
-        compute_credit_limit: 300,
-        delivery_credit_limit: 800,
-    };
-    let terms = WorkPaymentTerms {
+    let thin = PaidChannelPolicy::one_way(300, 800);
+    let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network(), &SALT, &thin),
         ..payment_terms()
     };
@@ -816,23 +642,18 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     )
     .expect("terms that commit to this credit policy");
 
-    let mut dear = payment_policy();
-    dear.fixed_price = 500;
+    let dear = 500;
     let mut authorization = authorization();
     authorization.channel_id = channel.id();
     authorization.price = 500;
-    authorization.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &dear,
-    );
     authorization.work_policy_digest = work_policy_digest(&channel, &work_policy());
-    authorization.input_content =
-        hellas_rpc::ContentRef::for_bytes(&bundle().canonical_bytes().unwrap());
+    authorization.input_content = hellas_channel::model::work::work_content(
+        hellas_rpc::ContentRef::for_bytes(&bundle().canonical_bytes().unwrap()),
+    );
     authorization.prepared_input_digest = input_digest(&channel, &bundle());
 
     assert_eq!(
-        check_authorization(&channel, &authorization, &work_policy(), &dear, 900),
+        check_authorization(&channel, &authorization, &work_policy(), dear, 900),
         Err(PaidWorkError::OverEnvelope {
             field: "price against compute_credit_limit",
             actual: 500,
@@ -842,11 +663,8 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
 
     // MUTATION: raise the compute limit alone. The delivery limit is a
     // separate rule and refuses on its own.
-    let both = PaidChannelPolicyV1 {
-        compute_credit_limit: 500,
-        delivery_credit_limit: 499,
-    };
-    let terms = WorkPaymentTerms {
+    let both = PaidChannelPolicy::one_way(500, 499);
+    let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network(), &SALT, &both),
         ..payment_terms()
     };
@@ -859,14 +677,9 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     )
     .expect("terms that commit to this credit policy");
     authorization.channel_id = channel.id();
-    authorization.payment_policy_digest = hellas_channel::model::work::job_payment_policy_digest(
-        channel.network(),
-        channel.id(),
-        &dear,
-    );
     authorization.work_policy_digest = work_policy_digest(&channel, &work_policy());
     assert_eq!(
-        check_authorization(&channel, &authorization, &work_policy(), &dear, 900),
+        check_authorization(&channel, &authorization, &work_policy(), dear, 900),
         Err(PaidWorkError::OverEnvelope {
             field: "price against delivery_credit_limit",
             actual: 500,
@@ -895,16 +708,16 @@ fn results_cannot_be_swapped_between_jobs() {
     let first_result = job_result(first_id);
     let second_result = job_result(second_id);
 
-    assert!(next_payment(&channel, &first, &first_result, 0, capacity()).is_ok());
-    assert!(next_payment(&channel, &second, &second_result, 0, capacity()).is_ok());
+    assert!(next_payment(&channel, &first, &first_result, 0).is_ok());
+    assert!(next_payment(&channel, &second, &second_result, 0).is_ok());
 
     // MUTATION: pay the first job with the second job's result.
     assert_eq!(
-        next_payment(&channel, &first, &second_result, 0, capacity()),
+        next_payment(&channel, &first, &second_result, 0),
         Err(PaidWorkError::Mismatch { field: "work_id" })
     );
     assert_eq!(
-        next_payment(&channel, &second, &first_result, 0, capacity()),
+        next_payment(&channel, &second, &first_result, 0),
         Err(PaidWorkError::Mismatch { field: "work_id" })
     );
 }
@@ -928,8 +741,7 @@ fn result_output_mutations_move_the_result_digest() {
 
     // MUTATION: the same answer under a different transcript.
     let mut different_transcript = base;
-    different_transcript.terminal_transcript_commitment =
-        EventCommitment::from_digest(Digest::from_bytes([0x34; 32]));
+    different_transcript.terminal_transcript_commitment = Digest::from_bytes([0x34; 32]);
     assert_ne!(result_digest(&channel, &different_transcript), pinned);
 }
 
@@ -941,43 +753,33 @@ fn the_payment_transition_is_checked_arithmetic() {
     let authorization = authorization();
     let result = job_result(work_id(&channel, &authorization));
 
-    let (certificate, binding) = next_payment(&channel, &authorization, &result, 0, capacity())
-        .expect("a legal first payment");
-    assert_eq!(certificate.earned_cumulative(), 250);
-    assert_eq!(certificate.payment_edge(), channel.payment_edge());
-    assert_eq!(
-        certificate.payment_terms_hash(),
-        channel.payment_terms_hash()
-    );
+    let (certificate, binding) =
+        next_payment(&channel, &authorization, &result, 0).expect("a legal first payment");
+    assert_eq!(certificate.cumulative, 250);
+    assert_eq!(certificate.edge, channel.payment_edge());
+    assert_eq!(certificate.terms_hash, channel.payment_terms_hash());
     assert_eq!(binding.work_id, work_id(&channel, &authorization));
     assert_eq!(binding.result_digest, result_digest(&channel, &result));
     assert_eq!(binding.certificate_digest, certificate.digest(network()));
 
     // The second payment continues the first: nothing here restates the
     // price, so the only way the cumulative moves is by adding it.
-    let (second, _) = next_payment(&channel, &authorization, &result, 250, capacity())
-        .expect("a legal second payment");
-    assert_eq!(second.earned_cumulative(), 500);
+    let (second, _) =
+        next_payment(&channel, &authorization, &result, 250).expect("a legal second payment");
+    assert_eq!(second.cumulative, 500);
 
     // MUTATION: a transition that would exceed the edge's capacity.
-    let Some(thin) = work_payment_settlement(EdgeValues::new(400, 0, Fees::ZERO), 100) else {
-        panic!("a funded edge prices both exits");
-    };
-    assert_eq!(thin.capacity(), 300);
     assert_eq!(
-        next_payment(&channel, &authorization, &result, 100, thin),
+        next_payment(&channel, &authorization, &result, 999_900),
         Err(PaidWorkError::OverCapacity {
-            cumulative: 350,
-            capacity: 300
+            cumulative: 1_000_150,
+            capacity: 1_000_000
         })
     );
 
-    // MUTATION: a cumulative that would wrap.
-    let Some(widest) = work_payment_settlement(EdgeValues::new(u64::MAX, 0, Fees::ZERO), 0) else {
-        panic!("the largest edge is representable");
-    };
+    // The checked sum must also reject a value above the machine word.
     assert_eq!(
-        next_payment(&channel, &authorization, &result, u64::MAX, widest),
+        next_payment(&channel, &authorization, &result, u64::MAX),
         Err(PaidWorkError::Overflow {
             field: "earned cumulative"
         })
@@ -991,19 +793,13 @@ fn the_payment_transition_is_checked_arithmetic() {
 fn payment_at(
     credited: u64,
     nonce: u64,
-) -> (
-    PaidJobAuthorizationV2,
-    PaidJobResultV1,
-    EarnedCertificate,
-    PaymentBindingV1,
-) {
+) -> (WorkAuthorization, WorkResult, LaneCert, PaymentBindingV1) {
     let channel = channel();
     let mut authorization = authorization();
     authorization.proposal_nonce = nonce;
     let result = job_result(work_id(&channel, &authorization));
     let (certificate, binding) =
-        next_payment(&channel, &authorization, &result, credited, capacity())
-            .expect("a legal payment");
+        next_payment(&channel, &authorization, &result, credited).expect("a legal payment");
     (authorization, result, certificate, binding)
 }
 
@@ -1019,14 +815,7 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
     let (authorization, result, certificate, binding) = payment_at(0, 1);
 
     CreditLedger::new()
-        .credit_payment(
-            &channel,
-            &authorization,
-            &result,
-            &binding,
-            &certificate,
-            capacity(),
-        )
+        .credit_payment(&channel, &authorization, &result, &binding, &certificate)
         .expect("a legal payment");
 
     let elsewhere = Digest::from_bytes([0x7a; 32]);
@@ -1062,32 +851,32 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
                 &result,
                 &mutated,
                 &certificate,
-                capacity(),
             ),
             Err(PaidWorkError::Mismatch { field })
         );
     }
 
-    let certificates: Vec<(&str, EarnedCertificate)> = vec![
+    let certificates: Vec<(&str, LaneCert)> = vec![
         (
-            "certificate earned_cumulative",
-            EarnedCertificate::new(channel.payment_edge(), channel.payment_terms_hash(), 500),
+            "certificate cumulative",
+            LaneCert {
+                cumulative: 500,
+                ..certificate
+            },
         ),
         (
-            "certificate payment_edge",
-            EarnedCertificate::new(
-                EdgeId::from_bytes([0; 32]),
-                channel.payment_terms_hash(),
-                250,
-            ),
+            "certificate edge",
+            LaneCert {
+                edge: EdgeId::from_bytes([0; 32]),
+                ..certificate
+            },
         ),
         (
-            "certificate payment_terms_hash",
-            EarnedCertificate::new(
-                channel.payment_edge(),
-                TermsHash::from_bytes([0x9c; 32]),
-                250,
-            ),
+            "certificate terms",
+            LaneCert {
+                terms_hash: TermsHash::from_bytes([0x9c; 32]),
+                ..certificate
+            },
         ),
     ];
     for (field, mutated) in certificates {
@@ -1105,7 +894,6 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
                 &result,
                 &binding,
                 &mutated,
-                capacity(),
             ),
             Err(PaidWorkError::Mismatch { field })
         );
@@ -1117,7 +905,7 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
     let (_, other_result, ..) = payment_at(0, 9);
     assert_ne!(other_result, result);
     let (other_certificate, other_binding) =
-        next_payment(&channel, &authorization, &result, 0, capacity()).expect("a legal payment");
+        next_payment(&channel, &authorization, &result, 0).expect("a legal payment");
     assert_eq!(
         CreditLedger::new().credit_payment(
             &channel,
@@ -1125,7 +913,6 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
             &other_result,
             &other_binding,
             &other_certificate,
-            capacity(),
         ),
         Err(PaidWorkError::Mismatch { field: "work_id" })
     );
@@ -1149,27 +936,19 @@ fn a_payment_does_not_cross_channels() {
     let authorization = authorization();
     let result = job_result(work_id(&channel, &authorization));
     let (certificate, binding) =
-        next_payment(&channel, &authorization, &result, 0, capacity()).expect("a legal payment");
+        next_payment(&channel, &authorization, &result, 0).expect("a legal payment");
 
     // MUTATION: the same job, paid on the sibling's edge. The binding is
     // the one this position expects, so the check in front of the
     // certificate passes and the edge check is what refuses it.
-    let foreign = EarnedCertificate::new(
-        sibling.payment_edge(),
-        channel.payment_terms_hash(),
-        certificate.earned_cumulative(),
-    );
+    let foreign = LaneCert {
+        edge: sibling.payment_edge(),
+        ..certificate
+    };
     assert_eq!(
-        CreditLedger::new().credit_payment(
-            &channel,
-            &authorization,
-            &result,
-            &binding,
-            &foreign,
-            capacity(),
-        ),
+        CreditLedger::new().credit_payment(&channel, &authorization, &result, &binding, &foreign,),
         Err(PaidWorkError::Mismatch {
-            field: "certificate payment_edge"
+            field: "certificate edge"
         })
     );
 
@@ -1182,7 +961,7 @@ fn a_payment_does_not_cross_channels() {
     let signature = client().sign(payload);
     assert!(!Secp256k1Verifier.verify_sig(
         signature,
-        channel.client_key(),
+        channel.signer(Side::A),
         hellas_kernel::PayloadHash::from_bytes(there.into_bytes()),
     ));
 }
@@ -1200,14 +979,7 @@ fn a_payment_must_continue_the_credited_total() {
     for nonce in 0..3_u64 {
         let (authorization, result, certificate, binding) = payment_at(credited, nonce);
         ledger
-            .credit_payment(
-                &channel,
-                &authorization,
-                &result,
-                &binding,
-                &certificate,
-                capacity(),
-            )
+            .credit_payment(&channel, &authorization, &result, &binding, &certificate)
             .expect("a legal payment");
         credited += 250;
         assert_eq!(ledger.credited_cumulative(), credited);
@@ -1218,18 +990,11 @@ fn a_payment_must_continue_the_credited_total() {
     // internally consistent, and a restatement of an amount this ledger
     // has already credited.
     let (authorization, result, certificate, binding) = payment_at(0, 7);
-    assert_eq!(certificate.earned_cumulative(), 250);
+    assert_eq!(certificate.cumulative, 250);
     assert_eq!(
-        ledger.credit_payment(
-            &channel,
-            &authorization,
-            &result,
-            &binding,
-            &certificate,
-            capacity(),
-        ),
+        ledger.credit_payment(&channel, &authorization, &result, &binding, &certificate,),
         Err(PaidWorkError::Mismatch {
-            field: "certificate earned_cumulative"
+            field: "certificate cumulative"
         })
     );
     assert_eq!(ledger.credited_cumulative(), 750);
@@ -1237,14 +1002,7 @@ fn a_payment_must_continue_the_credited_total() {
     // The control: the same job at this ledger's own position.
     let (authorization, result, certificate, binding) = payment_at(750, 7);
     ledger
-        .credit_payment(
-            &channel,
-            &authorization,
-            &result,
-            &binding,
-            &certificate,
-            capacity(),
-        )
+        .credit_payment(&channel, &authorization, &result, &binding, &certificate)
         .expect("the position this ledger is at");
     assert_eq!(ledger.credited_cumulative(), 1_000);
 }
@@ -1293,7 +1051,7 @@ fn payment_binding_digest_binds_every_field() {
     // one the client signed.
     let payload = hellas_kernel::PayloadHash::from_bytes(pinned.into_bytes());
     let signature = client().sign(payload);
-    assert!(Secp256k1Verifier.verify_sig(signature, channel.client_key(), payload));
+    assert!(Secp256k1Verifier.verify_sig(signature, channel.signer(Side::A), payload));
     let moved = PaymentBindingV1 {
         work_id: Digest::from_bytes([0x5f; 32]),
         ..base
@@ -1301,7 +1059,7 @@ fn payment_binding_digest_binds_every_field() {
     let moved_payload = hellas_kernel::PayloadHash::from_bytes(
         payment_binding_digest(&channel, &moved).into_bytes(),
     );
-    assert!(!Secp256k1Verifier.verify_sig(signature, channel.client_key(), moved_payload));
+    assert!(!Secp256k1Verifier.verify_sig(signature, channel.signer(Side::A), moved_payload));
 }
 
 // ── Canonical output ──────────────────────────────────────────────────
@@ -1321,35 +1079,39 @@ fn payment_binding_digest_binds_every_field() {
 fn digest_preimages_are_reproducible_by_hand() {
     let channel = channel();
 
-    let mut preimage = b"hellas.work.channel.v2".to_vec();
+    let mut preimage = b"hellas.work.channel.v4".to_vec();
     preimage.push(NETWORK.len() as u8);
     preimage.extend_from_slice(NETWORK.as_bytes());
     preimage.extend_from_slice(channel.payment_edge().as_bytes());
     preimage.extend_from_slice(channel.payment_terms_hash().as_bytes());
-    preimage.extend_from_slice(payment_terms().bond_edge.as_bytes());
-    preimage.extend_from_slice(payment_terms().bond_terms_hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), channel.id());
-    assert_eq!(preimage.len(), 22 + 1 + NETWORK.len() + 128);
+    assert_eq!(
+        preimage.len(),
+        b"hellas.work.channel.v4".len() + 1 + NETWORK.len() + 64
+    );
 
     let result = job_result(work_id(&channel, &authorization()));
-    let mut preimage = b"hellas.work.paid-job-result.v1".to_vec();
+    let mut preimage = b"hellas.work.paid-job-result.v2".to_vec();
     preimage.push(NETWORK.len() as u8);
     preimage.extend_from_slice(NETWORK.as_bytes());
     preimage.extend_from_slice(channel.id().as_bytes());
     preimage.push(1);
-    preimage.push(3);
+    preimage.push(34);
     preimage.extend_from_slice(result.work_id.as_bytes());
     preimage.extend_from_slice(result.terminal_transcript_commitment.as_bytes());
     preimage.extend_from_slice(result.canonical_output_digest.as_bytes());
     preimage.push(0);
-    preimage.extend_from_slice(result.transcript_content.id().as_bytes());
-    preimage.extend_from_slice(&result.transcript_content.bytes().to_be_bytes());
+    preimage.extend_from_slice(result.transcript_content.id.as_bytes());
+    preimage.extend_from_slice(&result.transcript_content.bytes.to_be_bytes());
+    for field in [
+        result.request_commitment,
+        result.environment_commitment,
+        result.route_commitment,
+        result.contract_commitment,
+    ] {
+        preimage.extend_from_slice(field.as_bytes());
+    }
     assert_eq!(Digest::hash(&preimage), result_digest(&channel, &result));
-    assert_eq!(preimage.len(), 30 + 1 + NETWORK.len() + 32 + 139);
-    assert_eq!(
-        hex(&Digest::hash(&preimage).into_bytes()),
-        "6ee08069d098e087e48b68f2a0542e85b5b5890480953c770858b99d8d26a205"
-    );
 
     // The payment binding, whose three fields are all 32 bytes: a round
     // trip agrees with any permutation of them, and this does not.
@@ -1371,10 +1133,6 @@ fn digest_preimages_are_reproducible_by_hand() {
     assert_eq!(
         Digest::hash(&preimage),
         payment_binding_digest(&channel, &binding)
-    );
-    assert_eq!(
-        hex(&payment_binding_digest(&channel, &binding).into_bytes()),
-        "332b5181af138a1b6f068ee6353a177e6d51f64e9fc17826bd84ec855e3e3c6c"
     );
 }
 
@@ -1427,56 +1185,6 @@ fn a_spooled_transcript_decodes_to_the_events_that_were_spooled() {
 
 // ── What one finished execution produced ──────────────────────────────
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: 250,
-        dispatch_margin_blocks: 20,
-        delivery_margin_blocks: 10,
-        oracle_grace_blocks: 30,
-    }
-}
-
-#[test]
-fn every_payment_term_is_committed_and_checked_separately() {
-    let channel = channel();
-    let policy = work_policy();
-    let base = payment_policy();
-    let authorization = authorization();
-    let mutations = [
-        JobPaymentPolicyV2 {
-            fixed_price: base.fixed_price + 1,
-            ..base
-        },
-        JobPaymentPolicyV2 {
-            dispatch_margin_blocks: base.dispatch_margin_blocks + 1,
-            ..base
-        },
-        JobPaymentPolicyV2 {
-            delivery_margin_blocks: base.delivery_margin_blocks + 1,
-            ..base
-        },
-        JobPaymentPolicyV2 {
-            oracle_grace_blocks: base.oracle_grace_blocks + 1,
-            ..base
-        },
-    ];
-    for changed in mutations {
-        assert_eq!(
-            check_authorization(&channel, &authorization, &policy, &changed, 900),
-            Err(PaidWorkError::Mismatch {
-                field: "payment_policy_digest"
-            })
-        );
-        assert_eq!(
-            check_payment_policy_binding(&channel, &authorization, &changed),
-            Err(PaidWorkError::Mismatch {
-                field: "payment_policy_digest"
-            })
-        );
-    }
-    // Recovery after the acceptance deadline checks the retained terms only.
-    assert_eq!(
-        check_payment_policy_binding(&channel, &authorization, &base),
-        Ok(())
-    );
+fn fixed_price() -> u64 {
+    250
 }

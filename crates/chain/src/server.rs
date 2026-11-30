@@ -392,10 +392,10 @@ where
         let client = self.client.clone();
         async move {
             let tx = transaction_from_proto(request)?;
-            if payment_close_response(&tx).is_some() {
+            if tx.response().is_some() {
                 return Err(WireStatus::new(
                     WireCode::InvalidArgument,
-                    "PaymentCloseResponse must use SubmitWorkResponse",
+                    "channel answers must use SubmitWorkResponse",
                 ));
             }
             if crate::light_client::canonical_submission_size(&tx) > MAX_CANONICAL_TRANSACTION_BYTES
@@ -437,13 +437,19 @@ where
     ) -> impl Future<Output = Result<SubmitTxResponse, WireStatus>> + Send {
         let client = self.client.clone();
         async move {
-            let response = hellas_kernel::PaymentCloseResponse::decode_exact(&request.response)
-                .map_err(|_| {
-                    WireStatus::new(
-                        WireCode::InvalidArgument,
-                        "response must be one canonical PaymentCloseResponse",
-                    )
-                })?;
+            let response = KernelMove::decode_exact(&request.response).map_err(|_| {
+                WireStatus::new(
+                    WireCode::InvalidArgument,
+                    "response must be one canonical channel move",
+                )
+            })?;
+            let tx = Transaction::Kernel(KernelTx::move_action(response));
+            if tx.response().is_none() {
+                return Err(WireStatus::new(
+                    WireCode::InvalidArgument,
+                    "SubmitWorkResponse requires Respond or Concede",
+                ));
+            }
             let height = client
                 .get_latest_block()
                 .await
@@ -460,9 +466,6 @@ where
                     outcome: ProtoSubmitTxOutcome::Full as i32,
                 });
             }
-            let tx = Transaction::Kernel(KernelTx::move_action(KernelMove::RespondPaymentClose(
-                response,
-            )));
             let outcome = client.submit_tx(tx).await.map_err(WireStatus::from)?;
             Ok(SubmitTxResponse {
                 outcome: submit_tx_outcome_to_proto(outcome) as i32,
@@ -571,16 +574,6 @@ fn submit_tx_outcome_to_proto(outcome: SubmitTxOutcome) -> ProtoSubmitTxOutcome 
         SubmitTxOutcome::Full => ProtoSubmitTxOutcome::Full,
         SubmitTxOutcome::ValidationRejected => ProtoSubmitTxOutcome::ValidationRejected,
     }
-}
-
-fn payment_close_response(tx: &Transaction) -> Option<&hellas_kernel::PaymentCloseResponse> {
-    let Transaction::Kernel(KernelTx::Move {
-        action: KernelMove::RespondPaymentClose(response),
-    }) = tx
-    else {
-        return None;
-    };
-    Some(response)
 }
 
 fn transaction_from_proto(request: pb::SubmitTxRequest) -> Result<Transaction, WireStatus> {

@@ -16,7 +16,9 @@ impl ChannelRecord {
             Self::ProposalExchange { .. }
             | Self::JobAccepted { .. }
             | Self::JobResult { .. }
+            | Self::ResultWitnessed { .. }
             | Self::JobTerminated { .. }
+            | Self::AgreedConsent { .. }
             | Self::ClosePrepared { .. }
             | Self::CloseResponded { .. } => Some(0),
             _ => None,
@@ -61,13 +63,11 @@ impl ChannelRecord {
             Self::Anchored {
                 height,
                 payload,
-                certified_at_ms,
                 pending,
             } => {
                 out.push(tag::ANCHORED);
                 put_u64(&mut out, *height);
                 out.extend_from_slice(payload);
-                put_u64(&mut out, *certified_at_ms);
                 put_option(&mut out, pending.as_ref(), put_pending);
             }
             Self::JobProposed {
@@ -124,6 +124,10 @@ impl ChannelRecord {
                 out.push(tag::PLAINTEXT);
                 out.extend_from_slice(work_id.as_bytes());
             }
+            Self::ResultWitnessed { signed } => {
+                out.push(tag::RESULT_WITNESSED);
+                out.extend_from_slice(&encode_kernel(signed));
+            }
             Self::ResultVerified { work_id } => {
                 out.push(tag::VERIFIED);
                 out.extend_from_slice(work_id.as_bytes());
@@ -141,25 +145,17 @@ impl ChannelRecord {
                 // length.
                 out.extend_from_slice(&encode_kernel(start.as_ref()));
             }
-            Self::CloseOpened {
-                start_id,
-                opener,
-                response_deadline_ms,
-                claimed,
-            } => {
-                out.push(tag::CLOSE_OPENED);
-                out.extend_from_slice(&start_id.to_bytes());
-                out.push(party_code(*opener));
-                put_u64(&mut out, *response_deadline_ms);
-                put_u64(&mut out, *claimed);
+            Self::AgreedConsent { consent } => {
+                out.push(tag::AGREED_CONSENT);
+                out.extend(consent.encode());
             }
-            Self::CloseResponded {
-                start_id,
-                response_digest,
-            } => {
+            Self::CloseIntent { validity } => {
+                out.push(tag::CLOSE_INTENT);
+                out.extend_from_slice(&encode_kernel(validity));
+            }
+            Self::CloseResponded { answer } => {
                 out.push(tag::CLOSE_RESPONDED);
-                out.extend_from_slice(&start_id.to_bytes());
-                out.extend_from_slice(response_digest.as_bytes());
+                out.extend_from_slice(&encode_kernel(answer.as_ref()));
             }
             Self::CloseSettled { height, payload } => {
                 out.push(tag::CLOSE_SETTLED);
@@ -187,7 +183,6 @@ impl ChannelRecord {
             tag::ANCHORED => Self::Anchored {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
-                certified_at_ms: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 pending: take_option(&mut cursor, ChannelStateError::Malformed, take_pending)?,
             },
             tag::PROPOSED => Self::JobProposed {
@@ -226,6 +221,9 @@ impl ChannelRecord {
             tag::PLAINTEXT => Self::PlaintextReleased {
                 work_id: digest(&mut cursor)?,
             },
+            tag::RESULT_WITNESSED => Self::ResultWitnessed {
+                signed: cursor.field().ok_or(ChannelStateError::Malformed)?,
+            },
             tag::VERIFIED => Self::ResultVerified {
                 work_id: digest(&mut cursor)?,
             },
@@ -236,27 +234,17 @@ impl ChannelRecord {
             tag::CLOSE_PREPARED => Self::ClosePrepared {
                 start: Box::new(decode_kernel(cursor.rest())?),
             },
-            tag::CLOSE_OPENED => Self::CloseOpened {
-                start_id: StartId::from_bytes(
-                    cursor
-                        .array::<{ StartId::LENGTH }>()
+            tag::AGREED_CONSENT => Self::AgreedConsent {
+                consent: Box::new(
+                    crate::work_close::AgreedConsent::decode(cursor.rest())
                         .ok_or(ChannelStateError::Malformed)?,
                 ),
-                opener: party(cursor.byte().ok_or(ChannelStateError::Malformed)?)?,
-                response_deadline_ms: cursor.u64().ok_or(ChannelStateError::Malformed)?,
-                claimed: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            },
+            tag::CLOSE_INTENT => Self::CloseIntent {
+                validity: cursor.field().ok_or(ChannelStateError::Malformed)?,
             },
             tag::CLOSE_RESPONDED => Self::CloseResponded {
-                start_id: StartId::from_bytes(
-                    cursor
-                        .array::<{ StartId::LENGTH }>()
-                        .ok_or(ChannelStateError::Malformed)?,
-                ),
-                response_digest: PayloadHash::from_bytes(
-                    cursor
-                        .array::<{ PayloadHash::LENGTH }>()
-                        .ok_or(ChannelStateError::Malformed)?,
-                ),
+                answer: Box::new(decode_kernel(cursor.rest())?),
             },
             tag::CLOSE_SETTLED => Self::CloseSettled {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
@@ -313,6 +301,18 @@ pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
             put_u64(out, *height);
             out.extend_from_slice(payload);
         }
+        TerminalOutcome::PayerDefaulted {
+            payer,
+            height,
+            payload,
+            price,
+        } => {
+            out.push(outcome_code::PAYER_DEFAULTED);
+            out.push(payer.index() as u8);
+            put_u64(out, *height);
+            out.extend_from_slice(payload);
+            put_u64(out, *price);
+        }
         TerminalOutcome::Failed { code } => {
             out.push(outcome_code::FAILED);
             out.extend_from_slice(&code.to_be_bytes());
@@ -340,6 +340,12 @@ pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, C
             height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
             payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
         },
+        outcome_code::PAYER_DEFAULTED => TerminalOutcome::PayerDefaulted {
+            payer: cursor.field().ok_or(ChannelStateError::Malformed)?,
+            height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            payload: cursor.array().ok_or(ChannelStateError::Malformed)?,
+            price: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+        },
         outcome_code::FAILED => TerminalOutcome::Failed {
             code: u32::from_be_bytes(cursor.array::<4>().ok_or(ChannelStateError::Malformed)?),
         },
@@ -358,36 +364,6 @@ pub(super) fn private_record<R: crate::model::work::PrivateRecord>(
 }
 
 /// The one byte a party is written as.
-pub(super) const fn party_code(party: Party) -> u8 {
-    match party {
-        Party::Maker => 0,
-        Party::Taker => 1,
-    }
-}
-
-pub(super) fn party(code: u8) -> Result<Party, ChannelStateError> {
-    match code {
-        0 => Ok(Party::Maker),
-        1 => Ok(Party::Taker),
-        _ => Err(ChannelStateError::Malformed),
-    }
-}
-
-pub(super) const fn role_code(role: Role) -> u8 {
-    match role {
-        Role::Client => 1,
-        Role::Provider => 2,
-    }
-}
-
-pub(super) const fn role_from_code(code: u8) -> Result<Role, ChannelStateError> {
-    match code {
-        1 => Ok(Role::Client),
-        2 => Ok(Role::Provider),
-        _ => Err(ChannelStateError::Malformed),
-    }
-}
-
 pub(super) fn signature(cursor: &mut Cursor<'_>) -> Result<Sig, ChannelStateError> {
     let bytes = cursor
         .array::<{ Sig::LENGTH }>()
@@ -401,17 +377,8 @@ pub(super) fn digest(cursor: &mut Cursor<'_>) -> Result<Digest, ChannelStateErro
     ))
 }
 
-pub(super) fn certificate(cursor: &mut Cursor<'_>) -> Result<EarnedCertificate, ChannelStateError> {
-    let bytes = cursor
-        .take(EarnedCertificate::ENCODED_SIZE)
-        .ok_or(ChannelStateError::Malformed)?;
-    let (certificate, consumed) =
-        EarnedCertificate::decode(bytes).map_err(|_| ChannelStateError::Malformed)?;
-    if consumed == bytes.len() {
-        Ok(certificate)
-    } else {
-        Err(ChannelStateError::Malformed)
-    }
+pub(super) fn certificate(cursor: &mut Cursor<'_>) -> Result<LaneCert, ChannelStateError> {
+    cursor.field().ok_or(ChannelStateError::Malformed)
 }
 
 pub(super) fn decode_kernel<D: Decode>(bytes: &[u8]) -> Result<D, ChannelStateError> {
@@ -419,23 +386,7 @@ pub(super) fn decode_kernel<D: Decode>(bytes: &[u8]) -> Result<D, ChannelStateEr
 }
 
 impl Channel<PaymentFunding> {
-    /// Returns this state's canonical bytes: the whole of what a
-    /// successor generation replays from.
-    ///
-    /// Not a summary, and the destructuring below is what keeps it from
-    /// becoming one. Every field of this struct is named here and named
-    /// again in `decode_checkpoint`'s literal, so a field added
-    /// to [`Channel`] and forgotten here does not compile: the
-    /// pattern is refused for the field it does not mention, and the
-    /// literal for the field it cannot fill. The same holds one level
-    /// down, for [`JobState`] and for [`JobTerminal`].
-    ///
-    /// The channel and the settlement are written as what pins them
-    /// rather than as a second copy of themselves: the channel id is a
-    /// commitment to the network, both edges and both terms bodies, and
-    /// the opener supplies the value. A checkpoint whose id or
-    /// settlement is not the opener's is refused, so what the two hold
-    /// is one channel and not two that happen to agree.
+    /// Canonical replay state, bound to the channel ID and local side.
     #[must_use]
     pub fn checkpoint(&self) -> Vec<u8> {
         self.checkpoint_inner(false)
@@ -450,38 +401,39 @@ impl Channel<PaymentFunding> {
             funding:
                 PaymentState {
                     channel,
-                    settlement,
+                    origin_height,
                     cursor,
-                    certified_at_ms,
                     pending,
                     close_prepared,
-                    close_opened,
+                    unpaid_through,
+                    close_intent,
+                    agreed_consent,
                     close_responded,
                     close_settled,
                     retained_roots,
+                    contest_jobs,
+                    result_witnesses,
+                    violation,
                 },
-            role,
+            side,
             ledger,
             book:
                 JobBook {
                     pending_proposal,
                     jobs,
                     terminals,
-                    proposal_nonce_high_water,
+                    proposal_nonces,
                     indeterminate,
                 },
         } = self;
 
         let mut out = Vec::new();
         out.extend_from_slice(channel.id().as_bytes());
-        put_u64(&mut out, settlement.freeze_total());
-        put_u64(&mut out, settlement.adjudicated_total());
-        put_u64(&mut out, settlement.capacity());
-        put_u64(&mut out, settlement.omission_bond());
-        out.push(role_code(*role));
-        put_u64(&mut out, ledger.credited_cumulative());
-        put_u64(&mut out, ledger.lost_compute());
-        put_u64(&mut out, ledger.lost_delivery());
+        out.push(side.index() as u8);
+        for lane in ledger {
+            put_u64(&mut out, lane.credited_cumulative());
+            put_u64(&mut out, lane.defaulted());
+        }
         put_u64(&mut out, jobs.len() as u64);
         for job in jobs.values() {
             let JobState {
@@ -519,10 +471,12 @@ impl Channel<PaymentFunding> {
             out.push(phase.code());
             put_outcome(&mut out, outcome);
         }
-        put_u64(&mut out, *proposal_nonce_high_water);
+        for payer in [Side::A, Side::B] {
+            put_u64(&mut out, proposal_nonces.get(&payer).copied().unwrap_or(0));
+        }
+        put_u64(&mut out, *origin_height);
         put_u64(&mut out, cursor.0);
         out.extend_from_slice(&cursor.1);
-        put_u64(&mut out, *certified_at_ms);
         put_u64(&mut out, indeterminate.len() as u64);
         for work_id in indeterminate.iter() {
             out.extend_from_slice(work_id.as_bytes());
@@ -530,15 +484,15 @@ impl Channel<PaymentFunding> {
         put_option(&mut out, close_prepared.as_deref(), |out, start| {
             put_bytes(out, &encode_kernel(start));
         });
-        put_option(&mut out, close_opened.as_ref(), |out, contest| {
-            out.extend_from_slice(&contest.start_id.to_bytes());
-            out.push(party_code(contest.opener));
-            put_u64(out, contest.response_deadline_ms);
-            put_u64(out, contest.claimed);
+        put_option(&mut out, agreed_consent.as_deref(), |out, c| {
+            put_bytes(out, &c.encode())
         });
-        put_option(&mut out, close_responded.as_ref(), |out, answer| {
-            out.extend_from_slice(&answer.start_id.to_bytes());
-            out.extend_from_slice(answer.response_digest.as_bytes());
+        put_u64(&mut out, *unpaid_through);
+        put_option(&mut out, close_intent.as_ref(), |out, intent| {
+            out.extend_from_slice(&encode_kernel(intent))
+        });
+        put_option(&mut out, close_responded.as_deref(), |out, answer| {
+            put_bytes(out, &encode_kernel(answer))
         });
         put_option(&mut out, close_settled.as_ref(), |out, settlement| {
             put_u64(out, settlement.height);
@@ -553,42 +507,27 @@ impl Channel<PaymentFunding> {
             out.extend_from_slice(work.as_bytes());
             put_content(&mut out, root);
         }
+        put_u64(&mut out, contest_jobs.len() as u64);
+        for (authorization, signatures) in contest_jobs.values() {
+            out.extend_from_slice(&encode_kernel(authorization));
+            out.extend_from_slice(&encode_kernel(signatures));
+        }
+        put_u64(&mut out, result_witnesses.len() as u64);
+        for signed in result_witnesses.values() {
+            out.extend_from_slice(&encode_kernel(signed));
+        }
+        for evidence in violation {
+            put_option(&mut out, evidence.as_deref(), |out, evidence| {
+                out.extend_from_slice(&encode_kernel(evidence));
+            });
+        }
         out
     }
 
-    pub(super) fn checkpoint_settlement(
-        bytes: &[u8],
-        channel: &PaidChannel,
-    ) -> Result<WorkPaymentSettlement, ChannelStateError> {
-        let mut cursor = Cursor::new(bytes);
-        if digest(&mut cursor)? != channel.id() {
-            return Err(ChannelStateError::WrongChannel {
-                field: "checkpoint channel_id",
-            });
-        }
-        let mut total = || cursor.u64().ok_or(ChannelStateError::Malformed);
-        let settlement =
-            WorkPaymentSettlement::from_checkpoint(total()?, total()?, total()?, total()?)
-                .ok_or(ChannelStateError::Malformed)?;
-        if settlement.omission_bond() != channel.payment_terms().omission_bond {
-            return Err(ChannelStateError::WrongChannel {
-                field: "omission_bond",
-            });
-        }
-        Ok(settlement)
-    }
-
-    /// Reads a checkpoint back into the state it was written from.
-    ///
-    /// The channel and the settlement are the opener's, and the two
-    /// values the checkpoint pins them by are checked against them
-    /// first: a successor holding another channel's state is refused
-    /// rather than adopted under this channel's keys.
     pub(super) fn decode_checkpoint(
         bytes: &[u8],
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
     ) -> Result<Self, ChannelStateError> {
         let mut cursor = Cursor::new(bytes);
         if digest(&mut cursor)?.as_bytes() != channel.id().as_bytes() {
@@ -596,28 +535,18 @@ impl Channel<PaymentFunding> {
                 field: "checkpoint channel_id",
             });
         }
-        for (field, held) in [
-            ("freeze_total", settlement.freeze_total()),
-            ("adjudicated_total", settlement.adjudicated_total()),
-            ("capacity", settlement.capacity()),
-            ("omission_bond", settlement.omission_bond()),
-        ] {
-            if cursor.u64().ok_or(ChannelStateError::Malformed)? != held {
-                return Err(ChannelStateError::WrongChannel { field });
-            }
-        }
-        if role_from_code(cursor.byte().ok_or(ChannelStateError::Malformed)?)? != role {
-            return Err(ChannelStateError::WrongRole {
-                step: "replaying a checkpoint",
-                expected: match role {
-                    Role::Client => "client",
-                    Role::Provider => "provider",
-                },
+        if cursor.field::<Side>().ok_or(ChannelStateError::Malformed)? != side {
+            return Err(ChannelStateError::WrongChannel {
+                field: "journal side",
             });
         }
-        let credited = cursor.u64().ok_or(ChannelStateError::Malformed)?;
-        let lost_compute = cursor.u64().ok_or(ChannelStateError::Malformed)?;
-        let lost_delivery = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let mut lane = || -> Result<_, ChannelStateError> {
+            Ok(CreditLedger::restore(
+                cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            ))
+        };
+        let ledger = [lane()?, lane()?];
         let jobs_len = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut jobs = BTreeMap::new();
         for _ in 0..jobs_len {
@@ -662,12 +591,21 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::Malformed);
             }
         }
-        let proposal_nonce_high_water = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let mut proposal_nonces = BTreeMap::new();
+        for payer in [Side::A, Side::B] {
+            let nonce = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+            if nonce != 0 {
+                proposal_nonces.insert(payer, nonce);
+            }
+        }
+        let origin_height = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let finalized_cursor = (
             cursor.u64().ok_or(ChannelStateError::Malformed)?,
             cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
         );
-        let certified_at_ms = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        if origin_height > finalized_cursor.0 {
+            return Err(ChannelStateError::Malformed);
+        }
         let indeterminate = {
             let count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
             let mut held = BTreeSet::new();
@@ -682,31 +620,24 @@ impl Channel<PaymentFunding> {
         let close_prepared = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
             decode_kernel(take_bytes(cursor, ChannelStateError::Malformed)?).map(Box::new)
         })?;
-        let close_opened = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
-            Ok(OpenContest {
-                start_id: StartId::from_bytes(
-                    cursor
-                        .array::<{ StartId::LENGTH }>()
-                        .ok_or(ChannelStateError::Malformed)?,
-                ),
-                opener: party(cursor.byte().ok_or(ChannelStateError::Malformed)?)?,
-                response_deadline_ms: cursor.u64().ok_or(ChannelStateError::Malformed)?,
-                claimed: cursor.u64().ok_or(ChannelStateError::Malformed)?,
-            })
+        let agreed_consent = take_option(&mut cursor, ChannelStateError::Malformed, |cur| {
+            Ok(Box::new(
+                crate::work_close::AgreedConsent::decode(take_bytes(
+                    cur,
+                    ChannelStateError::Malformed,
+                )?)
+                .ok_or(ChannelStateError::Malformed)?,
+            ))
+        })?;
+        let unpaid_through = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let close_intent = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
+            cursor.field().ok_or(ChannelStateError::Malformed)
         })?;
         let close_responded = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
-            Ok(RespondedContest {
-                start_id: StartId::from_bytes(
-                    cursor
-                        .array::<{ StartId::LENGTH }>()
-                        .ok_or(ChannelStateError::Malformed)?,
-                ),
-                response_digest: PayloadHash::from_bytes(
-                    cursor
-                        .array::<{ PayloadHash::LENGTH }>()
-                        .ok_or(ChannelStateError::Malformed)?,
-                ),
-            })
+            Ok(Box::new(decode_kernel(take_bytes(
+                cursor,
+                ChannelStateError::Malformed,
+            )?)?))
         })?;
         let close_settled = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
             Ok(CloseSettlement {
@@ -730,26 +661,64 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::Malformed);
             }
         }
+        let mut contest_jobs = BTreeMap::new();
+        for _ in 0..cursor.u64().ok_or(ChannelStateError::Malformed)? {
+            let authorization = cursor.field().ok_or(ChannelStateError::Malformed)?;
+            let signatures = cursor.field().ok_or(ChannelStateError::Malformed)?;
+            if contest_jobs
+                .insert(
+                    work_id(&channel, &authorization),
+                    (authorization, signatures),
+                )
+                .is_some()
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        }
+        let witness_count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let mut result_witnesses = BTreeMap::new();
+        for _ in 0..witness_count {
+            let signed: SignedWorkResult = cursor.field().ok_or(ChannelStateError::Malformed)?;
+            if result_witnesses
+                .insert(signed.result.work_id, signed)
+                .is_some()
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        }
+        let mut evidence = || {
+            take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
+                cursor
+                    .field()
+                    .map(Box::new)
+                    .ok_or(ChannelStateError::Malformed)
+            })
+        };
+        let violation = [evidence()?, evidence()?];
         let state = Self {
             funding: PaymentState {
                 channel,
-                settlement,
+                origin_height,
                 cursor: finalized_cursor,
-                certified_at_ms,
                 pending,
                 close_prepared,
-                close_opened,
+                unpaid_through,
+                close_intent,
+                agreed_consent,
                 close_responded,
                 close_settled,
                 retained_roots,
+                contest_jobs,
+                result_witnesses,
+                violation,
             },
-            role,
-            ledger: CreditLedger::restore(credited, lost_compute, lost_delivery),
+            side,
+            ledger,
             book: JobBook {
                 pending_proposal,
                 jobs,
                 terminals,
-                proposal_nonce_high_water,
+                proposal_nonces,
                 indeterminate,
             },
         };
@@ -761,11 +730,11 @@ impl Channel<PaymentFunding> {
     }
 }
 
-fn put_pending(out: &mut Vec<u8>, pending: &PendingPaymentClose) {
+fn put_pending(out: &mut Vec<u8>, pending: &Contest) {
     put_bytes(out, &encode_kernel(pending));
 }
 
-fn take_pending(cursor: &mut Cursor<'_>) -> Result<PendingPaymentClose, ChannelStateError> {
+fn take_pending(cursor: &mut Cursor<'_>) -> Result<Contest, ChannelStateError> {
     decode_kernel(take_bytes(cursor, ChannelStateError::Malformed)?)
 }
 

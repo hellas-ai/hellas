@@ -96,25 +96,22 @@ pub const GENERAL_MEMPOOL_CAPACITY: usize = 120;
 /// blocks per rotation of a full pool. A resident that fails every
 /// examination reaches this bound within one rotation plus
 /// `GENERAL_MEMPOOL_MAX_STRIKES` blocks (about `GENERAL_MEMPOOL_CAPACITY +
-/// RESPONSE_MEMPOOL_CAPACITY + GENERAL_MEMPOOL_MAX_STRIKES`). Admission may
+/// 2 * CHANNEL_MEMPOOL_CAPACITY + GENERAL_MEMPOOL_MAX_STRIKES`). Admission may
 /// evict a resident earlier once reconciliation has retained it at least
 /// once, but never one that has not been examined.
 #[cfg(feature = "full-node")]
 pub const GENERAL_MEMPOOL_MAX_STRIKES: u32 = 8;
-/// Maximum number of finalized-contest response slots resident at once.
+/// Independent capacity for turn answers and for other channel moves.
 #[cfg(feature = "full-node")]
 #[cfg(feature = "validator")]
-pub const RESPONSE_MEMPOOL_CAPACITY: usize = 64;
-/// Canonical chain encoding of one `PaymentCloseResponse` transaction.
-#[cfg(feature = "full-node")]
-pub const RESPONSE_TRANSACTION_BYTES: usize = 274;
+pub const CHANNEL_MEMPOOL_CAPACITY: usize = 64;
 /// Mempool residents re-executed against committed state per finalized block.
 ///
 /// Post-finalization reconciliation runs inside `finalized`, which consensus
 /// awaits, so its cost is paid by every validator on every block. Bounding it
 /// keeps that cost independent of how full the pool is; the offset rotates
 /// with height, so a pool of `GENERAL_MEMPOOL_CAPACITY +
-/// RESPONSE_MEMPOOL_CAPACITY` is still fully covered within a handful of
+/// 2 * CHANNEL_MEMPOOL_CAPACITY` is still fully covered within a handful of
 /// blocks. Pruning is an optimisation and nothing depends on it happening in
 /// the same block that invalidated a transaction: `propose` re-checks every
 /// candidate it picks up.
@@ -145,13 +142,10 @@ impl MempoolEntry {
 }
 
 #[cfg(feature = "full-node")]
-pub(crate) type ResponseSlot = (hellas_kernel::EdgeId, hellas_kernel::StartId);
-
-#[cfg(feature = "full-node")]
 #[derive(Default)]
 pub(crate) struct MempoolState {
     pub(crate) general: VecDeque<MempoolEntry>,
-    pub(crate) responses: BTreeMap<ResponseSlot, MempoolEntry>,
+    pub(crate) channel_moves: BTreeMap<crate::domain::ChannelSlot, MempoolEntry>,
 }
 
 #[cfg(feature = "full-node")]
@@ -202,7 +196,7 @@ impl Mempool {
     pub(crate) async fn test_transactions(&self) -> Vec<Transaction> {
         let mempool = self.inner.lock().await;
         mempool
-            .responses
+            .channel_moves
             .values()
             .chain(mempool.general.iter())
             .map(|entry| entry.transaction.clone())
@@ -212,7 +206,7 @@ impl Mempool {
     async fn snapshot(&self) -> Vec<MempoolEntry> {
         let mempool = self.inner.lock().await;
         mempool
-            .responses
+            .channel_moves
             .values()
             .chain(mempool.general.iter())
             .cloned()
@@ -261,20 +255,9 @@ impl Mempool {
             .general
             .retain(|entry| !digests.contains(&entry.digest));
         mempool
-            .responses
+            .channel_moves
             .retain(|_, entry| !digests.contains(&entry.digest));
     }
-}
-
-#[cfg(feature = "full-node")]
-pub(crate) fn response_slot(transaction: &Transaction) -> Option<ResponseSlot> {
-    let Transaction::Kernel(hellas_kernel::Tx::Move {
-        action: hellas_kernel::Move::RespondPaymentClose(response),
-    }) = transaction
-    else {
-        return None;
-    };
-    Some((response.payment_edge(), response.start_id()))
 }
 
 #[derive(Clone)]
@@ -361,13 +344,11 @@ impl Application {
 fn kernel_context(
     network: NetworkId,
     height: Height,
-    block_time_ms: u64,
     previous_hash: Digest,
 ) -> hellas_kernel::Context {
     hellas_kernel::Context::with_fees(
         network,
         hellas_kernel::BlockHeight::new(height.get()),
-        block_time_ms,
         hellas_kernel::BlockHash::from_bytes(previous_hash.0),
         KERNEL_FEES,
     )
@@ -435,40 +416,23 @@ where
                 .into_iter()
                 .filter(|entry| !ancestor_transactions.contains(&entry.digest))
                 .collect();
-            let response_count = pending
-                .iter()
-                .take_while(|entry| response_slot(&entry.transaction).is_some())
-                .count();
-            let response_bytes = response_count.saturating_mul(RESPONSE_TRANSACTION_BYTES);
-            let general_count_budget = MAX_TXS_PER_BLOCK.saturating_sub(response_count);
-            let general_byte_budget = MAX_BLOCK_TX_BYTES.saturating_sub(response_bytes);
-            let (responses, general) = pending.split_at(response_count);
-            debug_assert!(responses.iter().all(|entry| {
-                crate::light_client::canonical_submission_size(&entry.transaction)
-                    == RESPONSE_TRANSACTION_BYTES
-            }));
-            let mut candidates: Vec<_> = responses
-                .iter()
-                .map(|entry| entry.transaction.clone())
-                .collect();
-            let mut general_bytes = 0_usize;
-            for entry in general {
-                let next_bytes = general_bytes.saturating_add(entry.transaction.encode_size());
-                if candidates.len().saturating_sub(response_count) >= general_count_budget
-                    || next_bytes > general_byte_budget
-                {
+            // The snapshot lists turn answers first. Charge their actual encoded
+            // sizes: a response with a certificate and a concession have different widths.
+            let mut candidates = Vec::new();
+            let mut bytes = 0_usize;
+            for entry in pending {
+                let next = bytes.saturating_add(entry.transaction.encode_size());
+                if candidates.len() == MAX_TXS_PER_BLOCK || next > MAX_BLOCK_TX_BYTES {
                     break;
                 }
-                general_bytes = next_bytes;
-                candidates.push(entry.transaction.clone());
+                bytes = next;
+                candidates.push(entry.transaction);
             }
             let block_height = Height::new(parent.height().get() + 1);
             let block_parent = parent.digest();
-            // Stamped before execution: the transactions are judged at the
-            // time the block will carry.
             let timestamp = runtime.current().epoch_millis().max(parent.timestamp());
             let (batches, txs, _retained) = match execute_proposal(
-                kernel_context(self.network, block_height, timestamp, block_parent),
+                kernel_context(self.network, block_height, block_parent),
                 self.verifier.as_ref(),
                 candidates,
                 &self.genesis_allocations,
@@ -549,12 +513,7 @@ where
                 && let Some(index) = &publication.index
             {
                 let (batches, changes) = crate::execution::execute_all_observed(
-                    kernel_context(
-                        self.network,
-                        block.height(),
-                        block.timestamp(),
-                        block.parent(),
-                    ),
+                    kernel_context(self.network, block.height(), block.parent()),
                     self.verifier.as_ref(),
                     block.txs(),
                     &self.genesis_allocations,
@@ -655,7 +614,6 @@ where
                         kernel_context(
                             self.network,
                             Height::new(block.height().get() + 1),
-                            block.timestamp(),
                             block.digest(),
                         ),
                         self.verifier.as_ref(),
@@ -882,7 +840,7 @@ mod tests {
     #[test]
     fn kernel_context_binds_block_height_parent_hash_and_consensus_fees() {
         let parent = Digest::from([0x42; 32]);
-        let context = kernel_context(crate::domain::TEST_NETWORK, Height::new(17), 17_000, parent);
+        let context = kernel_context(crate::domain::TEST_NETWORK, Height::new(17), parent);
         assert_eq!(context.block_height(), hellas_kernel::BlockHeight::new(17));
         assert_eq!(
             context.previous_hash(),

@@ -452,17 +452,17 @@ mod tests {
     }
 
     fn open_change() -> Change {
-        let maker = Key::from_bytes([0x11; Key::LENGTH]);
-        let taker = Key::from_bytes([0x22; Key::LENGTH]);
+        let side_a = Key::from_bytes([0x11; Key::LENGTH]);
+        let side_b = Key::from_bytes([0x22; Key::LENGTH]);
         let first = CoinId::from_bytes([0x31; CoinId::LENGTH]);
         let second = CoinId::from_bytes([0x32; CoinId::LENGTH]);
         let mut coin_slots = [(CoinId::ZERO, Coin::ZERO); MAX_EDGE_INPUTS];
-        coin_slots[0] = (first, Coin::issue(maker, None, 40));
-        coin_slots[1] = (second, Coin::issue(taker, None, 60));
+        coin_slots[0] = (first, Coin::issue(side_a, None, 40));
+        coin_slots[1] = (second, Coin::issue(side_b, None, 60));
         let coins = List::take(coin_slots, 2);
         let edge = Edge::open(
             100,
-            Parties::new(PartyKeys::sole(maker), PartyKeys::sole(taker)),
+            Parties::new(PartyKeys::sole(side_a), PartyKeys::sole(side_b)),
             TermsHash::from_bytes([0x44; TermsHash::LENGTH]),
             (0, 0, 0, Fees::ZERO),
             BlockHeight::new(10),
@@ -503,16 +503,16 @@ mod tests {
         else {
             unreachable!("open helper produces an open effect")
         };
-        let maker = Key::from_bytes([0x11; Key::LENGTH]);
-        let taker = Key::from_bytes([0x22; Key::LENGTH]);
+        let side_a = Key::from_bytes([0x11; Key::LENGTH]);
+        let side_b = Key::from_bytes([0x22; Key::LENGTH]);
         let mut coin_slots = [(CoinId::ZERO, Coin::ZERO); MAX_EDGE_OUTPUTS];
         coin_slots[0] = (
             CoinId::from_bytes([0x61; CoinId::LENGTH]),
-            Coin::issue(maker, None, 40),
+            Coin::issue(side_a, None, 40),
         );
         coin_slots[1] = (
             CoinId::from_bytes([0x62; CoinId::LENGTH]),
-            Coin::issue(taker, None, 60),
+            Coin::issue(side_b, None, 60),
         );
         let change = Change::close(&edge, &List::take(coin_slots, 2));
         assert_coherent(&event_of(&change), effect_of(&change));
@@ -538,8 +538,8 @@ mod tests {
 
     fn chunk(byte: u8) -> RegistryChunk {
         RegistryChunk::split(
-            RegistryNamespace::PaymentClose,
-            RegistryRecordTag::PaymentPending,
+            RegistryNamespace::Channel,
+            RegistryRecordTag::ChannelRecord,
             &[byte; 5],
             0,
         )
@@ -549,7 +549,7 @@ mod tests {
     fn chunk_id(byte: u8) -> RegistryChunkId {
         RegistryChunkId::derive(
             crate::NetworkId::new("hellas-event-test").expect("legal network id"),
-            RegistryNamespace::PaymentClose,
+            RegistryNamespace::Channel,
             [byte; 32],
             0,
         )
@@ -563,20 +563,13 @@ mod tests {
         let mut diff = RegistryDiff::empty();
         diff.push(RegistryMutation::write(chunk_id(1), chunk(0xa1)))
             .expect("first slot");
-        diff.push(RegistryMutation::delete(chunk_id(2)))
-            .expect("second slot");
-
         let change = open_change().with_registry(&diff);
         let outcome = change.outcome();
 
         assert!(outcome.public_event().is_some());
         assert_eq!(
             outcome.registry().as_slice(),
-            [
-                RegistryMutation::write(chunk_id(1), chunk(0xa1)),
-                RegistryMutation::delete(chunk_id(2)),
-            ],
-            "order and contents, not just the count",
+            [RegistryMutation::write(chunk_id(1), chunk(0xa1))],
         );
 
         // The private arm is the same diff without an announcement.
@@ -600,11 +593,6 @@ mod tests {
             "a delete of an already-written slot is still a second write",
         );
 
-        // Fill the rest, then overflow by one.
-        for byte in 2..=u8::try_from(MAX_REGISTRY_MUTATIONS).expect("width fits u8") {
-            diff.push(RegistryMutation::write(chunk_id(byte), chunk(byte)))
-                .expect("a slot inside the bound");
-        }
         assert_eq!(diff.len(), MAX_REGISTRY_MUTATIONS);
         assert_eq!(
             diff.push(RegistryMutation::write(chunk_id(0xff), chunk(0xff))),

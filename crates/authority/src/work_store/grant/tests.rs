@@ -608,7 +608,7 @@ async fn paused_terms_release_queued_work_without_reusing_its_nonce() {
         .channel(first.authorization.channel_id)
         .unwrap()
         .job_book();
-    assert_eq!(book.proposal_nonce_high_water(), 1);
+    assert_eq!(book.proposal_nonce_high_water(()), 1);
     assert_eq!(
         book.terminal_by_id(first.work()).unwrap().outcome.outcome,
         GrantOutcome::Released
@@ -633,7 +633,7 @@ async fn paused_terms_release_queued_work_without_reusing_its_nonce() {
             .channel(second.authorization.channel_id)
             .unwrap()
             .job_book()
-            .proposal_nonce_high_water(),
+            .proposal_nonce_high_water(()),
         2
     );
 }
@@ -875,7 +875,7 @@ async fn ownership_recovery_preserves_spent_usage_pending_jobs_and_nonce_history
         .channel(running.channel_id)
         .unwrap()
         .job_book();
-    assert_eq!(book.proposal_nonce_high_water(), 3);
+    assert_eq!(book.proposal_nonce_high_water(()), 3);
     assert_eq!(
         book.terminal_by_id(finished_id).unwrap().outcome.outcome,
         GrantOutcome::Failed

@@ -36,7 +36,6 @@ pub(super) struct StoredEdge {
     pub edge_id: String,
     pub opened: TransactionRef,
     pub closed: Option<TransactionRef>,
-    pub payment_edge_id: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StoredEvent {
@@ -258,23 +257,8 @@ impl IndexStore {
                             edge_id: id.clone(),
                             opened: reference.clone(),
                             closed: None,
-                            payment_edge_id: None,
                         };
                         edges.insert(id.as_str(), encode(&edge)?.as_slice())?;
-                        if let TermsProfile::WorkPayment(payment) = terms.profile() {
-                            let bond_id = hex::encode(payment.bond_edge.as_bytes());
-                            let mut bond: StoredEdge = decode(
-                                edges
-                                    .get(bond_id.as_str())?
-                                    .ok_or("payment names unindexed bond")?
-                                    .value(),
-                            )?;
-                            if bond.payment_edge_id.is_some() {
-                                return Err("bond already has an indexed payment".into());
-                            }
-                            bond.payment_edge_id = Some(id.clone());
-                            edges.insert(bond_id.as_str(), encode(&bond)?.as_slice())?;
-                        }
                         for prefix in lookup_prefixes(terms) {
                             for state in ["all", "open"] {
                                 lookup.insert(
@@ -319,15 +303,7 @@ impl IndexStore {
                         edges.insert(id.as_str(), encode(&edge)?.as_slice())?;
                         (id, "close")
                     }
-                    Tx::Move { action } => {
-                        let id = match action {
-                            hellas_kernel::Move::StartPaymentClose(start) => start.payment_edge(),
-                            hellas_kernel::Move::RespondPaymentClose(response) => {
-                                response.payment_edge()
-                            }
-                        };
-                        (hex::encode(id.as_bytes()), "move")
-                    }
+                    Tx::Move { action } => (hex::encode(action.edge.as_bytes()), "move"),
                     // A reshape moves coins and touches no edge, so it
                     // has no place in an edge's history.
                     Tx::Owner(_) => continue,
@@ -505,20 +481,23 @@ fn transaction_at(block: &crate::HellasBlock, reference: &TransactionRef) -> Res
 }
 
 fn lookup_prefixes(terms: &hellas_kernel::Terms) -> Vec<String> {
-    let maker = crate::domain::SettlementKey::from(terms.parties().maker().owner()).to_string();
-    let taker = crate::domain::SettlementKey::from(terms.parties().taker().owner()).to_string();
+    let side_a =
+        crate::domain::SettlementKey::from(terms.parties().get(hellas_kernel::Side::A).owner())
+            .to_string();
+    let side_b =
+        crate::domain::SettlementKey::from(terms.parties().get(hellas_kernel::Side::B).owner())
+            .to_string();
     let kind = match terms.profile() {
         TermsProfile::Basic => "basic",
-        TermsProfile::WorkPayment(_) => "work-payment",
-        TermsProfile::WorkStakeBond(_) => "work-stake-bond",
+        TermsProfile::Channel(_) => "channel",
     };
     vec![
         "a/".into(),
         format!("k/{kind}/"),
-        format!("m/{maker}/"),
-        format!("t/{taker}/"),
-        format!("p/{maker}/"),
-        format!("p/{taker}/"),
+        format!("side_a/{side_a}/"),
+        format!("side_b/{side_b}/"),
+        format!("p/{side_a}/"),
+        format!("p/{side_b}/"),
     ]
 }
 

@@ -1,7 +1,6 @@
 use super::*;
 use crate::test_support::common_node::{NoBackend, WorkAdmin};
-use hellas_channel::model::work::{JobPaymentPolicyV2, PaidChannelPolicyV1};
-use hellas_kernel::{EdgeValues, Fees};
+use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_private::StoreLocation;
 use std::sync::Arc;
 use {
@@ -11,58 +10,100 @@ use {
 };
 
 fn paid() -> PaidPolicy {
+    use hellas_kernel::{ChannelTiming, Penalty, PenaltyRoute, Side, SideTerms};
+    let side = |cap, deposit, understate, job_price_max| SideTerms {
+        cap,
+        deposit,
+        penalty: Penalty {
+            understate,
+            miss: 0,
+            violation: 0,
+        },
+        route: PenaltyRoute {
+            award: deposit,
+            remainder: None,
+        },
+        job_price_max,
+    };
     PaidPolicy {
-        channel_policy: PaidChannelPolicyV1 {
-            compute_credit_limit: 40,
-            delivery_credit_limit: 40,
-        },
+        timing: ChannelTiming {
+            admission: 1,
+            dispatch: 4,
+            delivery: 2,
+            grace: 6,
+            response: 8,
+            filing: 0,
+            evidence: 0,
+        }
+        .into(),
+        channel_policy: PaidChannelPolicy::one_way(40, 40),
         invocation_policy: policy().invocation_policy,
-        payment_policy: JobPaymentPolicyV2 {
-            fixed_price: 10,
-            dispatch_margin_blocks: 4,
-            delivery_margin_blocks: 2,
-            oracle_grace_blocks: 6,
-        },
-        expected_payment_values: EdgeValues::new(201, 0, Fees::ZERO),
-        jobs_per_channel: 10,
+        fixed_price: 10,
         offers: OfferPolicy {
-            max_stake_per_client: 12,
-            bond_lifetime_blocks: 200,
+            fee_payer: Side::A,
+            a: side(100, 101, 101, 0),
+            b: side(0, 0, 0, 10),
+            channel_lifetime_blocks: 200,
             max_open_offers: 2,
-            omission_bond: 101,
             redelegate_payout: true,
         },
     }
 }
 
 #[test]
-fn default_ten_jobs_and_offer_bounds_are_checked_before_storage() {
+fn covered_deposit_and_award_default_and_invalid_offers_are_refused() {
     let original = paid();
     let mut json = serde_json::to_value(&original).unwrap();
-    json.as_object_mut().unwrap().remove("jobs_per_channel");
+    let a = json["offers"]["a"].as_object_mut().unwrap();
+    a.remove("deposit");
+    a.remove("route");
     json["offers"]
         .as_object_mut()
         .unwrap()
         .remove("redelegate_payout");
     let decoded: PaidPolicy = serde_json::from_value(json).unwrap();
     assert_eq!(decoded, original);
-    decoded.check().unwrap();
-    for mutation in [0, 1, 2, 3, 4, 5, 6] {
-        let mut invalid = original.clone();
-        match mutation {
-            0 => invalid.jobs_per_channel = 0,
-            1 => invalid.jobs_per_channel = u64::MAX,
-            2 => invalid.offers.omission_bond = 100,
-            3 => invalid.offers.max_stake_per_client = 0,
-            4 => invalid.offers.max_open_offers = 0,
-            5 => invalid.offers.bond_lifetime_blocks = 0,
-            _ => invalid.expected_payment_values = EdgeValues::new(202, 0, Fees::ZERO),
+    for invalid in [0, 1, 2, 3, 4] {
+        let mut p = original.clone();
+        match invalid {
+            0 => p.offers.max_open_offers = 0,
+            1 => p.offers.a.cap = 0,
+            2 => p.offers.b.job_price_max = 0,
+            3 => p.timing.admission = 0,
+            _ => p.timing.evidence = Some(1),
         }
-        assert!(
-            invalid.check().is_err(),
-            "invalid paid-policy case {mutation}"
-        );
+        assert!(p.check().is_err());
     }
+}
+
+#[test]
+fn only_owner_configuration_may_omit_block_windows() {
+    let mut p = paid();
+    p.timing.response = None;
+    p.timing.filing = None;
+    p.timing.evidence = None;
+    p.offers.b.deposit = 10;
+    p.offers.b.route.award = 10;
+    p.offers.b.penalty.violation = 10;
+    let resolved = p.timing.resolve(p.staked(), Some(2000)).unwrap();
+    assert_eq!(
+        (resolved.response, resolved.filing, resolved.evidence),
+        (300, 1800, 1807)
+    );
+    assert!(p.timing.resolve(p.staked(), None).is_none());
+    let stored = hellas_channel::model::paid_policy::StoredPaidPolicy {
+        enabled: true,
+        revision: Revision(1),
+        policy_salt: [0; 32],
+        policy: p,
+    };
+    let provider = stored.provider_policy(network(), Some(2000)).unwrap();
+    let mut json = serde_json::to_value(provider).unwrap();
+    json["timing"].as_object_mut().unwrap().remove("response");
+    assert!(
+        serde_json::from_value::<hellas_channel::model::setup::ProviderChannelPolicy>(json)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -115,7 +156,7 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
         .unwrap();
     assert_eq!(node.paid_policy().await.unwrap(), Some(first.clone()));
     let mut invalid = paid();
-    invalid.jobs_per_channel = 0;
+    invalid.offers.max_open_offers = 0;
     assert!(
         node.reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(invalid))
             .await

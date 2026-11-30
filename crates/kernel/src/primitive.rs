@@ -238,12 +238,7 @@ impl TermsHash {
 
     /// Reconstructs a terms commitment from canonical bytes.
     ///
-    /// Public because terms commitments legitimately cross protocol
-    /// boundaries (job acceptances name a bond's terms by hash) — the
-    /// kernel still only honors a commitment that matches a live
-    /// edge's committed hash, so a forged value cannot authorize
-    /// anything. Contrast [`CoinId::from_bytes`], which stays private
-    /// because ids are derived, never received.
+    /// Proofs must match the terms commitment recorded in the live edge.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; Self::LENGTH]) -> Self {
         Self(XetHash::from_bytes(bytes))
@@ -425,8 +420,7 @@ impl Decode for Sig {
 /// A deployment's own label on a [`crate::Terms::basic`] edge, carried in
 /// the terms preimage and therefore in the edge id. No kernel rule reads
 /// it: it separates one operator's Basic edges from another's, and that
-/// separation is the whole of its behaviour. It has no meaning on the work-payment or work-stake bodies,
-/// which do not carry it.
+/// separation is the whole of its behaviour. Paid channels have their own terms profile.
 ///
 /// This is deliberately one byte in v1: protocol tags are scarce, governed hot
 /// path identifiers. Widening it changes terms commitments and requires a chain
@@ -462,51 +456,6 @@ impl Decode for ProtocolCode {
     fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
         let (byte, n) = u8::decode(buf)?;
         Ok((Self(byte), n))
-    }
-}
-
-/// Positional party in a v1 bilateral edge.
-#[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Party {
-    /// Party whose open intent or offer is being filled.
-    Maker,
-
-    /// Party that fills the maker's open intent or offer.
-    Taker,
-}
-
-impl Party {
-    /// Returns the canonical one-byte party tag.
-    #[must_use]
-    pub const fn tag(self) -> u8 {
-        match self {
-            Self::Maker => 0,
-            Self::Taker => 1,
-        }
-    }
-
-    /// Decodes a canonical one-byte party tag.
-    #[must_use]
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Maker),
-            1 => Some(Self::Taker),
-            _ => None,
-        }
-    }
-
-    /// Returns the keys `parties` commits for this position.
-    ///
-    /// The work-channel roles *are* these positions — on a payment edge
-    /// the client is the maker and the provider is the taker — so one
-    /// closed enum names the party behind every payment-close action, and
-    /// a role that could not answer this question could not be checked.
-    #[must_use]
-    pub const fn keys_of(self, parties: crate::object::Parties) -> crate::object::PartyKeys {
-        match self {
-            Self::Maker => parties.maker(),
-            Self::Taker => parties.taker(),
-        }
     }
 }
 

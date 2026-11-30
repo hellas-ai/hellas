@@ -15,6 +15,27 @@ pub enum PaidClientError {
         "provider charges {quoted} per job, more than the {maximum} you accept. Nothing was signed or paid."
     )]
     PriceAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "provider's payment deadline is {quoted} finalized blocks after a job's proposal, more than the {maximum} you accept. Nothing was signed or paid."
+    )]
+    PaymentBlocksAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "provider's close window is {quoted} finalized blocks, longer than the {maximum} you accept. Nothing was signed or paid."
+    )]
+    CloseWindowAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "your missed-turn penalty is {quoted}, more than the {maximum} you accept. Nothing was signed or paid."
+    )]
+    MissPenaltyAbove { quoted: u64, maximum: u64 },
+    #[error(
+        "provider's filing window is {quoted} finalized blocks, fewer than the {minimum} you require. Nothing was signed or paid."
+    )]
+    FilingBelow { quoted: u64, minimum: u64 },
+    #[error(
+        "provider's deposit is uncovered (deposit shortfall {}, violation penalty shortfall {}). Nothing was signed or paid.",
+        .0.deposit, .0.violation
+    )]
+    UncoveredDeposit(hellas_kernel::Shortfall),
     #[error("provider refused offer request ({0}). Nothing was paid.")]
     OfferRefused(i32),
     #[error(transparent)]
@@ -36,8 +57,6 @@ pub enum PaidClientError {
         work_id: hellas_auth::Digest,
         reason: hellas_rpc::protocol::invocation::output::FailureReason,
     },
-    #[error("{stage} deadline overflow")]
-    DeadlineOverflow { stage: &'static str },
     #[error("{stage} timed out; journals retain payment state")]
     Timeout { stage: &'static str },
     #[error("offer availability timed out: {source}; journals retain payment state")]

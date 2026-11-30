@@ -829,9 +829,9 @@ mod tests {
     #[test]
     fn http_origin_returns_durable_owner_and_transaction_evidence() {
         crate::execution::test_support::run_qmdb(|context| async move {
-            let maker = hellas_kernel::Secp256k1Signer::from_secret_scalar([19; 32]).unwrap();
-            let taker = hellas_kernel::Secp256k1Signer::from_secret_scalar([20; 32]).unwrap();
-            let owner = crate::domain::SettlementKey::from(maker.party_key());
+            let side_a = hellas_kernel::Secp256k1Signer::from_secret_scalar([19; 32]).unwrap();
+            let side_b = hellas_kernel::Secp256k1Signer::from_secret_scalar([20; 32]).unwrap();
+            let owner = crate::domain::SettlementKey::from(side_a.party_key());
             let mut h = crate::edge_index::IndexedNodeHarness::new(
                 context.child("h"),
                 vec![(owner, 100)],
@@ -846,7 +846,7 @@ mod tests {
                     .is_none()
             );
             let (_, _, transaction) =
-                crate::edge_index::indexed_basic(h.network, 0, &maker, &taker);
+                crate::edge_index::indexed_basic(h.network, 0, &side_a, &side_b);
             let first = h
                 .append(vec![crate::domain::Transaction::Kernel(transaction)])
                 .await;

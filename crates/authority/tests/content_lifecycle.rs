@@ -547,10 +547,10 @@ async fn grant_root_completion_consults_the_policy_with_full_reference_and_reque
 #[tokio::test]
 async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releases_it() {
     use hellas_channel::{
-        model::work::{PrivateRecord as _, signing_hash, work_id},
+        model::work::{PrivateRecord as _, work_id},
         test_support::channel as paid,
-        work::{ProviderEndpoint, WorkService},
-        work_store::{ChannelStore, Role},
+        work::{PaidEndpoint, WorkService},
+        work_store::ChannelStore,
     };
     let descriptor = paid::descriptor_with(paid::fetch_policy());
     let ready = paid::ready_of(&descriptor, paid::CURSOR);
@@ -558,18 +558,22 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     let bytes = prepared.canonical_bytes().unwrap();
     let authorization = hellas_channel::job::propose(
         ready.channel(),
+        hellas_kernel::Side::B,
         &paid::fetch_policy(),
-        &paid::payment_policy(),
+        paid::fixed_price(),
         &prepared,
         1,
-        paid::deadlines(),
+        paid::anchor_at(paid::CURSOR),
     )
     .unwrap();
     let id = work_id(ready.channel(), &authorization);
     let request = AcceptWorkRequest {
         route: Some(WorkRoute::payment(authorization.channel_id)),
         authorization: authorization.encode(),
-        client_signature: paid::client().sign(signing_hash(id)).as_bytes().to_vec(),
+        client_signature: paid::client()
+            .sign(ready.channel().job_consent(id, hellas_kernel::Side::A))
+            .as_bytes()
+            .to_vec(),
         prepared_input: bytes.clone(),
     };
     let (_, frames) = paid::input_uploads(ready.channel(), &request, &bytes);
@@ -587,8 +591,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     let mut store = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(&f.root.path().join("paid")),
         ready.channel().clone(),
-        paid::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         paid::origin(),
         f.node.clone(),
         &hellas_kernel::Secp256k1Verifier::new(),
@@ -596,7 +599,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     .await
     .unwrap();
     paid::advance(&mut store, paid::CURSOR).await;
-    let paid = WorkService::new(ProviderEndpoint::new(ready, store, paid::provider()).unwrap());
+    let paid = WorkService::new(PaidEndpoint::new(ready, store, paid::provider()).unwrap());
     let (send, receive) = futures::channel::mpsc::unbounded();
     send.unbounded_send(Ok(frames[0].clone())).unwrap();
     let mut pending = paid

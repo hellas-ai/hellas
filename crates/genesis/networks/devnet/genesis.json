@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "network_id": "hellas-devnet-4",
+  "network_id": "hellas-devnet-6",
   "validators": [
     {
       "public_key": "ae3a9bc6eb721b7b8a34d23aa0d5b1623e89bc6f092815ea13b92f79a39c7d38",

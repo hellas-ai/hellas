@@ -269,7 +269,7 @@ pub const KERNEL_FEES: Fees = Fees::ZERO;
 /// which makes that derivation charge nothing, so consensus caps the
 /// span directly until a schedule is set. Delete this in favour of the
 /// derived bound when it is.
-pub const MAX_EDGE_LIFETIME_BLOCKS: u64 = 1_000_000;
+pub use hellas_kernel::MAX_EDGE_LIFETIME_BLOCKS;
 /// Returns the deterministic object id for a genesis allocation.
 #[must_use]
 pub fn genesis_object_id(validator_index: u16) -> ObjectId {
@@ -364,19 +364,25 @@ pub struct Coin {
     /// Coin owner.
     pub owner: SettlementKey,
     /// The one other key that may spend this coin, and only to fund a
-    /// work open or bond under its own signature.
-    pub delegate: Option<SettlementKey>,
+    /// channel open under its own signature.
+    pub delegation: hellas_kernel::CoinDelegation,
     /// Coin value.
     pub value: u64,
 }
 
 impl Coin {
+    /// The node this owner delegated funding to.
+    #[must_use]
+    pub fn delegate(self) -> Option<SettlementKey> {
+        self.delegation.key().map(SettlementKey::from)
+    }
+
     /// An undelegated coin.
     #[must_use]
     pub const fn owned(owner: SettlementKey, value: u64) -> Self {
         Self {
             owner,
-            delegate: None,
+            delegation: hellas_kernel::CoinDelegation::None,
             value,
         }
     }
@@ -386,7 +392,7 @@ impl From<KernelCoin> for Coin {
     fn from(coin: KernelCoin) -> Self {
         Self {
             owner: SettlementKey::from(coin.owner()),
-            delegate: coin.delegate().map(SettlementKey::from),
+            delegation: coin.delegation(),
             value: coin.value(),
         }
     }
@@ -394,11 +400,7 @@ impl From<KernelCoin> for Coin {
 
 impl From<Coin> for KernelCoin {
     fn from(coin: Coin) -> Self {
-        Self::issue(
-            coin.owner.into_kernel(),
-            coin.delegate.map(SettlementKey::into_kernel),
-            coin.value,
-        )
+        Self::with_delegation(coin.owner.into_kernel(), coin.delegation, coin.value)
     }
 }
 
@@ -435,6 +437,10 @@ impl core::fmt::Display for ObjectKind {
 /// maximum payload size. There is no independent chain encoding for either
 /// arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed-size database values are Copy and keep their kernel payload inline"
+)]
 pub enum Object {
     /// Coin payload.
     Coin(Coin),
@@ -573,8 +579,8 @@ pub(crate) fn test_registry_chunk() -> KernelRegistryChunk {
     // easier remainder case.
     let value = [0x5a_u8; hellas_kernel::REGISTRY_CHUNK_DATA_CAPACITY + 3];
     hellas_kernel::RegistryChunk::split(
-        hellas_kernel::RegistryNamespace::BondLease,
-        hellas_kernel::RegistryRecordTag::BondLease,
+        hellas_kernel::RegistryNamespace::Channel,
+        hellas_kernel::RegistryRecordTag::ChannelRecord,
         &value,
         0,
     )
@@ -606,7 +612,8 @@ pub(crate) fn test_edge() -> KernelEdge {
     bytes.push(0b011);
     assert_eq!(
         bytes.len(),
-        KernelEdge::MAX_ENCODED_SIZE - 2 * KernelKey::LENGTH
+        KernelEdge::MAX_ENCODED_SIZE
+            - 2 * (KernelKey::LENGTH + hellas_kernel::DepositScope::MAX_ENCODED_SIZE)
     );
     KernelEdge::decode_exact(&bytes).expect("test edge must use the kernel canonical layout")
 }
@@ -642,6 +649,54 @@ pub(crate) const TEST_NETWORK: NetworkId = match NetworkId::new("hellas-chain-te
     Some(network) => network,
     None => panic!("literal is a legal network id"),
 };
+
+/// One independently admissible mutation of a live channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChannelSlot {
+    /// The beneficiary's sole answer to one contest.
+    Answer(
+        hellas_kernel::EdgeId,
+        hellas_kernel::StartId,
+        hellas_kernel::Side,
+    ),
+    /// The first proof against this worker.
+    Evidence(hellas_kernel::EdgeId, hellas_kernel::Side),
+    /// This owner's exit.
+    Exit(hellas_kernel::EdgeId, hellas_kernel::Side),
+}
+
+impl ChannelSlot {
+    #[cfg(feature = "validator")]
+    pub(crate) const fn is_answer(self) -> bool {
+        matches!(self, Self::Answer(..))
+    }
+}
+
+impl Transaction {
+    /// Returns the per-side proposal slot reserved by a channel mutation.
+    pub fn channel_move(&self) -> Option<(&hellas_kernel::Move, ChannelSlot)> {
+        use hellas_kernel::{ChannelAction, Tx};
+        let Self::Kernel(Tx::Move { action }) = self else {
+            return None;
+        };
+        let edge = action.edge;
+        let slot = match &action.action {
+            ChannelAction::Respond { start_id, side, .. }
+            | ChannelAction::Concede { start_id, side, .. } => {
+                ChannelSlot::Answer(edge, *start_id, *side)
+            }
+            ChannelAction::Violate { against, .. } => ChannelSlot::Evidence(edge, *against),
+            ChannelAction::Exit { side, .. } => ChannelSlot::Exit(edge, *side),
+            ChannelAction::Start { .. } | ChannelAction::Expire => return None,
+        };
+        Some((action, slot))
+    }
+    /// Returns the move served by the turn-answer RPC.
+    pub fn response(&self) -> Option<&hellas_kernel::Move> {
+        let (action, slot) = self.channel_move()?;
+        matches!(slot, ChannelSlot::Answer(..)).then_some(action)
+    }
+}
 
 impl EncodeSize for Transaction {
     fn encode_size(&self) -> usize {
@@ -694,6 +749,9 @@ impl Read for Transaction {
 }
 
 #[cfg(test)]
+pub(crate) mod test_channel;
+
+#[cfg(test)]
 #[allow(clippy::disallowed_types, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -708,7 +766,21 @@ mod tests {
             Coin::owned(owner, 123),
             Coin {
                 owner,
-                delegate: Some(delegate),
+                delegation: hellas_kernel::CoinDelegation::Plain(delegate.into_kernel()),
+                value: 123,
+            },
+            Coin {
+                owner,
+                delegation: hellas_kernel::CoinDelegation::Scoped(
+                    delegate.into_kernel(),
+                    hellas_kernel::DepositScope {
+                        max_deposit: 3,
+                        max_award: 2,
+                        remainder: hellas_kernel::PayoutDestination::commitment(None),
+                        max_job_price: 9,
+                        expiry: hellas_kernel::BlockHeight::new(100),
+                    },
+                ),
                 value: 123,
             },
         ] {
@@ -718,7 +790,7 @@ mod tests {
             let kernel_coin = KernelCoin::from(coin);
             assert_eq!(
                 kernel_coin.delegate().map(SettlementKey::from),
-                coin.delegate
+                coin.delegate()
             );
             let mut canonical = [0_u8; KernelCoin::MAX_ENCODED_SIZE];
             let canonical_len = kernel_coin.write_to(&mut canonical);
@@ -739,11 +811,11 @@ mod tests {
         let mut canonical = [0_u8; KernelEdge::MAX_ENCODED_SIZE];
         let canonical_len = edge.write_to(&mut canonical);
 
-        // Neither party commits a payout delegate, so the edge is two
-        // absent keys short of the widest one and the rest is padding.
+        // The canonical edge omits both delegate keys and their scopes.
         assert_eq!(
             canonical_len,
-            Object::PAYLOAD_SIZE - 2 * SettlementKey::LENGTH
+            Object::PAYLOAD_SIZE
+                - 2 * (SettlementKey::LENGTH + hellas_kernel::DepositScope::MAX_ENCODED_SIZE)
         );
         assert_eq!(encoded[0], Object::EDGE_TAG);
         assert_eq!(&encoded[1..1 + canonical_len], &canonical[..canonical_len]);
@@ -752,21 +824,14 @@ mod tests {
     }
 
     #[test]
-    fn stored_object_is_298_bytes_across_every_arm() {
-        // The stored object is a one-byte kind tag plus a payload area
-        // padded to the widest kernel arm. That arm is the edge: since
-        // each party commits an owner, a signer and an optional payout
-        // delegate, an edge is 297 canonical bytes at its widest, above
-        // the 130-byte registry chunk and the 77-byte delegated coin.
-        // This number is load-bearing for the fixed-size QMDB journal:
-        // changing it rewrites every stored object, which is why it is
-        // pinned rather than derived here.
+    fn stored_object_is_430_bytes_across_every_arm() {
+        // QMDB stores a kind tag followed by the widest canonical object.
+        // Changing these sizes changes the fixed database record layout.
         assert_eq!(KernelRegistryChunk::MAX_ENCODED_SIZE, 130);
-        assert_eq!(KernelCoin::MAX_ENCODED_SIZE, 77);
-        assert_eq!(KernelEdge::MAX_ENCODED_SIZE, 297);
-        const { assert!(KernelCoin::MAX_ENCODED_SIZE <= KernelEdge::MAX_ENCODED_SIZE) };
-        assert_eq!(Object::PAYLOAD_SIZE, 297);
-        assert_eq!(Object::SIZE, 298);
+        assert_eq!(KernelCoin::MAX_ENCODED_SIZE, 143);
+        assert_eq!(KernelEdge::MAX_ENCODED_SIZE, 429);
+        assert_eq!(Object::PAYLOAD_SIZE, 429);
+        assert_eq!(Object::SIZE, 430);
 
         let chunk = test_registry_chunk();
         for object in [
@@ -833,66 +898,6 @@ mod tests {
         );
     }
 
-    /// A maximum-width close start: the widest revealed payment terms
-    /// plus a present certificate.
-    fn payment_close_start_tx() -> KernelTx {
-        use hellas_kernel::{
-            EarnedCertificate, Move, Party, PartyAuth, PaymentCloseStart, Payout as KernelPayout,
-            Sig, Terms as KernelTerms, WorkPaymentTerms, WorkStakeBondTerms,
-        };
-
-        let maker = hellas_kernel::Key::from_bytes([0x31; 33]);
-        let taker = hellas_kernel::Key::from_bytes([0x32; 33]);
-        let bond = WorkStakeBondTerms {
-            parties: hellas_kernel::Parties::new(
-                hellas_kernel::PartyKeys::sole(taker),
-                hellas_kernel::PartyKeys::sole(maker),
-            ),
-            timeout: hellas_kernel::BlockHeight::new(900),
-            timeout_outputs: hellas_kernel::List::all(
-                [KernelPayout::new(taker, 3); hellas_kernel::MAX_EDGE_OUTPUTS],
-            ),
-            max_job_price: 4,
-        };
-        let terms = KernelTerms::work_payment(WorkPaymentTerms {
-            bond_edge: hellas_kernel::EdgeId::from_bytes([0x44; 32]),
-            bond_terms: bond,
-            private_policy_commitment: [0x55; 32],
-            start_validity_blocks: 8,
-            omission_bond: 2,
-        });
-        let edge = hellas_kernel::EdgeId::from_bytes([0x11; 32]);
-        let certificate = EarnedCertificate::new(edge, terms.hash(), 4_242);
-        KernelTx::move_action(Move::StartPaymentClose(PaymentCloseStart::new(
-            edge,
-            terms,
-            Party::Taker,
-            (900, 907),
-            Some((certificate, PartyAuth::owner(Sig::from_bytes([0x66; 64])))),
-            PartyAuth::owner(Sig::from_bytes([0x77; 64])),
-        )))
-    }
-
-    fn payment_close_response_tx() -> KernelTx {
-        use hellas_kernel::{
-            EarnedCertificate, Move, Party, PartyAuth, PaymentCloseResponse, Sig, StartId,
-            TermsHash,
-        };
-
-        let edge = hellas_kernel::EdgeId::from_bytes([0x11; 32]);
-        let terms = TermsHash::from_bytes([0x22; 32]);
-        KernelTx::move_action(Move::RespondPaymentClose(PaymentCloseResponse::new(
-            edge,
-            StartId::from_bytes([0x33; 32]),
-            Party::Taker,
-            (
-                EarnedCertificate::new(edge, terms, 4_242),
-                PartyAuth::owner(Sig::from_bytes([0x66; 64])),
-            ),
-            PartyAuth::owner(Sig::from_bytes([0x77; 64])),
-        )))
-    }
-
     fn assert_kernel_codec_roundtrip(kernel_tx: KernelTx) {
         let expected_payload_len = kernel_tx.encoded_size();
         let mut canonical = [0_u8; KernelTx::MAX_ENCODED_SIZE];
@@ -924,34 +929,14 @@ mod tests {
 
     #[test]
     fn kernel_move_codec_roundtrip() {
-        assert_kernel_codec_roundtrip(payment_close_start_tx());
-        assert_kernel_codec_roundtrip(payment_close_response_tx());
-    }
-
-    /// The chain wrapper is a tag byte plus the payload length as a
-    /// commonware-codec varint — **three** bytes for every payload in
-    /// `128..=16,383`, which is every payment-close body. A wrapped-size
-    /// quote of nine would be reading the length as a fixed `usize`.
-    #[test]
-    fn the_payment_close_chain_wrapper_is_three_bytes() {
-        for (kernel_tx, kernel_len, chain_len) in [
-            (payment_close_start_tx(), 695, 698),
-            (payment_close_response_tx(), 286, 289),
+        let channel = test_channel::TestChannel::new(0);
+        let id = hellas_kernel::StartId::from_bytes([5; 32]);
+        for action in [
+            channel.start(),
+            channel.response(id, hellas_kernel::Side::B, 3),
         ] {
-            assert_eq!(kernel_tx.encoded_size(), kernel_len);
-            let encoded = Transaction::Kernel(kernel_tx).encode();
-            assert_eq!(encoded.len(), chain_len);
-            assert_eq!(encoded.len() - kernel_len, 3);
-            // Tag byte, then a two-byte varint length.
-            assert_eq!(encoded[0], 2);
-            assert_eq!(kernel_len.encode_size(), 2);
+            assert_kernel_codec_roundtrip(KernelTx::move_action(action));
         }
-
-        // The formula is length-dependent, not globally three: a payload
-        // under 128 bytes has a one-byte length.
-        assert_eq!(82_usize.encode_size(), 1);
-        assert_eq!(16_383_usize.encode_size(), 2);
-        assert_eq!(16_384_usize.encode_size(), 3);
     }
 
     #[test]

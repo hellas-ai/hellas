@@ -7,11 +7,11 @@ use hellas_channel::{
         channel as fixture, principal,
     },
     work::{
-        Admitted, BackendFault, ClientChannel as _, ClientEndpoint, JobProposal, ProviderEndpoint,
-        RunOutcome, WorkBackend, WorkService, fetch_result_stream, propose_work,
+        Admitted, BackendFault, ClientChannel as _, JobProposal, PaidEndpoint, RunOutcome,
+        WorkBackend, WorkService, fetch_result_stream, propose_work,
     },
     work_close::CloseChannel as _,
-    work_store::{ChannelStore, Role},
+    work_store::ChannelStore,
 };
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
@@ -397,12 +397,12 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
             fixture::provider_producer().public_key(),
         );
-        let provider = ProviderEndpoint::new(
+        let provider = PaidEndpoint::new(
             channel.clone(),
             fixture::store_at(
                 &root.join("provider"),
                 &channel,
-                Role::Provider,
+                hellas_kernel::Side::B,
                 fixture::CURSOR,
             )
             .await,
@@ -413,12 +413,12 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         let client_store = fixture::store_at(
             &root.join("client"),
             &channel,
-            Role::Client,
+            hellas_kernel::Side::A,
             fixture::CURSOR,
         )
         .await;
         let mut client = fixture::client_service(
-            ClientEndpoint::new(channel.clone(), client_store, fixture::client()).unwrap(),
+            PaidEndpoint::new(channel.clone(), client_store, fixture::client()).unwrap(),
             channel.clone(),
         )
         .await;
@@ -429,7 +429,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             &mut client,
             &JobProposal {
                 prepared_input: input.clone(),
-                deadlines: fixture::deadlines(),
             },
             &content(),
             &Default::default(),
@@ -561,7 +560,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                     let Admission::Fetch {admission} = &mut policy.admissions[0] else {unreachable!()};
                     admission.limits.max_request_body_bytes=1<<20; admission.limits.max_spool_bytes=1<<20;
                     let channel = fixture::ready_of(&fixture::descriptor_with(policy), fixture::CURSOR);
-                    for (name, role) in [("provider",Role::Provider),("client",Role::Client)] {
+                    for (name, role) in [("provider",hellas_kernel::Side::B),("client",hellas_kernel::Side::A)] {
                         let node_root = hellas_private::StoreLocation::for_test(&root.path().join(name));
                         let content = DiskStore::open(node_root.child("content"),vec![],IndexMode::Resume,None,Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES), false,).await.unwrap();
                         assert!(content.collect(&Scope::Owner).await.is_err());

@@ -151,13 +151,13 @@ pub fn valid_mutual_close_assertion() -> Result<WebAuthnFixture, SoftPasskeyErro
 /// assembly fails.
 pub fn valid_open_tx() -> Result<Tx, SoftPasskeyError> {
     let context = fixture_context()?;
-    let maker_auth = PartyAuth::owner(Auth::webauthn(context.passkey.sign(context.open_hash)?));
-    let taker_auth = PartyAuth::owner(Auth::webauthn(context.other.sign(context.open_hash)?));
+    let passkey_auth = PartyAuth::owner(Auth::webauthn(context.passkey.sign(context.open_hash)?));
+    let other_auth = PartyAuth::owner(Auth::webauthn(context.other.sign(context.open_hash)?));
     Ok(Tx::open(
         context.funding,
         context.terms,
-        maker_auth,
-        taker_auth,
+        passkey_auth,
+        other_auth,
     ))
 }
 
@@ -170,15 +170,15 @@ pub fn valid_open_tx() -> Result<Tx, SoftPasskeyError> {
 /// assembly fails.
 pub fn valid_mutual_close_tx() -> Result<Tx, SoftPasskeyError> {
     let context = fixture_context()?;
-    let maker_auth = PartyAuth::owner(Auth::webauthn(
+    let passkey_auth = PartyAuth::owner(Auth::webauthn(
         context.passkey.sign(context.mutual_close_hash)?,
     ));
-    let taker_auth = PartyAuth::owner(Auth::webauthn(
+    let other_auth = PartyAuth::owner(Auth::webauthn(
         context.other.sign(context.mutual_close_hash)?,
     ));
     Ok(Tx::close(
         context.edge,
-        Proof::mutual(maker_auth, taker_auth),
+        Proof::mutual(passkey_auth, other_auth),
         context.outputs,
     ))
 }
@@ -328,21 +328,21 @@ struct FixtureContext {
 fn fixture_context() -> Result<FixtureContext, SoftPasskeyError> {
     let passkey = SoftPasskey::from_secret_scalar([7; P256_COORDINATE_LENGTH])?;
     let other = SoftPasskey::from_secret_scalar([8; P256_COORDINATE_LENGTH])?;
-    let maker = List::take(
+    let side_a = List::take(
         [CoinId::from_bytes([0x11; CoinId::LENGTH]); MAX_PARTY_INPUTS],
         1,
     );
-    let taker = List::take(
+    let side_b = List::take(
         [CoinId::from_bytes([0x22; CoinId::LENGTH]); MAX_PARTY_INPUTS],
         1,
     );
-    let funding = Funding::new(maker, taker);
+    let funding = Funding::new(side_a, side_b);
     let mut payout_values = [Payout::default(); MAX_EDGE_OUTPUTS];
-    if let Some(maker_payout) = payout_values.first_mut() {
-        *maker_payout = Payout::new(passkey.party_key(), 40);
+    if let Some(side_a_payout) = payout_values.first_mut() {
+        *side_a_payout = Payout::new(passkey.party_key(), 40);
     }
-    if let Some(taker_payout) = payout_values.get_mut(1) {
-        *taker_payout = Payout::new(other.party_key(), 60);
+    if let Some(side_b_payout) = payout_values.get_mut(1) {
+        *side_b_payout = Payout::new(other.party_key(), 60);
     }
     let outputs = List::take(payout_values, 2);
     let terms = Terms::basic(

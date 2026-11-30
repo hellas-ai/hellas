@@ -17,27 +17,23 @@ use hellas_auth::PublicKey;
 use hellas_channel::job::{prepared_input_digest, propose as propose_authorization};
 use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{
-    JobDeadlines, PaidChannel, PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id,
+    PaidChannel, PrivateRecord as _, WorkAnchor, WorkAuthorization, work_id,
 };
 use hellas_channel::test_support::channel::accept_uploaded_service;
 use hellas_channel::test_support::channel::{
-    CURSOR, OMISSION_BOND, PAYMENT_RESERVE, PAYMENT_VALUE, PRICE, SALT, advance, bundle,
-    bundle_bytes, channel_policy, client, deadlines, descriptor,
-    descriptor_with as descriptor_with_policy, invocation_request, manifest, network, origin,
-    payload_at, payment_policy, payment_terms, provider, settlement, signer, work_policy,
+    CURSOR, PRICE, SALT, advance, bundle, bundle_bytes, channel_policy, client, deadlines,
+    descriptor, descriptor_with as descriptor_with_policy, fixed_price, invocation_request,
+    manifest, network, origin, payload_at, payment_terms, provider, signer, work_policy,
 };
 use hellas_channel::work::{
-    ClientChannel as _, ClientEndpoint, ClientService, CloseEndpoint, EndpointError, JobProposal,
-    ProposeError, ProviderEndpoint, WorkRefusal, WorkService, propose_work,
+    ClientChannel as _, ClientService, CloseEndpoint, EndpointError, JobProposal, PaidEndpoint,
+    ProposeError, WorkRefusal, WorkService, propose_work,
 };
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_channel::work_store::{
-    Channel, ChannelRecord, ChannelStore, JobPhase, JobState, Role, SetupOrigin, TerminalOutcome,
+    Channel, ChannelRecord, ChannelStore, JobPhase, JobState, SetupOrigin, TerminalOutcome,
 };
-use hellas_kernel::{
-    EdgeId, EdgeValues, Fees, PayloadHash, Secp256k1Signer, Secp256k1Verifier, Sig,
-    SigVerifier as _, WorkPaymentSettlement, work_payment_settlement,
-};
+use hellas_kernel::{EdgeId, Secp256k1Signer, Secp256k1Verifier, Sig, SigVerifier as _};
 use hellas_rpc::pb::work::{
     AcceptWorkRequest, AcceptWorkResponse, WorkAccepted, WorkRefusalCode, WorkRefused,
     accept_work_response::Outcome,
@@ -66,21 +62,12 @@ fn ready_with_descriptor(descriptor: WorkChannelDescriptor) -> ReadyChannel {
     hellas_channel::test_support::channel::ready_of(&descriptor, CURSOR)
 }
 
-async fn store(root: &std::path::Path, role: Role) -> ChannelStore {
-    store_with(root, role, settlement()).await
-}
-
-async fn store_with(
-    root: &std::path::Path,
-    role: Role,
-    settlement: WorkPaymentSettlement,
-) -> ChannelStore {
+async fn store(root: &std::path::Path, role: hellas_kernel::Side) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
     let store = match ChannelStore::open(
         &location,
         ready().channel().clone(),
-        settlement,
         role,
         origin(),
         content.clone(),
@@ -97,7 +84,7 @@ async fn store_with(
 
 /// A store that has processed one finalized block, which is what lets
 /// either endpoint measure a deadline.
-async fn store_at_cursor(root: &std::path::Path, role: Role) -> ChannelStore {
+async fn store_at_cursor(root: &std::path::Path, role: hellas_kernel::Side) -> ChannelStore {
     at_height(store(root, role).await, CURSOR).await
 }
 
@@ -106,8 +93,12 @@ async fn at_height(mut store: ChannelStore, height: u64) -> ChannelStore {
     store
 }
 
-async fn raw_client_endpoint(root: &std::path::Path) -> ClientEndpoint {
-    match ClientEndpoint::new(ready(), store_at_cursor(root, Role::Client).await, client()) {
+async fn raw_client_endpoint(root: &std::path::Path) -> PaidEndpoint {
+    match PaidEndpoint::new(
+        ready(),
+        store_at_cursor(root, hellas_kernel::Side::A).await,
+        client(),
+    ) {
         Ok(endpoint) => endpoint,
         Err(error) => panic!("the fixture client endpoint binds: {error}"),
     }
@@ -119,9 +110,9 @@ async fn client_endpoint(root: &std::path::Path) -> ClientService {
 }
 
 async fn provider_service(root: &std::path::Path) -> WorkService {
-    match ProviderEndpoint::new(
+    match PaidEndpoint::new(
         ready(),
-        store_at_cursor(root, Role::Provider).await,
+        store_at_cursor(root, hellas_kernel::Side::B).await,
         provider(),
     ) {
         Ok(endpoint) => WorkService::new(endpoint),
@@ -175,7 +166,7 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
         })
     };
     if let Some(bytes) = bytes
-        && let Ok(authorization) = PaidJobAuthorizationV2::decode(&wire.authorization)
+        && let Ok(authorization) = WorkAuthorization::decode(&wire.authorization)
     {
         let mut driver = service.drive().unwrap();
         seed_content(
@@ -193,20 +184,20 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
 fn proposal(nonce: u8) -> JobProposal {
     JobProposal {
         prepared_input: bundle(nonce),
-        deadlines: deadlines(),
     }
 }
 
 /// The authorization the client would build for one proposal at one
 /// nonce, computed here rather than taken from the endpoint.
-fn authorization(nonce: u8, proposal_nonce: u64) -> PaidJobAuthorizationV2 {
+fn authorization(nonce: u8, proposal_nonce: u64) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
+        hellas_kernel::Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         proposal_nonce,
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -215,7 +206,7 @@ fn authorization(nonce: u8, proposal_nonce: u64) -> PaidJobAuthorizationV2 {
 
 /// A request built by hand rather than by the client endpoint, so a
 /// provider test can vary exactly one field of it.
-fn request(authorization: &PaidJobAuthorizationV2, signature: Sig, nonce: u8) -> AcceptWorkRequest {
+fn request(authorization: &WorkAuthorization, signature: Sig, nonce: u8) -> AcceptWorkRequest {
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
@@ -232,26 +223,30 @@ fn request(authorization: &PaidJobAuthorizationV2, signature: Sig, nonce: u8) ->
 }
 
 fn signed_request(nonce: u8, proposal_nonce: u64) -> AcceptWorkRequest {
-    signed_request_with(nonce, proposal_nonce, deadlines())
+    signed_request_with(
+        nonce,
+        proposal_nonce,
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
+    )
 }
 
-fn signed_request_with(
-    nonce: u8,
-    proposal_nonce: u64,
-    deadlines: JobDeadlines,
-) -> AcceptWorkRequest {
+fn signed_request_with(nonce: u8, proposal_nonce: u64, anchor: WorkAnchor) -> AcceptWorkRequest {
     let authorization = match propose_authorization(
         ready().channel(),
+        hellas_kernel::Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         proposal_nonce,
-        deadlines,
+        anchor,
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
     };
-    let signature = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let signature = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     request(&authorization, signature, nonce)
 }
 
@@ -343,8 +338,8 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
 
     // Reopened from the files, not read from the objects that wrote
     // them: what is on the disk is the only thing a restart has.
-    let client_store = store(client_root.path(), Role::Client).await;
-    let provider_store = store(provider_root.path(), Role::Provider).await;
+    let client_store = store(client_root.path(), hellas_kernel::Side::A).await;
+    let provider_store = store(provider_root.path(), hellas_kernel::Side::B).await;
     for (side, state) in [
         ("client", client_store.state()),
         ("provider", provider_store.state()),
@@ -425,7 +420,7 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
 
     // The reopened journal can rebuild the exact upload closure from its
     // own store, so the same signed proposal is retryable.
-    let store = store_at_cursor(client_root.path(), Role::Client).await;
+    let store = store_at_cursor(client_root.path(), hellas_kernel::Side::A).await;
     let content = store
         .recoverable_content(id)
         .expect("the retained closure reads")
@@ -437,7 +432,7 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
 
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service);
-    let mut endpoint = ClientEndpoint::new(ready(), store, client()).unwrap();
+    let mut endpoint = PaidEndpoint::new(ready(), store, client()).unwrap();
     let resumed = hellas_channel::work::resume_work_proposal(
         client_transport,
         &mut endpoint,
@@ -489,7 +484,7 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
         )
         .await
         .unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let id = work_id(ready().channel(), &authorization);
     let missing = endpoint.client().await.unwrap().state().retained_roots()[&id];
     close_client(&mut endpoint).await;
@@ -504,8 +499,7 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     let recovered = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready().channel().clone(),
-        settlement(),
-        Role::Client,
+        hellas_kernel::Side::A,
         origin(),
         content.clone(),
         &Secp256k1Verifier::new(),
@@ -538,12 +532,12 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         hellas_channel::test_support::channel::fetch_policy(),
     ));
     let mut endpoint = hellas_channel::test_support::channel::client_service(
-        ClientEndpoint::new(
+        PaidEndpoint::new(
             ready.clone(),
             hellas_channel::test_support::channel::store_at(
                 root.path(),
                 &ready,
-                Role::Client,
+                hellas_kernel::Side::A,
                 CURSOR,
             )
             .await,
@@ -557,14 +551,13 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         .propose(
             &JobProposal {
                 prepared_input: hellas_channel::test_support::channel::fetch_bundle(1),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
         )
         .await
         .unwrap();
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let id = work_id(ready.channel(), &authorization);
     assert_eq!(
         endpoint
@@ -580,15 +573,24 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
     drop(endpoint);
 
     // Metadata-only replay: the authorization survives, the body does not.
-    let store =
-        hellas_channel::test_support::channel::store_at(root.path(), &ready, Role::Client, CURSOR)
-            .await;
+    let store = hellas_channel::test_support::channel::store_at(
+        root.path(),
+        &ready,
+        hellas_kernel::Side::A,
+        CURSOR,
+    )
+    .await;
     assert_eq!(
         store.state().job_book().pending_proposal(),
         None,
         "the unreconstructable proposal no longer holds the slot",
     );
-    assert_eq!(store.state().proposal_nonce_high_water(), 1);
+    assert_eq!(
+        store
+            .state()
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
+        1
+    );
     assert_eq!(
         store.state().job_by_id(id).map(JobState::phase),
         Some(JobPhase::HalfSigned),
@@ -596,7 +598,7 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
     );
 
     let mut endpoint = hellas_channel::test_support::channel::client_service(
-        ClientEndpoint::new(ready.clone(), store, client()).unwrap(),
+        PaidEndpoint::new(ready.clone(), store, client()).unwrap(),
         ready.clone(),
     )
     .await;
@@ -604,14 +606,13 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         .propose(
             &JobProposal {
                 prepared_input: hellas_channel::test_support::channel::fetch_bundle(2),
-                deadlines: deadlines(),
             },
             &hellas_channel::test_support::channel::program_content().await,
             None,
         )
         .await
         .expect("a fresh proposal is admitted after the release");
-    let next = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    let next = WorkAuthorization::decode(&request.authorization).unwrap();
     assert_eq!(next.proposal_nonce, 2, "the burned nonce is not reused");
     assert_eq!(
         endpoint
@@ -629,9 +630,9 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
 async fn the_service_answers_a_refusal_over_the_same_wire() {
     let provider_root = temp();
     // A provider that has processed no block cannot measure a deadline.
-    let endpoint = match ProviderEndpoint::new(
+    let endpoint = match PaidEndpoint::new(
         ready(),
-        store(provider_root.path(), Role::Provider).await,
+        store(provider_root.path(), hellas_kernel::Side::B).await,
         provider(),
     ) {
         Ok(endpoint) => endpoint,
@@ -709,7 +710,7 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
     close_client(&mut endpoint).await;
     drop(endpoint);
 
-    let reopened = store(root.path(), Role::Client).await;
+    let reopened = store(root.path(), hellas_kernel::Side::A).await;
     let Some(job) = reopened.state().jobs().next() else {
         panic!("the journal holds the proposal the caller was handed");
     };
@@ -725,7 +726,9 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
         "replay keeps only retained references until the body is used"
     );
     assert_eq!(
-        hellas_rpc::protocol::content::encode_reference(job.authorization().input_content),
+        hellas_rpc::protocol::content::encode_reference(hellas_channel::model::work::rpc_content(
+            job.authorization().input_content
+        )),
         request.prepared_input
     );
 }
@@ -734,15 +737,8 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
 async fn a_proposal_refused_before_signing_leaves_no_job() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    // Terminal deadline inside the measured dispatch and delivery
-    // margins: legal, ordered, and unreachable.
     let unreachable = JobProposal {
-        prepared_input: bundle(1),
-        deadlines: JobDeadlines {
-            acceptance: 11,
-            terminal: 12,
-            payment: 30,
-        },
+        prepared_input: foreign_runner_bundle(),
     };
     let refused = endpoint
         .propose(
@@ -752,8 +748,8 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
         )
         .await;
     assert!(
-        matches!(refused, Err(ProposeError::Setup(_))),
-        "an unreachable terminal deadline is refused, got {refused:?}",
+        matches!(refused, Err(ProposeError::Record(_))),
+        "a proposal with the wrong runner is refused, got {refused:?}",
     );
     assert!(
         endpoint
@@ -768,7 +764,7 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
     close_client(&mut endpoint).await;
     drop(endpoint);
     assert!(
-        store(root.path(), Role::Client)
+        store(root.path(), hellas_kernel::Side::A)
             .await
             .state()
             .jobs()
@@ -848,11 +844,11 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
         hellas_rpc::protocol::invocation::Admission::evaluator("other/evaluator".into());
     let changed = ready_with_descriptor(descriptor_with_policy(policy));
     let reopened = at_height(
-        store(root.path(), Role::Client).await,
-        proposal(1).deadlines.acceptance + 1,
+        store(root.path(), hellas_kernel::Side::A).await,
+        deadlines().acceptance.get() + 1,
     )
     .await;
-    let mut endpoint = ClientEndpoint::new(changed, reopened, client()).unwrap();
+    let mut endpoint = PaidEndpoint::new(changed, reopened, client()).unwrap();
     let resumed = endpoint
         .client()
         .await
@@ -867,7 +863,7 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
             .await
             .unwrap()
             .state()
-            .proposal_nonce_high_water(),
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
         1
     );
     assert_eq!(accept_seeded(&provider_service, &resumed).await, response);
@@ -912,7 +908,7 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
             .await
             .unwrap()
             .state()
-            .proposal_nonce_high_water(),
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
         1
     );
     assert_eq!(
@@ -957,7 +953,7 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
             .await
             .unwrap()
             .state()
-            .proposal_nonce_high_water(),
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
         2
     );
     let pending = endpoint
@@ -1140,7 +1136,7 @@ async fn a_lost_reply_blocks_new_nonces_across_restart_and_malformed_replies() {
             .await
             .unwrap()
             .state()
-            .proposal_nonce_high_water(),
+            .proposal_nonce_high_water(hellas_kernel::Side::A),
         1
     );
     assert_eq!(
@@ -1199,7 +1195,10 @@ async fn an_acceptance_with_no_proposal_has_nothing_to_answer() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
     let authorization = authorization(1, 1);
-    let signature = provider().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let signature = provider().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::B,
+    ));
     let response = accepted_response(signature);
     let refused = endpoint.client().await.unwrap().accepted(&response).await;
     assert!(
@@ -1223,7 +1222,10 @@ async fn a_co_signature_from_another_key_is_not_an_acceptance() {
         panic!("the proposal is built");
     };
     let authorization = authorization(1, 1);
-    let forged = stranger().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let forged = stranger().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     let refused = endpoint
         .client()
         .await
@@ -1394,7 +1396,7 @@ async fn the_co_signature_is_on_the_disk_before_it_is_answered() {
     let signature = accepted_signature(&response);
     close_provider(endpoint).await;
 
-    let reopened = store(root.path(), Role::Provider).await;
+    let reopened = store(root.path(), hellas_kernel::Side::B).await;
     let Some(job) = reopened.state().jobs().next() else {
         panic!("the journal holds the job it answered for");
     };
@@ -1414,7 +1416,11 @@ async fn nothing_is_journaled_for_a_proposal_that_is_refused() {
     // thing `check_authorization` compares.
     let mut foreign = authorization(1, 1);
     foreign.channel_id = Digest::from_bytes([0x00; 32]);
-    let signature = client().sign(signing_hash(work_id(ready().channel(), &foreign)));
+    let signature = client().sign(
+        ready()
+            .channel()
+            .job_consent(work_id(ready().channel(), &foreign), hellas_kernel::Side::A),
+    );
     let response = accept_seeded(&endpoint, &request(&foreign, signature, 1)).await;
 
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
@@ -1427,7 +1433,7 @@ async fn nothing_is_journaled_for_a_proposal_that_is_refused() {
     );
     close_provider(endpoint).await;
     assert!(
-        store(root.path(), Role::Provider)
+        store(root.path(), hellas_kernel::Side::B)
             .await
             .state()
             .jobs()
@@ -1451,7 +1457,10 @@ async fn a_price_the_policy_does_not_fix_is_refused_before_anything_is_journaled
     let endpoint = provider_service(root.path()).await;
     let mut overpriced = authorization(1, 1);
     overpriced.price = PRICE + 1;
-    let signature = client().sign(signing_hash(work_id(ready().channel(), &overpriced)));
+    let signature = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &overpriced),
+        hellas_kernel::Side::A,
+    ));
     let response = accept_seeded(&endpoint, &request(&overpriced, signature, 1)).await;
 
     assert_eq!(
@@ -1468,7 +1477,7 @@ async fn a_price_the_policy_does_not_fix_is_refused_before_anything_is_journaled
     );
     close_provider(endpoint).await;
     assert!(
-        store(root.path(), Role::Provider)
+        store(root.path(), hellas_kernel::Side::B)
             .await
             .state()
             .jobs()
@@ -1508,8 +1517,8 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
     // Both sides restart. The provider is past acceptance and close-only,
     // while the client still has only its own signature.
     let late = at_height(
-        store(root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        store(root.path(), hellas_kernel::Side::B).await,
+        deadlines().acceptance.get() + 1,
     )
     .await;
     let service = WorkService::close_only(CloseEndpoint::new(late, provider()).unwrap());
@@ -1528,7 +1537,13 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .await
         .unwrap();
     let mut forged = resumed.clone();
-    forged.client_signature = stranger().sign(signing_hash(id)).as_bytes().to_vec();
+    forged.client_signature = stranger()
+        .sign(hellas_channel::test_support::channel::job_consent(
+            id,
+            hellas_kernel::Side::A,
+        ))
+        .as_bytes()
+        .to_vec();
     assert_eq!(
         refusal_code(&service.accept(&forged, None).await),
         WorkRefusalCode::Invalid,
@@ -1571,7 +1586,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .close()
         .await;
     drop(service);
-    let mut ended = store(root.path(), Role::Provider).await;
+    let mut ended = store(root.path(), hellas_kernel::Side::B).await;
     ended
         .commit(
             ChannelRecord::JobTerminated {
@@ -1602,9 +1617,12 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
 async fn a_crash_between_the_two_commits_co_signs_on_retry() {
     let root = temp();
     // A provider that journaled the proposal and died before signing.
-    let mut store = store_at_cursor(root.path(), Role::Provider).await;
+    let mut store = store_at_cursor(root.path(), hellas_kernel::Side::B).await;
     let authorization = authorization(1, 1);
-    let signature = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let signature = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     hellas_channel::test_support::channel::commit(
         &mut store,
         ChannelRecord::JobProposed {
@@ -1638,9 +1656,9 @@ async fn a_crash_between_the_two_commits_co_signs_on_retry() {
 #[tokio::test]
 async fn a_provider_with_no_finalized_block_is_not_ready() {
     let root = temp();
-    let Ok(endpoint) = ProviderEndpoint::new(
+    let Ok(endpoint) = PaidEndpoint::new(
         ready(),
-        store(root.path(), Role::Provider).await,
+        store(root.path(), hellas_kernel::Side::B).await,
         provider(),
     ) else {
         panic!("the endpoint binds");
@@ -1658,11 +1676,11 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
     let client_root = temp();
     let provider_root = temp();
     let late = at_height(
-        store(provider_root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        store(provider_root.path(), hellas_kernel::Side::B).await,
+        deadlines().acceptance.get() + 1,
     )
     .await;
-    let service = WorkService::new(ProviderEndpoint::new(ready(), late, provider()).unwrap());
+    let service = WorkService::new(PaidEndpoint::new(ready(), late, provider()).unwrap());
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
     let mut endpoint = client_endpoint(client_root.path()).await;
@@ -1711,7 +1729,10 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         .clone();
     let id = job.work_id();
     assert_eq!(job.phase(), JobPhase::HalfSigned);
-    assert_eq!(job.authorization().retention, hellas_rpc::Retention::Retain);
+    assert_eq!(
+        job.authorization().retention,
+        hellas_kernel::WorkRetention::Retain
+    );
     let signed = endpoint
         .client()
         .await
@@ -1786,11 +1807,11 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
 async fn an_authorization_past_its_acceptance_deadline_expires() {
     let root = temp();
     let late = at_height(
-        store(root.path(), Role::Provider).await,
-        deadlines().acceptance + 1,
+        store(root.path(), hellas_kernel::Side::B).await,
+        deadlines().acceptance.get() + 1,
     )
     .await;
-    let Ok(endpoint) = ProviderEndpoint::new(ready(), late, provider()) else {
+    let Ok(endpoint) = PaidEndpoint::new(ready(), late, provider()) else {
         panic!("the endpoint binds");
     };
     let endpoint = WorkService::new(endpoint);
@@ -1800,7 +1821,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     close_provider(endpoint).await;
 
     let service = WorkService::close_only(
-        CloseEndpoint::new(store(root.path(), Role::Provider).await, provider()).unwrap(),
+        CloseEndpoint::new(store(root.path(), hellas_kernel::Side::B).await, provider()).unwrap(),
     );
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     let expired = signed_request(1, 1);
@@ -1815,10 +1836,10 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     );
     let mut forged = expired;
     forged.client_signature = stranger()
-        .sign(signing_hash(work_id(
-            ready().channel(),
-            &authorization(1, 1),
-        )))
+        .sign(ready().channel().job_consent(
+            work_id(ready().channel(), &authorization(1, 1)),
+            hellas_kernel::Side::A,
+        ))
         .as_bytes()
         .to_vec();
     assert_eq!(
@@ -1828,10 +1849,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     let fresh = signed_request_with(
         1,
         1,
-        JobDeadlines {
-            acceptance: deadlines().acceptance + 1,
-            ..deadlines()
-        },
+        hellas_channel::test_support::channel::anchor_at(CURSOR + 1),
     );
     assert_eq!(
         refusal_code(&accept_uploaded_service(&service, &fresh).await),
@@ -1849,7 +1867,10 @@ async fn a_bundle_that_is_not_the_committed_one_is_invalid() {
     let endpoint = provider_service(root.path()).await;
     // The authorization commits to bundle 1; the request carries 2.
     let authorization = authorization(1, 1);
-    let signature = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let signature = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     let response = accept_seeded(&endpoint, &request(&authorization, signature, 2)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
     assert!(
@@ -1891,18 +1912,17 @@ async fn a_bundle_the_policy_does_not_allow_is_refused_though_its_digest_matches
         ("a generation policy over the envelope", overlong_bundle()),
         ("a runner that is not the client", foreign_runner_bundle()),
     ] {
-        let authorization = match propose_authorization(
-            ready().channel(),
-            &work_policy(),
-            &payment_policy(),
-            &bundle,
-            1,
-            deadlines(),
-        ) {
-            Ok(authorization) => authorization,
-            Err(error) => panic!("{what} still builds an authorization: {error}"),
-        };
-        let signature = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
+        let mut authorization = authorization(1, 1);
+        let channel = ready().channel().clone();
+        let bytes = bundle.canonical_bytes().unwrap();
+        authorization.input_content =
+            hellas_channel::model::work::work_content(hellas_rpc::ContentRef::for_bytes(&bytes));
+        authorization.prepared_input_digest = prepared_input_digest(&channel, &bundle).unwrap();
+        authorization.request_commitment = bundle.request.commitment().unwrap().digest();
+        let signature = client().sign(ready().channel().job_consent(
+            work_id(ready().channel(), &authorization),
+            hellas_kernel::Side::A,
+        ));
         let Ok(bytes) = bundle.canonical_bytes() else {
             panic!("{what} encodes");
         };
@@ -1940,7 +1960,10 @@ async fn a_forged_client_signature_is_invalid() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
     let authorization = authorization(1, 1);
-    let forged = stranger().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let forged = stranger().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     let response = accept_seeded(&endpoint, &request(&authorization, forged, 1)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
     assert!(
@@ -1997,52 +2020,77 @@ async fn a_signature_of_any_other_length_is_not_a_signature() {
     }
 }
 
-/// The two refusals the measured margins produce, and the reason they
-/// are not the same answer.
-///
-/// A terminal deadline this height can no longer reach is a fact about
-/// the height, and no later one recovers it. A payment deadline too
-/// close to its terminal is a fact about two carried numbers and no
-/// height at all, so it is wrong rather than late.
 #[tokio::test]
-async fn the_measured_margins_separate_a_late_job_from_a_malformed_one() {
+async fn a_proposal_cannot_name_a_different_payload_at_the_current_height() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
-    for (what, deadlines, expected) in [
-        (
-            "a terminal deadline inside the dispatch and delivery margins",
-            JobDeadlines {
-                acceptance: 12,
-                terminal: 13,
-                payment: 100,
-            },
-            WorkRefusalCode::Expired,
-        ),
-        (
-            "a payment deadline under the measured oracle grace",
-            JobDeadlines {
-                acceptance: 50,
-                terminal: 100,
-                payment: 103,
-            },
-            WorkRefusalCode::Invalid,
-        ),
-    ] {
-        let response = accept_seeded(&endpoint, &signed_request_with(1, 1, deadlines)).await;
-        assert_eq!(
-            refusal_code(&response),
-            expected,
-            "{what}: {}",
-            refusal_text(&response),
-        );
-        assert!(
-            endpoint
-                .with_state(|state| state.jobs().next().is_none())
-                .await
-                .unwrap(),
-            "{what} reserved nothing",
-        );
-    }
+    let mut anchor = hellas_channel::test_support::channel::anchor_at(CURSOR);
+    anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x55; 32]);
+    let response = accept_seeded(&endpoint, &signed_request_with(1, 1, anchor)).await;
+    assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
+    assert!(
+        endpoint
+            .with_state(|state| state.jobs().next().is_none())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding_block() {
+    use hellas_channel::test_support::channel::{anchor_at, content_store};
+    use hellas_kernel::Side;
+
+    let root = temp();
+    let location = StoreLocation::for_test(root.path());
+    let opened = CURSOR - 1;
+    let content = content_store(root.path()).await;
+    let mut journal = ChannelStore::open(
+        &location,
+        ready().channel().clone(),
+        Side::B,
+        SetupOrigin {
+            height: opened,
+            payload: payload_at(opened),
+            ..origin()
+        },
+        content.clone(),
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap();
+    content.finish_recovery().await.unwrap();
+    advance(&mut journal, CURSOR).await;
+    journal.rotate().await.unwrap();
+    journal.close().await.unwrap();
+    content.close().await;
+    drop(journal);
+
+    let content = content_store(root.path()).await;
+    let recovered = ChannelStore::recover(
+        &location,
+        ready().channel().clone(),
+        Side::B,
+        content.clone(),
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    content.finish_recovery().await.unwrap();
+    let worker = WorkService::new(PaidEndpoint::new(ready(), recovered, provider()).unwrap());
+    let before = signed_request_with(1, 1, anchor_at(opened - 1));
+    let at_open = signed_request_with(1, 1, anchor_at(opened));
+    let denied = accept_uploaded_service(&worker, &before).await;
+    assert_eq!(refusal_code(&denied), WorkRefusalCode::Invalid);
+    assert!(
+        worker
+            .with_state(|state| state.jobs().next().is_none())
+            .await
+            .unwrap()
+    );
+    let accepted = accept_uploaded_service(&worker, &at_open).await;
+    assert!(matches!(accepted.outcome, Some(Outcome::Accepted(_))));
 }
 
 #[tokio::test]
@@ -2112,36 +2160,25 @@ async fn a_poisoned_endpoint_is_unavailable() {
 #[tokio::test]
 async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     let root = temp();
-    let wrong_role =
-        ProviderEndpoint::new(ready(), store(root.path(), Role::Client).await, provider());
+    let wrong_role = PaidEndpoint::new(
+        ready(),
+        store(root.path(), hellas_kernel::Side::A).await,
+        provider(),
+    );
     assert!(
-        matches!(wrong_role, Err(EndpointError::WrongRole { .. })),
+        matches!(wrong_role, Err(EndpointError::WrongKey { .. })),
         "a client journal is not a provider endpoint, got {wrong_role:?}",
     );
 
     let other = temp();
-    let wrong_key =
-        ProviderEndpoint::new(ready(), store(other.path(), Role::Provider).await, client());
+    let wrong_key = PaidEndpoint::new(
+        ready(),
+        store(other.path(), hellas_kernel::Side::B).await,
+        client(),
+    );
     assert!(
         matches!(wrong_key, Err(EndpointError::WrongKey { .. })),
         "the client's key does not co-sign as the provider, got {wrong_key:?}",
-    );
-
-    let third = temp();
-    let Some(thin) = work_payment_settlement(
-        EdgeValues::new(PAYMENT_VALUE - 1, PAYMENT_RESERVE, Fees::new(0, 0, 0, 0)),
-        OMISSION_BOND,
-    ) else {
-        panic!("a funded edge prices both exits");
-    };
-    let wrong_settlement = ProviderEndpoint::new(
-        ready(),
-        store_with(third.path(), Role::Provider, thin).await,
-        provider(),
-    );
-    assert!(
-        matches!(wrong_settlement, Err(EndpointError::WrongSettlement)),
-        "a store bounded by other funding is not this channel's, got {wrong_settlement:?}",
     );
 
     let fourth = temp();
@@ -2162,8 +2199,7 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     let Ok(other_store) = ChannelStore::open(
         &location,
         elsewhere,
-        settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         other_origin,
         hellas_channel::test_support::channel::content_store(fourth.path()).await,
         &Secp256k1Verifier::new(),
@@ -2172,14 +2208,18 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     else {
         panic!("the other channel's store opens");
     };
-    let wrong_channel = ProviderEndpoint::new(ready(), other_store, provider());
+    let wrong_channel = PaidEndpoint::new(ready(), other_store, provider());
     assert!(
         matches!(wrong_channel, Err(EndpointError::WrongChannel)),
         "another channel's journal is not this channel's, got {wrong_channel:?}",
     );
 
     let fifth = temp();
-    let ok = ClientEndpoint::new(ready(), store(fifth.path(), Role::Client).await, client());
+    let ok = PaidEndpoint::new(
+        ready(),
+        store(fifth.path(), hellas_kernel::Side::A).await,
+        client(),
+    );
     assert!(ok.is_ok(), "the matching triple binds: {ok:?}");
 }
 
@@ -2196,7 +2236,7 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
     // a second call to the same constructor: a swap of two fields of
     // the same width survives a round trip and does not survive this.
     assert_eq!(built.channel_id, channel.id());
-    assert_eq!(built.retention, hellas_rpc::Retention::Retain);
+    assert_eq!(built.retention, hellas_kernel::WorkRetention::Retain);
     assert_eq!(
         built.work_policy_digest,
         hellas_channel::job::policy_digest(channel.network(), channel.id(), &policy).unwrap(),
@@ -2209,19 +2249,19 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
         },
     );
     assert_eq!(built.proposal_nonce, 3);
-    assert_eq!(built.acceptance_deadline, deadlines().acceptance);
-    assert_eq!(built.request_commitment, request.commitment().unwrap());
-    assert_eq!(built.environment_commitment, manifest().content_id());
-    assert_eq!(built.price, payment_policy().fixed_price);
-    assert_eq!(built.terminal_deadline, deadlines().terminal);
-    assert_eq!(built.payment_deadline, deadlines().payment);
-
-    // The three deadlines are distinct, so the three assertions above
-    // are three assertions and not one repeated.
-    assert!(
-        deadlines().acceptance != deadlines().terminal
-            && deadlines().terminal != deadlines().payment,
+    assert_eq!(
+        built.anchor,
+        hellas_channel::test_support::channel::anchor_at(CURSOR)
     );
+    assert_eq!(
+        built.request_commitment,
+        request.commitment().unwrap().digest()
+    );
+    assert_eq!(
+        built.environment_commitment,
+        manifest().content_id().digest()
+    );
+    assert_eq!(built.price, fixed_price());
 }
 
 #[tokio::test]
@@ -2246,8 +2286,8 @@ async fn the_wire_carries_the_authorization_the_signature_covers() {
     );
     assert_eq!(
         request.authorization.get(..2),
-        Some(&[1_u8, 9_u8][..]),
-        "format version 1, private record tag 9",
+        Some(&[1_u8, 33_u8][..]),
+        "format version 1, shared authorization tag 33",
     );
     assert_eq!(
         request.prepared_input,
@@ -2257,15 +2297,21 @@ async fn the_wire_carries_the_authorization_the_signature_covers() {
         ))
     );
 
-    let expected = client().sign(signing_hash(work_id(ready().channel(), &authorization)));
+    let expected = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
     assert_eq!(request.client_signature, expected.as_bytes().to_vec());
     assert!(
         Secp256k1Verifier::new().verify_sig(
             expected,
             client().party_key(),
-            PayloadHash::from_bytes(work_id(ready().channel(), &authorization).into_bytes(),),
+            ready().channel().job_consent(
+                work_id(ready().channel(), &authorization),
+                hellas_kernel::Side::A
+            ),
         ),
-        "the signature on the wire verifies over the work id",
+        "the signature on the wire authorizes this work for side A",
     );
 }
 
@@ -2275,7 +2321,11 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     let client_root = temp();
     let provider_root = temp();
     let mut client = ClientService::new(raw_client_endpoint(client_root.path()).await);
-    client.observer().observe_ready(ready()).await.unwrap();
+    client
+        .observer()
+        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
+        .await
+        .unwrap();
     let observer = client.observer();
     let (client_transport, server_transport) = transport_pair();
     let request = tokio::spawn(async move {
@@ -2292,7 +2342,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     // No server is running yet, so the request must wait for its response.
     tokio::time::timeout(HANG_GUARD, async {
         while observer
-            .with_state(|state| state.proposal_nonce_high_water())
+            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
             .await
             .unwrap()
             == 0
@@ -2302,18 +2352,14 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     })
     .await
     .unwrap();
-    let (bond, payment) = (
-        hellas_channel::test_support::channel::bond_object(),
-        hellas_channel::test_support::channel::payment_object(),
-    );
+    let payment = hellas_channel::test_support::channel::payment_object();
     observer
         .drive()
         .unwrap()
         .observe(&hellas_channel::test_support::channel::observed_at(
             CURSOR + 1,
-            &bond,
             &payment,
-            hellas_kernel::PendingSlot::Absent,
+            None,
         ))
         .await
         .unwrap();
@@ -2330,22 +2376,22 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
 }
 
 #[tokio::test]
-async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit() {
+async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspended_admission() {
     let client_root = temp();
     let provider_root = temp();
     // Journals that have read nothing yet.
     let mut client = ClientService::new(
-        ClientEndpoint::new(
+        PaidEndpoint::new(
             ready(),
-            store(client_root.path(), Role::Client).await,
+            store(client_root.path(), hellas_kernel::Side::A).await,
             client(),
         )
         .unwrap(),
     );
     let provider = WorkService::new(
-        ProviderEndpoint::new(
+        PaidEndpoint::new(
             ready(),
-            store(provider_root.path(), Role::Provider).await,
+            store(provider_root.path(), hellas_kernel::Side::B).await,
             provider(),
         )
         .unwrap(),
@@ -2356,24 +2402,39 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
         Err(EndpointError::ObservationStale)
     ));
     let request = signed_request(1, 1);
-    let mut acceptance = Box::pin(provider.accept(&request, None));
+    let mut acceptance =
+        Box::pin(
+            provider.accept_with_anchor(&request, None, |anchor| async move {
+                anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get())
+            }),
+        );
     assert!(futures::poll!(&mut acceptance).is_pending());
-    // A read older than the certified-age bound is applied, but cannot
-    // admit work on either side.
-    let stale = hellas_channel::test_support::channel::now_ms()
-        - u64::try_from(hellas_channel::work::MAX_CERTIFIED_AGE.as_millis()).unwrap()
-        - 1;
-    let (bond, payment) = (
-        hellas_channel::test_support::channel::bond_object(),
-        hellas_channel::test_support::channel::payment_object(),
-    );
-    let mut observed = hellas_channel::test_support::channel::observed_at(
-        CURSOR,
-        &bond,
-        &payment,
-        hellas_kernel::PendingSlot::Absent,
-    );
-    observed.certified_at_ms = stale;
+    // Once the source is suspended, another read at the same height cannot renew admission.
+    let payment = hellas_channel::test_support::channel::payment_object();
+    let mut observed = hellas_channel::test_support::channel::observed_at(CURSOR, &payment, None);
+
+    client
+        .observer()
+        .drive()
+        .unwrap()
+        .observe(&observed)
+        .await
+        .unwrap();
+    provider
+        .advance_close(&observed, &hellas_channel::test_support::channel::NullSink)
+        .await
+        .unwrap();
+    client
+        .observer()
+        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
+        .await
+        .unwrap();
+    provider
+        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
+        .await
+        .unwrap();
+    client.observer().suspend().await.unwrap();
+    provider.suspend().await.unwrap();
     client
         .observer()
         .drive()
@@ -2386,11 +2447,16 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
         .await
         .unwrap();
     assert_eq!(
-        client.observer().observe_ready(ready()).await,
+        client
+            .observer()
+            .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
+            .await,
         Err(EndpointError::ObservationStale)
     );
     assert_eq!(
-        provider.observe_ready(ready()).await,
+        provider
+            .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
+            .await,
         Err(EndpointError::ObservationStale)
     );
     assert!(matches!(
@@ -2407,7 +2473,7 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
     // A fresh read restores admission.
     observed.height = CURSOR + 1;
     observed.payload = payload_at(CURSOR + 1);
-    observed.certified_at_ms = hellas_channel::test_support::channel::now_ms();
+
     client
         .observer()
         .drive()
@@ -2415,11 +2481,16 @@ async fn managed_observers_start_closed_and_stale_certified_reads_cannot_admit()
         .observe(&observed)
         .await
         .unwrap();
-    client.observer().observe_ready(ready()).await.unwrap();
+    let fresh = hellas_channel::test_support::channel::ready_of(&descriptor(), observed.height);
+    client
+        .observer()
+        .observe_ready(fresh, hellas_channel::test_support::channel::now_ms())
+        .await
+        .unwrap();
     assert!(client.readiness().await.is_ok());
     assert_eq!(
         client
-            .with_state(|state| state.proposal_nonce_high_water())
+            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
             .await
             .unwrap(),
         0

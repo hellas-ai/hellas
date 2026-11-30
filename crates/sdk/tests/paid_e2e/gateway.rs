@@ -98,8 +98,11 @@ fn gateway_waits_for_slow_funding_finality() {
                     .with_state(|state| {
                         assert_eq!(state.jobs().count(), 0);
                         assert_eq!(state.terminals().count(), 1);
-                        assert_eq!(state.proposal_nonce_high_water(), 1);
-                        assert_eq!(state.ledger().credited_cumulative(), PRICE);
+                        assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
+                        assert_eq!(
+                            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                            PRICE
+                        );
                     })
                     .await
                     .unwrap();

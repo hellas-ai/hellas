@@ -61,7 +61,12 @@ pub(crate) async fn prepare(
 ) -> Result<(u64, PreparedInvocation)> {
     let descriptor = session.descriptor();
     let channel = descriptor.channel().id();
-    let runner = hellas_auth::PublicKey::Secp256k1(descriptor.channel().provider_key().to_bytes());
+    let runner = hellas_auth::PublicKey::Secp256k1(
+        descriptor
+            .channel()
+            .signer(hellas_kernel::Side::B)
+            .to_bytes(),
+    );
     let policy = descriptor.invocation_policy();
     let request_nonce = |nonce| {
         purchase.map_or_else(
@@ -84,13 +89,19 @@ pub(crate) async fn prepare(
     let (next, retained) = session
         .with_state(|state| {
             (
-                state.proposal_nonce_high_water().checked_add(1),
+                state.proposal_nonce_high_water(state.side()).checked_add(1),
                 state
                     .jobs()
                     .filter(|entry| {
-                        entry.authorization().payment_deadline >= state.cursor().0
-                            && (entry.phase() != hellas_channel::work_store::JobPhase::HalfSigned
-                                || entry.authorization().acceptance_deadline >= state.cursor().0)
+                        state
+                            .channel()
+                            .deadlines(entry.authorization())
+                            .is_ok_and(|d| {
+                                d.payment.get() >= state.cursor().0
+                                    && (entry.phase()
+                                        != hellas_channel::work_store::JobPhase::HalfSigned
+                                        || d.acceptance.get() >= state.cursor().0)
+                            })
                     })
                     .map(|entry| *entry.authorization())
                     .collect::<Vec<_>>(),
@@ -104,10 +115,10 @@ pub(crate) async fn prepare(
     {
         let prepared = prepare(nonce)?;
         let content = ContentRef::for_bytes(&prepared.canonical_bytes()?);
-        if retained
-            .iter()
-            .any(|auth| auth.proposal_nonce == nonce && auth.input_content == content)
-            || next == Some(nonce)
+        if retained.iter().any(|auth| {
+            auth.proposal_nonce == nonce
+                && auth.input_content == hellas_channel::model::work::work_content(content)
+        }) || next == Some(nonce)
         {
             return Ok((nonce, prepared));
         }
@@ -121,7 +132,10 @@ pub(crate) async fn prepare(
         let mut found = None;
         for authorization in retained {
             let prepared = prepare(authorization.proposal_nonce)?;
-            if ContentRef::for_bytes(&prepared.canonical_bytes()?) == authorization.input_content {
+            if hellas_channel::model::work::work_content(ContentRef::for_bytes(
+                &prepared.canonical_bytes()?,
+            )) == authorization.input_content
+            {
                 if found.is_some() {
                     return Err(PaidClientError::AmbiguousRecovery.into());
                 }
@@ -156,7 +170,7 @@ async fn transact_inner(
     if let Some(purchase) = options.purchase.as_deref() {
         purchase.ensure_chain(session)?;
     }
-    let quoted = session.descriptor().payment_policy().fixed_price;
+    let quoted = session.descriptor().fixed_price();
     if quoted != job.price() {
         return Err(TransactError::Price {
             quoted,
@@ -168,7 +182,7 @@ async fn transact_inner(
     if let Some(purchase) = options.purchase.as_deref_mut() {
         purchase.begin(
             session.descriptor().channel().id(),
-            session.descriptor().bond_edge(),
+            session.setup_id(),
             nonce,
             prepared.request.commitment()?.digest(),
         )?;
@@ -176,7 +190,7 @@ async fn transact_inner(
     let content = job.content();
     let result = session
         .run_prepared(
-            Some(prepared),
+            Some((prepared, job.source_hints())),
             &content,
             false,
             options.progress,

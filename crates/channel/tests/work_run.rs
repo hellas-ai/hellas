@@ -13,19 +13,19 @@ use support::temp;
 use hellas_auth::Digest;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_channel::job::propose as propose_authorization;
-use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor, WorkSetupError};
-use hellas_channel::model::work::{PaidJobAuthorizationV2, result_digest, signing_hash, work_id};
+use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
+use hellas_channel::model::work::{WorkAuthorization, result_digest, signing_hash, work_id};
 use hellas_channel::test_support::channel::{
     CURSOR, PRICE, PROMPT_TOKENS, advance, bundle, bundle_bytes, client, commit, deadlines,
-    descriptor, descriptor_with, invocation_request, manifest, origin, payment_policy, provider,
-    provider_producer, settlement, work_policy,
+    descriptor, descriptor_with, fixed_price, invocation_request, manifest, origin, provider,
+    provider_producer, work_policy,
 };
 use hellas_channel::work::{
-    BackendFault, ProviderEndpoint, RunAdmission, RunError, RunOutcome, WorkBackend, WorkService,
+    BackendFault, PaidEndpoint, RunAdmission, RunError, RunOutcome, WorkBackend, WorkService,
     run_accepted_work,
 };
 use hellas_channel::work_store::{
-    ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, Role, TerminalOutcome,
+    ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, TerminalOutcome,
     WorkStoreError,
 };
 use hellas_kernel::{Secp256k1Verifier, SigVerifier as _};
@@ -40,7 +40,7 @@ mod support;
 
 /// The last height at which the signed margins still fit before the
 /// terminal deadline.
-const LAST_DISPATCH: u64 = deadlines().terminal - 6;
+const LAST_DISPATCH: u64 = deadlines().terminal.get() - 2;
 
 fn producer(byte: u8) -> ProducerSigningKey {
     let Ok(key) = ProducerSigningKey::from_secret_bytes([byte; 32]) else {
@@ -83,11 +83,12 @@ async fn close_content(service: &WorkService) {
 }
 
 async fn store_at(root: &std::path::Path, height: u64) -> ChannelStore {
-    hellas_channel::test_support::channel::store_at(root, &ready(), Role::Provider, height).await
+    hellas_channel::test_support::channel::store_at(root, &ready(), hellas_kernel::Side::B, height)
+        .await
 }
 
-fn endpoint(store: ChannelStore) -> ProviderEndpoint {
-    match ProviderEndpoint::new(ready(), store, provider()) {
+fn endpoint(store: ChannelStore) -> PaidEndpoint {
+    match PaidEndpoint::new(ready(), store, provider()) {
         Ok(endpoint) => endpoint,
         Err(error) => panic!("the fixture provider endpoint binds: {error}"),
     }
@@ -99,14 +100,15 @@ fn serving(store: ChannelStore) -> WorkService {
 
 // ── The prepared inputs a job executes from ───────────────────────────
 
-fn authorization(nonce: u8) -> PaidJobAuthorizationV2 {
+fn authorization(nonce: u8) -> WorkAuthorization {
     match propose_authorization(
         ready().channel(),
+        hellas_kernel::Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(nonce),
         u64::from(nonce),
-        deadlines(),
+        hellas_channel::test_support::channel::anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -125,7 +127,10 @@ async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
         store,
         ChannelRecord::JobProposed {
             authorization,
-            client_signature: client().sign(signing_hash(id)),
+            client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
+                id,
+                hellas_kernel::Side::A,
+            )),
             prepared_input: bundle_bytes(nonce).into(),
 
             retained_tree: None,
@@ -136,7 +141,9 @@ async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
         store,
         ChannelRecord::JobAccepted {
             work_id: id,
-            provider_signature: provider().sign(signing_hash(id)),
+            provider_signature: provider().sign(
+                hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
+            ),
 
             retained_tree: None,
         },
@@ -583,11 +590,12 @@ async fn the_last_height_the_margins_fit_is_the_last_that_may_run() {
             assert_eq!(backend.calls(), 1);
             continue;
         }
-        let Err(RunError::Setup(WorkSetupError::TerminalUnreachable { terminal, .. })) = outcome
+        let Err(RunError::Store(hellas_channel::work_store::WorkStoreError::Channel(
+            hellas_channel::work_store::ChannelStateError::DispatchLate { .. },
+        ))) = outcome
         else {
             panic!("at {height} the margins do not fit: {outcome:?}");
         };
-        assert_eq!(terminal, deadlines().terminal);
         assert_eq!(backend.calls(), 0, "nothing was invoked");
         assert_eq!(
             phase_of(&service).await,
@@ -608,7 +616,10 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
         &mut store,
         ChannelRecord::JobProposed {
             authorization,
-            client_signature: client().sign(signing_hash(id)),
+            client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
+                id,
+                hellas_kernel::Side::A,
+            )),
             prepared_input: bundle_bytes(1).into(),
 
             retained_tree: None,
@@ -645,7 +656,9 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
         &mut store,
         ChannelRecord::JobAccepted {
             work_id: id,
-            provider_signature: provider().sign(signing_hash(id)),
+            provider_signature: provider().sign(
+                hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
+            ),
 
             retained_tree: None,
         },

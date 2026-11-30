@@ -20,6 +20,12 @@ pub struct AllowanceTerms {
     pub allow_account_backed: bool,
 }
 
+fn owner_paid_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<hellas_channel::model::paid_policy::PaidPolicy>, D::Error> {
+    hellas_channel::model::paid_policy::deserialize_owner_config(deserializer).map(Box::new)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum WorkControlCommand {
@@ -28,6 +34,7 @@ pub enum WorkControlCommand {
     },
     SetPaidPolicy {
         expected_revision: Revision,
+        #[serde(deserialize_with = "owner_paid_policy")]
         policy: Box<hellas_channel::model::paid_policy::PaidPolicy>,
     },
     Catalogue,

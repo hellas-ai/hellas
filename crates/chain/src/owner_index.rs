@@ -15,7 +15,7 @@ use std::{
 /// Coin holdings shared by the replay index and authenticated owner tree.
 pub(crate) fn coin_holdings(coin: Coin) -> impl Iterator<Item = (SettlementKey, u8, u64)> {
     std::iter::once((coin.owner, HOLDING_COIN, coin.value)).chain(
-        coin.delegate
+        coin.delegate()
             .filter(|delegate| *delegate != coin.owner)
             .map(|delegate| (delegate, HOLDING_DELEGATED, 0)),
     )
@@ -23,19 +23,22 @@ pub(crate) fn coin_holdings(coin: Coin) -> impl Iterator<Item = (SettlementKey, 
 
 /// Every authority or destination key committed by an edge, once each.
 pub(crate) fn edge_keys(parties: Parties) -> BTreeSet<SettlementKey> {
-    [parties.maker(), parties.taker()]
+    [
+        parties.get(hellas_kernel::Side::A),
+        parties.get(hellas_kernel::Side::B),
+    ]
+    .into_iter()
+    .flat_map(|party| {
+        [
+            Some(party.owner()),
+            Some(party.signer()),
+            party.payout_delegation().key(),
+        ]
         .into_iter()
-        .flat_map(|party| {
-            [
-                Some(party.owner()),
-                Some(party.signer()),
-                party.payout_delegate(),
-            ]
-            .into_iter()
-            .flatten()
-            .map(SettlementKey::from)
-        })
-        .collect()
+        .flatten()
+        .map(SettlementKey::from)
+    })
+    .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +337,11 @@ impl State {
                 if self.kind_of(&edge_id).is_some() {
                     return Err(OwnerIndexError::OutputCollision { id: edge_id });
                 }
-                for id in funding.maker().iter().chain(funding.taker()) {
+                for id in funding
+                    .get(hellas_kernel::Side::A)
+                    .iter()
+                    .chain(funding.get(hellas_kernel::Side::B))
+                {
                     self.remove_coin(&coin_object_id(*id))?;
                 }
                 self.insert_edge(edge_id, terms.parties())

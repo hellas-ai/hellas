@@ -2,8 +2,8 @@
 use super::super::job::Job;
 use hellas_auth::Digest;
 use hellas_auth::authority::PrincipalId;
-use hellas_channel::model::work::{PaidJobAuthorizationV2, PrivateRecord, work_id};
-use hellas_kernel::EdgeId;
+use hellas_channel::model::bundle::SetupId;
+use hellas_channel::model::work::{PrivateRecord, WorkAuthorization, work_id};
 use hellas_private::Durability;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -114,7 +114,7 @@ struct Record {
 #[serde(deny_unknown_fields)]
 struct Proposal {
     channel: [u8; 32],
-    bond: [u8; 32],
+    setup_id: [u8; 32],
     nonce: u64,
     request_commitment: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,11 +167,11 @@ pub struct Purchase {
     record: Record,
 }
 impl Purchase {
-    pub(crate) fn bound_channel(&self) -> Option<(Digest, EdgeId)> {
+    pub(crate) fn bound_channel(&self) -> Option<(Digest, SetupId)> {
         self.record.proposal.as_ref().map(|proposal| {
             (
                 Digest::from_bytes(proposal.channel),
-                EdgeId::from_bytes(proposal.bond),
+                SetupId::from_bytes(proposal.setup_id),
             )
         })
     }
@@ -301,14 +301,14 @@ impl Purchase {
             return Err(PurchaseError::Identity);
         }
         if let Some(accepted) = &proposal.accepted {
-            let authorization = PaidJobAuthorizationV2::decode(&accepted.authorization)
+            let authorization = WorkAuthorization::decode(&accepted.authorization)
                 .map_err(|_| PurchaseError::Identity)?;
             let work = Digest::from_bytes(accepted.work);
             if authorization.channel_id != channel
+                || authorization.worker == state.side()
                 || authorization.proposal_nonce != proposal.nonce
                 || authorization.price != self.record.price
-                || *authorization.request_commitment.digest().as_bytes()
-                    != proposal.request_commitment
+                || *authorization.request_commitment.as_bytes() != proposal.request_commitment
                 || work_id(state.channel(), &authorization) != work
             {
                 return Err(PurchaseError::Identity);
@@ -320,12 +320,12 @@ impl Purchase {
                 return Ok(Some(work));
             }
         }
-        let Some(job) = state
-            .jobs()
-            .find(|job| job.authorization().proposal_nonce == proposal.nonce)
-        else {
+        let Some(job) = state.jobs_paid_by(state.side()).find(|job| {
+            job.authorization().worker == state.side().other()
+                && job.authorization().proposal_nonce == proposal.nonce
+        }) else {
             return if proposal.accepted.is_some()
-                || proposal.nonce <= state.proposal_nonce_high_water()
+                || proposal.nonce <= state.proposal_nonce_high_water(state.side())
             {
                 Err(self.unfinished(
                     "the proposal nonce was consumed but no active request-bound acceptance remains",
@@ -341,7 +341,7 @@ impl Purchase {
         if job.provider_signature().is_none() {
             return Ok(None);
         }
-        if proposal.request_commitment != *authorization.request_commitment.digest().as_bytes() {
+        if proposal.request_commitment != *authorization.request_commitment.as_bytes() {
             return Err(PurchaseError::Identity);
         }
         // Retained input additionally checks this job and attempt's request
@@ -418,10 +418,10 @@ impl Purchase {
 
     /// Check a session's channel against the target and any recorded proposal.
     /// Before a proposal, any retained channel to the target may serve it.
-    pub(crate) fn ensure_channel(&self, channel: Digest, bond: EdgeId) -> Result<()> {
+    pub(crate) fn ensure_channel(&self, channel: Digest, setup_id: SetupId) -> Result<()> {
         if self.record.target.is_none()
             || self.record.proposal.as_ref().is_some_and(|proposal| {
-                proposal.channel != *channel.as_bytes() || proposal.bond != bond.to_bytes()
+                proposal.channel != *channel.as_bytes() || proposal.setup_id != setup_id.to_bytes()
             })
         {
             return Err(PurchaseError::Identity);
@@ -445,12 +445,12 @@ impl Purchase {
             None => Ok(None),
         }
     }
-    /// Channel, bond, nonce and its exact request binding must survive
+    /// Channel, setup_id, nonce and its exact request binding must survive
     /// together, before any proposal can leave the process.
     pub(crate) fn begin(
         &mut self,
         channel: Digest,
-        bond: EdgeId,
+        setup_id: SetupId,
         nonce: u64,
         request_commitment: Digest,
     ) -> Result<()> {
@@ -459,7 +459,7 @@ impl Purchase {
         }
         let proposal = Proposal {
             channel: *channel.as_bytes(),
-            bond: bond.to_bytes(),
+            setup_id: setup_id.to_bytes(),
             nonce,
             request_commitment: *request_commitment.as_bytes(),
             accepted: self
@@ -549,7 +549,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let job = job();
         let channel = Digest::from_bytes([1; 32]);
-        let bond = EdgeId::from_bytes([2; 32]);
+        let setup_id = SetupId::from_bytes([2; 32]);
         let work = Digest::from_bytes([7; 32]);
         for paid in [false, true] {
             let path = root.path().join(if paid { "paid" } else { "rejected" });
@@ -557,7 +557,7 @@ mod tests {
                 let mut purchase = Purchase::open_tracked(&tracked(&path), &job).unwrap();
                 purchase.bind_target(target()).unwrap();
                 purchase
-                    .begin(channel, bond, 3, Digest::from_bytes([4; 32]))
+                    .begin(channel, setup_id, 3, Digest::from_bytes([4; 32]))
                     .unwrap();
                 if paid {
                     purchase.paid(work).unwrap();
@@ -576,7 +576,7 @@ mod tests {
             let recovered =
                 Purchase::open_existing_tracked(&tracked(&path), job.digest(), job.price())
                     .unwrap();
-            assert_eq!(recovered.bound_channel(), Some((channel, bond)));
+            assert_eq!(recovered.bound_channel(), Some((channel, setup_id)));
             assert_eq!(recovered.outcome(), Some((work, paid)));
             assert!(recovered.has_proposal_intent());
         }
@@ -588,7 +588,7 @@ mod tests {
         let path = root.path().join("purchase");
         let job = job();
         let channel = Digest::from_bytes([1; 32]);
-        let bond = EdgeId::from_bytes([2; 32]);
+        let setup_id = SetupId::from_bytes([2; 32]);
         {
             let mut attempt = Purchase::open_tracked(&tracked(&path), &job).unwrap();
             assert!(attempt.bind_target(target()).unwrap());
@@ -601,19 +601,19 @@ mod tests {
         assert!(!attempt.bind_target(target()).unwrap());
         assert_eq!(attempt.nonce(channel).unwrap(), None);
         attempt
-            .begin(channel, bond, 3, Digest::from_bytes([4; 32]))
+            .begin(channel, setup_id, 3, Digest::from_bytes([4; 32]))
             .unwrap();
         assert_eq!(attempt.nonce(channel).unwrap(), Some(3));
-        attempt.ensure_channel(channel, bond).unwrap();
+        attempt.ensure_channel(channel, setup_id).unwrap();
         assert!(
             attempt
-                .ensure_channel(Digest::from_bytes([8; 32]), bond)
+                .ensure_channel(Digest::from_bytes([8; 32]), setup_id)
                 .is_err()
         );
         let before = std::fs::read(&path).unwrap();
         assert!(
             attempt
-                .begin(channel, bond, 3, Digest::from_bytes([5; 32]))
+                .begin(channel, setup_id, 3, Digest::from_bytes([5; 32]))
                 .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);

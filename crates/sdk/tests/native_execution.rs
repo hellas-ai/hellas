@@ -54,13 +54,13 @@ use hellas_chain::test_support::devnet::{
     Devnet, DevnetConfig, GenesisOwner, OwnerKind, delegate_allocation, run,
 };
 use hellas_chain::{FinalizedWorkView as _, LightClient as _};
-use hellas_channel::model::work::{JobPaymentPolicyV2, PaidChannelPolicyV1};
+use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_channel::test_support::{HANG_GUARD, enrollment, test_responses_contract};
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
     FetchRequestView, MockFetchProvider, PreparedFetchRequest, ProjectedFetch,
 };
-use hellas_kernel::{CoinId, EdgeValues, Fees, Key, Secp256k1Signer};
+use hellas_kernel::{CoinId, Key, Secp256k1Signer};
 use hellas_rpc::output::{OutputEvent, StopReason, TextChannel};
 use hellas_rpc::protocol::invocation::{
     self as invocation, Admission, InvocationPolicy, Limits, PreparedInvocation,
@@ -108,13 +108,14 @@ async fn source_content(objects: impl IntoIterator<Item = Vec<u8>>) -> (LocalSto
 const PRICE: u64 = 10;
 /// The client's genesis allocation, all of which funds the payment edge.
 const CLIENT_FUNDING: u64 = 201;
-/// The provider's genesis allocation, all of which it stakes. Not equal
-/// to [`PRICE`], so returned principal and earnings are told apart.
-const PROVIDER_STAKE: u64 = 12;
+/// The provider's genesis allocation, distinct from its job earnings.
+const PROVIDER_PRINCIPAL: u64 = 12;
 /// One over half the funding.
-const OMISSION_BOND: u64 = 101;
-/// The height the bond times out at.
-const BOND_TIMEOUT: u64 = 200;
+const CLIENT_DEPOSIT: u64 = 101;
+/// Finalized blocks in an automatic channel's admission horizon.
+const CHANNEL_LIFETIME: u64 = 200;
+/// Prevent synthetic block production from exhausting a live job's admission window.
+const PAID_JOB_SEAL_PERIOD: Duration = Duration::from_secs(1);
 const OFFLINE_OWNER: GenesisOwner = GenesisOwner {
     kind: OwnerKind::Native,
     secret_scalar: [0x18; 32],
@@ -127,7 +128,7 @@ const BODY: &[u8] = br#"{"model":"fixture","input":"sdk-paid-e2e","max_output_to
 const PROVIDER_OWNER: GenesisOwner = GenesisOwner {
     kind: OwnerKind::Passkey,
     secret_scalar: [0x11; 32],
-    balance: PROVIDER_STAKE,
+    balance: PROVIDER_PRINCIPAL,
 };
 /// The client's genesis owner: the `FRIEND` actor's passkey.
 const CLIENT_OWNER: GenesisOwner = GenesisOwner {
@@ -361,24 +362,51 @@ fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig 
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
     hellas_channel::model::paid_policy::PaidPolicy {
-        channel_policy: PaidChannelPolicyV1 {
-            compute_credit_limit: 40,
-            delivery_credit_limit: 40,
-        },
+        timing: hellas_kernel::ChannelTiming {
+            admission: 16,
+            dispatch: 4,
+            delivery: 60,
+            grace: 32,
+            response: 12,
+            filing: 0,
+            evidence: 0,
+        }
+        .into(),
+        channel_policy: PaidChannelPolicy::one_way(40, 40),
         invocation_policy: work_policy(),
-        payment_policy: JobPaymentPolicyV2 {
-            fixed_price: PRICE,
-            dispatch_margin_blocks: 4,
-            delivery_margin_blocks: 2,
-            oracle_grace_blocks: 6,
-        },
-        expected_payment_values: EdgeValues::new(CLIENT_FUNDING, 0, Fees::ZERO),
-        jobs_per_channel: 10,
+        fixed_price: PRICE,
         offers: hellas_channel::model::paid_policy::OfferPolicy {
-            max_stake_per_client: PROVIDER_STAKE,
-            bond_lifetime_blocks: BOND_TIMEOUT,
+            fee_payer: hellas_kernel::Side::A,
+            a: hellas_kernel::SideTerms {
+                cap: CLIENT_FUNDING - CLIENT_DEPOSIT,
+                deposit: CLIENT_DEPOSIT,
+                penalty: hellas_kernel::Penalty {
+                    understate: CLIENT_DEPOSIT,
+                    miss: 0,
+                    violation: 0,
+                },
+                route: hellas_kernel::PenaltyRoute {
+                    award: CLIENT_DEPOSIT,
+                    remainder: None,
+                },
+                job_price_max: 0,
+            },
+            b: hellas_kernel::SideTerms {
+                cap: 0,
+                deposit: 0,
+                penalty: hellas_kernel::Penalty {
+                    understate: 0,
+                    miss: 0,
+                    violation: 0,
+                },
+                route: hellas_kernel::PenaltyRoute {
+                    award: 0,
+                    remainder: None,
+                },
+                job_price_max: PRICE,
+            },
+            channel_lifetime_blocks: CHANNEL_LIFETIME,
             max_open_offers: 2,
-            omission_bond: OMISSION_BOND,
             redelegate_payout: true,
         },
     }
@@ -665,42 +693,78 @@ async fn sealing_while<T>(
     }
 }
 
-/// [`sealing_while`], except that once `query`'s channel has a pending
-/// close the next block is stamped at its response deadline. Each sealed
-/// block otherwise moves block time one second, so how long the window
-/// took would depend on how fast this host seals.
-async fn sealing_through_close<T>(
+// The devnet heartbeat certifies idle heights. Opening only needs additional blocks
+// when a funding or Open transaction is waiting for inclusion.
+async fn include_submissions<T>(
     devnet: &mut Devnet,
-    query: hellas_chain::work_view::WorkChannelQuery,
     work: impl std::future::Future<Output = T>,
 ) -> T {
-    let source = hellas_chain::WorkBlocks::new(devnet.validator_light_client(0));
     tokio::pin!(work);
     loop {
         tokio::select! {
-            output = &mut work => return output,
-            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            result = &mut work => return result,
+            () = async {
+                while !devnet.has_pending_transactions().await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } => {}
         }
-        let mut deadline = 0;
-        if let Ok(Some(snapshot)) = source.work_channel_snapshot(query.clone()).await
-            && let hellas_kernel::PendingSlot::Present(pending) = snapshot.pending()
-        {
-            deadline = pending.response_deadline_ms();
-        }
-        let seal = devnet.seal_stamped(deadline);
-        tokio::pin!(seal);
-        tokio::select! {
-            output = &mut work => {
-                seal.await;
-                return output;
-            },
-            _ = &mut seal => {},
-        }
+        devnet.seal().await;
     }
 }
 
-/// The coins `owner` holds at the tip, by value, as validator 0 and the
-/// first full node agree they are.
+async fn sealing_through_close<T>(
+    devnet: &mut Devnet,
+    _query: hellas_chain::WorkChannelQuery,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    sealing_while(devnet, Duration::from_millis(100), work).await
+}
+
+fn signed_start(
+    channel: &hellas_channel::model::work::PaidChannel,
+    side: hellas_kernel::Side,
+    height: u64,
+    owed: Option<(hellas_kernel::LaneCert, hellas_kernel::Sig)>,
+    signer: &Secp256k1Signer,
+) -> hellas_kernel::Move {
+    use hellas_kernel::*;
+    let validity = Validity {
+        from: height,
+        through: height + MAX_START_VALIDITY_BLOCKS,
+    };
+    let cert = owed.map(|(cert, sig)| SignedLane {
+        cert,
+        auth: PartyAuth::signer(sig),
+    });
+    let digest = start_digest(
+        channel.network(),
+        channel.payment_edge(),
+        channel.payment_terms_hash(),
+        side,
+        0,
+        cert.as_ref().map(|s| &s.cert),
+        validity,
+    );
+    let authority = channel
+        .payment_terms()
+        .parties
+        .get(side)
+        .authority_of(signer.party_key())
+        .unwrap();
+    Move {
+        edge: channel.payment_edge(),
+        terms: Terms::channel(*channel.payment_terms()),
+        action: ChannelAction::Start {
+            opener: side,
+            own: 0,
+            owed: cert,
+            validity,
+            auth: PartyAuth::new(authority, signer.sign(digest).into()),
+        },
+    }
+}
+
 async fn holdings(devnet: &Devnet, owner: SettlementKey) -> Vec<(CoinId, u64)> {
     devnet
         .coins(0, owner, [])
@@ -712,39 +776,6 @@ async fn holdings(devnet: &Devnet, owner: SettlementKey) -> Vec<(CoinId, u64)> {
 
 // Drive real blocks until the provider's finalized state contains the expected
 // coins. Each read follows publication; scheduler speed does not set a retry count.
-async fn wait_for_holdings(
-    devnet: &mut Devnet,
-    owner: SettlementKey,
-    ready: impl Fn(&[(CoinId, u64)]) -> bool,
-) {
-    let node = devnet.full_node(0).clone();
-    sealing_while(devnet, Duration::from_millis(100), async {
-        let mut finalized = node.finalized();
-        let chain = node.wait_ready().await.unwrap().client();
-        loop {
-            finalized.borrow_and_update();
-            match chain.get_holdings(owner, None).await {
-                Ok(Some(listing)) => {
-                    assert!(listing.holdings().is_some_and(|page| page.next.is_none()));
-                    let coins: Vec<_> = listing
-                        .owned_coins(owner)
-                        .into_iter()
-                        .map(|(id, coin)| (id, coin.value))
-                        .collect();
-                    if ready(&coins) {
-                        break;
-                    }
-                }
-                Ok(None)
-                | Err(hellas_chain::QueryError::StateUnavailable(_))
-                | Err(hellas_chain::QueryError::NotYetApplied) => {}
-                Err(error) => panic!("reading finalized holdings: {error}"),
-            }
-            finalized.changed().await.expect("provider remains running");
-        }
-    })
-    .await;
-}
 
 async fn client_reshapes(devnet: &Devnet) -> Vec<hellas_kernel::Reshape> {
     let mut found = Vec::new();
@@ -779,12 +810,20 @@ async fn check_client_funding(devnet: &Devnet, approvals: &Approvals, expected: 
     let challenges = approvals.0.lock().unwrap();
     assert_eq!(challenges.len(), expected);
     for (reshape, challenge) in reshapes.iter().zip(challenges.iter()) {
+        let out = reshape.outputs().as_slice()[0];
+        assert_eq!(out.owner(), CLIENT_OWNER.key().into_kernel());
+        assert_eq!(out.value(), CLIENT_FUNDING);
+        let scope = out
+            .delegation()
+            .scope()
+            .expect("the owner explicitly authorizes the quoted deposit");
         assert_eq!(
-            reshape.outputs().as_slice()[0],
-            hellas_kernel::Payout::delegated(
-                CLIENT_OWNER.key().into_kernel(),
-                Some(client_settlement().party_key()),
-                CLIENT_FUNDING
+            out.delegation(),
+            hellas_channel::model::setup::funding_delegation(
+                CLIENT_FUNDING,
+                paid_policy().offers.a,
+                client_settlement().party_key(),
+                scope.expiry
             )
         );
         let change = reshape.outputs().as_slice()[1];
@@ -934,11 +973,10 @@ async fn check_gateway_quote(
     );
 }
 
-/// The provider earns exactly the price from the payment close, and its
-/// stake comes back separately, as a different coin, at the bond's
-/// timeout.
+/// The provider earns exactly the price on an automatically opened,
+/// Fetch channel with an unsecured worker.
 #[test]
-fn a_paid_fetch_job_through_the_sdk_earns_the_price_and_returns_the_stake_separately() {
+fn a_paid_fetch_job_through_the_sdk_earns_the_price_without_a_deposit() {
     run(|runtime| paid_scenario(runtime, false));
 }
 
@@ -1020,7 +1058,7 @@ async fn paid_fixture_for(
     // Each owner delegates its allocation to its node's settlement key,
     // submitted through a validator URL by a client with no node.
     devnet.seal().await;
-    let (provider_funding, _stake_coin) = delegate_allocation(
+    let (provider_funding, _) = delegate_allocation(
         devnet.allocations(),
         &PROVIDER_OWNER,
         provider_settlement().party_key().into(),
@@ -1040,7 +1078,7 @@ async fn paid_fixture_for(
     }
     devnet.seal().await;
 
-    // The owner stores standing policy once; no client route or bond exists.
+    // The owner stores standing policy once; no client route or channel exists.
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
     let (store, secret) =
         hellas_authority::test_support::common_node::bootstrap_node_with_credential(
@@ -1153,9 +1191,7 @@ async fn paid_fixture_for(
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: PRICE,
-        acceptance_blocks: 16,
-        terminal_blocks: 64,
-        payment_blocks: 32,
+        max_lock: Default::default(),
         timeout: Some(Duration::from_secs(120)),
     };
     let approvals = Arc::new(Approvals::default());
@@ -1193,15 +1229,7 @@ async fn paid_fixture_for(
     .await
     .unwrap();
     assert_eq!(quote.funding_value, CLIENT_FUNDING);
-    assert_eq!(
-        hellas_kernel::work_payment_settlement(
-            quote.policy.expected_payment_values,
-            quote.omission_bond
-        )
-        .unwrap()
-        .capacity(),
-        PRICE * 10
-    );
+    assert_eq!(quote.terms.side[0].cap, PRICE * 10);
     let journals = hellas_channel::work_store::discover_setups(
         &options.journal_root(),
         options.config.network(),
@@ -1377,21 +1405,21 @@ async fn paid_finish(case: PaidScenario) {
         quote,
         mut session,
     } = case;
-    let bond = session.descriptor().bond_edge();
-    let bond_timeout = session
-        .descriptor()
-        .channel()
-        .payment_terms()
-        .bond_terms
-        .timeout
-        .get();
+    let setup_id = session.setup_id();
+    assert_eq!(
+        session.descriptor().channel().payment_terms().side[1].deposit,
+        0
+    );
+    let principal = holdings(&devnet, PROVIDER_OWNER.key()).await;
+    assert_eq!(principal.len(), 1);
+    assert_eq!(principal[0].1, PROVIDER_PRINCIPAL);
     assert_eq!(
         session.descriptor().invocation_policy(),
         &quote.policy.invocation_policy
     );
     assert_eq!(
-        session.descriptor().channel().payment_terms().omission_bond,
-        OMISSION_BOND
+        session.descriptor().channel().payment_terms().side[0].deposit,
+        CLIENT_DEPOSIT
     );
     let before = session.with_state(|state| state.cursor().0).await.unwrap();
     let connections = relays
@@ -1407,7 +1435,7 @@ async fn paid_finish(case: PaidScenario) {
             if session.with_state(|state| state.cursor().0).await.unwrap() >= resumed_height {
                 break;
             }
-            tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
     })
     .await
@@ -1503,7 +1531,11 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    assert_eq!(recovered.descriptor().bond_edge(), bond);
+    assert_eq!(recovered.setup_id(), setup_id);
+    assert_eq!(
+        recovered.descriptor().channel().payment_terms().side[1].deposit,
+        0
+    );
     assert_eq!(approvals.0.lock().unwrap().len(), 1);
     // The heartbeat keeps sealing while the session reopens, so the head
     // may have moved past `offline_tip`.
@@ -1600,8 +1632,11 @@ async fn paid_finish(case: PaidScenario) {
     };
     session
         .with_state(|state| {
-            assert_eq!(state.ledger().credited_cumulative(), 0);
-            assert!(state.last_payment().is_none());
+            assert_eq!(
+                state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                0
+            );
+            assert!(state.last_payment(hellas_kernel::Side::A).is_none());
             assert!(matches!(
                 state.terminal_by_id(work_id).unwrap().outcome,
                 hellas_channel::work_store::TerminalOutcome::Rejected { .. }
@@ -1703,14 +1738,13 @@ async fn paid_finish(case: PaidScenario) {
     );
     assert_eq!(
         session
-            .with_state(|state| state.proposal_nonce_high_water())
+            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
             .await
             .unwrap(),
         interrupted.1,
         "retry creates no second proposal"
     );
     eprintln!("H4 paid job complete; settling");
-    let bond_edge = session.descriptor().bond_edge();
     session.shutdown().await;
     drop(session);
     let settled_provider_payout = sealing_while(
@@ -1718,7 +1752,7 @@ async fn paid_finish(case: PaidScenario) {
         Duration::from_millis(100),
         hellas_sdk::paid_client::settle_channel(
             &options,
-            bond_edge,
+            setup_id,
             owner.principal(),
             &client_settlement(),
         ),
@@ -1727,7 +1761,7 @@ async fn paid_finish(case: PaidScenario) {
     .unwrap()
     .provider_payout;
 
-    assert_eq!(result.bond_edge, bond);
+    assert_eq!(result.setup_id, setup_id);
     assert_eq!(result.job_price, PRICE);
     assert_eq!(result.credited_cumulative, PRICE, "one job at its price");
     assert_eq!(
@@ -1742,7 +1776,7 @@ async fn paid_finish(case: PaidScenario) {
         "a reopened channel never prompts again"
     );
 
-    // Earnings and returned principal are distinct finalized coins.
+    // The automatic open leaves the provider principal in its original coin.
     let earnings = holdings(&devnet, PROVIDER_OWNER.key()).await;
     assert_eq!(
         earnings
@@ -1763,37 +1797,9 @@ async fn paid_finish(case: PaidScenario) {
         "the client got back its funding less exactly the price",
     );
 
-    eprintln!("H4 settlement complete; awaiting early stake reclaim");
-    wait_for_holdings(&mut devnet, PROVIDER_OWNER.key(), |held| held.len() == 2).await;
-    let held = holdings(&devnet, PROVIDER_OWNER.key()).await;
-    assert!(
-        devnet.height() < bond_timeout,
-        "payment closure releases stake before the horizon"
-    );
-    assert_eq!(
-        held.len(),
-        2,
-        "the closed payment's bond returned its stake: {held:?}"
-    );
-    assert_eq!(
-        held,
-        vec![
-            *earnings.iter().find(|(_, value)| *value == PRICE).unwrap(),
-            (held[1].0, PROVIDER_STAKE)
-        ],
-        "RETURNED PRINCIPAL: the stake, unchanged, beside the unchanged earnings",
-    );
-    assert_ne!(
-        held[1].0,
-        earnings
-            .iter()
-            .find(|(_, value)| *value == PRICE)
-            .unwrap()
-            .0,
-        "principal and earnings are different coins"
-    );
-
-    eprintln!("H4 stake returned; opening second channel");
+    assert_eq!(earnings.len(), 2);
+    assert!(earnings.contains(&principal[0]));
+    eprintln!("H4 settlement complete; opening second channel");
     let mut second = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
@@ -1809,8 +1815,12 @@ async fn paid_finish(case: PaidScenario) {
     .await
     .unwrap();
     Box::pin(check_client_funding(&devnet, &approvals, 2)).await;
-    let second_bond = second.descriptor().bond_edge();
-    assert_ne!(second_bond, bond);
+    let second_setup_id = second.setup_id();
+    assert_ne!(second_setup_id, setup_id);
+    assert_eq!(
+        second.descriptor().channel().payment_terms().side[1].deposit,
+        0
+    );
     second.shutdown().await;
     drop(second);
     let retained = hellas_sdk::paid_client::retained_settlement_channels(
@@ -1823,8 +1833,8 @@ async fn paid_finish(case: PaidScenario) {
     .await
     .unwrap();
     assert_eq!(retained.len(), 2);
-    assert!(retained.iter().any(|item| item.bond == bond));
-    assert!(retained.iter().any(|item| item.bond == second_bond));
+    assert!(retained.iter().any(|item| item.setup_id == setup_id));
+    assert!(retained.iter().any(|item| item.setup_id == second_setup_id));
     let second = PaidWorkSession::open(
         options.clone(),
         endpoint.clone(),
@@ -1862,7 +1872,7 @@ async fn provider_close_offline(
         .unwrap();
     assert_eq!(result.credited_cumulative, PRICE);
     let certificate = session
-        .with_state(|state| state.executable_certificate())
+        .with_state(|state| state.executable_certificate(hellas_kernel::Side::A))
         .await
         .unwrap()
         .unwrap();
@@ -1870,26 +1880,24 @@ async fn provider_close_offline(
     session.shutdown().await;
     drop(session);
     let provider_before = holdings(devnet, PROVIDER_OWNER.key()).await;
-    let start = hellas_channel::work_close::close_start(
+    let start = signed_start(
         &channel,
-        hellas_kernel::Party::Taker,
+        hellas_kernel::Side::B,
         devnet.height(),
         Some(certificate),
         &provider_settlement(),
-    )
-    .unwrap();
+    );
     let local = devnet.validator_light_client(0);
     local
         .submit_tx(hellas_chain::domain::Transaction::Kernel(
-            hellas_kernel::Tx::move_action(hellas_kernel::Move::StartPaymentClose(start)),
+            hellas_kernel::Tx::move_action(start),
         ))
         .await
         .unwrap();
     devnet.seal().await;
     let source = WorkBlocks::new(local);
     let query = WorkChannelQuery {
-        bond_edge: channel.payment_terms().bond_edge,
-        payment_edge: Some(channel.payment_edge()),
+        edge: channel.payment_edge(),
         funding: Default::default(),
     };
     let snapshot = source
@@ -1897,15 +1905,16 @@ async fn provider_close_offline(
         .await
         .unwrap()
         .unwrap();
-    let hellas_kernel::PendingSlot::Present(pending) = snapshot.pending() else {
+    let Some(pending) = snapshot.record() else {
         panic!("provider start opens an actual contest")
     };
     assert_eq!(
-        pending.final_cumulative(),
-        PRICE,
+        pending.lanes[0], PRICE,
         "A can settle only B's certified cumulative while B is absent"
     );
-    devnet.seal_past(pending.response_deadline_ms()).await;
+    while devnet.height() < pending.start_height + channel.payment_terms().timing.response {
+        devnet.seal().await;
+    }
     let node = devnet.full_node(0).clone();
     sealing_while(devnet, Duration::from_millis(100), async {
         let mut finalized = node.finalized();
@@ -1916,7 +1925,7 @@ async fn provider_close_offline(
                 .await
                 .unwrap()
                 .unwrap()
-                .payment()
+                .edge()
                 .is_none()
             {
                 break;
@@ -1931,7 +1940,7 @@ async fn provider_close_offline(
             .await
             .unwrap()
             .unwrap()
-            .payment()
+            .edge()
             .is_none()
     );
     assert_eq!(
@@ -1943,19 +1952,16 @@ async fn provider_close_offline(
         CLIENT_OWNER.balance - 2 * PRICE
     );
     let provider_after = holdings(devnet, PROVIDER_OWNER.key()).await;
-    let earnings = hellas_kernel::Payout::delegated(
-        PROVIDER_OWNER.key().into_kernel(),
-        Some(provider_settlement().party_key()),
-        0,
-    )
-    .id(channel.payment_edge(), 0);
+    // Both owners have a nonzero return; B receives the second channel output.
+    let earnings = hellas_kernel::Payout::new(PROVIDER_OWNER.key().into_kernel(), PRICE)
+        .id(channel.payment_edge(), 1);
     assert_eq!(
         provider_after
             .iter()
             .find(|(id, _)| *id == earnings)
             .map(|(_, value)| *value),
         Some(PRICE),
-        "this payment close pays the exact price; reclaimed stake is separate"
+        "this payment close pays the exact price"
     );
     for coin in provider_before {
         assert!(

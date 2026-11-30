@@ -1,5 +1,6 @@
 use super::*;
 use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
+use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
 use hellas_wire::{Metadata, StreamTransport};
@@ -8,8 +9,13 @@ use iroh::{EndpointAddr, TransportAddr};
 #[derive(Clone, Debug)]
 pub struct PaidQuote {
     pub policy: ProviderChannelPolicy,
-    pub omission_bond: u64,
+    pub terms: ChannelTerms,
+    pub observed_height: u64,
+    pub observed_block_ms: Option<u64>,
     pub funding_value: u64,
+    input_count: usize,
+    /// Finalized block offsets measured from each job's certified proposal anchor.
+    pub deadline_offsets: hellas_kernel::WorkJobDeadlines,
 }
 
 struct OfferConnection {
@@ -48,15 +54,19 @@ impl OfferConnection {
         args: &PaidWorkOptions,
         signer: &Secp256k1Signer,
         owner: hellas_auth::authority::PrincipalId,
-        funding: Option<&Funding>,
+        accepted: Option<(&Funding, &ChannelTerms)>,
     ) -> Result<Outcome> {
         let mut request = RequestOfferRequest {
             client_principal: owner.as_bytes().to_vec(),
             client_key: signer.party_key().to_bytes().to_vec(),
-            funding_coins: funding
+            quoted_terms: accepted
+                .map(|(_, terms)| hellas_channel::model::work::encode_kernel(terms))
+                .unwrap_or_default(),
+            funding_coins: accepted
+                .map(|(funding, _)| funding)
                 .map(|funding| {
                     funding
-                        .maker()
+                        .get(hellas_kernel::Side::A)
                         .iter()
                         .map(|coin| coin.to_bytes().to_vec())
                         .collect()
@@ -81,7 +91,7 @@ impl OfferConnection {
             .to_vec();
         retry_offer(
             super::read_timeout(args.timeout),
-            hellas_channel::work::SETUP_POLL,
+            hellas_channel::work::OBSERVATION_SETUP_POLL,
             || {
                 hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::RequestOffer>(
                     &self.transport,
@@ -144,54 +154,109 @@ fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
     )
     .map_err(|_| PaidClientError::InputMismatch("quote encoding"))?;
-    check_policy(args, &policy, quote.omission_bond)?;
-    let required = quote
-        .required
-        .ok_or(PaidClientError::MissingState("quoted edge values"))?;
-    let values = policy.expected_payment_values;
-    let fees = values.close_fees();
-    if required.value != values.value()
-        || required.reserve != values.reserve()
-        || (
-            required.base_fee,
-            required.slot_fee,
-            required.proof_fee,
-            required.lifetime_fee,
-        ) != (fees.base(), fees.slot(), fees.proof(), fees.lifetime())
-        || values.value().checked_add(values.reserve()) != Some(quote.funding_value)
-        || fees != hellas_chain::domain::KERNEL_FEES
-        || values.reserve() != 0
+    let terms = ChannelTerms::decode_exact(&quote.channel_terms)
+        .map_err(|_| PaidClientError::InputMismatch("quoted terms encoding"))?;
+    let observed = hellas_kernel::BlockHeight::new(quote.observed_height);
+    terms
+        .validate(observed)
+        .map_err(|_| PaidClientError::InputMismatch("quoted terms"))?;
+    let deadline_offsets = check_policy(args, &policy, &terms)?;
+    if terms
+        .funding_value(
+            Side::A,
+            observed,
+            quote.input_count as usize,
+            hellas_chain::domain::KERNEL_FEES,
+        )
+        .ok()
+        != Some(quote.funding_value)
     {
         return Err(PaidClientError::InputMismatch("quoted funding"));
     }
     Ok(PaidQuote {
         policy,
-        omission_bond: quote.omission_bond,
+        terms,
+        observed_height: quote.observed_height,
+        observed_block_ms: None,
         funding_value: quote.funding_value,
+        input_count: quote.input_count as usize,
+        deadline_offsets,
     })
 }
 
 pub(super) fn check_policy(
     args: &PaidWorkOptions,
     policy: &ProviderChannelPolicy,
-    omission_bond: u64,
-) -> Result<()> {
+    terms: &ChannelTerms,
+) -> Result<hellas_kernel::WorkJobDeadlines> {
     if policy.network != args.config.network() {
         return Err(PaidClientError::InputMismatch("quoted network"));
     }
-    if policy.payment_policy.fixed_price > args.expected_price {
+    if policy.fixed_price > args.expected_price {
         return Err(PaidClientError::PriceAbove {
-            quoted: policy.payment_policy.fixed_price,
+            quoted: policy.fixed_price,
             maximum: args.expected_price,
         });
     }
     policy.invocation_policy.validate()?;
-    policy.payment_policy.check()?;
-    let settlement =
-        hellas_kernel::work_payment_settlement(policy.expected_payment_values, omission_bond)
-            .ok_or(hellas_channel::model::setup::WorkSetupError::Unsettleable)?;
-    hellas_channel::model::setup::check_collateral(omission_bond, settlement.capacity())?;
-    Ok(())
+    if policy.fixed_price == 0 {
+        return Err(hellas_channel::model::work::PaidWorkError::PolicyZero {
+            field: "fixed_price",
+        }
+        .into());
+    }
+    if policy.timing != terms.timing
+        || policy.payment_terms(terms.parties, terms.horizon, terms.side, terms.fee_payer) != *terms
+    {
+        return Err(PaidClientError::InputMismatch(
+            "policy and channel commitment",
+        ));
+    }
+    if !policy
+        .channel_policy
+        .admits_price(policy.fixed_price, &terms.side)
+    {
+        return Err(PaidClientError::InputMismatch("quoted lane limits"));
+    }
+    let limit = args.max_lock;
+    let miss = terms.side[0].penalty.miss;
+    if miss > limit.max_miss_penalty {
+        return Err(PaidClientError::MissPenaltyAbove {
+            quoted: miss,
+            maximum: limit.max_miss_penalty,
+        });
+    }
+    if terms.timing.filing < limit.min_filing_blocks {
+        return Err(PaidClientError::FilingBelow {
+            quoted: terms.timing.filing,
+            minimum: limit.min_filing_blocks,
+        });
+    }
+    if !limit.allow_uncovered_deposit && !terms.side[1].covered() {
+        return Err(PaidClientError::UncoveredDeposit(terms.side[1].shortfall()));
+    }
+    let deadline_offsets = policy
+        .timing
+        .deadlines(
+            hellas_kernel::BlockHeight::new(0),
+            hellas_kernel::BlockHeight::new(u64::MAX),
+        )
+        .ok_or(PaidClientError::InputMismatch("quoted job deadlines"))?;
+    let payment_blocks = deadline_offsets.payment.get();
+    if payment_blocks > limit.payment_blocks {
+        return Err(PaidClientError::PaymentBlocksAbove {
+            quoted: payment_blocks,
+            maximum: limit.payment_blocks,
+        });
+    }
+    let close_window = terms.timing.response.max(terms.timing.evidence);
+    if close_window > limit.close_window {
+        return Err(PaidClientError::CloseWindowAbove {
+            quoted: close_window,
+            maximum: limit.close_window,
+        });
+    }
+    Ok(deadline_offsets)
 }
 
 pub async fn request_paid_quote(
@@ -203,7 +268,36 @@ pub async fn request_paid_quote(
     args.validate()?;
     let connection = OfferConnection::open(args, endpoint).await?;
     match connection.request(args, signer, owner, None).await? {
-        Outcome::Quote(quote) => check_quote(args, quote),
+        Outcome::Quote(quote) => {
+            let mut quote = check_quote(args, quote)?;
+            let client = quote.terms.parties.get(Side::A);
+            if client.owner().as_bytes() != owner.as_bytes()
+                || client.signer() != signer.party_key()
+                || client.payout_delegation()
+                    != hellas_channel::model::setup::funding_delegation(
+                        quote.funding_value,
+                        quote.terms.side[0],
+                        client.signer(),
+                        quote
+                            .terms
+                            .rent_until()
+                            .ok_or(PaidClientError::InputMismatch("quote expiry"))?,
+                    )
+            {
+                return Err(PaidClientError::InputMismatch("quote client party"));
+            }
+            let timeout = super::read_timeout(args.timeout);
+            quote.observed_block_ms = tokio::time::timeout(timeout, async {
+                let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
+                    .await
+                    .ok()?;
+                crate::client_chain::observed_block_ms(&chain).await
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(quote)
+        }
         Outcome::Refused(refused) => Err(PaidClientError::OfferRefused(refused.code)),
         _ => Err(PaidClientError::InputMismatch("expected quote")),
     }
@@ -218,9 +312,58 @@ pub(super) async fn fund_offer(
     quote: PaidQuote,
     controls: crate::client_owner::FundingControls<'_>,
 ) -> Result<SignedPaidOffer> {
+    check_policy(args, &quote.policy, &quote.terms)?;
+    let current = chain
+        .get_latest_block()
+        .await?
+        .ok_or(PaidClientError::MissingState("certified funding height"))?;
+    let height = hellas_kernel::BlockHeight::new(current.height);
+    quote
+        .terms
+        .validate(height)
+        .map_err(|_| PaidClientError::InputMismatch("quote expired before funding"))?;
+    let client = quote.terms.parties.get(Side::A);
+    if client.owner().as_bytes() != owner.principal().as_bytes()
+        || client.signer() != signer.party_key()
+    {
+        return Err(PaidClientError::InputMismatch("quote client party"));
+    }
+    if quote
+        .terms
+        .funding_value(
+            Side::A,
+            height,
+            quote.input_count,
+            hellas_chain::domain::KERNEL_FEES,
+        )
+        .ok()
+        != Some(quote.funding_value)
+    {
+        return Err(PaidClientError::InputMismatch(
+            "funding value changed since quote",
+        ));
+    }
+    let expected = hellas_channel::model::setup::funding_delegation(
+        quote.funding_value,
+        quote.terms.side[0],
+        owner.delegate(),
+        quote
+            .terms
+            .rent_until()
+            .ok_or(PaidClientError::InputMismatch("quote expiry"))?,
+    );
+    if quote.terms.parties.get(Side::A).payout_delegation() != expected {
+        return Err(PaidClientError::InputMismatch("quote delegation"));
+    }
     let principal = owner.principal();
     let funding = owner
-        .fund_with_approval(chain, args.provider.node, quote.funding_value, controls)
+        .fund_scoped(
+            chain,
+            args.provider.node,
+            quote.funding_value,
+            quote.terms.parties.get(Side::A).payout_delegation(),
+            controls,
+        )
         .await?;
     let connection = OfferConnection::open(args, endpoint).await?;
     // A verified funding coin can be visible to this client's validators
@@ -232,7 +375,7 @@ pub(super) async fn fund_offer(
     let mut blocks = chain.finalized_blocks().await?;
     let offer = loop {
         match connection
-            .request(args, signer, principal, Some(&funding))
+            .request(args, signer, principal, Some((&funding, &quote.terms)))
             .await?
         {
             Outcome::Granted(granted) => break SignedPaidOffer::decode(&granted.offer)?,
@@ -245,7 +388,9 @@ pub(super) async fn fund_offer(
             _ => return Err(PaidClientError::InputMismatch("expected funded offer")),
         }
     };
-    if offer.offer().payment_funding != funding {
+    if offer.offer().proposal.funding().get(hellas_kernel::Side::A)
+        != funding.get(hellas_kernel::Side::A)
+    {
         return Err(PaidClientError::InputMismatch("approved payment funding"));
     }
     if offer.offer().provider.content_id() != args.provider.enrollment {
@@ -256,8 +401,8 @@ pub(super) async fn fund_offer(
     if offer.offer().policy != quote.policy {
         return Err(PaidClientError::InputMismatch("quoted policy"));
     }
-    if offer.offer().omission_bond != quote.omission_bond {
-        return Err(PaidClientError::InputMismatch("quoted omission bond"));
+    if offer.offer().proposal.terms() != &quote.terms {
+        return Err(PaidClientError::InputMismatch("quoted channel terms"));
     }
     Ok(offer)
 }
@@ -298,13 +443,13 @@ impl RetainedSetups {
         for setup in found
             .setups
             .into_iter()
-            .filter(|setup| setup.role == Role::Client)
+            .filter(|setup| setup.side == Side::A)
         {
             let store = SetupStore::open(
                 journal_root,
                 network,
-                setup.bond_edge,
-                Role::Client,
+                setup.setup_id,
+                Side::A,
                 &Secp256k1Verifier::new(),
             )
             .await?;
@@ -356,14 +501,13 @@ impl RetainedSetups {
             if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: store.state().bond_edge(),
-                        payment_edge: store.state().payment_edge(),
+                        edge: offer.offer().proposal.edge(),
                         funding: store.state().funding_coins(),
                     })
                     .await?
                     .ok_or(PaidClientError::MissingState("finalized incomplete setup"))?;
-                if snapshot.block().height >= offer.offer().proposal.bond_terms().timeout.get()
-                    && snapshot.payment().is_none()
+                if snapshot.block().height >= offer.offer().proposal.terms().horizon.get()
+                    && snapshot.edge().is_none()
                 {
                     continue;
                 }
@@ -373,13 +517,12 @@ impl RetainedSetups {
             {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        bond_edge: store.state().bond_edge(),
-                        payment_edge: Some(payment),
+                        edge: payment,
                         funding: Default::default(),
                     })
                     .await?
                     .ok_or(PaidClientError::MissingState("finalized client channel"))?;
-                if snapshot.payment().is_none() {
+                if snapshot.edge().is_none() {
                     continue;
                 }
             }
@@ -459,7 +602,7 @@ mod retry_tests {
             } else {
                 Ok(RequestOfferResponse {
                     outcome: Some(Outcome::Refused(OfferRefused {
-                        code: OfferRefusalCode::NoStakeAvailable as i32,
+                        code: OfferRefusalCode::NoFundingAvailable as i32,
                         required: 0,
                     })),
                 })
@@ -469,7 +612,7 @@ mod retry_tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert!(
-            matches!(response, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NoStakeAvailable as i32)
+            matches!(response, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NoFundingAvailable as i32)
         );
     }
 }

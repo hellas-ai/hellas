@@ -8,6 +8,7 @@ pub fn configure(config: &mut prost_build::Config, fds: &FileDescriptorSet, out:
         .iter()
         .find(|f| f.name() == "hellas/chain/v1/edge_index.proto")
         .expect("EdgeIndex schema");
+    config.boxed(".hellas.chain.v1.EdgeIndexPublicTerms.terms.channel");
     let mut aliases = String::new();
     for message in &file.message_type {
         let name = message.name();

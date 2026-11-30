@@ -303,7 +303,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .unwrap();
-    let bond = session.descriptor().bond_edge();
+    let setup_id = session.setup_id();
     // The setup journal stops at the height that completed the handshake;
     // the channel journal continues to observe. Seal well past that setup
     // floor so the two retained cursors separate before the restart.
@@ -368,7 +368,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     )
     .await
     .expect("startup selects a source that serves the retained journal");
-    assert_eq!(session.descriptor().bond_edge(), bond);
+    assert_eq!(session.setup_id(), setup_id);
     session.shutdown().await;
     drop(session);
 
@@ -515,8 +515,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     foreign.shutdown().await;
     assert!(FinalizedBlockView::decode(&latest).is_ok());
     let query = hellas_chain::work_view::WorkChannelQuery {
-        bond_edge: hellas_kernel::EdgeId::from_bytes([0; 32]),
-        payment_edge: None,
+        edge: hellas_kernel::EdgeId::from_bytes([0; 32]),
         funding: Default::default(),
     };
     let unfloored = hellas_chain::WorkBlocks::new(client.clone())
@@ -582,7 +581,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
         devnet.network(),
         CLIENT_OWNER.key().into_kernel(),
         &outputs.as_slice()[1..2],
-        Some(client_settlement().party_key()),
+        hellas_kernel::CoinDelegation::Plain(client_settlement().party_key()),
         Some(100),
     )
     .await
@@ -622,7 +621,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
 pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     runtime: commonware_runtime::tokio::Context,
 ) {
-    use hellas_channel::work_store::{ChannelStore, Role, WorkStoreError, journal::JournalError};
+    use hellas_channel::work_store::{ChannelStore, WorkStoreError, journal::JournalError};
     let mut case = paid_fixture(runtime).await;
     let mut session = sealing_while(
         &mut case.devnet,
@@ -645,7 +644,7 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     let height = case.devnet.height();
     tokio::time::timeout(HANG_GUARD, async {
         while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            tokio::time::sleep(hellas_channel::work::SETUP_POLL).await;
+            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
     })
     .await
@@ -689,7 +688,7 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
             ChannelStore::recover(
                 &case.options.journal_root(),
                 descriptor.channel().clone(),
-                Role::Client,
+                hellas_kernel::Side::A,
                 case.options.content.clone(),
                 &hellas_kernel::Secp256k1Verifier::new()
             )
@@ -700,7 +699,7 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
         let mut recovered = ChannelStore::recover(
             &case.options.journal_root(),
             descriptor.channel().clone(),
-            Role::Client,
+            hellas_kernel::Side::A,
             case.options.content.clone(),
             &hellas_kernel::Secp256k1Verifier::new(),
         )

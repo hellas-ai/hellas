@@ -1,58 +1,37 @@
-//! Freshness of a continuously observed channel, by certified block time.
-//!
-//! One bound, [`MAX_CERTIFIED_AGE`], and one check of it,
-//! [`check_certified_age`]. Admission asks it of the last read it
-//! confirmed; a watcher asks it of every read it takes and refuses to act
-//! on one that fails. Both durations here are derived from the kernel's
-//! one response window, so a deployment cannot configure a watcher that
-//! the window does not cover.
+//! Freshness of certified channel observations.
 
 use super::EndpointError;
 use hellas_auth::authority::UnixMillis;
-use hellas_kernel::{MAX_BLOCK_TIME_LEAD_MS, RESPONSE_WINDOW_MS};
+
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Longest a watcher waits between certified reads of its channels.
-pub const POLL: Duration = Duration::from_millis(RESPONSE_WINDOW_MS / 16);
+/// Longest interval between certified reads.
+pub const OBSERVATION_POLL: Duration = Duration::from_millis(7_500);
+/// Poll interval while an Open or close transaction is in flight.
+pub const OBSERVATION_SETUP_POLL: Duration = Duration::from_millis(500);
+/// Maximum age of a certified read.
+pub const OBSERVATION_MAX_AGE: Duration = Duration::from_secs(15);
 
-/// How often a provider reads while something it started on chain is
-/// waiting to be seen: a setup's Open, a live contest, or a transaction it
-/// just submitted. That is latency, not safety — the response window is
-/// sized for [`POLL`] — so this only keeps those steps from waiting a
-/// whole [`POLL`] each.
-pub const SETUP_POLL: Duration = Duration::from_millis(RESPONSE_WINDOW_MS / 256);
-
-/// Oldest a certified read may be — local time minus the block's own
-/// timestamp — and still be acted on.
-pub const MAX_CERTIFIED_AGE: Duration = Duration::from_millis(RESPONSE_WINDOW_MS / 8);
-
-// The response window's safety argument. A start lands in a block
-// stamped `t`; the answer is due before `t + RESPONSE_WINDOW_MS` of
-// block time. Block time leads real time by at most the skew bound, so
-// the deadline arrives no earlier than `RESPONSE_WINDOW_MS - lead` after
-// the start in real time. A watcher notices within one poll plus one
-// certified age, and at least half the window is then left to submit
-// the answer and get it included, through leader timeouts.
-const _: () = assert!(
-    RESPONSE_WINDOW_MS / 16 + RESPONSE_WINDOW_MS / 8 + MAX_BLOCK_TIME_LEAD_MS
-        <= RESPONSE_WINDOW_MS / 2,
-    "the watcher's detection budget must leave half the response window for inclusion"
-);
-
-/// Refuses a certified read older than [`MAX_CERTIFIED_AGE`].
+/// Checks a certified read against the channel's observation age bound.
 ///
-/// A block stamped ahead of local time is age zero: consensus bounds that
-/// lead, and the window budgets it.
+/// A source timestamp ahead of the local clock cannot establish freshness.
 ///
 /// # Errors
 ///
 /// [`EndpointError::ObservationStale`] when the read is too old or the
 /// local clock is unreadable.
-pub fn check_certified_age(certified_at_ms: u64) -> Result<Duration, EndpointError> {
+pub fn check_certified_age(
+    certified_at_ms: u64,
+    max_age: Duration,
+) -> Result<Duration, EndpointError> {
     let now = UnixMillis::now().map_err(|_| EndpointError::ObservationStale)?;
-    let age = Duration::from_millis(now.0.saturating_sub(certified_at_ms));
-    if age < MAX_CERTIFIED_AGE {
+    let age = Duration::from_millis(
+        now.0
+            .checked_sub(certified_at_ms)
+            .ok_or(EndpointError::ObservationStale)?,
+    );
+    if age < max_age {
         Ok(age)
     } else {
         Err(EndpointError::ObservationStale)
@@ -86,7 +65,7 @@ impl Confirmed {
     }
 }
 
-/// A successful read only renews freshness when certified time advances.
+/// A successful read only renews freshness when the finalized height advances.
 /// Reading an old tip repeatedly cannot keep a disconnected channel admitting.
 #[derive(Debug, Default)]
 pub(super) struct Observation {
@@ -109,8 +88,10 @@ impl Observation {
         height: u64,
         certified_at_ms: u64,
     ) -> Result<(), EndpointError> {
-        check_certified_age(certified_at_ms)?;
         let wall = UnixMillis::now().map_err(|_| EndpointError::ObservationStale)?;
+        if certified_at_ms > wall.0 {
+            return Err(EndpointError::ObservationStale);
+        }
         if self.height.is_none_or(|previous| height > previous) {
             self.height = Some(height);
             self.freshness = Freshness::Fresh(Confirmed {
@@ -127,8 +108,10 @@ impl Observation {
             Freshness::Fresh(confirmed) => Some(
                 confirmed
                     .certified_at_ms_now()
-                    .and_then(|at| check_certified_age(at).ok())
-                    .map_or(Duration::ZERO, |age| MAX_CERTIFIED_AGE.saturating_sub(age)),
+                    .and_then(|at| check_certified_age(at, OBSERVATION_MAX_AGE).ok())
+                    .map_or(Duration::ZERO, |age| {
+                        OBSERVATION_MAX_AGE.saturating_sub(age)
+                    }),
             ),
             _ => Some(Duration::ZERO),
         }
@@ -139,7 +122,7 @@ impl Observation {
             Freshness::Fresh(confirmed) => confirmed
                 .certified_at_ms_now()
                 .ok_or(EndpointError::ObservationStale)
-                .and_then(check_certified_age)
+                .and_then(|at| check_certified_age(at, OBSERVATION_MAX_AGE))
                 .map(|_| ()),
             Freshness::Unavailable => Err(EndpointError::NotAdmitting),
             Freshness::Stale => Err(EndpointError::ObservationStale),
@@ -187,14 +170,14 @@ mod tests {
     }
 
     #[test]
-    fn a_read_older_than_the_bound_is_refused_and_a_fresh_one_restores() {
+    fn advancing_the_finalized_height_restores_a_suspended_source() {
         let mut observation = Observation::default();
-        let stale = now_ms() - ms(MAX_CERTIFIED_AGE) - 1;
+        observation.confirm(1, now_ms()).unwrap();
+        observation.suspend();
         assert_eq!(
-            observation.confirm(1, stale),
+            observation.confirm(1, now_ms()),
             Err(EndpointError::ObservationStale)
         );
-        assert_eq!(observation.check(), Err(EndpointError::ObservationStale));
         observation.confirm(2, now_ms()).unwrap();
         assert!(observation.check().is_ok());
     }
@@ -227,23 +210,16 @@ mod tests {
         let Freshness::Fresh(confirmed) = &mut observation.freshness else {
             panic!("the read was confirmed");
         };
-        confirmed.certified_at_ms = now_ms() - ms(MAX_CERTIFIED_AGE) - 1;
+        confirmed.certified_at_ms = now_ms() - ms(OBSERVATION_MAX_AGE) - 1;
         assert_eq!(observation.check(), Err(EndpointError::ObservationStale));
         assert_eq!(observation.remaining(), Some(Duration::ZERO));
     }
 
     #[test]
-    fn a_block_stamped_ahead_of_local_time_is_fresh() {
+    fn a_source_stamped_ahead_of_local_time_cannot_renew_admission() {
         assert_eq!(
-            check_certified_age(now_ms() + MAX_BLOCK_TIME_LEAD_MS),
-            Ok(Duration::ZERO)
+            check_certified_age(now_ms() + 1_000, OBSERVATION_MAX_AGE),
+            Err(EndpointError::ObservationStale)
         );
-    }
-
-    #[test]
-    fn the_watcher_durations_derive_from_the_window() {
-        assert_eq!(ms(POLL) * 16, RESPONSE_WINDOW_MS);
-        assert_eq!(ms(MAX_CERTIFIED_AGE) * 8, RESPONSE_WINDOW_MS);
-        assert!(MAX_CERTIFIED_AGE < Duration::from_millis(RESPONSE_WINDOW_MS));
     }
 }

@@ -1,7 +1,7 @@
-//! A provider enrollment bound to its signed stake-bond proposal.
+//! A signed paid-channel offer with two independently funded sides.
 use crate::model::grant::records::check_grant_provider;
 use crate::model::{
-    bundle::WorkChannelSetupBundleV2,
+    bundle::ChannelSetup,
     grant::records::{MAX_OFFER_BYTES, provider_bytes},
     work::xfh,
 };
@@ -24,13 +24,14 @@ pub fn request_digest(
         .flat_map(|coin| coin.iter().copied())
         .collect();
     hellas_auth::hash_tuple(
-        "hellas.work.offer-request.v1",
+        "hellas.work.offer-request.v2",
         &[
             network.as_str().as_bytes(),
             provider.as_bytes(),
             &request.client_principal,
             &request.client_key,
             &coins,
+            &request.quoted_terms,
             exporter,
         ],
     )
@@ -42,7 +43,7 @@ pub enum PaidOfferError {
     Malformed,
     #[error("paid offer exceeds its size limit")]
     Size,
-    #[error("paid offer enrollment differs from the bond provider")]
+    #[error("paid offer enrollment differs from the payment provider")]
     Provider,
     #[error("paid offer signature is invalid")]
     Signature,
@@ -56,57 +57,37 @@ pub struct PaidOffer {
     #[serde(with = "provider_bytes")]
     pub provider: ProviderEnrollmentBundle,
     #[serde(with = "setup_bytes")]
-    pub proposal: WorkChannelSetupBundleV2,
+    pub proposal: ChannelSetup,
     pub policy: crate::model::setup::ProviderChannelPolicy,
-    pub omission_bond: u64,
-    #[serde(with = "funding_bytes")]
-    pub payment_funding: hellas_kernel::Funding,
     pub addresses: Vec<String>,
 }
 
 impl PaidOffer {
     fn check(&self) -> Result<(), PaidOfferError> {
         self.proposal.check(&Secp256k1Verifier::new())?;
-        let payment = &self.payment_funding;
-        if payment.maker().is_empty()
-            || !payment.taker().is_empty()
-            || payment
-                .maker()
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != payment.maker().len()
-            || payment.maker().iter().any(|coin| {
-                self.proposal
-                    .bond_funding()
-                    .maker()
-                    .iter()
-                    .chain(self.proposal.bond_funding().taker().iter())
-                    .any(|stake| stake == coin)
-            })
-        {
+        let terms = self.proposal.terms();
+        if self.policy.network != self.proposal.network() || self.policy.timing != terms.timing {
             return Err(PaidOfferError::Malformed);
         }
         self.policy
-            .invocation_policy
-            .validate()
+            .admit(self.proposal.edge(), *terms)
             .map_err(|_| PaidOfferError::Malformed)?;
-        self.policy
-            .payment_policy
-            .check()
-            .map_err(|_| PaidOfferError::Malformed)?;
-        if self.policy.network != self.proposal.network()
-            || self.policy.payment_policy.fixed_price > self.proposal.bond_terms().max_job_price
-        {
-            return Err(PaidOfferError::Malformed);
+        for worker in hellas_kernel::Side::ALL {
+            let payer = worker.other();
+            let cap = terms.side[payer.index()].cap;
+            if cap == 0 {
+                continue;
+            }
+            let price = self.policy.fixed_price;
+            let limits = self.policy.channel_policy.for_payer(payer);
+            if price > cap
+                || price > terms.side[worker.index()].job_price_max
+                || price > limits.compute_credit_limit
+                || price > limits.delivery_credit_limit
+            {
+                return Err(PaidOfferError::Malformed);
+            }
         }
-        let settlement = hellas_kernel::work_payment_settlement(
-            self.policy.expected_payment_values,
-            self.omission_bond,
-        )
-        .ok_or(PaidOfferError::Malformed)?;
-        crate::model::setup::check_collateral(self.omission_bond, settlement.capacity())
-            .map_err(|_| PaidOfferError::Malformed)?;
         if self.proposal.revision() != 1
             || self.addresses.len() > 16
             || self
@@ -120,9 +101,8 @@ impl PaidOffer {
         if self.provider.genesis.statement.producer_public_key
             != PublicKey::Secp256k1(
                 self.proposal
-                    .bond_terms()
-                    .parties
-                    .maker()
+                    .parties()
+                    .get(hellas_kernel::Side::B)
                     .signer()
                     .to_bytes(),
             )
@@ -137,7 +117,7 @@ impl PaidOffer {
             BoundedCborError::OutputLimit => PaidOfferError::Size,
             _ => PaidOfferError::Malformed,
         })?;
-        Ok(xfh(b"hellas.work.paid-offer.v1", &[&bytes]))
+        Ok(xfh(b"hellas.work.paid-offer.v3", &[&bytes]))
     }
 }
 
@@ -151,7 +131,13 @@ pub struct SignedPaidOffer {
 impl SignedPaidOffer {
     pub fn sign(offer: PaidOffer, key: &Secp256k1Signer) -> Result<Self, PaidOfferError> {
         offer.check()?;
-        if key.party_key() != offer.proposal.bond_terms().parties.maker().signer() {
+        if key.party_key()
+            != offer
+                .proposal
+                .parties()
+                .get(hellas_kernel::Side::B)
+                .signer()
+        {
             return Err(PaidOfferError::Provider);
         }
         let signature = Signature::Secp256k1(
@@ -199,38 +185,11 @@ impl SignedPaidOffer {
 
 mod setup_bytes {
     use super::*;
-    pub fn serialize<S: Serializer>(p: &WorkChannelSetupBundleV2, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(p: &ChannelSetup, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(&p.encode())
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<WorkChannelSetupBundleV2, D::Error> {
-        WorkChannelSetupBundleV2::decode(&serde_bytes::ByteBuf::deserialize(d)?)
-            .map_err(D::Error::custom)
-    }
-}
-
-mod funding_bytes {
-    use super::*;
-    pub fn serialize<S: Serializer>(
-        funding: &hellas_kernel::Funding,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        let bytes = crate::model::work::encode_kernel(funding);
-        s.serialize_bytes(&bytes)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<hellas_kernel::Funding, D::Error> {
-        let bytes = serde_bytes::ByteBuf::deserialize(d)?;
-        let mut cursor = hellas_kernel::Cursor::new(&bytes);
-        let funding = cursor
-            .field()
-            .ok_or_else(|| D::Error::custom("invalid payment funding"))?;
-        if !cursor.is_empty() {
-            return Err(D::Error::custom("trailing payment funding bytes"));
-        }
-        Ok(funding)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ChannelSetup, D::Error> {
+        ChannelSetup::decode(&serde_bytes::ByteBuf::deserialize(d)?).map_err(D::Error::custom)
     }
 }
 
@@ -245,6 +204,7 @@ mod tests {
         let provider = hellas_rpc::ContentId::from_bytes([9; 32]);
         let exporter = [8; 32];
         let mut original = RequestOfferRequest {
+            quoted_terms: vec![],
             client_principal: hellas_auth::test_support::actors::FRIEND
                 .principal()
                 .as_bytes()

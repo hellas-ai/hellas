@@ -530,7 +530,7 @@ impl Marker {
         );
         JournalId {
             kind: JournalKind::Grant,
-            role: Role::Provider,
+            side: hellas_kernel::Side::B,
             key: *key.as_bytes(),
         }
     }
