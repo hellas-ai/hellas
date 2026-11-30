@@ -30,7 +30,7 @@ use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
 use hellas_channel::model::work::work_content;
 use hellas_channel::work::{
-    ClientChannel as _, ClientObserver, ClientService, JobProposal, PaidEndpoint, propose_work,
+    ChannelObserver, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, propose_work,
     resume_work_proposal,
 };
 use hellas_channel::work_handshake::{
@@ -170,7 +170,7 @@ pub(crate) fn funding_timeout(timeout: Option<Duration>) -> Duration {
 }
 
 /// The channel's readiness from a confirmation that has not lapsed, within
-/// the caller's deadline. See [`ClientObserver::fresh_readiness`].
+/// the caller's deadline. See [`ChannelObserver::fresh_readiness`].
 async fn fresh_readiness(
     client: &ClientService,
     timeout: Option<Duration>,
@@ -302,7 +302,7 @@ impl Drop for PaidWorkSession {
 }
 
 async fn observe_client(
-    client: &ClientObserver,
+    client: &ChannelObserver,
     descriptor: &WorkChannelDescriptor,
     remote: &RemoteLightClient,
     floor: u64,
@@ -313,21 +313,15 @@ async fn observe_client(
         OBSERVATION_MAX_AGE,
         async {
             let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
-            hellas_channel::work::check_certified_age(
-                snapshot.certified_at_ms(),
-                OBSERVATION_MAX_AGE,
-            )?;
             let observed = snapshot.observed_channel();
             client.drive()?.advance_close(&observed, &chain).await?;
-            if observed.payment.is_none() {
-                return Ok(());
+            match descriptor.check_ready(&observed) {
+                Ok(ready) => match client.observe_ready(ready).await {
+                    Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Err(_) => client.observe_unavailable(observed.height).await?,
             }
-            client
-                .observe_ready(
-                    descriptor.check_ready(&observed)?,
-                    snapshot.certified_at_ms(),
-                )
-                .await?;
             Ok::<_, PaidClientError>(())
         }
         .instrument(span),
@@ -339,7 +333,7 @@ async fn observe_client(
 }
 
 fn spawn_observer(
-    client: ClientObserver,
+    client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
     config: WorkConfig,
     mut remote: RemoteLightClient,
@@ -375,9 +369,7 @@ fn spawn_observer(
                     }
                 }
             }
-            // Read again before the last confirmation lapses. A read of an
-            // aged block leaves less than the age bound, and waiting a whole
-            // POLL after it would refuse new money while fresher blocks exist.
+            // Poll before the last locally observed advance ages out.
             let left = client.freshness().await.unwrap_or_default();
             let next = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
             #[expect(
@@ -703,17 +695,15 @@ impl PaidWorkSession {
         let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
         let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
         let initially_ready = ready.is_some();
-        let mut endpoint = PaidEndpoint::recover(mounted, settlement_key)?;
-        endpoint.observe(&snapshot.observed_channel()).await?;
-        let client = ClientService::new(endpoint);
+        let client = ClientService::new(PaidEndpoint::recover(mounted, settlement_key)?);
+        client
+            .observer()
+            .drive()?
+            .advance_close(&snapshot.observed_channel(), &chain)
+            .await?;
         if let Some(ready) = ready {
-            // A first read that aged out while the journal mounted is not a
-            // refusal: the initial observation below waits for a fresh one.
-            match client
-                .observer()
-                .observe_ready(ready, snapshot.certified_at_ms())
-                .await
-            {
+            // A recovered cursor needs a newer finalized height to renew admission.
+            match client.observer().observe_ready(ready).await {
                 Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1661,7 +1651,6 @@ async fn file_retained_violation(
         let remote = crate::client_chain::connect_at(config, bound, floor).await?;
         let chain = WorkBlocks::new(remote).with_min_height(floor);
         let snapshot = settlement::channel_read(&chain, channel).await?;
-        hellas_channel::work::check_certified_age(snapshot.certified_at_ms(), bound)?;
         submit_retained_violation(client, &snapshot.observed_channel(), &chain).await
     })
     .await

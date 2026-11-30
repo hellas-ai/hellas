@@ -651,7 +651,7 @@ impl Devnet {
                 let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
-                    sealer.seal(&mut tip, false).await;
+                    sealer.seal(&mut tip, false, now).await;
                 }
             }
         });
@@ -677,9 +677,17 @@ impl Devnet {
     /// asserts can rest on one validator's private opinion of the state.
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
+        self.seal_at(hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0))
+    }
+
+    /// Finalizes the next block using the supplied proposer clock.
+    pub fn seal_at(
+        &mut self,
+        timestamp: u64,
+    ) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
             let mut tip = self.sealer.tip.lock().await;
-            self.sealer.seal(&mut tip, true).await
+            self.sealer.seal(&mut tip, true, timestamp).await
         })
     }
 
@@ -799,7 +807,7 @@ impl Devnet {
 impl Sealer {
     /// Seals the next block on `tip`; with `include_mempool`, everything
     /// the validators' mempools have taken since the last block goes in.
-    async fn seal(&self, tip: &mut Tip, include_mempool: bool) -> HellasBlock {
+    async fn seal(&self, tip: &mut Tip, include_mempool: bool, now: u64) -> HellasBlock {
         let mut fresh = Vec::new();
         let mut proposed = BTreeSet::new();
         for validator in self.validators.iter().filter(|_| include_mempool) {
@@ -816,7 +824,6 @@ impl Sealer {
         }
         tip.included.extend(proposed);
         tip.height += 1;
-        let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
         let timestamp = now.max(tip.head.timestamp());
 
         // The stamp is fixed before execution and the block is readable only

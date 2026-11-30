@@ -2,7 +2,7 @@
 
 use super::transport::transport_pair;
 use crate::model::setup::ObservedChannel;
-use crate::model::work::{WorkAuthorization, signing_hash, work_id};
+use crate::model::work::{WorkAuthorization, encode_kernel, signing_hash, work_id};
 use crate::work::{
     BackendFault, PaidEndpoint, RunOutcome, WorkBackend, WorkService, fetch_result_stream,
     run_accepted_work,
@@ -24,8 +24,8 @@ use crate::model::work::{PaidChannelPolicy, private_policy_commitment};
 use crate::work_store::{ChannelRecord, ChannelStore, SetupOrigin};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, NetworkId, Parties, PartyKeys,
-    Secp256k1Signer, Secp256k1Verifier, TermsHash,
+    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, NetworkId, Parties, PartyKeys,
+    Secp256k1Signer, Secp256k1Verifier,
 };
 use hellas_rpc::protocol::invocation::{
     self, Admission, Artifact, InvocationInput, InvocationPolicy, InvocationRequest, Limits,
@@ -53,9 +53,6 @@ pub const PROMPT_TOKENS: u64 = 4;
 pub const WIDE_FRAME: u32 = 262_144;
 
 const FORMAT_VERSION: u8 = 1;
-const TAG_BLOCK_HEIGHT: u8 = 1;
-const TAG_FEES: u8 = 2;
-const TAG_PARTIES: u8 = 3;
 const TAG_EDGE: u8 = 5;
 /// Agreed and Contested occupy bits two and three in the kernel close set.
 const CHANNEL_CLOSES: u8 = 0b1100;
@@ -186,12 +183,12 @@ pub async fn refresh(
         .expect("the fixture read applies");
     client
         .observer()
-        .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
+        .observe_ready(ready.clone())
         .await
         .expect("a fresh read restores client admission");
     observe_service(service, height, None).await;
     service
-        .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
+        .observe_ready(ready.clone())
         .await
         .expect("a fresh read restores provider admission");
 }
@@ -394,15 +391,21 @@ pub const fn deadlines() -> hellas_kernel::WorkJobDeadlines {
 }
 
 pub fn payment_object() -> Edge {
-    EdgeBytes {
-        value: PAYMENT_VALUE,
-        reserve: 0,
-        party_a: client().party_key(),
-        party_b: provider().party_key(),
-        terms: payment_terms_hash(payment_terms()),
-        allowed: CHANNEL_CLOSES,
-    }
-    .build()
+    payment_object_for(payment_terms())
+}
+
+/// The funded fixture edge at zero fees, with its parties and timeout from the supplied terms.
+pub fn payment_object_for(terms: ChannelTerms) -> Edge {
+    let value: u64 = terms.side.iter().map(|side| side.locked().unwrap()).sum();
+    let mut bytes = vec![FORMAT_VERSION, TAG_EDGE];
+    bytes.extend(value.to_be_bytes());
+    bytes.extend(0_u64.to_be_bytes());
+    bytes.extend(encode_kernel(&Fees::ZERO));
+    bytes.extend(encode_kernel(&terms.rent_until().unwrap()));
+    bytes.extend(encode_kernel(&terms.parties));
+    bytes.extend(payment_terms_hash(terms).as_bytes());
+    bytes.push(CHANNEL_CLOSES);
+    Edge::decode_exact(&bytes).unwrap()
 }
 
 pub fn bundle_bytes(nonce: u8) -> Vec<u8> {
@@ -614,11 +617,7 @@ pub async fn client_service(
     ready: ReadyChannel,
 ) -> crate::work::ClientService {
     let service = crate::work::ClientService::new(endpoint);
-    service
-        .observer()
-        .observe_ready(ready, crate::test_support::channel::now_ms())
-        .await
-        .unwrap();
+    service.observer().observe_ready(ready).await.unwrap();
     service
 }
 
@@ -688,43 +687,6 @@ pub fn provider_producer() -> ProducerSigningKey {
     match ProducerSigningKey::from_secret_bytes([0x22; 32]) {
         Ok(key) => key,
         Err(error) => panic!("a fixed scalar is a producer key: {error}"),
-    }
-}
-
-/// Construct wire fixtures independently of the production edge encoder.
-struct EdgeBytes {
-    value: u64,
-    reserve: u64,
-    party_a: Key,
-    party_b: Key,
-    terms: TermsHash,
-    allowed: u8,
-}
-
-impl EdgeBytes {
-    fn build(&self) -> Edge {
-        let mut out = vec![FORMAT_VERSION, TAG_EDGE];
-        out.extend_from_slice(&self.value.to_be_bytes());
-        out.extend_from_slice(&self.reserve.to_be_bytes());
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_FEES]);
-        for _ in 0..4 {
-            out.extend_from_slice(&0_u64.to_be_bytes());
-        }
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_BLOCK_HEIGHT]);
-        out.extend_from_slice(&HORIZON.to_be_bytes());
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_PARTIES]);
-        // Each party: owner, signer, and an absent payout delegate.
-        for party in [self.party_a, self.party_b] {
-            out.extend_from_slice(&party.to_bytes());
-            out.extend_from_slice(&party.to_bytes());
-            out.push(0);
-        }
-        out.extend_from_slice(self.terms.as_bytes());
-        out.push(self.allowed);
-        match Edge::decode_exact(&out) {
-            Ok(edge) => edge,
-            Err(error) => panic!("the hand-written edge is canonical: {error:?}"),
-        }
     }
 }
 

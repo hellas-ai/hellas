@@ -1,7 +1,6 @@
 //! Freshness of certified channel observations.
 
 use super::EndpointError;
-use hellas_auth::authority::UnixMillis;
 
 use std::time::Duration;
 use tokio::time::Instant;
@@ -13,55 +12,24 @@ pub const OBSERVATION_SETUP_POLL: Duration = Duration::from_millis(500);
 /// Maximum age of a certified read.
 pub const OBSERVATION_MAX_AGE: Duration = Duration::from_secs(15);
 
-/// Checks a certified read against the channel's observation age bound.
-///
-/// A source timestamp ahead of the local clock cannot establish freshness.
-///
-/// # Errors
-///
-/// [`EndpointError::ObservationStale`] when the read is too old or the
-/// local clock is unreadable.
-pub fn check_certified_age(
-    certified_at_ms: u64,
-    max_age: Duration,
-) -> Result<Duration, EndpointError> {
-    let now = UnixMillis::now().map_err(|_| EndpointError::ObservationStale)?;
-    let age = Duration::from_millis(
-        now.0
-            .checked_sub(certified_at_ms)
-            .ok_or(EndpointError::ObservationStale)?,
-    );
-    if age < max_age {
-        Ok(age)
-    } else {
-        Err(EndpointError::ObservationStale)
-    }
-}
-
-/// When a read was confirmed, by both clocks. Counting host sleep through
-/// the wall clock and refusing rollback through the monotonic one keeps a
-/// confirmed read from looking younger than it is.
+/// Local elapsed time since the finalized height advanced. Wall time counts
+/// host sleep; monotonic time still advances across wall-clock adjustments.
 #[derive(Clone, Copy, Debug)]
 struct Confirmed {
-    certified_at_ms: u64,
+    wall: std::time::SystemTime,
     monotonic: Instant,
-    wall: UnixMillis,
 }
 
 impl Confirmed {
-    fn certified_at_ms_now(self) -> Option<u64> {
-        self.certified_at_ms_at(UnixMillis::now().ok()?, Instant::now())
+    fn now() -> Self {
+        Self {
+            wall: std::time::SystemTime::now(),
+            monotonic: Instant::now(),
+        }
     }
 
-    fn certified_at_ms_at(self, wall: UnixMillis, monotonic: Instant) -> Option<u64> {
-        let wall = wall.0.checked_sub(self.wall.0)?;
-        let uncounted = monotonic
-            .duration_since(self.monotonic)
-            .saturating_sub(Duration::from_millis(wall));
-        let uncounted = u64::try_from(uncounted.as_millis()).ok()?;
-        // The age check already counts wall time. Only monotonic progress
-        // beyond that wall time needs an adjustment to the certified stamp.
-        Some(self.certified_at_ms.saturating_sub(uncounted))
+    fn age(self) -> Option<Duration> {
+        Some(self.wall.elapsed().ok()?.max(self.monotonic.elapsed()))
     }
 }
 
@@ -70,6 +38,7 @@ impl Confirmed {
 #[derive(Debug, Default)]
 pub(super) struct Observation {
     height: Option<u64>,
+    seen: Option<(u64, Confirmed)>,
     freshness: Freshness,
 }
 
@@ -82,61 +51,84 @@ enum Freshness {
 }
 
 impl Observation {
-    /// Confirms a read of the channel at `height`, stamped `certified_at_ms`.
-    pub(super) fn confirm(
-        &mut self,
-        height: u64,
-        certified_at_ms: u64,
-    ) -> Result<(), EndpointError> {
-        let wall = UnixMillis::now().map_err(|_| EndpointError::ObservationStale)?;
-        if certified_at_ms > wall.0 {
-            return Err(EndpointError::ObservationStale);
+    pub(super) fn after(height: Option<u64>) -> Self {
+        Self {
+            height,
+            seen: None,
+            freshness: Freshness::Stale,
         }
+    }
+
+    /// Start the age bound when this endpoint first receives a verified ready height.
+    pub(super) fn initially_ready(height: u64, cursor: u64) -> Self {
+        if height != cursor {
+            return Self::after(Some(cursor));
+        }
+        let observed = Confirmed::now();
+        Self {
+            height: None,
+            seen: Some((height, observed)),
+            freshness: Freshness::Fresh(observed),
+        }
+    }
+
+    /// Managed endpoints wait for the driver's first publication. Its initial
+    /// read keeps the original receipt time even if the height is repeated.
+    pub(super) fn require_driver(&mut self) {
+        if self.height.is_none() {
+            self.freshness = Freshness::Stale;
+        }
+    }
+
+    pub(super) fn saw_height(&mut self, height: u64) {
+        if self.seen.is_none_or(|(previous, _)| height != previous) {
+            self.seen = Some((height, Confirmed::now()));
+        }
+    }
+
+    /// A repeated finalized height retains the original local observation time.
+    pub(super) fn confirm(&mut self, height: u64) -> Result<(), EndpointError> {
         if self.height.is_none_or(|previous| height > previous) {
             self.height = Some(height);
-            self.freshness = Freshness::Fresh(Confirmed {
-                certified_at_ms,
-                monotonic: Instant::now(),
-                wall,
-            });
+            self.saw_height(height);
+            if let Some((seen_height, confirmed)) = self.seen
+                && seen_height == height
+            {
+                self.freshness = Freshness::Fresh(confirmed);
+            }
         }
         self.check()
     }
 
-    pub(super) fn remaining(&self) -> Option<Duration> {
+    pub(super) fn remaining(&self) -> Duration {
         match self.freshness {
-            Freshness::Fresh(confirmed) => Some(
-                confirmed
-                    .certified_at_ms_now()
-                    .and_then(|at| check_certified_age(at, OBSERVATION_MAX_AGE).ok())
-                    .map_or(Duration::ZERO, |age| {
-                        OBSERVATION_MAX_AGE.saturating_sub(age)
-                    }),
-            ),
-            _ => Some(Duration::ZERO),
+            Freshness::Fresh(confirmed) => confirmed.age().map_or(Duration::ZERO, |age| {
+                OBSERVATION_MAX_AGE.saturating_sub(age)
+            }),
+            _ => Duration::ZERO,
         }
     }
 
     pub(super) fn check(&self) -> Result<(), EndpointError> {
         match self.freshness {
-            Freshness::Fresh(confirmed) => confirmed
-                .certified_at_ms_now()
-                .ok_or(EndpointError::ObservationStale)
-                .and_then(|at| check_certified_age(at, OBSERVATION_MAX_AGE))
-                .map(|_| ()),
             Freshness::Unavailable => Err(EndpointError::NotAdmitting),
-            Freshness::Stale => Err(EndpointError::ObservationStale),
+            Freshness::Fresh(_) if !self.remaining().is_zero() => Ok(()),
+            _ => Err(EndpointError::ObservationStale),
         }
     }
 
-    pub(super) fn suspend(&mut self) {
+    pub(super) fn suspend(&mut self, cursor: u64) {
+        self.height = Some(self.height.map_or(cursor, |height| height.max(cursor)));
         if !matches!(self.freshness, Freshness::Unavailable) {
             self.freshness = Freshness::Stale;
         }
     }
 
     pub(super) fn reject(&mut self, height: u64) {
-        self.height = Some(self.height.map_or(height, |previous| previous.max(height)));
+        if self.height.is_some_and(|previous| height < previous) {
+            return;
+        }
+        self.height = Some(height);
         self.freshness = Freshness::Unavailable;
     }
 }
@@ -145,81 +137,47 @@ impl Observation {
 mod tests {
     use super::*;
 
-    fn now_ms() -> u64 {
-        UnixMillis::now().unwrap().0
-    }
-
-    fn ms(duration: Duration) -> u64 {
-        u64::try_from(duration.as_millis()).unwrap()
-    }
-
     #[test]
     fn a_finalized_denial_survives_suspend_and_older_readiness() {
         let mut observation = Observation::default();
-        observation.confirm(10, now_ms()).unwrap();
+        observation.confirm(10).unwrap();
         observation.reject(20);
-        observation.suspend();
+        observation.suspend(20);
         for height in [15, 20] {
             assert_eq!(
-                observation.confirm(height, now_ms()),
+                observation.confirm(height),
                 Err(EndpointError::NotAdmitting)
             );
         }
-        observation.confirm(21, now_ms()).unwrap();
+        observation.confirm(21).unwrap();
         assert!(observation.check().is_ok());
     }
 
     #[test]
     fn advancing_the_finalized_height_restores_a_suspended_source() {
-        let mut observation = Observation::default();
-        observation.confirm(1, now_ms()).unwrap();
-        observation.suspend();
-        assert_eq!(
-            observation.confirm(1, now_ms()),
-            Err(EndpointError::ObservationStale)
-        );
-        observation.confirm(2, now_ms()).unwrap();
+        let mut observation = Observation::initially_ready(1, 1);
+        observation.saw_height(10); // The driver rejected this read before advancing its cursor.
+        observation.suspend(1);
+        assert_eq!(observation.confirm(1), Err(EndpointError::ObservationStale));
+        observation.confirm(2).unwrap();
         assert!(observation.check().is_ok());
     }
 
-    #[test]
-    fn confirmed_time_counts_elapsed_time_once() {
-        let start = Instant::now();
-        let confirmed = Confirmed {
-            certified_at_ms: 1_000,
-            wall: UnixMillis(2_000),
-            monotonic: start,
-        };
-        // Ten seconds passed on both clocks: the block is eleven seconds old.
-        assert_eq!(
-            confirmed.certified_at_ms_at(UnixMillis(12_000), start + Duration::from_secs(10)),
-            Some(1_000)
-        );
-        // Monotonic progress beyond wall time still counts against freshness.
-        assert_eq!(
-            confirmed.certified_at_ms_at(UnixMillis(12_000), start + Duration::from_millis(10_500)),
-            Some(500)
-        );
-        assert_eq!(confirmed.certified_at_ms_at(UnixMillis(1_999), start), None);
+    #[tokio::test(start_paused = true)]
+    async fn time_spent_servicing_a_close_duty_counts_toward_the_age_bound() {
+        let mut observation = Observation::after(Some(4));
+        observation.saw_height(5);
+        tokio::time::advance(OBSERVATION_MAX_AGE).await;
+        assert_eq!(observation.confirm(5), Err(EndpointError::ObservationStale));
     }
 
-    #[test]
-    fn a_confirmed_read_ages_out_on_the_same_bound() {
+    #[tokio::test(start_paused = true)]
+    async fn repeated_tip_ages_out_until_the_height_advances() {
         let mut observation = Observation::default();
-        observation.confirm(1, now_ms()).unwrap();
-        let Freshness::Fresh(confirmed) = &mut observation.freshness else {
-            panic!("the read was confirmed");
-        };
-        confirmed.certified_at_ms = now_ms() - ms(OBSERVATION_MAX_AGE) - 1;
-        assert_eq!(observation.check(), Err(EndpointError::ObservationStale));
-        assert_eq!(observation.remaining(), Some(Duration::ZERO));
-    }
-
-    #[test]
-    fn a_source_stamped_ahead_of_local_time_cannot_renew_admission() {
-        assert_eq!(
-            check_certified_age(now_ms() + 1_000, OBSERVATION_MAX_AGE),
-            Err(EndpointError::ObservationStale)
-        );
+        observation.confirm(5).unwrap();
+        tokio::time::advance(OBSERVATION_MAX_AGE).await;
+        assert_eq!(observation.confirm(5), Err(EndpointError::ObservationStale));
+        assert_eq!(observation.remaining(), Duration::ZERO);
+        observation.confirm(6).unwrap();
     }
 }

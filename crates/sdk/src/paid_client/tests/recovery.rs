@@ -254,14 +254,10 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             }
             let content = store.content_store();
             let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
-            client
-                .observer()
-                .observe_ready(
-                    fixture.ready.clone(),
-                    hellas_channel::test_support::channel::now_ms(),
-                )
-                .await
-                .unwrap();
+            fixture
+                .advance_observer(&client.observer(), 2 + restart)
+                .await;
+            fixture.advance_observer(&provider, 2 + restart).await;
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
                 .await
                 .unwrap();

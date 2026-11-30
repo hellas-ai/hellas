@@ -296,6 +296,161 @@ fn serve(transport: MuxTransport, service: WorkService) -> tokio::task::JoinHand
 
 // ── The exchange, over a real transport ───────────────────────────────
 
+/// Poll the decoded RPC inside the worker so the test can advance finality
+/// only after this request has actually begun waiting on the stale observer.
+async fn serve_waiting_accept(
+    transport: MuxTransport,
+    worker: WorkService,
+    waiting: &tokio::sync::Barrier,
+) {
+    use hellas_rpc::services::work::AcceptWork;
+    use hellas_wire::MethodMarker as _;
+    let inbound = transport.accept().await.unwrap().unwrap();
+    assert_eq!(inbound.method_id, AcceptWork::METHOD_ID);
+    hellas_rpc::call::dispatch_unary::<MuxTransport, AcceptWork, _, _, _>(
+        inbound,
+        |request| async move {
+            let accept = worker.accept_with_anchor(&request, None, |anchor| {
+                std::future::ready(
+                    anchor == hellas_channel::test_support::channel::anchor_at(CURSOR),
+                )
+            });
+            tokio::pin!(accept);
+            assert!(futures::poll!(&mut accept).is_pending());
+            waiting.wait().await;
+            Ok(accept.await)
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn send_accept(
+    transport: MuxTransport,
+    payer: &mut ClientService,
+    request: AcceptWorkRequest,
+) -> Digest {
+    let rpc = hellas_rpc::services::work::WorkClientImpl::new(transport);
+    let response = rpc.accept_work(request).await.unwrap();
+    payer
+        .client()
+        .await
+        .unwrap()
+        .accepted(&response)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
+    use hellas_channel::model::{setup::WorkChannelConfig, work::private_policy_commitment};
+    use hellas_channel::test_support::channel as fixture;
+    use hellas_kernel::Side;
+
+    let mut policy = channel_policy();
+    policy.b = policy.a;
+    let mut terms = payment_terms();
+    terms.private_policy_commitment = private_policy_commitment(network(), &SALT, &policy);
+    terms.side[1].cap = 2 * PRICE;
+    terms.side[0].job_price_max = 2 * PRICE;
+    let descriptor = WorkChannelDescriptor::open(WorkChannelConfig {
+        network: network(),
+        payment_edge: fixture::payment_edge(),
+        payment_terms: terms,
+        policy_salt: SALT,
+        channel_policy: policy,
+        invocation_policy: work_policy(),
+        fixed_price: PRICE,
+    })
+    .unwrap();
+    let edge = fixture::payment_object_for(terms);
+    let first = fixture::observed_at(CURSOR, &edge, None);
+    let ready = descriptor.check_ready(&first).unwrap();
+    let a_root = temp();
+    let b_root = temp();
+    let a = fixture::store_at(a_root.path(), &ready, Side::A, 0).await;
+    let b = fixture::store_at(b_root.path(), &ready, Side::B, 0).await;
+    let mut payer_a = ClientService::new(PaidEndpoint::new(ready.clone(), a, client()).unwrap());
+    let worker_a = payer_a.worker();
+    let worker_b = WorkService::new(PaidEndpoint::new(ready.clone(), b, provider()).unwrap());
+    let mut payer_b = worker_b.payer();
+    let observers = [payer_a.observer(), payer_b.observer()];
+    let mut drivers = [observers[0].drive().unwrap(), observers[1].drive().unwrap()];
+    for (driver, observer) in drivers.iter_mut().zip(&observers) {
+        driver.observe(&first).await.unwrap();
+        observer.observe_ready(ready.clone()).await.unwrap();
+    }
+    assert!(matches!(worker_a.drive(), Err(EndpointError::CatchingUp)));
+    assert!(matches!(worker_b.drive(), Err(EndpointError::CatchingUp)));
+
+    let forward = proposal(1);
+    let mut reverse = proposal(1);
+    reverse.prepared_input.request.runner_public_key =
+        PublicKey::Secp256k1(client().party_key().to_bytes());
+    let content = fixture::program_content().await;
+    let from_a = payer_a.propose(&forward, &content, None).await.unwrap();
+    let from_b = payer_b.propose(&reverse, &content, None).await.unwrap();
+    for (driver, (request, input)) in drivers
+        .iter_mut()
+        .zip([(&from_b, &reverse), (&from_a, &forward)])
+    {
+        fixture::seed_content(
+            &mut driver.store().await.unwrap(),
+            WorkAuthorization::decode(&request.authorization).unwrap(),
+            input.prepared_input.canonical_bytes().unwrap().into(),
+        )
+        .await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE).await;
+    tokio::time::resume();
+    for observer in &observers {
+        assert!(matches!(
+            observer.observe_ready(ready.clone()).await,
+            Err(EndpointError::ObservationStale)
+        ));
+    }
+
+    let (a, b) = transport_pair();
+    let waiting = tokio::sync::Barrier::new(3);
+    let advance = async {
+        waiting.wait().await;
+        let next = fixture::observed_at(CURSOR + 1, &edge, None);
+        for (driver, observer) in drivers.iter_mut().zip(&observers) {
+            driver.observe(&next).await.unwrap();
+            observer
+                .observe_ready(descriptor.check_ready(&next).unwrap())
+                .await
+                .unwrap();
+        }
+    };
+    let (ab, ba, (), (), ()) = tokio::time::timeout(HANG_GUARD, async {
+        tokio::join!(
+            send_accept(a.clone(), &mut payer_a, from_a),
+            send_accept(b.clone(), &mut payer_b, from_b),
+            serve_waiting_accept(a, worker_a, &waiting),
+            serve_waiting_accept(b, worker_b, &waiting),
+            advance
+        )
+    })
+    .await
+    .unwrap();
+    assert_ne!(ab, ba);
+    for observer in &observers {
+        observer
+            .with_state(|channel| {
+                for (id, worker) in [(ab, Side::B), (ba, Side::A)] {
+                    let job = channel.job_by_id(id).unwrap();
+                    assert_eq!(job.phase(), JobPhase::Accepted);
+                    assert_eq!(job.authorization().worker, worker);
+                    assert_eq!(job.authorization().proposal_nonce, 1);
+                }
+            })
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
     let client_root = temp();
@@ -2321,11 +2476,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     let client_root = temp();
     let provider_root = temp();
     let mut client = ClientService::new(raw_client_endpoint(client_root.path()).await);
-    client
-        .observer()
-        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
-        .await
-        .unwrap();
+    client.observer().observe_ready(ready()).await.unwrap();
     let observer = client.observer();
     let (client_transport, server_transport) = transport_pair();
     let request = tokio::spawn(async move {
@@ -2376,14 +2527,46 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
 }
 
 #[tokio::test]
+async fn both_public_capabilities_age_the_initial_ready_height() {
+    let root = temp();
+    let ready = ready();
+    let service = WorkService::new(
+        PaidEndpoint::new(
+            ready.clone(),
+            store_at_cursor(root.path(), hellas_kernel::Side::B).await,
+            provider(),
+        )
+        .unwrap(),
+    );
+    let payer = service.payer();
+    let worker = payer.worker();
+    assert_eq!(payer.readiness().await.unwrap(), ready);
+    tokio::time::pause();
+    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE).await;
+    assert_eq!(
+        worker.readiness().await,
+        Err(EndpointError::ObservationStale)
+    );
+    assert_eq!(
+        payer.observer().observe_ready(ready).await,
+        Err(EndpointError::ObservationStale)
+    );
+    let height = CURSOR + 1;
+    let advanced = hellas_channel::test_support::channel::ready_of(&descriptor(), height);
+    hellas_channel::test_support::channel::observe_service(&worker, height, None).await;
+    worker.observe_ready(advanced.clone()).await.unwrap();
+    assert_eq!(payer.readiness().await.unwrap(), advanced);
+}
+
+#[tokio::test]
 async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspended_admission() {
     let client_root = temp();
     let provider_root = temp();
-    // Journals that have read nothing yet.
+    // The journals are caught up, but neither managed source has published readiness yet.
     let mut client = ClientService::new(
         PaidEndpoint::new(
             ready(),
-            store(client_root.path(), hellas_kernel::Side::A).await,
+            store_at_cursor(client_root.path(), hellas_kernel::Side::A).await,
             client(),
         )
         .unwrap(),
@@ -2391,7 +2574,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
     let provider = WorkService::new(
         PaidEndpoint::new(
             ready(),
-            store(provider_root.path(), hellas_kernel::Side::B).await,
+            store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await,
             provider(),
         )
         .unwrap(),
@@ -2424,15 +2607,8 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         .advance_close(&observed, &hellas_channel::test_support::channel::NullSink)
         .await
         .unwrap();
-    client
-        .observer()
-        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
-        .await
-        .unwrap();
-    provider
-        .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
-        .await
-        .unwrap();
+    client.observer().observe_ready(ready()).await.unwrap();
+    provider.observe_ready(ready()).await.unwrap();
     client.observer().suspend().await.unwrap();
     provider.suspend().await.unwrap();
     client
@@ -2447,16 +2623,11 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         .await
         .unwrap();
     assert_eq!(
-        client
-            .observer()
-            .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
-            .await,
+        client.observer().observe_ready(ready()).await,
         Err(EndpointError::ObservationStale)
     );
     assert_eq!(
-        provider
-            .observe_ready(ready(), hellas_channel::test_support::channel::now_ms())
-            .await,
+        provider.observe_ready(ready()).await,
         Err(EndpointError::ObservationStale)
     );
     assert!(matches!(
@@ -2482,11 +2653,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         .await
         .unwrap();
     let fresh = hellas_channel::test_support::channel::ready_of(&descriptor(), observed.height);
-    client
-        .observer()
-        .observe_ready(fresh, hellas_channel::test_support::channel::now_ms())
-        .await
-        .unwrap();
+    client.observer().observe_ready(fresh).await.unwrap();
     assert!(client.readiness().await.is_ok());
     assert_eq!(
         client
@@ -2501,5 +2668,32 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
             .await
             .unwrap(),
         0
+    );
+}
+
+#[tokio::test]
+async fn an_older_readiness_decision_cannot_displace_the_current_height() {
+    use hellas_channel::test_support::channel as f;
+    use hellas_channel::work::{EndpointError, PaidEndpoint, WorkService};
+    let root = tempfile::tempdir().unwrap();
+    let ready = f::ready();
+    let store = f::store_at(root.path(), &ready, hellas_kernel::Side::B, f::CURSOR).await;
+    let service = WorkService::new(PaidEndpoint::new(ready.clone(), store, f::provider()).unwrap());
+    service.require_observer().await.unwrap();
+    let height = f::CURSOR + 1;
+    f::observe_service(&service, height, None).await;
+    assert_eq!(
+        service.observe_ready(ready).await,
+        Err(EndpointError::CatchingUp)
+    );
+    assert!(service.readiness().await.is_err());
+    service
+        .observe_ready(f::ready_of(&f::descriptor(), height))
+        .await
+        .unwrap();
+    service.observe_unavailable(f::CURSOR).await.unwrap();
+    assert_eq!(
+        service.readiness().await.unwrap().finalized_height(),
+        height
     );
 }

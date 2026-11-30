@@ -44,7 +44,6 @@ impl ClientChannel for PaidEndpoint {
 /// exchanges; result collectors and the observer take only short journal locks.
 #[derive(Clone, Debug)]
 pub struct ClientService {
-    pub(super) observer: ClientObserver,
     pub(super) worker: WorkService,
 }
 
@@ -57,7 +56,7 @@ impl ClientService {
     /// Starts sharing an already opened journal with its observer.
     #[must_use]
     pub fn new(mut endpoint: PaidEndpoint) -> Self {
-        endpoint.observation = Some(Observation::default());
+        endpoint.require_observer();
         WorkService::new(endpoint).payer()
     }
 
@@ -77,7 +76,7 @@ impl ClientService {
         proposed: Option<Arc<AtomicBool>>,
     ) -> Result<AcceptWorkRequest, ProposeError> {
         let mut endpoint = self
-            .observer
+            .worker
             .endpoint
             .lock_owned()
             .await
@@ -99,8 +98,8 @@ impl ClientService {
 
     /// Gives the chain task observation authority, never payment authority.
     #[must_use]
-    pub fn observer(&self) -> ClientObserver {
-        self.observer.clone()
+    pub fn observer(&self) -> ChannelObserver {
+        self.worker.observer.clone()
     }
 
     /// Reads local accounting without holding a borrow across an await.
@@ -108,7 +107,7 @@ impl ClientService {
         &self,
         read: impl FnOnce(&Channel) -> R,
     ) -> Result<R, EndpointError> {
-        self.observer.with_state(read).await
+        self.worker.with_state(read).await
     }
 
     /// Supply the original caller input when replay retained only accounting.
@@ -120,7 +119,7 @@ impl ClientService {
         ready: &ReadyChannel,
         input: &hellas_rpc::protocol::invocation::PreparedInvocation,
     ) -> Result<(), DeliverError> {
-        let mut endpoint = self.observer.endpoint().await?;
+        let mut endpoint = self.worker.endpoint().await?;
         bind(ready, &endpoint.store, &endpoint.signer)?;
         let job = endpoint
             .state()
@@ -141,131 +140,7 @@ impl ClientService {
 
     /// Checks the observer's current admission decision locally.
     pub async fn readiness(&self) -> Result<ReadyChannel, EndpointError> {
-        self.observer.readiness().await
-    }
-}
-
-/// Shares finalized-history and readiness updates with the request owner.
-/// Cloning this handle cannot create another payer. Driving remains exclusive.
-#[derive(Clone, Debug)]
-pub struct ClientObserver {
-    pub(super) endpoint: Arc<EndpointLock<PaidEndpoint>>,
-    pub(super) driving: Arc<AtomicBool>,
-    /// Marks every change to readiness: a confirmation, a suspension, or a
-    /// certified read applied by the driver.
-    pub(super) changed: Arc<tokio::sync::watch::Sender<()>>,
-}
-
-impl ClientObserver {
-    async fn endpoint(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
-        self.endpoint
-            .lock()
-            .await
-            .map_err(|_| EndpointError::Poisoned)
-    }
-
-    /// Reads local state without holding it across an await.
-    pub async fn with_state<R>(
-        &self,
-        read: impl FnOnce(&Channel) -> R,
-    ) -> Result<R, EndpointError> {
-        Ok(read(self.endpoint().await?.state()))
-    }
-
-    /// Publishes readiness decided from the read the journal's cursor
-    /// holds, as fresh as that read's certified block time.
-    ///
-    /// # Errors
-    ///
-    /// [`EndpointError::CatchingUp`] when the decision is newer than the
-    /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
-    /// is too old, and the binding errors.
-    pub async fn observe_ready(
-        &self,
-        ready: ReadyChannel,
-        certified_at_ms: u64,
-    ) -> Result<(), EndpointError> {
-        let mut endpoint = self.endpoint().await?;
-        bind(&ready, &endpoint.store, &endpoint.signer)?;
-        if ready.check_caught_up(endpoint.state().cursor().0).is_err() {
-            return Err(EndpointError::CatchingUp);
-        }
-        let height = ready.finalized_height();
-        endpoint
-            .observation
-            .as_mut()
-            .ok_or(EndpointError::NotAdmitting)?
-            .confirm(height, certified_at_ms)?;
-        endpoint.ready = Some(ready);
-        self.changed.send_replace(());
-        Ok(())
-    }
-
-    /// How much longer the last confirmed read keeps admitting; zero once
-    /// it no longer does. Never contacts a validator.
-    pub async fn freshness(&self) -> Result<std::time::Duration, EndpointError> {
-        Ok(self
-            .endpoint()
-            .await?
-            .observation
-            .as_ref()
-            .and_then(Observation::remaining)
-            .unwrap_or_default())
-    }
-
-    /// Returns local readiness; never contacts a validator.
-    pub async fn readiness(&self) -> Result<ReadyChannel, EndpointError> {
-        let endpoint = self.endpoint().await?;
-        // A closing channel never admits again, however fresh its read.
-        if endpoint.state().is_closing() {
-            return Err(EndpointError::NotAdmitting);
-        }
-        endpoint
-            .observation
-            .as_ref()
-            .ok_or(EndpointError::NotAdmitting)?
-            .check()?;
-        endpoint.ready.clone().ok_or(EndpointError::NotAdmitting)
-    }
-
-    /// Readiness from a confirmation that has not lapsed. A lapsed one waits
-    /// for the observer's next change; every other refusal is final.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of [`Self::readiness`] other than
-    /// [`EndpointError::ObservationStale`].
-    pub async fn fresh_readiness(&self) -> Result<ReadyChannel, EndpointError> {
-        let mut changed = self.changed.subscribe();
-        loop {
-            match self.readiness().await {
-                Err(EndpointError::ObservationStale) => {
-                    // The sender lives as long as `self`.
-                    let _ = changed.changed().await;
-                }
-                ready => return ready,
-            }
-        }
-    }
-
-    /// Stops new signatures while the observer reconnects or shuts down.
-    pub async fn suspend(&self) -> Result<(), EndpointError> {
-        self.endpoint()
-            .await?
-            .observation
-            .as_mut()
-            .ok_or(EndpointError::NotAdmitting)?
-            .suspend();
-        self.changed.send_replace(());
-        Ok(())
-    }
-
-    /// Takes exclusive authority to drive certified reads, not requests.
-    pub fn drive(&self) -> Result<ClientDriver<'_>, EndpointError> {
-        self.driving
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| EndpointError::CatchingUp)?;
-        Ok(ClientDriver { service: self })
+        self.worker.readiness().await
     }
 }
 
@@ -273,18 +148,20 @@ impl ClientChannel for ClientService {
     async fn client(
         &mut self,
     ) -> Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError> {
-        self.observer.endpoint().await
+        self.worker.endpoint().await
     }
 
     async fn payment(&mut self, work_id: Digest) -> Result<AdmitCertificateRequest, PaymentError> {
-        let mut changed = self.observer.changed.subscribe();
         loop {
-            let mut endpoint = self.observer.endpoint().await?;
+            let changed = self.worker.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let mut endpoint = self.worker.endpoint().await?;
             let waiting = endpoint.state().payment(work_id).is_none()
                 && !endpoint.state().is_closing()
                 && matches!(
-                    endpoint.observation.as_ref().map(Observation::check),
-                    Some(Err(EndpointError::ObservationStale))
+                    endpoint.observation.check(),
+                    Err(EndpointError::ObservationStale)
                 );
             if !waiting {
                 return endpoint.pay(work_id).await;
@@ -292,70 +169,16 @@ impl ClientChannel for ClientService {
             // Result verification can outlast a confirmation. Let the observer
             // renew it before signing, without holding its journal lock.
             drop(endpoint);
-            let _ = changed.changed().await;
+            changed.await;
         }
     }
 
     async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
-        self.observer
+        self.worker
             .drive()
             .map_err(|_| CatchUpError::Busy)?
             .observe(observed)
             .await
-    }
-}
-
-/// The client's one chain driver. Dropping it releases driving authority.
-pub struct ClientDriver<'a> {
-    service: &'a ClientObserver,
-}
-
-impl Drop for ClientDriver<'_> {
-    fn drop(&mut self) {
-        self.service.driving.store(false, Ordering::Release);
-    }
-}
-
-impl CloseChannel for ClientDriver<'_> {
-    async fn store(&mut self) -> Result<impl DerefMut<Target = ChannelStore> + Send, CatchUpError> {
-        Ok(ChannelStoreGuard::Client(
-            self.service
-                .endpoint()
-                .await
-                .map_err(|_| CatchUpError::Busy)?,
-        ))
-    }
-    async fn fix_answer(&mut self, id: StartId) -> Result<Option<Tx>, CatchUpError> {
-        self.service
-            .endpoint()
-            .await
-            .map_err(|_| CatchUpError::Busy)?
-            .fix_answer(id)
-            .await
-    }
-}
-
-impl ClientDriver<'_> {
-    /// Applies one certified read under the same lock used by payments.
-    pub async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
-        let mut store = self.store().await?;
-        observe(&mut store, observed, &Secp256k1Verifier::new()).await?;
-        let cursor = store.state().cursor().0;
-        drop(store);
-        self.service.changed.send_replace(());
-        Ok(cursor)
-    }
-
-    /// Drives a retained close without blocking ordinary state access.
-    pub async fn advance_close<T>(
-        &mut self,
-        observed: &ObservedChannel<'_>,
-        sink: &T,
-    ) -> Result<CloseProgress, CatchUpError>
-    where
-        T: TxSink + ?Sized,
-    {
-        advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
     }
 }
 
@@ -369,7 +192,7 @@ mod proposal_tests {
         let (service, content, capacity) = unobserved_service(root).await;
         service
             .observer()
-            .observe_ready(fixture::ready(), crate::test_support::channel::now_ms())
+            .observe_ready(fixture::ready())
             .await
             .unwrap();
         (service, content, capacity)
@@ -443,10 +266,7 @@ mod proposal_tests {
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
-        observer
-            .observe_ready(fixture::ready(), crate::test_support::channel::now_ms())
-            .await
-            .unwrap();
+        observer.observe_ready(fixture::ready()).await.unwrap();
         assert_eq!(waiting.await.unwrap(), Ok(fixture::ready()));
     }
 

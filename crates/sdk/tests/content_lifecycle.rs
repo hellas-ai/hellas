@@ -267,7 +267,9 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             assert!(matches!(refused.response.outcome, Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(refusal))
                 if refusal.code == hellas_rpc::pb::work::WorkRefusalCode::NotReady as i32));
             if phase != "result" { return; }
-            service.admit_new_work(ready.clone()).await.unwrap();
+            let height = ready.finalized_height() + 1;
+            fixture::observe_service(&service, height, None).await;
+            service.observe_ready(fixture::ready_of(&fixture::descriptor(), height)).await.unwrap();
             let (transport, server) = hellas_channel::test_support::transport::transport_pair_with_context(context.clone(), context);
             let server_handler = WorkServer(handler.clone());
             let serving = tokio::spawn(async move {

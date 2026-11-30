@@ -244,13 +244,7 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
     use futures::StreamExt;
     for end in ["complete", "cancel", "denied", "stopped", "expired"] {
         let (_root, service, node, frames) = pending_upload_fixture().await;
-        service
-            .observe_ready(
-                fixture::ready(),
-                hellas_channel::test_support::channel::now_ms(),
-            )
-            .await
-            .unwrap();
+        service.observe_ready(fixture::ready()).await.unwrap();
         let connection = hellas_channel::work::admission::Cancellation::new();
         let mut upload = service
             .upload_stream(

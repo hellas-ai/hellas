@@ -14,7 +14,7 @@ use hellas_channel::work::admission::{BackendKey, WorkPermit};
 use hellas_channel::work::{AcceptExecution, BackendFault};
 use hellas_channel::work::{
     CloseEndpoint, OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, RunError,
-    RunOutcome, WorkBackend, WorkService, check_certified_age, run_accepted_work,
+    RunOutcome, WorkBackend, WorkService, run_accepted_work,
 };
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
@@ -566,7 +566,7 @@ impl MountedWork {
         use hellas_channel::work_close::CloseChannel as _;
         let mut drivers = channels
             .iter()
-            .map(WorkService::drive)
+            .map(|service| service.drive())
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(driver) = &self.driver {
             driver.shutdown().await;
@@ -813,9 +813,7 @@ impl DrivenChannel {
                 return Err(error.into());
             }
         };
-        self.service
-            .observe_ready(ready, snapshot.certified_at_ms())
-            .await?;
+        self.service.observe_ready(ready).await?;
         Ok(())
     }
 
@@ -947,21 +945,6 @@ impl SetupClock {
         T: TxSink + Sync,
     {
         let setup = hex::encode(self.setup_id.to_bytes());
-        match check_certified_age(snapshot.certified_at_ms(), OBSERVATION_MAX_AGE) {
-            Ok(age) => debug!(
-                setup,
-                height = snapshot.block().height,
-                certified_age_ms = age.as_millis(),
-                "certified channel read"
-            ),
-            Err(error) => {
-                if let Driven::Channel(channel) = &self.driven {
-                    let _ = channel.service.suspend().await;
-                }
-                warn!(setup, %error, "the certified read is too old to act on");
-                return false;
-            }
-        }
         match (&mut self.driven, asked) {
             (Driven::Setup { service, policy }, Asked::Setup(query)) => {
                 let Some(read) = snapshot.finalized_setup(query) else {
@@ -990,9 +973,8 @@ impl SetupClock {
                             }
                             return true;
                         }
-                        // The read that completed the setup is the channel's
-                        // own first read: admit from it now rather than a poll
-                        // later, while the buyer is waiting on its first job.
+                        // Service close duties at the mounted cursor. New work
+                        // waits for a certified advance beyond this height.
                         let answered = match &self.driven {
                             Driven::Channel(channel) => {
                                 let (answered, busy) =
@@ -1552,13 +1534,7 @@ mod tests {
             .unwrap();
         let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
         let id = work_id(fixture.ready.channel(), &authorization);
-        service
-            .observe_ready(
-                fixture.ready.clone(),
-                hellas_channel::test_support::channel::now_ms(),
-            )
-            .await
-            .unwrap();
+        service.observe_ready(fixture.ready.clone()).await.unwrap();
         service.suspend().await.unwrap();
         let (wire, _upload) =
             crate::test_support::upload_paid_input(&fixture, &service, &client, &request).await;
@@ -1577,12 +1553,7 @@ mod tests {
             "stale observation must not abandon the signed proposal"
         );
         assert!(matches!(
-            service
-                .observe_ready(
-                    fixture.ready.clone(),
-                    hellas_channel::test_support::channel::now_ms()
-                )
-                .await,
+            service.observe_ready(fixture.ready.clone()).await,
             Err(hellas_channel::work::EndpointError::ObservationStale)
         ));
         assert!(futures::poll!(&mut acceptance).is_pending());
@@ -1599,10 +1570,7 @@ mod tests {
             .await
             .unwrap();
         service
-            .observe_ready(
-                fixture.descriptor.check_ready(&observed).unwrap(),
-                hellas_channel::test_support::channel::now_ms(),
-            )
+            .observe_ready(fixture.descriptor.check_ready(&observed).unwrap())
             .await
             .unwrap();
         let response = acceptance.await;
@@ -1733,13 +1701,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service
-                .observe_ready(
-                    fixture.ready.clone(),
-                    hellas_channel::test_support::channel::now_ms(),
-                )
-                .await
-                .unwrap();
+            service.observe_ready(fixture.ready.clone()).await.unwrap();
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
                 anchors: Default::default(),
@@ -1830,13 +1792,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service
-                .observe_ready(
-                    fixture.ready.clone(),
-                    hellas_channel::test_support::channel::now_ms(),
-                )
-                .await
-                .unwrap();
+            service.observe_ready(fixture.ready.clone()).await.unwrap();
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
                 anchors: Default::default(),

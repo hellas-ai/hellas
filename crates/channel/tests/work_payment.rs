@@ -756,13 +756,7 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
         0
     );
     assert_nothing_credited(&fixture.service, "waiting for the client's observer").await;
-    observer
-        .observe_ready(
-            fixture.ready,
-            hellas_channel::test_support::channel::now_ms(),
-        )
-        .await
-        .unwrap();
+    observer.observe_ready(fixture.ready).await.unwrap();
     assert_eq!(payment.await.unwrap(), PRICE);
     observer.suspend().await.unwrap();
     assert_eq!(
@@ -807,10 +801,7 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     );
     client
         .observer()
-        .observe_ready(
-            fixture.ready.clone(),
-            hellas_channel::test_support::channel::now_ms(),
-        )
+        .observe_ready(fixture.ready.clone())
         .await
         .unwrap();
     let request = client.client().await.unwrap().pay(id).await.unwrap();
@@ -830,14 +821,7 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     assert!(futures::poll!(&mut duplicate).is_pending());
     assert!(futures::poll!(&mut forged).is_pending());
     assert_nothing_credited(&fixture.service, "observer has not initialized").await;
-    fixture
-        .service
-        .observe_ready(
-            fixture.ready,
-            hellas_channel::test_support::channel::now_ms(),
-        )
-        .await
-        .unwrap();
+    fixture.service.observe_ready(fixture.ready).await.unwrap();
     assert_eq!(refusal_of(&forged.await), WorkRefusalCode::Invalid);
     assert_nothing_credited(&fixture.service, "forged payment after a fresh observation").await;
     let (accepted, replayed) = tokio::join!(paying, duplicate);
@@ -874,10 +858,7 @@ async fn provider_payment_is_revalidated_after_finalized_expiry() {
     observe_service(&fixture.service, expired_at, None).await;
     fixture
         .service
-        .observe_ready(
-            ready_of(&descriptor(), expired_at),
-            hellas_channel::test_support::channel::now_ms(),
-        )
+        .observe_ready(ready_of(&descriptor(), expired_at))
         .await
         .unwrap();
     assert_eq!(refusal_of(&paying.await), WorkRefusalCode::Conflict);
@@ -941,10 +922,7 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
         let mut fixture = checked_job().await;
         fixture
             .service
-            .observe_ready(
-                fixture.ready.clone(),
-                hellas_channel::test_support::channel::now_ms(),
-            )
+            .observe_ready(fixture.ready.clone())
             .await
             .unwrap();
         let request = fixture.client.pay(fixture.id).await.unwrap();
@@ -998,13 +976,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         let fixture = checked_job().await;
         let mut client = ClientService::new(fixture.client);
         let observer = client.observer();
-        observer
-            .observe_ready(
-                fixture.ready.clone(),
-                hellas_channel::test_support::channel::now_ms(),
-            )
-            .await
-            .unwrap();
+        observer.observe_ready(fixture.ready.clone()).await.unwrap();
         let record = hellas_channel::test_support::channel::contest_at(
             fixture.ready.channel().payment_edge(),
             CURSOR + 1,

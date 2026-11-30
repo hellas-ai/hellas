@@ -88,7 +88,8 @@ async fn store_at(root: &std::path::Path, height: u64) -> ChannelStore {
 }
 
 fn endpoint(store: ChannelStore) -> PaidEndpoint {
-    match PaidEndpoint::new(ready(), store, provider()) {
+    let ready = ready_at(store.state().cursor().0);
+    match PaidEndpoint::new(ready, store, provider()) {
         Ok(endpoint) => endpoint,
         Err(error) => panic!("the fixture provider endpoint binds: {error}"),
     }

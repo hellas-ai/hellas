@@ -229,6 +229,19 @@ impl PaidFixture {
         hellas_channel::test_support::channel::observed_at(height, &self.payment, record)
     }
 
+    pub async fn advance_observer(
+        &self,
+        observer: &hellas_channel::work::ChannelObserver,
+        height: u64,
+    ) {
+        let observed = self.observed(height, None);
+        observer.drive().unwrap().observe(&observed).await.unwrap();
+        observer
+            .observe_ready(self.descriptor.check_ready(&observed).unwrap())
+            .await
+            .unwrap();
+    }
+
     pub async fn client(&self) -> ClientService {
         hellas_channel::test_support::channel::client_service(
             PaidEndpoint::new(

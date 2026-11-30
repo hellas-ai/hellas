@@ -15,8 +15,8 @@ use hellas_channel::{
     },
     test_support::channel::{AnsweringBackend, serve_work as serve},
     work::{
-        ClientChannel as _, CloseEndpoint, JobProposal, PaidEndpoint, PaymentError, RunOutcome,
-        WorkService, propose_work, run_accepted_work,
+        ClientChannel as _, JobProposal, PaidEndpoint, PaymentError, RunOutcome, WorkService,
+        propose_work, run_accepted_work,
     },
     work_close::{CloseProgress, TxSink},
     work_open::{SetupProgress, advance_setup, setup_query},
@@ -111,16 +111,10 @@ async fn open_channel(
     assert_eq!(a.progress, b.progress);
     assert!(matches!(b.progress, SetupProgress::Complete(_)));
     let ready = descriptor.check_ready(&opened.observed_channel()).unwrap();
-    let service =
-        WorkService::close_only(CloseEndpoint::new(b.mounted.unwrap(), signer(Side::B)).unwrap());
-    service.admit_new_work(ready.clone()).await.unwrap();
-    service
-        .observe_ready(
-            ready.clone(),
-            hellas_channel::test_support::channel::now_ms(),
-        )
-        .await
-        .unwrap();
+    let service = WorkService::new(
+        PaidEndpoint::new(ready.clone(), b.mounted.unwrap(), signer(Side::B)).unwrap(),
+    );
+    service.observe_ready(ready.clone()).await.unwrap();
     let endpoint = PaidEndpoint::new(ready.clone(), a.mounted.unwrap(), signer(Side::A)).unwrap();
     let client =
         hellas_channel::test_support::channel::client_service(endpoint, ready.clone()).await;
@@ -315,7 +309,10 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     crate::SubmitTxOutcome::Enqueued
                 );
             }
-            devnet.seal().await;
+            // A proposer clock ahead of both watchers does not delay defense.
+            let future = hellas_auth::authority::UnixMillis::now().unwrap().0 + 3_600_000;
+            let started = devnet.seal_at(future).await;
+            assert_eq!(started.timestamp(), future);
             let read = snapshot(&devnet, 0, &setup).await;
             let contest = read.record().unwrap();
             assert_eq!(contest.lanes[0], if opener == Side::B { PRICE } else { 0 });

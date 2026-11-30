@@ -37,7 +37,6 @@ impl WorkChannelQuery {
 pub struct WorkChannelSnapshot {
     query: WorkChannelQuery,
     block: LatestBlock,
-    certified_at_ms: u64,
     edge: Option<Edge>,
     record: Option<ChannelRecord>,
     live_funding: BTreeSet<CoinId>,
@@ -62,15 +61,8 @@ impl WorkChannelSnapshot {
                 live.insert(*id);
             }
         }
-        Self::new(
-            query,
-            snapshot.block,
-            snapshot.certified_at_ms,
-            edge,
-            slot,
-            live,
-        )
-        .map_err(|error| QueryError::Remote(format!("invalid channel record: {error:?}")))
+        Self::new(query, snapshot.block, edge, slot, live)
+            .map_err(|error| QueryError::Remote(format!("invalid channel record: {error:?}")))
     }
 
     /// Assembles objects read from the same certified root.
@@ -80,7 +72,6 @@ impl WorkChannelSnapshot {
     pub fn new(
         query: WorkChannelQuery,
         block: LatestBlock,
-        certified_at_ms: u64,
         edge: Option<Edge>,
         slot: Option<RegistryChunk>,
         live_funding: BTreeSet<CoinId>,
@@ -89,7 +80,6 @@ impl WorkChannelSnapshot {
         Ok(Self {
             query,
             block,
-            certified_at_ms,
             edge,
             record,
             live_funding,
@@ -104,11 +94,6 @@ impl WorkChannelSnapshot {
     #[must_use]
     pub const fn block(&self) -> &LatestBlock {
         &self.block
-    }
-    /// Timestamp of the certified header, available for local source health and rate estimates.
-    #[must_use]
-    pub const fn certified_at_ms(&self) -> u64 {
-        self.certified_at_ms
     }
     /// Live edge, if present.
     #[must_use]
@@ -290,13 +275,11 @@ mod tests {
         let snapshot = WorkChannelSnapshot::new(
             query.clone(),
             block.clone(),
-            41_000,
             None,
             record.to_chunk(),
             BTreeSet::new(),
         )
         .unwrap();
-        assert_eq!(snapshot.certified_at_ms(), 41_000);
         assert_eq!(snapshot.record(), Some(&record));
         assert_eq!(
             snapshot.live_funding_of(&query.funding),
@@ -308,14 +291,7 @@ mod tests {
             ..query
         };
         assert_eq!(
-            WorkChannelSnapshot::new(
-                other,
-                block,
-                41_000,
-                None,
-                record.to_chunk(),
-                BTreeSet::new()
-            ),
+            WorkChannelSnapshot::new(other, block, None, record.to_chunk(), BTreeSet::new()),
             Err(RecordFault::Edge)
         );
     }

@@ -474,13 +474,27 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         }
     });
     let mut received = 0;
-    let delivered = tokio::time::timeout(
-        HANG_GUARD,
-        fetch_result_stream(transport.clone(), &mut client, &ready, id, |_| {
-            received += 1;
-            Ok(())
-        }),
-    )
+    let mut height = CURSOR;
+    let watching = client.clone();
+    let delivered = tokio::time::timeout(HANG_GUARD, async {
+        let progress = async {
+            loop {
+                let expires = tokio::time::Instant::now() + service.freshness().await.unwrap();
+                tokio::time::sleep_until(expires).await;
+                height += 1;
+                let fresh = ready_of(descriptor_with(profile.clone()), height);
+                hellas_channel::test_support::channel::refresh(&watching, &service, &fresh, height)
+                    .await;
+            }
+        };
+        tokio::select! {
+            delivery = fetch_result_stream(transport.clone(), &mut client, &ready, id, |_| {
+                received += 1;
+                Ok(())
+            }) => delivery,
+            () = progress => unreachable!(),
+        }
+    })
     .await
     .unwrap_or_else(|error| {
         panic!(
@@ -498,9 +512,10 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         .await
         .unwrap();
     assert!(delivered.transcript.len() > hellas_wire::frame::MAX_FRAME_BYTES);
-    // The stream outlives one certified age; pay from a fresh read.
-    let fresh = ready_of(descriptor_with(profile.clone()), CURSOR + 1);
-    hellas_channel::test_support::channel::refresh(&client, &service, &fresh, CURSOR + 1).await;
+    // Payment uses a new certified read after delivery.
+    height += 1;
+    let fresh = ready_of(descriptor_with(profile), height);
+    hellas_channel::test_support::channel::refresh(&client, &service, &fresh, height).await;
     assert_eq!(
         admit_payment(&WorkClientImpl::new(transport), &mut client, id)
             .await

@@ -287,8 +287,8 @@ mod tests {
             block(timestamp).validate(&context, Height::new(1), Digest::EMPTY, parent_timestamp)
         };
 
-        // How far a block leads real time is the consensus wait's concern.
-        assert_eq!(validate(u64::MAX, 10_000), Ok(()));
+        assert_eq!(validate(10_000, 10_000), Ok(()));
+        assert_eq!(validate(10_001, 10_000), Ok(()));
         assert_eq!(
             validate(9_999, 10_000),
             Err(ValidationError::TimestampRegression {

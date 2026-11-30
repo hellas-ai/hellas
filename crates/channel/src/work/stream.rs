@@ -1396,10 +1396,7 @@ mod tests {
             .unwrap();
         service.begin_run(work, &ready).await.unwrap();
         let facts = service.endpoint().await.unwrap().job_facts(work).unwrap();
-        service
-            .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
-            .await
-            .unwrap();
+        service.observe_ready(ready.clone()).await.unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                 status: 200,
@@ -1472,10 +1469,7 @@ mod tests {
             "stale observation must expose neither plaintext nor a terminal refusal"
         );
         assert!(
-            service
-                .observe_ready(ready.clone(), crate::test_support::channel::now_ms())
-                .await
-                .is_err(),
+            service.observe_ready(ready.clone()).await.is_err(),
             "rereading the old certified height must not restore freshness"
         );
         assert!(
@@ -1495,10 +1489,7 @@ mod tests {
         fixture::observe_service(&service, height, pending.as_ref()).await;
         if matches!(after, AfterPause::Resume) {
             service
-                .observe_ready(
-                    fixture::ready_of(&descriptor, height),
-                    crate::test_support::channel::now_ms(),
-                )
+                .observe_ready(fixture::ready_of(&descriptor, height))
                 .await
                 .unwrap();
         }

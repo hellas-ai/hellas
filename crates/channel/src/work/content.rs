@@ -325,10 +325,7 @@ where
 impl PaidEndpoint {
     fn check_content_authority(&self, authorization: &WorkAuthorization) -> Result<(), Error> {
         self.check_upload_authority(authorization)?;
-        if let Some(observation) = &self.observation {
-            observation.check().map_err(|_| Error::Denied)?;
-        }
-        Ok(())
+        self.observation.check().map_err(|_| Error::Denied)
     }
 
     // Staging signed input grants no execution or result access. Its only wire
@@ -343,9 +340,7 @@ impl PaidEndpoint {
         if self.state().terminal_by_id(work).is_some() || self.state().close_settled().is_some() {
             return Err(Error::Denied);
         }
-        if self.observation.as_ref().is_some_and(|observation| {
-            matches!(observation.check(), Err(EndpointError::NotAdmitting))
-        }) {
+        if matches!(self.observation.check(), Err(EndpointError::NotAdmitting)) {
             return Err(Error::Denied);
         }
         if let Some(job) = self
@@ -367,10 +362,7 @@ impl PaidEndpoint {
                 return Err(Error::Denied);
             }
         } else {
-            if !self.accepting
-                || self.state().close_prepared().is_some()
-                || self.state().pending().is_some()
-            {
+            if !self.accepting || self.state().is_closing() {
                 return Err(Error::Denied);
             }
             let ready = self.ready.as_ref().ok_or(Error::Denied)?;
@@ -461,7 +453,7 @@ impl WorkService {
                     if !endpoint.store.has_content_scope(work, reservation) || endpoint.check_upload_authority(&authorization).is_err() { return; }
                     if connection.is_some() { None } else {
                         if endpoint.check_content_authority(&authorization).is_err() { return; }
-                        endpoint.observation.as_ref().and_then(Observation::remaining)
+                        Some(endpoint.observation.remaining())
                     }
                 };
                 #[expect(clippy::disallowed_methods, reason = "inventory class C: observation expiry")]
