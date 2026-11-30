@@ -2,7 +2,7 @@
 mod companion;
 use super::{
     ModelFiles, ModelSpec, flux,
-    source::{File, RemoteFile, StoredModel},
+    source::{File, StoredModel},
 };
 use anyhow::{Context, Result, bail, ensure};
 use catena_models::{omnivoice, phonon};
@@ -47,11 +47,11 @@ impl Origin {
     fn file(&self, key: &str, metadata: Option<ContentRef>) -> Result<File> {
         Ok(match self {
             Self::Local(dir) => File::Local(dir.join(key)),
-            Self::Hub(repo) => File::Remote(RemoteFile::Hub(match metadata {
+            Self::Hub(repo) => File::hub(match metadata {
                 Some(object) => PinnedFile::new(repo.repo.clone(), key.into(), object),
                 None => repo.file(key)?,
-            })),
-            Self::Peer(peer) => File::Remote(RemoteFile::Peer(peer.clone(), peer.object(key)?)),
+            }),
+            Self::Peer(peer) => peer.file(key, peer.object(key)?),
         })
     }
     fn metadata(&self, key: &str) -> Result<Vec<u8>> {
@@ -65,7 +65,10 @@ impl Origin {
                     object.bytes() <= MAX as u64,
                     "checkpoint metadata exceeds limit: {key}"
                 );
-                peer.read(object, 0..object.bytes())?
+                let mut bytes = Vec::new();
+                peer.file(key, object)
+                    .read_range(0..object.bytes(), &mut bytes)?;
+                bytes
             }
         })
     }
@@ -104,16 +107,15 @@ pub(super) fn hub(reference: ModelReference) -> Result<(PinnedRepo, Option<Strin
 }
 
 struct RangeReader<'a> {
-    file: &'a RemoteFile,
+    file: &'a File,
+    len: u64,
     position: u64,
 }
 impl Read for RangeReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let count = out.len().min(
-            (self.file.object().bytes() - self.position)
-                .try_into()
-                .unwrap_or(usize::MAX),
-        );
+        let count = out
+            .len()
+            .min((self.len - self.position).try_into().unwrap_or(usize::MAX));
         if count != 0 {
             let end = self.position + count as u64;
             self.file
@@ -325,7 +327,11 @@ impl File {
         let file_bytes = object.bytes();
         let reader: Box<dyn Read + '_> = match self {
             Self::Local(path) => Box::new(hellas_private::open_regular_file(path)?),
-            Self::Remote(file) => Box::new(RangeReader { file, position: 0 }),
+            Self::Stored { .. } => Box::new(RangeReader {
+                file: self,
+                len: file_bytes,
+                position: 0,
+            }),
         };
         let (base, metadata) = catena_models::weights::read_safetensors_header(reader, file_bytes)?;
         Ok(metadata

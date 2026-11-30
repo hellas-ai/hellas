@@ -1,12 +1,8 @@
 //! Read a content-addressed model through the selected provider's content service.
 use anyhow::{Context, Result, ensure};
-use futures::StreamExt;
 use hellas_rpc::{ContentId, ContentRef, protocol::invocation::compute::Model};
-use hellas_store::content::{ContentStore, Path, RemoteStore, Reservations, Scope};
-use std::{
-    ops::Range,
-    sync::{Arc, LazyLock},
-};
+use hellas_store::content::{ContentStore, ObjectSource, Path, RemoteStore, Reservations, Scope};
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, thiserror::Error)]
 #[error("model is unavailable under the provider's content policy")]
@@ -21,7 +17,7 @@ pub(crate) struct StoredModel {
 
 // The synchronous GGUF and safetensors parsers also serve callers outside Tokio.
 // Drive content requests on one I/O worker, independent of the caller's runtime.
-fn peer_io<T: Send + 'static>(
+pub(super) fn content_io<T: Send + 'static>(
     future: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     static IO: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
@@ -43,7 +39,7 @@ fn peer_io<T: Send + 'static>(
 
 impl StoredModel {
     pub(super) fn open(id: ContentId, seeds: Vec<iroh::EndpointAddr>) -> Result<Self> {
-        peer_io(Self::public(id, seeds))
+        content_io(Self::public(id, seeds))
     }
 
     async fn public(id: ContentId, seeds: Vec<iroh::EndpointAddr>) -> Result<Self> {
@@ -96,13 +92,20 @@ impl StoredModel {
                     <= hellas_rpc::protocol::invocation::compute::MAX_ENVIRONMENT_BYTES as u64,
             "unexpected model object identity or size"
         );
-        let bytes = read(&remote, &at, object, 0..object.bytes()).await?;
+        let store: Arc<dyn ContentStore> = Arc::new(remote);
+        let bytes = ObjectSource::Connection(store.clone(), at)
+            .read_range(
+                object,
+                0..object.bytes(),
+                &Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
+            )
+            .await?;
         let model = Model::from_canonical_bytes(&bytes)?;
         ensure!(model.content_id()? == id, "model identity mismatch");
 
         Ok(Self {
             model: Arc::new(model),
-            store: Arc::new(remote),
+            store,
             _endpoint: endpoint,
         })
     }
@@ -116,36 +119,12 @@ impl StoredModel {
             .with_context(|| format!("missing model asset {name}"))
     }
 
-    pub(crate) fn read(&self, object: ContentRef, range: Range<u64>) -> Result<Vec<u8>> {
+    pub(crate) fn file(&self, path: &str, object: ContentRef) -> super::File {
         let at = Path::object(object.id());
-        let store = self.store.clone();
-        peer_io(async move { read(&*store, &at, object, range).await })
+        super::File::Stored {
+            path: path.into(),
+            object,
+            source: ObjectSource::Connection(self.store.clone(), at),
+        }
     }
-}
-
-async fn read(
-    store: &dyn ContentStore,
-    at: &Path,
-    expected: ContentRef,
-    range: Range<u64>,
-) -> Result<Vec<u8>> {
-    ensure!(
-        range.start <= range.end && range.end <= expected.bytes(),
-        "invalid model asset range"
-    );
-    let mut stream = store.read(&Scope::Public, at, range.clone()).await?;
-    ensure!(
-        stream.object == expected,
-        "peer asset differs from the model"
-    );
-    let length = usize::try_from(range.end - range.start)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length)?;
-    while let Some(chunk) = stream.bytes.next().await {
-        let chunk = chunk?;
-        ensure!(chunk.len() <= length - bytes.len(), "oversized model range");
-        bytes.extend_from_slice(&chunk);
-    }
-    ensure!(bytes.len() == length, "incomplete model range");
-    Ok(bytes)
 }

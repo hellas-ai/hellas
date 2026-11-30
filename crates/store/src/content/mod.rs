@@ -11,6 +11,7 @@ mod locator;
 mod memory;
 mod page;
 mod policy;
+mod range;
 mod remote;
 pub(crate) mod reservation;
 mod server;
@@ -30,6 +31,7 @@ use hellas_rpc::{ContentId, ContentRef};
 use hellas_xet::Chunk;
 
 pub(crate) use disk::BadBacking;
+pub(crate) use storage::charged;
 
 /// The content reference of one regular file, hashed in one pass; a file
 /// that changes while it is read is an error, never a wrong identity.
@@ -58,6 +60,7 @@ pub use locator::{Locator, LocatorError, LocatorKind};
 pub use memory::MemoryStore;
 pub use page::{body_limit, chunk_page};
 pub use policy::{Allowed, HintCaller, HintPolicy, Miss, MissPolicy, OnMiss, StoreStats};
+pub use range::ObjectSource;
 pub use remote::RemoteStore;
 pub use reservation::Reservations;
 pub use server::{ContentService, UploadRequests};

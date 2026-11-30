@@ -4,7 +4,7 @@ use super::{ModelFiles, ModelKind, ModelSpec, gguf, native, qwen3};
 use anyhow::{Context, Result, ensure};
 use hellas_rpc::ContentRef;
 use hellas_store::{
-    content::{DiskStore, Locator},
+    content::{DiskStore, Locator, ObjectSource, Reservations},
     hf::PinnedFile,
 };
 use native::{Kind, Origin};
@@ -35,19 +35,20 @@ pub(super) struct Gguf {
 
 pub(super) enum File {
     Local(PathBuf),
-    Remote(RemoteFile),
+    /// Read in verified ranges from wherever the content store finds it.
+    Stored {
+        path: PathBuf,
+        object: ContentRef,
+        source: ObjectSource,
+    },
 }
 
-pub(super) enum RemoteFile {
-    Hub(PinnedFile),
-    Peer(StoredModel, ContentRef),
-}
-
-impl RemoteFile {
-    pub(super) fn object(&self) -> ContentRef {
-        match self {
-            Self::Hub(file) => file.object,
-            Self::Peer(_, object) => *object,
+impl File {
+    pub(super) fn hub(file: PinnedFile) -> Self {
+        Self::Stored {
+            path: file.path.clone().into(),
+            object: file.object,
+            source: ObjectSource::Hub(Arc::new(file)),
         }
     }
     pub(super) fn read_range(
@@ -55,27 +56,29 @@ impl RemoteFile {
         range: std::ops::Range<u64>,
         out: &mut impl Write,
     ) -> Result<()> {
-        match self {
-            Self::Hub(file) => file.read_range(range, out)?,
-            Self::Peer(peer, object) => out.write_all(&peer.read(*object, range)?)?,
-        }
-        Ok(())
+        let Self::Stored { object, source, .. } = self else {
+            anyhow::bail!("not a stored file");
+        };
+        let (object, source) = (*object, source.clone());
+        let pool = Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES);
+        let bytes =
+            stored::content_io(async move { Ok(source.read_range(object, range, &pool).await?) })?;
+        Ok(out.write_all(&bytes)?)
     }
-}
-impl File {
     fn path(&self) -> &Path {
         match self {
-            Self::Local(path) => path,
-            Self::Remote(RemoteFile::Hub(file)) => Path::new(&file.path),
-            Self::Remote(RemoteFile::Peer(..)) => Path::new("model.gguf"),
+            Self::Local(path) | Self::Stored { path, .. } => path,
         }
     }
 
     pub(super) fn register(&self, files: &mut ModelFiles) {
         match self {
             Self::Local(path) => files.local.push(path.clone()),
-            Self::Remote(RemoteFile::Hub(file)) => files.hub.push(file.clone()),
-            Self::Remote(RemoteFile::Peer(..)) => {}
+            Self::Stored {
+                source: ObjectSource::Hub(file),
+                ..
+            } => files.hub.push(file.as_ref().clone()),
+            Self::Stored { .. } => {}
         }
     }
 
@@ -88,7 +91,7 @@ impl File {
                 Some(object) => *object,
                 None => hellas_store::content::file_content(path)?,
             },
-            Self::Remote(file) => file.object(),
+            Self::Stored { object, .. } => *object,
         })
     }
 
@@ -103,10 +106,10 @@ impl File {
                 let header = gguf::read_header(&mut hellas_private::open_regular_file(path)?)?;
                 (None, header, self.object(&inspected)?)
             }
-            Self::Remote(file) => {
-                let weights = file.object();
+            Self::Stored { object, .. } => {
+                let weights = *object;
                 let (header, bytes) = gguf::remote_header(weights.bytes(), |range, bytes| {
-                    file.read_range(range, bytes).map_err(std::io::Error::other)
+                    self.read_range(range, bytes).map_err(std::io::Error::other)
                 })?;
                 let mut output = tempfile::Builder::new().suffix(".gguf").tempfile()?;
                 output.write_all(&bytes)?;
@@ -193,10 +196,7 @@ impl<'a> Source<'a> {
         let Origin::Hub(repo) = origin else {
             anyhow::bail!("unrecognized model checkpoint");
         };
-        Self::gguf(
-            File::Remote(RemoteFile::Hub(repo.select("gguf", selector.as_deref())?)),
-            spec,
-        )
+        Self::gguf(File::hub(repo.select("gguf", selector.as_deref())?), spec)
     }
 
     fn gguf(file: File, spec: &ModelSpec) -> Result<Self> {
@@ -211,8 +211,8 @@ impl<'a> Source<'a> {
         if let [asset] = peer.model.assets.as_slice()
             && asset.name == "weights"
         {
-            let object = asset.object;
-            return Ok(Self::Gguf(File::Remote(RemoteFile::Peer(peer, object))));
+            let path = format!("{}.gguf", peer.model.content_id()?);
+            return Ok(Self::Gguf(peer.file(&path, asset.object)));
         }
         let origin = Origin::Peer(peer);
         let kind = origin.kind()?.context("unrecognized peer checkpoint")?;
@@ -233,10 +233,7 @@ impl<'a> Source<'a> {
                     File::Local(path) => gguf_kind(path)?,
                     _ => gguf_kind(file.gguf(None)?.path.metadata())?,
                 };
-                let name = match file {
-                    File::Remote(RemoteFile::Peer(peer, _)) => peer.model.content_id()?.to_string(),
-                    _ => super::package::model_name(file.path())?.into(),
-                };
+                let name = super::package::model_name(file.path())?.into();
                 (kind, name)
             }
             Self::Checkpoint(kind, origin, _) => (

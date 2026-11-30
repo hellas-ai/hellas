@@ -13,6 +13,9 @@ pub struct PinnedFile {
     pub path: String,
     pub object: ContentRef,
     downloaded: Option<Arc<tempfile::NamedTempFile>>,
+    cas: HfCas,
+    /// The last verified Xet window, reused by successive header reads.
+    window: Arc<std::sync::Mutex<Option<(u64, bytes::Bytes)>>>,
 }
 
 /// A model repository, optional ref name and optional file within the repository.
@@ -272,6 +275,8 @@ impl PinnedRepo {
 impl PinnedFile {
     pub fn new(repo: Repo, path: String, object: ContentRef) -> Self {
         Self {
+            cas: HfCas::new(repo.clone()),
+            window: Arc::default(),
             repo,
             path,
             object,
@@ -279,9 +284,12 @@ impl PinnedFile {
         }
     }
 
-    fn from_entry(cas: &HfCas, file: &RepoFile) -> Result<Self> {
+    pub(super) fn from_entry(cas: &HfCas, file: &RepoFile) -> Result<Self> {
         if let Some(object) = file.advertised()? {
-            return Ok(Self::new(cas.repo.clone(), file.path.clone(), object));
+            return Ok(Self {
+                cas: cas.clone(),
+                ..Self::new(cas.repo.clone(), file.path.clone(), object)
+            });
         }
         let mut saved = tempfile::NamedTempFile::new()?;
         let object = file.download(cas, &mut saved)?;
@@ -290,48 +298,37 @@ impl PinnedFile {
         Ok(pinned)
     }
 
-    pub fn read_range(&self, range: Range<u64>, out: &mut impl std::io::Write) -> Result<()> {
+    /// Bytes of the verified download, or of a Xet window authenticated against the file ID.
+    pub fn read_range(
+        &self,
+        range: Range<u64>,
+        pool: &crate::content::Reservations,
+    ) -> Result<bytes::Bytes> {
         if range.is_empty() || range.end > self.object.bytes() {
             return Err(FetchError::Malformed("invalid Hub file range".into()));
         }
-        let size = range.end - range.start;
         if let Some(saved) = &self.downloaded {
             let mut input = saved.reopen()?;
             input.seek(SeekFrom::Start(range.start))?;
-            if std::io::copy(&mut input.take(size), out)? != size {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            let mut bytes = vec![0; (range.end - range.start) as usize];
+            input.read_exact(&mut bytes)?;
+            return Ok(bytes.into());
+        }
+        let mut cache = self
+            .window
+            .lock()
+            .map_err(|_| FetchError::Malformed("Hub window lock".into()))?;
+        let (start, bytes) = match cache.take() {
+            Some((start, bytes))
+                if start <= range.start && range.end <= start + bytes.len() as u64 =>
+            {
+                (start, bytes)
             }
-            return Ok(());
-        }
-        let cas = HfCas::new(self.repo.clone());
-        let url = cas.file_url(&self.path)?;
-        let bounds = format!("{}-{}", range.start, range.end - 1);
-        let mut response = authenticated_get(url.as_str(), None)
-            .header("Range", &format!("bytes={bounds}"))
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|source| {
-                cas.repo_error(FetchError::Http {
-                    context: "Hub file range".into(),
-                    source: Box::new(source),
-                })
-            })?;
-        if response.status() != 206
-            || response
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                != Some(&format!("bytes {bounds}/{}", self.object.bytes()))
-        {
-            return Err(FetchError::Malformed("incorrect Hub Content-Range".into()));
-        }
-        let mut body = response.body_mut().as_reader();
-        if std::io::copy(&mut body.by_ref().take(size), out)? != size || body.read(&mut [0])? != 0 {
-            return Err(FetchError::Malformed(
-                "incorrect Hub file range length".into(),
-            ));
-        }
-        Ok(())
+            _ => self.cas.read_window(self.object, &range, pool)?,
+        };
+        let read = bytes.slice((range.start - start) as usize..(range.end - start) as usize);
+        *cache = Some((start, bytes));
+        Ok(read)
     }
 
     pub(crate) fn locator(&self) -> crate::content::Locator {
@@ -482,9 +479,8 @@ mod tests {
             if valid {
                 let got = got.unwrap();
                 assert_eq!(got.object, ContentRef::for_bytes(&bytes));
-                let mut header = Vec::new();
-                got.read_range(8..8 + header_size as u64, &mut header)
-                    .unwrap();
+                let pool = crate::content::Reservations::ram(0);
+                let header = got.read_range(8..8 + header_size as u64, &pool).unwrap();
                 assert_eq!(&header[..metadata.len()], metadata);
             } else {
                 assert!(got.is_err());

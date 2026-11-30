@@ -11,6 +11,15 @@ pub(crate) fn hub(
 ) -> (String, std::thread::JoinHandle<()>) {
     counted_hub(responses, std::sync::Arc::default())
 }
+#[cfg(test)]
+pub(crate) fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0];
+    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
+    frame.push(0);
+    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
+    frame.extend_from_slice(bytes);
+    frame
+}
 fn counted_hub(
     responses: impl FnOnce(&str) -> Vec<(String, u16, Vec<u8>)>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,

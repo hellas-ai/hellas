@@ -218,15 +218,7 @@ async fn cancellation_keeps_the_worker_charge_until_the_blocking_reader_stops() 
     assert!(pool.reserve(1).is_ok());
 }
 
-pub(crate) fn framed(bytes: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0];
-    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
-    frame.push(0);
-    frame.extend_from_slice(&bytes.len().to_le_bytes()[..3]);
-    frame.extend_from_slice(bytes);
-    frame
-}
-pub(crate) use crate::content::testing::hub;
+pub(crate) use crate::content::testing::{framed, hub};
 fn repo(kind: crate::hf::RepoKind) -> crate::hf::Repo {
     crate::hf::Repo {
         kind,

@@ -31,6 +31,7 @@ use std::io::Read as _;
 
 use hellas_xet::XetHash;
 mod file;
+mod proof;
 pub use file::{ModelReference, PinnedFile, PinnedRepo, Revisions, is_bare_repo};
 const HUB: &str = "https://huggingface.co";
 
@@ -299,29 +300,47 @@ impl HfCas {
     pub fn token(&self) -> Result<XetToken> {
         self.repo.validate()?;
         let url = self.hub_url(true, &["xet-read-token", &self.repo.revision])?;
-        let body = get(url.as_str(), None, TOKEN_BODY_LIMIT).map_err(|e| self.repo_error(e))?;
+        let body =
+            get(url.as_str(), None, None, TOKEN_BODY_LIMIT).map_err(|e| self.repo_error(e))?;
         serde_json::from_slice(&body)
             .map_err(|err| FetchError::Malformed(format!("token response: {err}")))
     }
 
-    /// Reads the file's layout across xorbs.
-    pub fn reconstruction(&self, token: &XetToken, id: XetHash) -> Result<Reconstruction> {
+    /// Reads the layout across xorbs of the file, or of the file bytes in `range`.
+    pub fn reconstruction(
+        &self,
+        token: &XetToken,
+        id: XetHash,
+        range: Option<&std::ops::Range<u64>>,
+    ) -> Result<Reconstruction> {
         let url = format!("{}/v2/reconstructions/{id}", token.cas_url);
-        let body = get(&url, Some(&token.access_token), RECONSTRUCTION_BODY_LIMIT)?;
+        let range = range.map(|range| ("Range", range));
+        let body = get(
+            &url,
+            Some(&token.access_token),
+            range,
+            RECONSTRUCTION_BODY_LIMIT,
+        )?;
         let json = String::from_utf8(body)
             .map_err(|_| FetchError::Malformed("reconstruction is not UTF-8".to_string()))?;
         Reconstruction::parse(&json)
     }
 }
 
-fn get(url: &str, bearer: Option<&str>, limit: u64) -> Result<Vec<u8>> {
-    let mut response =
-        authenticated_get(url, bearer)
-            .call()
-            .map_err(|source| FetchError::Http {
-                context: format!("GET {url}"),
-                source: Box::new(source),
-            })?;
+fn get(
+    url: &str,
+    bearer: Option<&str>,
+    range: Option<(&str, &std::ops::Range<u64>)>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let mut request = authenticated_get(url, bearer);
+    if let Some((header, range)) = range {
+        request = request.header(header, format!("bytes={}-{}", range.start, range.end - 1));
+    }
+    let mut response = request.call().map_err(|source| FetchError::Http {
+        context: format!("GET {url}"),
+        source: Box::new(source),
+    })?;
     read_body(response.body_mut(), url, limit)
 }
 
@@ -619,7 +638,7 @@ impl HfCas {
             self.hub_url(true, &["revision", &self.repo.revision])?
         };
         let value: serde_json::Value = serde_json::from_slice(
-            &get(url.as_str(), None, RECONSTRUCTION_BODY_LIMIT)
+            &get(url.as_str(), None, None, RECONSTRUCTION_BODY_LIMIT)
                 .map_err(|error| self.repo_error(error))?,
         )
         .map_err(|_| FetchError::Malformed("repository revision response".into()))?;
@@ -731,7 +750,18 @@ impl HfCas {
             .reserve(TOKEN_BODY_LIMIT + RECONSTRUCTION_BODY_LIMIT)
             .map_err(|_| FetchError::Capacity)?;
         let token = self.token()?;
-        let plan = self.reconstruction(&token, id)?;
+        let plan = self.reconstruction(&token, id, None)?;
+        self.write_plan(&plan, len, writer, pool)
+    }
+
+    /// Writes the `len` bytes `plan` reconstructs, decoded from its fetched xorb frames.
+    fn write_plan(
+        &self,
+        plan: &Reconstruction,
+        len: u64,
+        writer: &mut impl std::io::Write,
+        pool: &crate::content::Reservations,
+    ) -> Result<()> {
         let declared = plan
             .terms
             .iter()

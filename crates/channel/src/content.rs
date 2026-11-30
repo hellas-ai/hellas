@@ -99,6 +99,15 @@ pub async fn stage_work(
     caller: hellas_store::content::HintCaller,
 ) -> Result<Vec<ContentRef>, hellas_wire::WireStatus> {
     let bound = service.scope()?;
+    // The model root must be read to find its closure. Fetch it first, under the same
+    // hints and budgets, so the closure acquisition below finds it present.
+    if let ScopeKind::Work { closure, .. } = &bound.kind {
+        service
+            .store
+            .acquire_hinted_misses(&bound, closure.clone(), caller, hints)
+            .await
+            .map_err(upload_status)?;
+    }
     let closure = work_closure(&service.store, &bound, policy, manifest, input)
         .await
         .map_err(upload_status)?;

@@ -52,7 +52,7 @@ fn indexed_stage(
         chunks,
     })
 }
-fn hf_error(error: crate::hf::FetchError) -> Error {
+pub(super) fn hf_error(error: crate::hf::FetchError) -> Error {
     match error {
         crate::hf::FetchError::Capacity => Error::Capacity,
         crate::hf::FetchError::NotFound(repo) => Error::HfNotFound(repo),
