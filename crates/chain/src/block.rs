@@ -124,8 +124,7 @@ impl HellasBlock {
     /// finalization certificate, checked by `ConsensusVerifier`, so the
     /// context/height/timestamp agreement is already settled by the
     /// quorum that signed them. It reads no clock, so every validator
-    /// reaches the same verdict: consensus waits for a block from the
-    /// future before asking (`crate::block_time`).
+    /// reaches the same verdict.
     #[cfg(feature = "full-node")]
     pub(crate) fn validate(
         &self,

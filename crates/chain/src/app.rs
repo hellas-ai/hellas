@@ -25,7 +25,6 @@ use commonware_consensus::{CertifiableBlock, Heightable, types::Height};
 use commonware_consensus::{
     Reporter,
     simplex::types::{Activity as SimplexActivity, Proposal},
-    types::View,
 };
 #[cfg(feature = "full-node")]
 use commonware_cryptography::Digestible;
@@ -60,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 #[cfg(feature = "full-node")]
 use tokio::sync::Mutex;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
 #[cfg(feature = "full-node")]
 use tracing::{error, info, warn};
 
@@ -665,21 +664,11 @@ where
 pub struct ActivityReporter<R> {
     inner: R,
     activity_tx: broadcast::Sender<ConsensusActivity>,
-    /// The highest finalized view; it only rises.
-    finalized: watch::Sender<View>,
 }
 
 impl<R> ActivityReporter<R> {
-    pub fn new(
-        inner: R,
-        activity_tx: broadcast::Sender<ConsensusActivity>,
-        finalized: watch::Sender<View>,
-    ) -> Self {
-        Self {
-            inner,
-            activity_tx,
-            finalized,
-        }
+    pub fn new(inner: R, activity_tx: broadcast::Sender<ConsensusActivity>) -> Self {
+        Self { inner, activity_tx }
     }
 }
 
@@ -690,11 +679,6 @@ where
     type Activity = Activity;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        if let SimplexActivity::Finalization(f) = &activity {
-            let view = f.proposal.round.view();
-            self.finalized
-                .send_modify(|highest| *highest = (*highest).max(view));
-        }
         if let Some(converted) = convert_activity(&activity) {
             let _ = self.activity_tx.send(converted);
         }

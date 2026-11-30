@@ -20,7 +20,7 @@ use commonware_consensus::{
         standard::{Deferred, Standard},
     },
     simplex::{self, config::ForwardingPolicy, elector::RoundRobin},
-    types::{Epoch, FixedEpocher, View, ViewDelta},
+    types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::deal;
 use commonware_cryptography::{Digestible as _, Signer, ed25519};
@@ -1174,13 +1174,9 @@ fn run(
             archive_blocks,
         );
 
-        let (finalized_tx, finalized) = ::tokio::sync::watch::channel(View::zero());
         let deferred = Deferred::new(
             context.child("deferred"),
-            crate::block_time::AwaitBlockTime {
-                inner: stateful_mailbox.clone(),
-                finalized,
-            },
+            stateful_mailbox.clone(),
             marshal_mailbox.clone(),
             epocher,
         );
@@ -1194,7 +1190,6 @@ fn run(
             reporter: ActivityReporter::new(
                 marshal_mailbox.clone(),
                 activity_tx.clone(),
-                finalized_tx,
             ),
             strategy: Sequential,
             partition: format!("{partition_prefix}-simplex"),
