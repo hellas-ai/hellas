@@ -2,7 +2,7 @@
 mod companion;
 use super::{
     ModelFiles, ModelSpec, flux,
-    source::{File, PeerModel, RemoteFile},
+    source::{File, RemoteFile, StoredModel},
 };
 use anyhow::{Context, Result, bail, ensure};
 use catena_models::{omnivoice, phonon};
@@ -33,7 +33,7 @@ pub(super) enum Kind {
 pub(super) enum Origin {
     Local(PathBuf),
     Hub(PinnedRepo),
-    Peer(PeerModel),
+    Peer(StoredModel),
 }
 
 impl Origin {

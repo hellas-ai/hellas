@@ -386,7 +386,7 @@ impl ModelArgs {
         context: &Context,
         companions: Option<&crate::hub::Companions>,
     ) -> super::CliResult<Arc<ModelPackage>> {
-        use hellas_client::model::{CatalogUnavailable, ModelPackage};
+        use hellas_client::model::{ModelPackage, ModelUnavailable};
         let spec = companions.map_or_else(|| self.model.clone().into(), |c| c.spec(&self.model));
         let mut pinned = crate::hub::Revisions::default().pin_spec(&spec).await?;
         let evaluator = self.target.renderer()?;
@@ -435,7 +435,7 @@ impl ModelArgs {
         }
         let content = self.target.content(context, Some(&pinned)).await?;
         let package = match (pinned.open(&evaluator, content.as_ref()).await, private) {
-            (Err(error), Some((id, node, grant))) if error.is::<CatalogUnavailable>() => {
+            (Err(error), Some((id, node, grant))) if error.is::<ModelUnavailable>() => {
                 let store = grant.options.model_content(node, &grant.transport).await?;
                 ModelPackage::open_peer(id, store, &evaluator).await?
             }
@@ -525,7 +525,16 @@ impl TargetArgs {
                 && let Some(hellas_store::content::Locator::Hellas { id, seeds }) =
                     hellas_client::model::model_locator(&model.model)?
             {
-                hellas_client::model::acquire_peer_model(id, seeds, store).await?;
+                use hellas_store::content::{ContentStore as _, Locator, Scope};
+                let acquired = store
+                    .acquire(
+                        &Scope::Owner,
+                        Locator::Hellas { id, seeds },
+                        None,
+                        Default::default(),
+                    )
+                    .await?;
+                store.activate_model(acquired.object).await?;
             }
             return Ok(Some(store.clone()));
         }

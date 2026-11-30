@@ -81,29 +81,27 @@ model and program IDs regardless of the source.
 
 The provider checks the published Xet hash against the canonical content ID. It rejects files published with legacy Xet chunking. With `--local`, the local executor acquires the weights into its own content store.
 
-A program commits to a model ID covering its named checkpoint files and render
-metadata. An activated provider stores their catalog in
-`models/by-id/MODEL_ID` with the `jobs` policy. To permit peer reads of the
-whole model, the owner can list the catalog's tree ID and byte size, then set
-its pin to `public`:
+A program commits to a model descriptor containing the names, content IDs and sizes
+of its checkpoint assets. The provider stores the descriptor at `object/MODEL_ID`.
+Use `hellas program --model-id MODEL` to print its ID. To share the descriptor
+and its assets publicly, set the descriptor's pin policy:
 
 ```sh
-hellas store pin ls models/by-id
-hellas store pin set models/by-id/MODEL_ID TREE_ID --bytes TREE_BYTES --tree --policy public
+hellas store pin ls object/MODEL_ID
+hellas store pin set object/MODEL_ID MODEL_ID --bytes DESCRIPTOR_BYTES --policy public
 ```
 
-Use `hellas program --model-id MODEL` to print its reference without selecting an evaluator.
-With a public catalog, pass `--model hellas://MODEL_ID` to a job command. The
-buyer contacts the node in its signed access offer or the node selected by
-`--provider`. To specify a source explicitly, including with `hellas program`
-or a gateway route, use `hellas://MODEL_ID?seed=NODE_ID` or
-`hellas://MODEL_ID?seed=NODE_ID@IP:PORT`. The buyer verifies the catalog against the
-model ID and reads authenticated ranges for checkpoint headers and metadata.
-Publishing the tree permits readers to download every file in it, including
-weights. For private sharing, the owner can choose `--policy granted` and give the
-access credential `content.read` on the exact catalog pin. A job addressed by
-`--access` uses that authenticated connection when the catalog is private.
-A compute grant alone authorizes execution only.
+Pass `--model hellas://MODEL_ID` to read from the provider named by `--access`
+or `--provider`. To choose a source explicitly, including for `hellas program`
+or a gateway route, use `hellas://MODEL_ID?seed=NODE_ID[@IP:PORT]`.
+The buyer verifies the descriptor by ID and reads authenticated ranges of its
+assets. Sharing the descriptor permits downloading each named asset in full,
+including its weights.
+
+For private sharing, choose `--policy granted` and give the access credential
+`content.read` on the descriptor's content ID. The store verifies membership
+from the descriptor or tree held under that ID. A compute grant alone permits
+execution only.
 
 `hellas transact --job DIR` executes a caller-owned job folder for any
 application. `hellas run` (one call of a Catena program) and `hellas fetch`

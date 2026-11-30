@@ -15,6 +15,11 @@ impl PinName {
         Self(format!("object/{id}"))
     }
 
+    pub fn content_id(&self) -> Option<ContentId> {
+        let id = self.0.strip_prefix("object/")?.parse().ok()?;
+        (Self::object(id) == *self).then_some(id)
+    }
+
     pub fn new(name: String) -> Result<Self> {
         validate_path(&name, false)?;
         Ok(Self(name))

@@ -1,5 +1,5 @@
 //! Model selection and resolution from immutable Hub references or local checkpoints.
-mod peer;
+mod stored;
 use super::{ModelFiles, ModelKind, ModelSpec, gguf, native, qwen3};
 use anyhow::{Context, Result, ensure};
 use hellas_rpc::ContentRef;
@@ -8,13 +8,13 @@ use hellas_store::{
     hf::PinnedFile,
 };
 use native::{Kind, Origin};
-pub(crate) use peer::PeerModel;
-pub use peer::{CatalogUnavailable, acquire_peer_model, publish_model};
 use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use stored::ModelUnavailable;
+pub(crate) use stored::StoredModel;
 
 pub(super) struct GgufPath {
     pub source: PathBuf,
@@ -40,7 +40,7 @@ pub(super) enum File {
 
 pub(super) enum RemoteFile {
     Hub(PinnedFile),
-    Peer(PeerModel, ContentRef),
+    Peer(StoredModel, ContentRef),
 }
 
 impl RemoteFile {
@@ -138,7 +138,9 @@ impl<'a> Source<'a> {
         let path = &spec.model;
         spec.check_locator()?;
         let (origin, selector) = match super::model_locator(path)? {
-            Some(Locator::Hellas { id, seeds }) => return Self::peer(PeerModel::open(id, seeds)?),
+            Some(Locator::Hellas { id, seeds }) => {
+                return Self::peer(StoredModel::open(id, seeds)?);
+            }
             Some(Locator::Hub(reference)) => {
                 let (repo, selector) = native::hub(reference)?;
                 (Origin::Hub(repo), selector)
@@ -205,7 +207,7 @@ impl<'a> Source<'a> {
         Ok(Self::Gguf(file))
     }
 
-    fn peer(peer: PeerModel) -> Result<Self> {
+    fn peer(peer: StoredModel) -> Result<Self> {
         if let [asset] = peer.model.assets.as_slice()
             && asset.name == "weights"
         {
@@ -290,7 +292,7 @@ impl super::ModelPackage {
         evaluator: &str,
     ) -> Result<Self> {
         let dialect = super::renderer(evaluator)?;
-        let peer = PeerModel::connect(id, store, None).await?;
+        let peer = StoredModel::connect(id, store, None).await?;
         let resolved =
             tokio::task::spawn_blocking(move || Source::peer(peer)?.resolve(None)).await??;
         Self::open_resolved(&resolved, evaluator, dialect).await

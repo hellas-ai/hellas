@@ -253,7 +253,7 @@ pub struct GrantSessionOptions {
     pub control_timeout: Duration,
 }
 impl GrantSessionOptions {
-    /// Authenticate an existing access credential to read content under the provider's exact-pin grants.
+    /// Authenticate an existing access credential to read content in the credential's authorized closure.
     pub async fn model_content(
         &self,
         node: iroh::EndpointId,

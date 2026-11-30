@@ -10,9 +10,9 @@ pub enum Scope {
     Host,
     Machine,
     Allowance,
-    // Exact pin resources are opaque hashes; accepting a grant may precede pin creation.
-    // Runtime content access still derives the exact name and checks its current policy.
-    Pin,
+    // A grant may name a content ID before its root is pinned. The store checks
+    // the live root policy and verified membership when serving a read.
+    Content,
 }
 #[derive(Clone, Copy)]
 pub enum Mount {
@@ -28,7 +28,7 @@ pub struct Operation {
 }
 
 pub const OPERATIONS: &[Operation] = &[
-    Operation::new(crate::content::READ, Scope::Pin, Mount::Host),
+    Operation::new(crate::content::READ, Scope::Content, Mount::Host),
     Operation::new(crate::content::UPLOAD, Scope::Host, Mount::Host),
     Operation::new(crate::content::ACQUIRE, Scope::Host, Mount::Host),
     Operation::new(crate::content::SET_PIN, Scope::Host, Mount::Host),
@@ -68,7 +68,7 @@ impl Operation {
     ) -> Result<Permission, AuthorityError> {
         let resource = match self.scope {
             Scope::Host => node::host_resource(authority),
-            Scope::Pin => node::host_resource(authority),
+            Scope::Content => node::host_resource(authority),
             Scope::Machine => node::machine_resource(authority),
             Scope::Allowance => grant_service::allowance_resource(
                 authority,
@@ -124,7 +124,7 @@ pub(crate) fn validate_scope(state: &State, scope: &GrantSpec) -> Result<(), Aut
         (authority_operations.contains(&p.operation.as_str()) && p.resource == authority.resource())
             || mounted().any(|op| {
                 op.name == p.operation.as_str()
-                    && (matches!(op.scope, Scope::Pin)
+                    && (matches!(op.scope, Scope::Content)
                         || op.resources(state).any(|r| r == p.resource))
             })
     };

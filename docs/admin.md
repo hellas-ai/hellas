@@ -136,7 +136,7 @@ table below is checked against the implementation by the Work tests.
 <!-- operations:start -->
 | Required operation | Resource | Mounted service |
 | --- | --- | --- |
-| `content.read` | Exact content pin; Host for owner | Host |
+| `content.read` | Content ID and its verified closure; Host for owner | Host |
 | `content.upload` | Host | Host |
 | `content.acquire` | Host | Host |
 | `content.pin.set` | Host | Host |

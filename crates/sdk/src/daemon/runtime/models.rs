@@ -91,7 +91,7 @@ impl Runtime {
                 let files: Result<_> = async {
                     let mut files = self.options.content.inspect_files(content.clone()).await?;
                     let mut hub = Vec::new();
-                    let mut catalogs = Vec::new();
+                    let mut descriptors = Vec::new();
                     for spec in paths {
                         let packages = models[spec]
                             .as_ref()
@@ -103,12 +103,12 @@ impl Runtime {
                         let cached = &cache[spec];
                         files.extend(cached.files.clone());
                         hub.extend_from_slice(&cached.sources.hub);
-                        catalogs.push((spec.model.clone(), package.model().clone()));
+                        descriptors.push((spec.model.clone(), package.model().clone()));
                     }
                     Ok(ModelIndex {
                         files,
                         hub,
-                        models: catalogs,
+                        models: descriptors,
                     })
                 }
                 .await;
@@ -155,9 +155,24 @@ impl Runtime {
             if let Some(hellas_store::content::Locator::Hellas { id, seeds }) =
                 hellas_client::model::model_locator(&path)?
             {
-                hellas_client::model::acquire_peer_model(id, seeds, &self.options.content).await?;
+                use hellas_store::content::{ContentStore as _, Locator, Scope};
+                let acquired = self
+                    .options
+                    .content
+                    .acquire(
+                        &Scope::Owner,
+                        Locator::Hellas { id, seeds },
+                        None,
+                        Default::default(),
+                    )
+                    .await?;
+                self.options.content.activate_model(acquired.object).await?;
             }
-            hellas_client::model::publish_model(&self.options.content, &model).await?;
+            hellas_channel::content::upload_object(
+                &self.options.content,
+                &model.canonical_bytes()?,
+            )
+            .await?;
         }
         Ok(())
     }

@@ -389,12 +389,10 @@ async fn suite(mut case: Case) {
             .unwrap()
             .is_none()
     );
-    let grant_scope = Scope::grant(GrantHandle {
-        grant: hellas_auth::authority::GrantId([4; 16]),
-        pin: name("granted"),
-    });
+    let grant_scope = Scope::grant([value.target.object().id()]);
     let granted = case.client(grant_scope.clone());
-    for key in ["granted", "another-granted"] {
+    let canonical = PinName::object(value.target.object().id());
+    for key in [canonical.as_str(), "another-granted"] {
         owner
             .set_pin(
                 &Scope::Owner,
@@ -410,7 +408,7 @@ async fn suite(mut case: Case) {
     }
     assert!(
         granted
-            .stat(&grant_scope, &at("granted", ""))
+            .stat(&grant_scope, &at(canonical.as_str(), ""))
             .await
             .unwrap()
             .is_some()
@@ -874,14 +872,29 @@ async fn suite(mut case: Case) {
     );
     // Peer source speaks the actual adapter and transport too.
     let source = Arc::new(MemoryStore::new(Reservations::ram(32 << 20)));
-    put(
+    let weights = put(
         source.as_ref(),
         &Scope::Owner,
         b"peer bytes",
-        Some(pin(
-            &format!("object/{}", ContentRef::for_bytes(b"peer bytes").id()),
-            PinPolicy::Public,
-        )),
+        Some(pin("private-weights", PinPolicy::Owner)),
+        &case.core().pool,
+    )
+    .await;
+    use hellas_rpc::protocol::invocation::compute::{Model, NamedAsset};
+    let model = Model::new(vec![NamedAsset {
+        name: "weights".into(),
+        object: weights,
+    }])
+    .unwrap();
+    let model_id = model.content_id().unwrap();
+    let descriptor = put(
+        source.as_ref(),
+        &Scope::Owner,
+        &model.canonical_bytes().unwrap(),
+        Some(PinTarget {
+            name: PinName::object(model_id),
+            policy: PinPolicy::Public,
+        }),
         &case.core().pool,
     )
     .await;
@@ -932,17 +945,23 @@ async fn suite(mut case: Case) {
         .acquire(
             &Scope::Owner,
             Locator::Hellas {
-                id: ContentRef::for_bytes(b"peer bytes").id(),
+                id: model_id,
                 seeds: vec![server.addr()],
             },
-            Some(ContentRef::for_bytes(b"peer bytes")),
+            Some(descriptor),
             pin("peer", PinPolicy::Public).into(),
         )
         .await
         .unwrap();
-    assert_eq!(got.object, ContentRef::for_bytes(b"peer bytes"));
+    assert_eq!(got.object, descriptor);
     assert_eq!(
-        read(client.as_ref(), &Scope::Owner, &at("peer", ""), 0..10).await,
+        read(
+            client.as_ref(),
+            &Scope::Owner,
+            &Path::object(weights.id()),
+            0..10
+        )
+        .await,
         b"peer bytes"
     );
     endpoint.close().await;
@@ -962,7 +981,7 @@ async fn suite(mut case: Case) {
         "https",
         "hf",
         "peer",
-        "granted",
+        canonical.as_str(),
         "another-granted",
     ] {
         remove(owner.as_ref(), key).await;

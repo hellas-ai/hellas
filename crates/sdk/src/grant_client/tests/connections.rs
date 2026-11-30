@@ -555,12 +555,12 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
 }
 
 #[tokio::test]
-async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_carrier() {
+async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier() {
     for draining in [false, true] {
         use futures::StreamExt as _;
         use hellas_auth::authority::{GrantCommand, GrantSpec, OperationId, Permission};
         use hellas_authority::{
-            content::{READ, pin_resource},
+            content::{READ, content_resource},
             test_support as common,
         };
         use hellas_store::content::{
@@ -569,9 +569,9 @@ async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_ca
         };
         let f = Fixture::new().await;
         current(&f);
-        let selected = PinName::new("granted/selected".into()).unwrap();
+        let bytes = b"private content";
+        let selected = PinName::object(hellas_rpc::ContentRef::for_bytes(bytes).id());
         let neighbor = PinName::new("granted/selected-neighbor".into()).unwrap();
-        let bytes = b"private-exact-pin-granted-body";
         let object = hellas_channel::content::upload_bytes(
             &f.content,
             &Scope::Owner,
@@ -600,7 +600,7 @@ async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_ca
             subject: principal(1).0,
             permissions: [Permission {
                 operation: OperationId::new(READ).unwrap(),
-                resource: pin_resource(administrator.authority(), &selected),
+                resource: content_resource(object.id()),
             }]
             .into(),
             not_before: f.clock.now(),

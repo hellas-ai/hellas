@@ -185,14 +185,29 @@ pub(crate) async fn memory(
             if expect.is_some_and(|expect| expect.id() != id) {
                 return Err(Error::Invalid("peer expectation"));
             }
+            if seeds.is_empty() {
+                return Err(super::locator::no_peer());
+            }
             let pool = store
                 .state
                 .lock()
                 .map_err(|_| Error::Invalid("store lock"))?
                 .peers
-                .clone()
-                .filter(|_| !seeds.is_empty())
-                .ok_or_else(super::locator::no_peer)?;
+                .clone();
+            let pool = match pool {
+                Some(pool) => pool,
+                None if !hinted && matches!(scope.kind, ScopeKind::Owner) => {
+                    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                        .bind()
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    hellas_wire::iroh::Pool::for_service::<hellas_rpc::services::content::Content>(
+                        endpoint,
+                        Default::default(),
+                    )
+                }
+                None => return Err(super::locator::no_peer()),
+            };
             let at = Path::new(PinName::object(id), String::new())?;
             for seed in seeds {
                 let Ok(transport) = pool.transport(seed).await else {
@@ -210,7 +225,7 @@ pub(crate) async fn memory(
                 {
                     continue;
                 }
-                match peer_stages(store, &remote, &at, root).await {
+                match peer_stages(store, &remote, &at, root, !hinted && requester.is_none()).await {
                     Ok(stages) => {
                         return publish(store, scope, stages, root, pin, None, requester).await;
                     }
@@ -259,10 +274,11 @@ async fn peer_stages(
     remote: &dyn ContentStore,
     at: &Path,
     root: Target,
+    explicit: bool,
 ) -> Result<BTreeMap<ContentId, Staged>> {
     let mut stages: BTreeMap<ContentId, Staged> = BTreeMap::new();
     let mut expanded = std::collections::BTreeSet::new();
-    let mut pending = vec![(root, String::new(), None)];
+    let mut pending = vec![(root, at.clone(), None)];
     while let Some((target, path, _queue_charge)) = pending.pop() {
         let object = target.object();
         if matches!(target, Target::Tree(_)) && object.bytes() > MAX_TREE_BYTES as u64 {
@@ -274,9 +290,31 @@ async fn peer_stages(
         {
             return Err(Error::Invalid("conflicting peer reference"));
         }
+        // An explicit import may reuse verified local bytes; job hints still have to supply them.
+        if explicit
+            && !stages.contains_key(&object.id())
+            && let Some(held) = store
+                .run(move |core| {
+                    let state = core
+                        .state
+                        .lock()
+                        .map_err(|_| Error::Invalid("store lock"))?;
+                    Ok(state
+                        .objects
+                        .get(&object.id())
+                        .filter(|stored| stored.data.check(object).is_ok())
+                        .map(|stored| Staged {
+                            object,
+                            data: stored.data.clone(),
+                            chunks: stored.chunks.clone(),
+                        }))
+                })
+                .await?
+        {
+            stages.insert(object.id(), held);
+        }
         if !stages.contains_key(&object.id()) {
             let charge = stage_charge(store, &stages, object.bytes())?;
-            let path = Path::new(at.pin.clone(), join_path(&at.path, &path))?;
             let mut read = remote
                 .read(&Scope::Public, &path, 0..object.bytes())
                 .await?;
@@ -300,21 +338,33 @@ async fn peer_stages(
             let stage = store.run(move |_| finish(bytes, Some(object))).await?;
             stages.insert(object.id(), stage);
         }
+        if !expanded.insert((object.id(), matches!(target, Target::Tree(_)))) {
+            continue;
+        }
         if let Target::Tree(_) = target {
-            if !expanded.insert(object.id()) {
-                continue;
-            }
             let data = stages[&object.id()].data.clone();
             let entries = store
                 .run(move |_| Ok(Tree::decode(&data.load(object)?)?.entries().to_vec()))
                 .await?;
             for (name, child) in &entries {
-                let path = join_path(&path, name);
+                let path = join_path(&path.path, name);
                 super::tree::validate_path(&path, false)?;
                 let queue_charge = store
                     .pool
                     .reserve((path.len() + std::mem::size_of::<Target>()) as u64)?;
-                pending.push((*child, path, Some(queue_charge)));
+                pending.push((*child, Path::new(at.pin.clone(), path)?, Some(queue_charge)));
+            }
+        } else if explicit {
+            let data = stages[&object.id()].data.clone();
+            for asset in store.run(move |_| data.model_assets(object)).await? {
+                let charge = store
+                    .pool
+                    .reserve(std::mem::size_of::<(Target, Path)>() as u64)?;
+                pending.push((
+                    Target::Object(asset),
+                    Path::object(asset.id()),
+                    Some(charge),
+                ));
             }
         }
     }
@@ -322,6 +372,30 @@ async fn peer_stages(
 }
 
 impl DiskStore {
+    /// Activate only the assets named by this locally selected model.
+    pub async fn activate_model(&self, descriptor: ContentRef) -> Result<()> {
+        use hellas_rpc::protocol::invocation::compute::{MAX_ENVIRONMENT_BYTES, Model};
+        if descriptor.bytes() > MAX_ENVIRONMENT_BYTES as u64 {
+            return Err(Error::Invalid("model descriptor exceeds limit"));
+        }
+        let local = LocalStore::Disk(self.clone());
+        let reader = local
+            .open_verified(
+                &Scope::Owner,
+                descriptor,
+                Some(&Path::object(descriptor.id())),
+            )
+            .await?
+            .ok_or(Error::Missing)?;
+        let bytes = reader.read_all(descriptor, &local.ram_pool()).await?;
+        let model = Model::from_canonical_bytes(&bytes)
+            .map_err(|_| Error::Invalid("invalid model descriptor"))?;
+        for asset in model.assets {
+            self.activate_model_object(asset.object).await?;
+        }
+        Ok(())
+    }
+
     /// Make an object this store already holds, such as a lower file,
     /// readable by local execution jobs under the model activation rule.
     pub async fn activate_model_object(&self, object: ContentRef) -> Result<()> {
@@ -342,41 +416,6 @@ impl DiskStore {
         )
         .await
         .map(|_| ())
-    }
-
-    /// Import a verified object through an already established peer connection.
-    pub async fn acquire_peer_object(
-        &self,
-        remote: &dyn ContentStore,
-        at: &Path,
-        expect: ContentRef,
-        pin: PinTarget,
-    ) -> Result<()> {
-        if pin.holds(self, Target::Object(expect)).await? {
-            return Ok(());
-        }
-        self.core
-            .retry_capacity(&Scope::Owner, |core| {
-                let pin = pin.clone();
-                async move {
-                    core.access(&Scope::Owner, |core| core.require_ready())
-                        .await?;
-                    let target = Target::Object(expect);
-                    let stages = peer_stages(&core, remote, at, target).await?;
-                    publish(
-                        &core,
-                        &Scope::Owner,
-                        stages,
-                        target,
-                        Publication::Model(pin),
-                        None,
-                        None,
-                    )
-                    .await?;
-                    Ok(())
-                }
-            })
-            .await
     }
 }
 

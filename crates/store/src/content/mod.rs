@@ -25,11 +25,8 @@ use std::{collections::BTreeMap, ops::Range, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use hellas_auth::{
-    Digest,
-    authority::{GrantId, UnixMillis},
-};
-use hellas_rpc::ContentRef;
+use hellas_auth::{Digest, authority::UnixMillis};
+use hellas_rpc::{ContentId, ContentRef};
 use hellas_xet::Chunk;
 
 pub(crate) use disk::BadBacking;
@@ -95,7 +92,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
     Object(ContentRef),
     Tree(ContentRef),
@@ -213,6 +210,12 @@ impl Path {
         tree::validate_path(&path, true)?;
         Ok(Self { pin, path })
     }
+    pub fn object(id: ContentId) -> Self {
+        Self {
+            pin: PinName::object(id),
+            path: String::new(),
+        }
+    }
 }
 
 /// The authenticated channel and work identifier, never supplied as authority by a peer.
@@ -220,13 +223,6 @@ impl Path {
 pub struct JobId {
     pub channel: Digest,
     pub id: Digest,
-}
-
-/// Exact-pin evidence; the concrete authority layer rechecks the grant at every effect.
-#[derive(Clone, Debug)]
-pub struct GrantHandle {
-    pub grant: GrantId,
-    pub pin: PinName,
 }
 
 pub type Closure = Vec<ContentRef>;
@@ -263,9 +259,9 @@ impl Scope {
         kind: ScopeKind::Public,
         live: None,
     };
-    pub fn grant(handle: GrantHandle) -> Self {
+    pub fn grant(roots: impl IntoIterator<Item = ContentId>) -> Self {
         Self {
-            kind: ScopeKind::Grant(handle),
+            kind: ScopeKind::Grant(roots.into_iter().collect()),
             live: None,
         }
     }
@@ -311,7 +307,8 @@ impl Scope {
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
     Owner,
-    Grant(GrantHandle),
+    /// The authenticated grant names this immutable closure root.
+    Grant(std::collections::BTreeSet<ContentId>),
     Work {
         job: JobId,
         closure: Closure,

@@ -54,7 +54,7 @@ impl Fixture {
             secret,
         }
     }
-    async fn reader(&self, pin: &PinName, expires: UnixMillis) -> GrantWork {
+    async fn reader(&self, root: hellas_rpc::ContentId, expires: UnixMillis) -> GrantWork {
         let node = self.service.node();
         let authority = node
             .status(&self.admin, GrantId([0; 16]))
@@ -66,7 +66,7 @@ impl Fixture {
             subject: common::principal(1).0,
             permissions: [Permission {
                 operation: OperationId::new(READ).unwrap(),
-                resource: pin_resource(authority, pin),
+                resource: content_resource(root),
             }]
             .into(),
             not_before: UnixMillis(1000),
@@ -149,13 +149,16 @@ async fn put(store: &MemoryStore, key: &str, bytes: &[u8], policy: PinPolicy) ->
 }
 
 #[tokio::test]
-async fn exact_pin_grant_follows_cas_and_recreation_but_respects_current_policy() {
+async fn grant_remains_bound_to_its_content_id_across_pin_changes() {
     let f = Fixture::new().await;
     let store = MemoryStore::new(Reservations::ram(1 << 20));
-    let a = put(&store, "selected", b"first", PinPolicy::Granted).await;
+    let id = ContentRef::for_bytes(b"first").id();
+    let selected = PinName::object(id);
+    let a = put(&store, selected.as_str(), b"first", PinPolicy::Granted).await;
     let b = put(&store, "another", b"second", PinPolicy::Granted).await;
-    let reader = f.reader(&name("selected"), UnixMillis(2000)).await;
-    let (scope, _) = reader.content_read(name("selected")).await.unwrap();
+    let reader = f.reader(id, UnixMillis(2000)).await;
+    let (scope, _) = reader.content_read().await.unwrap();
+    let path = Path::object(id);
     assert!(store.stat(&scope, &at("another")).await.unwrap().is_none());
     assert_eq!(
         store
@@ -167,42 +170,29 @@ async fn exact_pin_grant_follows_cas_and_recreation_but_respects_current_policy(
         1
     );
     store
-        .set_pin(&Scope::Owner, &name("selected"), Some(&a), Some(b.clone()))
+        .set_pin(&Scope::Owner, &selected, Some(&a), Some(b.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .stat(&scope, &at("selected"))
-            .await
-            .unwrap()
-            .unwrap()
-            .target,
-        b.target
-    );
+    assert!(store.stat(&scope, &path).await.unwrap().is_none());
     let owner = PinValue {
         policy: PinPolicy::Owner,
         ..b.clone()
     };
     store
-        .set_pin(
-            &Scope::Owner,
-            &name("selected"),
-            Some(&b),
-            Some(owner.clone()),
-        )
+        .set_pin(&Scope::Owner, &selected, Some(&b), Some(owner.clone()))
         .await
         .unwrap();
-    assert!(store.stat(&scope, &at("selected")).await.unwrap().is_none());
+    assert!(store.stat(&scope, &path).await.unwrap().is_none());
     store
-        .set_pin(&Scope::Owner, &name("selected"), Some(&owner), None)
+        .set_pin(&Scope::Owner, &selected, Some(&owner), None)
         .await
         .unwrap();
-    assert!(store.stat(&scope, &at("selected")).await.unwrap().is_none());
+    assert!(store.stat(&scope, &path).await.unwrap().is_none());
     store
-        .set_pin(&Scope::Owner, &name("selected"), None, Some(a))
+        .set_pin(&Scope::Owner, &selected, None, Some(a))
         .await
         .unwrap();
-    assert!(store.stat(&scope, &at("selected")).await.unwrap().is_some());
+    assert!(store.stat(&scope, &path).await.unwrap().is_some());
     assert!(store.collect(&scope).await.is_err());
     assert!(
         store
@@ -223,11 +213,13 @@ async fn revocation_between_read_chunks_checks_the_existing_authority() {
     let f = Fixture::new().await;
     let store = MemoryStore::new(Reservations::ram((hellas_xet::MAX_CHUNK_SIZE * 3) as u64));
     let data = vec![17; hellas_xet::MAX_CHUNK_SIZE * 2];
-    put(&store, "selected", &data, PinPolicy::Granted).await;
-    let reader = f.reader(&name("selected"), UnixMillis(2000)).await;
-    let (scope, _) = reader.content_read(name("selected")).await.unwrap();
+    let id = ContentRef::for_bytes(&data).id();
+    let selected = PinName::object(id);
+    put(&store, selected.as_str(), &data, PinPolicy::Granted).await;
+    let reader = f.reader(id, UnixMillis(2000)).await;
+    let (scope, _) = reader.content_read().await.unwrap();
     let mut read = store
-        .read(&scope, &at("selected"), 0..data.len() as u64)
+        .read(&scope, &Path::object(id), 0..data.len() as u64)
         .await
         .unwrap();
     assert_eq!(
@@ -236,14 +228,15 @@ async fn revocation_between_read_chunks_checks_the_existing_authority() {
     );
     f.revoke().await;
     assert!(read.bytes.next().await.unwrap().is_err());
-    assert!(store.stat(&scope, &at("selected")).await.is_err());
+    assert!(store.stat(&scope, &Path::object(id)).await.is_err());
 }
 
 #[tokio::test]
 async fn cancelling_a_content_monitor_releases_its_queued_authority_writer() {
     let f = Fixture::new().await;
-    let reader = f.reader(&name("selected"), UnixMillis(2000)).await;
-    let (scope, carrier) = reader.content_read(name("selected")).await.unwrap();
+    let id = ContentRef::for_bytes(b"selected").id();
+    let reader = f.reader(id, UnixMillis(2000)).await;
+    let (scope, carrier) = reader.content_read().await.unwrap();
     let node = f.service.node();
     let held = node.writer().await.unwrap();
     let mut ended = Box::pin(scope.ended());
@@ -345,9 +338,17 @@ async fn blocked_rpc_carrier_stops_on_revocation_or_expiry_without_another_write
     for expire in [false, true] {
         let f = Fixture::new().await;
         let store = Arc::new(MemoryStore::new(Reservations::ram(1 << 20)));
-        put(&store, "selected", b"private metadata", PinPolicy::Granted).await;
-        let reader = f.reader(&name("selected"), UnixMillis(1050)).await;
-        let (scope, writer) = reader.content_read(name("selected")).await.unwrap();
+        let id = ContentRef::for_bytes(b"private metadata").id();
+        let selected = PinName::object(id);
+        put(
+            &store,
+            selected.as_str(),
+            b"private metadata",
+            PinPolicy::Granted,
+        )
+        .await;
+        let reader = f.reader(id, UnixMillis(1050)).await;
+        let (scope, writer) = reader.content_read().await.unwrap();
         let gate = Arc::new(CarrierGate {
             remaining: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
@@ -372,7 +373,7 @@ async fn blocked_rpc_carrier_stops_on_revocation_or_expiry_without_another_write
             ContentClientImpl::new(client)
                 .stat(pb::StatRequest {
                     at: Some(pb::Path {
-                        pin: "selected".into(),
+                        pin: selected.as_str().into(),
                         path: String::new(),
                     }),
                 })
@@ -468,9 +469,11 @@ async fn idle_work_upload_ends_on_its_proposal_cancellation_or_deadline() {
 async fn idle_watch_ends_on_revocation_without_a_pin_event() {
     let f = Fixture::new().await;
     let store = Arc::new(MemoryStore::new(Reservations::ram(1 << 20)));
-    put(&store, "selected", b"held bytes", PinPolicy::Granted).await;
-    let reader = f.reader(&name("selected"), UnixMillis(2000)).await;
-    let (scope, writer) = reader.content_read(name("selected")).await.unwrap();
+    let id = ContentRef::for_bytes(b"held bytes").id();
+    let selected = PinName::object(id);
+    put(&store, selected.as_str(), b"held bytes", PinPolicy::Granted).await;
+    let reader = f.reader(id, UnixMillis(2000)).await;
+    let (scope, writer) = reader.content_read().await.unwrap();
     let cursor = store
         .pins(&scope, "", Default::default())
         .await

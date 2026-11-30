@@ -23,6 +23,7 @@ pub(crate) struct Core {
 }
 pub(crate) struct Stored {
     last_read: std::sync::atomic::AtomicU64,
+    model_assets: std::sync::OnceLock<Vec<ContentRef>>,
     pub data: super::storage::Data,
     pub chunks: Vec<Chunk>,
 }
@@ -32,6 +33,7 @@ impl Stored {
             data,
             chunks,
             last_read: std::sync::atomic::AtomicU64::new(0),
+            model_assets: Default::default(),
         }
     }
 }
@@ -122,7 +124,7 @@ impl Core {
         let name = match pin.into() {
             Publication::Named(pin) => {
                 let name = pin.name.clone();
-                state.publish(objects, target, pin)?;
+                state.publish(objects, target, pin, owner.is_none())?;
                 if let Some(owner) = owner {
                     state.add_acquired(name.clone(), owner);
                 }
@@ -164,7 +166,7 @@ impl Core {
                         None => missing.push((root, policy.unwrap_or(PinPolicy::Owner))),
                     }
                 }
-                state.publish_objects(objects, target)?;
+                state.publish_objects(objects, target, true)?;
                 for (root, policy) in missing {
                     state.change_pin(
                         root,
@@ -431,6 +433,7 @@ impl Core {
                 BTreeMap::from([(session.object.id(), stored)]),
                 Target::Object(session.object),
                 pin.clone(),
+                false,
             )?;
             self.changed.notify_waiters();
         } else if let ScopeKind::Work { reservation, .. } = &session.scope.kind {
@@ -478,6 +481,16 @@ pub(super) fn canonical_closure(closure: Closure) -> Result<Closure> {
     Ok(objects.into_values().collect())
 }
 impl Stored {
+    fn model_assets(&self, object: ContentRef) -> Result<&[ContentRef]> {
+        if self.data.len() != object.bytes() {
+            return Ok(&[]);
+        }
+        if let Some(assets) = self.model_assets.get() {
+            return Ok(assets);
+        }
+        let assets = self.data.model_assets(object)?;
+        Ok(self.model_assets.get_or_init(|| assets))
+    }
     fn usable(&self, object: ContentRef) -> Result<bool> {
         if self.data.len() != object.bytes() {
             return Err(Error::Invalid("content length contract"));
@@ -495,11 +508,14 @@ fn readable(scope: &Scope, name: &PinName, pin: &PinValue) -> bool {
     }
     matches!(scope.kind, ScopeKind::Owner)
         || match (&pin.policy, &scope.kind) {
+            (PinPolicy::Public | PinPolicy::Granted, ScopeKind::Grant(roots)) => {
+                roots.contains(&pin.target.object().id())
+                    && name == &PinName::object(pin.target.object().id())
+            }
             (PinPolicy::Public, ScopeKind::Work { .. }) => false,
             (PinPolicy::Public, _) => true,
             (PinPolicy::Jobs, ScopeKind::Work { .. }) => true,
             (PinPolicy::Channel(channel), ScopeKind::Work { job, .. }) => *channel == job.channel,
-            (PinPolicy::Granted, ScopeKind::Grant(grant)) => grant.pin == *name,
             _ => false,
         }
 }
@@ -570,8 +586,19 @@ impl State {
             .data
             .load(target.object())
     }
-    /// Postorder computes each tree's longest suffix once, including shared DAGs.
     fn walk(&self, roots: impl IntoIterator<Item = Target>) -> Result<BTreeSet<ContentRef>> {
+        Ok(self
+            .walk_targets(roots, false)?
+            .into_iter()
+            .map(Target::object)
+            .collect())
+    }
+    /// Postorder computes each tree's longest suffix once, including shared DAGs.
+    fn walk_targets(
+        &self,
+        roots: impl IntoIterator<Item = Target>,
+        include_models: bool,
+    ) -> Result<BTreeSet<Target>> {
         let mut reached = BTreeSet::new();
         let mut depths = BTreeMap::<ContentId, (ContentRef, usize)>::new();
         let mut active = BTreeSet::new();
@@ -588,8 +615,19 @@ impl State {
                 }
             };
             check_path(0)?;
-            reached.insert(target.object());
+            let first_visit = reached.insert(target);
             let Target::Tree(object) = target else {
+                if first_visit
+                    && include_models
+                    && let Some(stored) = self.objects.get(&target.object().id())
+                {
+                    pending.extend(
+                        stored
+                            .model_assets(target.object())?
+                            .iter()
+                            .map(|asset| (Target::Object(*asset), 0, None)),
+                    );
+                }
                 continue;
             };
             if let Some(tree) = tree {
@@ -635,12 +673,19 @@ impl State {
         Ok(reached)
     }
     fn readable_refs(&self, scope: &Scope) -> Result<BTreeSet<ContentRef>> {
-        self.walk(
-            self.pins
-                .iter()
-                .filter(|(name, pin)| readable(scope, name, pin))
-                .map(|(_, pin)| pin.target),
-        )
+        let pins = self
+            .pins
+            .iter()
+            .filter(|(name, pin)| readable(scope, name, pin))
+            .map(|(_, pin)| pin.target);
+        match scope.kind {
+            ScopeKind::Grant(_) => Ok(self
+                .walk_targets(pins, true)?
+                .into_iter()
+                .map(Target::object)
+                .collect()),
+            _ => self.walk(pins),
+        }
     }
     fn acquired_pins(&self, scope: &Scope, closure: &[ContentRef]) -> Result<Vec<PinName>> {
         // Each consumer keeps the existing acquisition pin alive. Its current
@@ -749,15 +794,31 @@ impl State {
         self.resolve_path(scope, at)
     }
     fn resolve_path(&self, scope: &Scope, at: &Path) -> Result<Option<Target>> {
+        Ok(self.resolve_pin(scope, at)?.map(|(_, target)| target))
+    }
+    fn resolve_pin<'a>(
+        &'a self,
+        scope: &Scope,
+        at: &Path,
+    ) -> Result<Option<(&'a PinName, Target)>> {
         super::tree::validate_path(&at.path, true)?;
-        let Some(pin) = self
-            .pins
-            .get(&at.pin)
-            .filter(|pin| readable(scope, &at.pin, pin))
-        else {
-            return Ok(None);
+        let direct = self.pins.get_key_value(&at.pin).filter(|(name, pin)| {
+            readable(scope, name, pin)
+                && name
+                    .content_id()
+                    .is_none_or(|id| id == pin.target.object().id())
+        });
+        let (pin_name, mut target) = if let Some((name, pin)) = direct {
+            (name, pin.target)
+        } else {
+            let Some(id) = at.pin.content_id() else {
+                return Ok(None);
+            };
+            let Some(member) = self.content_member(scope, id)? else {
+                return Ok(None);
+            };
+            member
         };
-        let mut target = pin.target;
         if !at.path.is_empty() {
             for name in at.path.split('/') {
                 let Target::Tree(_) = target else {
@@ -777,7 +838,29 @@ impl State {
             return Ok(None);
         }
         self.check_object(target)?;
-        Ok(Some(target))
+        Ok(Some((pin_name, target)))
+    }
+    fn content_member(&self, scope: &Scope, id: ContentId) -> Result<Option<(&PinName, Target)>> {
+        if matches!(scope.kind, ScopeKind::Work { .. }) {
+            return Ok(None);
+        }
+        let Some(stored) = self.objects.get(&id) else {
+            return Ok(None);
+        };
+        let object = ContentRef::new(id, stored.data.len());
+        for (name, pin) in &self.pins {
+            if !readable(scope, name, pin) || name.content_id() != Some(pin.target.object().id()) {
+                continue;
+            }
+            let closure = self.walk_targets([pin.target], true)?;
+            if let Some(found) = [Target::Tree(object), Target::Object(object)]
+                .into_iter()
+                .find(|target| closure.contains(target))
+            {
+                return Ok(Some((name, found)));
+            }
+        }
+        Ok(None)
     }
     fn change_pin(&mut self, name: PinName, value: Option<PinValue>) -> Result<()> {
         let generation = self.generation.checked_add(1).ok_or(Error::Capacity)?;
@@ -829,7 +912,8 @@ impl Core {
         range: std::ops::Range<u64>,
     ) -> Result<ByteStream> {
         let state = self.state()?;
-        let target = state.resolve(scope, at)?.ok_or(Error::Missing)?;
+        state.check(scope)?;
+        let (pin, target) = state.resolve_pin(scope, at)?.ok_or(Error::Missing)?;
         let object = target.object();
         if range.start > range.end || range.end > object.bytes() {
             return Err(Error::Invalid("read range"));
@@ -838,11 +922,12 @@ impl Core {
         state.touch(stored);
         let chunks = stored.data.stream(object, &stored.chunks, range)?;
         let scope = scope.clone();
-        let pin = at.pin.clone();
+        let pin = pin.clone();
+        let root = state.pins[&pin].target;
         let store = self.clone();
         let stream = futures::stream::try_unfold(
             (chunks, store, scope, pin),
-            |(mut chunks, store, scope, pin)| async move {
+            move |(mut chunks, store, scope, pin)| async move {
                 use futures::StreamExt;
                 let Some(bytes) = chunks.next().await else {
                     return Ok(None);
@@ -852,11 +937,9 @@ impl Core {
                     {
                         let state = store.state()?;
                         state.check(&scope)?;
-                        if state
-                            .pins
-                            .get(&pin)
-                            .is_none_or(|value| !readable(&scope, &pin, value))
-                        {
+                        if state.pins.get(&pin).is_none_or(|value| {
+                            value.target != root || !readable(&scope, &pin, value)
+                        }) {
                             return Err(Error::Denied);
                         }
                     }
@@ -1141,15 +1224,16 @@ impl Core {
         }
         let mut state = self.state()?;
         let mut reached: BTreeSet<ContentId> = state
-            .walk(
+            .walk_targets(
                 state
                     .pins
                     .values()
                     .filter(|pin| live(pin))
                     .map(|pin| pin.target),
+                true,
             )?
             .into_iter()
-            .map(|object| object.id())
+            .map(|target| target.object().id())
             .collect();
         for work in state.work.values() {
             reached.extend(work.closure.iter().map(|object| object.id()));
@@ -1842,7 +1926,7 @@ impl Core {
             .ok_or(Error::Denied)?
             .staged
             .clone();
-        state.publish(staged, target, pin)?;
+        state.publish(staged, target, pin, false)?;
         Ok(())
     }
     pub(crate) fn restore_root(
@@ -1991,11 +2075,12 @@ impl State {
         objects: BTreeMap<ContentId, Arc<Stored>>,
         target: Target,
         pin: PinTarget,
+        include_models: bool,
     ) -> Result<BTreeSet<ContentId>> {
         if self.generation == u64::MAX {
             return Err(Error::Capacity);
         }
-        let reached = self.publish_objects(objects, target)?;
+        let reached = self.publish_objects(objects, target, include_models)?;
         self.publish_pin(pin, target)?;
         Ok(reached)
     }
@@ -2023,6 +2108,7 @@ impl State {
         &mut self,
         objects: BTreeMap<ContentId, Arc<Stored>>,
         target: Target,
+        include_models: bool,
     ) -> Result<BTreeSet<ContentId>> {
         let mut previous = Vec::new();
         for (id, stored) in objects {
@@ -2031,13 +2117,15 @@ impl State {
             }
             previous.push((id, self.objects.insert(id, stored)));
         }
-        let reached = match self.walk([target]).and_then(|reached| {
-            self.check_object(target)?;
-            Ok(reached
-                .into_iter()
-                .map(|object| object.id())
-                .collect::<BTreeSet<_>>())
-        }) {
+        let reached = match self
+            .walk_targets([target], include_models)
+            .and_then(|reached| {
+                self.check_object(target)?;
+                Ok(reached
+                    .into_iter()
+                    .map(|target| target.object().id())
+                    .collect::<BTreeSet<_>>())
+            }) {
             Ok(reached) => reached,
             Err(error) => {
                 self.restore(previous, &BTreeSet::new());

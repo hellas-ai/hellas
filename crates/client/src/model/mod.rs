@@ -47,7 +47,7 @@ fn renderer(evaluator: &str) -> anyhow::Result<GpuDialect> {
 #[cfg(feature = "models")]
 pub use package::{ComputeJob, ModelKind, ModelPackage, ModelRequest, ModelResponse};
 #[cfg(feature = "models")]
-pub use source::{CatalogUnavailable, acquire_peer_model, publish_model};
+pub use source::ModelUnavailable;
 #[cfg(feature = "models")]
 mod qwen3;
 #[cfg(feature = "models")]

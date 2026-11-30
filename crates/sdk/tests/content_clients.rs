@@ -310,22 +310,25 @@ async fn job_constructor_checks_root_and_streaming_folder_round_trip_keeps_ident
 }
 
 #[tokio::test]
-async fn authenticated_catalog_can_render_only_its_granted_pin() {
-    use hellas_client::model::{GpuDialect, ModelPackage, evaluator, publish_model};
+async fn a_model_grant_renders_from_private_assets_and_stops_when_withdrawn() {
+    use hellas_client::model::{GpuDialect, ModelPackage, evaluator};
     use hellas_store::content::{ContentStore, PinName, PinPolicy, PinValue, owner_pin};
     let eval = evaluator(GpuDialect::Hip, "gfx1151");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../client/src/model/package/mini-qwen3.gguf");
     let local = ModelPackage::open(&path, &eval).await.unwrap();
     let id = local.model().content_id().unwrap();
-    let name = PinName::new(format!("models/by-id/{id}")).unwrap();
-    let fixture = Fixture::build(true, None, Some(&name)).await;
+    let name = PinName::object(id);
+    let fixture = Fixture::build(true, None, Some(id)).await;
     hellas_channel::content::upload_object(&fixture.node_content, &std::fs::read(path).unwrap())
         .await
         .unwrap();
-    publish_model(&fixture.node_content, local.model())
-        .await
-        .unwrap();
+    hellas_channel::content::upload_object(
+        &fixture.node_content,
+        &local.model().canonical_bytes().unwrap(),
+    )
+    .await
+    .unwrap();
     let current = owner_pin(&fixture.node_content, &name)
         .await
         .unwrap()
