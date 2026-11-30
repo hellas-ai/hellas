@@ -86,7 +86,7 @@ fn router(state: OriginState) -> Router {
         .route("/api/v1/edges/{edge_id}", get(edge_index_http))
         .route("/api/v1/edges/{edge_id}/events", get(edge_index_http))
         .route("/api/v1/edges/{edge_id}/evidence", get(edge_index_http))
-        .route("/api/v1/channels/{payment_edge_id}", get(edge_index_http))
+        .route("/api/v1/channels/{edge_id}", get(edge_index_http))
         .route("/api/v1/blocks/{selector}", get(block))
         .route("/api/v1/blocks/{selector}/proof", get(block))
         .route("/api/v1/blocks/by-payload/{payload}", get(payload))

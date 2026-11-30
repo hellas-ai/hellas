@@ -341,7 +341,7 @@ async fn the_provider_prices_the_payment_itself() {
             },
         ),
         (
-            "payment_edge",
+            "edge",
             LaneCert {
                 edge: other_edge,
                 ..certificate
@@ -512,7 +512,7 @@ async fn an_uncomputed_job_is_not_paid_for() {
     // either.
     let channel = ready.channel();
     let certificate = LaneCert {
-        edge: channel.payment_edge(),
+        edge: channel.edge(),
         terms_hash: channel.payment_terms_hash(),
         payer: hellas_kernel::Side::A,
         cumulative: PRICE,
@@ -1024,7 +1024,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         let observer = client.observer();
         observer.observe_ready(fixture.ready.clone()).await.unwrap();
         let record = hellas_channel::test_support::channel::contest_at(
-            fixture.ready.channel().payment_edge(),
+            fixture.ready.channel().edge(),
             CURSOR + 1,
         );
         let payment = hellas_channel::test_support::channel::payment_object();

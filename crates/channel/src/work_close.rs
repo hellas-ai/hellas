@@ -122,7 +122,7 @@ pub enum CatchUpError {
 
 fn action(channel: &PaidChannel, action: ChannelAction) -> Move {
     Move {
-        edge: channel.payment_edge(),
+        edge: channel.edge(),
         terms: Terms::channel(*channel.payment_terms()),
         action,
     }
@@ -180,7 +180,7 @@ pub async fn prepare_start(
     let owed = state.highest_certificate(side.other()).map(signed_lane);
     let digest = start_digest(
         ch.network(),
-        ch.payment_edge(),
+        ch.edge(),
         ch.payment_terms_hash(),
         side,
         own,
@@ -221,7 +221,7 @@ pub(crate) async fn answer(
     let incoming = side.other();
     let ch = state.channel();
     let n = ch.network();
-    let e = ch.payment_edge();
+    let e = ch.edge();
     let t = ch.payment_terms_hash();
     let now = BlockHeight::new(state.cursor().0);
     let response = ch.payment_terms().timing.response;
@@ -282,7 +282,7 @@ pub fn contested_close(
     }
     let commitment = contest_digest(
         channel.network(),
-        channel.payment_edge(),
+        channel.edge(),
         channel.payment_terms_hash(),
         Some(record),
         now,
@@ -291,7 +291,7 @@ pub fn contested_close(
     let outputs = settle(terms, edge.values(), Some(record), now, record.lanes, None)
         .map_err(|_| CloseError::Unpayable)?;
     Ok(Tx::close(
-        channel.payment_edge(),
+        channel.edge(),
         Proof::Contested {
             terms: Terms::channel(*terms),
             contest: commitment,
@@ -335,7 +335,7 @@ pub async fn observe<V: SigVerifier>(
     state.anchoring(height, &payload)?;
     let pending = observed.record.copied();
     if let Some(r) = &pending
-        && r.edge != state.channel().payment_edge()
+        && r.edge != state.channel().edge()
     {
         return Err(ChannelStateError::Malformed.into());
     }

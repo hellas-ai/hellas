@@ -102,7 +102,7 @@ pub trait Funding: sealed::Funding + Copy + Debug + Eq {
     type Terminal: JobOutcome;
 }
 
-/// Uninhabited marker for channels insured and settled by payment edges.
+/// Uninhabited marker for channels insured and settled by edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaymentFunding {}
 impl sealed::Funding for PaymentFunding {}

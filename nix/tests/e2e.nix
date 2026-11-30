@@ -361,15 +361,15 @@ in
               ) from err
 
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
           "> /tmp/chain-settlement/side_a.key"
       )
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000002\\n' "
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000002\\n' "
           "> /tmp/chain-settlement/side_b.key"
       )
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
           "> /tmp/chain-settlement/native.key"
       )
       # Scenario A: two genesis P-256 owners open with WebAuthn and mutually close.

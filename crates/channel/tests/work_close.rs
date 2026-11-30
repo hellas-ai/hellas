@@ -60,7 +60,7 @@ async fn the_worker_durably_answers_an_understatement_and_reoffers_until_include
     let edge = fixture::payment_object();
     let start = fixture::CURSOR + 1;
     let record = ChannelRecord {
-        edge: fixture::payment_edge(),
+        edge: fixture::edge(),
         start_id: StartId::from_bytes([8; 32]),
         start_height: start,
         kind: StartKind::By(Side::A),

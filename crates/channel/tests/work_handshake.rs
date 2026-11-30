@@ -43,7 +43,7 @@ async fn the_exchanged_open_and_each_sides_close_descriptor_survive_restart() {
         }
     }
     let bytes = a.state().bundle_bytes().unwrap().to_vec();
-    assert!(a.state().payment_open().is_some());
+    assert!(a.state().open_tx().is_some());
     drop(a);
     fixture::stop(task).await;
     service.close().await;
@@ -54,12 +54,7 @@ async fn the_exchanged_open_and_each_sides_close_descriptor_survive_restart() {
                 .await;
         assert_eq!(store.state().bundle_bytes().unwrap(), bytes.as_slice());
         assert_eq!(
-            store
-                .state()
-                .close_descriptor()
-                .unwrap()
-                .channel()
-                .payment_edge(),
+            store.state().close_descriptor().unwrap().channel().edge(),
             edge
         );
     }

@@ -11,7 +11,7 @@ provisioned genesis and trust files. The origin remains loopback-only. It serves
 - `GET /api/v1/edges/{edge_id}?payload={payload}`
 - `GET /api/v1/edges/{edge_id}/events?payload={payload}&limit=32`
 - `GET /api/v1/edges/{edge_id}/evidence?payload={payload}`
-- `GET /api/v1/channels/{payment_edge_id}?payload={payload}`
+- `GET /api/v1/channels/{edge_id}?payload={payload}`
 - WebSocket `/api/v1/edge-index/rpc`, the separate `hellas.chain.v1.EdgeIndex`
   service in `proto/hellas/chain/v1/edge_index.proto`.
 

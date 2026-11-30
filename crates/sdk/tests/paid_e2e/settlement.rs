@@ -826,7 +826,7 @@ fn cli_settles_paid_channel_without_provider() {
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             let query = hellas_chain::work_view::WorkChannelQuery {
-                edge: session.descriptor().channel().payment_edge(),
+                edge: session.descriptor().channel().edge(),
                 funding: Default::default(),
             };
             session.shutdown().await;
@@ -975,7 +975,7 @@ fn cli_settles_paid_channel_without_provider() {
                 CLIENT_OWNER.key().into_kernel(),
                 receipt.client_returned,
             )
-            .id(receipt.payment_edge, 0);
+            .id(receipt.edge, 0);
             let plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
                 &chain,
                 case.devnet.network(),
@@ -1099,7 +1099,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             let source = hellas_chain::WorkBlocks::new(case.devnet.validator_light_client(0));
             let snapshot = source
                 .work_channel_snapshot(hellas_chain::WorkChannelQuery {
-                    edge: channel.payment_edge(),
+                    edge: channel.edge(),
                     funding: Default::default(),
                 })
                 .await
@@ -1110,7 +1110,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             let provider = provider_settlement();
             let digest = hellas_kernel::raise_digest(
                 channel.network(),
-                channel.payment_edge(),
+                channel.edge(),
                 channel.payment_terms_hash(),
                 pending.start_id,
                 hellas_kernel::Side::B,
@@ -1123,7 +1123,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
                 .authority_of(provider.party_key())
                 .unwrap();
             let tx = hellas_kernel::Tx::move_action(hellas_kernel::Move {
-                edge: channel.payment_edge(),
+                edge: channel.edge(),
                 terms: hellas_kernel::Terms::channel(*channel.payment_terms()),
                 action: hellas_kernel::ChannelAction::Raise {
                     start_id: pending.start_id,
@@ -1267,7 +1267,7 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
 
             // Keep finalizing blocks until the provider answers from its own journal.
             let query = hellas_chain::work_view::WorkChannelQuery {
-                edge: channel.payment_edge(),
+                edge: channel.edge(),
                 funding: Default::default(),
             };
             let local = hellas_chain::WorkBlocks::new(case.devnet.validator_light_client(0));

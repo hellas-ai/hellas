@@ -221,7 +221,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
     let snapshot = |live| {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                edge: state.payment_edge().unwrap(),
+                edge: state.edge().unwrap(),
                 funding: funding.clone(),
             },
             LatestBlock {

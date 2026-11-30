@@ -413,7 +413,7 @@ fn kernel_error_taxonomy_distinguishes_transient_drop_and_fatal() {
 }
 
 #[test]
-fn response_with_removed_payment_edge_is_dropped_from_proposals() {
+fn response_with_removed_edge_is_dropped_from_proposals() {
     run_qmdb(|runtime| async move {
         let database = database(runtime, "removed_response_edge").await;
         let channel = crate::domain::test_channel::TestChannel::new(0);

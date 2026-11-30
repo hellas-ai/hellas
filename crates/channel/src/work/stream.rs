@@ -1485,7 +1485,7 @@ mod tests {
             fixture::CURSOR + 1
         };
         let pending = matches!(after, AfterPause::Close)
-            .then(|| fixture::contest_at(ready.channel().payment_edge(), height));
+            .then(|| fixture::contest_at(ready.channel().edge(), height));
         fixture::observe_service(&service, height, pending.as_ref()).await;
         if matches!(after, AfterPause::Resume) {
             service

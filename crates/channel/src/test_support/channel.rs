@@ -89,7 +89,7 @@ pub fn provider() -> Secp256k1Signer {
     signer(0x22)
 }
 
-pub fn payment_edge() -> EdgeId {
+pub fn edge() -> EdgeId {
     EdgeId::from_bytes([0x22; EdgeId::LENGTH])
 }
 
@@ -306,7 +306,7 @@ pub fn payment_values() -> EdgeValues {
 
 pub fn origin() -> SetupOrigin {
     SetupOrigin {
-        payment_edge: payment_edge(),
+        edge: edge(),
         height: 0,
         payload: payload_at(0),
     }
@@ -698,7 +698,7 @@ pub fn descriptor_with(policy: InvocationPolicy) -> WorkChannelDescriptor {
     let config = WorkChannelConfig {
         fixed_price: fixed_price(),
         network: network(),
-        payment_edge: payment_edge(),
+        edge: edge(),
         payment_terms: payment_terms(),
         policy_salt: SALT,
         channel_policy: channel_policy(),

@@ -10,9 +10,9 @@ impl SetupState {
             bundle: None,
             bundle_bytes: Vec::new(),
             close_descriptor: None,
-            unresolved_payment_open: false,
+            open_submission_pending: false,
             observed_height: None,
-            payment_finalized: false,
+            open_finalized: false,
             origin: None,
             end: None,
         }
@@ -75,15 +75,15 @@ impl SetupState {
             return Err(SetupStateError::DescriptorMismatch);
         }
 
-        if (self.observed_height.is_none() && (self.payment_finalized))
+        if (self.observed_height.is_none() && (self.open_finalized))
             || (self.origin.is_some() != (self.end == Some(SetupEnd::Complete)))
-            || (self.origin.is_some() && !self.payment_finalized)
-            || (self.side == Side::A && self.unresolved_payment_open)
+            || (self.origin.is_some() && !self.open_finalized)
+            || (self.side == Side::A && self.open_submission_pending)
         {
             return Err(SetupStateError::Malformed);
         }
         if let Some(origin) = self.origin
-            && (Some(origin.payment_edge) != self.payment_edge()
+            && (Some(origin.edge) != self.edge()
                 || self
                     .observed_height
                     .is_none_or(|height| origin.height > height))
@@ -148,15 +148,14 @@ impl SetupState {
         self.setup_id
     }
 
-    pub fn payment_edge(&self) -> Option<EdgeId> {
+    pub fn edge(&self) -> Option<EdgeId> {
         self.bundle.as_ref().map(ChannelSetup::edge)
     }
 
-    /// Returns whether the payment Open has been journaled as
-    /// submitted.
+    /// Whether the journal has recorded an Open submission that is still unresolved.
     #[must_use]
-    pub const fn payment_submitted(&self) -> bool {
-        self.unresolved_payment_open
+    pub const fn open_submission_pending(&self) -> bool {
+        self.open_submission_pending
     }
 
     /// Returns the highest certified height this journal has recorded a
@@ -164,12 +163,6 @@ impl SetupState {
     #[must_use]
     pub const fn observed_height(&self) -> Option<u64> {
         self.observed_height
-    }
-
-    /// Returns whether any submitted Open remains unresolved.
-    #[must_use]
-    pub const fn submitted_open_unresolved(&self) -> bool {
-        self.unresolved_payment_open
     }
 
     /// Returns where the channel was finalized, once setup completed.
@@ -196,7 +189,7 @@ impl SetupState {
             .collect()
     }
 
-    pub fn payment_open(&self) -> Option<Tx> {
+    pub fn open_tx(&self) -> Option<Tx> {
         self.bundle.as_ref().and_then(ChannelSetup::open)
     }
     pub fn horizon(&self) -> Option<u64> {
@@ -229,21 +222,21 @@ impl SetupState {
             )
             .is_none()
         {
-            return if self.unresolved_payment_open {
+            return if self.open_submission_pending {
                 SetupDecision::AwaitingCounterparty
             } else {
-                SetupDecision::Abort(SetupAbort::PaymentOpenExpired)
+                SetupDecision::Abort(SetupAbort::OpenExpired)
             };
         }
         if !self.funding_coins().is_subset(observed.live_funding) {
-            return if self.unresolved_payment_open {
+            return if self.open_submission_pending {
                 SetupDecision::AwaitingCounterparty
             } else {
-                SetupDecision::Abort(SetupAbort::PaymentFundingSpent)
+                SetupDecision::Abort(SetupAbort::FundingSpent)
             };
         }
         if self.side == Side::B && bundle.revision() == 3 {
-            SetupDecision::SubmitPayment
+            SetupDecision::SubmitOpen
         } else {
             SetupDecision::AwaitingCounterparty
         }
@@ -262,14 +255,14 @@ impl SetupState {
             if let (
                 SetupEnd::Complete,
                 SetupRecord::Complete {
-                    payment_edge,
+                    edge,
                     origin_height,
                     origin_payload,
                 },
             ) = (end, record)
             {
                 let same = self.origin.as_ref().is_some_and(|origin| {
-                    origin.payment_edge == *payment_edge
+                    origin.edge == *edge
                         && origin.height == *origin_height
                         && origin.payload == *origin_payload
                 });
@@ -304,29 +297,29 @@ impl SetupState {
                 close_descriptor,
             } => self.apply_armed_bundle(bundle, close_descriptor),
             SetupRecord::Observed(observed) => self.apply_observation(observed),
-            SetupRecord::PaymentSubmitted => {
-                self.require_provider("payment submission")?;
-                self.require_executable("payment submission")?;
-                if self.unresolved_payment_open {
+            SetupRecord::OpenSubmissionStarted => {
+                self.require_provider("Open submission")?;
+                self.require_executable("Open submission")?;
+                if self.open_submission_pending {
                     return Ok(Applied::Redundant);
                 }
-                self.unresolved_payment_open = true;
+                self.open_submission_pending = true;
                 Ok(Applied::Changed)
             }
             SetupRecord::Complete {
-                payment_edge,
+                edge,
                 origin_height,
                 origin_payload,
             } => {
-                let retained = self.payment_edge();
-                if retained != Some(*payment_edge) {
-                    return Err(SetupStateError::WrongPaymentEdge {
-                        named: *payment_edge,
+                let retained = self.edge();
+                if retained != Some(*edge) {
+                    return Err(SetupStateError::WrongEdge {
+                        named: *edge,
                         retained,
                     });
                 }
                 let origin = SetupOrigin {
-                    payment_edge: *payment_edge,
+                    edge: *edge,
                     height: *origin_height,
                     payload: *origin_payload,
                 };
@@ -337,8 +330,8 @@ impl SetupState {
                     return Err(SetupStateError::Malformed);
                 }
                 self.observed_height = Some(origin.height);
-                self.payment_finalized = true;
-                self.unresolved_payment_open = false;
+                self.open_finalized = true;
+                self.open_submission_pending = false;
                 self.origin = Some(origin);
                 self.end = Some(SetupEnd::Complete);
                 Ok(Applied::Changed)
@@ -350,7 +343,7 @@ impl SetupState {
                     // would leave a watcher with no cursor.
                     return Err(SetupStateError::Malformed);
                 }
-                if self.submitted_open_unresolved() {
+                if self.open_submission_pending() {
                     return Err(SetupStateError::SubmittedOpenUnresolved);
                 }
                 self.end = Some(*outcome);
@@ -451,12 +444,12 @@ impl SetupState {
     pub fn observe(&self, observed: &ObservedSetup<'_>) -> Option<SetupObservation> {
         let observation = SetupObservation {
             height: observed.height,
-            payment_live: observed.payment.is_some(),
+            edge_live: observed.payment.is_some(),
         };
         let mut next = self.clone();
         next.apply_observation(&observation).ok()?;
-        (next.unresolved_payment_open != self.unresolved_payment_open
-            || next.payment_finalized != self.payment_finalized)
+        (next.open_submission_pending != self.open_submission_pending
+            || next.open_finalized != self.open_finalized)
             .then_some(observation)
     }
 
@@ -471,13 +464,13 @@ impl SetupState {
             return Err(SetupStateError::Malformed);
         }
         self.observed_height = Some(observed.height);
-        self.payment_finalized |= observed.payment_live;
-        if self.payment_finalized
+        self.open_finalized |= observed.edge_live;
+        if self.open_finalized
             || self
                 .horizon()
                 .is_some_and(|height| observed.height >= height)
         {
-            self.unresolved_payment_open = false;
+            self.open_submission_pending = false;
         }
         self.revalidate()?;
         Ok(Applied::Changed)
@@ -492,7 +485,7 @@ impl SetupState {
     }
 
     fn require_executable(&self, step: &'static str) -> Result<(), SetupStateError> {
-        if self.payment_open().is_some() {
+        if self.open_tx().is_some() {
             Ok(())
         } else {
             Err(SetupStateError::WrongStage {

@@ -106,7 +106,7 @@ async fn source_content(objects: impl IntoIterator<Item = Vec<u8>>) -> (LocalSto
 
 /// The job's flat price.
 const PRICE: u64 = 10;
-/// The client's genesis allocation, all of which funds the payment edge.
+/// The client's genesis allocation, all of which funds the edge.
 const CLIENT_FUNDING: u64 = 201;
 /// The provider's genesis allocation, distinct from its job earnings.
 const PROVIDER_PRINCIPAL: u64 = 12;
@@ -739,7 +739,7 @@ fn signed_start(
     });
     let digest = start_digest(
         channel.network(),
-        channel.payment_edge(),
+        channel.edge(),
         channel.payment_terms_hash(),
         side,
         0,
@@ -753,7 +753,7 @@ fn signed_start(
         .authority_of(signer.party_key())
         .unwrap();
     Move {
-        edge: channel.payment_edge(),
+        edge: channel.edge(),
         terms: Terms::channel(*channel.payment_terms()),
         action: ChannelAction::Start {
             opener: side,
@@ -1897,7 +1897,7 @@ async fn provider_close_offline(
     devnet.seal().await;
     let source = WorkBlocks::new(local);
     let query = WorkChannelQuery {
-        edge: channel.payment_edge(),
+        edge: channel.edge(),
         funding: Default::default(),
     };
     let snapshot = source
@@ -1953,8 +1953,8 @@ async fn provider_close_offline(
     );
     let provider_after = holdings(devnet, PROVIDER_OWNER.key()).await;
     // Both owners have a nonzero return; B receives the second channel output.
-    let earnings = hellas_kernel::Payout::new(PROVIDER_OWNER.key().into_kernel(), PRICE)
-        .id(channel.payment_edge(), 1);
+    let earnings =
+        hellas_kernel::Payout::new(PROVIDER_OWNER.key().into_kernel(), PRICE).id(channel.edge(), 1);
     assert_eq!(
         provider_after
             .iter()

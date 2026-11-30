@@ -411,7 +411,7 @@ impl Channel<PaymentFunding> {
         }
     }
 
-    /// Returns what the funded payment edge can settle.
+    /// Returns what the funded edge can settle.
     ///
     /// Fixed when the store was opened, from the finalized read that
     /// established the channel is live. An endpoint built over a
@@ -677,7 +677,7 @@ impl Channel<PaymentFunding> {
         self.funding.close_responded.as_deref()
     }
 
-    /// Returns the finalized close of this channel's payment edge.
+    /// Returns the finalized close of this channel's edge.
     #[must_use]
     pub const fn close_settled(&self) -> Option<CloseSettlement> {
         self.funding.close_settled
@@ -968,7 +968,7 @@ impl Channel<PaymentFunding> {
     }
 
     fn check_pending(&self, pending: &Contest) -> Result<(), ChannelStateError> {
-        if pending.edge != self.channel().payment_edge()
+        if pending.edge != self.channel().edge()
             || Side::ALL.into_iter().any(|side| {
                 pending.lanes[side.index()] > self.channel().payment_terms().side[side.index()].cap
             })
@@ -1106,7 +1106,7 @@ impl Channel<PaymentFunding> {
         use hellas_kernel::{concede_digest, raise_digest, verify_party};
         let channel = self.channel();
         let n = channel.network();
-        let e = channel.payment_edge();
+        let e = channel.edge();
         let t = channel.payment_terms_hash();
         let (id, side, auth, digest) = match &answer.action {
             ChannelAction::Raise {
@@ -1204,7 +1204,7 @@ impl Channel<PaymentFunding> {
                 what: "this edge's close",
             });
         }
-        self.refuse_open_job("closing the payment edge")?;
+        self.refuse_open_job("closing the edge")?;
         self.funding.close_settled = Some(settlement);
         self.funding.contest_jobs.clear();
         self.funding.result_witnesses.clear();
@@ -1291,7 +1291,7 @@ impl Channel<PaymentFunding> {
         };
         let channel = self.channel();
         let t = channel.payment_terms_hash();
-        let e = channel.payment_edge();
+        let e = channel.edge();
         let n = channel.network();
         let parties = channel.payment_terms().parties;
         if start.edge != e
@@ -2002,7 +2002,7 @@ impl Channel<PaymentFunding> {
         Ok(Applied::Changed)
     }
 
-    /// Reserves this job's price against the payment edge's funded
+    /// Reserves this job's price against the edge's funded
     /// capacity. A payment moves an open job's reservation into the
     /// credited total; an expiry releases it.
     pub(crate) fn check_capacity(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {

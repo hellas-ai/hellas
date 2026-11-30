@@ -358,9 +358,9 @@ impl EdgeIndex {
         &self,
         request: GetWorkChannelDetailRequest,
     ) -> Result<GetWorkChannelDetailResponse> {
-        validate_request(request.schema_version, &request.payment_edge_id)?;
+        validate_request(request.schema_version, &request.edge_id)?;
         let read = self.snapshot(request.payload.as_deref())?;
-        let payment = self.detail(&read, &request.payment_edge_id)?;
+        let payment = self.detail(&read, &request.edge_id)?;
         let payment_opening = payment.opening.as_ref().expect("constructed opening");
         let terms = decode_canonical::<hellas_kernel::Terms>(&payment_opening.canonical_terms)
             .map_err(storage)?;
@@ -397,7 +397,7 @@ impl EdgeIndex {
         let network = hellas_kernel::NetworkId::new(&self.store.identity.network_id)
             .ok_or_else(|| EdgeIndexError::corrupt("invalid network identity"))?;
         let payment_id = hellas_kernel::EdgeId::from_bytes(
-            hellas_auth::hex::parse(&request.payment_edge_id).map_err(EdgeIndexError::bad)?,
+            hellas_auth::hex::parse(&request.edge_id).map_err(EdgeIndexError::bad)?,
         );
         let pending_id = crate::domain::registry_chunk_object_id(
             hellas_kernel::channel_record_slot(network, payment_id),

@@ -62,8 +62,8 @@ pub enum SetupStateError {
     #[error("setup has already ended: {0}")]
     Ended(SetupEnd),
     /// A record naming an edge the retained bundle does not produce.
-    #[error("the record names payment edge {named:?}, not the retained {retained:?}")]
-    WrongPaymentEdge {
+    #[error("the record names edge {named:?}, not the retained {retained:?}")]
+    WrongEdge {
         /// Edge the record named.
         named: EdgeId,
         /// Edge the retained bundle derives.
@@ -109,14 +109,14 @@ pub enum SetupEnd {
 /// Why setup stopped cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SetupAbort {
-    PaymentOpenExpired,
-    PaymentFundingSpent,
+    OpenExpired,
+    FundingSpent,
 }
 impl core::fmt::Display for SetupAbort {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::PaymentOpenExpired => "channel open expired",
-            Self::PaymentFundingSpent => "funding spent",
+            Self::OpenExpired => "channel open expired",
+            Self::FundingSpent => "funding spent",
         })
     }
 }
@@ -135,7 +135,7 @@ impl core::fmt::Display for SetupFault {
 pub enum SetupDecision {
     Complete,
     AwaitingCounterparty,
-    SubmitPayment,
+    SubmitOpen,
     Abort(SetupAbort),
     Fault(SetupFault),
 }
@@ -150,7 +150,7 @@ pub struct ObservedSetup<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupObservation {
     height: u64,
-    payment_live: bool,
+    edge_live: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,12 +177,12 @@ pub enum SetupRecord {
     /// A certified read showed an edge live that this journal had not
     /// seen live.
     Observed(SetupObservation),
-    /// The provider is about to submit the signed Open.
-    PaymentSubmitted,
-    /// The payment edge was first seen live, by proof, at this block.
+    /// The endpoint has journaled its intent to submit the signed Open.
+    OpenSubmissionStarted,
+    /// The edge was first seen live, by proof, at this block.
     Complete {
-        /// The payment edge the retained bundle derives.
-        payment_edge: EdgeId,
+        /// The edge the retained bundle derives.
+        edge: EdgeId,
         /// Height of the certified read that first showed the edge.
         origin_height: u64,
         /// Payload digest of that block.
@@ -197,7 +197,7 @@ pub enum SetupRecord {
 
 mod tag {
     pub(super) const BUNDLE: u8 = 0;
-    pub(super) const PAYMENT_SUBMITTED: u8 = 1;
+    pub(super) const OPEN_SUBMISSION_STARTED: u8 = 1;
     pub(super) const COMPLETE: u8 = 2;
     pub(super) const ENDED: u8 = 3;
     pub(super) const ARMED_BUNDLE: u8 = 4;
@@ -207,16 +207,16 @@ mod tag {
 const fn end_to_code(end: SetupEnd) -> u8 {
     match end {
         SetupEnd::Complete => 0,
-        SetupEnd::Aborted(SetupAbort::PaymentOpenExpired) => 1,
-        SetupEnd::Aborted(SetupAbort::PaymentFundingSpent) => 2,
+        SetupEnd::Aborted(SetupAbort::OpenExpired) => 1,
+        SetupEnd::Aborted(SetupAbort::FundingSpent) => 2,
         SetupEnd::Faulted(SetupFault::UnexplainedState) => 3,
     }
 }
 const fn end_from_code(code: u8) -> Option<SetupEnd> {
     Some(match code {
         0 => SetupEnd::Complete,
-        1 => SetupEnd::Aborted(SetupAbort::PaymentOpenExpired),
-        2 => SetupEnd::Aborted(SetupAbort::PaymentFundingSpent),
+        1 => SetupEnd::Aborted(SetupAbort::OpenExpired),
+        2 => SetupEnd::Aborted(SetupAbort::FundingSpent),
         3 => SetupEnd::Faulted(SetupFault::UnexplainedState),
         _ => return None,
     })
@@ -224,14 +224,12 @@ const fn end_from_code(code: u8) -> Option<SetupEnd> {
 
 /// Where this endpoint first saw the channel it opens.
 ///
-/// Recorded locally, by each party for itself: the certified read that
-/// first showed the payment edge live and leased. It is the channel
-/// journal's starting cursor and nothing else, so two parties may record
-/// different heights for the same channel.
+/// Each endpoint records the first certified block where it saw the edge live.
+/// Its journal starts there, so the endpoints may have different origins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOrigin {
-    /// The payment edge the handshake produced.
-    pub payment_edge: EdgeId,
+    /// The edge the handshake produced.
+    pub edge: EdgeId,
     /// Height of the read that first showed it.
     pub height: u64,
     /// Payload digest of that block.
@@ -248,9 +246,9 @@ pub struct SetupState {
     bundle: Option<ChannelSetup>,
     bundle_bytes: Vec<u8>,
     close_descriptor: Option<WorkChannelDescriptor>,
-    unresolved_payment_open: bool,
+    open_submission_pending: bool,
     observed_height: Option<u64>,
-    payment_finalized: bool,
+    open_finalized: bool,
     origin: Option<SetupOrigin>,
     end: Option<SetupEnd>,
 }

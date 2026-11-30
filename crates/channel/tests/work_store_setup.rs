@@ -53,7 +53,7 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
             if side == Side::A {
                 SetupDecision::AwaitingCounterparty
             } else {
-                SetupDecision::SubmitPayment
+                SetupDecision::SubmitOpen
             }
         );
         let spent = BTreeSet::new();
@@ -62,18 +62,18 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
                 live_funding: &spent,
                 ..read
             }),
-            SetupDecision::Abort(SetupAbort::PaymentFundingSpent)
+            SetupDecision::Abort(SetupAbort::FundingSpent)
         );
         assert_eq!(
             store.state().decide(&ObservedSetup {
                 height: fixture::HORIZON,
                 ..read
             }),
-            SetupDecision::Abort(SetupAbort::PaymentOpenExpired)
+            SetupDecision::Abort(SetupAbort::OpenExpired)
         );
         if side == Side::B {
             store
-                .commit(SetupRecord::PaymentSubmitted, &verifier)
+                .commit(SetupRecord::OpenSubmissionStarted, &verifier)
                 .await
                 .unwrap();
             assert_eq!(
@@ -91,7 +91,7 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
         let recovered = fixture::open_setup_store(root, fixture::network(), edge, side).await;
         assert_eq!(recovered.state().bundle_bytes().unwrap(), bytes.as_slice());
         assert_eq!(recovered.state().close_descriptor(), Some(&descriptor));
-        assert_eq!(recovered.state().payment_submitted(), side == Side::B);
+        assert_eq!(recovered.state().open_submission_pending(), side == Side::B);
     }
 }
 
@@ -99,8 +99,8 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
 fn settlement_independent_setup_outcomes_have_exact_canonical_codes() {
     for (code, outcome) in [
         (0, SetupEnd::Complete),
-        (1, SetupEnd::Aborted(SetupAbort::PaymentOpenExpired)),
-        (2, SetupEnd::Aborted(SetupAbort::PaymentFundingSpent)),
+        (1, SetupEnd::Aborted(SetupAbort::OpenExpired)),
+        (2, SetupEnd::Aborted(SetupAbort::FundingSpent)),
         (3, SetupEnd::Faulted(SetupFault::UnexplainedState)),
     ] {
         let record = SetupRecord::Ended { outcome };

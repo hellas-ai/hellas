@@ -116,7 +116,7 @@ fn channel() -> PaidChannel {
     .expect("terms that commit to this credit policy")
 }
 
-fn channel_on(network: NetworkId, payment_edge: EdgeId) -> PaidChannel {
+fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
     let terms = ChannelTerms {
         private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
             network,
@@ -125,7 +125,7 @@ fn channel_on(network: NetworkId, payment_edge: EdgeId) -> PaidChannel {
         ),
         ..payment_terms()
     };
-    PaidChannel::new(network, payment_edge, terms, &SALT, channel_policy())
+    PaidChannel::new(network, edge, terms, &SALT, channel_policy())
         .expect("terms that commit to this credit policy")
 }
 
@@ -578,7 +578,7 @@ fn records_do_not_cross_channels_or_networks() {
     let r = result(&input, &output_transcript(&input)).unwrap();
     for other in [
         channel_on(network(), EdgeId::from_bytes([0xe2; 32])),
-        channel_on(NetworkId::new(OTHER_NETWORK).unwrap(), here.payment_edge()),
+        channel_on(NetworkId::new(OTHER_NETWORK).unwrap(), here.edge()),
     ] {
         assert_ne!(work_id(&here, &a), work_id(&other, &a));
         assert_ne!(result_digest(&here, &r), result_digest(&other, &r));

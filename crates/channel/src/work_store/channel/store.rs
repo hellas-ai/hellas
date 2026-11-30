@@ -60,20 +60,14 @@ impl ChannelStore {
     /// Opens one channel's journal, replaying and re-checking every
     /// record it holds.
     ///
-    /// `settlement` is what the funded payment edge can settle, taken
+    /// `settlement` is what the funded edge can settle, taken
     /// from the finalized read that established the channel is live. It
-    /// is a channel constant: a payment edge's value is fixed when it is
+    /// is a channel constant: a edge's value is fixed when it is
     /// opened, and every payment this store admits is bounded by it.
     ///
-    /// `origin` is where the channel begins: the finalized block that
-    /// carried its payment Open, which the setup handshake recorded.
-    /// The cursor starts there rather than at nothing, and that is the
-    /// whole of why it is required. A store that began with no cursor
-    /// would have its watcher anchor at whatever height it first
-    /// caught up to — skipping every block between the channel opening
-    /// and that catch-up, and with them every close and every payment
-    /// those blocks carried. The origin's payment edge must be this
-    /// channel's, so the height cannot be another channel's.
+    /// `origin` identifies the first finalized block where this endpoint saw
+    /// the edge live. Its watcher starts at that cursor on recovery and processes
+    /// subsequent blocks in order.
     ///
     /// A job left in its running phase by the process that did not come
     /// back makes the state indeterminate. Opening does not resolve it,
@@ -143,9 +137,9 @@ impl ChannelStore {
         existing: bool,
     ) -> Result<Option<Self>, WorkStoreError> {
         content.claim_work().await?;
-        if origin.is_some_and(|origin| origin.payment_edge != channel.payment_edge()) {
+        if origin.is_some_and(|origin| origin.edge != channel.edge()) {
             return Err(ChannelStateError::WrongChannel {
-                field: "setup origin payment_edge",
+                field: "setup origin edge",
             }
             .into());
         }

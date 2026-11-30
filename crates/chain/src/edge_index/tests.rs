@@ -932,7 +932,7 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
             h.index
                 .get_work_channel_detail(GetWorkChannelDetailRequest {
                     schema_version: SCHEMA_VERSION,
-                    payment_edge_id: hex::encode(edge.as_bytes()),
+                    edge_id: hex::encode(edge.as_bytes()),
                     ..Default::default()
                 })
                 .unwrap()

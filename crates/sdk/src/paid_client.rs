@@ -264,7 +264,7 @@ fn check_client_party(
 /// A paid result authenticated against its channel and caller input.
 pub struct PaidWorkResult {
     pub setup_id: SetupId,
-    pub payment_edge: EdgeId,
+    pub edge: EdgeId,
     pub channel_id: hellas_auth::Digest,
     pub transcript: Vec<u8>,
     pub output: hellas_rpc::protocol::invocation::output::InvocationOutput,
@@ -1613,7 +1613,7 @@ impl PaidDelivery {
             .ok_or(PaidClientError::MissingState("accepted job price"))?;
         Ok(PaidWorkResult {
             setup_id,
-            payment_edge: ready.channel().payment_edge(),
+            edge: ready.channel().edge(),
             channel_id: ready.channel().id(),
             work_id,
             acceptance_signature,
@@ -1729,10 +1729,10 @@ async fn drive_setup(
         let query = setup
             .query()
             .await?
-            .ok_or(PaidClientError::MissingState("setup names no payment edge"))?;
+            .ok_or(PaidClientError::MissingState("setup names no edge"))?;
         let snapshot = chain
             .work_channel_snapshot(WorkChannelQuery {
-                edge: query.payment_edge,
+                edge: query.edge,
                 funding: query.funding.clone(),
             })
             .await?
@@ -1747,7 +1747,7 @@ async fn drive_setup(
         let SetupAdvance { progress, mounted } = setup.advance_setup(&read, chain).await?;
         if let Some(store) = mounted {
             let channel = store.state().channel();
-            let descriptor = policy.admit(channel.payment_edge(), *channel.payment_terms())?;
+            let descriptor = policy.admit(channel.edge(), *channel.payment_terms())?;
             return Ok((store, descriptor));
         }
         match progress {

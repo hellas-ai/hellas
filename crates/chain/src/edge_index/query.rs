@@ -299,7 +299,7 @@ pub fn parse_request(path: &str, raw_query: Option<&str>) -> Result<Request, Str
             validate_funding(&funding.coins)?;
         }
         Request::Channel(GetWorkChannelDetailRequest {
-            payment_edge_id: id.into(),
+            edge_id: id.into(),
             payload,
             funding,
             schema_version,

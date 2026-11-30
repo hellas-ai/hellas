@@ -113,7 +113,7 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
     use hellas_kernel::{Secp256k1Verifier, SignedWorkResult};
     let mut held = fixture::checked_job().await;
     let height = fixture::CURSOR + 1;
-    let record = fixture::contest_at(fixture::payment_edge(), height);
+    let record = fixture::contest_at(fixture::edge(), height);
     let edge = fixture::payment_object();
     let read = fixture::observed_at(height, &edge, Some(&record));
     let (id, mut result) = {
@@ -189,7 +189,7 @@ async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_
     let mut job = fixture::checked_job().await;
     job.client.pay(job.id).await.unwrap();
     let start = fixture::CURSOR + 1;
-    let record = fixture::contest_at(fixture::payment_edge(), start);
+    let record = fixture::contest_at(fixture::edge(), start);
     let edge = fixture::payment_object();
     let height = start + fixture::TEST_TIMING.response;
     fixture::observe_service(&job.service, start, Some(&record)).await;

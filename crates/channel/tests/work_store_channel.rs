@@ -59,18 +59,18 @@ fn terms_for(policy: PaidChannelPolicy) -> ChannelTerms {
     terms
 }
 
-fn channel_on(payment_edge: EdgeId) -> PaidChannel {
-    channel_with(payment_edge, channel_policy())
+fn channel_on(edge: EdgeId) -> PaidChannel {
+    channel_with(edge, channel_policy())
 }
 
 /// A channel whose credit policy is the one it commits to, so a test
 /// can move one limit without moving the other.
-fn channel_with(payment_edge: EdgeId, policy: PaidChannelPolicy) -> PaidChannel {
+fn channel_with(edge: EdgeId, policy: PaidChannelPolicy) -> PaidChannel {
     let mut terms = terms_for(policy);
     terms.timing.admission = 160;
     terms.timing.dispatch = 38;
     terms.timing.evidence = 201;
-    match PaidChannel::new(network(), payment_edge, terms, &SALT, policy) {
+    match PaidChannel::new(network(), edge, terms, &SALT, policy) {
         Ok(channel) => channel,
         Err(error) => panic!("the fixture channel opens: {error}"),
     }
@@ -114,7 +114,7 @@ async fn open_on(
 /// contiguous next block and nothing has to be skipped to reach it.
 fn origin_of(channel: &PaidChannel) -> SetupOrigin {
     SetupOrigin {
-        payment_edge: channel.payment_edge(),
+        edge: channel.edge(),
         height: RECEIPT_HEIGHT - 1,
         payload: payload_at(RECEIPT_HEIGHT - 1),
     }
@@ -429,8 +429,7 @@ async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotat
     terms.private_policy_commitment = private_policy_commitment(network(), &SALT, &policy);
     terms.side[1].cap = 2 * PRICE;
     terms.side[0].job_price_max = 2 * PRICE;
-    let channel =
-        PaidChannel::new(network(), channel().payment_edge(), terms, &SALT, policy).unwrap();
+    let channel = PaidChannel::new(network(), channel().edge(), terms, &SALT, policy).unwrap();
     let root = temp();
     let mut store = open_on(root.path(), channel.clone(), Side::B).await;
     let work_b = job_for(&channel, Side::B, 1, PRICE, 0);
@@ -1075,7 +1074,7 @@ async fn a_store_opens_anchored_at_the_channels_origin() {
         channel(),
         hellas_kernel::Side::A,
         SetupOrigin {
-            payment_edge: EdgeId::from_bytes([0x5e; 32]),
+            edge: EdgeId::from_bytes([0x5e; 32]),
             height: RECEIPT_HEIGHT - 1,
             payload: payload_at(RECEIPT_HEIGHT - 1),
         },
@@ -1088,7 +1087,7 @@ async fn a_store_opens_anchored_at_the_channels_origin() {
         matches!(
             error,
             WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "setup origin payment_edge"
+                field: "setup origin edge"
             })
         ),
         "unexpected error: {error}"
@@ -1707,14 +1706,8 @@ async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
     let mut terms = *channel().payment_terms();
     terms.side[0].cap = capacity;
     terms.side[1].job_price_max = PRICE;
-    let channel = PaidChannel::new(
-        network(),
-        channel().payment_edge(),
-        terms,
-        &SALT,
-        channel_policy(),
-    )
-    .unwrap();
+    let channel =
+        PaidChannel::new(network(), channel().edge(), terms, &SALT, channel_policy()).unwrap();
     let mut store = open_on(dir.path(), channel.clone(), Side::B).await;
     let first = job_at(&channel, 1, 0);
     commit_all(&mut store, &[first.proposed()]).await;
@@ -2209,7 +2202,7 @@ async fn the_cursor_only_moves_forward_to_a_certified_read() {
 
 /// A pending-close record for the fixture channel, opened by the client.
 fn pending_record(channel: &PaidChannel) -> hellas_kernel::ChannelRecord {
-    fixture::contest_at(channel.payment_edge(), RECEIPT_HEIGHT)
+    fixture::contest_at(channel.edge(), RECEIPT_HEIGHT)
 }
 
 /// Two processes over one channel: the second fails before it can act.
@@ -2985,7 +2978,7 @@ async fn one_contest_admits_one_answer() {
 }
 
 fn answer(channel: &PaidChannel, record: &hellas_kernel::ChannelRecord) -> hellas_kernel::Move {
-    let edge = channel.payment_edge();
+    let edge = channel.edge();
     let terms = hellas_kernel::Terms::channel(*channel.payment_terms());
     let digest =
         hellas_kernel::concede_digest(network(), edge, terms.hash(), record.start_id, Side::B);
@@ -3041,7 +3034,7 @@ async fn closed_store(root: &std::path::Path) -> ChannelStore {
     let record = hellas_kernel::ChannelRecord {
         claim: PRICE,
         lanes: [PRICE, 0],
-        ..fixture::contest_at(channel.payment_edge(), height)
+        ..fixture::contest_at(channel.edge(), height)
     };
     commit_all(
         &mut store,

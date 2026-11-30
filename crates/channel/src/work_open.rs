@@ -12,7 +12,7 @@ use crate::work_store::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupQuery {
-    pub payment_edge: EdgeId,
+    pub edge: EdgeId,
     pub funding: BTreeSet<CoinId>,
 }
 
@@ -146,7 +146,7 @@ pub enum SetupDriveError {
     CloseNotArmed,
 }
 
-/// Returns what to read for this setup, once it names a payment edge.
+/// Returns what to read for this setup, once it names a edge.
 ///
 /// The coins come from [`SetupState::funding_coins`], which derives them
 /// from the retained transactions. A caller cannot ask about a coin set
@@ -155,7 +155,7 @@ pub enum SetupDriveError {
 #[must_use]
 pub fn setup_query(state: &SetupState) -> Option<SetupQuery> {
     Some(SetupQuery {
-        payment_edge: state.payment_edge()?,
+        edge: state.edge()?,
         funding: state.funding_coins(),
     })
 }
@@ -209,7 +209,7 @@ where
     // Compare, decide and commit under one borrow. Reacquiring after
     // deciding could commit against a revision this read never observed:
     // a revision the handshake commits while the read was in flight makes
-    // the payment Open executable, and its funding coins would read as
+    // the signed Open executable, and its funding coins would read as
     // absent — as spent — in an answer that never asked about them.
     let mut store = channel.store().await?;
     match store.state().end() {
@@ -222,8 +222,7 @@ where
         Some(SetupEnd::Complete) | None => {}
     }
     let Some(query) = setup_query(store.state()) else {
-        // No payment leg has been proposed, so this setup names no
-        // payment edge and there is no channel on chain to read for.
+        // The handshake has not named an edge to look up yet.
         return Ok(SetupAdvance::bare(SetupProgress::AwaitingCounterparty));
     };
     // A read older than one already recorded is a state already passed:
@@ -238,7 +237,7 @@ where
     }
     if let Some(origin) = store.state().origin() {
         // A restart reaches a completed setup here. The origin is on the
-        // disk; what the payment edge is worth is read now, because it is
+        // disk; what the edge is worth is read now, because it is
         // the one number every close this mount builds has to distribute.
         let channel = mount(&store, verifier, origin, read).await?;
         return Ok(SetupAdvance {
@@ -254,24 +253,19 @@ where
     }
     let decision = store.state().decide(&observed);
     match decision {
-        SetupDecision::SubmitPayment => {
+        SetupDecision::SubmitOpen => {
             let state = store
-                .commit(SetupRecord::PaymentSubmitted, verifier)
+                .commit(SetupRecord::OpenSubmissionStarted, verifier)
                 .await?;
-            let tx = state
-                .payment_open()
-                .ok_or(SetupDriveError::NothingRetained)?;
+            let tx = state.open_tx().ok_or(SetupDriveError::NothingRetained)?;
             drop(store);
             let outcome = sink.submit(tx).await?;
             Ok(SetupAdvance::bare(SetupProgress::Submitted { outcome }))
         }
         SetupDecision::Complete => {
-            let payment_edge = store
-                .state()
-                .payment_edge()
-                .ok_or(SetupDriveError::CloseNotArmed)?;
+            let edge = store.state().edge().ok_or(SetupDriveError::CloseNotArmed)?;
             let origin = SetupOrigin {
-                payment_edge,
+                edge,
                 height: read.height,
                 payload: read.payload,
             };
@@ -280,7 +274,7 @@ where
             store
                 .commit(
                     SetupRecord::Complete {
-                        payment_edge,
+                        edge,
                         origin_height: origin.height,
                         origin_payload: origin.payload,
                     },

@@ -3160,7 +3160,7 @@ impl PaidEndpoint {
     ///
     /// The client's half of the same step, and it is not optional
     /// symmetry. A provider that stops answering leaves the client's
-    /// funded payment edge locked up, and the only thing that unlocks
+    /// funded edge locked up, and the only thing that unlocks
     /// it is a close this client opens itself. The certificate it
     /// carries is the client's own last payment, because opening below
     /// what one has already signed for is what its understatement penalty

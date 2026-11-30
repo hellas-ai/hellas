@@ -512,7 +512,7 @@ impl RetainedSetups {
                     continue;
                 }
             }
-            if let Some(payment) = store.state().payment_edge()
+            if let Some(payment) = store.state().edge()
                 && store.state().end() == Some(hellas_channel::work_store::SetupEnd::Complete)
             {
                 let snapshot = chain

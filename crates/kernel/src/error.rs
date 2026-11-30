@@ -257,7 +257,7 @@ pub enum RecordFault {
     Shape,
     /// The chunk's bytes are not a canonical pending record.
     Body,
-    /// The record names a different payment edge than the slot it was
+    /// The record names a different edge than the slot it was
     /// read from.
     Edge,
 }

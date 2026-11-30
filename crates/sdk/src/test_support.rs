@@ -207,7 +207,7 @@ impl PaidFixture {
                 Side::B
             },
             SetupOrigin {
-                payment_edge: self.ready.channel().payment_edge(),
+                edge: self.ready.channel().edge(),
                 height: 1,
                 payload: hellas_channel::test_support::channel::payload_at(1),
             },

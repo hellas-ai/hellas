@@ -313,7 +313,7 @@ pub enum TerminalOutcome {
     },
     /// The job can no longer be paid for, at this finalized height:
     /// either a deadline passed with it unfinished or unpaid, or a close
-    /// on the payment edge cut it off before one did — a contest or a
+    /// on the edge cut it off before one did — a contest or a
     /// settlement admits no payment after it, however much room the
     /// deadline still had.
     Expired {
@@ -415,7 +415,7 @@ pub enum ChannelRecord {
         /// That block's timestamp, in milliseconds. The clock every close
         /// deadline is measured on, and the age admission is judged by.
 
-        /// The payment edge's pending-close slot at that block.
+        /// The edge's pending-close slot at that block.
         pending: Option<Contest>,
     },
     /// The client's signed authorization, and the inputs it commits to.
@@ -710,7 +710,7 @@ pub struct PaymentState {
     violation: [Option<Box<WorkViolation>>; 2],
 }
 
-/// Where this channel's payment edge was first seen consumed.
+/// Where this channel's edge was first seen consumed.
 ///
 /// The durable answer to "was this channel settled". What it paid is
 /// the two payout coins the kernel issues at fixed ids, read by whoever

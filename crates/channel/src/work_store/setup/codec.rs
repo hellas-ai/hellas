@@ -58,16 +58,16 @@ impl SetupRecord {
             Self::Observed(observed) => {
                 out.push(tag::OBSERVED);
                 put_u64(&mut out, observed.height);
-                out.push(u8::from(observed.payment_live));
+                out.push(u8::from(observed.edge_live));
             }
-            Self::PaymentSubmitted => out.push(tag::PAYMENT_SUBMITTED),
+            Self::OpenSubmissionStarted => out.push(tag::OPEN_SUBMISSION_STARTED),
             Self::Complete {
-                payment_edge,
+                edge,
                 origin_height,
                 origin_payload,
             } => {
                 out.push(tag::COMPLETE);
-                out.extend_from_slice(&payment_edge.to_bytes());
+                out.extend_from_slice(&edge.to_bytes());
                 put_u64(&mut out, *origin_height);
                 out.extend_from_slice(origin_payload);
             }
@@ -114,13 +114,11 @@ impl SetupRecord {
             }
             tag::OBSERVED => Self::Observed(SetupObservation {
                 height: cursor.u64().ok_or(SetupStateError::Malformed)?,
-                payment_live: take_bool(&mut cursor, SetupStateError::Malformed)?,
+                edge_live: take_bool(&mut cursor, SetupStateError::Malformed)?,
             }),
-            tag::PAYMENT_SUBMITTED => Self::PaymentSubmitted,
+            tag::OPEN_SUBMISSION_STARTED => Self::OpenSubmissionStarted,
             tag::COMPLETE => Self::Complete {
-                payment_edge: EdgeId::from_bytes(
-                    cursor.array::<32>().ok_or(SetupStateError::Malformed)?,
-                ),
+                edge: EdgeId::from_bytes(cursor.array::<32>().ok_or(SetupStateError::Malformed)?),
                 origin_height: cursor.u64().ok_or(SetupStateError::Malformed)?,
                 origin_payload: cursor.array::<32>().ok_or(SetupStateError::Malformed)?,
             },
@@ -139,13 +137,13 @@ impl SetupRecord {
 }
 
 fn put_origin(out: &mut Vec<u8>, origin: &SetupOrigin) {
-    out.extend_from_slice(&origin.payment_edge.to_bytes());
+    out.extend_from_slice(&origin.edge.to_bytes());
     put_u64(out, origin.height);
     out.extend_from_slice(&origin.payload);
 }
 fn take_origin(cursor: &mut Cursor<'_>) -> Result<SetupOrigin, SetupStateError> {
     Ok(SetupOrigin {
-        payment_edge: EdgeId::from_bytes(cursor.array::<32>().ok_or(SetupStateError::Malformed)?),
+        edge: EdgeId::from_bytes(cursor.array::<32>().ok_or(SetupStateError::Malformed)?),
         height: cursor.u64().ok_or(SetupStateError::Malformed)?,
         payload: cursor.array::<32>().ok_or(SetupStateError::Malformed)?,
     })
@@ -177,7 +175,7 @@ pub(super) fn describes_bundle(
     close_descriptor: &WorkChannelDescriptor,
 ) -> Result<(), SetupStateError> {
     if close_descriptor.channel().network() != bundle.network()
-        || close_descriptor.channel().payment_edge() != bundle.edge()
+        || close_descriptor.channel().edge() != bundle.edge()
         || close_descriptor.channel().payment_terms() != bundle.terms()
     {
         return Err(SetupStateError::DescriptorMismatch);
@@ -197,9 +195,9 @@ impl SetupState {
             bundle,
             bundle_bytes,
             close_descriptor,
-            unresolved_payment_open,
+            open_submission_pending,
             observed_height,
-            payment_finalized,
+            open_finalized,
             origin,
             end,
         } = self;
@@ -218,11 +216,11 @@ impl SetupState {
         put_option(&mut out, close_bytes.as_ref(), |out, bytes| {
             put_bytes(out, bytes);
         });
-        out.push(u8::from(*unresolved_payment_open));
+        out.push(u8::from(*open_submission_pending));
         put_option(&mut out, observed_height.as_ref(), |out, height| {
             put_u64(out, *height);
         });
-        out.push(u8::from(*payment_finalized));
+        out.push(u8::from(*open_finalized));
         put_option(&mut out, origin.as_ref(), put_origin);
         put_option(&mut out, end.as_ref(), |out, end| {
             out.push(end_to_code(*end));
@@ -275,7 +273,7 @@ impl SetupState {
                 SetupStateError::Malformed,
             )?)?)
         })?;
-        let unresolved_payment_open = take_bool(&mut cursor, SetupStateError::Malformed)?;
+        let open_submission_pending = take_bool(&mut cursor, SetupStateError::Malformed)?;
         let observed_height = take_option(&mut cursor, SetupStateError::Malformed, |cursor| {
             cursor.u64().ok_or(SetupStateError::Malformed)
         })?;
@@ -286,9 +284,9 @@ impl SetupState {
             bundle,
             bundle_bytes: bundle_bytes.unwrap_or_default(),
             close_descriptor,
-            unresolved_payment_open,
+            open_submission_pending,
             observed_height,
-            payment_finalized: take_bool(&mut cursor, SetupStateError::Malformed)?,
+            open_finalized: take_bool(&mut cursor, SetupStateError::Malformed)?,
             origin: take_option(&mut cursor, SetupStateError::Malformed, take_origin)?,
             end: take_option(&mut cursor, SetupStateError::Malformed, |cursor| {
                 end_from_code(cursor.byte().ok_or(SetupStateError::Malformed)?)

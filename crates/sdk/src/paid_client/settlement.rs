@@ -14,7 +14,7 @@ pub(super) async fn channel_read(
 ) -> Result<hellas_chain::WorkChannelSnapshot> {
     Ok(chain
         .work_channel_snapshot(WorkChannelQuery {
-            edge: channel.payment_edge(),
+            edge: channel.edge(),
             funding: Default::default(),
         })
         .await?
@@ -132,7 +132,7 @@ pub struct FinalizedChannelSettlement {
     pub network: NetworkId,
     pub channel: Digest,
     pub setup_id: SetupId,
-    pub payment_edge: EdgeId,
+    pub edge: EdgeId,
     pub height: u64,
     pub payload: [u8; 32],
     pub funding_value: u64,
@@ -519,7 +519,7 @@ async fn receipt(
         network: channel.network(),
         channel: channel.id(),
         setup_id,
-        payment_edge: channel.payment_edge(),
+        edge: channel.edge(),
         height,
         payload,
         funding_value,
@@ -554,7 +554,7 @@ async fn close_payouts(
         for transaction in view.txs() {
             if let Transaction::Kernel(hellas_kernel::Tx::Close { input, outputs, .. }) =
                 transaction
-                && *input == channel.payment_edge()
+                && *input == channel.edge()
             {
                 let paid_to = |owner| {
                     outputs

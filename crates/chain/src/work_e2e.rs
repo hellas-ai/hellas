@@ -65,7 +65,7 @@ async fn open_channel(
     let blocks = WorkBlocks::new(devnet.light_client(0));
     let query = setup_query(b.state()).unwrap();
     let keys = WorkChannelQuery {
-        edge: query.payment_edge,
+        edge: query.edge,
         funding: query.funding.clone(),
     };
     let before = blocks

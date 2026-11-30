@@ -42,7 +42,7 @@ fn apply(store: BlockWorkingSet, height: u64, tx: &Tx) -> BlockWorkingSet {
 }
 
 fn record(store: &BlockWorkingSet) -> ChannelRecord {
-    let edge = f::payment_edge();
+    let edge = f::edge();
     parse_channel_record(
         store.registry_chunk(channel_record_slot(f::network(), edge)),
         edge,
@@ -85,7 +85,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             };
             let digest = hellas_kernel::start_digest(
                 f::network(),
-                f::payment_edge(),
+                f::edge(),
                 terms.hash(),
                 Side::A,
                 0,
@@ -93,7 +93,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
                 validity,
             );
             hellas_kernel::Move {
-                edge: f::payment_edge(),
+                edge: f::edge(),
                 terms,
                 action: ChannelAction::Start {
                     opener: Side::A,
@@ -118,7 +118,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             assert_eq!(job.service.prepare_close().await.unwrap(), held);
         }
         let edge = f::payment_object();
-        let id = f::payment_edge();
+        let id = f::edge();
         let mut store = BlockWorkingSet::new();
         store.insert_edge_slot(id, Some(edge));
         store.insert_registry_chunk_slot(channel_record_slot(f::network(), id), None);

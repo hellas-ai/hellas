@@ -77,7 +77,7 @@ pub enum WorkSetupError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkChannelConfig {
     pub network: NetworkId,
-    pub payment_edge: EdgeId,
+    pub edge: EdgeId,
     pub payment_terms: ChannelTerms,
     pub policy_salt: [u8; 32],
     pub channel_policy: PaidChannelPolicy,
@@ -148,7 +148,7 @@ impl ProviderChannelPolicy {
 
     pub fn admit(
         &self,
-        payment_edge: EdgeId,
+        edge: EdgeId,
         payment_terms: ChannelTerms,
     ) -> Result<WorkChannelDescriptor, WorkSetupError> {
         if payment_terms.timing != self.timing {
@@ -159,7 +159,7 @@ impl ProviderChannelPolicy {
         }
         WorkChannelDescriptor::open(WorkChannelConfig {
             network: self.network,
-            payment_edge,
+            edge,
             payment_terms,
             policy_salt: self.policy_salt,
             channel_policy: self.channel_policy,
@@ -184,7 +184,7 @@ impl WorkChannelDescriptor {
     pub fn open(config: WorkChannelConfig) -> Result<Self, WorkSetupError> {
         let channel = PaidChannel::new(
             config.network,
-            config.payment_edge,
+            config.edge,
             config.payment_terms,
             &config.policy_salt,
             config.channel_policy,
@@ -247,7 +247,7 @@ impl WorkChannelDescriptor {
     pub fn encode(&self) -> Result<Vec<u8>, WorkSetupError> {
         let mut out = vec![CLOSE_DESCRIPTOR_VERSION];
         push_kernel(&mut out, &self.channel.network());
-        push_kernel(&mut out, &self.channel.payment_edge());
+        push_kernel(&mut out, &self.channel.edge());
         push_kernel(&mut out, &Terms::channel(*self.channel.payment_terms()));
         out.extend_from_slice(&self.policy_salt);
         out.extend_from_slice(&self.channel.channel_policy().encode());
@@ -277,7 +277,7 @@ impl WorkChannelDescriptor {
         let network = cursor
             .network()
             .ok_or(WorkSetupError::DescriptorMalformed)?;
-        let payment_edge: EdgeId = cursor.field().ok_or(WorkSetupError::DescriptorMalformed)?;
+        let edge: EdgeId = cursor.field().ok_or(WorkSetupError::DescriptorMalformed)?;
         let payment_terms = match cursor
             .field::<Terms>()
             .ok_or(WorkSetupError::DescriptorMalformed)?
@@ -311,7 +311,7 @@ impl WorkChannelDescriptor {
         }
         Self::open(WorkChannelConfig {
             network,
-            payment_edge,
+            edge,
             payment_terms,
             policy_salt,
             channel_policy,

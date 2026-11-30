@@ -100,7 +100,7 @@ message EdgeIndexFundingQuery {
 }
 
 message EdgeIndexGetWorkChannelDetailRequest {
- string payment_edge_id = 1;
+ string edge_id = 1;
  optional string payload = 2;
  optional EdgeIndexFundingQuery funding = 3;
  uint32 schema_version = 4;

@@ -279,7 +279,7 @@ mod tests {
             let verifier = Secp256k1Verifier::new();
             let query = setup_query(worker.state()).unwrap();
             let keys = WorkChannelQuery {
-                edge: query.payment_edge,
+                edge: query.edge,
                 funding: query.funding.clone(),
             };
             assert!(matches!(
@@ -302,7 +302,7 @@ mod tests {
                 advance_setup(&before, &RefusingSink, &mut worker, &verifier).await,
                 Err(SetupDriveError::Source(_))
             ));
-            assert!(worker.state().payment_submitted());
+            assert!(worker.state().open_submission_pending());
             worker.close().await;
             drop(worker);
             let mut worker = test_channel::reopen(b.path(), Side::B, &setup).await;
@@ -326,7 +326,7 @@ mod tests {
                 .unwrap();
             assert!(read.live_funding.is_empty());
             let expected = hellas_channel::work_store::SetupOrigin {
-                payment_edge: setup.edge(),
+                edge: setup.edge(),
                 height: 2,
                 payload: opened.digest().into(),
             };

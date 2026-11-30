@@ -162,7 +162,7 @@ pub enum PaidWorkError {
         field: &'static str,
     },
     /// The payment would settle more than the edge can pay.
-    #[error("cumulative {cumulative} exceeds the payment edge capacity {capacity}")]
+    #[error("cumulative {cumulative} exceeds the edge capacity {capacity}")]
     OverCapacity {
         /// Cumulative the payment would reach.
         cumulative: u64,
@@ -543,7 +543,7 @@ const _: () = assert!(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaidChannel {
     network: NetworkId,
-    payment_edge: EdgeId,
+    edge: EdgeId,
     payment_terms: ChannelTerms,
     payment_terms_hash: TermsHash,
     channel_policy: PaidChannelPolicy,
@@ -554,7 +554,7 @@ impl PaidChannel {
     /// Checks the private policy against the commitment in the funded terms.
     pub fn new(
         network: NetworkId,
-        payment_edge: EdgeId,
+        edge: EdgeId,
         payment_terms: ChannelTerms,
         salt: &[u8; 32],
         channel_policy: PaidChannelPolicy,
@@ -567,10 +567,10 @@ impl PaidChannel {
             });
         }
         let payment_terms_hash = payment_terms.hash();
-        let id = hellas_kernel::channel_id(network, payment_edge, payment_terms_hash);
+        let id = hellas_kernel::channel_id(network, edge, payment_terms_hash);
         Ok(Self {
             network,
-            payment_edge,
+            edge,
             payment_terms,
             payment_terms_hash,
             channel_policy,
@@ -589,9 +589,9 @@ impl PaidChannel {
         self.network
     }
 
-    /// Returns the payment edge.
-    pub const fn payment_edge(&self) -> EdgeId {
-        self.payment_edge
+    /// Returns the edge.
+    pub const fn edge(&self) -> EdgeId {
+        self.edge
     }
 
     /// Returns the payment terms commitment.
@@ -849,7 +849,7 @@ pub fn next_payment(
         });
     }
     let certificate = LaneCert {
-        edge: channel.payment_edge,
+        edge: channel.edge,
         terms_hash: channel.payment_terms_hash,
         payer,
         cumulative,

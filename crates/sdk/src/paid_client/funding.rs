@@ -7,7 +7,7 @@ pub struct RecoveredFundingChannel {
     pub network: hellas_kernel::NetworkId,
     pub channel: hellas_auth::Digest,
     pub setup_id: SetupId,
-    pub payment_edge: EdgeId,
+    pub edge: EdgeId,
     pub funding_value: u64,
 }
 
@@ -149,7 +149,7 @@ async fn recover_funding_channels_inner(
             network,
             channel: channel.id(),
             setup_id: setup.setup_id,
-            payment_edge: channel.payment_edge(),
+            edge: channel.edge(),
             funding_value: intent.amount,
         });
     }

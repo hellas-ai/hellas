@@ -30,7 +30,7 @@ pub const fn grant_network() -> NetworkId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelId(pub Digest);
 
-/// A grant job signs resource and price revisions, with no payment edges.
+/// A grant job signs resource and price revisions without an on-chain edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantJobAuthorizationV1 {
     /// Stable channel and generation selected by the caller.

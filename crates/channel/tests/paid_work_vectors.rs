@@ -111,17 +111,17 @@ fn channel() -> PaidChannel {
     .expect("terms that commit to this credit policy")
 }
 
-/// A channel on another network, or another payment edge.
+/// A channel on another network, or another edge.
 ///
 /// The credit commitment binds the network, so terms minted for one
 /// network do not open on another: a foreign channel is built from
 /// foreign terms, which is what a foreign channel is.
-fn channel_on(network: NetworkId, payment_edge: EdgeId) -> PaidChannel {
+fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
     let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network, &SALT, &channel_policy()),
         ..payment_terms()
     };
-    PaidChannel::new(network, payment_edge, terms, &SALT, channel_policy())
+    PaidChannel::new(network, edge, terms, &SALT, channel_policy())
         .expect("terms that commit to this credit policy")
 }
 
@@ -301,7 +301,7 @@ fn golden_digests_bind_the_encoded_network() {
     let mut preimage = b"hellas.work.channel.v4".to_vec();
     preimage.push(OTHER_NETWORK.len() as u8);
     preimage.extend_from_slice(OTHER_NETWORK.as_bytes());
-    preimage.extend_from_slice(other.payment_edge().as_bytes());
+    preimage.extend_from_slice(other.edge().as_bytes());
     preimage.extend_from_slice(other.payment_terms_hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), other.id());
 }
@@ -314,7 +314,7 @@ fn records_do_not_cross_channels() {
     let sibling = channel_on(network(), EdgeId::from_bytes([0xe2; 32]));
     let elsewhere = channel_on(
         NetworkId::new(OTHER_NETWORK).expect("legal network id"),
-        here.payment_edge(),
+        here.edge(),
     );
     let authorization = authorization();
     let result = job_result(work_id(&here, &authorization));
@@ -756,7 +756,7 @@ fn the_payment_transition_is_checked_arithmetic() {
     let (certificate, binding) =
         next_payment(&channel, &authorization, &result, 0).expect("a legal first payment");
     assert_eq!(certificate.cumulative, 250);
-    assert_eq!(certificate.edge, channel.payment_edge());
+    assert_eq!(certificate.edge, channel.edge());
     assert_eq!(certificate.terms_hash, channel.payment_terms_hash());
     assert_eq!(binding.work_id, work_id(&channel, &authorization));
     assert_eq!(binding.result_digest, result_digest(&channel, &result));
@@ -942,7 +942,7 @@ fn a_payment_does_not_cross_channels() {
     // the one this position expects, so the check in front of the
     // certificate passes and the edge check is what refuses it.
     let foreign = LaneCert {
-        edge: sibling.payment_edge(),
+        edge: sibling.edge(),
         ..certificate
     };
     assert_eq!(
@@ -1082,7 +1082,7 @@ fn digest_preimages_are_reproducible_by_hand() {
     let mut preimage = b"hellas.work.channel.v4".to_vec();
     preimage.push(NETWORK.len() as u8);
     preimage.extend_from_slice(NETWORK.as_bytes());
-    preimage.extend_from_slice(channel.payment_edge().as_bytes());
+    preimage.extend_from_slice(channel.edge().as_bytes());
     preimage.extend_from_slice(channel.payment_terms_hash().as_bytes());
     assert_eq!(Digest::hash(&preimage), channel.id());
     assert_eq!(

@@ -62,7 +62,7 @@ pub const MAX_CHECKPOINT_BYTES: usize = MAX_RECORD_BYTES;
 /// the setup reader fails to open rather than replaying as the wrong kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalKind {
-    /// The two-Open handshake and its recovery state.
+    /// The signed channel Open and its setup recovery state.
     Setup = 1,
     /// Metadata-only channel accounting, with content retained separately per
     /// job, and the compute and delivery lost to unpaid jobs.
@@ -76,15 +76,13 @@ pub enum JournalKind {
 /// side; a grant journal is always the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// The party that funds the payment edge and signs certificates.
+    /// The party that pays for this job.
     Client = 1,
     /// The party that executes a job.
     Provider = 2,
 }
 
-/// What a journal is about: its kind, its role, and the 32-byte key of the
-/// thing it records. A journal stored under one identity does not open as
-/// another.
+/// A journal is identified by its kind, endpoint side and 32-byte key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JournalId {
     /// Which journal this is.

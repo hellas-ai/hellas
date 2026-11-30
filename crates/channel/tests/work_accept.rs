@@ -355,7 +355,7 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
     terms.side[0].job_price_max = 2 * PRICE;
     let descriptor = WorkChannelDescriptor::open(WorkChannelConfig {
         network: network(),
-        payment_edge: fixture::payment_edge(),
+        edge: fixture::edge(),
         payment_terms: terms,
         policy_salt: SALT,
         channel_policy: policy,
@@ -2344,10 +2344,10 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
         &SALT,
         channel_policy(),
     ) else {
-        panic!("a second payment edge is a second channel");
+        panic!("a second edge is a second channel");
     };
     let other_origin = SetupOrigin {
-        payment_edge: elsewhere.payment_edge(),
+        edge: elsewhere.edge(),
         ..origin()
     };
     let location = StoreLocation::for_test(fourth.path());

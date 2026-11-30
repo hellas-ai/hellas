@@ -2324,7 +2324,7 @@ async fn finish(case: Box<Case>) {
     .unwrap();
     assert_eq!(
         store.state().end(),
-        Some(SetupEnd::Aborted(SetupAbort::PaymentOpenExpired))
+        Some(SetupEnd::Aborted(SetupAbort::OpenExpired))
     );
     drop(store);
     provider = Provider::start(
@@ -2394,7 +2394,7 @@ async fn finish(case: Box<Case>) {
     );
     fresh.shutdown().await;
     drop(fresh);
-    // The client settles its payment edge while the provider is down.
+    // The client settles its edge while the provider is down.
     let port = provider.port();
     provider.shutdown().await;
     assert_eq!(

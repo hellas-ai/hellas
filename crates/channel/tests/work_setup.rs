@@ -36,7 +36,7 @@ fn readiness_tracks_the_committed_edge_and_contest_at_a_single_height() {
         Err(WorkSetupError::HorizonPassed { .. })
     ));
     let record = ChannelRecord {
-        edge: fixture::payment_edge(),
+        edge: fixture::edge(),
         start_id: StartId::from_bytes([8; 32]),
         start_height: at,
         kind: StartKind::By(Side::A),
@@ -58,8 +58,8 @@ fn private_policy_and_public_timing_must_match_the_offered_terms() {
     let terms = fixture::payment_terms();
     let mut changed = terms;
     changed.timing.response += 1;
-    assert!(policy.admit(fixture::payment_edge(), changed).is_err());
+    assert!(policy.admit(fixture::edge(), changed).is_err());
     let mut changed = terms;
     changed.private_policy_commitment[0] ^= 1;
-    assert!(policy.admit(fixture::payment_edge(), changed).is_err());
+    assert!(policy.admit(fixture::edge(), changed).is_err());
 }

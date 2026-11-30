@@ -801,7 +801,7 @@ impl DrivenChannel {
             .descriptor
             .as_ref()
             .ok_or(PaidProviderError::NoDescriptor)?;
-        if snapshot.query().edge != descriptor.channel().payment_edge() {
+        if snapshot.query().edge != descriptor.channel().edge() {
             return Err(PaidProviderError::WrongSnapshot);
         }
         let ready = match descriptor.check_ready(&snapshot.observed_channel()) {
@@ -900,7 +900,7 @@ impl Asked {
     fn query(&self) -> WorkChannelQuery {
         match self {
             Self::Setup(query) => WorkChannelQuery {
-                edge: query.payment_edge,
+                edge: query.edge,
                 funding: query.funding.clone(),
             },
             Self::Channel(query) => query.clone(),
@@ -920,7 +920,7 @@ impl SetupClock {
                 .service
                 .with_state(|state| {
                     Asked::Channel(WorkChannelQuery {
-                        edge: state.channel().payment_edge(),
+                        edge: state.channel().edge(),
                         funding: Default::default(),
                     })
                 })
@@ -1037,7 +1037,7 @@ impl SetupClock {
         // Rebuild the descriptor from the retained policy and signed payment terms.
         let descriptor = {
             let channel = store.state().channel();
-            match policy.admit(channel.payment_edge(), *channel.payment_terms()) {
+            match policy.admit(channel.edge(), *channel.payment_terms()) {
                 Ok(descriptor) => Some(descriptor),
                 Err(error) => {
                     warn!(setup, %error, "the mounted channel no longer satisfies its admission policy");

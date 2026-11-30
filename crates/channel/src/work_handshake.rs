@@ -272,17 +272,13 @@ impl SetupEndpoint {
     /// caller commits it in the revision-3 `ArmedBundle` before returning
     /// the countersignature; funded recovery later reprices settlement from
     /// coherent edge state without repeating this new-work admission.
-    fn admit(
-        &self,
-        payment_edge: EdgeId,
-        terms: ChannelTerms,
-    ) -> Result<WorkChannelDescriptor, Refusal> {
+    fn admit(&self, edge: EdgeId, terms: ChannelTerms) -> Result<WorkChannelDescriptor, Refusal> {
         match &self.admission {
             PaymentAdmission::Proposes(_) => Err(Refusal::new(
                 WorkRefusal::Declined,
                 "this endpoint proposes payment terms and does not countersign them",
             )),
-            PaymentAdmission::Admits(policy) => match policy.admit(payment_edge, terms) {
+            PaymentAdmission::Admits(policy) => match policy.admit(edge, terms) {
                 Ok(descriptor) => Ok(descriptor),
                 Err(error) => Err(Refusal::new(WorkRefusal::Declined, error.to_string())),
             },
@@ -291,7 +287,7 @@ impl SetupEndpoint {
 
     fn proposal_descriptor(
         &self,
-        payment_edge: EdgeId,
+        edge: EdgeId,
         terms: ChannelTerms,
     ) -> Result<WorkChannelDescriptor, SetupExchangeError> {
         let PaymentAdmission::Proposes(policy) = &self.admission else {
@@ -301,7 +297,7 @@ impl SetupEndpoint {
                 },
             )));
         };
-        policy.admit(payment_edge, terms).map_err(|error| {
+        policy.admit(edge, terms).map_err(|error| {
             SetupExchangeError::Store(WorkStoreError::Setup(SetupStateError::Descriptor(error)))
         })
     }
@@ -432,7 +428,7 @@ impl SetupService {
     }
 
     /// What a read for this setup's next step must ask, once it names a
-    /// payment edge.
+    /// edge.
     pub async fn query(&self) -> Result<Option<SetupQuery>, SetupDriveError> {
         Ok(setup_query(self.store().await?.state()))
     }

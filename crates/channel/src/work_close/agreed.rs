@@ -38,7 +38,7 @@ impl AgreedConsent {
     pub(crate) fn check<V: SigVerifier>(&self, channel: &PaidChannel, v: &V) -> bool {
         let body = agreed_digest(
             channel.network(),
-            channel.payment_edge(),
+            channel.edge(),
             channel.payment_terms_hash(),
             self.contest,
             self.lanes,
@@ -57,7 +57,7 @@ pub(crate) fn facts(state: &Channel) -> PayloadHash {
     let channel = state.channel();
     contest_digest(
         channel.network(),
-        channel.payment_edge(),
+        channel.edge(),
         channel.payment_terms_hash(),
         state.pending().as_ref(),
         BlockHeight::new(state.cursor().0),
@@ -135,7 +135,7 @@ pub async fn prepare_agreed(
     let channel = state.channel();
     let body = agreed_digest(
         channel.network(),
-        channel.payment_edge(),
+        channel.edge(),
         channel.payment_terms_hash(),
         contest,
         lanes,
@@ -183,7 +183,7 @@ pub fn agreed_close(
         || a.contest
             != contest_digest(
                 channel.network(),
-                channel.payment_edge(),
+                channel.edge(),
                 edge.terms(),
                 observed.record,
                 now,
@@ -202,7 +202,7 @@ pub fn agreed_close(
     )
     .map_err(|_| CloseError::Unpayable)?;
     Ok(Tx::close(
-        channel.payment_edge(),
+        channel.edge(),
         Proof::Agreed {
             terms: Terms::channel(*channel.payment_terms()),
             contest: a.contest,

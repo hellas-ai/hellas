@@ -763,7 +763,7 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     let response: WithTrailer<ExchangeSetupResponse> = second_setup
         .exchange_setup(
             ExchangeSetupRequest {
-                setup_id: second.payment_edge().as_bytes().to_vec(),
+                setup_id: second.edge().as_bytes().to_vec(),
                 bundle: Vec::new(),
             },
             vouched_context(second_route_peer()),
@@ -831,7 +831,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     source.block_next_read(BlockedRead {
-        edge: first.payment_edge(),
+        edge: first.edge(),
         entered: entered.clone(),
         release: release.clone(),
     });
@@ -1017,7 +1017,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
                     input,
                     proof: Proof::Contested { .. },
                     ..
-                } if *input == first.payment_edge()
+                } if *input == first.edge()
             )
         })
         .count();
@@ -1047,7 +1047,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
                         action: ChannelAction::Expire | ChannelAction::Start { .. },
                         ..
                     },
-            } if *edge == second.payment_edge() => Some(action),
+            } if *edge == second.edge() => Some(action),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1230,8 +1230,8 @@ fn admits() -> PaymentAdmission {
 fn proposed() -> ChannelSetup {
     OfferFixture::first().proposed()
 }
-fn payment_edge() -> EdgeId {
-    OfferFixture::first().payment_edge()
+fn setup_edge() -> EdgeId {
+    OfferFixture::first().edge()
 }
 fn descriptor() -> hellas_channel::model::setup::WorkChannelDescriptor {
     OfferFixture::first().descriptor()
@@ -1248,7 +1248,7 @@ fn payload_at(height: u64) -> [u8; 32] {
 
 fn origin() -> SetupOrigin {
     SetupOrigin {
-        payment_edge: payment_edge(),
+        edge: setup_edge(),
         height: ORIGIN,
         payload: payload_at(ORIGIN),
     }
@@ -1558,7 +1558,7 @@ fn contest_start_id() -> StartId {
 
 fn contest(responded: bool) -> Contest {
     Contest {
-        edge: payment_edge(),
+        edge: setup_edge(),
         start_height: CONTEST_HEIGHT,
         start_id: contest_start_id(),
         kind: StartKind::By(Side::A),
@@ -1575,7 +1575,7 @@ fn pending_contest(responded: bool) -> RegistryChunk {
     contest(responded).to_chunk().unwrap()
 }
 
-/// The live payment edge at the values the measured artifact admitted.
+/// The live edge at the values the measured artifact admitted.
 fn live_payment() -> Edge {
     OfferFixture::first().live_payment()
 }
@@ -1857,7 +1857,7 @@ impl FinalizedWorkView for NodeChain {
         &self,
         query: WorkChannelQuery,
     ) -> Result<Option<hellas_chain::Verified<WorkChannelSnapshot>>, QueryError> {
-        if query.edge != payment_edge() {
+        if query.edge != setup_edge() {
             return Err(QueryError::StateUnavailable(
                 "the fixture was asked for another work channel".to_string(),
             ));
@@ -1955,7 +1955,7 @@ fn adjudicated_payment_closes(chain: &Chain) -> usize {
                     input,
                     proof: Proof::Contested { .. },
                     ..
-                } if *input == payment_edge()
+                } if *input == setup_edge()
             )
         })
         .count()
@@ -2030,7 +2030,7 @@ impl OfferFixture {
             ..hellas_channel::test_support::channel::payment_terms()
         }
     }
-    fn payment_edge(self) -> EdgeId {
+    fn edge(self) -> EdgeId {
         self.proposed().edge()
     }
     fn proposed(self) -> ChannelSetup {
@@ -2052,7 +2052,7 @@ impl OfferFixture {
     }
 
     fn descriptor(self) -> hellas_channel::model::setup::WorkChannelDescriptor {
-        match provider_policy().admit(self.payment_edge(), self.payment_terms()) {
+        match provider_policy().admit(self.edge(), self.payment_terms()) {
             Ok(descriptor) => descriptor,
             Err(error) => panic!("the routed close descriptor opens: {error}"),
         }
@@ -2098,7 +2098,7 @@ impl OfferFixture {
                 close_descriptor: Box::new(close_descriptor),
             },
             SetupRecord::Complete {
-                payment_edge: self.payment_edge(),
+                edge: self.edge(),
                 origin_height: ORIGIN,
                 origin_payload: payload_at(ORIGIN),
             },
@@ -2134,7 +2134,7 @@ impl OfferFixture {
                 bundle: three.encode(),
             },
             SetupRecord::Complete {
-                payment_edge: self.payment_edge(),
+                edge: self.edge(),
                 origin_height: ORIGIN,
                 origin_payload: payload_at(ORIGIN),
             },
@@ -2218,7 +2218,7 @@ impl OfferFixture {
     ) -> WorkChannelSnapshot {
         WorkChannelSnapshot::new(
             WorkChannelQuery {
-                edge: self.payment_edge(),
+                edge: self.edge(),
                 funding: BTreeSet::new(),
             },
             LatestBlock {
@@ -3003,7 +3003,7 @@ async fn the_paid_work_clock_starts_an_expired_channel() {
     let chain = Chain::single();
     chain.set_snapshot(ready_channel_snapshot(payment_terms().horizon.get(), None));
     assert!(runner.tick(&chain).await);
-    assert!(chain.submitted().iter().any(|tx| matches!(tx,Tx::Move {action:Move{edge, action:ChannelAction::Expire|ChannelAction::Start{..}, ..}} if *edge==payment_edge())));
+    assert!(chain.submitted().iter().any(|tx| matches!(tx,Tx::Move {action:Move{edge, action:ChannelAction::Expire|ChannelAction::Start{..}, ..}} if *edge==setup_edge())));
 }
 
 /// The runner mounts what it is handed, and `Work` answers from it.
@@ -3046,16 +3046,13 @@ async fn the_clock_serves_work_from_the_channel_it_was_handed() {
     else {
         panic!("the driver handed back a channel and the runner published it")
     };
-    let edge = match service
-        .with_state(|state| state.channel().payment_edge())
-        .await
-    {
+    let edge = match service.with_state(|state| state.channel().edge()).await {
         Ok(edge) => edge,
         Err(error) => panic!("the mounted channel is readable: {error}"),
     };
     assert_eq!(
         edge,
-        payment_edge(),
+        setup_edge(),
         "the mount is the channel the setup journal names",
     );
     let mounted: WithTrailer<AdmitCertificateResponse> = service
@@ -3587,7 +3584,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     source.block_next_read(BlockedRead {
-        edge: first.payment_edge(),
+        edge: first.edge(),
         entered: entered.clone(),
         release,
     });
@@ -4501,7 +4498,7 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
         orphan.descriptor().channel().clone(),
         Side::A,
         hellas_channel::work_store::SetupOrigin {
-            payment_edge: orphan.payment_edge(),
+            edge: orphan.edge(),
             height: ORIGIN,
             payload: payload_at(ORIGIN),
         },

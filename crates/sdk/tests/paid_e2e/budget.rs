@@ -233,7 +233,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     finalized.borrow_and_update();
                     let snapshot = chain
                         .work_channel_snapshot(hellas_chain::work_view::WorkChannelQuery {
-                            edge: descriptor.channel().payment_edge(),
+                            edge: descriptor.channel().edge(),
                             funding: Default::default(),
                         })
                         .await;

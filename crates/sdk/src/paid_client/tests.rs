@@ -85,7 +85,7 @@ async fn immediate_filing_offers_retained_proof_and_keeps_it_on_submission_error
     assert_eq!(
         sink.0.into_inner().unwrap(),
         Some(Tx::move_action(hellas_kernel::Move {
-            edge: channel.payment_edge(),
+            edge: channel.edge(),
             terms: hellas_kernel::Terms::channel(*channel.payment_terms()),
             action: hellas_kernel::ChannelAction::Violate {
                 against: Side::B,

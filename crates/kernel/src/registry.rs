@@ -50,7 +50,7 @@ const _: () = assert!(
 ///
 #[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RegistryNamespace {
-    /// Keyed by payment edge.
+    /// Keyed by edge.
     Channel,
 }
 

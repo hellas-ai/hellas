@@ -332,12 +332,12 @@ where
         // declare both: `BlockWorkingSet` reports an undeclared read as
         // absence, which would let a live edge masquerade as missing.
         KernelTx::Move { action } => {
-            let payment_edge = action.edge;
-            load_edge_slot(batches, &mut working, payment_edge).await?;
+            let edge = action.edge;
+            load_edge_slot(batches, &mut working, edge).await?;
             load_registry_chunk_slot(
                 batches,
                 &mut working,
-                channel_record_slot(context.network(), payment_edge),
+                channel_record_slot(context.network(), edge),
             )
             .await?;
         }
