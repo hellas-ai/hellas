@@ -14,9 +14,9 @@ module channel {
   type Consent = {present: bool, own: int, owed: int, auth: Auth, fromHeight: int, through: int, commitment: int}
   type How = NoTurn | Unresolved | Responded | Conceded | DefaultedAt | Waived
   type Side = {offer: Offer, honest: bool, jobs: int -> Job, signed: Set[int], inFlight: Set[int], durable: int, observed: bool,
-    intent: Intent, startKnown: int, consent: Consent, agreedKnown: int, frozenThrough: int, draining: bool,
+    intent: Intent, consent: Consent, agreedKnown: int, frozenThrough: int, draining: bool,
     lane: int, previous: int, opener: bool, claim: int, how: How, previousHow: How, issued: int, deadline: int, resolvedAt: int,
-    resolutions: int, knownAtSpeech: int, slashed: bool, witness: int, equivocation: bool, exited: bool,
+    resolutions: int, submitted: int, slashed: bool, witness: int, equivocation: bool, exited: bool,
     outcome: Snapshot, bill: Bill, dispositions: int, payout: Scope, paid: int}
   type Kind = Absent | SignedStart | Expiry | Evidence
   type Life = Unopened | Live | Closed
@@ -26,12 +26,12 @@ module channel {
   type Message = OpenEdge({terms: Terms, a: Offer, b: Offer, sameOwner: bool}) | Mine(int)
     | Authorize({id: int, price: int, anchor: int, worker: Auth, payer: Auth}) | SignResult({id: int, body: int}) | VerifyResult(int)
     | Certify({n: int, id: int}) | Persist(int) | Observe | Drain
-    | SignStart(Intent) | SubmitStart | Expire | Respond(Answer) | Concede(Answer) | Exit(Answer)
+    | SignStart(Intent) | SubmitStart | Expire | Raise(Answer) | Concede(Answer) | Exit(Answer)
     | Violate({ownJob: bool, id: int, equivocation: bool}) | SignAgreed(Consent) | Agreed | Contested(int)
   type Event = {sideB: bool, msg: Message}
   type Result = Accepted(State) | Rejected(str)
 
-  pure val openFee = 8 // one base charge and seven prepaid moves
+  pure val openFee = 8 // fixed opening tariff prices a base charge and seven moves
   pure val rent = 1
   pure val agreedFee = 4
   pure val contestedFee = 2
@@ -65,9 +65,9 @@ module channel {
   pure val noJob: Job = {present: false, price: 0, anchor: 0, workerConsent: node, payerConsent: node, conforming: false,
     results: Set(), verified: false, paid: false}
   pure def blank(h: bool): Side = {offer: offer(emptyTerms, false), honest: h, jobs: ids.mapBy(_ => noJob), signed: Set(), inFlight: Set(),
-    durable: 0, observed: false, intent: noIntent, startKnown: 0, consent: noConsent, agreedKnown: 0, frozenThrough: -1, draining: false,
+    durable: 0, observed: false, intent: noIntent, consent: noConsent, agreedKnown: 0, frozenThrough: -1, draining: false,
     lane: 0, previous: 0, opener: false, claim: 0, how: NoTurn, previousHow: NoTurn, issued: 0, deadline: 0, resolvedAt: 0, resolutions: 0,
-    knownAtSpeech: 0, slashed: false, witness: 0, equivocation: false, exited: false, outcome: noSnapshot, bill: noBill, dispositions: 0, payout: NoDeleg, paid: 0}
+    submitted: 0, slashed: false, witness: 0, equivocation: false, exited: false, outcome: noSnapshot, bill: noBill, dispositions: 0, payout: NoDeleg, paid: 0}
   pure def initial(a: bool, b: bool): State = {life: Unopened, height: 1, openedAt: 0, terms: times, sameOwner: false, a: blank(a), b: blank(b),
     kind: Absent, starts: 0, startId: 0, t0: 0, revision: 0, fees: 0, total: 0, settlements: 0, agreed: false}
   pure def swap(s: State): State = {...s, a: s.b, b: s.a}
@@ -122,7 +122,7 @@ module channel {
   pure def start(s: State, kind: Kind): State = {
     val signed = kind == SignedStart
     val i = s.a.intent
-    val a = if (signed) { ...s.a, opener: true, lane: i.own, claim: i.own, exited: i.auth.owner, knownAtSpeech: s.a.startKnown }
+    val a = if (signed) { ...s.a, opener: true, lane: i.own, claim: i.own, exited: i.auth.owner, submitted: i.owed }
             else makeTurn(s, s.a)
     val b = makeTurn(s, s.b)
     { ...s, a: a, b: { ...b, lane: if (signed) i.owed else 0 }, starts: s.starts + 1,
@@ -158,7 +158,7 @@ module channel {
   pure def statementClass(x: Side, ownerLabel: bool): bool = not(x.offer.aliased) or ownerLabel
   pure def answerError(s: State, m: Answer, raise: bool): str = {
     if (s.kind == Absent or m.startId != s.startId) "wrong turn"
-    else if (s.a.how != Unresolved or s.height >= s.a.deadline) "turn ended"
+    else if ((not(raise) and s.a.how != Unresolved) or s.height >= s.t0 + s.terms.w) "turn ended"
     else if (raise and (not(m.payerIsOther) or not(s.b.signed.contains(m.amount)) or m.amount <= s.b.lane
         or m.amount > s.b.offer.terms.cap)) "invalid lane certificate"
     else if (not(m.signerIsMover) or not(statementClass(s.a, m.owner))) "bad signature"
@@ -168,9 +168,14 @@ module channel {
   pure def answer(s: State, m: Answer, raise: bool): Result = {
     val error = answerError(s, m, raise)
     if (error != "") Rejected(error)
-    else Accepted({ ...s, a: { ...s.a, how: if (raise) Responded else Conceded, resolvedAt: s.height,
-      knownAtSpeech: s.a.durable, resolutions: s.a.resolutions + 1, exited: s.a.exited or m.owner },
-      b: { ...s.b, lane: if (raise) m.amount else s.b.lane }, revision: s.revision + 1 })
+    else {
+      val first = s.a.how == Unresolved
+      val mover = {...s.a, exited: s.a.exited or m.owner,
+        submitted: if (raise) max(s.a.submitted, m.amount) else s.a.submitted}
+      val resolved = if (first) {...mover, how: if (raise) Responded else Conceded,
+        resolvedAt: s.height, resolutions: mover.resolutions + 1} else mover
+      Accepted({...s, a: resolved, b: {...s.b, lane: if (raise) m.amount else s.b.lane}, revision: s.revision + 1})
+    }
   }
   pure def snapshot(s: State, x: Side, n: int, agreed: bool): Snapshot = {height: s.height, unresolved: x.how == Unresolved, timelyResolution: Set(Responded, Conceded).contains(x.how) and x.resolvedAt < x.deadline, opener: x.opener, floor: x.lane, claim: x.claim, finalLane: n,
     slashed: x.slashed, defaulted: defaultDue(s, x), exit: x.exited or (agreed and x.consent.auth.owner)}
@@ -197,7 +202,7 @@ module channel {
       and c.fromHeight == y.consent.fromHeight and c.through == y.consent.through
   }
   pure def canContest(s: State, c: int): bool = s.life == Live and s.kind != Absent and c == commitment(s)
-    and s.height >= s.t0 + s.terms.e and not(timely(s, s.a) or timely(s, s.b))
+    and s.height >= s.t0 + s.terms.e and s.height >= s.t0 + s.terms.w
   pure def drained(s: State): bool = ids.forall(id => {
     val j = s.b.jobs.get(id)
     not(local(id) and j.present and jobConsent(j.payerConsent) and jobConsent(j.workerConsent))
@@ -263,7 +268,7 @@ module channel {
       | SignStart(i) => if (not(i.present) or not(authentic(i.auth)) or i.fromHeight != s.height or not(inInterval(s, i.fromHeight, i.through))
           or (s.a.honest and (not(drained(s)) or frozen(s, s.a) or s.kind != Absent or i.owed != s.a.durable
             or not(s.a.signed.union(Set(0)).contains(i.own)) or s.a.signed.exists(n => n > i.own)))) Rejected("start signature refused")
-          else Accepted({ ...s, a: { ...s.a, intent: i, draining: false, startKnown: s.a.durable, frozenThrough: s.a.frozenThrough.max(i.through) } })
+          else Accepted({ ...s, a: { ...s.a, intent: i, draining: false, frozenThrough: s.a.frozenThrough.max(i.through) } })
       | SubmitStart => {
         val i = s.a.intent
         if (s.kind != Absent) Rejected("contest already started")
@@ -276,7 +281,7 @@ module channel {
       }
       | Expire => if (s.kind != Absent) Rejected("contest already started") else if (s.height < s.terms.horizon) Rejected("expiry unavailable")
           else if (not(clockFits(s))) Rejected("deadline overflow") else Accepted(start(s, Expiry))
-      | Respond(a) => answer(s, a, true)
+      | Raise(a) => answer(s, a, true)
       | Concede(a) => answer(s, a, false)
       | Violate(v) => violate(s, v.ownJob, v.id, v.equivocation)
       | SignAgreed(c) => if (not(c.present) or not(authentic(c.auth)) or not(inInterval(s, c.fromHeight, c.through))
@@ -363,8 +368,8 @@ module channel {
   pure def oneStatement(s: State, x: Side): bool = s.starts == bit(s.kind != Absent)
     and x.resolutions == bit(Set(Responded, Conceded, DefaultedAt).contains(x.how))
     and (not(Set(NoTurn, Unresolved).contains(x.previousHow)) implies x.how == x.previousHow)
-  pure def preserved(s: State, x: Side, y: Side): bool = s.life == Closed and x.honest and (x.opener or x.how == Responded or x.how == Conceded)
-    implies y.outcome.finalLane >= x.knownAtSpeech
+  pure def preserved(s: State, x: Side, y: Side): bool = y.lane >= x.submitted
+    and (s.life == Closed implies y.outcome.finalLane >= x.submitted)
   pure def honestPenalty(x: Side): bool = x.honest implies not(x.bill.proven.contains(Understate) or x.bill.proven.contains(Violation))
   pure def timelyPenalty(x: Side): bool = x.outcome.timelyResolution implies not(x.bill.proven.contains(Miss))
   pure def coverageFor(s: State): bool = ids.forall(id => {
@@ -384,7 +389,7 @@ module channel {
     s.life == Live and s.kind != Absent implies all {
       s.t0 + s.terms.w <= maxWord, s.t0 + s.terms.e <= maxWord,
       s.height >= s.t0 + s.terms.w implies answerError(s, a, false) != "" and answerError(s, a, true) != "",
-      (s.height < s.t0 + s.terms.e or timely(s, s.a) or timely(s, s.b)) implies not(canContest(s, commitment(s))),
+      (s.height < s.t0 + s.terms.e or s.height < s.t0 + s.terms.w) implies not(canContest(s, commitment(s))),
     }
   }
   pure def bounded(s: State, x: Side): bool = {
@@ -440,10 +445,15 @@ module channel {
     s.life == Live and s.a.how == Unresolved implies all {
       (answerError(n, a, false) == "") == (s.height < s.t0 + s.terms.w),
       answerError(n, { ...a, signerIsMover: false }, false) != "",
-      s.b.signed.forall(v => v > s.b.lane and v <= s.b.offer.terms.cap implies
-        (answerError(n, { ...a, amount: v }, true) == "") == (s.height < s.t0 + s.terms.w)
-        and answerError(n, { ...a, amount: v, signerIsMover: false }, true) != ""),
     }
+  }
+  pure def raiseWindow(s: State): bool = {
+    val n = {...s, a: {...s.a, honest: false}}
+    val a = answerFor(n, 0)
+    s.life == Live and s.kind != Absent implies s.b.signed.forall(v =>
+      v > s.b.lane and v <= s.b.offer.terms.cap implies
+        (answerError(n, {...a, amount: v}, true) == "") == (s.height < s.t0 + s.terms.w)
+        and answerError(n, {...a, amount: v, signerIsMover: false}, true) != "")
   }
   pure def pairedClose(s: State, c: State, fa: int, fb: int, agreed: bool): bool = {
     val cc = settle(c, fa, fb, agreed)
@@ -577,7 +587,7 @@ module channel {
       else if (op == 9) SignStart(intent(n, amount, other, flag))
       else if (op == 10) SubmitStart
       else if (op == 11) Expire
-      else if (op == 12) Respond({...a, payerIsOther: flag, owner: flag2})
+      else if (op == 12) Raise({...a, payerIsOther: flag, owner: flag2})
       else if (op == 13) Concede({...a, signerIsMover: flag, owner: flag2})
       else if (op == 14) Exit({...a, owner: flag})
       else if (op == 15) Violate({ownJob: flag, id: id, equivocation: flag2})
@@ -599,7 +609,8 @@ module channel {
   val slashHasProof = proof(s, s.a) and proof(s, s.b)
   val lanesMonotone = lanes(s, s.a) and lanes(s, s.b)
   val oneContestOneStatement = oneStatement(s, s.a) and oneStatement(s, s.b)
-  val statementPreserved = preserved(s, s.a, s.b) and preserved(s, s.b, s.a)
+  val raisesRemainAvailable = raiseWindow(s) and raiseWindow(swap(s))
+  val submittedPreserved = preserved(s, s.a, s.b) and preserved(s, s.b, s.a)
   val honestNotPenalisedForCheating = honestPenalty(s.a) and honestPenalty(s.b)
   val timelyNotDefaulted = timelyPenalty(s.a) and timelyPenalty(s.b)
   val coverage = coverageFor(s) and coverageFor(swap(s))

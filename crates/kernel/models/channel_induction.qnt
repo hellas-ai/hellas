@@ -14,11 +14,10 @@ module channel_induction {
     x.opener implies s.kind == SignedStart and x.how == NoTurn,
     x.slashed implies s.kind != Absent and proof(s, x),
     x.intent.present implies x.frozenThrough >= x.intent.through,
-    x.honest and x.intent.present implies x.intent.owed == x.startKnown,
     x.honest and x.intent.present and s.height <= x.intent.through implies x.signed.forall(n => n <= x.intent.own),
     x.honest and x.opener implies x.signed.forall(n => n <= x.claim) and x.lane <= x.claim,
     x.honest implies not(x.slashed),
-    x.honest and (x.opener or x.how == Responded or x.how == Conceded) implies x.knownAtSpeech <= y.lane,
+    0 <= x.submitted and x.submitted <= y.lane,
     ids.forall(id => {
       val j = x.jobs.get(id)
       (x.honest implies j.results.subseteq(Set(0, 1)) and j.results.size() <= 1) and
@@ -61,7 +60,7 @@ module channel_induction {
       },
       endpoint(st, st.a, st.b), endpoint(st, st.b, st.a), ledger(st, st.a, st.b), ledger(st, st.b, st.a),
     }
-  val inductionCandidate = candidate(s) and valueConserved and potsSolvent and oneDisposition and lanesMonotone and oneContestOneStatement
+  val inductionCandidate = candidate(s)
   action inductionInit = {
     nondet pre: State = apalache::generate(4)
     all {s' = pre, symmetric' = true, stopped' = true, candidate(pre)}

@@ -14,7 +14,7 @@ module channel_tests {
   pure def expired(n: State): State = perform(perform(n, false, Mine(n.terms.horizon)), false, Expire)
   pure def atEnd(n: State): State = perform(n, false, Mine(max(n.terms.e, n.terms.w)))
   pure def closed(n: State): State = perform(n, false, Contested(commitment(n)))
-  pure def answered(n: State, b: bool, v: int): State = perform(n, b, Respond(answerFor(n, v)))
+  pure def answered(n: State, b: bool, v: int): State = perform(n, b, Raise(answerFor(n, v)))
   pure def concedeAt(n: State, b: bool): State = perform(n, b, Concede(answerFor(n, 0)))
   pure def jobAt(n: State, b: bool, id: int, price: int): State = perform(n, b, jobMsg(id, price, n.height - 1, node, node))
   pure def withProof(n: State, b: bool, id: int): State = perform(jobAt(n, b, id, 1), b, signedResult(id, 2))
@@ -29,17 +29,18 @@ module channel_tests {
     val e = expired(perform(perform(n, b, cert(1)), not(b), Persist(1)))
     val r = answered(e, not(b), 1)
     val high = perform(perform(r, b, cert(2)), not(b), Persist(2))
-    val f = closed(atEnd(high))
+    val f = closed(atEnd(answered(high, not(b), 2)))
     val x = if (b) swap(f) else f
-    x.life == Closed and x.a.bill.debt == 1 and x.b.durable == 2 and x.b.knownAtSpeech == 1 and preserved(x, x.b, x.a)
+    x.life == Closed and x.a.bill.debt == 2 and x.b.durable == 2 and x.b.submitted == 2 and x.b.resolutions == 1 and preserved(x, x.b, x.a)
   }
   run lateCertificateTest = begin.expect(lateCert(false) and lateCert(true))
-  run signedSnapshotTest = {
+  run openerRaiseTest = {
     val c = perform(perform(opened(staked, true, false), true, cert(1)), false, Persist(1))
     val signed = perform(c, false, SignStart(intent(c, 0, 1, false)))
     val p = perform(perform(signed, true, cert(2)), false, Persist(2))
-    val f = closed(atEnd(perform(p, false, SubmitStart)))
-    begin.expect(f.life == Closed and f.a.durable == 2 and f.a.knownAtSpeech == 1 and f.b.bill.debt == 1 and preserved(f, f.a, f.b))
+    val start = perform(p, false, SubmitStart)
+    val f = closed(atEnd(answered(start, false, 2)))
+    begin.expect(f.life == Closed and f.a.durable == 2 and start.a.submitted == 1 and f.a.submitted == 2 and f.a.resolutions == 0 and f.b.bill.debt == 2 and preserved(f, f.a, f.b))
   }
   run neutralTwoResponsesTest = {
     val n = expired(perform(perform(both, false, cert(2)), true, cert(1)))
@@ -155,6 +156,16 @@ module channel_tests {
     begin.expect(n.life == Live and n.terms.filing == 0 and n.terms.e == 0 and timely(e, e.b) and not(canContest(e, commitment(e)))
       and zeroPot(e) and zeroPot(swap(e)) and f.life == Closed and f.b.bill.proven == Set(Miss) and f.b.bill.forfeit == 0)
   }
+  run raiseWindowTest = {
+    val e = expired(perform(both, true, cert(2)))
+    val c = concedeAt(e, false)
+    begin.expect(raiseWindow(c) and raiseWindow(perform(c, false, Mine(times.w))))
+  }
+  run fullRaiseWaitTest = {
+    val e = expired(perform(initial(false, false), false, proposal(3)))
+    val c = concedeAt(concedeAt(e, false), true)
+    begin.expect(windowsFor(c) and closed(c).life == Live)
+  }
   run zeroFilingTest = begin.expect(perform(initial(false, false), false, proposal(4)).life == Live)
   run saturatedMissTest = {
     val e = violation(thin, false, 0)
@@ -208,8 +219,8 @@ module channel_tests {
     begin.expect(lanes(f, f.a))
   }
   run statementTest = {
-    val n = concedeAt(concedeAt(expired(both), false), false)
-    begin.expect(oneStatement(n, n.a))
+    val n = concedeAt(expired(both), false)
+    begin.expect(not(ok(dispatch(n, Concede(answerFor(n, 0))))) and oneStatement(n, n.a))
   }
   run preservedTest = {
     val p = perform(perform(opened(staked, false, true), false, cert(2)), true, Persist(2))
@@ -234,7 +245,7 @@ module channel_tests {
     begin.expect(windowsFor(n))
   }
   run evidenceWaitTest = {
-    val n = concedeAt(signedByA(both, 0, 0), true)
+    val n = perform(concedeAt(signedByA(both, 0, 0), true), false, Mine(times.w))
     begin.expect(windowsFor(n))
   }
   pure def withScopes(first: Scope, second: Scope): Offer = {
@@ -278,7 +289,7 @@ module channel_tests {
   }
   run payerTagTest = {
     val n = expired(perform(both, true, cert(2)))
-    begin.expect(not(ok(dispatch(n, Respond({...answerFor(n, 2), payerIsOther: false})))))
+    begin.expect(not(ok(dispatch(n, Raise({...answerFor(n, 2), payerIsOther: false})))))
   }
   run neutralMissTest = begin.expect(offline.a.bill.proven == Set(Miss) and fullCharge(offline.a) and offline.a.bill.by.miss == 1)
   run earlyMissTest = {

@@ -32,7 +32,8 @@ let
       "slashHasProof"
       "lanesMonotone"
       "oneContestOneStatement"
-      "statementPreserved"
+      "submittedPreserved"
+      "raisesRemainAvailable"
       "honestNotPenalisedForCheating"
       "timelyNotDefaulted"
     ]
@@ -220,7 +221,6 @@ let
     '') modelTestModules
     + ''
       quint typecheck ${modelPath inductionModel}
-      quint typecheck models/channel_bounded.qnt
     '';
 
   simulationCommand = lib.concatMapStringsSep "\n" (spec: ''
@@ -238,56 +238,26 @@ let
     }
   );
 
-  boundedCommand =
-    depth: invariants:
-    let
-      edgeChecks = lib.intersectLists [ "mirror" "haltFreezes" ] invariants;
-      stateChecks = lib.subtractLists edgeChecks invariants;
-      checks =
-        edgeChecks
-        ++ lib.optional (
-          stateChecks != [ ]
-        ) "(observe implies all { ${lib.concatStringsSep ", " stateChecks} })";
-    in
-    ''
-      cat > models/channel_check.qnt <<'QNT'
-      module channel_check {
-        import channel.* from "./channel"
-        import channel_bounded.* from "./channel_bounded"
-        val checked = ${lib.concatStringsSep " and " checks}
-          // A first violation is checked before its outgoing steps are excluded.
-          action safePrefix = all { checked, boundedStep }
-      }
-      QNT
-      quint verify models/channel_check.qnt --init=boundedInit --step=safePrefix \
-        --max-steps=${toString depth} --invariants checked --apalache-config=${channelCheckerConfig} --verbosity=1
-    '';
-
-  # The turn-order property ranges over pairs of signed amounts. Universally
-  # choose one pair for the bounded trace so the solver compares the two
-  # complete result states once, instead of expanding both certificate sets.
-  independentTurnsWalk = ''
-    cat > models/channel_turn_order.qnt <<'QNT'
-    module channel_turn_order {
+  # Pointwise implications quantify an arbitrary candidate state once.
+  # The init and single-step obligations independently establish reachability.
+  stateProof = invariants: ''
+    cat > models/channel_check.qnt <<'QNT'
+    module channel_check {
       import channel.* from "./channel"
-      import channel_bounded.* from "./channel_bounded"
-      var a: int
-      var b: int
-      action startCheck = {
-        nondet ma: int = apalache::generate(1)
-        nondet mb: int = apalache::generate(1)
-        all { boundedInit, a' = ma, b' = mb }
-      }
-      val checked = (observe and s.life == Live and timely(s,s.a) and timely(s,s.b)
-        and s.b.signed.union(Set(0)).contains(a) and s.a.signed.union(Set(0)).contains(b))
-        implies commutes(s,a,b)
-      action checkStep = all { checked, boundedStep, a' = a, b' = b }
+      import channel_induction.* from "./channel_induction"
+      val checked = all { ${lib.concatStringsSep ", " invariants} }
     }
     QNT
-    quint verify models/channel_turn_order.qnt --init=startCheck --step=checkStep \
-      --max-steps=5 --invariants checked --apalache-config=${channelCheckerConfig} --verbosity=1
+    quint verify models/channel_check.qnt --init=inductionInit --max-steps=0 \
+      --invariants checked --apalache-config=${channelCheckerConfig} --verbosity=1
   '';
 
+  # These facts compare both sides of real transitions or compare the two
+  # orders of discharging a turn. Walk the concrete state from genesis.
+  transitionWalk = depth: invariants: ''
+    quint verify models/channel.qnt --max-steps=${toString depth} \
+      --invariants ${invariantArgs invariants} --apalache-config=${channelCheckerConfig} --verbosity=1
+  '';
   inductionCommand = ''
     quint verify ${modelPath inductionModel} --max-steps=0 --invariants inductionCandidate --verbosity=1
     quint verify ${modelPath inductionModel} --init=inductionInit --max-steps=1 --invariants inductionCandidate --verbosity=1
@@ -302,11 +272,11 @@ let
         group:
         if group == [ "concessionPayoff" ] then
           # concessionPayoff is payoff(s) and payoff(swap(s)). Check each
-          # orientation on the same depth-five trace in its own solver.
+          # orientation on an arbitrary candidate in its own solver.
           lib.mapAttrsToList
             (side: state: {
-              name = "channel-depth5-concessionPayoff-${side}";
-              command = boundedCommand spec.maxSteps [ "payoff(${state})" ];
+              name = "channel-state-concessionPayoff-${side}";
+              command = stateProof [ "payoff(${state})" ];
             })
             {
               a = "s";
@@ -315,18 +285,12 @@ let
         else
           [
             {
-              name =
-                if group == [ "independentTurns" ] then
-                  "channel-independentTurns"
-                else
-                  "channel-depth5-${builtins.head group}";
+              name = "channel-${builtins.head group}";
               command =
-                if group == [ "independentTurns" ] then
-                  ''
-                    quint verify ${modelPath inductionModel} --init=inductionInit --max-steps=0 --invariants independentTurns --verbosity=1
-                  ''
+                if lib.intersectLists [ "mirror" "haltFreezes" ] group != [ ] then
+                  transitionWalk spec.maxSteps group
                 else
-                  boundedCommand spec.maxSteps group;
+                  stateProof group;
             }
           ]
       ) (channelInvariantGroups ++ turnPropertyGroups)
@@ -447,8 +411,7 @@ let
         } 2>&1 | tee "$out/verification.log"
       '';
 
-  # PR checks properties of candidate observers. Induction proves that
-  # every reachable state satisfies the candidate used by those checks.
+  # The release combines candidate closure, state implications and concrete walks.
   modelInduction = verifyModels "hellas-channel-induction" inductionCommand;
 
   certified =
@@ -466,15 +429,11 @@ let
     } > "$out/verification.log"
   '';
 
-  deepInvariants = lib.genAttrs channelInvariants (
+  deepWalks = lib.genAttrs [ "mirror" "haltFreezes" "independentTurns" ] (
     invariant:
     certified "hellas-channel-depth8-${invariant}" (
-      verifyModels "hellas-channel-bounded-depth8-${invariant}" (boundedCommand 8 [ invariant ])
+      verifyModels "hellas-channel-walk-depth8-${invariant}" (transitionWalk 8 [ invariant ])
     )
-  );
-
-  deepTurnOrder = certified "hellas-channel-depth5-independentTurns" (
-    verifyModels "hellas-channel-bounded-depth5-independentTurns" independentTurnsWalk
   );
 
   collectVerification =
@@ -551,22 +510,13 @@ let
   };
 in
 {
-  buildChecks =
-    lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-      kernel-model-verify = modelVerifyResult;
-      kernel-model-verify-deep = collectVerification "hellas-channel-deep" (
-        deepInvariants
-        // {
-          independentTurns = deepTurnOrder;
-          pr = modelVerifyResult;
-        }
-      );
-      kernel-model-depth5-independentTurns = deepTurnOrder;
-      kernel-model-induction = modelInduction;
-    }
-    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
-      lib.mapAttrs' (invariant: lib.nameValuePair "kernel-model-depth8-${invariant}") deepInvariants
+  buildChecks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+    kernel-model-verify = modelVerifyResult;
+    kernel-model-verify-deep = collectVerification "hellas-channel-deep" (
+      deepWalks // { pr = modelVerifyResult; }
     );
+    kernel-model-induction = modelInduction;
+  };
 
   devShell = pkgs.mkShell {
     packages = devShellPackages;

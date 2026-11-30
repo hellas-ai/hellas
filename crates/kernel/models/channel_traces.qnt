@@ -33,7 +33,7 @@ module channel_traces {
   action sign(b: bool, own: int, owed: int): bool = send(b, SignStart(intent(s, own, owed, false)))
   action approve(b: bool, own: int, owed: int): bool = send(b, SignAgreed(consent(s, own, owed, false)))
   action settleContest = send(false, Contested(commitment(s)))
-  action raise(b: bool, n: int): bool = send(b, Respond(answerFor(s, n)))
+  action raise(b: bool, n: int): bool = send(b, Raise(answerFor(s, n)))
   action concede(b: bool): bool = send(b, Concede(answerFor(s, 0)))
   action file(b: bool, id: int): bool = send(b, evidence(id))
   action job(b: bool, id: int): bool = send(b, jobMsg(id, 1, s.height - 1, node, node))
@@ -89,25 +89,36 @@ module channel_traces {
     .then(apply(false, Contested(commitment(s)), "contest not mature"))
     .then(at(s.t0 + s.terms.w)).then(settleContest)
     .expect(s.life == Closed and s.b.how == DefaultedAt and s.b.bill.forfeit == 0)
-  run lateCertificateReplayTest = begin
+  run responderReraisesReplayTest = begin
     .then(send(false, proposal(0))).then(send(false, cert(1))).then(send(true, Persist(1)))
     .then(at(s.terms.horizon)).then(send(false, Expire)).then(raise(true, 1))
-    .then(send(false, cert(2))).then(send(true, Persist(2)))
+    .then(send(false, cert(2))).then(send(true, Persist(2))).then(raise(true, 2))
+    .then(apply(true, Raise(answerFor(s, 2)), "invalid lane certificate"))
     .then(at(s.t0 + s.terms.e)).then(settleContest)
-    .expect(s.b.knownAtSpeech == 1 and s.b.durable == 2 and s.a.bill.debt == 1)
+    .expect(s.b.submitted == 2 and s.b.resolutions == 1 and s.a.bill.debt == 2)
 
-  run signatureSnapshotReplayTest = begin
+  run openerRaisesAfterSigningReplayTest = begin
     .then(send(false, proposal(0))).then(send(true, cert(1))).then(send(false, Persist(1)))
     .then(sign(false, 0, 1)).then(send(true, cert(2))).then(send(false, Persist(2)))
-    .then(send(false, SubmitStart)).then(concede(true))
+    .then(send(false, SubmitStart)).then(concede(true)).then(raise(false, 2))
     .then(at(s.t0 + s.terms.e)).then(settleContest)
-    .expect(s.a.knownAtSpeech == 1 and s.a.durable == 2 and s.b.bill.debt == 1)
+    .expect(s.a.submitted == 2 and s.a.resolutions == 0 and s.b.bill.debt == 2)
 
+  run raiseAfterConcessionReplayTest = begin
+    .then(send(false, proposal(3))).then(send(false, cert(1))).then(send(false, cert(2)))
+    .then(at(s.terms.horizon)).then(send(false, Expire)).then(concede(false)).then(concede(true))
+    .then(apply(false, Contested(commitment(s)), "contest not mature"))
+    .then(approve(false, 0, 0)).then(approve(true, 0, 0)).then(raise(true, 1))
+    .then(apply(false, Agreed, "contest mismatch")).then(at(s.t0 + s.terms.w))
+    .then(apply(true, Raise(answerFor(s, 2)), "turn ended")).then(settleContest)
+    .expect(s.b.how == Conceded and s.b.resolutions == 1 and s.a.bill.debt == 1)
   run cappedUnderstatementReplayTest = begin
     .then(send(false, proposal(1))).then(at(2)).then(job(false, 0))
     .then(send(false, signedResult(0, 2))).then(send(false, cert(2)))
     .then(sign(false, 0, 0)).then(send(false, SubmitStart)).then(raise(true, 2))
-    .then(file(false, 0)).then(at(s.t0 + s.terms.e)).then(settleContest)
+    .then(file(false, 0)).then(at(s.t0 + s.terms.e))
+    .then(apply(false, Contested(commitment(s)), "contest not mature"))
+    .then(at(s.t0 + s.terms.w)).then(settleContest)
     .expect(s.a.bill.proven == Set(Violation, Understate) and s.a.bill.by.understate == 0 and s.a.bill.debt == 2)
 
   run lateExpiryReplayTest = begin
@@ -184,7 +195,7 @@ module channel_traces {
   run lateRecordOverflowReplayTest = begin.then(acceptOpen(proposal(0))).then(at(maxWord)).then(apply(false,Expire,"deadline overflow")).expect(s.kind==Absent)
   run zeroFilingStakedReplayTest = begin.then(acceptOpen(proposal(4))).expect(s.life==Live and s.terms.filing==0)
   run answerOrderAndTagsReplayTest = begin.then(acceptOpen(proposal(0))).then(send(false,cert(2))).then(send(true,cert(1))).then(send(false,cert(1))).then(expired)
-    .then(apply(false,Respond({...answerFor(s,1),payerIsOther:false}),"invalid lane certificate"))
+    .then(apply(false,Raise({...answerFor(s,1),payerIsOther:false}),"invalid lane certificate"))
     .then(apply(false,Concede({...answerFor(s,0),signerIsMover:false}),"bad signature"))
     .then(raise(false,1)).then(raise(true,2))
     .then(apply(false,Concede({...answerFor(s,0),signerIsMover:false}),"turn ended")).then(finish)

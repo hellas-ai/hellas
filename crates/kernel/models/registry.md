@@ -16,4 +16,4 @@ unchanged. Each schedule runs in both physical side orders.
 Basic and the cap-only cooperative closes in the delegation fixtures use no
 registry. Their replay checks that the store contains no registry chunks.
 
-For Start, Respond, Concede and Exit, a side whose owner and signer keys coincide must use the Owner authorization class. Open, Agreed and job authorization bind side and authority in separate consent digests.
+For Start, Raise, Concede and Exit, a side whose owner and signer keys coincide must use the Owner authorization class. Open, Agreed and job authorization bind side and authority in separate consent digests.
