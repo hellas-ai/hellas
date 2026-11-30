@@ -342,6 +342,19 @@ pub enum PendingCloseFault {
 /// Specific reason an [`ApplyError::InvalidMove`] was raised.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidMoveReason {
+    /// A first record already exists.
+    RecordExists,
+    /// The channel horizon has not been reached.
+    HorizonNotReached,
+    /// The owner already exited.
+    AlreadyExited,
+    /// The opener claimed an own debt above its cap.
+    ClaimOverCap,
+    /// The side spoke or its deadline passed.
+    TurnClosed,
+    /// A record is required.
+    NoRecord,
+
     /// The revealed terms do not commit the edge the move names.
     TermsMismatch,
     /// The edge is not a work-payment channel, so it has no close
@@ -426,6 +439,9 @@ pub enum InvalidCloseReason {
 /// structural checks.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidProofReason {
+    /// A proposed lane lies below the recorded floor or above its cap.
+    LaneOutOfRange,
+
     /// The proof's terms commitment does not match the edge's `TermsHash`.
     TermsMismatch,
     /// A signature on the close payload was rejected.

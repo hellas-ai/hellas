@@ -191,10 +191,10 @@
 mod block;
 mod canonical;
 mod channel;
-mod channel_state;
+pub mod channel_state;
 mod deposit_scope;
 pub use channel::*;
-pub use channel_state::{ChannelRecord, StartKind, TurnStatus};
+pub use channel_state::{ChannelRecord, LaneCert, SignedLane, StartKind, TurnStatus};
 pub use deposit_scope::{CoinDelegation, DepositScope};
 pub(crate) mod consts;
 mod context;

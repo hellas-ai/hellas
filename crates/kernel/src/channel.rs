@@ -2,7 +2,7 @@
 
 use crate::{
     Authority, BlockHeight, CoinDelegation, Decode, DecodeError, EdgeId, Encode, Key, NetworkId,
-    Parties, PayloadHash, Writer,
+    Parties, PayloadHash, Payout, Writer,
     canonical::{channel_digest as digest, decode_field},
 };
 
@@ -143,6 +143,11 @@ impl PayoutDestination {
         PayloadHash::from_bytes(
             crate::canonical::hash(b"hellas.channel.remainder.v1", &destination).into_bytes(),
         )
+    }
+    /// Issues the committed identity for a settlement amount.
+    #[must_use]
+    pub const fn payout(self, value: u64) -> Payout {
+        Payout::with_delegation(self.owner, self.delegation, value)
     }
 }
 

@@ -37,17 +37,27 @@ use crate::{
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub struct Coin {
     owner: Key,
-    delegate: Option<Key>,
+    delegation: crate::CoinDelegation,
     value: u64,
 }
 
 impl Coin {
-    pub(super) const ZERO: Self = Self::new(Key::from_bytes([0; Key::LENGTH]), None, 0);
+    pub(super) const ZERO: Self = Self::with_delegation(
+        Key::from_bytes([0; Key::LENGTH]),
+        crate::CoinDelegation::None,
+        0,
+    );
 
-    const fn new(owner: Key, delegate: Option<Key>, value: u64) -> Self {
+    /// Issues a coin with its full owner-authorized delegation.
+    #[must_use]
+    pub const fn with_delegation(
+        owner: Key,
+        delegation: crate::CoinDelegation,
+        value: u64,
+    ) -> Self {
         Self {
             owner,
-            delegate,
+            delegation,
             value,
         }
     }
@@ -58,7 +68,7 @@ impl Coin {
     /// stored coins must still be reconstructed through [`Decode`].
     #[must_use]
     pub const fn issue(owner: Key, delegate: Option<Key>, value: u64) -> Self {
-        Self::new(owner, delegate, value)
+        Self::with_delegation(owner, crate::CoinDelegation::plain(delegate), value)
     }
 
     /// Returns the owner settlement key.
@@ -70,7 +80,13 @@ impl Coin {
     /// Returns the key this coin is delegated to, if any.
     #[must_use]
     pub const fn delegate(self) -> Option<Key> {
-        self.delegate
+        self.delegation.key()
+    }
+
+    /// Delegation carried by this coin, including any deposit scope.
+    #[must_use]
+    pub const fn delegation(self) -> crate::CoinDelegation {
+        self.delegation
     }
 
     /// Returns the coin value.
@@ -83,17 +99,20 @@ impl Coin {
 impl Encode for Coin {
     const MAX_ENCODED_SIZE: usize = ENVELOPE_SIZE
         + Key::MAX_ENCODED_SIZE
-        + <Option<Key> as Encode>::MAX_ENCODED_SIZE
+        + crate::CoinDelegation::MAX_ENCODED_SIZE
         + u64::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        ENVELOPE_SIZE + Key::MAX_ENCODED_SIZE + self.delegate.encoded_size() + u64::MAX_ENCODED_SIZE
+        ENVELOPE_SIZE
+            + Key::MAX_ENCODED_SIZE
+            + self.delegation.encoded_size()
+            + u64::MAX_ENCODED_SIZE
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         encode_envelope(writer, tag::COIN);
         self.owner.encode_to(writer);
-        self.delegate.encode_to(writer);
+        self.delegation.encode_to(writer);
         self.value.encode_to(writer);
     }
 }
@@ -104,7 +123,7 @@ impl Decode for Coin {
         let owner = decode_field(buf, &mut consumed)?;
         let delegate = decode_field(buf, &mut consumed)?;
         let value = decode_field(buf, &mut consumed)?;
-        Ok((Self::new(owner, delegate, value), consumed))
+        Ok((Self::with_delegation(owner, delegate, value), consumed))
     }
 }
 
@@ -579,7 +598,7 @@ impl Genesis {
     pub const fn coin(id: CoinId, owner: Key, value: u64) -> Self {
         Self {
             id,
-            coin: Coin::new(owner, None, value),
+            coin: Coin::issue(owner, None, value),
         }
     }
 
@@ -635,11 +654,11 @@ mod tests {
 
     #[test]
     fn private_coin_and_edge_payloads_round_trip_only_through_their_codecs() {
-        let coin = Coin::new(Key::from_bytes([1; Key::LENGTH]), None, 23);
+        let coin = Coin::issue(Key::from_bytes([1; Key::LENGTH]), None, 23);
         let mut coin_buf = [0; Coin::MAX_ENCODED_SIZE + 1];
         assert_canonical_round_trip(coin, &mut coin_buf);
         assert_eq!(&coin_buf[..2], &[1, tag::COIN]);
-        let delegated = Coin::new(
+        let delegated = Coin::issue(
             Key::from_bytes([1; Key::LENGTH]),
             Some(Key::from_bytes([9; Key::LENGTH])),
             23,

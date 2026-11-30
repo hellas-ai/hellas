@@ -26,6 +26,63 @@
 
 use crate::primitive::Party;
 
+// Consensus sum types declare field order, tags and any reserved trailing byte once.
+macro_rules! tagged_codec {
+    (
+        $(#[$attr:meta])* pub enum $name:ident, envelope = $prefix:expr; {
+            $($(#[$vattr:meta])* $tag:literal => $variant:ident
+                $({ $($(#[$fattr:meta])* $field:ident: $ty:ty),* $(,)? })?
+                $( trailer($trailer:literal, $why:literal) )?
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$attr])* pub enum $name {
+            $($(#[$vattr])* $variant $({ $($(#[$fattr])* $field: $ty),* })?),*
+        }
+        impl crate::Encode for $name {
+            const MAX_ENCODED_SIZE: usize = 1
+                + if $prefix.is_some() { crate::canonical::ENVELOPE_SIZE } else { 0 }
+                + crate::canonical::largest_encoded_size(&[$(0 $( $(+ <$ty as crate::Encode>::MAX_ENCODED_SIZE)* )? $(+ {let _ = $trailer; 1})?),*]);
+            fn encoded_size(&self) -> usize {
+                1 + if $prefix.is_some() { crate::canonical::ENVELOPE_SIZE } else { 0 }
+                    + match self {
+                        $(Self::$variant $({ $($field),* })? => 0 $( $(+ $field.encoded_size())* )? $(+ {let _ = $trailer; 1})?),*
+                    }
+            }
+            fn encode_to<W: crate::Writer + ?Sized>(&self, w: &mut W) {
+                if let Some(prefix) = $prefix { crate::canonical::encode_envelope(w, prefix); }
+                match self {
+                    $(Self::$variant $({ $($field),* })? => {
+                        ($tag as u8).encode_to(w);
+                        $( $($field.encode_to(w);)* )?
+                        $(($trailer as u8).encode_to(w);)?
+                    }),*
+                }
+            }
+        }
+        impl crate::Decode for $name {
+            fn decode(buf: &[u8]) -> Result<(Self, usize), crate::DecodeError> {
+                let mut n = match $prefix {
+                    Some(prefix) => crate::canonical::decode_envelope(buf, prefix)?,
+                    None => 0,
+                };
+                let value = match crate::canonical::decode_field::<u8>(buf, &mut n)? {
+                    $($tag => {
+                        let value = Self::$variant $({ $($field: crate::canonical::decode_field(buf, &mut n)?),* })?;
+                        $(if crate::canonical::decode_field::<u8>(buf, &mut n)? != $trailer {
+                            return Err(crate::DecodeError::NonCanonical { field: $why });
+                        })?
+                        value
+                    }),*
+                    ,tag => return Err(crate::DecodeError::InvalidTag { tag }),
+                };
+                Ok((value, n))
+            }
+        }
+    };
+}
+pub(crate) use tagged_codec;
+
 pub(crate) const ENVELOPE_SIZE: usize = 2;
 const FORMAT_VERSION: u8 = 1;
 
@@ -313,6 +370,17 @@ pub(crate) fn decode_fixed<const N: usize>(buf: &[u8]) -> Result<([u8; N], usize
 }
 
 // -- Xet commitment over canonical bytes -------------------------------------
+
+pub(crate) const fn largest_encoded_size(mut variants: &[usize]) -> usize {
+    let mut largest = 0;
+    while let Some((&head, rest)) = variants.split_first() {
+        if head > largest {
+            largest = head;
+        }
+        variants = rest;
+    }
+    largest
+}
 
 pub(crate) fn channel_digest(
     domain: &[u8],
