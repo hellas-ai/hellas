@@ -322,6 +322,28 @@ async fn peer_stages(
 }
 
 impl DiskStore {
+    /// Make an object this store already holds, such as a lower file,
+    /// readable by local execution jobs under the model activation rule.
+    pub async fn activate_model_object(&self, object: ContentRef) -> Result<()> {
+        let pin = PinTarget::model_object(object)?;
+        let target = Target::Object(object);
+        if pin.holds(self, target).await? {
+            return Ok(());
+        }
+        let publication = Publication::Model(pin);
+        publish(
+            &self.core,
+            &Scope::Owner,
+            BTreeMap::new(),
+            target,
+            publication,
+            None,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Import a verified object through an already established peer connection.
     pub async fn acquire_peer_object(
         &self,

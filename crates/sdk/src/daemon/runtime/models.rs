@@ -122,7 +122,7 @@ impl Runtime {
     #[cfg(feature = "compute")]
     pub async fn index(&self, index: ModelIndex) -> Result<()> {
         let ModelIndex { files, hub, models } = index;
-        use hellas_store::content::{ContentStore, IndexMode, PinTarget, PinValue, Scope, Target};
+        use hellas_store::content::IndexMode;
         for file in hub {
             file.acquire(&self.options.content).await?;
         }
@@ -146,20 +146,7 @@ impl Runtime {
                 .rescan(next.keys().cloned().collect(), IndexMode::Resume)
                 .await?;
             for object in files.into_values() {
-                let pin = PinTarget::model_object(object)?;
-                let old =
-                    hellas_store::content::owner_pin(&self.options.content, &pin.name).await?;
-                let value = PinValue {
-                    target: Target::Object(object),
-                    policy: pin.policy,
-                    expires: None,
-                };
-                if old.as_ref() != Some(&value) {
-                    self.options
-                        .content
-                        .set_pin(&Scope::Owner, &pin.name, old.as_ref(), Some(value))
-                        .await?;
-                }
+                self.options.content.activate_model_object(object).await?;
             }
             *indexed = next;
         }

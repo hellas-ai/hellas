@@ -320,6 +320,41 @@ mod tests {
         widened.end().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn activating_a_lower_object_roots_it_for_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = tempfile::tempdir().unwrap();
+        std::fs::write(lower.path().join("weights"), b"lower weights").unwrap();
+        let node = node(root.path(), vec![lower.path().to_owned()]).await;
+        let object = ContentRef::for_bytes(b"lower weights");
+        node.activate_model_object(object).await.unwrap();
+        node.activate_model_object(object).await.unwrap();
+        let jobs = owner_pin(&node, &PinTarget::model_object(object).unwrap().name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jobs.target, Target::Object(object));
+        assert_eq!(jobs.policy, PinPolicy::Jobs);
+        let canonical = owner_pin(&node, &PinName::object(object.id()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.policy, PinPolicy::Owner);
+        let work = JobContent::new(&node, job(), vec![object], 0)
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        LocalStore::Job(work.clone())
+            .open_verified(work.scope(), object, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"lower weights");
+        work.end().await.unwrap();
+    }
+
     #[test]
     fn every_attempt_is_charged_to_its_job_and_provider() {
         let policy: HintPolicy = serde_json::from_value(serde_json::json!({
