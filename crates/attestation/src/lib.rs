@@ -6,10 +6,10 @@ use hellas_auth::Digest;
 
 #[cfg(feature = "apple-app-attest")]
 pub use apple::{
-    AppleClaims, AppleCredential, AppleCredentialIdentity, ApplePolicy, AppleVerdict,
-    AssertionCounterStore, RegisteredAppleCredential, apple_app_attest_root_ca, apple_app_id_hash,
-    apple_client_data_hash, apple_credential_identity, appraise_apple, register_apple,
-    verify_apple_assertion, verify_apple_provider_genesis,
+    AppleAppId, AppleCdHash, AppleClaims, AppleCredential, AppleCredentialIdentity, ApplePolicy,
+    AssertionCounterStore, DEFAULT_APP_ID, RegisteredAppleCredential, apple_app_attest_root_ca,
+    apple_app_id_hash, apple_client_data_hash, apple_credential_identity, register_apple,
+    verify_apple_provider_genesis,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,19 @@ pub enum AttestationError {
     #[cfg(feature = "apple-app-attest")]
     #[error("Apple attestation state is unavailable")]
     State,
+    #[cfg(feature = "apple-app-attest")]
+    #[error(
+        "the provider's app (RP-ID hash {}) is none of the required Apple app IDs: {}",
+        hex::encode(rp_id_hash),
+        required.join(", ")
+    )]
+    AppleAppIdMismatch {
+        rp_id_hash: [u8; 32],
+        required: Vec<String>,
+    },
+    #[cfg(feature = "apple-app-attest")]
+    #[error("CDHash {} is not a required Apple build", hex::encode(.0))]
+    AppleCdHashMismatch([u8; 32]),
     #[cfg(feature = "apple-app-attest")]
     #[error("Apple App Attest omitted required CDHash evidence")]
     AppleCdHashMissing,
