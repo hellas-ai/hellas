@@ -1170,12 +1170,12 @@ async fn paid_root_completion_consults_the_policy_with_the_full_missing_referenc
     use std::sync::{Arc, Mutex};
     struct Recording(Arc<Mutex<Vec<(ContentRef, ScopeKind)>>>);
     impl OnMiss for Recording {
-        fn decide(&self, miss: &Miss, _: &StoreStats) -> MissDecision {
+        fn sources(&self, miss: &Miss) -> &[Locator] {
             self.0
                 .lock()
                 .unwrap()
                 .push((miss.object, miss.scope.kind.clone()));
-            MissDecision::Refuse
+            &[]
         }
     }
     let (_root, service, node, frames) = pending_upload_fixture().await;

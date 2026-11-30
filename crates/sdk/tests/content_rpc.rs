@@ -290,7 +290,7 @@ async fn public_content_is_served_by_the_host_without_a_running_provider() {
     let acquired = recipient
         .acquire(
             &Scope::Owner,
-            Source::Peer {
+            Locator::Hellas {
                 id: ContentRef::for_bytes(b"public tokenizer bytes").id(),
                 seeds: vec![iroh::EndpointAddr::new(connection.remote_id())],
             },
@@ -298,7 +298,8 @@ async fn public_content_is_served_by_the_host_without_a_running_provider() {
             PinTarget {
                 name: public.clone(),
                 policy: PinPolicy::Owner,
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();

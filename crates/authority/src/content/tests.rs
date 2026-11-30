@@ -531,7 +531,7 @@ impl hellas_wire::WriteAuthorization for SourceGate {
 #[tokio::test]
 async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocation() {
     use hellas_rpc::services::content::Content;
-    use hellas_store::content::{DiskStore, IndexMode, Source};
+    use hellas_store::content::{DiskStore, IndexMode, Locator};
     use hellas_wire::ServiceMarker;
     let f = Fixture::new().await;
     let owner = f.service.for_caller(
@@ -615,7 +615,7 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
         acquiring
             .acquire(
                 &scope,
-                Source::Peer {
+                Locator::Hellas {
                     id: value.target.object().id(),
                     seeds: vec![source_node],
                 },
@@ -623,7 +623,8 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
                 PinTarget {
                     name: name("acquired"),
                     policy: PinPolicy::Owner,
-                },
+                }
+                .into(),
             )
             .await
     });

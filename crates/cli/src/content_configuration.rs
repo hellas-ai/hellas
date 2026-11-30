@@ -36,7 +36,7 @@ pub(crate) async fn add_content(
     store: &DiskStore,
     paths: Vec<PathBuf>,
 ) -> Result<()> {
-    use hellas_store::content::config::{Declaration, Object};
+    use hellas_store::content::config::Declaration;
     anyhow::ensure!(
         paths.is_empty()
             || !config
@@ -52,13 +52,11 @@ pub(crate) async fn add_content(
         for object in objects.into_values() {
             config.pins.insert(
                 format!("config/content-{index:04}"),
-                Declaration::Object(Object {
-                    url: None,
+                Declaration {
+                    expect: Some(object.id()),
                     bytes: Some(object.bytes()),
-                    expect: Some(object.id().to_string()),
-                    sha256: None,
-                    policy: None,
-                }),
+                    ..Default::default()
+                },
             );
             index += 1;
         }

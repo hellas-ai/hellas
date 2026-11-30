@@ -162,19 +162,20 @@ async fn fetches_the_reference_file_and_verifies_it() {
     let got = store
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
+            Locator::Hub(hellas_store::hf::ModelReference {
                 repo: Repo {
                     revision: sha.clone(),
                     default_branch: false,
                     ..repo
                 },
-                path: Some(path),
-            },
+                selector: Some(path),
+            }),
             Some(expected),
             PinTarget {
                 name: name.clone(),
                 policy: PinPolicy::Owner,
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();

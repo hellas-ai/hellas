@@ -340,30 +340,25 @@ impl<S: ContentStore + 'static> ContentHandler for ContentService<S> {
         impl Into<hellas_rpc::call::WithTrailer<pb::AcquireResponse>> + Send,
         WireStatus,
     > {
-        let source = w::source_from(required(r.source)?).map_err(status)?;
+        let source: Locator = r
+            .locator
+            .parse()
+            .map_err(|_| status(Error::Invalid("content locator")))?;
         let expect = r
             .expect
             .as_ref()
             .map(w::object)
             .transpose()
             .map_err(status)?;
-        use pb::acquire_request::Root;
-        let pin = match required(r.root)? {
-            Root::Pin(pin) => AcquirePin::Named(w::pin_target_from(pin).map_err(status)?),
-            Root::Automatic(root) => AcquirePin::Automatic {
-                policy: root
-                    .policy
-                    .map(w::policy_from)
-                    .transpose()
-                    .map_err(status)?,
-                alias: root.alias.map(PinName::new).transpose().map_err(status)?,
-            },
+        let roots = Roots {
+            policy: r.policy.map(w::policy_from).transpose().map_err(status)?,
+            alias: r.alias.map(PinName::new).transpose().map_err(status)?,
         };
         let scope = self.scope()?;
         let acquired = tokio::select! {
             biased;
             _ = scope.ended() => return Err(status(Error::Denied)),
-            acquired = self.store.acquire_with(&scope, source, expect, pin) => acquired.map_err(status)?,
+            acquired = self.store.acquire(&scope, source, expect, roots) => acquired.map_err(status)?,
         };
         Ok(self.reply(pb::AcquireResponse {
             target: Some(w::target(&acquired.target)),

@@ -252,13 +252,10 @@ impl LocalStore {
         owner.kind = ScopeKind::Owner;
         let mut acquired = std::collections::BTreeSet::new();
         for object in missing {
-            let decision = policy.decide(
-                &Miss {
-                    scope: scope.clone(),
-                    object,
-                },
-                &destination.data_pool().stats()?,
-            );
+            let miss = Miss {
+                scope: scope.clone(),
+                object,
+            };
             let pin = PinTarget {
                 name: PinName::new(format!(
                     "work/{}/{}/acquired/{}",
@@ -269,58 +266,53 @@ impl LocalStore {
                 policy: PinPolicy::Jobs,
             };
             let requester = (core.clone(), scope.clone());
-            if let MissDecision::Acquire { source } = decision {
-                destination
-                    .acquire_scoped(
-                        &owner,
-                        source,
-                        Some(object),
-                        AcquirePin::Named(pin),
-                        Some(requester),
-                    )
-                    .await?;
-                acquired.insert(object.id());
-                continue;
+            // Allow-listed sources first, then hints the policy follows,
+            // each charged before any egress.
+            let mut candidates: Vec<_> = policy
+                .sources(&miss)
+                .iter()
+                .map(|locator| (locator.clone(), None))
+                .collect();
+            if let (Some((caller, hints)), Some(policy)) = (hints, policy.hints()) {
+                candidates.extend(
+                    hints
+                        .sources(object.id())
+                        .iter()
+                        .filter(|locator| policy.follows(caller, locator))
+                        .map(|locator| (locator.clone(), Some(policy))),
+                );
             }
-            if let Some((caller, hints)) = hints
-                && let Some(policy) = policy.hints()
-            {
-                for locator in hints.sources(object.id()) {
-                    if !policy.follows(caller, locator) {
-                        continue;
-                    }
-                    let Ok(source) = locator.clone().into_source(Some(object.bytes()), None) else {
-                        continue;
-                    };
-                    // Each peer seed may cost up to the expected object.
-                    let attempts = match &source {
-                        Source::Peer { seeds, .. } => seeds.len() as u64,
-                        _ => 1,
-                    };
-                    if !attempts
+            for (locator, hint) in candidates {
+                // Each peer seed may cost up to the expected object.
+                let attempts = match &locator {
+                    Locator::Hellas { seeds, .. } => seeds.len() as u64,
+                    _ => 1,
+                };
+                if hint.is_some_and(|policy| {
+                    !attempts
                         .checked_mul(object.bytes())
                         .is_some_and(|bytes| policy.charge(*job, bytes))
-                    {
-                        continue;
+                }) {
+                    continue;
+                }
+                let outcome = destination
+                    .acquire_miss(
+                        &owner,
+                        locator,
+                        object,
+                        pin.clone(),
+                        requester.clone(),
+                        hint,
+                    )
+                    .await;
+                match outcome {
+                    Ok(()) => {
+                        acquired.insert(object.id());
+                        break;
                     }
-                    match destination
-                        .acquire_hint(
-                            &owner,
-                            source,
-                            object,
-                            pin.clone(),
-                            requester.clone(),
-                            policy,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            acquired.insert(object.id());
-                            break;
-                        }
-                        Err(Error::Denied) => return Err(Error::Denied),
-                        Err(_) => continue,
-                    }
+                    Err(Error::Denied) => return Err(Error::Denied),
+                    // A failed source leaves the object missing.
+                    Err(_) => {}
                 }
             }
         }

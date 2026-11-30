@@ -108,8 +108,15 @@ impl AvailableHubFile {
         let served = Self::serve(store, repo, path, bytes);
         let object = served.file.object;
         store
-            .set_on_miss(std::sync::Arc::new(AllowList {
-                fixed: [(object.id(), (object.bytes(), served.file.source()))].into(),
+            .set_on_miss(std::sync::Arc::new(MissPolicy {
+                allow_list: [(
+                    object.id(),
+                    Allowed {
+                        bytes: object.bytes(),
+                        locator: served.file.locator(),
+                    },
+                )]
+                .into(),
                 hints: None,
             }))
             .unwrap();

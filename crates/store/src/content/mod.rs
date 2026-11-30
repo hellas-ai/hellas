@@ -60,9 +60,7 @@ pub use local::{JobContent, LocalStore, VerifiedReader};
 pub use locator::{Locator, LocatorError, LocatorKind};
 pub use memory::MemoryStore;
 pub use page::{body_limit, chunk_page};
-pub use policy::{
-    AllowList, HintCaller, HintPolicy, Miss, MissDecision, OnMiss, Refuse, StoreStats,
-};
+pub use policy::{Allowed, HintCaller, HintPolicy, Miss, MissPolicy, OnMiss, StoreStats};
 pub use remote::RemoteStore;
 pub use reservation::Reservations;
 pub use server::{ContentService, UploadRequests};
@@ -119,6 +117,35 @@ pub enum PinPolicy {
     Public,
 }
 
+impl std::fmt::Display for PinPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owner => f.write_str("owner"),
+            Self::Jobs => f.write_str("jobs"),
+            Self::Granted => f.write_str("granted"),
+            Self::Public => f.write_str("public"),
+            Self::Channel(channel) => write!(f, "channel:{channel}"),
+        }
+    }
+}
+impl serde::Serialize for PinPolicy {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<'de> serde::Deserialize<'de> for PinPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl std::str::FromStr for PinPolicy {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self> {
@@ -151,12 +178,6 @@ pub struct PinTarget {
     pub policy: PinPolicy,
 }
 impl PinTarget {
-    fn automatic(self) -> AcquirePin {
-        AcquirePin::Automatic {
-            policy: Some(self.policy),
-            alias: Some(self.name),
-        }
-    }
     pub fn model_object(object: ContentRef) -> Result<Self> {
         Ok(Self {
             name: PinName::new(format!("models/{}", object.id()))?,
@@ -170,6 +191,15 @@ impl PinTarget {
                 policy: self.policy.clone(),
                 expires: None,
             }))
+    }
+}
+
+impl From<PinTarget> for Roots {
+    fn from(pin: PinTarget) -> Self {
+        Self {
+            policy: Some(pin.policy),
+            alias: Some(pin.name),
+        }
     }
 }
 
@@ -290,23 +320,6 @@ pub enum ScopeKind {
     Public,
 }
 
-#[derive(Clone, Debug)]
-pub enum Source {
-    Peer {
-        id: hellas_rpc::ContentId,
-        seeds: Vec<iroh::EndpointAddr>,
-    },
-    HfXet {
-        repo: crate::hf::Repo,
-        path: Option<String>,
-    },
-    Https {
-        url: url::Url,
-        sha256: Option<[u8; 32]>,
-        bytes: Option<u64>,
-    },
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub offset: u64,
@@ -341,13 +354,13 @@ pub struct Acquisition {
     pub commit: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub enum AcquirePin {
-    Named(PinTarget),
-    Automatic {
-        policy: Option<PinPolicy>,
-        alias: Option<PinName>,
-    },
+/// An acquisition is rooted at `object/ID`, plus `hf/ORG/REPO@SHA` for a
+/// whole Hub tree and an optional caller alias. New roots get `policy`
+/// (default owner); an existing root keeps its own.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    pub policy: Option<PinPolicy>,
+    pub alias: Option<PinName>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,19 +403,9 @@ pub trait ContentStore: Send + Sync {
     async fn acquire(
         &self,
         s: &Scope,
-        source: Source,
+        source: Locator,
         expect: Option<ContentRef>,
-        pin: PinTarget,
-    ) -> Result<Acquisition> {
-        self.acquire_with(s, source, expect, AcquirePin::Named(pin))
-            .await
-    }
-    async fn acquire_with(
-        &self,
-        s: &Scope,
-        source: Source,
-        expect: Option<ContentRef>,
-        pin: AcquirePin,
+        roots: Roots,
     ) -> Result<Acquisition>;
     async fn set_pin(
         &self,
@@ -438,14 +441,14 @@ macro_rules! impl_local_content {
             ) -> Result<UploadSession> {
                 self.$($access)+.upload(s, object, pin).await
             }
-            async fn acquire_with(
+            async fn acquire(
                 &self,
                 s: &Scope,
-                source: Source,
+                source: Locator,
                 expect: Option<ContentRef>,
-                pin: AcquirePin,
+                roots: Roots,
             ) -> Result<Acquisition> {
-                self.$($access)+.acquire_with(s, source, expect, pin).await
+                self.$($access)+.acquire(s, source, expect, roots).await
             }
             async fn set_pin(
                 &self,

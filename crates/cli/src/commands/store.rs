@@ -72,15 +72,12 @@ pub enum StoreCommand {
         /// Visibility for newly created roots (default owner). Existing roots retain their policy.
         #[arg(long)]
         policy: Option<PinPolicy>,
-        /// Expected ContentId; supply --bytes with it.
+        /// Expected ContentId, checked before anything is rooted.
         #[arg(long, requires = "bytes")]
-        expect: Option<String>,
-        /// Exact source bytes. Required with --expect or when HTTPS omits Content-Length.
-        #[arg(long)]
+        expect: Option<hellas_rpc::ContentId>,
+        /// Exact byte length of the expected object.
+        #[arg(long, requires = "expect")]
         bytes: Option<u64>,
-        /// Optional HTTPS transport digest; distinct from ContentId.
-        #[arg(long)]
-        sha256: Option<String>,
     },
     /// Set, enumerate or remove pins with compare-and-swap.
     Pin {
@@ -283,39 +280,16 @@ where
             policy: selected,
             expect,
             bytes,
-            sha256,
         } => {
             let expect = expect
-                .map(|id| -> CliResult<_> {
-                    Ok(ContentRef::new(
-                        id.parse()?,
-                        bytes.context("--expect requires --bytes")?,
-                    ))
-                })
-                .transpose()?;
+                .zip(bytes)
+                .map(|(id, bytes)| ContentRef::new(id, bytes));
             let alias = pin.map(PinName::new).transpose()?;
-            let policy = selected;
-            ensure!(
-                matches!(&source, Locator::Https(_)) || bytes.is_none() || expect.is_some(),
-                "HF and peer --bytes requires --expect"
-            );
-            let source = source.into_source(
-                bytes,
-                sha256
-                    .map(|sha| hellas_auth::hex::parse(&sha))
-                    .transpose()?,
-            )?;
-            let acquired = store
-                .acquire_with(
-                    &Scope::Owner,
-                    source,
-                    expect,
-                    AcquirePin::Automatic {
-                        policy,
-                        alias: alias.clone(),
-                    },
-                )
-                .await?;
+            let roots = Roots {
+                policy: selected,
+                alias: alias.clone(),
+            };
+            let acquired = store.acquire(&Scope::Owner, source, expect, roots).await?;
             if let Some(commit) = acquired.commit {
                 println!("commit\t{commit}");
             }
@@ -600,43 +574,6 @@ mod tests {
                 .contains("run the command against the daemon")
         }));
         assert!(!refused.exists());
-    }
-
-    #[tokio::test]
-    async fn source_byte_arguments_are_enforced_instead_of_silently_ignored() {
-        let store = MemoryStore::new(ram());
-        let node = iroh::SecretKey::from_bytes(&[9; 32]).public();
-        for source in [
-            format!("hf://org/repo@{}", "a".repeat(40)),
-            format!(
-                "hellas://{}?seed={node}",
-                ContentRef::for_bytes(b"peer").id()
-            ),
-        ] {
-            let error = execute(
-                &store,
-                StoreCommand::Acquire {
-                    source: source.parse().unwrap(),
-                    pin: Some("destination".into()),
-                    policy: None,
-                    expect: None,
-                    bytes: Some(1),
-                    sha256: None,
-                },
-                |_| async { anyhow::bail!("unexpected Resolve") },
-            )
-            .await
-            .unwrap_err();
-            assert!(error.to_string().contains("--bytes requires --expect"));
-        }
-        assert!(
-            store
-                .pins(&Scope::Owner, "", Cursor::default())
-                .await
-                .unwrap()
-                .pins
-                .is_empty()
-        );
     }
 
     #[test]

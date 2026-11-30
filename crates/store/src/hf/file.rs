@@ -334,11 +334,11 @@ impl PinnedFile {
         Ok(())
     }
 
-    pub(crate) fn source(&self) -> crate::content::Source {
-        crate::content::Source::HfXet {
+    pub(crate) fn locator(&self) -> crate::content::Locator {
+        crate::content::Locator::Hub(ModelReference {
             repo: self.repo.clone(),
-            path: Some(self.path.clone()),
-        }
+            selector: Some(self.path.clone()),
+        })
     }
 
     /// Make this verified object available to local execution jobs.
@@ -360,7 +360,7 @@ impl PinnedFile {
             .core
             .acquire_scoped(
                 &Scope::Owner,
-                self.source(),
+                self.locator(),
                 Some(self.object),
                 Publication::Model(pin),
                 None,

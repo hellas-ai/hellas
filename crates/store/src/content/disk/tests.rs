@@ -264,7 +264,7 @@ async fn invalid_acquired_tree_drops_private_files_and_cannot_fill_an_existing_p
             core.publish_acquired(
                 vec![(object, data, chunks)],
                 Target::Tree(object),
-                AcquirePin::Named(pin("bad")),
+                super::super::Publication::Named(pin("bad")),
                 None,
                 None,
             )
@@ -710,17 +710,13 @@ async fn acquired_pin_deletion_can_retry_after_sql_failure_even_when_work_has_en
         let (url, http, serving) = super::super::acquire::tests::https(b"weights");
         store.core.http = http;
         store
-            .set_on_miss(Arc::new(AllowList {
-                fixed: BTreeMap::from([(
+            .set_on_miss(Arc::new(MissPolicy {
+                allow_list: BTreeMap::from([(
                     object.id(),
-                    (
-                        object.bytes(),
-                        Source::Https {
-                            url,
-                            sha256: None,
-                            bytes: Some(object.bytes()),
-                        },
-                    ),
+                    Allowed {
+                        bytes: object.bytes(),
+                        locator: Locator::Https(url),
+                    },
                 )]),
                 hints: None,
             }))

@@ -14,7 +14,7 @@ pub(crate) struct Staged {
     chunks: Vec<Chunk>,
 }
 pub(super) const HTTPS_LENGTH_REQUIRED: &str =
-    "HTTPS response has no usable Content-Length; supply --bytes";
+    "HTTPS response has no usable Content-Length; supply --expect and --bytes";
 
 pub fn validate_https(url: &url::Url) -> Result<()> {
     if url.scheme() != "https"
@@ -65,13 +65,16 @@ fn hf_error(error: crate::hf::FetchError) -> Error {
 }
 #[derive(Clone)]
 pub(crate) enum Publication {
-    Acquire(AcquirePin),
+    Roots(Roots),
+    /// One internal pin: configuration staging or a work-lifetime acquisition.
+    Named(PinTarget),
+    /// The content root, plus a Jobs alias for model activation.
     Model(PinTarget),
 }
 
-impl From<AcquirePin> for Publication {
-    fn from(pin: AcquirePin) -> Self {
-        Self::Acquire(pin)
+impl From<Roots> for Publication {
+    fn from(roots: Roots) -> Self {
+        Self::Roots(roots)
     }
 }
 
@@ -88,11 +91,11 @@ async fn publish(
     let object = target.object();
     let published_alias = hub_alias
         .clone()
-        .filter(|_| matches!(pin, Publication::Acquire(AcquirePin::Automatic { .. })));
+        .filter(|_| matches!(pin, Publication::Roots(_)));
     let root = store
         .effect(scope, move |store| {
             store.require_ready()?;
-            if let Publication::Acquire(AcquirePin::Named(pin)) = &pin {
+            if let Publication::Named(pin) = &pin {
                 store.check_acquisition(pin, &requester)?;
             }
             store.publish_acquired(
@@ -117,17 +120,12 @@ async fn publish(
 }
 
 fn hf_tree_alias(repo: &crate::hf::Repo) -> Result<PinName> {
-    let prefix = if repo.kind == crate::hf::RepoKind::Dataset {
-        "hf-dataset"
-    } else {
-        "hf"
-    };
-    PinName::new(format!("{prefix}/{}@{}", repo.id, repo.revision))
+    PinName::new(format!("hf/{}@{}", repo.id, repo.revision))
 }
 pub(crate) async fn memory(
     store: &Core,
     scope: &Scope,
-    source: Source,
+    source: Locator,
     expect: Option<ContentRef>,
     pin: Publication,
     requester: Option<(Core, Scope)>,
@@ -135,17 +133,12 @@ pub(crate) async fn memory(
 ) -> Result<Acquisition> {
     let hinted = hint.is_some();
     match source {
-        Source::Https { url, sha256, bytes } => {
+        Locator::Https(url) => {
             validate_https(&url)?;
-            if let (Some(expect), Some(bytes)) = (expect, bytes)
-                && expect.bytes() != bytes
-            {
-                return Err(Error::Invalid("source length contract"));
-            }
-            // A declared length reserves before the request; otherwise the
+            // An expected object reserves before the request; otherwise the
             // response length reserves, and `fill` still verifies it exactly.
-            let declared = bytes
-                .or(expect.map(|object| object.bytes()))
+            let declared = expect
+                .map(|object| object.bytes())
                 .map(|bytes| Ok::<_, Error>((bytes, store.reserve(bytes)?)))
                 .transpose()?;
             let core = store.clone();
@@ -171,7 +164,7 @@ pub(crate) async fn memory(
                     }
                 };
                 let mut body = Buffer::new(&core, bytes, charge)?;
-                let chunks = body.fill(response.into_body().into_reader(), sha256, &core.pool)?;
+                let chunks = body.fill(response.into_body().into_reader(), None, &core.pool)?;
                 indexed_stage(body, expect, chunks)
             })
             .await
@@ -188,7 +181,7 @@ pub(crate) async fn memory(
             )
             .await
         }
-        Source::Peer { id, seeds } => {
+        Locator::Hellas { id, seeds } => {
             if expect.is_some_and(|expect| expect.id() != id) {
                 return Err(Error::Invalid("peer expectation"));
             }
@@ -233,27 +226,15 @@ pub(crate) async fn memory(
             }
             Err(super::locator::no_peer())
         }
-        Source::HfXet { mut repo, path } => {
-            repo.validate().map_err(hf_error)?;
+        Locator::Hub(crate::hf::ModelReference {
+            mut repo,
+            selector: path,
+        }) => {
             if let Some(path) = &path {
                 super::tree::validate_path(path, false)?;
             }
-            if hinted && (repo.default_branch || !crate::hf::immutable_sha(&repo.revision)) {
-                let core = store.clone();
-                let source = repo.clone();
-                repo.revision = tokio::task::spawn_blocking(move || {
-                    let default_branch = source.default_branch;
-                    core.hf(source)
-                        .resolve_revision(default_branch, &core.pool)
-                        .map_err(hf_error)
-                })
-                .await
-                .map_err(|_| Error::Invalid("resolve worker failed"))??;
-                repo.default_branch = false;
-            }
-            if !crate::hf::immutable_sha(&repo.revision) {
-                return Err(Error::Invalid("HF immutable commit"));
-            }
+            repo.revision = store.lock_hf(repo.clone()).await?;
+            repo.default_branch = false;
             let hub_alias = path.is_none().then(|| hf_tree_alias(&repo)).transpose()?;
             let core = store.clone();
             let source_repo = repo.clone();
@@ -266,11 +247,9 @@ pub(crate) async fn memory(
             let mut acquisition =
                 publish(store, scope, stages, root, pin, hub_alias, requester).await?;
             acquisition.commit = Some(repo.revision.clone());
-            if repo.kind == crate::hf::RepoKind::Model {
-                store
-                    .record_hub_files(&repo.id, &repo.revision, files)
-                    .await?;
-            }
+            store
+                .record_hub_files(&repo.id, &repo.revision, files)
+                .await?;
             Ok(acquisition)
         }
     }
@@ -595,13 +574,17 @@ impl Core {
         })
         .await
         .map_err(|_| Error::Invalid("resolve worker failed"))??;
-        let pin = AcquirePin::Automatic {
-            policy: None,
-            alias: None,
-        };
-        let object = publish(self, scope, stages, root, pin, Some(alias), None)
-            .await?
-            .object;
+        let object = publish(
+            self,
+            scope,
+            stages,
+            root,
+            Roots::default(),
+            Some(alias),
+            None,
+        )
+        .await?
+        .object;
         Ok((sha, object))
     }
 }

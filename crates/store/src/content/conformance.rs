@@ -527,13 +527,9 @@ async fn suite(mut case: Case) {
         worker
             .acquire(
                 &scope,
-                Source::Https {
-                    url: "https://example.invalid/file".parse().unwrap(),
-                    sha256: None,
-                    bytes: Some(1)
-                },
+                "https://example.invalid/file".parse().unwrap(),
                 None,
-                pin("bad", PinPolicy::Owner)
+                pin("bad", PinPolicy::Owner).into()
             )
             .await
             .is_err()
@@ -713,13 +709,11 @@ async fn suite(mut case: Case) {
         PinEvent::Resync { .. }
     ));
     drop(events);
-    // Both transport-SHA and canonical-ID mismatches leave no pin.
-    for (key, sha256, expect) in [
-        ("https", None, None),
-        ("bad-sha", Some([0; 32]), None),
+    // A canonical-ID mismatch leaves no pin.
+    for (key, expect) in [
+        ("https", None),
         (
             "bad-id",
-            None,
             Some(ContentRef::new(
                 hellas_rpc::ContentId::from_bytes([0; 32]),
                 16,
@@ -729,13 +723,13 @@ async fn suite(mut case: Case) {
         let (url, http, serving) = https(b"cold HTTPS bytes");
         case.core_mut().http = http;
         let client = case.client(Scope::Owner);
-        let source = Source::Https {
-            url,
-            sha256,
-            bytes: Some(16),
-        };
         let result = client
-            .acquire(&Scope::Owner, source, expect, pin(key, PinPolicy::Public))
+            .acquire(
+                &Scope::Owner,
+                Locator::Https(url),
+                expect,
+                pin(key, PinPolicy::Public).into(),
+            )
             .await;
         serving.join().unwrap();
         if key != "https" {
@@ -799,13 +793,9 @@ async fn suite(mut case: Case) {
     let error = client
         .acquire(
             &Scope::Owner,
-            Source::Https {
-                url,
-                sha256: None,
-                bytes: Some(target.bytes()),
-            },
+            Locator::Https(url),
             Some(target),
-            pin("https", PinPolicy::Public),
+            pin("https", PinPolicy::Public).into(),
         )
         .await
         .unwrap_err();
@@ -834,17 +824,11 @@ async fn suite(mut case: Case) {
     let client = case.client(Scope::Owner);
     for repo in ["private", "gated", "unknown"] {
         let error = client
-            .acquire_with(
+            .acquire(
                 &Scope::Owner,
-                Source::HfXet {
-                    repo: format!("hf://org/{repo}").parse().unwrap(),
-                    path: None,
-                },
+                format!("hf://org/{repo}").parse().unwrap(),
                 None,
-                AcquirePin::Automatic {
-                    policy: None,
-                    alias: None,
-                },
+                Roots::default(),
             )
             .await
             .unwrap_err();
@@ -874,17 +858,9 @@ async fn suite(mut case: Case) {
     let root = client
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: crate::hf::Repo {
-                    id: "org/repo".into(),
-                    kind: crate::hf::RepoKind::Model,
-                    revision: sha.clone(),
-                    default_branch: false,
-                },
-                path: None,
-            },
+            format!("hf://org/repo@{sha}").parse().unwrap(),
             None,
-            pin("hf", PinPolicy::Public),
+            pin("hf", PinPolicy::Public).into(),
         )
         .await
         .unwrap();
@@ -959,12 +935,12 @@ async fn suite(mut case: Case) {
     let got = client
         .acquire(
             &Scope::Owner,
-            Source::Peer {
+            Locator::Hellas {
                 id: ContentRef::for_bytes(b"peer bytes").id(),
                 seeds: vec![server.addr()],
             },
             Some(ContentRef::for_bytes(b"peer bytes")),
-            pin("peer", PinPolicy::Public),
+            pin("peer", PinPolicy::Public).into(),
         )
         .await
         .unwrap();
@@ -1139,17 +1115,9 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
     let acquired = owner
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: crate::hf::Repo {
-                    id: "org/repo".into(),
-                    kind: crate::hf::RepoKind::Model,
-                    revision: sha.clone(),
-                    default_branch: false,
-                },
-                path: None,
-            },
+            format!("hf://org/repo@{sha}").parse().unwrap(),
             Some(tree),
-            pin("models/org/repo", PinPolicy::Jobs),
+            pin("models/org/repo", PinPolicy::Jobs).into(),
         )
         .await
         .unwrap();

@@ -1,20 +1,16 @@
 use hellas_rpc::ContentRef;
 use hellas_store::content::*;
-fn pin() -> PinTarget {
-    PinTarget {
-        name: PinName::new("acquired".into()).unwrap(),
-        policy: PinPolicy::Owner,
+fn pin() -> Roots {
+    Roots {
+        policy: Some(PinPolicy::Owner),
+        alias: Some(PinName::new("acquired".into()).unwrap()),
     }
 }
 #[tokio::test]
 async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
     let pool = Reservations::ram(1024);
     let store = MemoryStore::new(pool.clone());
-    let source = Source::Https {
-        url: "https://example.invalid/file".parse().unwrap(),
-        sha256: None,
-        bytes: Some(1),
-    };
+    let source: Locator = "https://example.invalid/file".parse().unwrap();
     assert!(matches!(
         store.acquire(&Scope::Public, source, None, pin()).await,
         Err(Error::Denied)
@@ -28,11 +24,7 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
             store
                 .acquire(
                     &Scope::Owner,
-                    Source::Https {
-                        url: url.parse().unwrap(),
-                        sha256: None,
-                        bytes: Some(1)
-                    },
+                    Locator::Https(url.parse().unwrap()),
                     None,
                     pin()
                 )
@@ -50,7 +42,10 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
         store
             .acquire(
                 &Scope::Owner,
-                Source::HfXet { repo, path: None },
+                Locator::Hub(hellas_store::hf::ModelReference {
+                    repo,
+                    selector: None,
+                }),
                 None,
                 pin()
             )
@@ -59,37 +54,6 @@ async fn untrusted_scopes_cannot_acquire_and_invalid_sources_never_reserve() {
     );
     assert_eq!(pool.held(), 0);
 }
-#[tokio::test]
-async fn incorrect_declared_length_fails_before_starting_a_source() {
-    let pool = Reservations::ram(1024);
-    let store = MemoryStore::new(pool.clone());
-    let source = Source::Https {
-        url: "https://example.invalid/file".parse().unwrap(),
-        sha256: None,
-        bytes: Some(7),
-    };
-    assert!(
-        store
-            .acquire(
-                &Scope::Owner,
-                source,
-                Some(ContentRef::for_bytes(b"short")),
-                pin()
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(pool.held(), 0);
-    assert!(
-        store
-            .pins(&Scope::Owner, "", Cursor::default())
-            .await
-            .unwrap()
-            .pins
-            .is_empty()
-    );
-}
-
 mod support;
 #[tokio::test]
 async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_partial_pins() {
@@ -168,7 +132,7 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
     let peers = Pool::for_service::<Content>(client.clone(), PoolOptions::default());
     let pool = Reservations::ram(8 << 20);
     let store = MemoryStore::new(pool.clone()).with_peers(peers);
-    let source = Source::Peer {
+    let source = Locator::Hellas {
         id: root.object.id(),
         seeds: vec![first.addr(), server.addr()],
     };
@@ -177,9 +141,9 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
             &Scope::Owner,
             source.clone(),
             Some(root.object),
-            PinTarget {
-                name: PinName::new("peer".into()).unwrap(),
-                policy: PinPolicy::Public,
+            Roots {
+                policy: Some(PinPolicy::Public),
+                alias: Some(PinName::new("peer".into()).unwrap()),
             },
         )
         .await
@@ -211,10 +175,7 @@ async fn peer_acquisition_fetches_a_verified_tree_and_leaves_by_path_without_par
                 &Scope::Owner,
                 source,
                 Some(ContentRef::for_bytes(b"wrong")),
-                PinTarget {
-                    name: PinName::new("failed".into()).unwrap(),
-                    policy: PinPolicy::Owner
-                }
+                pin()
             )
             .await
             .is_err()

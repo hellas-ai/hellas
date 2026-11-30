@@ -37,22 +37,31 @@ immutable: an independent writer holding the same inode can change its bytes.
 The upper defaults to `<home>/store` (`--home` or `HELLAS_HOME` selects home) and takes the node durability; capacity defaults to available
 physical free space. Admission collects unpinned cache on demand; network-on-miss is refused by default.
 Declared pins must live under `config/` and default to `Jobs`. They can explicitly
-select `owner`, `jobs`, `granted` or `public`; Channel policy uses
-`policy = { channel = "ID" }`. A job reads only its
+select `owner`, `jobs`, `granted`, `public` or `channel:ID`. A job reads only its
 declared closure through Jobs or its own Channel pins. Public visibility alone
 does not grant job access. Config owns the targets and policies of `config/*` pins; every apply restores their declared values.
 
 HF files using legacy (pre-2026) Xet chunking are refused; content identity stays canonical CDC.
 
-Immutable Hub declarations use `hf://org/repo@COMMIT_SHA[/path]`.
-Object declarations can use `url` for a locator and specify `expect`,
-`bytes`, HTTPS `sha256` and `policy`. HTTPS declarations require both
-`expect` and the exact `bytes` length. CLI HTTPS acquisition also permits a
-length without `expect`. With no URL, `expect` and `bytes` name a local object. HF credentials come from `HF_TOKEN` or the node user's HF token
+A declaration has one shape: optional `locator`, `expect`, `bytes` and
+`policy`; unknown keys are rejected. Hub locators must name a commit,
+`hf://org/repo@COMMIT_SHA[/path]`. HTTPS and local declarations need both
+`expect` and the exact `bytes` length; without a `locator`, they name a lower
+object. HF credentials come from `HF_TOKEN` or the node user's HF token
 file and are sent only to HF HTTPS origins. Downloads stream on blocking
 workers with bounded reservations and the existing read/idle timeouts.
 
 ### Job source hints
+
+On a miss, a provider fetches only allow-listed objects and the hints it
+opts in to; by default it fetches nothing. An allow-list entry names the
+exact object and one locator:
+
+```toml
+[content.policy.on_miss.allow_list.CONTENT_ID]
+bytes = 3466626336
+locator = "hf://org/repo@COMMIT_SHA/model.gguf"
+```
 
 A remote job may carry unsigned hints naming locators for objects in its
 authenticated content closure. Hints sit outside the job identity, so a bad
@@ -76,7 +85,8 @@ proxy on such an address is refused too. `allow_private_addresses = true`
 lifts that check and logs a stronger warning; use it only on an isolated test
 network.
 
-`allow_list` entries take precedence. A Hub hint must name a single file, and
+`allow_list` entries are tried first and are not charged. A failed source
+leaves the object missing. A Hub hint must name a single file, and
 a Hellas hint must name a seed. Each attempt is charged the expected object
 size (per seed for Hellas) against the job and the provider before any
 egress, and keeps its charge if it fails. Budgets reset when the provider
@@ -119,14 +129,14 @@ hellas store --profile owner-profile.json pin rm alias
 
 A pin is a named garbage-collection root with a visibility policy. Acquire
 roots content at `object/CONTENT_ID`. Whole Hub repositories also get an
-`hf/ORG/REPO@SHA` alias (`hf-dataset/` for datasets). `--pin NAME` adds a
+`hf/ORG/REPO@SHA` alias. `--pin NAME` adds a
 caller alias in the same transaction. New roots default to `owner`.
 Acquiring or resolving an existing root preserves its policy and expiry.
 An explicit conflicting policy fails. Use `pin set` to change visibility.
 Pin mutations use fresh compare-and-swap
 metadata. `stat` and `read` accept `--path` within a tree; reads support byte
 ranges, and pin listing uses protocol pagination. HTTPS uses the response
-length when available. Supply `--bytes` if the server omits it.
+length unless `--expect ID --bytes N` names the object.
 `hellas://CONTENT_ID` reads the peer's public `object/CONTENT_ID` root.
 Append `?seed=NODE_ID[@IP:PORT]` to identify a peer, or repeat `seed=`
 to try several in order. Without a seed the acquisition fails with

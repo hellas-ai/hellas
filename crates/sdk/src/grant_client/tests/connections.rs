@@ -564,8 +564,8 @@ async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_ca
             test_support as common,
         };
         use hellas_store::content::{
-            ContentStore as _, Cursor, Error, Path, PinName, PinPolicy, PinTarget, PinValue,
-            RemoteStore, Reservations, Scope, Source, Target,
+            ContentStore as _, Cursor, Error, Locator, Path, PinName, PinPolicy, PinTarget,
+            PinValue, RemoteStore, Reservations, Scope, Target,
         };
         let f = Fixture::new().await;
         current(&f);
@@ -691,7 +691,7 @@ async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_ca
             remote
                 .acquire(
                     &Scope::Owner,
-                    Source::Peer {
+                    Locator::Hellas {
                         id: object.id(),
                         seeds: vec![pair.provider.addr()]
                     },
@@ -699,7 +699,8 @@ async fn exact_pin_content_reads_use_the_live_grant_on_the_authenticated_work_ca
                     PinTarget {
                         name: selected.clone(),
                         policy: PinPolicy::Owner
-                    },
+                    }
+                    .into(),
                 )
                 .await,
             Err(Error::Denied)

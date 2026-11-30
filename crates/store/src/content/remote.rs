@@ -453,34 +453,27 @@ where
         Ok(UploadSession::remote(object, remote, self.pool.clone()))
     }
 
-    async fn acquire_with(
+    async fn acquire(
         &self,
         scope: &Scope,
-        source: Source,
+        source: Locator,
         expect: Option<ContentRef>,
-        root: AcquirePin,
+        roots: Roots,
     ) -> Result<Acquisition> {
         if !matches!(scope.kind, ScopeKind::Owner) {
             return Err(Error::Denied);
         }
-        use pb::acquire_request::Root;
-        let root = match root {
-            AcquirePin::Named(pin) => Root::Pin(w::pin_target(&pin)),
-            AcquirePin::Automatic { policy, alias } => Root::Automatic(pb::AutomaticRoot {
-                policy: policy.as_ref().map(w::policy),
-                alias: alias.map(|name| name.as_str().to_owned()),
-            }),
-        };
         let hub = match &source {
-            Source::HfXet { repo, .. } => Some(repo.to_string()),
+            Locator::Hub(reference) => Some(reference.repo.to_string()),
             _ => None,
         };
         let response = self
             .client
             .acquire(pb::AcquireRequest {
-                source: Some(w::source(source)),
+                locator: source.to_string(),
                 expect: expect.map(super::page::wire_ref),
-                root: Some(root),
+                policy: roots.policy.as_ref().map(w::policy),
+                alias: roots.alias.map(|name| name.as_str().to_owned()),
             })
             .await
             .map_err(|status| {

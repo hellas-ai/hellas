@@ -1,5 +1,6 @@
-use super::{JobId, Locator, LocatorKind, Scope, Source};
+use super::{JobId, Locator, LocatorKind, Scope, config::Bytes};
 use hellas_rpc::{ContentId, ContentRef};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -17,36 +18,41 @@ pub struct Miss {
     pub scope: Scope,
     pub object: ContentRef,
 }
-pub enum MissDecision {
-    Refuse,
-    Acquire { source: Source },
-}
 pub trait OnMiss: Send + Sync {
-    fn decide(&self, miss: &Miss, stats: &StoreStats) -> MissDecision;
+    /// Sources the provider always follows for this miss, in order.
+    fn sources(&self, miss: &Miss) -> &[Locator];
 
     fn hints(&self) -> Option<&HintPolicy> {
         None
     }
 }
-pub struct Refuse;
-impl OnMiss for Refuse {
-    fn decide(&self, _: &Miss, _: &StoreStats) -> MissDecision {
-        MissDecision::Refuse
-    }
-}
-/// Administrator-fixed sources, plus any unsigned job hints the provider follows.
-pub struct AllowList {
-    pub fixed: BTreeMap<ContentId, (u64, Source)>,
+/// `content.policy.on_miss`: administrator-fixed sources, then any unsigned
+/// job hints the provider follows. Empty, the default, fetches nothing.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissPolicy {
+    #[serde(default)]
+    pub allow_list: BTreeMap<ContentId, Allowed>,
     pub hints: Option<HintPolicy>,
 }
-impl OnMiss for AllowList {
-    fn decide(&self, miss: &Miss, _: &StoreStats) -> MissDecision {
-        self.fixed
+/// An allow-listed object: only a miss of exactly this length is fetched.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allowed {
+    pub bytes: u64,
+    pub locator: Locator,
+}
+impl MissPolicy {
+    pub(crate) fn validate(&self) -> super::Result<()> {
+        self.hints.as_ref().map_or(Ok(()), HintPolicy::validate)
+    }
+}
+impl OnMiss for MissPolicy {
+    fn sources(&self, miss: &Miss) -> &[Locator] {
+        self.allow_list
             .get(&miss.object.id())
-            .filter(|(bytes, _)| *bytes == miss.object.bytes())
-            .map_or(MissDecision::Refuse, |(_, source)| MissDecision::Acquire {
-                source: source.clone(),
-            })
+            .filter(|allowed| allowed.bytes == miss.object.bytes())
+            .map_or(&[], |allowed| std::slice::from_ref(&allowed.locator))
     }
 
     fn hints(&self) -> Option<&HintPolicy> {
@@ -62,48 +68,55 @@ pub enum HintCaller {
 }
 
 /// Which callers' hints a provider follows, by locator kind, and the bytes
-/// those attempts may cost each job and the provider as a whole.
+/// those attempts may cost each job and the provider as a whole. HTTPS hints
+/// reach only public addresses unless `allow_private_addresses` is set.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HintPolicy {
     callers: BTreeSet<HintCaller>,
     kinds: BTreeSet<LocatorKind>,
-    per_job_bytes: u64,
-    total_bytes: u64,
+    per_job_bytes: Bytes,
+    total_bytes: Bytes,
+    #[serde(default)]
     allow_private_addresses: bool,
+    #[serde(skip)]
     spent: Mutex<(u64, BTreeMap<JobId, u64>)>,
 }
 
+/// Budgets reset whenever the provider installs the policy again.
+impl Clone for HintPolicy {
+    fn clone(&self) -> Self {
+        Self {
+            callers: self.callers.clone(),
+            kinds: self.kinds.clone(),
+            spent: Mutex::default(),
+            ..*self
+        }
+    }
+}
+
 impl HintPolicy {
-    pub fn new(
-        callers: BTreeSet<HintCaller>,
-        kinds: BTreeSet<LocatorKind>,
-        per_job_bytes: u64,
-        total_bytes: u64,
-        allow_private_addresses: bool,
-    ) -> super::Result<Self> {
-        if callers.is_empty() || kinds.is_empty() || per_job_bytes > total_bytes {
+    fn validate(&self) -> super::Result<()> {
+        if self.callers.is_empty()
+            || self.kinds.is_empty()
+            || self.per_job_bytes.0 > self.total_bytes.0
+        {
             return Err(super::Error::Invalid(
                 "source hint callers, kinds and budgets",
             ));
         }
-        if kinds.contains(&LocatorKind::Https) {
+        if self.kinds.contains(&LocatorKind::Https) {
             tracing::warn!(
                 "https source hints enabled: this provider will fetch URLs supplied by eligible callers"
             );
-            if allow_private_addresses {
+            if self.allow_private_addresses {
                 tracing::warn!(
                     "https source hints may reach loopback, private and link-local networks \
                      (including cloud metadata services): allow_private_addresses is set"
                 );
             }
         }
-        Ok(Self {
-            callers,
-            kinds,
-            per_job_bytes,
-            total_bytes,
-            allow_private_addresses,
-            spent: Mutex::default(),
-        })
+        Ok(())
     }
 
     /// The agent for an HTTPS hint. Unless private destinations are allowed,
@@ -135,7 +148,7 @@ impl HintPolicy {
         };
         let (total, jobs) = &mut *spent;
         let used = jobs.get(&job).copied().unwrap_or(0);
-        if bytes > self.total_bytes - *total || bytes > self.per_job_bytes - used {
+        if bytes > self.total_bytes.0 - *total || bytes > self.per_job_bytes.0 - used {
             return false;
         }
         *total += bytes;
@@ -223,17 +236,13 @@ mod tests {
         node
     }
     fn allow(node: &DiskStore, object: ContentRef, url: url::Url) {
-        node.set_on_miss(Arc::new(AllowList {
-            fixed: BTreeMap::from([(
+        node.set_on_miss(Arc::new(MissPolicy {
+            allow_list: BTreeMap::from([(
                 object.id(),
-                (
-                    object.bytes(),
-                    Source::Https {
-                        url,
-                        sha256: None,
-                        bytes: Some(object.bytes()),
-                    },
-                ),
+                Allowed {
+                    bytes: object.bytes(),
+                    locator: Locator::Https(url),
+                },
             )]),
             hints: None,
         }))
@@ -267,16 +276,13 @@ mod tests {
                 .is_empty()
         );
 
-        node.set_on_miss(Arc::new(AllowList {
-            fixed: BTreeMap::new(),
+        node.set_on_miss(Arc::new(MissPolicy {
+            allow_list: BTreeMap::new(),
             hints: Some(
-                HintPolicy::new(
-                    BTreeSet::from([HintCaller::Grant]),
-                    BTreeSet::from([LocatorKind::Https]),
-                    object.bytes(),
-                    object.bytes(),
-                    true,
-                )
+                serde_json::from_value(serde_json::json!({
+                    "callers": ["grant"], "kinds": ["https"], "allow_private_addresses": true,
+                    "per_job_bytes": object.bytes(), "total_bytes": object.bytes(),
+                }))
                 .unwrap(),
             ),
         }))
@@ -316,13 +322,9 @@ mod tests {
 
     #[test]
     fn every_attempt_is_charged_to_its_job_and_provider() {
-        let policy = HintPolicy::new(
-            BTreeSet::from([HintCaller::Paid]),
-            BTreeSet::from([LocatorKind::Https]),
-            5,
-            8,
-            false,
-        )
+        let policy: HintPolicy = serde_json::from_value(serde_json::json!({
+            "callers": ["paid"], "kinds": ["https"], "per_job_bytes": 5, "total_bytes": 8,
+        }))
         .unwrap();
         let other = JobId {
             id: hellas_auth::Digest::from_bytes([43; 32]),
@@ -338,11 +340,10 @@ mod tests {
     #[test]
     fn https_hints_are_off_unless_named_and_refuse_loopback_unless_allowed() {
         let hints = |kinds: &str, extra: &str| -> HintPolicy {
-            let config: crate::content::config::HintConfig = serde_json::from_str(&format!(
+            serde_json::from_str(&format!(
                 r#"{{"callers":["paid"],"kinds":[{kinds}],"per_job_bytes":1,"total_bytes":1{extra}}}"#
             ))
-            .unwrap();
-            config.policy().unwrap()
+            .unwrap()
         };
         let (url, http, serving) = super::super::acquire::tests::https(b"weights");
         let https = Locator::Https(url.clone());
@@ -453,7 +454,7 @@ mod tests {
                             hellas_xet::chunk(b"root"),
                         )],
                         Target::Object(reference),
-                        AcquirePin::Named(PinTarget {
+                        Publication::Named(PinTarget {
                             name: PinName::new("channel-private".into())?,
                             policy: PinPolicy::Channel(private_channel),
                         }),

@@ -1,4 +1,4 @@
-use super::{Error, Source, validate_https};
+use super::{Error, validate_https};
 use hellas_rpc::ContentId;
 use iroh::EndpointAddr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -34,25 +34,9 @@ impl Locator {
             Self::Https(_) => LocatorKind::Https,
         }
     }
-
-    pub fn into_source(
-        self,
-        bytes: Option<u64>,
-        sha256: Option<[u8; 32]>,
-    ) -> super::Result<Source> {
-        match self {
-            Self::Hellas { id, seeds } if sha256.is_none() => Ok(Source::Peer { id, seeds }),
-            Self::Hub(reference) if sha256.is_none() => Ok(Source::HfXet {
-                repo: reference.repo,
-                path: reference.selector,
-            }),
-            Self::Https(url) => Ok(Source::Https { url, bytes, sha256 }),
-            _ => Err(Error::Invalid("--sha256 requires a plain HTTPS locator")),
-        }
-    }
 }
 
-pub(super) fn seed(value: &str) -> super::Result<EndpointAddr> {
+fn seed(value: &str) -> super::Result<EndpointAddr> {
     let (node, ip) = value
         .split_once('@')
         .map_or((value, None), |(node, ip)| (node, Some(ip)));
@@ -66,7 +50,7 @@ pub(super) fn seed(value: &str) -> super::Result<EndpointAddr> {
     Ok(address)
 }
 
-pub(super) fn display_seed(seed: &EndpointAddr) -> String {
+fn display_seed(seed: &EndpointAddr) -> String {
     let mut value = seed.id.to_string();
     if let Some(ip) = seed.ip_addrs().next() {
         value.push('@');

@@ -88,7 +88,7 @@ impl Core {
                 pins: BTreeMap::new(),
                 acquired: BTreeMap::new(),
                 hub_files: BTreeMap::new(),
-                on_miss: Arc::new(Refuse),
+                on_miss: Arc::new(MissPolicy::default()),
                 work: BTreeMap::new(),
                 active: BTreeSet::new(),
                 generation: 0,
@@ -120,7 +120,7 @@ impl Core {
             .map(|(object, data, chunks)| (object.id(), Arc::new(Stored::new(data, chunks))))
             .collect();
         let name = match pin.into() {
-            Publication::Acquire(AcquirePin::Named(pin)) => {
+            Publication::Named(pin) => {
                 let name = pin.name.clone();
                 state.publish(objects, target, pin)?;
                 if let Some(owner) = owner {
@@ -135,7 +135,7 @@ impl Core {
                 let name = PinName::object(target.object().id());
                 let mut policies = BTreeMap::new();
                 match publication {
-                    Publication::Acquire(AcquirePin::Automatic { policy, alias }) => {
+                    Publication::Roots(Roots { policy, alias }) => {
                         for root in std::iter::once(&name)
                             .chain(hub_alias.iter())
                             .chain(alias.iter())
@@ -147,7 +147,7 @@ impl Core {
                         policies.insert(name.clone(), None);
                         policies.insert(alias.name, Some(alias.policy));
                     }
-                    Publication::Acquire(AcquirePin::Named(_)) => unreachable!(),
+                    Publication::Named(_) => unreachable!(),
                 }
                 let mut missing = Vec::new();
                 for (root, policy) in policies {
@@ -1377,18 +1377,14 @@ impl ContentStore for Core {
         })
         .await
     }
-    async fn acquire_with(
+    async fn acquire(
         &self,
         s: &Scope,
-        source: Source,
+        source: Locator,
         expect: Option<ContentRef>,
-        pin: AcquirePin,
+        roots: Roots,
     ) -> Result<Acquisition> {
-        let pin = match pin {
-            AcquirePin::Named(named) => named.automatic(),
-            automatic => automatic,
-        };
-        self.acquire_scoped(s, source, expect, pin, None).await
+        self.acquire_scoped(s, source, expect, roots, None).await
     }
     async fn set_pin(
         &self,
@@ -1497,7 +1493,7 @@ impl Core {
     pub(crate) async fn acquire_scoped(
         &self,
         s: &Scope,
-        mut source: Source,
+        source: Locator,
         expect: Option<ContentRef>,
         pin: impl Into<Publication>,
         requester: Option<(Core, Scope)>,
@@ -1506,23 +1502,14 @@ impl Core {
         if !matches!(s.kind, ScopeKind::Owner) {
             return Err(Error::Denied);
         }
-        if let Publication::Acquire(AcquirePin::Automatic { alias, .. }) = &pin {
-            if alias
-                .as_ref()
-                .is_some_and(|name| name.as_str().starts_with("config/"))
-            {
-                return Err(Error::Invalid(
-                    "config/ pins belong to content configuration",
-                ));
-            }
-            if let Source::HfXet { repo, path } = &mut source {
-                if let Some(path) = path {
-                    super::tree::validate_path(path, false)?;
-                }
-                self.access(s, |core| core.require_ready()).await?;
-                repo.revision = self.lock_hf(repo.clone()).await?;
-                repo.default_branch = false;
-            }
+        if let Publication::Roots(Roots {
+            alias: Some(alias), ..
+        }) = &pin
+            && alias.as_str().starts_with("config/")
+        {
+            return Err(Error::Invalid(
+                "config/ pins belong to content configuration",
+            ));
         }
         let scope = s.clone();
         self.retry_capacity(s, move |core| {
@@ -1536,7 +1523,7 @@ impl Core {
                 let (checking_pin, checking_requester) = (pin.clone(), requester.clone());
                 core.access(&scope, move |core| {
                     core.require_ready()?;
-                    if let Publication::Acquire(AcquirePin::Named(pin)) = &checking_pin {
+                    if let Publication::Named(pin) = &checking_pin {
                         core.check_acquisition(pin, &checking_requester)?;
                     }
                     Ok(())
@@ -1548,17 +1535,24 @@ impl Core {
         .await
     }
 
-    /// Fetch only the expected object from a hint, once: a retry would spend
-    /// bytes its charge does not cover.
-    pub(crate) async fn acquire_hint(
+    /// Fetch one missing closure object for its work requester. A hint is
+    /// tried once: a retry would spend bytes its charge does not cover.
+    pub(crate) async fn acquire_miss(
         &self,
         scope: &Scope,
-        source: Source,
+        source: Locator,
         expected: ContentRef,
         pin: PinTarget,
         requester: (Core, Scope),
-        policy: &HintPolicy,
+        hint: Option<&HintPolicy>,
     ) -> Result<()> {
+        let Some(policy) = hint else {
+            let pin = Publication::Named(pin);
+            return self
+                .acquire_scoped(scope, source, Some(expected), pin, Some(requester))
+                .await
+                .map(|_| ());
+        };
         let checking = requester.clone();
         let named = pin.clone();
         self.access(scope, move |core| {
@@ -1571,7 +1565,7 @@ impl Core {
             biased;
             () = live.ended() => Err(Error::Denied),
             outcome = super::acquire::memory(
-                self, scope, source, Some(expected), AcquirePin::Named(pin).into(), Some(requester), Some(policy),
+                self, scope, source, Some(expected), Publication::Named(pin), Some(requester), Some(policy),
             ) => outcome.map(|_| ()),
         }
     }

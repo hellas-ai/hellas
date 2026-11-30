@@ -1,7 +1,6 @@
 mod hub_responses;
 
 use super::*;
-use sha2::{Digest as _, Sha256};
 use std::{io::Read, sync::Arc};
 use std::{
     io::{BufRead, Write},
@@ -14,6 +13,12 @@ fn pin(name: &str) -> PinTarget {
         name: PinName::new(name.into()).unwrap(),
         policy: PinPolicy::Public,
     }
+}
+fn hub_file(repo: crate::hf::Repo, path: Option<&str>) -> Locator {
+    Locator::Hub(crate::hf::ModelReference {
+        repo,
+        selector: path.map(Into::into),
+    })
 }
 fn path(name: &str) -> Path {
     Path::new(PinName::new(name.into()).unwrap(), String::new()).unwrap()
@@ -88,22 +93,17 @@ pub(crate) fn https_with(
 }
 
 #[tokio::test]
-async fn cold_https_acquisition_pins_only_verified_bytes_and_sha_is_not_the_id() {
+async fn cold_https_acquisition_roots_only_verified_bytes() {
     let (url, http, serving) = https(b"canonical HTTPS bytes");
     let pool = Reservations::ram(10_000);
     let mut store = MemoryStore::new(pool.clone());
     store.core.http = http;
-    let sha: [u8; 32] = Sha256::digest(b"canonical HTTPS bytes").into();
     let got = store
-        .acquire_with(
+        .acquire(
             &Scope::Owner,
-            Source::Https {
-                url,
-                sha256: Some(sha),
-                bytes: None,
-            },
+            Locator::Https(url),
             None,
-            AcquirePin::Automatic {
+            Roots {
                 policy: Some(PinPolicy::Public),
                 alias: None,
             },
@@ -112,7 +112,6 @@ async fn cold_https_acquisition_pins_only_verified_bytes_and_sha_is_not_the_id()
         .unwrap();
     serving.join().unwrap();
     assert_eq!(got.object, ContentRef::for_bytes(b"canonical HTTPS bytes"));
-    assert_ne!(got.object.id().as_bytes(), &sha);
     assert_eq!(got.root.as_str(), format!("object/{}", got.object.id()));
     let mut read = store
         .read(
@@ -131,23 +130,19 @@ async fn cold_https_acquisition_pins_only_verified_bytes_and_sha_is_not_the_id()
 }
 
 #[tokio::test]
-async fn mismatched_https_expectation_or_transport_digest_leaves_no_pin_or_ram() {
-    for wrong_sha in [false, true] {
+async fn mismatched_https_expectation_leaves_no_pin_or_ram() {
+    {
         let (url, http, serving) = https(b"never publish me");
         let pool = Reservations::ram(10_000);
         let mut store = MemoryStore::new(pool.clone());
         store.core.http = http;
-        let expect = (!wrong_sha).then(|| ContentRef::for_bytes(b"wrong content id"));
+        let expect = Some(ContentRef::for_bytes(b"wrong content id"));
         let result = store
             .acquire(
                 &Scope::Owner,
-                Source::Https {
-                    url,
-                    sha256: wrong_sha.then_some([0; 32]),
-                    bytes: Some(16),
-                },
+                Locator::Https(url),
                 expect,
-                pin("failed"),
+                pin("failed").into(),
             )
             .await;
         serving.join().unwrap();
@@ -369,7 +364,7 @@ async fn resolve_tree_fetches_git_files_but_not_weights_and_missing_weights_stay
         &Scope::Owner,
         stages,
         root,
-        AcquirePin::Named(pin("resolved")),
+        Publication::Named(pin("resolved")),
         None,
         None,
     )
@@ -427,13 +422,9 @@ async fn disk_cold_https_streams_an_object_larger_than_any_tree_without_ram_mate
     let acquired = store
         .acquire(
             &Scope::Owner,
-            Source::Https {
-                url,
-                sha256: None,
-                bytes: Some(data.len() as u64),
-            },
+            Locator::Https(url),
             None,
-            pin("large"),
+            pin("large").into(),
         )
         .await
         .unwrap();
@@ -565,15 +556,11 @@ async fn model_activation_adds_jobs_alias_without_changing_owner_root() {
     let (url, http, seed) = https(body);
     store.core.http = http;
     store
-        .acquire_with(
+        .acquire(
             &Scope::Owner,
-            Source::Https {
-                url,
-                sha256: None,
-                bytes: None,
-            },
+            Locator::Https(url),
             Some(object),
-            AcquirePin::Automatic {
+            Roots {
                 policy: Some(PinPolicy::Owner),
                 alias: None,
             },
@@ -641,12 +628,9 @@ async fn hub_provenance_requires_a_verified_file_at_an_immutable_revision() {
     store
         .acquire(
             &Scope::Owner,
-            Source::HfXet {
-                repo: repo(crate::hf::RepoKind::Model),
-                path: Some("config.json".into()),
-            },
+            hub_file(repo(crate::hf::RepoKind::Model), Some("config.json")),
             Some(config),
-            pin("config"),
+            pin("config").into(),
         )
         .await
         .unwrap();
@@ -695,12 +679,9 @@ async fn lfs_without_xet_id_requires_matching_sha_and_canonical_content() {
         let result = store
             .acquire(
                 &Scope::Owner,
-                Source::HfXet {
-                    repo: repo(crate::hf::RepoKind::Model),
-                    path: Some("weights.bin".into()),
-                },
+                hub_file(repo(crate::hf::RepoKind::Model), Some("weights.bin")),
                 Some(expected),
-                pin("weights"),
+                pin("weights").into(),
             )
             .await;
         serving.join().unwrap();
@@ -762,14 +743,11 @@ async fn automatic_hub_acquisition_locks_once_and_roots_the_alias() {
     let alias = PinName::new("models/current".into()).unwrap();
     let owner = Scope::Owner;
     let acquire = |repo: &str, path, alias| {
-        store.acquire_with(
+        store.acquire(
             &owner,
-            Source::HfXet {
-                repo: repo.parse().unwrap(),
-                path,
-            },
+            hub_file(repo.parse().unwrap(), path),
             None,
-            AcquirePin::Automatic {
+            Roots {
                 policy: Some(PinPolicy::Jobs),
                 alias,
             },
@@ -786,7 +764,7 @@ async fn automatic_hub_acquisition_locks_once_and_roots_the_alias() {
     assert!(matches!(tree.target, Target::Tree(_)));
     let leaf = acquire(
         &format!("hf://org/repo@{sha}"),
-        Some("sub/model.json".into()),
+        Some("sub/model.json"),
         Some(alias.clone()),
     )
     .await
