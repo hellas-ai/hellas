@@ -102,7 +102,7 @@ mod tests {
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
-        let dispatch = tracing::Dispatch::new(
+        let dispatch = hellas_rpc::observe::scoped_dispatch(
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("headers"))),
         );

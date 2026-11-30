@@ -11,6 +11,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tracing::instrument::WithSubscriber;
 
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<Mutex<String>>);
@@ -147,10 +148,10 @@ async fn unsuccessful_fetch_never_logs_or_returns_the_upstream_body() {
     .await;
 
     let logs = CapturedLogs::default();
-    // Keep this subscriber installed for the test binary: other HTTP tests
-    // also register the shared warning callsite on their runtime threads.
-    tracing::subscriber::set_global_default(logs.clone()).unwrap();
-    let Err(error) = execute_test_request(endpoint).await else {
+    let Err(error) = execute_test_request(endpoint)
+        .with_subscriber(hellas_rpc::observe::scoped_dispatch(logs.clone()))
+        .await
+    else {
         panic!("HTTP error unexpectedly passed");
     };
     let message = error.to_string();
