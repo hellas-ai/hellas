@@ -1343,7 +1343,7 @@ fn backend_failed(error: &ExecutionError) -> bool {
         ExecutionError::RecoveryRequired | ExecutionError::Io(_) => true,
         ExecutionError::Grant(error) => matches!(
             error,
-            G::RecoveryRequired | G::Timeout | G::Wire(_) | G::Client(_) | G::Refused { .. }
+            G::RecoveryRequired | G::Timeout { .. } | G::Wire(_) | G::Client(_) | G::Refused { .. }
         ),
         _ => false,
     }
@@ -1562,7 +1562,7 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
     };
     if matches!(
         e,
-        GrantClientError::Timeout | GrantClientError::AdmissionExpired
+        GrantClientError::Timeout { .. } | GrantClientError::AdmissionExpired
     ) {
         return WorkGatewayError::Timeout(Box::new(e));
     }
