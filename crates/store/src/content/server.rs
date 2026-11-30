@@ -12,37 +12,6 @@ pub struct ContentService<S> {
     /// Shared only with the trusted host, which widens Work after root validation.
     scope: Arc<Mutex<Scope>>,
 }
-macro_rules! resolve_handler {
-    ($store:ty) => {
-        impl hellas_rpc::services::resolve::ResolveHandler for ContentService<$store> {
-            async fn resolve(
-                &self,
-                request: hellas_rpc::pb::resolve::ResolveRequest,
-                _: TransportContext,
-            ) -> std::result::Result<
-                impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::resolve::ResolveResponse>>
-                + Send,
-                WireStatus,
-            > {
-                let repo: crate::hf::Repo = request
-                    .uri
-                    .parse()
-                    .map_err(|_| status(Error::Invalid("HF URI")))?;
-                let (commit_sha, object) = self
-                    .store
-                    .resolve_hf(&self.scope()?, repo)
-                    .await
-                    .map_err(status)?;
-                Ok(self.reply(hellas_rpc::pb::resolve::ResolveResponse {
-                    commit_sha,
-                    tree: Some(super::page::wire_ref(object)),
-                }))
-            }
-        }
-    };
-}
-resolve_handler!(MemoryStore);
-resolve_handler!(DiskStore);
 impl<S> Clone for ContentService<S> {
     fn clone(&self) -> Self {
         Self {

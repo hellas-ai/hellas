@@ -9,7 +9,7 @@ use hellas_authority::{
     test_support as common,
 };
 use hellas_channel::test_support::actors::ROOT;
-use hellas_rpc::{ContentRef, pb::resolve, services::resolve::ResolveClientImpl};
+use hellas_rpc::ContentRef;
 use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
 use hellas_store::content::*;
 
@@ -140,15 +140,6 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         .await
         .unwrap();
     assert!(remote.collect(&Scope::Owner).await.unwrap().objects > 0);
-    // Resolve is mounted on the same authenticated connection, with its own operation.
-    assert!(
-        ResolveClientImpl::new(client.transport().clone())
-            .resolve(resolve::ResolveRequest {
-                uri: "https://not-an-hf-uri.invalid".into()
-            })
-            .await
-            .is_err()
-    );
     // Revoke a credential after declaration; the next local effect must fail.
     let private = b"revoked before payload";
     let mut upload = remote

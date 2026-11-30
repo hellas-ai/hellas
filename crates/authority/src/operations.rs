@@ -33,7 +33,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation::new(crate::content::ACQUIRE, Scope::Host, Mount::Host),
     Operation::new(crate::content::SET_PIN, Scope::Host, Mount::Host),
     Operation::new(crate::content::COLLECT, Scope::Host, Mount::Host),
-    Operation::new(crate::content::RESOLVE, Scope::Host, Mount::Host),
     Operation::new(node::HOST_STATUS, Scope::Host, Mount::Host),
     Operation::new(node::HOST_CONFIGURE, Scope::Host, Mount::Host),
     Operation::new(node::HOST_CANCEL_JOB, Scope::Host, Mount::Host),

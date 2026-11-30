@@ -5,13 +5,12 @@ use clap::{Args, Subcommand};
 use futures::StreamExt as _;
 use hellas_authority::{authenticator::Authenticator, node::SessionKey};
 use hellas_private::StoreLocation;
-use hellas_rpc::{ContentRef, services::resolve::ResolveClientImpl};
+use hellas_rpc::ContentRef;
 use hellas_sdk::identity::LocalIdentity;
 use hellas_sdk::node_control::profile::ClientProfile;
 use hellas_store::content::{self, config::Reconciler, owner_pin as find_pin, *};
-use hellas_store::hf::Repo;
 use hellas_wire::StreamTransport;
-use std::{future::Future, io::Write as _, net::SocketAddr, path::PathBuf};
+use std::{io::Write as _, net::SocketAddr, path::PathBuf};
 
 #[derive(Args)]
 pub struct StoreArgs {
@@ -86,8 +85,6 @@ pub enum StoreCommand {
     },
     /// Collect unpinned upper objects.
     Collect,
-    /// Resolve an HF revision once, printing its immutable SHA and tree reference.
-    Resolve { source: Repo },
 }
 
 #[derive(Subcommand)]
@@ -168,11 +165,7 @@ pub async fn run(
                     .apply(&store, config)
                     .await?;
             }
-            let resolving = store.clone();
-            execute(&store, args.command, move |repo| async move {
-                Ok(resolving.resolve_hf(&Scope::Owner, repo).await?)
-            })
-            .await
+            execute(&store, args.command).await
         }
         .await;
         store.close().await;
@@ -217,25 +210,10 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: Send + 'static,
 {
-    let resolver = ResolveClientImpl::new(transport.clone());
-    let store = RemoteStore::new(transport, ram());
-    execute(&store, command, move |repo| async move {
-        let reply = resolver
-            .resolve(hellas_rpc::pb::resolve::ResolveRequest { uri: repo.uri() })
-            .await?;
-        let tree = reply.tree.context("Resolve reply has no tree")?;
-        let object = ContentRef::new(hellas_rpc::ContentId::from_slice(&tree.id)?, tree.bytes);
-        Ok((reply.commit_sha, object))
-    })
-    .await
+    execute(&RemoteStore::new(transport, ram()), command).await
 }
 
-async fn execute<S, F, R>(store: &S, command: StoreCommand, resolve: F) -> CliResult<()>
-where
-    S: ContentStore,
-    F: FnOnce(Repo) -> R,
-    R: Future<Output = CliResult<(String, ContentRef)>>,
-{
+async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult<()> {
     match command {
         StoreCommand::Index { .. } => unreachable!("index handled before connection"),
         StoreCommand::Stat { pin, path } => {
@@ -364,11 +342,6 @@ where
         StoreCommand::Collect => {
             let result = store.collect(&Scope::Owner).await?;
             println!("objects\t{}\nbytes\t{}", result.objects, result.bytes);
-        }
-        StoreCommand::Resolve { source } => {
-            let (sha, tree) = resolve(source).await?;
-            println!("commit\t{sha}");
-            target(Target::Tree(tree));
         }
     }
     Ok(())
@@ -662,7 +635,6 @@ mod tests {
             vec!["read", "weights"],
             vec!["collect"],
             vec!["pin", "ls"],
-            vec!["resolve", "hf://org/repo"],
             vec![
                 "acquire",
                 "hf://org/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

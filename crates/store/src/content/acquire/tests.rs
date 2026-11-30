@@ -344,64 +344,6 @@ fn legacy_hf_chunking_is_refused_before_writing_with_a_specific_store_error() {
 }
 
 #[tokio::test]
-async fn resolve_tree_fetches_git_files_but_not_weights_and_missing_weights_stay_missing() {
-    let sha = "a".repeat(40);
-    let weight = ContentRef::for_bytes(b"a model weight");
-    let (base, serving) = hub(|_| {
-        vec![(format!("/api/models/org/repo/tree/{sha}?recursive=true"),200,
-        serde_json::json!([{"type":"file","path":"weights.bin","size":weight.bytes(),"xetHash":weight.id().to_string()},{"type":"file","path":"tokenizer.json","size":2}]).to_string().into_bytes()),
-        (format!("/org/repo/resolve/{sha}/tokenizer.json"),200,b"{}".to_vec())]
-    });
-    let cas = crate::hf::HfCas::new(repo(crate::hf::RepoKind::Model)).with_hub(base);
-    let pool = Reservations::ram(16 << 20);
-    let (stages, root, _) =
-        hf_stages(&cas, &Core::new(pool.clone()), None, None, false, false).unwrap();
-    serving.join().unwrap();
-    assert!(!stages.contains_key(&weight.id()));
-    let store = MemoryStore::new(pool.clone());
-    publish(
-        &store.core,
-        &Scope::Owner,
-        stages,
-        root,
-        Publication::Named(pin("resolved")),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(pool.held(), root.object().bytes() + 2);
-    assert!(
-        store
-            .stat(&Scope::Public, &path("resolved"))
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let mut tokenizer = store
-        .read(
-            &Scope::Public,
-            &Path::new(pin("resolved").name, "tokenizer.json".into()).unwrap(),
-            0..2,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        tokenizer.bytes.next().await.unwrap().unwrap().as_ref(),
-        b"{}"
-    );
-    assert!(matches!(
-        store
-            .stat(
-                &Scope::Public,
-                &Path::new(pin("resolved").name, "weights.bin".into()).unwrap()
-            )
-            .await,
-        Err(Error::Missing)
-    ));
-}
-
-#[tokio::test]
 async fn disk_cold_https_streams_an_object_larger_than_any_tree_without_ram_materialization() {
     let data: &'static [u8] = Box::leak(vec![9; MAX_TREE_BYTES + 1].into_boxed_slice());
     let (url, http, serving) = https(data);
@@ -442,99 +384,6 @@ async fn disk_cold_https_streams_an_object_larger_than_any_tree_without_ram_mate
         actual.extend_from_slice(&chunk.unwrap());
     }
     assert_eq!(actual, data[120_000..140_000]);
-}
-
-#[tokio::test]
-async fn disk_resolve_obeys_recovery_and_reclaims_before_retrying_the_same_commit() {
-    let directory = tempfile::tempdir().unwrap();
-    let tokenizer = ContentRef::for_bytes(b"{}");
-    let tree = Tree::new(vec![("tokenizer.json".into(), Target::Object(tokenizer))]).unwrap();
-    let capacity = tree.bytes().len() as u64 + tokenizer.bytes();
-    let mut store = DiskStore::open(
-        hellas_private::StoreLocation::for_test(directory.path()),
-        vec![],
-        IndexMode::Resume,
-        Some(capacity),
-        Reservations::ram(32 << 20),
-        false,
-    )
-    .await
-    .unwrap();
-    store.core.hf_hub = Some("http://127.0.0.1:1".into());
-    let repo: crate::hf::Repo = "hf://org/repo".parse().unwrap();
-    assert!(matches!(
-        store.resolve_hf(&Scope::Owner, repo.clone()).await,
-        Err(Error::Denied)
-    ));
-    store.finish_recovery().await.unwrap();
-    let cached = vec![17; capacity as usize];
-    let mut upload = store
-        .upload(
-            &Scope::Owner,
-            ContentRef::for_bytes(&cached),
-            Some(pin("cached")),
-        )
-        .await
-        .unwrap();
-    upload
-        .declare(&hellas_xet::chunk(&cached), true)
-        .await
-        .unwrap();
-    upload.accept_chunk(&cached).await.unwrap();
-    let value = store
-        .pins(&Scope::Owner, "cached", Cursor::default())
-        .await
-        .unwrap()
-        .pins
-        .remove(0)
-        .1;
-    store
-        .set_pin(&Scope::Owner, &pin("cached").name, Some(&value), None)
-        .await
-        .unwrap();
-    let sha = "a".repeat(40);
-    let (base, serving) = hub(|_| {
-        let listing = serde_json::json!([{"type":"file","path":"tokenizer.json","size":2}])
-            .to_string()
-            .into_bytes();
-        vec![
-            (
-                "/api/models/org/repo".into(),
-                200,
-                serde_json::json!({"sha":sha}).to_string().into_bytes(),
-            ),
-            (
-                format!("/api/models/org/repo/tree/{sha}?recursive=true"),
-                200,
-                listing.clone(),
-            ),
-            (
-                format!("/api/models/org/repo/tree/{sha}?recursive=true"),
-                200,
-                listing,
-            ),
-            (
-                format!("/org/repo/resolve/{sha}/tokenizer.json"),
-                200,
-                b"{}".to_vec(),
-            ),
-        ]
-    });
-    store.core.hf_hub = Some(base);
-    let (resolved, object) = store.resolve_hf(&Scope::Owner, repo).await.unwrap();
-    serving.join().unwrap();
-    assert_eq!(resolved, sha);
-    assert_eq!(object, ContentRef::for_bytes(&tree.bytes()));
-    assert_eq!(store.stats().unwrap().used, capacity);
-    assert_eq!(store.stats().unwrap().outstanding, 0);
-    assert!(
-        !directory
-            .path()
-            .join("objects")
-            .join(ContentRef::for_bytes(&cached).id().to_string())
-            .exists()
-    );
-    store.close().await;
 }
 
 #[tokio::test]
@@ -785,7 +634,12 @@ async fn automatic_hub_acquisition_locks_once_and_roots_the_alias() {
         tree.target
     );
     store
-        .resolve_hf(&owner, format!("hf://org/repo@{sha}").parse().unwrap())
+        .acquire(
+            &owner,
+            format!("hf://org/repo@{sha}").parse().unwrap(),
+            None,
+            Roots::default(),
+        )
         .await
         .unwrap();
     let hub_alias = PinName::new(format!("hf/org/repo@{sha}")).unwrap();
@@ -796,7 +650,7 @@ async fn automatic_hub_acquisition_locks_once_and_roots_the_alias() {
         assert_eq!(
             pin.policy,
             PinPolicy::Jobs,
-            "resolve preserves acquisition visibility"
+            "reacquiring preserves acquisition visibility"
         );
         assert_eq!(pin.target, tree.target);
     }

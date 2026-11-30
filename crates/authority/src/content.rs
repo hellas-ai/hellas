@@ -20,7 +20,6 @@ pub const UPLOAD: &str = "content.upload";
 pub const ACQUIRE: &str = "content.acquire";
 pub const SET_PIN: &str = "content.pin.set";
 pub const COLLECT: &str = "content.collect";
-pub const RESOLVE: &str = "content.resolve";
 
 /// A grant follows this exact name across CAS/removal/recreation, while its
 /// policy is Granted. Owner policy and removal always close visibility.
@@ -412,10 +411,7 @@ impl NodeCoordinator {
         scope: Scope,
         operation: &'static str,
     ) -> Result<(Scope, hellas_wire::WriteAuthority), NodeStoreError> {
-        if !matches!(
-            operation,
-            READ | UPLOAD | ACQUIRE | SET_PIN | COLLECT | RESOLVE
-        ) {
+        if !matches!(operation, READ | UPLOAD | ACQUIRE | SET_PIN | COLLECT) {
             return Err(AuthorityError::Denied.into());
         }
         let mut store = self.writer().await?;

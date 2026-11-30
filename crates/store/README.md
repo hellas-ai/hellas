@@ -110,15 +110,12 @@ authentication failures never fall back locally. Local-grant defaults to its
 own authority-local upper. `index` remains local and only writes derived
 index metadata, so it can prepare lowers while the daemon owns the store.
 
-Both `resolve` and `acquire` lock a mutable Hub ref to one commit. Resolve
-prints the commit and roots the repository tree without downloading weights.
-Acquire fetches the selected repository, directory or file and prints its
+Acquire locks a mutable Hub ref to one commit, fetches the selected repository, directory or file and prints its
 content ID, commit and root names. It accepts `hf://ORG/REPO[@ref][/path]` and
 Hugging Face repository, `tree`, `resolve` and `blob` URLs. Encode slashes in
 refs as `%2F`. A missing ref follows the repository’s default branch.
 
 ```sh
-hellas store --profile owner-profile.json resolve hf://org/repo
 hellas store --profile owner-profile.json acquire https://huggingface.co/org/repo/tree/release
 hellas store --profile owner-profile.json acquire hf://org/repo@release/model.bin --pin model
 hellas store --profile owner-profile.json acquire https://example.org/model
@@ -131,7 +128,7 @@ A pin is a named garbage-collection root with a visibility policy. Acquire
 roots content at `object/CONTENT_ID`. Whole Hub repositories also get an
 `hf/ORG/REPO@SHA` alias. `--pin NAME` adds a
 caller alias in the same transaction. New roots default to `owner`.
-Acquiring or resolving an existing root preserves its policy and expiry.
+Acquiring an existing root preserves its policy and expiry.
 An explicit conflicting policy fails. Use `pin set` to change visibility.
 Pin mutations use fresh compare-and-swap
 metadata. `stat` and `read` accept `--path` within a tree; reads support byte

@@ -8,10 +8,9 @@ use hellas_auth::Digest;
 use hellas_rpc::{
     ContentRef,
     services::content::{Content, ContentServer},
-    services::resolve::{ResolveClientImpl, ResolveMethod, ResolveServer},
 };
 use hellas_wire::{
-    Dispatcher, MethodMarker as _, ServiceMarker, StreamTransport, TransportContext,
+    Dispatcher, ServiceMarker, StreamTransport, TransportContext,
     clock::DefaultClock,
     mux::{MessagePipe, MuxConfig, MuxTransport, Role},
 };
@@ -55,11 +54,8 @@ fn mux(store: Arc<DiskStore>, scope: Scope) -> MuxTransport {
         while let Ok(Some(inbound)) = server.accept().await {
             let service = service.clone();
             tokio::spawn(async move {
-                let _ = if inbound.method_id == ResolveMethod::METHOD_ID {
-                    Dispatcher::<MuxTransport>::dispatch(&ResolveServer(service), inbound).await
-                } else {
-                    Dispatcher::<MuxTransport>::dispatch(&ContentServer(service), inbound).await
-                };
+                let _ =
+                    Dispatcher::<MuxTransport>::dispatch(&ContentServer(service), inbound).await;
             });
         }
     });
@@ -1026,11 +1022,11 @@ async fn rpc_disk() {
     .await;
 }
 
-/// A remote owner resolves an HF repo and acquires its weights over its
+/// A remote owner acquires an HF repo at its default branch over its
 /// content connection; a job then reads them through its Work scope, and
 /// once the pins are removed the content is collected.
 #[tokio::test]
-async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
+async fn a_remote_owner_acquires_an_hf_repo_a_job_then_reads() {
     let root = tempfile::tempdir().unwrap();
     let mut store = DiskStore::open(
         hellas_private::StoreLocation::for_test(root.path()),
@@ -1057,11 +1053,8 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
     let tokenizer_path = format!("/org/repo/resolve/{sha}/tokenizer.json");
     let (base, serving) = hub(|base| {
         vec![
-            // Resolve: the revision, the listing, and the git-stored small file.
+            // Lock the default branch, list the tree, then fetch both files.
             ("/api/models/org/repo".into(), 200, serde_json::json!({"sha":sha}).to_string().into_bytes()),
-            (tree_path.clone(), 200, listing.clone()),
-            (tokenizer_path.clone(), 200, b"{}".to_vec()),
-            // Acquire: the same tree, then the Xet weights.
             (tree_path, 200, listing),
             (tokenizer_path, 200, b"{}".to_vec()),
             (format!("/api/models/org/repo/xet-read-token/{sha}"), 200, format!("{{\"accessToken\":\"t\",\"casUrl\":\"{base}\"}}").into_bytes()),
@@ -1071,58 +1064,20 @@ async fn a_remote_owner_resolves_and_acquires_an_hf_repo_a_job_then_reads() {
     });
     store.core.hf_hub = Some(base);
     let transport = mux(Arc::new(store.clone()), Scope::Owner);
-    let owner = RemoteStore::new(transport.clone(), store.core.pool.clone());
+    let owner = RemoteStore::new(transport, store.core.pool.clone());
 
-    let reply = ResolveClientImpl::new(transport)
-        .resolve(hellas_rpc::pb::resolve::ResolveRequest {
-            uri: "hf://org/repo".into(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(reply.commit_sha, sha);
-    let tree = reply.tree.unwrap();
-    let tree = ContentRef::new(
-        hellas_rpc::ContentId::from_slice(&tree.id).unwrap(),
-        tree.bytes,
-    );
-    // Resolve learns the tree but never fetches the weights.
-    assert!(matches!(
-        owner
-            .stat(
-                &Scope::Owner,
-                &at(&format!("hf/org/repo@{sha}"), "weights.bin")
-            )
-            .await,
-        Err(Error::Missing)
-    ));
-    // Resolve created owner roots. Change their visibility explicitly before
-    // requesting Jobs visibility for the acquisition and its additional alias.
-    for name in [
-        format!("hf/org/repo@{sha}"),
-        format!("object/{}", tree.id()),
-    ] {
-        let name = PinName::new(name).unwrap();
-        let current = owner_pin(&owner, &name).await.unwrap().unwrap();
-        let shared = PinValue {
-            policy: PinPolicy::Jobs,
-            ..current.clone()
-        };
-        owner
-            .set_pin(&Scope::Owner, &name, Some(&current), Some(shared))
-            .await
-            .unwrap();
-    }
     let acquired = owner
         .acquire(
             &Scope::Owner,
-            format!("hf://org/repo@{sha}").parse().unwrap(),
-            Some(tree),
+            "hf://org/repo".parse().unwrap(),
+            None,
             pin("models/org/repo", PinPolicy::Jobs).into(),
         )
         .await
         .unwrap();
+    assert_eq!(acquired.commit.as_deref(), Some(sha.as_str()));
+    let tree = acquired.object;
     serving.join().unwrap();
-    assert_eq!(acquired.object, tree);
 
     // A job whose closure names the weights reads them from the node.
     let job = JobContent::new(

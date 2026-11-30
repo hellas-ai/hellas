@@ -240,7 +240,7 @@ pub(crate) async fn memory(
             let source_repo = repo.clone();
             let (stages, root, files) = tokio::task::spawn_blocking(move || {
                 let cas = core.hf(source_repo);
-                hf_stages(&cas, &core, path.as_deref(), expect, true, hinted)
+                hf_stages(&cas, &core, path.as_deref(), expect, hinted)
             })
             .await
             .map_err(|_| Error::Invalid("HF worker failed"))??;
@@ -420,7 +420,6 @@ fn hf_stages(
     core: &Core,
     path: Option<&str>,
     expect: Option<ContentRef>,
-    weights: bool,
     file_only: bool,
 ) -> Result<HfStages> {
     let (mut files, _metadata) = cas.files(&core.pool).map_err(hf_error)?;
@@ -467,13 +466,11 @@ fn hf_stages(
     if expect.is_some_and(|expect| expect != root) {
         return Err(Error::Invalid("HF tree expectation"));
     }
-    if weights {
-        for file in &files {
-            let object = leaves[&file.path];
-            if !stages.contains_key(&object.id()) {
-                let stage = hf_file(cas, file, core, &stages, Some(object))?;
-                stages.insert(object.id(), stage);
-            }
+    for file in &files {
+        let object = leaves[&file.path];
+        if !stages.contains_key(&object.id()) {
+            let stage = hf_file(cas, file, core, &stages, Some(object))?;
+            stages.insert(object.id(), stage);
         }
     }
     Ok((stages, Target::Tree(root), leaves))
@@ -519,32 +516,6 @@ fn trees(
     Err(Error::Invalid("tree root"))
 }
 impl Core {
-    /// Resolve learns immutable names and small-file IDs, without downloading weights.
-    pub async fn resolve_hf(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, ContentRef)> {
-        if !matches!(scope.kind, ScopeKind::Owner) {
-            return Err(Error::Denied);
-        }
-        if self.disk.as_ref().is_some_and(|disk| !disk.ready()) {
-            return Err(Error::Denied);
-        }
-        self.access(scope, |core| core.require_ready()).await?;
-        let sha = self.lock_hf(repo.clone()).await?;
-        let repo = crate::hf::Repo {
-            revision: sha.clone(),
-            default_branch: false,
-            ..repo
-        };
-        let checking = scope.clone();
-        self.retry_capacity(scope, move |core| {
-            let (scope, repo) = (checking.clone(), repo.clone());
-            async move { core.resolve_hf_once(&scope, repo).await }
-        })
-        .await
-    }
     pub(crate) async fn lock_hf(&self, repo: crate::hf::Repo) -> Result<String> {
         if !repo.default_branch && crate::hf::immutable_sha(&repo.revision) {
             repo.validate().map_err(hf_error)?;
@@ -559,33 +530,6 @@ impl Core {
         })
         .await
         .map_err(|_| Error::Invalid("resolve worker failed"))?
-    }
-    async fn resolve_hf_once(
-        &self,
-        scope: &Scope,
-        repo: crate::hf::Repo,
-    ) -> Result<(String, ContentRef)> {
-        self.access(scope, |core| core.require_ready()).await?;
-        let core = self.clone();
-        let alias = hf_tree_alias(&repo)?;
-        let sha = repo.revision.clone();
-        let (stages, root, _) = tokio::task::spawn_blocking(move || {
-            hf_stages(&core.hf(repo), &core, None, None, false, false)
-        })
-        .await
-        .map_err(|_| Error::Invalid("resolve worker failed"))??;
-        let object = publish(
-            self,
-            scope,
-            stages,
-            root,
-            Roots::default(),
-            Some(alias),
-            None,
-        )
-        .await?
-        .object;
-        Ok((sha, object))
     }
 }
 
