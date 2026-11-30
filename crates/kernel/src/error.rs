@@ -233,6 +233,14 @@ pub enum InvalidOpenReason {
     /// itself or none. A delegate may keep its earnings spendable by
     /// itself, but may never hand them to another key.
     PayoutDelegateNotSigner,
+    /// The committed payout delegation differs from the common funding delegation.
+    PayoutDelegationMismatch,
+    /// An unfunded side commits a payout delegation.
+    UnfundedPayoutDelegation,
+    /// An input is outside the owner-approved deposit limits or destination.
+    DepositScopeMismatch,
+    /// The funding coins under a signer do not share their full delegation.
+    MixedDelegation,
     /// A basic open carries a signer-authorized party. A basic edge
     /// pays its committed timeout outputs with no signature at all, so a
     /// delegate that could open one could park its owner's coins until a

@@ -139,17 +139,33 @@ impl Decode for Coin {
 pub struct PartyKeys {
     owner: Key,
     signer: Key,
-    payout_delegate: Option<Key>,
+    payout_delegation: crate::CoinDelegation,
 }
 
 impl PartyKeys {
+    /// Commits the ordinary funding delegation for this party.
+    #[must_use]
+    pub const fn new(owner: Key, signer: Key, delegate: Option<Key>) -> Self {
+        Self::with_delegation(owner, signer, crate::CoinDelegation::plain(delegate))
+    }
+
+    /// Returns the node authorized by the payout delegation.
+    #[must_use]
+    pub const fn payout_delegate(self) -> Option<Key> {
+        self.payout_delegation.key()
+    }
+
     /// Creates a party's committed keys.
     #[must_use]
-    pub const fn new(owner: Key, signer: Key, payout_delegate: Option<Key>) -> Self {
+    pub const fn with_delegation(
+        owner: Key,
+        signer: Key,
+        payout_delegation: crate::CoinDelegation,
+    ) -> Self {
         Self {
             owner,
             signer,
-            payout_delegate,
+            payout_delegation,
         }
     }
 
@@ -174,8 +190,8 @@ impl PartyKeys {
 
     /// Returns the delegate this party's payout coins carry.
     #[must_use]
-    pub const fn payout_delegate(self) -> Option<Key> {
-        self.payout_delegate
+    pub const fn payout_delegation(self) -> crate::CoinDelegation {
+        self.payout_delegation
     }
 
     /// Returns the one key a witness claiming `authority` is verified
@@ -211,11 +227,11 @@ impl PartyKeys {
     #[must_use]
     pub const fn payout(self, value: u64, owner_signed: bool) -> Payout {
         let delegate = if owner_signed {
-            None
+            crate::CoinDelegation::None
         } else {
-            self.payout_delegate
+            self.payout_delegation
         };
-        Payout::delegated(self.owner, delegate, value)
+        Payout::with_delegation(self.owner, delegate, value)
     }
 
     /// True when `payout` lands exactly at this party's destination:
@@ -228,16 +244,16 @@ impl PartyKeys {
 
 impl Encode for PartyKeys {
     const MAX_ENCODED_SIZE: usize =
-        2 * Key::MAX_ENCODED_SIZE + <Option<Key> as Encode>::MAX_ENCODED_SIZE;
+        2 * Key::MAX_ENCODED_SIZE + crate::CoinDelegation::MAX_ENCODED_SIZE;
 
     fn encoded_size(&self) -> usize {
-        2 * Key::MAX_ENCODED_SIZE + self.payout_delegate.encoded_size()
+        2 * Key::MAX_ENCODED_SIZE + self.payout_delegation.encoded_size()
     }
 
     fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
         self.owner.encode_to(writer);
         self.signer.encode_to(writer);
-        self.payout_delegate.encode_to(writer);
+        self.payout_delegation.encode_to(writer);
     }
 }
 
@@ -247,7 +263,10 @@ impl Decode for PartyKeys {
         let owner = decode_field(buf, &mut consumed)?;
         let signer = decode_field(buf, &mut consumed)?;
         let payout_delegate = decode_field(buf, &mut consumed)?;
-        Ok((Self::new(owner, signer, payout_delegate), consumed))
+        Ok((
+            Self::with_delegation(owner, signer, payout_delegate),
+            consumed,
+        ))
     }
 }
 

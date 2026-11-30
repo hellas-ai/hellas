@@ -26,6 +26,25 @@ crate::channel::fields!(DepositScope {
     expiry: BlockHeight
 });
 
+impl DepositScope {
+    /// Whether a delegated open at `now`, locked until `rent_until`, may
+    /// commit `side`'s deposit.
+    #[must_use]
+    pub fn admits(
+        &self,
+        side: &crate::SideTerms,
+        now: BlockHeight,
+        rent_until: BlockHeight,
+    ) -> bool {
+        side.deposit <= self.max_deposit
+            && side.route.award <= self.max_award
+            && crate::PayoutDestination::commitment(side.route.remainder) == self.remainder
+            && side.job_price_max <= self.max_job_price
+            && now < self.expiry
+            && rent_until <= self.expiry
+    }
+}
+
 /// The authority attached to a coin or payout.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum CoinDelegation {
@@ -104,5 +123,53 @@ impl Decode for CoinDelegation {
             tag => return Err(DecodeError::InvalidTag { tag }),
         };
         Ok((value, n))
+    }
+}
+
+impl crate::ChannelTerms {
+    /// Checks the funding and payout authority committed for one signed slot.
+    ///
+    /// # Errors
+    /// Returns the first violated delegation or deposit limit.
+    pub fn check_funding_authority(
+        &self,
+        side: crate::Side,
+        auth: &crate::PartyAuth,
+        coins: &[(crate::CoinId, crate::Coin)],
+        now: BlockHeight,
+    ) -> Result<(), crate::InvalidOpenReason> {
+        use crate::InvalidOpenReason;
+        let party = self.parties.get(side);
+        if coins.is_empty() && party.payout_delegation() != CoinDelegation::None {
+            return Err(InvalidOpenReason::UnfundedPayoutDelegation);
+        }
+        if auth.is_owner() {
+            return Ok(());
+        }
+        let common = coins
+            .first()
+            .map_or(CoinDelegation::None, |(_, coin)| coin.delegation());
+        for (_, coin) in coins {
+            if coin.delegate() != Some(party.signer()) {
+                return Err(InvalidOpenReason::FundingNotDelegated);
+            }
+            if coin.delegation() != common {
+                return Err(InvalidOpenReason::MixedDelegation);
+            }
+        }
+        if party.payout_delegation() != CoinDelegation::None && party.payout_delegation() != common
+        {
+            return Err(InvalidOpenReason::PayoutDelegationMismatch);
+        }
+        let t = *side.get(&self.side);
+        if t.deposit > 0
+            && !common
+                .scope()
+                .zip(self.rent_until())
+                .is_some_and(|(scope, end)| scope.admits(&t, now, end))
+        {
+            return Err(InvalidOpenReason::DepositScopeMismatch);
+        }
+        Ok(())
     }
 }

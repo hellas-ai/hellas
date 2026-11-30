@@ -1195,12 +1195,12 @@ fn party_witness_role_and_curve_tags_are_pinned() {
 /// present: absence has one spelling, and it is never a present all-zero
 /// key.
 #[test]
-fn coin_bytes_are_pinned_with_and_without_a_delegate() {
+fn coin_bytes_are_pinned_for_all_delegation_variants() {
     let mut buf = [0; Coin::MAX_ENCODED_SIZE];
 
     let owned = Coin::issue(key(0x31), None, 7);
     let written = owned.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE - Key::LENGTH);
+    assert_eq!(written, 44);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131000000000000000007",
@@ -1209,19 +1209,40 @@ fn coin_bytes_are_pinned_with_and_without_a_delegate() {
 
     let delegated = Coin::issue(key(0x31), Some(key(0x41)), 7);
     let written = delegated.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
-    assert_eq!(Coin::MAX_ENCODED_SIZE, 77);
+    assert_eq!(written, 77);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131014141414141414141414141414141414141414141414141414141414141414141410000000000000007",
     );
     assert_eq!(Coin::decode_exact(&buf[..written]), Ok(delegated));
 
-    // Delegate presence admits exactly its two values.
-    buf[2 + Key::LENGTH] = 2;
+    let scoped = Coin::with_delegation(
+        key(0x31),
+        hellas_kernel::CoinDelegation::Scoped(
+            key(0x41),
+            hellas_kernel::DepositScope {
+                max_deposit: 2,
+                max_award: 1,
+                remainder: PayloadHash::from_bytes([0; 32]),
+                max_job_price: 17,
+                expiry: BlockHeight::new(31),
+            },
+        ),
+        7,
+    );
+    let written = scoped.write_to(&mut buf);
+    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
+    assert_eq!(written, 143);
+    assert_hex(
+        &buf[..written],
+        "01043131313131313131313131313131313131313131313131313131313131313131310241414141414141414141414141414141414141414141414141414141414141414100000000000000020000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000110101000000000000001f0000000000000007",
+    );
+    assert_eq!(Coin::decode_exact(&buf[..written]), Ok(scoped));
+
+    buf[2 + Key::LENGTH] = 3;
     assert_eq!(
         Coin::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 }
 
