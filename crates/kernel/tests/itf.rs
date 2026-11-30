@@ -15,6 +15,8 @@
 //! Channel fixtures also compare refusal classes, fee accounting, full payout
 //! destinations and the bytes of each registry mutation in both side orders.
 
+#[path = "support/itf_channel.rs"]
+mod channel;
 #[path = "support/itf_delegation.rs"]
 mod delegation;
 mod support;
@@ -819,5 +821,20 @@ fn replays_all_itf_fixtures() {
                     .unwrap_or_else(|err| panic!("fixture {name} replay failed: {err:?}"));
             }
         }
+    }
+}
+
+#[test]
+fn replays_channel_itf_fixtures() {
+    let fixtures = load_fixtures(&fixtures_dir().join("channel"));
+    assert!(
+        !fixtures.is_empty(),
+        "no symmetric channel ITF fixtures found"
+    );
+    for (path, json) in fixtures {
+        let trace: itf::Trace<channel::State> = itf::trace_from_str(&json)
+            .unwrap_or_else(|err| panic!("invalid ITF fixture {}: {err}", path.display()));
+        channel::replay(&trace)
+            .unwrap_or_else(|err| panic!("fixture {} replay failed: {err}", path.display()));
     }
 }
