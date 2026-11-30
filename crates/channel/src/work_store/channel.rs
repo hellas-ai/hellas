@@ -326,8 +326,9 @@ pub enum TerminalOutcome {
         payload: [u8; 32],
     },
     /// A payable result was released in time, and a timely observation
-    /// passed its payment deadline unpaid.
-    PayerDefaulted {
+    /// passed its payment deadline unpaid. The worker can observe local
+    /// release even if the payer disconnected before receiving the terminal.
+    ReleasedUnpaid {
         payer: Side,
         /// The live channel observation that crossed the deadline.
         height: u64,
@@ -355,7 +356,7 @@ impl TerminalOutcome {
             Self::Certified { .. } => "certified",
             Self::Rejected { .. } => "rejected",
             Self::Expired { .. } => "expired",
-            Self::PayerDefaulted { .. } => "payer defaulted",
+            Self::ReleasedUnpaid { .. } => "released unpaid",
             Self::Failed { .. } => "failed",
             Self::Indeterminate => "indeterminate",
         }
@@ -382,7 +383,7 @@ mod outcome_code {
     pub(super) const EXPIRED: u8 = 2;
     pub(super) const FAILED: u8 = 3;
     pub(super) const INDETERMINATE: u8 = 4;
-    pub(super) const PAYER_DEFAULTED: u8 = 5;
+    pub(super) const RELEASED_UNPAID: u8 = 5;
 }
 
 /// One durable step of a channel's life.
@@ -492,6 +493,12 @@ pub enum ChannelRecord {
         /// How the job ended.
         outcome: TerminalOutcome,
     },
+    /// The incoming signed certificate was recorded while this observer was stale.
+    /// Only a later finalized advance can promote it to the banked ledger.
+    ReceiptRetained {
+        work_id: Digest,
+        outcome: TerminalOutcome,
+    },
     /// This endpoint has signed a close start, and these are its exact
     /// bytes.
     ///
@@ -533,6 +540,7 @@ mod tag {
     pub(super) const PLAINTEXT: u8 = 5;
     pub(super) const VERIFIED: u8 = 6;
     pub(super) const TERMINATED: u8 = 7;
+    pub(super) const RECEIPT_RETAINED: u8 = 15;
     pub(super) const CLOSE_PREPARED: u8 = 8;
     pub(super) const CLOSE_INTENT: u8 = 9;
     pub(super) const CLOSE_SETTLED: u8 = 10;
@@ -679,6 +687,8 @@ impl<F: Funding> Channel<F> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaymentState {
     channel: PaidChannel,
+    // Rebuilt from the authenticated terminal archive when opening a checkpoint.
+    highest_signed: [u64; 2],
 
     origin_height: u64,
     cursor: (u64, [u8; 32]),

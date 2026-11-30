@@ -49,7 +49,9 @@ controls.
 Existing deadline and close rules still apply to jobs whose bodies were lost.
 The records release reserved credit at every terminal. Credit is charged only
 when the provider released a payable result in time and a timely observation
-then passed its payment deadline unpaid.
+then passed its payment deadline unpaid. A disconnect can prevent the payer from
+receiving the complete terminal after the worker releases it. The local credit
+policy records the unpaid release without inferring receipt by the payer.
 
 A paid journal records its stable side A or B. Each signed job selects its worker and its opposite payer. The two payer lanes keep independent nonce high-water marks, reservations, credit and durable cumulative certificates. Opening a
 journal as another kind fails.
@@ -165,7 +167,11 @@ not contact a paid upstream or enroll a real Apple device.
 Each request selects its funding kind and channel ID. A paid channel has one
 edge. Raise discharges an open turn and sets the floor for the opposite
 payer's lane. A watcher can also concede its turn. Either side can keep
-raising its incoming floor until the response deadline. A default at the deadline leaves the lane floors intact
+raising its incoming floor until the response deadline. The worker retains each
+valid certificate. If its current close can omit the amount, it reports that
+confirmation is pending and wakes its watcher. The finalized floor secures the
+payment. After the raise deadline an uncovered certificate remains available
+for cooperative settlement only. A default at the deadline leaves the lane floors intact
 and charges the missed-turn penalty from the responsible side's deposit.
 Either close pays the recorded lanes and faults. Agreed permits a jointly signed
 increase in the final lanes and waives unfiled evidence.

@@ -237,6 +237,10 @@ message AdmitCertificateResponse {
   oneof outcome {
     WorkPaid paid = 1;
     WorkRefused refused = 2;
+    // Signed cumulative retained while the watcher seeks a certified floor.
+    uint64 awaiting_confirmation = 3;
+    // Signed cumulative received after unilateral recovery closed.
+    uint64 cooperative_only = 4;
   }
 }
 

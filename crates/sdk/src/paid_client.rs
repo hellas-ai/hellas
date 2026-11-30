@@ -380,6 +380,7 @@ fn spawn_observer(
             tokio::select! {
                 // A refused subscription leaves the health timer active.
                 Ok(()) = blocks.next() => {},
+                () = client.defense_requested() => {},
                 () = wait => {},
             }
         }

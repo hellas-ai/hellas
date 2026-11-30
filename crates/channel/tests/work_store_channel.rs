@@ -1653,7 +1653,10 @@ async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
         .unwrap();
     assert_eq!(store.state().jobs().len(), 0);
     assert_eq!(
-        store.state().ledger(hellas_kernel::Side::A).defaulted(),
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .released_unpaid(),
         PRICE
     );
     assert!(matches!(
@@ -1669,7 +1672,10 @@ async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
     drop(store);
     let store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
     assert_eq!(
-        store.state().ledger(hellas_kernel::Side::A).defaulted(),
+        store
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .released_unpaid(),
         PRICE
     );
 }

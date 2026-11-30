@@ -74,6 +74,7 @@ impl Channel<PaymentFunding> {
             funding: PaymentState {
                 channel,
                 origin_height: origin.height,
+                highest_signed: [0; 2],
                 cursor: (origin.height, origin.payload),
                 pending: None,
                 close_prepared: None,
@@ -149,7 +150,18 @@ impl Channel<PaymentFunding> {
         // could have moved it. A ledger the terminal does not produce is
         // a channel that would credit a second payment.
         if [Side::A, Side::B].into_iter().any(|payer| {
-            self.ledger(payer).credited_cumulative() != self.max_executable_certificate(payer)
+            self.ledger(payer).credited_cumulative() > self.highest_signed_cumulative(payer)
+                || (self.ledger(payer).credited_cumulative() != 0
+                    && !self
+                        .book
+                        .terminals
+                        .values()
+                        .filter_map(Self::payment_from_terminal)
+                        .any(|payment| {
+                            payment.certificate.payer == payer
+                                && payment.certificate.cumulative
+                                    == self.ledger(payer).credited_cumulative()
+                        }))
         }) {
             return Err(ChannelStateError::WrongChannel {
                 field: "credited cumulative against the terminal",
@@ -258,7 +270,7 @@ impl Channel<PaymentFunding> {
                     outcome: terminal.outcome.name(),
                 });
             }
-            if let TerminalOutcome::PayerDefaulted { payer, price, .. } = &terminal.outcome {
+            if let TerminalOutcome::ReleasedUnpaid { payer, price, .. } = &terminal.outcome {
                 if terminal.phase != JobPhase::Delivered {
                     return Err(ChannelStateError::Malformed);
                 }
@@ -312,7 +324,7 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
-        if losses != self.ledger.each_ref().map(CreditLedger::defaulted) {
+        if losses != self.ledger.each_ref().map(CreditLedger::released_unpaid) {
             return Err(ChannelStateError::Malformed);
         }
 
@@ -501,19 +513,77 @@ impl Channel<PaymentFunding> {
         self.book.indeterminate.contains(&work_id)
     }
 
-    /// Returns the largest cumulative the paid certificate names.
-    ///
-    /// The most this channel has been shown it earned. A certificate the
-    /// client signed is one it cannot repudiate, so a close that named
-    /// less than this would be a close below what was already earned.
-    /// Nothing here builds a close, and nothing here enforces that; this
-    /// is the value such a builder must start from.
-    ///
-    /// Selects the largest cumulative certificate across completed jobs.
+    /// Highest payment credited as enforceable by this endpoint. Retained
+    /// certificates above this amount remain available for Raise or Agreed.
     #[must_use]
     pub fn max_executable_certificate(&self, payer: Side) -> u64 {
+        self.ledger(payer).credited_cumulative()
+    }
+
+    pub(crate) fn highest_signed_cumulative(&self, payer: Side) -> u64 {
+        self.funding.highest_signed[payer.index()]
+    }
+
+    pub(crate) fn highest_certificate(&self, payer: Side) -> Option<(LaneCert, Sig)> {
         self.last_payment(payer)
-            .map_or(0, |payment| payment.certificate.cumulative)
+            .map(|p| (p.certificate, p.certificate_signature))
+    }
+
+    /// The maximum amount secured by the live close options at this cursor.
+    fn secured_limit(&self, payer: Side) -> u64 {
+        let now = hellas_kernel::BlockHeight::new(self.cursor().0);
+        if self.close_settled().is_some() {
+            return self.ledger(payer).credited_cumulative();
+        }
+        let mut limit = u64::MAX;
+        if let Some(record) = self.pending() {
+            limit = record.lanes[payer.index()];
+        } else if let Some(start) = self.includable_close_start(now.get())
+            && let ChannelAction::Start {
+                opener, own, owed, ..
+            } = &start.action
+        {
+            limit = if payer == *opener {
+                *own
+            } else {
+                owed.as_ref().map_or(0, |p| p.cert.cumulative)
+            };
+        }
+        if let Some(agreed) = self.agreed_consent()
+            && agreed.validity.contains(now)
+            && agreed.contest == crate::work_close::agreed_facts(self)
+        {
+            limit = limit.min(agreed.lanes[payer.index()]);
+        }
+        limit
+    }
+
+    fn confirm_payments(&mut self, payer: Side) {
+        let banked = self.ledger(payer).credited_cumulative();
+        let signed = self.highest_signed_cumulative(payer);
+        if signed <= banked {
+            return;
+        }
+        let limit = self.secured_limit(payer);
+        if limit <= banked {
+            return;
+        }
+        if signed <= limit {
+            self.ledger[payer.index()].confirm(signed);
+            return;
+        }
+        if let Some(covered) = self
+            .book
+            .terminals
+            .values()
+            .filter_map(Self::payment_from_terminal)
+            .filter(|p| p.certificate.payer == payer)
+            .map(|p| p.certificate.cumulative)
+            .filter(|amount| *amount > banked && *amount <= limit)
+            .max()
+        {
+            self.ledger[payer.index()].confirm(covered);
+        }
     }
 
     /// Returns the certified block this endpoint last read its channel
@@ -540,7 +610,7 @@ impl Channel<PaymentFunding> {
         for payer in Side::ALL {
             let i = payer.index();
             if lanes[i] > self.channel().payment_terms().side[i].cap
-                || lanes[i] < self.max_executable_certificate(payer)
+                || lanes[i] < self.highest_signed_cumulative(payer)
                 || self.pending().is_some_and(|r| lanes[i] < r.lanes[i])
             {
                 return Err(ChannelStateError::Malformed);
@@ -548,7 +618,7 @@ impl Channel<PaymentFunding> {
         }
         if lanes[self.side.index()]
             != self
-                .max_executable_certificate(self.side)
+                .highest_signed_cumulative(self.side)
                 .max(self.pending().map_or(0, |r| r.lanes[self.side.index()]))
         {
             return Err(ChannelStateError::Malformed);
@@ -613,16 +683,21 @@ impl Channel<PaymentFunding> {
         self.funding.close_settled
     }
 
-    /// Returns the largest certificate held, with the client signature
-    /// that makes it spendable.
+    /// Returns the banked certificate, with the client signature that makes
+    /// it spendable. A higher retained certificate may still await coverage.
     ///
     /// The pair rather than the amount, because a close carries both:
     /// [`Self::max_executable_certificate`] answers "how much", and this
     /// answers "with what".
     #[must_use]
     pub fn executable_certificate(&self, payer: Side) -> Option<(LaneCert, Sig)> {
-        self.last_payment(payer)
-            .map(|payment| (payment.certificate, payment.certificate_signature))
+        let amount = self.ledger(payer).credited_cumulative();
+        self.book
+            .terminals
+            .values()
+            .filter_map(Self::payment_from_terminal)
+            .find(|p| p.certificate.payer == payer && p.certificate.cumulative == amount)
+            .map(|p| (p.certificate, p.certificate_signature))
     }
 
     /// New work stops during a drain, during a live consent or Start, and after a contest begins.
@@ -815,13 +890,26 @@ impl Channel<PaymentFunding> {
             ChannelRecord::ResultVerified { work_id } => {
                 self.apply_verified(*work_id, metadata_only, supplied)
             }
-            ChannelRecord::JobTerminated { work_id, outcome } => {
+            ChannelRecord::JobTerminated { work_id, outcome }
+            | ChannelRecord::ReceiptRetained { work_id, outcome } => {
+                let defer = matches!(record, ChannelRecord::ReceiptRetained { .. });
+                if defer
+                    && !matches!(outcome, TerminalOutcome::Certified { certificate, .. } if certificate.payer != self.side)
+                {
+                    return Err(ChannelStateError::Malformed);
+                }
                 let unaccepted = self
                     .book
                     .jobs
                     .get(work_id)
                     .is_some_and(|job| job.provider_signature.is_none());
                 let applied = self.apply_terminated(*work_id, outcome, verifier)?;
+                if applied == Applied::Changed
+                    && !defer
+                    && let TerminalOutcome::Certified { certificate, .. } = outcome
+                {
+                    self.confirm_payments(certificate.payer);
+                }
                 if !self.funding.contest_jobs.contains_key(work_id) {
                     self.funding.result_witnesses.remove(work_id);
                 }
@@ -927,9 +1015,14 @@ impl Channel<PaymentFunding> {
                 .filter_map(|job| Self::signed_job(job).map(|signed| (job.work_id, signed)))
                 .collect();
         }
+        let payer = self.side.other();
+        let advanced = height > self.cursor().0;
         self.funding.cursor = (height, *payload);
         let changed = self.funding.pending != pending;
         self.funding.pending = pending;
+        if advanced {
+            self.confirm_payments(payer);
+        }
         if pending.is_none() && self.funding.close_settled.is_some() {
             self.funding.close_responded = None;
         }
@@ -990,12 +1083,12 @@ impl Channel<PaymentFunding> {
         else {
             return Err(ChannelStateError::Malformed);
         };
-        let received = self.executable_certificate(opener.other());
+        let received = self.highest_certificate(opener.other());
         if self.close_intent() != Some(*validity)
             || self.pending().is_some()
             || self.close_settled().is_some()
             || self.close_prepared().is_some()
-            || *own != self.max_executable_certificate(*opener)
+            || *own != self.highest_signed_cumulative(*opener)
             || owed.as_ref().map(|s| s.cert) != received.map(|(c, _)| c)
         {
             return Err(ChannelStateError::Malformed);
@@ -1078,18 +1171,18 @@ impl Channel<PaymentFunding> {
         let record = self.pending().ok_or(ChannelStateError::Malformed)?;
         let incoming = self.side.other();
         let floor = record.lanes[incoming.index()];
-        let highest = self.max_executable_certificate(incoming);
-        if self.close_responded().is_some()
-            || record.turn(
-                self.side,
-                hellas_kernel::BlockHeight::new(self.cursor().0),
-                self.channel().payment_terms().timing.response,
-            ) != hellas_kernel::TurnStatus::Open
+        let highest = self.highest_signed_cumulative(incoming);
+        let now = hellas_kernel::BlockHeight::new(self.cursor().0);
+        let response = self.channel().payment_terms().timing.response;
+        if !record.can_raise(now, response)
             || !match &answer.action {
                 ChannelAction::Raise { cert, .. } => {
                     cert.cert.cumulative == highest && highest > floor
                 }
-                ChannelAction::Concede { .. } => highest <= floor,
+                ChannelAction::Concede { .. } => {
+                    record.turn(self.side, now, response) == hellas_kernel::TurnStatus::Open
+                        && highest <= floor
+                }
                 _ => false,
             }
         {
@@ -1615,10 +1708,20 @@ impl Channel<PaymentFunding> {
         Ok(Applied::Changed)
     }
 
-    /// The default terminal for a job whose payment deadline a timely
+    /// A worker can still receive a signed certificate for a released result
+    /// while the edge is live, including after reopening a contested journal.
+    pub(crate) fn awaiting_contest_receipt(&self, job: &JobState) -> bool {
+        self.pending().is_some()
+            && self.close_settled().is_none()
+            && job.authorization().worker == self.side
+            && job.phase() == JobPhase::Delivered
+            && job.result().is_some()
+    }
+
+    /// The local unpaid-release terminal for a job whose payment deadline a timely
     /// observation at `height` passed, if it owes payment: its payable
     /// result was released, and no close superseded the deadline.
-    pub(crate) fn default_at(
+    pub(crate) fn released_unpaid_at(
         &self,
         job: &JobState,
         height: u64,
@@ -1630,7 +1733,7 @@ impl Channel<PaymentFunding> {
             && job.phase == JobPhase::Delivered
             && result.outcome == WorkResultOutcome::Finished
             && !result.violates(&job.authorization))
-        .then_some(TerminalOutcome::PayerDefaulted {
+        .then_some(TerminalOutcome::ReleasedUnpaid {
             payer: job.authorization.worker.other(),
             height,
             payload,
@@ -1733,7 +1836,7 @@ impl Channel<PaymentFunding> {
                 self.rest_unpaid(&job, outcome.clone())?;
                 Ok(Applied::Changed)
             }
-            TerminalOutcome::PayerDefaulted {
+            TerminalOutcome::ReleasedUnpaid {
                 payer: _,
                 height,
                 payload,
@@ -1742,13 +1845,13 @@ impl Channel<PaymentFunding> {
                 self.anchoring(*height, payload)?;
                 let payment = self.channel().deadlines(&job.authorization)?.payment.get();
                 if *height <= payment
-                    || self.default_at(&job, *height, *payload).as_ref() != Some(outcome)
+                    || self.released_unpaid_at(&job, *height, *payload).as_ref() != Some(outcome)
                 {
                     return Err(ChannelStateError::WrongChannel {
-                        field: "proved client default",
+                        field: "released unpaid result",
                     });
                 }
-                self.ledger[job.authorization.worker.other().index()].charge_default(*price);
+                self.ledger[job.authorization.worker.other().index()].charge_unpaid_release(*price);
                 self.rest_unpaid(&job, outcome.clone())?;
                 Ok(Applied::Changed)
             }
@@ -1874,7 +1977,9 @@ impl Channel<PaymentFunding> {
         // The rule that joins the private evidence to the one number
         // consensus sees. It runs here, on commit and on replay both,
         // over the job this journal itself recorded.
-        self.ledger[job.authorization.worker.other().index()].credit_payment(
+        let payer = job.authorization.worker.other();
+        let mut sequence = CreditLedger::restore(self.highest_signed_cumulative(payer), 0);
+        sequence.credit_payment(
             &self.funding.channel,
             &job.authorization,
             &result,
@@ -1893,6 +1998,7 @@ impl Channel<PaymentFunding> {
                 certificate_signature,
             },
         });
+        self.funding.highest_signed[payer.index()] = certificate.cumulative;
         Ok(Applied::Changed)
     }
 
@@ -1902,7 +2008,7 @@ impl Channel<PaymentFunding> {
     pub(crate) fn check_capacity(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
         reserve(
             "capacity",
-            self.ledger(payer).credited_cumulative(),
+            self.highest_signed_cumulative(payer),
             self.reserved(payer, |_| true),
             price,
             self.channel().payment_terms().side[payer.index()].cap,
@@ -1917,7 +2023,7 @@ impl Channel<PaymentFunding> {
             .compute_credit_limit;
         reserve(
             "compute",
-            self.ledger(payer).defaulted(),
+            self.ledger(payer).released_unpaid(),
             self.reserved(payer, |_| true),
             price,
             limit,
@@ -1932,7 +2038,7 @@ impl Channel<PaymentFunding> {
             .delivery_credit_limit;
         reserve(
             "delivery",
-            self.ledger(payer).defaulted(),
+            self.ledger(payer).released_unpaid(),
             self.reserved(payer, |job| job.phase.delivered()),
             price,
             limit,

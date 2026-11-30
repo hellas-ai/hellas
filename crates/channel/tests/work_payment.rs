@@ -638,14 +638,13 @@ async fn a_deadline_crossed_in_a_whole_window_gap_expires_the_job() {
     );
 }
 
-/// A defaulted job and a paid job are the same job, and exactly one of
-/// the two terminals is written.
+/// Exactly one terminal accounts for a released job.
 ///
 /// After the payable result was released, finalized progress beyond the
-/// payment deadline makes the job defaulted. A later payment is refused. A
+/// payment deadline records a local unpaid release. A later payment is refused. A
 /// payment admitted first rests the job at a certified terminal.
 #[tokio::test]
-async fn a_defaulted_job_is_not_paid_for_as_well() {
+async fn a_job_charged_as_released_unpaid_is_not_paid_for_as_well() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
     {
@@ -671,19 +670,19 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
                     state.jobs().next().is_some(),
                     matches!(
                         state.terminals().next().map(|t| &t.outcome),
-                        Some(hellas_channel::work_store::TerminalOutcome::PayerDefaulted { .. })
+                        Some(hellas_channel::work_store::TerminalOutcome::ReleasedUnpaid { .. })
                     ),
                 )
             })
             .await
             .expect("the endpoint is reachable");
-        assert!(!open_job, "the defaulted job is closed");
-        assert!(defaulted, "and rests at a payer-default terminal");
+        assert!(!open_job, "the released job is closed");
+        assert!(defaulted, "and rests at a released-unpaid terminal");
     }
 
     let paid = pay_over_wire(&fixture.service, &mut fixture.client, id).await;
     let Err(PaymentError::Refused { refusal, .. }) = paid else {
-        panic!("a defaulted job takes no payment: {paid:?}");
+        panic!("an unpaid terminal takes no payment: {paid:?}");
     };
     assert_eq!(refusal, WorkRefusal::Conflict);
     {
@@ -812,19 +811,39 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     );
 
     fixture.service.require_observer().await.unwrap();
-    let mut paying = Box::pin(credit(&fixture.service, request.clone()));
-    let mut duplicate = Box::pin(credit(&fixture.service, request.clone()));
-    let mut forged_request = request.clone();
-    forged_request.binding_signature = request.certificate_signature.clone();
-    let mut forged = Box::pin(credit(&fixture.service, forged_request));
-    assert!(futures::poll!(&mut paying).is_pending());
-    assert!(futures::poll!(&mut duplicate).is_pending());
-    assert!(futures::poll!(&mut forged).is_pending());
-    assert_nothing_credited(&fixture.service, "observer has not initialized").await;
-    fixture.service.observe_ready(fixture.ready).await.unwrap();
-    assert_eq!(refusal_of(&forged.await), WorkRefusalCode::Invalid);
-    assert_nothing_credited(&fixture.service, "forged payment after a fresh observation").await;
-    let (accepted, replayed) = tokio::join!(paying, duplicate);
+    let mut forged = request.clone();
+    forged.binding_signature = request.certificate_signature.clone();
+    assert_eq!(
+        refusal_of(&credit(&fixture.service, forged).await),
+        WorkRefusalCode::Invalid
+    );
+    let service = fixture.service.clone();
+    let receipt = request.clone();
+    let paying = tokio::spawn(async move { credit(&service, receipt).await });
+    fixture.service.defense_requested().await;
+    assert_eq!(
+        fixture
+            .service
+            .with_state(|s| (
+                s.max_executable_certificate(hellas_kernel::Side::A),
+                s.payment(id).is_some()
+            ))
+            .await
+            .unwrap(),
+        (0, true)
+    );
+    let h = CURSOR + 1;
+    hellas_channel::test_support::channel::observe_service(&fixture.service, h, None).await;
+    fixture
+        .service
+        .observe_ready(hellas_channel::test_support::channel::ready_of(
+            &hellas_channel::test_support::channel::descriptor(),
+            h,
+        ))
+        .await
+        .unwrap();
+    let accepted = paying.await.unwrap();
+    let replayed = credit(&fixture.service, request.clone()).await;
     assert_eq!(
         accepted.outcome,
         Some(AdmitOutcome::Paid(WorkPaid {
@@ -845,14 +864,15 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
 }
 
 #[tokio::test]
-async fn provider_payment_is_revalidated_after_finalized_expiry() {
+async fn a_retained_receipt_is_confirmed_by_an_open_channel_after_the_job_deadline() {
     use hellas_channel::test_support::channel::{descriptor, observe_service, ready_of};
 
     let mut fixture = checked_job().await;
     let request = fixture.client.pay(fixture.id).await.unwrap();
     fixture.service.require_observer().await.unwrap();
-    let mut paying = Box::pin(credit(&fixture.service, request));
-    assert!(futures::poll!(&mut paying).is_pending());
+    let service = fixture.service.clone();
+    let paying = tokio::spawn(async move { credit(&service, request).await });
+    fixture.service.defense_requested().await;
 
     let expired_at = deadlines().payment.get() + 1;
     observe_service(&fixture.service, expired_at, None).await;
@@ -861,19 +881,18 @@ async fn provider_payment_is_revalidated_after_finalized_expiry() {
         .observe_ready(ready_of(&descriptor(), expired_at))
         .await
         .unwrap();
-    assert_eq!(refusal_of(&paying.await), WorkRefusalCode::Conflict);
-    fixture
-        .service
-        .with_state(|state| {
-            assert_eq!(
-                state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                0
-            );
-            assert_eq!(state.max_executable_certificate(hellas_kernel::Side::A), 0);
-            assert_eq!(state.jobs().len(), 0);
-        })
-        .await
-        .unwrap();
+    assert!(matches!(
+        paying.await.unwrap().outcome,
+        Some(AdmitOutcome::Paid(_))
+    ));
+    assert_eq!(
+        fixture
+            .service
+            .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+            .await
+            .unwrap(),
+        PRICE
+    );
 }
 
 #[tokio::test]
@@ -881,18 +900,26 @@ async fn stale_provider_payment_wait_has_one_deadline() {
     let mut fixture = checked_job().await;
     let request = fixture.client.pay(fixture.id).await.unwrap();
     fixture.service.require_observer().await.unwrap();
+    let service = fixture.service.clone();
+    let paying = tokio::spawn(async move { credit(&service, request).await });
+    fixture.service.defense_requested().await;
     tokio::time::pause();
-    let mut paying = Box::pin(credit(&fixture.service, request));
-    assert!(futures::poll!(&mut paying).is_pending());
     tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE / 2).await;
     fixture.service.suspend().await.unwrap();
-    assert!(futures::poll!(&mut paying).is_pending());
     tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE / 2).await;
-    let response = tokio::time::timeout(std::time::Duration::from_millis(10), paying)
-        .await
-        .expect("observer notifications must not reset the payment wait deadline");
-    assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-    assert_nothing_credited(&fixture.service, "observation wait expired").await;
+    let response = paying.await.unwrap();
+    assert_eq!(
+        response.outcome,
+        Some(AdmitOutcome::AwaitingConfirmation(PRICE))
+    );
+    assert_eq!(
+        fixture
+            .service
+            .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -901,18 +928,27 @@ async fn pending_provider_payment_wakes_on_shutdown() {
         let mut fixture = checked_job().await;
         let request = fixture.client.pay(fixture.id).await.unwrap();
         fixture.service.require_observer().await.unwrap();
-        let mut paying = Box::pin(credit(&fixture.service, request));
-        assert!(futures::poll!(&mut paying).is_pending());
+        let service = fixture.service.clone();
+        let paying = tokio::spawn(async move { credit(&service, request).await });
+        fixture.service.defense_requested().await;
         if quiesce {
             fixture.service.quiesce().await.unwrap();
         } else {
             fixture.service.stop().await.unwrap();
         }
-        let std::task::Poll::Ready(response) = futures::poll!(&mut paying) else {
-            panic!("shutdown must wake a payment waiting for the observer");
-        };
-        assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-        assert_nothing_credited(&fixture.service, "provider shutdown").await;
+        let response = paying.await.unwrap();
+        assert_eq!(
+            response.outcome,
+            Some(AdmitOutcome::AwaitingConfirmation(PRICE))
+        );
+        assert_eq!(
+            fixture
+                .service
+                .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+                .await
+                .unwrap(),
+            0
+        );
     }
 }
 
@@ -937,8 +973,18 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
             assert!(matches!(accepted.outcome, Some(AdmitOutcome::Paid(_))));
             assert_eq!(response, accepted);
         } else {
-            assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-            assert_nothing_credited(&fixture.service, "observer has stopped").await;
+            assert_eq!(
+                response.outcome,
+                Some(AdmitOutcome::AwaitingConfirmation(PRICE))
+            );
+            assert_eq!(
+                fixture
+                    .service
+                    .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+                    .await
+                    .unwrap(),
+                0
+            );
         }
     }
 }

@@ -332,9 +332,21 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     .unwrap();
             }
             devnet.seal().await;
-            let answered = snapshot(&devnet, 0, &setup).await;
+            let mut answered = snapshot(&devnet, 0, &setup).await;
             assert_eq!(answered.record().unwrap().lanes, [PRICE, 0]);
             assert!(answered.record().unwrap().spoke[opener.other().index()]);
+            let timing = setup.terms().timing;
+            let maturity = contest.start_height + timing.response.max(timing.evidence);
+            while answered.block().height < maturity {
+                assert!(matches!(
+                    advance_paid_work_clock(&opened.service, &answered, &worker_blocks)
+                        .await
+                        .unwrap(),
+                    CloseProgress::Opened { .. }
+                ));
+                devnet.seal().await;
+                answered = snapshot(&devnet, 0, &setup).await;
+            }
             assert!(matches!(
                 advance_paid_work_clock(&opened.service, &answered, &worker_blocks)
                     .await

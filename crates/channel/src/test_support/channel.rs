@@ -912,6 +912,16 @@ pub struct Checked {
 }
 
 pub async fn checked_job() -> Checked {
+    let mut job = delivered_job().await;
+    job.client
+        .verified(job.id, &bundle(NONCE))
+        .await
+        .expect("the fixture verification records");
+    job
+}
+
+/// An in-flight payer has received the result and still owes its verification and payment.
+pub async fn delivered_job() -> Checked {
     let client_root = tempfile::tempdir().expect("a temp dir");
     let provider_root = tempfile::tempdir().expect("a temp dir");
     let ready = ready();
@@ -934,10 +944,6 @@ pub async fn checked_job() -> Checked {
     stop(serving).await;
     if let Err(error) = delivered {
         panic!("the fixture delivery completes: {error}");
-    }
-    // The client journals authenticated verification before signing payment.
-    if let Err(error) = client.verified(id, &bundle(NONCE)).await {
-        panic!("the fixture verification records: {error}");
     }
     Checked {
         client_root,

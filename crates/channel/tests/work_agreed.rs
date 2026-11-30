@@ -82,18 +82,24 @@ async fn an_incoming_payment_after_signature_leaves_the_retained_start_unchanged
     let held = paid.service.prepare_close().await.unwrap();
     let (client, server) = transport_pair();
     let serving = fixture::serve_work(server, paid.service.clone());
-    let earned = admit_payment(&WorkClientImpl::new(client), &mut paid.client, paid.id)
-        .await
-        .unwrap();
+    let received = admit_payment(&WorkClientImpl::new(client), &mut paid.client, paid.id).await;
     fixture::stop(serving).await;
-    assert_eq!(earned, fixture::PRICE);
+    assert!(matches!(
+        received,
+        Err(hellas_channel::work::PaymentError::AwaitingConfirmation {
+            cumulative: fixture::PRICE
+        })
+    ));
     assert_eq!(paid.service.prepare_close().await.unwrap(), held);
     assert_eq!(
         paid.service
-            .with_state(|s| s.max_executable_certificate(Side::A))
+            .with_state(|s| (
+                s.max_executable_certificate(Side::A),
+                s.payment(paid.id).unwrap().certificate.cumulative
+            ))
             .await
             .unwrap(),
-        fixture::PRICE
+        (0, fixture::PRICE)
     );
 }
 
@@ -132,4 +138,99 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
     assert!(retained.state().job_by_id(id).is_none());
     fixture::commit(&mut retained, ChannelRecord::ResultWitnessed { signed }).await;
     assert!(due_violation(retained.state(), &read, Side::B).is_some());
+}
+
+#[tokio::test]
+async fn an_old_agreement_prevents_a_new_receipt_being_acknowledged_as_banked() {
+    use hellas_channel::test_support::transport::transport_pair;
+    use hellas_channel::work::{PaymentError, admit_payment};
+    use hellas_channel::work_close::CloseChannel as _;
+    use hellas_rpc::services::work::WorkClientImpl;
+    let mut job = fixture::checked_job().await;
+    let old = {
+        let mut driver = job.service.drive().unwrap();
+        let mut store = driver.store().await.unwrap();
+        prepare_agreed(&mut store, &fixture::provider(), None)
+            .await
+            .unwrap()
+    };
+    assert_eq!(old.lanes, [0, 0]);
+    let (wire, server) = transport_pair();
+    let serving = fixture::serve_work(server, job.service.clone());
+    let wire = WorkClientImpl::new(wire);
+    assert!(matches!(
+        admit_payment(&wire, &mut job.client, job.id).await,
+        Err(PaymentError::AwaitingConfirmation {
+            cumulative: fixture::PRICE
+        })
+    ));
+    fixture::observe_service(&job.service, old.validity.through, None).await;
+    assert_eq!(
+        job.service
+            .with_state(|s| s.max_executable_certificate(Side::A))
+            .await
+            .unwrap(),
+        0
+    );
+    fixture::observe_service(&job.service, old.validity.through + 1, None).await;
+    assert_eq!(
+        admit_payment(&wire, &mut job.client, job.id).await.unwrap(),
+        fixture::PRICE
+    );
+    fixture::stop(serving).await;
+}
+
+#[tokio::test]
+async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_by_agreement() {
+    use hellas_channel::test_support::transport::transport_pair;
+    use hellas_channel::work::{PaymentError, admit_payment};
+    use hellas_channel::work_close::CloseChannel as _;
+    use hellas_rpc::services::work::WorkClientImpl;
+    let mut job = fixture::checked_job().await;
+    job.client.pay(job.id).await.unwrap();
+    let start = fixture::CURSOR + 1;
+    let record = fixture::contest_at(fixture::payment_edge(), start);
+    let edge = fixture::payment_object();
+    let height = start + fixture::TEST_TIMING.response;
+    fixture::observe_service(&job.service, start, Some(&record)).await;
+    fixture::observe_service(&job.service, height, Some(&record)).await;
+    let (wire, server) = transport_pair();
+    let serving = fixture::serve_work(server, job.service.clone());
+    assert!(matches!(
+        admit_payment(&WorkClientImpl::new(wire), &mut job.client, job.id).await,
+        Err(PaymentError::CooperativeOnly {
+            cumulative: fixture::PRICE
+        })
+    ));
+    fixture::stop(serving).await;
+    {
+        let mut driver = job.service.drive().unwrap();
+        let mut store = driver.store().await.unwrap();
+        store.rotate().await.unwrap();
+        let content = store.content_store();
+        store.close().await.unwrap();
+        content.close().await;
+    }
+    let mut worker = fixture::store_at(job.provider_root.path(), &job.ready, Side::B, height).await;
+    assert_eq!(worker.state().max_executable_certificate(Side::A), 0);
+    let offer = prepare_agreed(&mut worker, &fixture::provider(), None)
+        .await
+        .unwrap();
+    assert_eq!(offer.lanes, [fixture::PRICE, 0]);
+    let read = fixture::observed_at(height, &edge, Some(&record));
+    job.client.observe(&read).await.unwrap();
+    let assent = job.client.agree_close(Some(&offer)).await.unwrap();
+    let Tx::Close { outputs, .. } =
+        agreed_close(job.ready.channel(), &read, [assent, offer]).unwrap()
+    else {
+        panic!("signed settlement")
+    };
+    assert_eq!(
+        outputs
+            .iter()
+            .find(|p| p.owner() == fixture::provider().party_key())
+            .unwrap()
+            .value(),
+        fixture::DEPOSIT_B + fixture::PRICE - fixture::payment_terms().side[1].penalty.miss
+    );
 }

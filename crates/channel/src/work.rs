@@ -1057,16 +1057,10 @@ impl PaidEndpoint {
     /// payment durable, and the re-send is recognised as the same
     /// payment and answered with the same number.
     ///
-    /// A refused payment leaves nothing behind, certificate included.
-    /// Every certificate on this channel is one half of a payment this
-    /// provider's own ledger derived — the price from the authorization
-    /// it co-signed, the cumulative from what it has already credited —
-    /// so a certificate its binding does not account for is not money
-    /// that was earned and mis-labelled, it is a client sending
-    /// something no honest path produces. Banking it would also bank it
-    /// for a job whose loss this endpoint may already have written to
-    /// the client's ledger, and nothing takes a loss back: the client
-    /// would then have been charged for the job *and* paid for it.
+    /// A valid certificate is durable before the worker answers. A fresh open
+    /// channel can acknowledge it immediately. If an outstanding signed close
+    /// could omit it, the worker waits for finalized coverage. Once the raise
+    /// window closes, both parties can still include it in an Agreed close.
     ///
     /// # Errors
     ///
@@ -1093,9 +1087,7 @@ impl PaidEndpoint {
         let certificate_signature = signature(&request.certificate_signature)
             .ok_or(PaymentError::Malformed("certificate signature"))?;
 
-        if self.state().payment(work_id).is_none() {
-            self.observation.check()?;
-        }
+        let defer = self.state().pending().is_none() && self.observation.check().is_err();
 
         let signed_result = self
             .state()
@@ -1128,23 +1120,34 @@ impl PaidEndpoint {
                     },
                 )
             })?;
-        let state = self
-            .store
-            .commit(
-                ChannelRecord::JobTerminated {
-                    work_id,
-                    outcome: TerminalOutcome::Certified {
-                        signed_result: Box::new(signed_result),
-                        certificate,
-                        binding: Box::new(binding),
-                        binding_signature,
-                        certificate_signature,
-                    },
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(state.ledger(certificate.payer).credited_cumulative())
+        let outcome = TerminalOutcome::Certified {
+            signed_result: Box::new(signed_result),
+            certificate,
+            binding: Box::new(binding),
+            binding_signature,
+            certificate_signature,
+        };
+        let record = if defer {
+            ChannelRecord::ReceiptRetained { work_id, outcome }
+        } else {
+            ChannelRecord::JobTerminated { work_id, outcome }
+        };
+        let state = self.store.commit(record, &Secp256k1Verifier::new()).await?;
+        let cumulative = certificate.cumulative;
+        if cumulative <= state.ledger(certificate.payer).credited_cumulative() {
+            Ok(cumulative)
+        } else if state.close_settled().is_some()
+            || state.pending().is_some_and(|record| {
+                !record.can_raise(
+                    hellas_kernel::BlockHeight::new(state.cursor().0),
+                    state.channel().payment_terms().timing.response,
+                )
+            })
+        {
+            Err(PaymentError::CooperativeOnly { cumulative })
+        } else {
+            Err(PaymentError::AwaitingConfirmation { cumulative })
+        }
     }
 
     /// Ends the open job as this provider's own failure.
@@ -1767,6 +1770,12 @@ impl From<DeliverError> for Refusal {
 /// only one of them can raise are documented where they are mapped.
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {
+    /// The certificate is durable but a live close can still settle below it.
+    #[error("signed payment {cumulative} awaits finalized coverage")]
+    AwaitingConfirmation { cumulative: u64 },
+    /// The contest no longer admits a raise to this signed amount.
+    #[error("signed payment {cumulative} requires cooperative settlement")]
+    CooperativeOnly { cumulative: u64 },
     /// The shared client endpoint is unavailable.
     #[error(transparent)]
     Endpoint(#[from] EndpointError),
@@ -1902,9 +1911,15 @@ pub struct ChannelObserver {
     /// Marks every change to readiness: a confirmation, a suspension, or a
     /// certified read applied by the driver.
     pub(super) changed: Arc<tokio::sync::Notify>,
+    defense: Arc<tokio::sync::Notify>,
 }
 
 impl ChannelObserver {
+    /// Wakes the exclusive watcher when new signed evidence needs to reach the chain.
+    pub async fn defense_requested(&self) {
+        self.defense.notified().await;
+    }
+
     async fn endpoint(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
         self.endpoint
             .lock()
@@ -2181,6 +2196,7 @@ impl WorkService {
                 endpoint: Arc::new(EndpointLock::new(endpoint)),
                 driving: Arc::new(AtomicBool::new(false)),
                 changed: Arc::new(tokio::sync::Notify::new()),
+                defense: Arc::new(tokio::sync::Notify::new()),
             },
             progress: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
@@ -2571,13 +2587,22 @@ impl WorkService {
                 Err(error) => break Err(PaymentError::from(error)),
             };
             let deadline = started + OBSERVATION_MAX_AGE;
+            let payer = endpoint.state().side().other();
+            let previous = endpoint.state().highest_signed_cumulative(payer);
             let result = endpoint.admit(request).await;
-            // Only this typed refusal precedes any payment write. Retry the same
-            // request against the updated journal after releasing its lock.
-            if !matches!(
-                result,
-                Err(PaymentError::Endpoint(EndpointError::ObservationStale))
-            ) || !endpoint.accepting
+            if matches!(result, Err(PaymentError::AwaitingConfirmation { .. }))
+                && endpoint.state().highest_signed_cumulative(payer) > previous
+            {
+                self.defense.notify_one();
+            }
+            // A stale worker has durably saved the incoming certificate. Wait
+            // briefly for an advancing read to establish unilateral coverage.
+            if !matches!(result, Err(PaymentError::AwaitingConfirmation { .. }))
+                || !matches!(
+                    endpoint.observation.check(),
+                    Err(EndpointError::ObservationStale)
+                )
+                || !endpoint.accepting
                 || endpoint.state().is_closing()
             {
                 break result;
@@ -2590,18 +2615,26 @@ impl WorkService {
             {
                 break result;
             }
-        }
-        .map_err(Refusal::from);
+        };
         AdmitCertificateResponse {
             outcome: Some(match outcome {
+                Err(PaymentError::AwaitingConfirmation { cumulative }) => {
+                    AdmitOutcome::AwaitingConfirmation(cumulative)
+                }
+                Err(PaymentError::CooperativeOnly { cumulative }) => {
+                    AdmitOutcome::CooperativeOnly(cumulative)
+                }
                 Ok(credited_cumulative) => AdmitOutcome::Paid(WorkPaid {
                     credited_cumulative,
                 }),
-                Err(refusal) => AdmitOutcome::Refused(WorkRefused {
-                    grant: None,
-                    code: refusal.code.code() as i32,
-                    reason: refusal.reason,
-                }),
+                Err(error) => {
+                    let refusal = Refusal::from(error);
+                    AdmitOutcome::Refused(WorkRefused {
+                        grant: None,
+                        code: refusal.code.code() as i32,
+                        reason: refusal.reason,
+                    })
+                }
             }),
         }
     }
@@ -3386,8 +3419,7 @@ impl PaidEndpoint {
             &authorization,
             &result,
             self.state()
-                .ledger(authorization.worker.other())
-                .credited_cumulative(),
+                .highest_signed_cumulative(authorization.worker.other()),
         )?;
         let binding_signature = self.signer.sign(signing_hash(payment_binding_digest(
             self.state().channel(),
@@ -3445,27 +3477,43 @@ impl PaidEndpoint {
         work_id: Digest,
         response: &AdmitCertificateResponse,
     ) -> Result<u64, PaymentError> {
-        let credited = match response.outcome.as_ref() {
-            Some(AdmitOutcome::Paid(paid)) => paid.credited_cumulative,
-            Some(AdmitOutcome::Refused(refused)) => {
-                return Err(PaymentError::Refused {
-                    refusal: WorkRefusal::from_code(refused.code)
-                        .ok_or(PaymentError::Malformed("refusal code"))?,
-                    reason: refused.reason.clone(),
-                });
-            }
-            None => return Err(PaymentError::Malformed("outcome")),
-        };
         let signed = self
             .state()
             .payment(work_id)
             .ok_or(PaymentError::NoSuchJob)?
             .certificate
             .cumulative;
-        if credited == signed {
-            Ok(credited)
-        } else {
-            Err(PaymentError::Acknowledged { signed, credited })
+        let outcome = response
+            .outcome
+            .as_ref()
+            .ok_or(PaymentError::Malformed("outcome"))?;
+        let amount = match outcome {
+            AdmitOutcome::Paid(paid) => paid.credited_cumulative,
+            AdmitOutcome::AwaitingConfirmation(amount) | AdmitOutcome::CooperativeOnly(amount) => {
+                *amount
+            }
+            AdmitOutcome::Refused(refused) => {
+                return Err(PaymentError::Refused {
+                    refusal: WorkRefusal::from_code(refused.code)
+                        .ok_or(PaymentError::Malformed("refusal code"))?,
+                    reason: refused.reason.clone(),
+                });
+            }
+        };
+        if amount != signed {
+            return Err(PaymentError::Acknowledged {
+                signed,
+                credited: amount,
+            });
+        }
+        match outcome {
+            AdmitOutcome::AwaitingConfirmation(_) => {
+                Err(PaymentError::AwaitingConfirmation { cumulative: signed })
+            }
+            AdmitOutcome::CooperativeOnly(_) => {
+                Err(PaymentError::CooperativeOnly { cumulative: signed })
+            }
+            _ => Ok(signed),
         }
     }
 }

@@ -18,6 +18,7 @@ impl ChannelRecord {
             | Self::JobResult { .. }
             | Self::ResultWitnessed { .. }
             | Self::JobTerminated { .. }
+            | Self::ReceiptRetained { .. }
             | Self::AgreedConsent { .. }
             | Self::ClosePrepared { .. }
             | Self::CloseResponded { .. } => Some(0),
@@ -132,8 +133,13 @@ impl ChannelRecord {
                 out.push(tag::VERIFIED);
                 out.extend_from_slice(work_id.as_bytes());
             }
-            Self::JobTerminated { work_id, outcome } => {
-                out.push(tag::TERMINATED);
+            Self::JobTerminated { work_id, outcome }
+            | Self::ReceiptRetained { work_id, outcome } => {
+                out.push(if matches!(self, Self::ReceiptRetained { .. }) {
+                    tag::RECEIPT_RETAINED
+                } else {
+                    tag::TERMINATED
+                });
                 out.extend_from_slice(work_id.as_bytes());
                 put_outcome(&mut out, outcome);
             }
@@ -227,6 +233,10 @@ impl ChannelRecord {
             tag::VERIFIED => Self::ResultVerified {
                 work_id: digest(&mut cursor)?,
             },
+            tag::RECEIPT_RETAINED => Self::ReceiptRetained {
+                work_id: digest(&mut cursor)?,
+                outcome: take_outcome(&mut cursor)?,
+            },
             tag::TERMINATED => Self::JobTerminated {
                 work_id: digest(&mut cursor)?,
                 outcome: take_outcome(&mut cursor)?,
@@ -301,13 +311,13 @@ pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
             put_u64(out, *height);
             out.extend_from_slice(payload);
         }
-        TerminalOutcome::PayerDefaulted {
+        TerminalOutcome::ReleasedUnpaid {
             payer,
             height,
             payload,
             price,
         } => {
-            out.push(outcome_code::PAYER_DEFAULTED);
+            out.push(outcome_code::RELEASED_UNPAID);
             out.push(payer.index() as u8);
             put_u64(out, *height);
             out.extend_from_slice(payload);
@@ -340,7 +350,7 @@ pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, C
             height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
             payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
         },
-        outcome_code::PAYER_DEFAULTED => TerminalOutcome::PayerDefaulted {
+        outcome_code::RELEASED_UNPAID => TerminalOutcome::ReleasedUnpaid {
             payer: cursor.field().ok_or(ChannelStateError::Malformed)?,
             height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
             payload: cursor.array().ok_or(ChannelStateError::Malformed)?,
@@ -401,6 +411,7 @@ impl Channel<PaymentFunding> {
             funding:
                 PaymentState {
                     channel,
+                    highest_signed: _,
                     origin_height,
                     cursor,
                     pending,
@@ -432,7 +443,7 @@ impl Channel<PaymentFunding> {
         out.push(side.index() as u8);
         for lane in ledger {
             put_u64(&mut out, lane.credited_cumulative());
-            put_u64(&mut out, lane.defaulted());
+            put_u64(&mut out, lane.released_unpaid());
         }
         put_u64(&mut out, jobs.len() as u64);
         for job in jobs.values() {
@@ -695,9 +706,17 @@ impl Channel<PaymentFunding> {
             })
         };
         let violation = [evidence()?, evidence()?];
+        let mut highest_signed = [0; 2];
+        for terminal in terminals.values() {
+            if let TerminalOutcome::Certified { certificate, .. } = &terminal.outcome {
+                let amount = &mut highest_signed[certificate.payer.index()];
+                *amount = (*amount).max(certificate.cumulative);
+            }
+        }
         let state = Self {
             funding: PaymentState {
                 channel,
+                highest_signed,
                 origin_height,
                 cursor: finalized_cursor,
                 pending,

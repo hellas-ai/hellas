@@ -1375,6 +1375,13 @@ impl WorkRunner {
                 biased;
                 _ = &mut stop => break,
                 Some(clock) = self.adopt.recv() => self.clocks.push(clock),
+                Some(()) = async {
+                    use futures::StreamExt;
+                    self.clocks.iter().filter_map(|clock| match &clock.driven {
+                        Driven::Channel(channel) => Some(channel.service.defense_requested()),
+                        _ => None,
+                    }).collect::<futures::stream::FuturesUnordered<_>>().next().await
+                } => {},
                 Ok(()) = async {
                     match chain.as_mut() {
                         Some((_, Some(blocks))) => blocks.next().await,

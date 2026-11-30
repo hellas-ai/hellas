@@ -106,7 +106,7 @@ pub async fn prepare_agreed(
         || {
             Side::ALL.map(|payer| {
                 state
-                    .max_executable_certificate(payer)
+                    .highest_signed_cumulative(payer)
                     .max(state.pending().map_or(0, |r| r.lanes[payer.index()]))
             })
         },

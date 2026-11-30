@@ -498,7 +498,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
             (
                 s.jobs().len(),
                 s.terminal_by_id(id).map(|t| t.outcome.clone()),
-                s.ledger(hellas_kernel::Side::A).defaulted(),
+                s.ledger(hellas_kernel::Side::A).released_unpaid(),
             )
         })
         .await
@@ -1180,4 +1180,53 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
         assert_eq!(body.as_ref(), transcript);
         assert_absent(root, &private_needles);
     }
+}
+
+#[tokio::test]
+async fn disconnect_before_the_terminal_can_charge_only_the_workers_local_credit_policy() {
+    let a = temp();
+    let b = temp();
+    let ready = ready();
+    let mut client = store_at(a.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    let mut worker = store_at(b.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
+    let (id, authorization) = accept(&work_policy(), &mut [&mut client, &mut worker], 1).await;
+    let service = WorkService::new(PaidEndpoint::new(ready.clone(), worker, provider()).unwrap());
+    run_to_result(&service, &ready, id).await;
+    let (transport, peer) = transport_pair();
+    let serving = serve(peer, service.clone());
+    let wire = WorkClientImpl::new(transport);
+    let mut stream = wire
+        .stream_result(delivery_request(ready.channel(), id))
+        .await
+        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first.outcome, Some(Outcome::Prefix(_))));
+    drop(stream);
+    drop(wire);
+    stop(serving).await;
+    assert!(client.state().job_by_id(id).unwrap().result().is_none());
+    assert!(client.state().payment(id).is_none());
+    let deadline = ready
+        .channel()
+        .deadlines(&authorization)
+        .unwrap()
+        .payment
+        .get();
+    observe_service(&service, deadline, None).await;
+    observe_service(&service, deadline + 1, None).await;
+    service
+        .with_state(|state| {
+            assert!(matches!(
+                state.terminal_by_id(id).unwrap().outcome,
+                TerminalOutcome::ReleasedUnpaid { price: PRICE, .. }
+            ));
+            assert_eq!(
+                state.ledger(hellas_kernel::Side::A).released_unpaid(),
+                PRICE
+            );
+            assert_eq!(state.max_executable_certificate(hellas_kernel::Side::A), 0);
+            assert!(state.payment(id).is_none());
+        })
+        .await
+        .unwrap();
 }

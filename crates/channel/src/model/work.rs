@@ -866,12 +866,13 @@ pub fn next_payment(
 ///
 /// Every open job holds its price against the channel's limits until its
 /// terminal, and the terminal moves that reservation to exactly one of two
-/// places. A payment increases the credited cumulative. A proven
-/// client default consumes the same price against both credit limits.
+/// places. A banked payment increases the credited cumulative. Local release
+/// without payment through the deadline consumes both credit limits, even
+/// when the remote transport disconnected before delivering the terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreditLedger {
     credited_cumulative: u64,
-    defaulted: u64,
+    released_unpaid: u64,
 }
 
 impl CreditLedger {
@@ -882,10 +883,10 @@ impl CreditLedger {
 
     /// Restores totals checked against the retained terminals.
     #[must_use]
-    pub const fn restore(credited_cumulative: u64, defaulted: u64) -> Self {
+    pub const fn restore(credited_cumulative: u64, released_unpaid: u64) -> Self {
         Self {
             credited_cumulative,
-            defaulted,
+            released_unpaid,
         }
     }
 
@@ -893,13 +894,17 @@ impl CreditLedger {
         self.credited_cumulative
     }
 
-    /// Amount lost to provable client nonpayment.
-    pub const fn defaulted(&self) -> u64 {
-        self.defaulted
+    pub(crate) fn confirm(&mut self, cumulative: u64) {
+        self.credited_cumulative = self.credited_cumulative.max(cumulative);
     }
 
-    pub(crate) const fn charge_default(&mut self, price: u64) {
-        self.defaulted = self.defaulted.saturating_add(price);
+    /// Price of locally released results still unpaid after a timely observation.
+    pub const fn released_unpaid(&self) -> u64 {
+        self.released_unpaid
+    }
+
+    pub(crate) const fn charge_unpaid_release(&mut self, price: u64) {
+        self.released_unpaid = self.released_unpaid.saturating_add(price);
     }
 
     /// Checks that a certificate and its binding pay for exactly this

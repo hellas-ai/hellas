@@ -176,8 +176,8 @@ pub async fn prepare_start(
         return Err(CloseError::Draining);
     }
     let ch = state.channel();
-    let own = state.max_executable_certificate(side);
-    let owed = state.executable_certificate(side.other()).map(signed_lane);
+    let own = state.highest_signed_cumulative(side);
+    let owed = state.highest_certificate(side.other()).map(signed_lane);
     let digest = start_digest(
         ch.network(),
         ch.payment_edge(),
@@ -223,16 +223,16 @@ pub(crate) async fn answer(
     let n = ch.network();
     let e = ch.payment_edge();
     let t = ch.payment_terms_hash();
-    if r.turn(
-        side,
-        BlockHeight::new(state.cursor().0),
-        ch.payment_terms().timing.response,
-    ) != TurnStatus::Open
-    {
+    let now = BlockHeight::new(state.cursor().0);
+    let response = ch.payment_terms().timing.response;
+    if !r.can_raise(now, response) {
         return Ok(None);
     }
-    if let Some(held) = state.close_responded() {
-        return Ok(Some(Tx::move_action(held.clone())));
+    let higher = state
+        .highest_certificate(incoming)
+        .filter(|(cert, _)| cert.cumulative > r.lanes[incoming.index()]);
+    if higher.is_none() && r.turn(side, now, response) != TurnStatus::Open {
+        return Ok(None);
     }
     let authority = ch
         .payment_terms()
@@ -241,8 +241,8 @@ pub(crate) async fn answer(
         .authority_of(signer.party_key())
         .ok_or(ChannelStateError::Malformed)?;
     let signed = |h| PartyAuth::new(authority, signer.sign(h).into());
-    let a = match state.executable_certificate(incoming) {
-        Some((cert, sig)) if cert.cumulative > r.lanes[incoming.index()] => {
+    let a = match higher {
+        Some((cert, sig)) => {
             let auth = signed(raise_digest(n, e, t, id, side, &cert));
             ChannelAction::Raise {
                 start_id: id,
@@ -277,11 +277,7 @@ pub fn contested_close(
 ) -> Result<Tx, CloseError> {
     let now = BlockHeight::new(height);
     let terms = channel.payment_terms();
-    if height.saturating_sub(record.start_height) < terms.timing.evidence
-        || Side::ALL
-            .into_iter()
-            .any(|s| record.turn(s, now, terms.timing.response) == TurnStatus::Open)
-    {
+    if !record.can_settle(now, terms.timing) {
         return Err(CloseError::NotMature);
     }
     let commitment = contest_digest(
@@ -355,16 +351,14 @@ pub async fn observe<V: SigVerifier>(
                 verifier,
             )
             .await?;
-        return end_open_jobs(store, height, payload, verifier).await;
+        return end_open_jobs(store, height, payload, true, verifier).await;
     }
     if settled {
-        end_open_jobs(store, height, payload, verifier).await?;
+        end_open_jobs(store, height, payload, false, verifier).await?;
     } else if observed.payment.is_some() && pending.is_none() {
-        // After a gap of a whole response window the payer may have been
-        // unable to reach the worker, so a deadline crossed in it proves no
-        // default.
-        let timely = height.saturating_sub(state.cursor().0)
-            < state.channel().payment_terms().timing.response;
+        // A missed window leaves too little local evidence to charge credit.
+        let gap = height.saturating_sub(state.cursor().0);
+        let timely = gap <= 1 || gap < state.channel().payment_terms().timing.response;
         for (work_id, outcome) in expiry_at(state, height, payload, timely)? {
             store
                 .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
@@ -392,12 +386,14 @@ pub(crate) async fn end_open_jobs<V: SigVerifier>(
     store: &mut ChannelStore,
     height: u64,
     payload: [u8; 32],
+    contest: bool,
     verifier: &V,
 ) -> Result<(), WorkStoreError> {
     let channel = store.state().channel();
     let open = store
         .state()
         .jobs()
+        .filter(|job| !contest || !store.state().awaiting_contest_receipt(job))
         .map(|job| {
             channel
                 .deadlines(job.authorization())
@@ -461,7 +457,10 @@ pub(crate) fn expiry_at(
     timely: bool,
 ) -> Result<Vec<(hellas_auth::Digest, TerminalOutcome)>, WorkStoreError> {
     let mut expired = Vec::new();
-    for job in state.jobs() {
+    for job in state
+        .jobs()
+        .filter(|job| !state.awaiting_contest_receipt(job))
+    {
         let deadlines = state
             .channel()
             .deadlines(job.authorization())
@@ -469,7 +468,9 @@ pub(crate) fn expiry_at(
         let deadline = match state.job_role(job.authorization().worker) {
             Role::Provider => {
                 if height > deadlines.payment.get() {
-                    if let Some(default) = state.default_at(job, height, payload).filter(|_| timely)
+                    if let Some(default) = state
+                        .released_unpaid_at(job, height, payload)
+                        .filter(|_| timely)
                     {
                         expired.push((job.work_id(), default));
                         continue;

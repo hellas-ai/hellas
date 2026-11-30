@@ -1506,6 +1506,14 @@ mod tests {
                         refusal.code,
                         if matches!(after, AfterPause::Expire) {
                             WorkRefusalCode::Expired as i32
+                        } else if service
+                            .with_state(|state| state.job_by_id(work).is_some())
+                            .await
+                            .unwrap()
+                        {
+                            // The worker retains a released job so a signed payment
+                            // in flight can still be collected during the contest.
+                            WorkRefusalCode::Unavailable as i32
                         } else {
                             WorkRefusalCode::Declined as i32
                         }

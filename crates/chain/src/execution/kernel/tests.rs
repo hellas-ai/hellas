@@ -1223,3 +1223,5 @@ fn genesis_allocation_ids_stop_at_the_validator_index_boundary() {
         ))
     );
 }
+
+mod channel_payment;
