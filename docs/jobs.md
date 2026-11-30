@@ -132,7 +132,17 @@ presents any other enrollment, before anything is signed or funded.
 Paid jobs act for the home's principal key, `<home>/principal.key`, created on
 first use; `--passkey FILE` points at a key held outside the home. `hellas
 faucet [--amount N]` pays it devnet coins from a random public faucet account
-and waits until the payment is final. The default chain is the shipped devnet. Select a compiled chain with
+and waits until the payment is final. The signed channel terms determine job deadlines from the finalized proposal
+height. `--max-payment-blocks` bounds the job interval. `--max-close-window`
+bounds the maximum unilateral wait after a start, max(response, evidence),
+in finalized blocks. `--max-miss-penalty` caps the buyer's missed-turn charge.
+`--min-filing-blocks` sets the minimum filing margin.
+`--allow-uncovered-deposit` accepts counterparty terms that leave some
+simultaneously provable penalties discounted or make a violation cheaper than
+an understatement. Quotes show these terms before funding. Wall-clock
+estimates use the observed block rate. `--timeout` controls the caller's own wait.
+
+The default chain is the shipped devnet. Select a compiled chain with
 `--chain devnet`, or pass one authenticated JSON profile with `--chain-config FILE`.
 The profile contains the exact `genesis_json` bytes as a JSON string, `trust`,
 and a nonempty `validators` URL list. `--timeout 90s` bounds the whole operation;
@@ -146,7 +156,7 @@ Fetch's encoded-input size check uses the largest purchase-nonce encoding,
 reserving up to 32 bytes more than a particular purchase needs. One owner
 approval funds the quoted channel amount; later jobs reuse its balance.
 `--settle` closes the channel after the job. With no `--job`, it discovers
-retained channels from signed local journals, keyed by their exact bonds, and
+retained channels from signed local journals, keyed by their paid edge IDs, and
 closes them using verified finalized blocks. This path resumes an interrupted close without
 contacting the provider, reading live object proofs or requesting new funding.
 Missing, corrupt or mismatched journals stop settlement rather than being
@@ -495,13 +505,14 @@ If payment succeeded but output was lost before reporting, retry prints
 `already paid (work …, price …), result lost` and refuses another charge.
 `--buy-again` explicitly buys another result. It preserves the identity of an
 unfinished unpaid purchase. `transact --settle --provider ENROLLMENT_ID@NODE_ID` still closes
-the original channel. After finalized payment closure, whichever party sees it
-first returns the provider's bond stake by its Timeout, freeing the per-client
-allowance for another channel. While that reclaim is still pending, a fresh
-channel is refused before another owner funding approval. A payment interrupted before acknowledgement is resolved
-against the existing signed channel journal.
+the original channel. A contested close returns the deposits after accounting
+for recorded violations, proven understatements and unreturned turns. A payment interrupted before acknowledgement is resolved against
+the existing signed channel journal.
 
-Fetch request/response bodies stay in memory in channel/provider journals.
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
+
+Request and response bodies stay in memory during paid Fetch.
 An explicitly saved job folder retains caller-owned input, and selected output
 files retain the caller's result. A paid Fetch result lost with the process
 cannot be replayed from those journals.

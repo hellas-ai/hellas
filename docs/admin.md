@@ -68,7 +68,20 @@ resource. The node generates the policy salt and retains the original terms
 with each signed offer; changing the standing policy does not alter open channels.
 Use `hellas admin work docs/examples/faucet-provider.json` for the first approval;
 its `SetPaidPolicy.expected_revision` is 0. Keep the returned revision for the
-next edit. The [paid work guide](paid-gateway.md#sell) explains the complete JSON
+next edit. The policy commits separate caps and deposits for A and B. Each deposit has
+three penalty amounts and a route for forfeited value. All seven timing fields
+are finalized block counts. If the response or filing window is omitted, the
+provider converts 10 minutes or 1 hour respectively to blocks using the
+observed finalized block rate. A secured channel defaults its evidence window
+to admission + dispatch + delivery + filing. The offer includes the resulting
+block counts. An omitted deposit defaults to violation + max(understate, miss),
+and an omitted award defaults to that deposit.
+
+An owner can delegate a deposit using
+`--deposit-max`, `--deposit-max-award`, `--deposit-max-job-price` and
+`--deposit-expiry`. Include `--deposit-remainder` when the route has a remainder
+destination. A plain delegation can fund a cap with zero deposit.
+The [paid work guide](paid-gateway.md#sell) explains the complete JSON
 policy, evaluator selection and funding amounts. The provider runs each Catena job in a
 separate worker process. That isolation is crash/timeout containment, not a
 sandbox, and there is no memory metering. Requesters pay only for a result

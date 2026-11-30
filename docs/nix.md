@@ -134,8 +134,8 @@ Put paid offer terms in `settings.paid_policy`, using the policy fields from
 unchanged paid terms retain their revision and salt. Removing `paid_policy`
 disables new automatic offers while preserving funded channels and recovery.
 Configuration and paid terms have separate journal commits; interrupted startup
-converges on retry. Startup never requests faucet coins or delegates stake.
-Fund the owner and delegate stake to the node's settlement key explicitly as
+converges on retry. Startup never requests faucet coins or delegates a deposit.
+Fund the owner and delegate a deposit scope to the node's settlement key explicitly as
 described in that guide.
 
 Both services accept `configFile = "/run/hellas.toml"` instead of `settings`.

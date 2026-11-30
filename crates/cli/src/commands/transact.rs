@@ -1,7 +1,6 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
-use futures::TryFutureExt as _;
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
@@ -11,7 +10,7 @@ use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::{LockLimit, PaidWorkOptions},
+    paid_client::{LockLimit, PaidQuote, PaidWorkOptions},
 };
 use std::{
     io::Write as _,
@@ -166,9 +165,18 @@ pub struct ClientArgs {
     /// finalized blocks after a job's proposal.
     #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
     max_payment_blocks: u64,
-    /// Refuse a provider whose channel close window is longer than this.
+    /// Maximum unilateral wait after a contest starts, in finalized blocks.
     #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().close_window)]
     max_close_window: u64,
+    /// Maximum penalty the buyer accepts for missing an answer.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().max_miss_penalty)]
+    max_miss_penalty: u64,
+    /// Minimum filing opportunity, in blocks, on a secured channel.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().min_filing_blocks)]
+    min_filing_blocks: u64,
+    /// Accept counterparty terms whose deposit does not fully deter all simultaneous faults.
+    #[arg(long, requires = "provider", conflicts_with = "access")]
+    allow_uncovered_deposit: bool,
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
@@ -309,7 +317,9 @@ impl ClientArgs {
             max_lock: LockLimit {
                 payment_blocks: self.max_payment_blocks,
                 close_window: self.max_close_window,
-                ..LockLimit::default()
+                max_miss_penalty: self.max_miss_penalty,
+                min_filing_blocks: self.min_filing_blocks,
+                allow_uncovered_deposit: self.allow_uncovered_deposit,
             },
             timeout: self.timeout,
         })
@@ -364,6 +374,7 @@ async fn within<T>(
 struct ResolvedBackend {
     backend: Backend,
     attempt: Option<PathBuf>,
+    displayed_quote: Option<(hellas_kernel::TermsHash, u64, u64)>,
 }
 
 /// Shared model selection, placement and payment flags for rendered jobs.
@@ -579,6 +590,7 @@ impl TargetArgs {
                     })
                     .await?,
                 attempt: None,
+                displayed_quote: None,
             });
         }
         let spec = match self.access {
@@ -593,11 +605,21 @@ impl TargetArgs {
         Ok(ResolvedBackend {
             backend: context.target(spec).await?,
             attempt: self.attempt,
+            displayed_quote: None,
         })
     }
 }
 
 impl ResolvedBackend {
+    async fn quote_price(&mut self) -> super::CliResult<u64> {
+        let Some(quote) = self.backend.quote().await? else {
+            return Ok(0);
+        };
+        print_quote(&quote);
+        self.displayed_quote = Some(quote_commitment(&quote));
+        Ok(quote.policy.fixed_price)
+    }
+
     /// Commands add their durable attempt to the same executor gateways use.
     async fn executor(
         &self,
@@ -609,6 +631,12 @@ impl ResolvedBackend {
             .backend
             .executor(job, self.attempt.as_deref(), client.buy_again)?;
         executor.settle = client.settle;
+        let displayed = self.displayed_quote;
+        executor.funding.on_quote = Some(Arc::new(move |actual| {
+            if displayed != Some(quote_commitment(actual)) {
+                print_quote(actual);
+            }
+        }));
         let provider = match &self.backend.state {
             BackendState::Paid(paid) => paid.options.provider.to_string(),
             BackendState::Grant(grant) => {
@@ -627,22 +655,97 @@ impl ResolvedBackend {
     }
 }
 
-fn quote_price(quote: Option<hellas_sdk::paid_client::PaidQuote>) -> u64 {
-    let Some(quote) = quote else {
-        return 0;
-    };
+fn quote_commitment(quote: &PaidQuote) -> (hellas_kernel::TermsHash, u64, u64) {
+    (
+        quote.terms.hash(),
+        quote.policy.fixed_price,
+        quote.funding_value,
+    )
+}
+
+fn print_quote(quote: &PaidQuote) {
     let price = quote.policy.fixed_price;
     let deadlines = quote.deadline_offsets;
+    let terms = &quote.terms;
+    let timing = terms.timing;
+    let wait = timing.response.max(timing.evidence);
+    let window = |blocks: u64| match quote.observed_block_ms {
+        Some(ms) => {
+            let elapsed = u128::from(blocks) * u128::from(ms);
+            if elapsed < 1000 {
+                format!("{blocks} blocks (about {elapsed} ms)")
+            } else {
+                format!("{blocks} blocks (about {} s)", elapsed / 1000)
+            }
+        }
+        None => format!("{blocks} blocks"),
+    };
     eprintln!(
-        "paid quote: {price} per job, {} funding, deadlines from proposal (finalized blocks) acceptance +{}, dispatch +{}, delivery +{}, payment +{}, close window {} blocks",
-        quote.funding_value,
+        "Paid quote: {price} per job, {} funding. Fee payer {:?}.",
+        quote.funding_value, terms.fee_payer
+    );
+    eprintln!(
+        "Job deadlines from proposal (blocks): acceptance +{}, dispatch +{}, delivery +{}, payment +{}.",
         deadlines.acceptance.get(),
         deadlines.dispatch.get(),
         deadlines.terminal.get(),
-        deadlines.payment.get(),
-        quote.terms.timing.response.max(quote.terms.timing.evidence),
+        deadlines.payment.get()
     );
-    price
+    eprintln!(
+        "Horizon at height {}. Response {}, filing {}, evidence {}. Maximum unilateral wait after a start {}.",
+        terms.horizon.get(),
+        window(timing.response),
+        window(timing.filing),
+        window(timing.evidence),
+        window(wait)
+    );
+    match quote.observed_block_ms {
+        Some(ms) => {
+            eprintln!("Estimates use {ms} ms per observed block. A chain halt freezes the windows.")
+        }
+        None => eprintln!("Block-rate estimate unavailable. A chain halt freezes the windows."),
+    }
+    for side in hellas_kernel::Side::ALL {
+        let t = side.get(&terms.side);
+        let p = t.penalty;
+        let route = t.route;
+        let remainder = route.remainder.map_or_else(
+            || "none".into(),
+            |d| {
+                let owner = hellas_chain::domain::SettlementKey::from(d.owner);
+                let mut output = owner.to_string();
+                if d.owner == terms.parties.get(side).owner() {
+                    output.push_str(" (returns to this side’s owner)");
+                }
+                match d.delegation {
+                    hellas_kernel::CoinDelegation::None => {}
+                    hellas_kernel::CoinDelegation::Plain(key) => output.push_str(&format!(
+                        " with plain delegation to {}",
+                        hellas_chain::domain::SettlementKey::from(key)
+                    )),
+                    hellas_kernel::CoinDelegation::Scoped(key, _) => output.push_str(&format!(
+                        " with scoped delegation to {} (canonical destination {})",
+                        hellas_chain::domain::SettlementKey::from(key),
+                        hex::encode(hellas_channel::model::work::encode_kernel(&d))
+                    )),
+                }
+                output
+            },
+        );
+        let shortfall = t.shortfall();
+        let coverage = if t.covered() {
+            "covered".to_owned()
+        } else {
+            format!(
+                "uncovered (deposit shortfall {}, violation penalty shortfall {})",
+                shortfall.deposit, shortfall.violation
+            )
+        };
+        eprintln!(
+            "Side {side:?}: cap {}, deposit {}, job price max {}. Penalties: understate {}, violation {}, missed turn {}. First {} of forfeitures goes to the other side, remainder to {remainder}. Deposit {coverage}.",
+            t.cap, t.deposit, t.job_price_max, p.understate, p.violation, p.miss, route.award
+        );
+    }
 }
 
 /// A rendered model job at `price`.
@@ -673,7 +776,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
+            let price = within(deadline, target.quote_price()).await?;
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -858,7 +961,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         )
         .await?;
         let result = async {
-            let price = quote_price(within(deadline, target.backend.quote().err_into()).await?);
+            let price = within(deadline, target.quote_price()).await?;
             let policy = target.backend.policy().cloned();
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;

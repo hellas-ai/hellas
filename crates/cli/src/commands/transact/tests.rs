@@ -17,6 +17,9 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
         &["--buy-again"],
         &["--max-payment-blocks", "100"],
         &["--max-close-window", "10"],
+        &["--max-miss-penalty", "2"],
+        &["--min-filing-blocks", "4"],
+        &["--allow-uncovered-deposit"],
         &["--validator", "ws://localhost"],
         &["--address", "127.0.0.1:1"],
     ] {

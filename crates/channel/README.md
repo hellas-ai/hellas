@@ -3,8 +3,13 @@
 Paid Fetch shares the existing channel authorization, execution gate, delivery,
 payment certificate, and settlement flow with Compute. A Fetch channel's
 `InvocationPolicy` admits Fetch; the admission commits to its route, contract and
-resource limits. Separate `JobPaymentPolicyV2` terms bind the price and block margins.
-Both profiles use version-4 close descriptors and SQLite channel journals.
+resource limits. The payment policy binds the price. The signed payment terms
+commit the block margins for each job, the response window for closing the
+channel, the evidence maturity window and the minimum filing opportunity. Both profiles use
+SQLite channel journals.
+
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](../../docs/paid-gateway.md#buy)).
 
 Canonical paid-work and grant records, prepared inputs, and usage accounting live in
 `hellas_channel::model` and `hellas_authority::model`. RPC owns generated messages and signed-transcript codecs.
@@ -42,10 +47,11 @@ controls.
 | Paid | Payment and settlement recovery continue from durable metadata |
 
 Existing deadline and close rules still apply to jobs whose bodies were lost.
-Provider failure is not turned into a paid result. The client must not assume
-that retrying delivery after a provider restart can recover its response.
+The records release reserved credit at every terminal. Credit is charged only
+when the provider released a payable result in time and a timely observation
+then passed its payment deadline unpaid.
 
-The journal records its kind (setup, channel or grant) and role. Opening a
+A paid journal records its stable side A or B. Each signed job selects its worker and its opposite payer. The two payer lanes keep independent nonce high-water marks, reservations, credit and durable cumulative certificates. Opening a
 journal as another kind fails.
 
 ## CLI
@@ -98,7 +104,8 @@ response as well as its envelopes (base64 expands binary bodies).
 `--contract FILE` names an exact descriptor. The contract is never taken from the
 provider's quote. Paid clients take a provider address `ENROLLMENT_ID@NODE_ID`.
 Apple providers must also match the [requester's Apple policy](../../docs/paid-gateway.md).
-The signed offer carries the provider enrollment and channel policy. Every paid
+The signed offer carries the provider enrollment, channel policy, timing terms
+and both sides’ caps, deposits, penalties and forfeiture routes. Every paid
 Work and WorkSetup connection verifies a fresh Open proof before sending its
 request. The proof binds the TLS exporter, nonce, service ALPN, enrollment and
 producer key; the producer must also be the payment channel's provider.
@@ -155,6 +162,9 @@ wrong hostnames, redirects, address restrictions and response bounds. Portable
 App Attest tests cover connection/service binding and replay counters. They do
 not contact a paid upstream or enroll a real Apple device.
 
-Each request selects its
-funding kind and channel ID; setup requests select their bond. One peer may own
-several bonds.
+Each request selects its funding kind and channel ID. A paid channel has one
+edge. A watcher can Respond once per turn with its highest durable incoming
+certificate or Concede. A default at the deadline leaves the lane floors intact
+and charges the missed-turn penalty from the responsible side's deposit.
+Either close pays the recorded lanes and faults. Agreed permits a jointly signed
+increase in the final lanes and waives unfiled evidence.
