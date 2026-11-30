@@ -1,0 +1,108 @@
+//! Optional deposit authority attached to an owner's coin delegation.
+
+use crate::canonical::decode_field;
+use crate::{BlockHeight, Decode, DecodeError, Encode, Key, Writer};
+
+/// Price and lock bounds on a node's delegated collateral.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DepositScope {
+    /// Maximum collateral committed by a delegated open.
+    pub max_deposit: u64,
+    /// Maximum portion of a forfeiture paid to the counterparty.
+    pub max_award: u64,
+    /// Commitment to the full optional payout destination.
+    pub remainder: crate::PayloadHash,
+    /// Highest job price the node may cover with this collateral.
+    pub max_job_price: u64,
+    /// Last permissible prepaid height. A delegated deposit must open strictly before it.
+    pub expiry: BlockHeight,
+}
+
+crate::channel::fields!(DepositScope {
+    max_deposit: u64,
+    max_award: u64,
+    remainder: crate::PayloadHash,
+    max_job_price: u64,
+    expiry: BlockHeight
+});
+
+/// The authority attached to a coin or payout.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CoinDelegation {
+    /// Only the owner can spend the coin.
+    #[default]
+    None,
+    /// The node can fund work edges.
+    Plain(Key),
+    /// The node can also commit its owner's collateral within the signed bounds.
+    Scoped(Key, DepositScope),
+}
+
+impl CoinDelegation {
+    /// Ordinary funding delegation, without deposit authority.
+    #[must_use]
+    pub const fn plain(key: Option<Key>) -> Self {
+        match key {
+            Some(key) => Self::Plain(key),
+            None => Self::None,
+        }
+    }
+
+    /// Delegated node key, for either scope.
+    #[must_use]
+    pub const fn key(self) -> Option<Key> {
+        match self {
+            Self::None => None,
+            Self::Plain(key) | Self::Scoped(key, _) => Some(key),
+        }
+    }
+
+    /// The owner's price and expiry limits, if granted.
+    #[must_use]
+    pub const fn scope(self) -> Option<DepositScope> {
+        match self {
+            Self::Scoped(_, scope) => Some(scope),
+            _ => None,
+        }
+    }
+}
+
+impl Encode for CoinDelegation {
+    const MAX_ENCODED_SIZE: usize = 1 + Key::MAX_ENCODED_SIZE + DepositScope::MAX_ENCODED_SIZE;
+
+    fn encoded_size(&self) -> usize {
+        match self {
+            Self::None => 1,
+            Self::Plain(_) => 1 + Key::MAX_ENCODED_SIZE,
+            Self::Scoped(..) => Self::MAX_ENCODED_SIZE,
+        }
+    }
+
+    fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
+        match self {
+            Self::None => 0u8.encode_to(writer),
+            Self::Plain(key) => {
+                1u8.encode_to(writer);
+                key.encode_to(writer);
+            }
+            Self::Scoped(key, scope) => {
+                2u8.encode_to(writer);
+                key.encode_to(writer);
+                scope.encode_to(writer);
+            }
+        }
+    }
+}
+
+impl Decode for CoinDelegation {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
+        let mut n = 0;
+        let value = match decode_field::<u8>(buf, &mut n)? {
+            0 => Self::None,
+            1 => Self::Plain(decode_field(buf, &mut n)?),
+            2 => Self::Scoped(decode_field(buf, &mut n)?, decode_field(buf, &mut n)?),
+            tag => return Err(DecodeError::InvalidTag { tag }),
+        };
+        Ok((value, n))
+    }
+}

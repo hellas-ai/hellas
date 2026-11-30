@@ -197,6 +197,10 @@ pub enum ApplyError {
 /// Specific reason an [`ApplyError::InvalidOpen`] was raised.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvalidOpenReason {
+    /// The signed bilateral policy has inadmissible economics.
+    ChannelPolicy,
+    /// The signed bilateral timing cannot produce the required windows.
+    ChannelTiming,
     /// `context.fee(open.cost())` overflowed.
     FeeOverflow,
     /// `context.fee(open.reserve_cost())` overflowed.

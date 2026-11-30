@@ -30,6 +30,7 @@ pub(crate) const ENVELOPE_SIZE: usize = 2;
 const FORMAT_VERSION: u8 = 1;
 
 pub(crate) mod tag {
+    pub(crate) const CHANNEL_RECORD: u8 = 35;
     pub(crate) const BLOCK_HEIGHT: u8 = 1;
     pub(crate) const FEES: u8 = 2;
     pub(crate) const PARTIES: u8 = 3;
@@ -313,6 +314,21 @@ pub(crate) fn decode_fixed<const N: usize>(buf: &[u8]) -> Result<([u8; N], usize
 
 // -- Xet commitment over canonical bytes -------------------------------------
 
+pub(crate) fn channel_digest(
+    domain: &[u8],
+    network: crate::NetworkId,
+    edge: crate::EdgeId,
+    th: crate::TermsHash,
+    fields: impl FnOnce(&mut hellas_xet::SingleChunkHasher),
+) -> crate::PayloadHash {
+    let mut h = hellas_xet::SingleChunkHasher::new();
+    h.update(domain);
+    network.encode_to(&mut h);
+    edge.encode_to(&mut h);
+    th.encode_to(&mut h);
+    fields(&mut h);
+    crate::PayloadHash::from_bytes(h.finalize().into_bytes())
+}
 /// Computes the canonical Xet commitment over `value`'s bytes with domain
 /// separation.
 ///

@@ -504,3 +504,82 @@ fn paid_solely_to<const N: usize>(outputs: &List<Payout, N>, party: PartyKeys) -
             .iter()
             .all(|payout| party.is_destination(*payout, false))
 }
+
+impl crate::ChannelTerms {
+    /// Checks policy and timing before funding is priced.
+    ///
+    /// # Errors
+    /// Returns the policy, timing or funding arithmetic rule that failed.
+    pub fn validate(&self, now: BlockHeight) -> Result<(), InvalidOpenReason> {
+        let staked = self.side.iter().any(|x| x.penalty.violation > 0);
+        self.timing.validate(self.horizon, now, staked)?;
+        crate::SideTerms::validate_pair(&self.side)
+    }
+}
+
+impl crate::ChannelTiming {
+    /// Checks deadline arithmetic, the edge lifetime and the evidence filing window.
+    ///
+    /// # Errors
+    /// Returns the open timing rejection for an inadmissible window.
+    pub fn validate(
+        &self,
+        horizon: BlockHeight,
+        now: BlockHeight,
+        staked: bool,
+    ) -> Result<(), InvalidOpenReason> {
+        let t = self;
+        let span = t
+            .admission
+            .checked_add(t.dispatch)
+            .and_then(|n| n.checked_add(t.delivery))
+            .ok_or(InvalidOpenReason::ChannelTiming)?;
+        if [t.admission, t.dispatch, t.delivery, t.grace, t.response].contains(&0)
+            || span.checked_add(t.grace).is_none()
+            || horizon <= now
+            || self
+                .rent_until(horizon)
+                .and_then(|h| h.get().checked_sub(now.get()))
+                .is_none_or(|blocks| blocks > crate::MAX_EDGE_LIFETIME_BLOCKS)
+        {
+            return Err(InvalidOpenReason::ChannelTiming);
+        }
+        if (staked && span.checked_add(t.filing).is_none_or(|n| n > t.evidence))
+            || (!staked && (t.evidence != 0 || t.filing != 0))
+        {
+            return Err(InvalidOpenReason::ChannelTiming);
+        }
+        Ok(())
+    }
+}
+
+impl crate::SideTerms {
+    /// Checks both funded lanes, their penalties, routes and job price bounds.
+    ///
+    /// # Errors
+    /// Returns [`InvalidOpenReason::ChannelPolicy`] for inadmissible terms.
+    pub fn validate_pair(sides: &[Self; 2]) -> Result<(), InvalidOpenReason> {
+        if sides.iter().all(|x| x.cap == 0) {
+            return Err(InvalidOpenReason::ChannelPolicy);
+        }
+        for side in crate::Side::ALL {
+            let x = *side.get(sides);
+            let p = x.penalty;
+            let largest_fault = p
+                .violation
+                .saturating_add(p.understate.max(p.miss))
+                .min(x.deposit);
+            if [p.violation, p.understate, p.miss, x.route.award]
+                .iter()
+                .any(|n| *n > x.deposit)
+                || (p.violation > 0 && x.job_price_max == 0)
+                || x.job_price_max > side.other().get(sides).cap
+                || (x.deposit == 0 && x.route.remainder.is_some())
+                || (largest_fault > x.route.award && x.route.remainder.is_none())
+            {
+                return Err(InvalidOpenReason::ChannelPolicy);
+            }
+        }
+        Ok(())
+    }
+}

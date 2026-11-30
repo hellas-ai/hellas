@@ -240,6 +240,15 @@ pub struct Parties {
 }
 
 impl Parties {
+    /// Returns the keys bound to a stable funded slot.
+    #[must_use]
+    pub const fn get(&self, side: crate::Side) -> PartyKeys {
+        match side {
+            crate::Side::A => self.maker,
+            crate::Side::B => self.taker,
+        }
+    }
+
     /// Creates the positional parties for a bilateral edge.
     #[must_use]
     pub const fn new(maker: PartyKeys, taker: PartyKeys) -> Self {

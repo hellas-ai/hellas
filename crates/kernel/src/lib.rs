@@ -190,6 +190,12 @@
 
 mod block;
 mod canonical;
+mod channel;
+mod channel_state;
+mod deposit_scope;
+pub use channel::*;
+pub use channel_state::{ChannelRecord, StartKind, TurnStatus};
+pub use deposit_scope::{CoinDelegation, DepositScope};
 pub(crate) mod consts;
 mod context;
 mod error;
@@ -215,9 +221,10 @@ mod work;
 pub use block::Block;
 pub use canonical::{BufferWriter, Cursor, Decode, DecodeError, Encode, Writer};
 pub use consts::{
-    MAX_BLOCK_TIME_LEAD_MS, MAX_EDGE_INPUTS, MAX_EDGE_OUTPUTS, MAX_FREEZE_AUTH_BLOCKS,
-    MAX_PARTY_INPUTS, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_MUTATIONS, MAX_START_VALIDITY_BLOCKS,
-    MAX_WEBAUTHN_DATA_LENGTH, REGISTRY_CHUNK_DATA_CAPACITY, RESPONSE_WINDOW_MS,
+    MAX_BLOCK_TIME_LEAD_MS, MAX_EDGE_INPUTS, MAX_EDGE_LIFETIME_BLOCKS, MAX_EDGE_OUTPUTS,
+    MAX_FREEZE_AUTH_BLOCKS, MAX_PARTY_INPUTS, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_MUTATIONS,
+    MAX_START_VALIDITY_BLOCKS, MAX_WEBAUTHN_DATA_LENGTH, REGISTRY_CHUNK_DATA_CAPACITY,
+    RESPONSE_WINDOW_MS,
 };
 pub use context::{BlockHash, BlockHeight, Context, Cost, Fees};
 pub use error::{

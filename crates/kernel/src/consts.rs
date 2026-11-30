@@ -261,3 +261,8 @@ pub(crate) const REGISTRY_CHUNK_ID: &[u8] = b"hellas.registry.chunk-id.v2";
 /// modelling. Inputs: half index (0 or 1), key, close hash.
 #[cfg(any(test, feature = "placeholders"))]
 pub(crate) const SIG_PLACEHOLDER: &[u8] = b"hellas.sig.placeholder.v1";
+
+/// Longest prepaid edge lifetime at open.
+pub const MAX_EDGE_LIFETIME_BLOCKS: u64 = 1_000_000;
+/// Domain for paid bilateral terms.
+pub(crate) const CHANNEL_TERMS_DOMAIN: &[u8] = b"hellas.terms.channel.v1";
