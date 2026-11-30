@@ -57,14 +57,20 @@ impl Sample {
 }
 
 /// Tracing subscriber retaining raw timing samples in emission order.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Samples(std::sync::Mutex<Vec<Sample>>);
+
+impl Default for Samples {
+    fn default() -> Self {
+        register_unsubscribed();
+        Self(std::sync::Mutex::default())
+    }
+}
 
 impl Samples {
     /// Returns a collector holding nothing.
     #[must_use]
     pub fn new() -> Self {
-        hold_the_seams_open();
         Self::default()
     }
 
@@ -150,31 +156,27 @@ pub fn unix_ms() -> u64 {
     UnixMillis::now().unwrap_or_default().0
 }
 
-/// Keeps timing callsites conditionally enabled across thread-local collectors.
-/// `Samples::new` installs this once because tracing caches interest globally.
-fn hold_the_seams_open() {
-    static OPEN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    let _ = OPEN.get_or_init(|| tracing::Dispatch::new(Listening));
+/// Builds a dispatcher for a scoped subscriber whose callsites may also run
+/// on threads without a subscriber.
+pub fn scoped_dispatch(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+) -> tracing::Dispatch {
+    register_unsubscribed();
+    tracing::Dispatch::new(subscriber)
 }
 
-/// The dispatcher [`hold_the_seams_open`] keeps: interested in the
-/// seams, and useless for anything else.
-struct Listening;
+fn register_unsubscribed() {
+    // With only one registered dispatcher, tracing caches the interest of the
+    // thread that first reaches a callsite. Represent unsubscribed threads too.
+    static UNSUBSCRIBED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    UNSUBSCRIBED.get_or_init(|| tracing::Dispatch::new(Unsubscribed));
+}
 
-impl tracing::Subscriber for Listening {
-    fn register_callsite(
-        &self,
-        metadata: &tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
-        if metadata.target() == TARGET {
-            tracing::subscriber::Interest::sometimes()
-        } else {
-            tracing::subscriber::Interest::never()
-        }
-    }
+struct Unsubscribed;
 
+impl tracing::Subscriber for Unsubscribed {
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::from_level(LEVEL))
+        Some(tracing::level_filters::LevelFilter::OFF)
     }
 
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -235,5 +237,21 @@ impl tracing::field::Visit for SampleVisitor {
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
         self.push(field, format!("{value:?}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_dispatch_sees_a_callsite_first_used_on_an_unsubscribed_thread() {
+        fn enabled() -> bool {
+            tracing::enabled!(tracing::Level::INFO)
+        }
+
+        let dispatch = scoped_dispatch(tracing_subscriber::registry());
+        assert!(!std::thread::spawn(enabled).join().unwrap());
+        assert!(tracing::dispatcher::with_default(&dispatch, enabled));
     }
 }

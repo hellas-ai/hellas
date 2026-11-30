@@ -63,7 +63,8 @@ impl Events {
 #[tokio::test]
 async fn checked_services_audit_reads_and_final_refusals_without_request_content() {
     let events = Events::default();
-    let _subscriber = tracing::subscriber::set_default(events.clone());
+    let _subscriber =
+        tracing::dispatcher::set_default(&hellas_rpc::observe::scoped_dispatch(events.clone()));
     let directory = tempfile::tempdir().unwrap();
     let (store, secret) = common::setup_with_credential(directory.path()).await;
     let (authorization, signature, input) = common::proposal(&store, 1);
@@ -217,7 +218,8 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
 #[tokio::test]
 async fn unverified_foreign_revoked_and_wrongly_bound_evidence_cannot_name_an_actor() {
     let events = Events::default();
-    let _subscriber = tracing::subscriber::set_default(events.clone());
+    let _subscriber =
+        tracing::dispatcher::set_default(&hellas_rpc::observe::scoped_dispatch(events.clone()));
     let directory = tempfile::tempdir().unwrap();
     let (store, secret) = common::setup_with_credential(directory.path()).await;
     let root = GrantId([0; 16]);

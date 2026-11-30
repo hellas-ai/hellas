@@ -1855,7 +1855,7 @@ mod streaming_call_tests {
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
             .build();
-        let dispatch = tracing::Dispatch::new(
+        let dispatch = crate::observe::scoped_dispatch(
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("rpc-failures"))),
         );
