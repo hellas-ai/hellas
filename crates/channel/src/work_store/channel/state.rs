@@ -327,7 +327,19 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
-        if let Some(evidence) = self.settlement() {
+        if matches!(
+            self.funding.settlement.as_deref(),
+            Some(Settlement::Unverifiable)
+        ) {
+            if self.edge_consumed().is_none()
+                || self.book.terminals.values().any(|job| {
+                    matches!(&job.outcome, TerminalOutcome::Certified { settlement, .. }
+                        if *settlement != Some(ReceiptSettlement::Unverifiable))
+                })
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        } else if let Some(evidence) = self.settlement() {
             if self.edge_consumed().is_none()
                 || evidence.edge != self.channel().edge()
                 || evidence.height > self.cursor().0
@@ -711,8 +723,18 @@ impl Channel<PaymentFunding> {
         self.funding.edge_consumed
     }
 
+    /// The verified Close that consumed the edge.
     pub fn settlement(&self) -> Option<&SettlementEvidence> {
-        self.funding.settlement.as_deref()
+        match self.funding.settlement.as_deref()? {
+            Settlement::Verified(evidence) => Some(evidence),
+            Settlement::Unverifiable => None,
+        }
+    }
+
+    /// Whether the channel has ended: its Close verified, or unverifiable
+    /// because no source retains it.
+    pub fn is_settled(&self) -> bool {
+        self.funding.settlement.is_some()
     }
 
     pub fn receipt_settlement(&self, work: Digest) -> Option<ReceiptSettlement> {
@@ -999,6 +1021,7 @@ impl Channel<PaymentFunding> {
                 self.apply_close_responded(answer, verifier)
             }
             ChannelRecord::SettlementVerified(evidence) => self.apply_settlement(evidence),
+            ChannelRecord::SettlementUnverifiable => self.apply_unverifiable_settlement(),
             ChannelRecord::EdgeConsumed { height, payload } => {
                 self.apply_edge_consumed(*height, *payload)
             }
@@ -1235,8 +1258,8 @@ impl Channel<PaymentFunding> {
         &self,
         evidence: &SettlementEvidence,
     ) -> Result<(), ChannelStateError> {
-        if let Some(previous) = self.settlement() {
-            return if previous == evidence {
+        if let Some(previous) = self.funding.settlement.as_deref() {
+            return if matches!(previous, Settlement::Verified(previous) if previous == evidence) {
                 Ok(())
             } else {
                 Err(ChannelStateError::Conflict {
@@ -1268,7 +1291,7 @@ impl Channel<PaymentFunding> {
         evidence: &SettlementEvidence,
     ) -> Result<Applied, ChannelStateError> {
         self.check_settlement(evidence)?;
-        if self.settlement().is_some() {
+        if self.is_settled() {
             return Ok(Applied::Redundant);
         }
         self.refuse_open_job("reconciling finalized settlement")?;
@@ -1298,7 +1321,34 @@ impl Channel<PaymentFunding> {
         }
         self.funding.pending = None;
         self.funding.close_responded = None;
-        self.funding.settlement = Some(Box::new(evidence.clone()));
+        self.funding.settlement = Some(Box::new(Settlement::Verified(evidence.clone())));
+        Ok(Applied::Changed)
+    }
+
+    /// Ends a consumed channel whose Close no source retains. Its receipts
+    /// are settled, by an amount that cannot be known here.
+    fn apply_unverifiable_settlement(&mut self) -> Result<Applied, ChannelStateError> {
+        match self.funding.settlement.as_deref() {
+            Some(Settlement::Unverifiable) => return Ok(Applied::Redundant),
+            Some(Settlement::Verified(_)) => {
+                return Err(ChannelStateError::Conflict {
+                    what: "finalized settlement",
+                });
+            }
+            None if self.edge_consumed().is_none() => {
+                return Err(ChannelStateError::MissingSettlement);
+            }
+            None => {}
+        }
+        self.refuse_open_job("ending an unverifiable settlement")?;
+        for job in self.book.terminals.values_mut() {
+            if let TerminalOutcome::Certified { settlement, .. } = &mut job.outcome {
+                *settlement = Some(ReceiptSettlement::Unverifiable);
+            }
+        }
+        self.funding.pending = None;
+        self.funding.close_responded = None;
+        self.funding.settlement = Some(Box::new(Settlement::Unverifiable));
         Ok(Applied::Changed)
     }
 

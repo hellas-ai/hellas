@@ -6,12 +6,12 @@ use crate::{
         WorkBlocks, advance_paid_work_clock,
         test_channel::{PRICE, journal, offer, signer},
     },
-    work_view::{CloseHistory, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
+    work_view::{CloseRecovery, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
 };
 use hellas_channel::{
     model::{
         bundle::ChannelSetup,
-        setup::{ReadyChannel, WorkChannelDescriptor},
+        setup::{ReadyChannel, Settlement, WorkChannelDescriptor},
     },
     test_support::channel::{AnsweringBackend, serve_work as serve},
     work::{
@@ -395,9 +395,9 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                 }
             }
             // The payer last read the edge live before the close. Its journal
-            // bounds the walk to the blocks it missed; with the tip moved on by a
-            // batch, the walk resumes across nodes at the last authenticated parent.
-            for _ in 0..CloseHistory::BATCH {
+            // bounds the walk to the blocks it missed; with the tip moved on,
+            // each wake resumes at the last authenticated parent, on either node.
+            for _ in 0..32 {
                 devnet.seal().await;
             }
             let payer = opened.client.observer();
@@ -411,26 +411,31 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     .await
                     .unwrap();
                 assert!(consumed.live_height < close_height);
-                if read
-                    .recover_close(&consumed, &mut history, &source)
+                let step = read
+                    .recover_close(
+                        &consumed,
+                        &mut history,
+                        &source,
+                        hellas_channel::work::OBSERVATION_SETUP_POLL,
+                    )
                     .await
-                    .unwrap()
-                {
+                    .unwrap();
+                if step == CloseRecovery::Recovered {
                     payer
                         .drive()
                         .unwrap()
                         .advance_close(&read.observed_channel(), &payer_blocks)
                         .await
                         .unwrap();
-                    break read.observed_channel().settlement.cloned().unwrap();
+                    let Some(Settlement::Verified(evidence)) = read.observed_channel().settlement
+                    else {
+                        panic!("a recovered read carries its verified Close");
+                    };
+                    break evidence.clone();
                 }
-                assert!(
-                    history.is_some(),
-                    "a batch below the gap leaves the walk resumable"
-                );
+                assert_eq!(step, CloseRecovery::Walking);
                 node = 1 - node;
             };
-            assert_eq!(node, 1, "the gap spans more than one batch");
             assert_eq!(recovered.height, close_height);
             assert_eq!(recovered.lanes, [PRICE, 0]);
             assert_eq!(

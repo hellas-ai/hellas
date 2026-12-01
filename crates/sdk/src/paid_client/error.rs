@@ -35,6 +35,11 @@ pub enum PaidClientError {
     UnmatchedChannel { path: PathBuf },
     #[error("multiple active jobs match this prepared input")]
     AmbiguousRecovery,
+    #[error(
+        "channel {} closed, but no validator retains its Close; what it paid is on chain under the edge's payout coins",
+        hex::encode(.0.to_bytes())
+    )]
+    CloseUnverifiable(hellas_channel::model::bundle::SetupId),
     #[error("payment deadline elapsed during result delivery")]
     PaymentExpired,
     #[error("invocation {work_id} failed ({reason:?}); nothing was paid")]
@@ -103,6 +108,8 @@ pub enum PaidClientError {
     Config(#[from] crate::work_config::WorkConfigError),
     #[error(transparent)]
     Query(#[from] hellas_chain::QueryError),
+    #[error(transparent)]
+    CloseHistory(#[from] hellas_chain::work_view::CloseHistoryError),
     #[error(transparent)]
     Fetch(#[from] hellas_rpc::fetch::FetchProtocolError),
 }

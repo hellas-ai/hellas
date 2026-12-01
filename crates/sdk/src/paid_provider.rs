@@ -879,6 +879,8 @@ async fn drive_channel<T: TxSink + Sync>(
 /// One setup journal on a clock.
 struct SetupClock {
     history: Option<hellas_chain::work_view::CloseHistory>,
+    /// The validator a missing close history is being read from.
+    history_source: Option<hellas_chain::client::RemoteLightClient>,
     /// The setup this journal stakes, so a log line names which one.
     setup_id: SetupId,
     /// The authenticated peer whose configured route names this setup.
@@ -921,7 +923,7 @@ impl SetupClock {
             Driven::Channel(channel) => channel
                 .service
                 .with_state(|state| {
-                    state.settlement().is_none().then(|| {
+                    (!state.is_settled()).then(|| {
                         Asked::Channel(WorkChannelQuery {
                             edge: state.channel().edge(),
                             funding: Default::default(),
@@ -1073,6 +1075,9 @@ impl SetupClock {
 /// The clock, over every paid-work journal this node owns.
 pub struct WorkRunner {
     health: hellas_channel::work::SourceHealth,
+    /// Every validator a missing close history may be asked of; `None` for
+    /// a clock that has only the source it is handed.
+    validators: Option<crate::work_config::WorkConfig>,
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
@@ -1195,6 +1200,7 @@ impl WorkRunner {
         let (sender, adopt) = tokio::sync::mpsc::channel(16);
         Ok(Self {
             health: Default::default(),
+            validators: None,
             signer: config.settlement_key.clone(),
             clocks,
             work_mount,
@@ -1240,6 +1246,7 @@ impl WorkRunner {
         Ok((
             SetupClock {
                 history: None,
+                history_source: None,
                 busy: false,
                 setup_id,
                 route_peer: Some(peer),
@@ -1310,30 +1317,51 @@ impl WorkRunner {
             let signer = &self.signer;
             let work_mount = &self.work_mount;
             let setup_mount = &self.setup_mount;
+            let validators = self.validators.as_ref();
             scheduled.push(async move {
                 let mut snapshot = snapshot.into_inner();
                 if snapshot.edge().is_none()
                     && let Driven::Channel(channel) = &clock.driven
                 {
-                    let consumed = match channel.service.observe_absence(snapshot.query().edge, &snapshot.observed_channel()).await {
+                    // Only this source contradicting the chain fails the
+                    // poll. Anything else stops this channel alone.
+                    let consumed = match channel
+                        .service
+                        .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
+                        .await
+                    {
                         Ok(consumed) => consumed,
                         Err(error) => {
+                            let _ = channel.service.suspend().await;
                             warn!(%error, "channel absence could not be recorded");
-                            return false;
+                            return true;
                         }
                     };
-                    let step = snapshot.recover_close(&consumed, &mut clock.history, source);
-                    match tokio::time::timeout(OBSERVATION_POLL, step).await {
-                        Ok(Ok(true)) => {}
-                        Ok(Ok(false)) => {
+                    match crate::paid_client::recover_close(
+                        &mut snapshot,
+                        &consumed,
+                        &mut clock.history,
+                        source,
+                        &mut clock.history_source,
+                        validators,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
                             clock.busy = true;
                             return true;
                         }
-                        Ok(Err(error)) => {
-                            warn!(%error, "channel close history unavailable");
+                        Err(error @ hellas_chain::work_view::CloseHistoryError::Inconsistent(_)) => {
+                            warn!(%error, "the source contradicts the chain");
                             return false;
                         }
-                        Err(_) => return false,
+                        Err(error) => {
+                            let _ = channel.service.suspend().await;
+                            clock.busy = true;
+                            warn!(%error, "channel close history unavailable");
+                            return true;
+                        }
                     }
                 }
                 let answered = clock
@@ -1462,12 +1490,13 @@ impl WorkRunner {
 
     /// Binds the clock and the automatic offers to the configured chain.
     pub fn on_chain(
-        self,
+        mut self,
         chain: crate::work_config::WorkConfig,
         authority: hellas_authority::node::NodeCoordinator,
         provider: hellas_rpc::ProviderEnrollmentBundle,
         addresses: Vec<String>,
     ) -> ChainWorkRunner {
+        self.validators = Some(chain.clone());
         let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
         let chain = Arc::new(offers::OfferChain::new(current.clone()));
         if self.work_mount.anchors.set(chain.clone()).is_err() {

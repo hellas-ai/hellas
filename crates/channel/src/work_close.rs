@@ -1,6 +1,6 @@
 //! Durable statements and settlement of both payment lanes.
 mod agreed;
-use crate::model::setup::ObservedChannel;
+use crate::model::setup::{ObservedChannel, Settlement};
 use crate::model::work::PaidChannel;
 use crate::work::EndpointError;
 use crate::work_store::{
@@ -385,21 +385,24 @@ pub async fn observe<V: SigVerifier>(
         return Err(ChannelStateError::Malformed.into());
     }
     let settlement = match (observed.payment, observed.settlement) {
-        (None, Some(proof))
+        (None, Some(Settlement::Verified(proof)))
             if observed.record.is_none()
                 && proof.edge == state.channel().edge()
                 && proof.height <= height
                 && (proof.height != height || proof.payload == payload) =>
         {
-            Some(proof)
+            state.check_settlement(proof)?;
+            Some(ChannelRecord::SettlementVerified(Box::new(proof.clone())))
+        }
+        (None, Some(Settlement::Unverifiable))
+            if observed.record.is_none() && state.edge_consumed().is_some() =>
+        {
+            Some(ChannelRecord::SettlementUnverifiable)
         }
         (None, None) => return Err(ChannelStateError::MissingSettlement.into()),
         (Some(_), None) => None,
         _ => return Err(ChannelStateError::Malformed.into()),
     };
-    if let Some(proof) = settlement {
-        state.check_settlement(proof)?;
-    }
     if observed.payment.is_some() && state.edge_consumed().is_some() {
         return Err(ChannelStateError::Malformed.into());
     }
@@ -417,8 +420,9 @@ pub async fn observe<V: SigVerifier>(
             .await?;
         return end_open_jobs(store, height, payload, true, verifier).await;
     }
-    if let Some(proof) = settlement {
-        observe_absence(store, proof.edge, observed, verifier).await?;
+    if settlement.is_some() {
+        let edge = store.state().channel().edge();
+        observe_absence(store, edge, observed, verifier).await?;
     } else if observed.payment.is_some() && pending.is_none() {
         // A missed window leaves too little local evidence to charge credit.
         let gap = height.saturating_sub(state.cursor().0);
@@ -429,13 +433,8 @@ pub async fn observe<V: SigVerifier>(
                 .await?;
         }
     }
-    if let Some(evidence) = settlement {
-        store
-            .commit(
-                ChannelRecord::SettlementVerified(Box::new(evidence.clone())),
-                verifier,
-            )
-            .await?;
+    if let Some(record) = settlement {
+        store.commit(record, verifier).await?;
     }
     store
         .commit(

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 #[cfg(feature = "work-watcher")]
 mod settlement;
 #[cfg(feature = "work-watcher")]
-pub use settlement::{ChannelHistory, CloseHistory};
+pub use settlement::{ChannelHistory, CloseHistory, CloseHistoryError, CloseRecovery};
 
 use crate::light_client::{LatestBlock, QueryError};
 use hellas_kernel::{
@@ -47,7 +47,7 @@ pub struct WorkChannelSnapshot {
     record: Option<ChannelRecord>,
     live_funding: BTreeSet<CoinId>,
     #[cfg(feature = "work-watcher")]
-    settlement: Option<hellas_channel::model::setup::SettlementEvidence>,
+    settlement: Option<hellas_channel::model::setup::Settlement>,
 }
 
 impl WorkChannelSnapshot {

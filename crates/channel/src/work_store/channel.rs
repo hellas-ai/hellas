@@ -5,7 +5,7 @@
 //! checks every transition at its recorded cursor height, preserving per-job
 //! credit limits and terminal outcomes across restart.
 
-use crate::model::setup::SettlementEvidence;
+use crate::model::setup::{Settlement, SettlementEvidence};
 use hellas_kernel::Cursor;
 use hex::encode as hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,8 +283,16 @@ impl JobPhase {
 /// The portion of one signed receipt paid by the finalized closing lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptSettlement {
-    Paid { amount: u64 },
-    SettledShort { paid: u64, shortfall: u64 },
+    Paid {
+        amount: u64,
+    },
+    SettledShort {
+        paid: u64,
+        shortfall: u64,
+    },
+    /// The edge closed but no source retains its Close, so the closing lane
+    /// is unknown. Whatever the Close paid is on chain.
+    Unverifiable,
 }
 
 /// How one job ended, permanently.
@@ -398,6 +406,7 @@ mod outcome_code {
     pub(super) const RELEASED_UNPAID: u8 = 5;
     pub(super) const SETTLED_PAID: u8 = 6;
     pub(super) const SETTLED_SHORT: u8 = 7;
+    pub(super) const SETTLED_UNVERIFIABLE: u8 = 8;
 }
 
 /// One durable step of a channel's life.
@@ -539,6 +548,9 @@ pub enum ChannelRecord {
     },
     /// The finalized Close that consumed the edge: its lanes and payouts.
     SettlementVerified(Box<SettlementEvidence>),
+    /// The edge closed, but every source has pruned the blocks that hold
+    /// its Close. The channel ends without lane evidence.
+    SettlementUnverifiable,
     /// The first read that found the edge consumed. The journal's last
     /// live read, applied before it, bounds the search for the Close.
     EdgeConsumed {
@@ -561,6 +573,7 @@ mod tag {
     pub(super) const TERMINATED: u8 = 7;
     pub(super) const RECEIPT_RETAINED: u8 = 15;
     pub(super) const SETTLEMENT_VERIFIED: u8 = 16;
+    pub(super) const SETTLEMENT_UNVERIFIABLE: u8 = 17;
     pub(super) const CLOSE_PREPARED: u8 = 8;
     pub(super) const CLOSE_INTENT: u8 = 9;
     pub(super) const EDGE_CONSUMED: u8 = 10;
@@ -723,7 +736,7 @@ pub struct PaymentState {
 
     close_responded: Option<Box<Move>>,
     edge_consumed: Option<EdgeConsumed>,
-    settlement: Option<Box<SettlementEvidence>>,
+    settlement: Option<Box<Settlement>>,
     retained_roots: BTreeMap<Digest, ContentRef>,
     // Admitted work still eligible for a Violate after a finalized Start retired its reservation.
     contest_jobs: BTreeMap<Digest, (WorkAuthorization, [Sig; 2])>,

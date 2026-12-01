@@ -169,6 +169,7 @@ impl ChannelRecord {
                 out.push(tag::SETTLEMENT_VERIFIED);
                 put_settlement(&mut out, evidence);
             }
+            Self::SettlementUnverifiable => out.push(tag::SETTLEMENT_UNVERIFIABLE),
             Self::EdgeConsumed { height, payload } => {
                 out.push(tag::EDGE_CONSUMED);
                 put_u64(&mut out, *height);
@@ -266,6 +267,7 @@ impl ChannelRecord {
             tag::SETTLEMENT_VERIFIED => {
                 Self::SettlementVerified(Box::new(take_settlement(&mut cursor)?))
             }
+            tag::SETTLEMENT_UNVERIFIABLE => Self::SettlementUnverifiable,
             tag::EDGE_CONSUMED => Self::EdgeConsumed {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
@@ -306,6 +308,9 @@ pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
                     out.push(outcome_code::SETTLED_SHORT);
                     put_u64(out, *paid);
                     put_u64(out, *shortfall);
+                }
+                Some(ReceiptSettlement::Unverifiable) => {
+                    out.push(outcome_code::SETTLED_UNVERIFIABLE);
                 }
             }
             out.extend_from_slice(&signed_result.0.encode());
@@ -358,7 +363,8 @@ pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, C
     Ok(match cursor.byte().ok_or(ChannelStateError::Malformed)? {
         code @ (outcome_code::CERTIFIED
         | outcome_code::SETTLED_PAID
-        | outcome_code::SETTLED_SHORT) => TerminalOutcome::Certified {
+        | outcome_code::SETTLED_SHORT
+        | outcome_code::SETTLED_UNVERIFIABLE) => TerminalOutcome::Certified {
             settlement: match code {
                 outcome_code::SETTLED_PAID => Some(ReceiptSettlement::Paid {
                     amount: cursor.u64().ok_or(ChannelStateError::Malformed)?,
@@ -367,6 +373,7 @@ pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, C
                     paid: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                     shortfall: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 }),
+                outcome_code::SETTLED_UNVERIFIABLE => Some(ReceiptSettlement::Unverifiable),
                 _ => None,
             },
             signed_result: Box::new((private_record(cursor)?, signature(cursor)?)),
@@ -607,8 +614,14 @@ impl Channel<PaymentFunding> {
                 out.extend_from_slice(&encode_kernel(evidence));
             });
         }
-        if let Some(evidence) = settlement {
-            put_settlement(&mut out, evidence);
+        // Absent from checkpoints written before the edge closed.
+        match settlement.as_deref() {
+            None => {}
+            Some(Settlement::Verified(evidence)) => {
+                out.push(tag::SETTLEMENT_VERIFIED);
+                put_settlement(&mut out, evidence);
+            }
+            Some(Settlement::Unverifiable) => out.push(tag::SETTLEMENT_UNVERIFIABLE),
         }
         out
     }
@@ -797,7 +810,13 @@ impl Channel<PaymentFunding> {
         let settlement = if cursor.is_empty() {
             None
         } else {
-            Some(Box::new(take_settlement(&mut cursor)?))
+            Some(Box::new(
+                match cursor.byte().ok_or(ChannelStateError::Malformed)? {
+                    tag::SETTLEMENT_VERIFIED => Settlement::Verified(take_settlement(&mut cursor)?),
+                    tag::SETTLEMENT_UNVERIFIABLE => Settlement::Unverifiable,
+                    _ => return Err(ChannelStateError::Malformed),
+                },
+            ))
         };
         let mut highest_signed = [0; 2];
         for terminal in terminals.values() {

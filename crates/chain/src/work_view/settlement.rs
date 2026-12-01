@@ -5,12 +5,16 @@ use crate::{
     domain::{Digest, Transaction},
     work_blocks::WorkBlocks,
 };
-use hellas_channel::{model::setup::SettlementEvidence, work_store::EdgeConsumed};
+use hellas_channel::{
+    model::setup::{Settlement, SettlementEvidence},
+    work_store::EdgeConsumed,
+};
 use hellas_kernel::{ChannelAction, EdgeId, Proof, Tx};
 
 /// Finalized blocks by height, for walking back from a consumed edge.
 pub trait ChannelHistory: Sync {
-    /// The finalized block at `height`, or `None` when the source has none.
+    /// The finalized block at `height`, or `None` when the source no longer
+    /// retains it.
     fn history_block(
         &self,
         height: u64,
@@ -48,9 +52,34 @@ pub struct CloseHistory {
     lanes: [Option<u64>; 2],
 }
 
+/// Where one wake of a close history walk left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRecovery {
+    /// The read now carries the Close and can be applied.
+    Recovered,
+    /// The wake's time ran out first; the next wake resumes the walk.
+    Walking,
+    /// This source no longer retains the block at `height`.
+    Pruned { height: u64 },
+}
+
+/// Why a close history walk stopped short.
+#[derive(Debug, thiserror::Error)]
+pub enum CloseHistoryError {
+    /// The source failed, or answered no block within the wake; another may.
+    #[error(transparent)]
+    Source(#[from] QueryError),
+    /// The source's blocks contradict the chain the journal read.
+    #[error("the channel's close history is inconsistent: {0}")]
+    Inconsistent(&'static str),
+}
+
 impl CloseHistory {
-    /// Blocks read per wake-up of the walking loop.
-    pub const BATCH: u64 = 32;
+    /// The next block the walk needs.
+    #[must_use]
+    pub const fn height(&self) -> u64 {
+        self.height
+    }
 
     /// Starts at the first read that found the edge consumed.
     fn new(edge: EdgeId, consumed: &EdgeConsumed) -> Self {
@@ -65,33 +94,31 @@ impl CloseHistory {
         }
     }
 
-    /// Reads up to [`Self::BATCH`] blocks, each the parent of the last.
+    /// Reads blocks, each the parent of the last, until the Close is found
+    /// or the source no longer retains the next one (`None`). Progress is
+    /// kept block by block, so a caller may stop this at any await.
     async fn walk(
         &mut self,
         source: &impl ChannelHistory,
-    ) -> Result<Option<SettlementEvidence>, QueryError> {
-        for _ in 0..Self::BATCH {
-            let block = source.history_block(self.height).await?.ok_or_else(|| {
-                QueryError::StateUnavailable(format!(
-                    "missing channel history at height {}",
-                    self.height
-                ))
-            })?;
+    ) -> Result<Option<SettlementEvidence>, CloseHistoryError> {
+        loop {
+            let Some(block) = source.history_block(self.height).await? else {
+                return Ok(None);
+            };
             if let Some(evidence) = self.advance(&block)? {
                 return Ok(Some(evidence));
             }
         }
-        Ok(None)
     }
 
     fn advance(
         &mut self,
         block: &FinalizedBlock,
-    ) -> Result<Option<SettlementEvidence>, QueryError> {
+    ) -> Result<Option<SettlementEvidence>, CloseHistoryError> {
         let view = FinalizedBlockView::decode(block)
-            .map_err(|error| QueryError::Remote(error.to_string()))?;
+            .map_err(|_| CloseHistoryError::Inconsistent("a block does not decode"))?;
         if view.height() != self.height || view.payload() != self.payload {
-            return Err(QueryError::Remote("channel history parent mismatch".into()));
+            return Err(CloseHistoryError::Inconsistent("parent mismatch"));
         }
         for Transaction::Kernel(tx) in view.txs().iter().rev() {
             match tx {
@@ -116,7 +143,9 @@ impl CloseHistory {
                         }
                         Proof::Contested { .. } => self.close = Some(evidence),
                         Proof::Mutual { .. } | Proof::Timeout { .. } => {
-                            return Err(QueryError::Remote("expected a channel close".into()));
+                            return Err(CloseHistoryError::Inconsistent(
+                                "the edge closed without a channel close",
+                            ));
                         }
                     }
                 }
@@ -163,8 +192,8 @@ impl CloseHistory {
         if self.height == self.live_height + 1 {
             // Lanes nothing wrote since the last live read still hold its contest's values.
             let Some(evidence) = self.close.take() else {
-                return Err(QueryError::Remote(
-                    "no channel close after the last live read".into(),
+                return Err(CloseHistoryError::Inconsistent(
+                    "no channel close after the last live read",
                 ));
             };
             let [a, b] = self.lanes;
@@ -183,22 +212,42 @@ impl CloseHistory {
 }
 
 impl WorkChannelSnapshot {
-    /// Walks one batch of the blocks below this read of a consumed edge and
-    /// attaches its Close once found. Returns whether the read can now be
-    /// applied. Call after the journal recorded the absence as `consumed`;
-    /// `history` resumes the walk across reads and sources.
+    /// Walks the blocks below this read of a consumed edge for at most
+    /// `budget` and attaches its Close once found. Call after the journal
+    /// recorded the absence as `consumed`; `history` resumes the walk across
+    /// wakes and sources. A source that answers no block within the budget
+    /// has failed.
     pub async fn recover_close(
         &mut self,
         consumed: &EdgeConsumed,
         history: &mut Option<CloseHistory>,
         source: &impl ChannelHistory,
-    ) -> Result<bool, QueryError> {
+        budget: std::time::Duration,
+    ) -> Result<CloseRecovery, CloseHistoryError> {
         let walk = history.get_or_insert_with(|| CloseHistory::new(self.query.edge, consumed));
-        let Some(evidence) = walk.walk(source).await? else {
-            return Ok(false);
-        };
+        let start = walk.height;
+        match tokio::time::timeout(budget, walk.walk(source)).await {
+            Ok(Ok(Some(evidence))) => {
+                *history = None;
+                self.settlement = Some(Settlement::Verified(evidence));
+                Ok(CloseRecovery::Recovered)
+            }
+            Ok(Ok(None)) => Ok(CloseRecovery::Pruned {
+                height: walk.height,
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(_) if walk.height != start => Ok(CloseRecovery::Walking),
+            Err(_) => Err(QueryError::StateUnavailable(format!(
+                "no channel history block at height {start} within {budget:?}"
+            ))
+            .into()),
+        }
+    }
+
+    /// Attaches a Close no source retains: call once every source has
+    /// answered [`CloseRecovery::Pruned`] for the walk's next block.
+    pub fn close_unverifiable(&mut self, history: &mut Option<CloseHistory>) {
         *history = None;
-        self.settlement = Some(evidence);
-        Ok(true)
+        self.settlement = Some(Settlement::Unverifiable);
     }
 }

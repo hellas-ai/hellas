@@ -310,6 +310,17 @@ pub struct SettlementEvidence {
     pub payouts: Vec<hellas_kernel::Payout>,
 }
 
+/// What a watcher knows of the Close that consumed its edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    /// The recovered Close: its lanes and payouts.
+    Verified(SettlementEvidence),
+    /// Every source has pruned the blocks between the journal's last live
+    /// read and the read that found the edge consumed. The Close's payouts
+    /// are on chain; its lanes cannot be recovered here.
+    Unverifiable,
+}
+
 /// A proof-backed read from one finalized block.
 #[derive(Clone, Copy, Debug)]
 pub struct ObservedChannel<'a> {
@@ -318,7 +329,7 @@ pub struct ObservedChannel<'a> {
     pub payload: [u8; 32],
     pub payment: Option<&'a Edge>,
     pub record: Option<&'a ChannelRecord>,
-    pub settlement: Option<&'a SettlementEvidence>,
+    pub settlement: Option<&'a Settlement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

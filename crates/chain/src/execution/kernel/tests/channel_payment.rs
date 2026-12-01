@@ -305,10 +305,11 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             lanes,
             payouts: outputs.iter().copied().collect(),
         };
+        let settlement = hellas_channel::model::setup::Settlement::Verified(evidence.clone());
         let read = ObservedChannel {
             payment: None,
             record: None,
-            settlement: Some(&evidence),
+            settlement: Some(&settlement),
             ..f::observed_at(close_height + 1, &edge, None)
         };
         let absent = ObservedChannel {

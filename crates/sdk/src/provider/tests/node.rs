@@ -3029,6 +3029,71 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
     );
 }
 
+/// No source retains the blocks that hold the channel's Close. The clock
+/// records the close as unverifiable, settles its receipt so, and stops
+/// driving the channel instead of suspending it forever.
+#[tokio::test]
+async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() {
+    let dir = temp();
+    write_setup_journal(dir.path()).await;
+    write_contested_channel(dir.path()).await;
+    let mount = MountedWork::default();
+    let mut runner = runner(dir.path(), provider_policy(), &mount).await;
+    let service = mount
+        .service(
+            &vouched_context(default_route_peer()),
+            descriptor().channel().id(),
+        )
+        .unwrap()
+        .expect("startup restores the close driver");
+    let consumed_at = RESPONSE_HEIGHT + 1;
+    let chain = Chain::routed([WorkChannelSnapshot::new(
+        WorkChannelQuery {
+            edge: setup_edge(),
+            funding: Default::default(),
+        },
+        LatestBlock {
+            height: consumed_at,
+            payload: hellas_chain::domain::Digest::from(payload_at(consumed_at)),
+            state_root: hellas_chain::domain::Digest::from([0xd4; 32]),
+            finalization: Vec::new(),
+        },
+        hellas_channel::test_support::channel::now_ms(),
+        None,
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap()]);
+
+    assert!(
+        runner.tick(&chain).await,
+        "a pruned history is not a failing source"
+    );
+    let work = work_id(descriptor().channel(), &authorization());
+    let (settled, verified, receipt) = service
+        .with_state(|state| {
+            (
+                state.is_settled(),
+                state.settlement().is_some(),
+                state.receipt_settlement(work),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(settled && !verified);
+    assert_eq!(
+        receipt,
+        Some(hellas_channel::work_store::ReceiptSettlement::Unverifiable)
+    );
+    let reads = chain.snapshot_reads();
+    assert!(runner.tick(&chain).await);
+    assert_eq!(
+        chain.snapshot_reads(),
+        reads,
+        "a settled channel is not read"
+    );
+}
+
 #[tokio::test]
 async fn the_paid_work_clock_starts_an_expired_channel() {
     let dir = temp();
@@ -3670,6 +3735,7 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
         service.observer(),
         desc,
         stuck,
+        None,
         None,
         move |floor| {
             assert_eq!(floor, LIVE_TIP + 1);

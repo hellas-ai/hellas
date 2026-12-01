@@ -16,11 +16,11 @@ pub use content::recover_content;
 pub use error::PaidClientError;
 pub use funding::{RecoveredFundingChannel, recover_funding_channels, recover_funding_intent};
 pub use offer::{PaidQuote, request_paid_quote};
-pub(crate) use settlement::settle_attempt;
 pub use settlement::{
     FinalizedChannelSettlement, RetainedSettlementChannel, channel_is_settled,
     finalized_channel_settlement, retained_settlement_channels, settle_channel,
 };
+pub(crate) use settlement::{recover_close, settle_attempt};
 type Result<T, E = PaidClientError> = std::result::Result<T, E>;
 use crate::client_owner::ClientOwner;
 use crate::work_link::WorkLink as ProviderDialer;
@@ -292,7 +292,11 @@ async fn observe_client(
          + hellas_channel::work_close::TxSink
      ),
     health: &mut SourceHealth,
-    history: &mut Option<hellas_chain::work_view::CloseHistory>,
+    (history, history_source): (
+        &mut Option<hellas_chain::work_view::CloseHistory>,
+        &mut Option<RemoteLightClient>,
+    ),
+    validators: Option<&WorkConfig>,
 ) -> Result<()> {
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
     tokio::time::timeout(
@@ -303,7 +307,15 @@ async fn observe_client(
                 let consumed = client
                     .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
                     .await?;
-                snapshot.recover_close(&consumed, history, chain).await?
+                settlement::recover_close(
+                    &mut snapshot,
+                    &consumed,
+                    history,
+                    chain,
+                    history_source,
+                    validators,
+                )
+                .await?
             } else {
                 true
             };
@@ -341,12 +353,14 @@ fn spawn_observer(
     remote: RemoteLightClient,
 ) -> tokio::task::JoinHandle<()> {
     let blocks = remote.watch_finalized();
+    let validators = config.clone();
     let mut sources = config;
     tokio::spawn(run_observer(
         client,
         descriptor,
         WorkBlocks::new(remote),
         Some(blocks),
+        Some(validators),
         move |floor| {
             sources.chain.rotate_validators();
             let config = sources.clone();
@@ -366,6 +380,7 @@ pub(crate) async fn run_observer<S, D, F>(
     descriptor: WorkChannelDescriptor,
     mut chain: S,
     mut blocks: Option<hellas_chain::client::FinalizedBlocks>,
+    validators: Option<WorkConfig>,
     mut dial: D,
 ) where
     S: hellas_chain::FinalizedWorkView
@@ -382,16 +397,24 @@ pub(crate) async fn run_observer<S, D, F>(
 {
     let mut health = SourceHealth::default();
     let mut history = None;
+    let mut history_source = None;
     loop {
         if client
-            .with_state(|state| state.settlement().is_some())
+            .with_state(|state| state.is_settled())
             .await
             .unwrap_or(false)
         {
             break;
         }
-        if let Err(error) =
-            observe_client(&client, &descriptor, &chain, &mut health, &mut history).await
+        if let Err(error) = observe_client(
+            &client,
+            &descriptor,
+            &chain,
+            &mut health,
+            (&mut history, &mut history_source),
+            validators.as_ref(),
+        )
+        .await
         {
             let _ = client.suspend().await;
             tracing::debug!(%error, "paid client observation unavailable");
@@ -754,13 +777,14 @@ impl PaidWorkSession {
                 let mut blocks = remote.watch_finalized();
                 let mut health = SourceHealth::default();
                 let mut history = None;
+                let mut history_source = None;
                 while client.readiness().await.is_err()
                     && !client.with_state(|state| state.is_closing()).await?
                 {
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, &mut history).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config)).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
                         next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
                     }

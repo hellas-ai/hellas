@@ -1154,6 +1154,10 @@ impl PaidEndpoint {
                 paid,
                 shortfall,
             })
+        } else if state.receipt_settlement(work_id)
+            == Some(crate::work_store::ReceiptSettlement::Unverifiable)
+        {
+            Err(PaymentError::SettlementUnverifiable { cumulative })
         } else if state.edge_consumed().is_some() && state.settlement().is_none() {
             Err(PaymentError::AwaitingConfirmation { cumulative })
         } else if cumulative <= state.ledger(certificate.payer).credited_cumulative() {
@@ -1827,6 +1831,12 @@ pub enum PaymentError {
         paid: u64,
         shortfall: u64,
     },
+    /// The channel closed, but no source retains its Close to say whether
+    /// the closing lane covered this payment.
+    #[error(
+        "the channel closed without a recoverable Close; signed payment {cumulative} is unverified"
+    )]
+    SettlementUnverifiable { cumulative: u64 },
     /// The shared client endpoint is unavailable.
     #[error(transparent)]
     Endpoint(#[from] EndpointError),
@@ -1887,7 +1897,9 @@ impl From<PaymentError> for Refusal {
     fn from(error: PaymentError) -> Self {
         let reason = error.to_string();
         let code = match error {
-            PaymentError::NoSuchJob => WorkRefusal::Declined,
+            PaymentError::NoSuchJob | PaymentError::SettlementUnverifiable { .. } => {
+                WorkRefusal::Declined
+            }
             PaymentError::NotPayable { .. } => WorkRefusal::NotReady,
             PaymentError::Endpoint(error) => endpoint_refusal(error),
             PaymentError::Store(store) => return Refusal::from(store),
