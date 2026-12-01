@@ -135,7 +135,7 @@ module channel_tests {
     val f = closed(atEnd(expired(n)))
     begin.expect(f.life == Closed and f.sameOwner and f.a.honest == f.b.honest and conserved(f)
       and Set(f.a, f.b).forall(x => solvent(x) and exact(x) and factsExact(f, x) and attribution(x) and route(x) and pots(x)
-        and once(f, x) and proof(f, x) and lanes(f, x) and oneStatement(f, x)))
+        and once(f, x) and proof(f, x) and lanes(f, x) and oneResolution(f, x)))
   }
   run scopeExpiryTest = {
     val n = signedByA(both, 0, 0)
@@ -220,7 +220,7 @@ module channel_tests {
   }
   run statementTest = {
     val n = concedeAt(expired(both), false)
-    begin.expect(not(ok(dispatch(n, Concede(answerFor(n, 0))))) and oneStatement(n, n.a))
+    begin.expect(not(ok(dispatch(n, Concede(answerFor(n, 0))))) and oneResolution(n, n.a))
   }
   run preservedTest = {
     val p = perform(perform(opened(staked, false, true), false, cert(2)), true, Persist(2))
@@ -324,10 +324,18 @@ module channel_tests {
     val f = perform(agreeOn(n, 0, 0), false, Agreed)
     begin.expect(f.life == Closed and f.a.bill.proven.contains(Miss) and f.b.bill.proven.contains(Miss))
   }
+  run oneBlockResponseTest = {
+    val start = signedByA(perform(both, false, cert(2)), 0, 0)
+    val seen = perform(perform(start, true, Observe), true, Persist(2))
+    val included = answered(perform(seen, true, Mine(1)), true, 2)
+    val oneBlock = {...times, w: 1}
+    begin.expect(not(ok(open(initial(false, false), oneBlock, offer(staked, true), offer(staked, false), false)))
+      and opportunity(swap(seen)) and included.b.resolvedAt == start.height + 1 and included.a.lane == 2)
+  }
   run evidenceDeadlineTest = {
     val n = perform(signedByA(withProof(both, false, 0), 0, 0), false, Mine(1))
     val f = perform(n, false, evidence(0))
-    begin.expect(opportunity(f, f.b))
+    begin.expect(opportunity(swap(f)))
   }
   run feePayoffTest = {
     val t = {...emptyTerms, cap: 1, deposit: 1, penalty: {...noPenalty, miss: 1}, award: 1, dest: Outside(0)}

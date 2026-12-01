@@ -31,7 +31,7 @@ let
     [
       "slashHasProof"
       "lanesMonotone"
-      "oneContestOneStatement"
+      "oneContestOneResolution"
       "submittedPreserved"
       "raisesRemainAvailable"
       "honestNotPenalisedForCheating"

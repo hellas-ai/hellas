@@ -162,7 +162,7 @@ pub struct ChannelTiming {
     pub delivery: u64,
     /// Terminal delivery to payment.
     pub grace: u64,
-    /// Turn duration from the first record.
+    /// Exclusive response window starting at the first contest record.
     pub response: u64,
     /// Minimum promised filing opportunity.
     pub filing: u64,
@@ -308,6 +308,9 @@ impl ChannelTerms {
     }
 }
 impl ChannelTiming {
+    /// A party observing a finalized Start at H can first answer at H + 1.
+    pub const MIN_RESPONSE_BLOCKS: u64 = 2;
+
     pub(crate) fn rent_until(&self, horizon: BlockHeight) -> Option<BlockHeight> {
         horizon
             .get()

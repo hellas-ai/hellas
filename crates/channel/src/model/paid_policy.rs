@@ -227,10 +227,14 @@ impl PaidPolicy {
             field: "channel sides",
         })?;
         let horizon = BlockHeight::new(self.offers.channel_lifetime_blocks);
-        // Unknown rate-derived defaults are at least one block on a staked channel.
+        // Check explicit bounds before a finalized block rate is available.
         let staked = self.staked();
         let minimum = OfferTiming {
-            response: Some(self.timing.response.unwrap_or(1)),
+            response: Some(
+                self.timing
+                    .response
+                    .unwrap_or(ChannelTiming::MIN_RESPONSE_BLOCKS),
+            ),
             filing: Some(self.timing.filing.unwrap_or(u64::from(staked))),
             ..self.timing
         };

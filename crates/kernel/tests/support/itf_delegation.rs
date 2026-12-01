@@ -243,7 +243,7 @@ impl itf::Runner for Runner {
                             dispatch: 1,
                             delivery: 1,
                             grace: 1,
-                            response: 1,
+                            response: ChannelTiming::MIN_RESPONSE_BLOCKS,
                             filing: 0,
                             evidence: 0,
                         },

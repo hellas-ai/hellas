@@ -29,6 +29,7 @@ MUTANTS = [
     ("M3 repeat raises", "lateCertificate", "(not(raise) and s.a.how != Unresolved)", "(s.a.how != Unresolved)"),
     ("M3 immutable first resolution", "lateCertificate", "val first = s.a.how == Unresolved", "val first = true"),
     ("M3 opener can raise", "openerRaise", "(not(raise) and s.a.how != Unresolved)", "(s.a.opener or (not(raise) and s.a.how != Unresolved))"),
+    ("A5 one-block window", "oneBlockResponse", "t.w >= 2, t.filing", "t.w >= 1, t.filing"),
     ("K2 full response interval", "fullRaiseWait", "and s.height >= s.t0 + s.terms.w\n  pure def drained", "\n  pure def drained"),
     ("I13 honestNotPenalisedForCheating", "honestWorker", '(r.body == 2 or (j.results.size() > 0', '(false or (j.results.size() > 0'),
     ("I14 timelyNotDefaulted", "timelyCharge", 'defaulted: defaultDue(s, x), exit:', 'defaulted: defaultDue(s, x) or x.how == Conceded, exit:'),

@@ -368,7 +368,8 @@ impl crate::ChannelTiming {
             .checked_add(t.dispatch)
             .and_then(|n| n.checked_add(t.delivery))
             .ok_or(InvalidOpenReason::ChannelTiming)?;
-        if [t.admission, t.dispatch, t.delivery, t.grace, t.response].contains(&0)
+        if [t.admission, t.dispatch, t.delivery, t.grace].contains(&0)
+            || t.response < Self::MIN_RESPONSE_BLOCKS
             || span.checked_add(t.grace).is_none()
             || horizon <= now
             || self

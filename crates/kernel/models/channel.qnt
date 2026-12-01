@@ -112,7 +112,7 @@ module channel {
     else if (not(all {fundsOK(s, t, a), fundsOK(s, t, b), termsOK(a.terms, b.terms), termsOK(b.terms, a.terms),
       a.feePayer != b.feePayer, total <= maxWord, a.terms.cap + b.terms.cap > 0, t.horizon > s.height,
       t.admission > 0, t.dispatch > 0, t.delivery > 0, t.grace > 0, span(t) + t.grace <= maxWord,
-      t.w > 0, t.filing >= 0, if (st) t.e >= span(t) + t.filing else t.e == 0 and t.filing == 0,
+      t.w >= 2, t.filing >= 0, if (st) t.e >= span(t) + t.filing else t.e == 0 and t.filing == 0,
       rentUntil(t) <= s.height + lifetime, rentUntil(t) <= maxWord
     })) Rejected("invalid terms or funding")
     else Accepted({...s, life: Live, openedAt: s.height, terms: t, a: {...s.a, offer: a}, b: {...s.b, offer: b, honest: if (same) s.a.honest else s.b.honest},
@@ -365,7 +365,7 @@ module channel {
   }
   pure def lanes(s: State, x: Side): bool = x.lane >= x.previous and x.lane <= x.offer.terms.cap
     and (s.life == Closed implies x.outcome.finalLane >= x.outcome.floor and x.outcome.finalLane <= x.offer.terms.cap)
-  pure def oneStatement(s: State, x: Side): bool = s.starts == bit(s.kind != Absent)
+  pure def oneResolution(s: State, x: Side): bool = s.starts == bit(s.kind != Absent)
     and x.resolutions == bit(Set(Responded, Conceded, DefaultedAt).contains(x.how))
     and (not(Set(NoTurn, Unresolved).contains(x.previousHow)) implies x.how == x.previousHow)
   pure def preserved(s: State, x: Side, y: Side): bool = y.lane >= x.submitted
@@ -486,8 +486,18 @@ module channel {
         and s.b.consent.own >= s.b.lane and s.b.consent.own <= s.b.offer.terms.cap implies pairedClose(d, c, s.a.consent.own, s.b.consent.own, true),
     }
   }
-  pure def opportunity(s: State, x: Side): bool = (x.how != NoTurn implies x.issued == s.t0 and x.deadline == x.issued + s.terms.w)
-    and (x.bill.proven.contains(Miss) implies x.resolvedAt >= x.issued + s.terms.w)
+  pure def opportunity(s: State): bool = {
+    val x = s.a
+    // Observe the finalized Start at H. The first possible inclusion is H + 1.
+    val inclusion = {...s, height: s.t0 + 1, a: {...x, observed: true, honest: true}}
+    all {
+      x.how != NoTurn implies x.issued == s.t0 and x.deadline == x.issued + s.terms.w,
+      x.bill.proven.contains(Miss) implies x.resolvedAt >= x.issued + s.terms.w,
+      s.life == Live and x.how == Unresolved and s.height == s.t0 implies
+        inclusion.height <= maxWord and timely(inclusion, inclusion.a)
+        and ok(answer(inclusion, answerFor(inclusion, x.durable), x.durable > s.b.lane)),
+    }
+  }
   pure def zeroPot(s: State): bool = s.a.offer.terms.deposit == 0 implies
     s.a.bill.forfeit == 0 and (s.life == Live implies ids.forall(id => evidenceError(s, true, id, false) != "" and evidenceError(s, true, id, true) != ""))
   pure def commutes(s: State, na: int, nb: int): bool = {
@@ -608,7 +618,7 @@ module channel {
   val oneDisposition = once(s, s.a) and once(s, s.b)
   val slashHasProof = proof(s, s.a) and proof(s, s.b)
   val lanesMonotone = lanes(s, s.a) and lanes(s, s.b)
-  val oneContestOneStatement = oneStatement(s, s.a) and oneStatement(s, s.b)
+  val oneContestOneResolution = oneResolution(s, s.a) and oneResolution(s, s.b)
   val raisesRemainAvailable = raiseWindow(s) and raiseWindow(swap(s))
   val submittedPreserved = preserved(s, s.a, s.b) and preserved(s, s.b, s.a)
   val honestNotPenalisedForCheating = honestPenalty(s.a) and honestPenalty(s.b)
@@ -624,7 +634,7 @@ module channel {
   val haltFreezes = stopped
   val deadlinePartition = partition(s) and partition(swap(s))
   val concessionPayoff = payoff(s) and payoff(swap(s))
-  val fullOpportunity = opportunity(s, s.a) and opportunity(s, s.b)
+  val fullOpportunity = opportunity(s) and opportunity(swap(s))
   val independentTurns = s.life == Live and timely(s, s.a) and timely(s, s.b) implies
     s.b.signed.union(Set(0)).forall(a => s.a.signed.union(Set(0)).forall(b => commutes(s, a, b)))
   val unilateralEligibility = mature(s)

@@ -38,11 +38,15 @@ module channel_traces {
   action file(b: bool, id: int): bool = send(b, evidence(id))
   action job(b: bool, id: int): bool = send(b, jobMsg(id, 1, s.height - 1, node, node))
 
+  run oneBlockResponseReplayTest = begin
+    .then(apply(false, openMsg({...times, w: 1}, offer(staked, true), offer(staked, false), false), "invalid terms or funding"))
+    .expect(s.life == Unopened)
+
   run signedStartReplayTest = begin
     .then(send(false, proposal(0)))
     .then(send(false, cert(2)))
     .then(sign(false, 0, 0)).then(send(false, SubmitStart))
-    .then(raise(true, 2))
+    .then(send(true, Observe)).then(at(s.t0 + 1)).then(raise(true, 2))
     .then(apply(true, Concede(answerFor(s, 0)), "turn ended"))
     .then(send(true, Exit({...answerFor(s, 0), owner: true})))
     .then(apply(false, Contested(commitment(s)), "contest not mature"))

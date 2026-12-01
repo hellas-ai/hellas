@@ -247,6 +247,7 @@ enum Message {
         n: u64,
     },
     Persist(#[serde(with = "As::<Integer>")] u64),
+    Observe,
     SignStart(Statement),
     SubmitStart,
     Expire,
@@ -315,6 +316,10 @@ struct Bill {
 }
 
 #[derive(Debug, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags in the Quint party witness"
+)]
 struct Party {
     #[serde(with = "As::<Integer>")]
     lane: u64,
@@ -326,6 +331,7 @@ struct Party {
     bill: Bill,
     how: Turn,
     opener: bool,
+    observed: bool,
     exited: bool,
     slashed: bool,
     #[serde(with = "As::<Integer>")]
@@ -954,6 +960,18 @@ impl Replay {
         Ok(Tx::close(self.edge, proof, outputs))
     }
 
+    fn check_observation(&self, side_b: bool, height: u64, post: &Model) -> Result<(), String> {
+        let record = self.record()?.ok_or("no finalized contest to observe")?;
+        let observer = if side_b { &post.b } else { &post.a };
+        if record.start_height > kernel_height(height).get()
+            || post.height != height
+            || !observer.observed
+        {
+            return Err("contest observation at the wrong finalized height".into());
+        }
+        Ok(())
+    }
+
     fn transaction(
         &mut self,
         event: &Event,
@@ -972,6 +990,10 @@ impl Replay {
             }
             Message::Persist(n) => {
                 assert!(self.certificates.contains_key(&(side.other(), *n)));
+                return Ok(None);
+            }
+            Message::Observe => {
+                self.check_observation(event.side_b, pre.height, &post.s)?;
                 return Ok(None);
             }
             Message::SignStart(i) => {
@@ -1128,6 +1150,27 @@ macro_rules! equal {
     };
 }
 
+fn check_refusal(msg: &Message, refusal: &str, error: Option<ApplyError>) -> Result<(), String> {
+    if matches!(msg, Message::OpenEdge(proposal) if proposal.terms.w == 1)
+        && !matches!(
+            error,
+            Some(ApplyError::InvalidOpen {
+                reason: hellas_kernel::InvalidOpenReason::ChannelTiming,
+                ..
+            })
+        )
+    {
+        return Err(format!(
+            "one-block response window: expected ChannelTiming, got {error:?}"
+        ));
+    }
+    equal!(
+        "rejection reason",
+        error.and_then(model_reason),
+        Some(refusal)
+    )
+}
+
 impl Replay {
     fn expected_record(&self, model: &Model) -> Result<ChannelRecord, String> {
         let parties = self.slots.in_order(&model.a, &model.b);
@@ -1242,11 +1285,7 @@ impl Replay {
         );
         let result = self.kernel.apply(c, &FAKE_VERIFIER, &tx);
         if !post.refusal.is_empty() {
-            equal!(
-                "rejection reason",
-                result.err().and_then(model_reason),
-                Some(post.refusal.as_str()),
-            )?;
+            check_refusal(&event.msg, &post.refusal, result.err())?;
             equal!(
                 "rejected transaction changed kernel store",
                 self.kernel.store(),
