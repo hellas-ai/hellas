@@ -20,6 +20,7 @@ pub struct SetupQuery {
 pub struct FinalizedSetup {
     pub query: SetupQuery,
     pub height: u64,
+    pub certified_at_ms: u64,
     pub payload: [u8; 32],
     pub payment: Option<Edge>,
     pub record: Option<ChannelRecord>,
@@ -37,6 +38,7 @@ impl FinalizedSetup {
     pub fn observed_channel(&self) -> ObservedChannel<'_> {
         ObservedChannel {
             height: self.height,
+            certified_at_ms: self.certified_at_ms,
             payload: self.payload,
             payment: self.payment.as_ref(),
             record: self.record.as_ref(),

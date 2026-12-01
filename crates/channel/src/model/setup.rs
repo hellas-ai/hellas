@@ -241,6 +241,7 @@ impl WorkChannelDescriptor {
         Ok(ReadyChannel {
             descriptor: self.clone(),
             finalized_height: observed.height,
+            certified_at_ms: observed.certified_at_ms,
         })
     }
     /// Returns the descriptor's canonical journal bytes.
@@ -329,6 +330,7 @@ fn push_kernel<E: Encode>(out: &mut Vec<u8>, value: &E) {
 #[derive(Clone, Copy, Debug)]
 pub struct ObservedChannel<'a> {
     pub height: u64,
+    pub certified_at_ms: u64,
     pub payload: [u8; 32],
     pub payment: Option<&'a Edge>,
     pub record: Option<&'a ChannelRecord>,
@@ -338,6 +340,7 @@ pub struct ObservedChannel<'a> {
 pub struct ReadyChannel {
     descriptor: WorkChannelDescriptor,
     finalized_height: u64,
+    certified_at_ms: u64,
 }
 
 impl ReadyChannel {
@@ -349,6 +352,9 @@ impl ReadyChannel {
     }
     pub const fn fixed_price(&self) -> u64 {
         self.descriptor.fixed_price()
+    }
+    pub const fn certified_at_ms(&self) -> u64 {
+        self.certified_at_ms
     }
     pub const fn finalized_height(&self) -> u64 {
         self.finalized_height

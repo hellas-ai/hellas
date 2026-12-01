@@ -1275,9 +1275,9 @@ mod tests {
                 .store
                 .commit(
                     ChannelRecord::Anchored {
+                        recent: true,
                         height: fixture::CURSOR + 1,
                         payload: fixture::payload_at(fixture::CURSOR + 1),
-
                         pending: None,
                     },
                     &Secp256k1Verifier::new(),

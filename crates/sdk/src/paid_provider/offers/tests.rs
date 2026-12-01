@@ -230,6 +230,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
                 state_root: [0; 32].into(),
                 finalization: vec![],
             },
+            hellas_channel::test_support::channel::now_ms(),
             None,
             None,
             live,

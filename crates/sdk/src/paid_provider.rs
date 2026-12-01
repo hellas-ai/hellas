@@ -1067,6 +1067,7 @@ impl SetupClock {
 
 /// The clock, over every paid-work journal this node owns.
 pub struct WorkRunner {
+    health: hellas_channel::work::SourceHealth,
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
@@ -1188,6 +1189,7 @@ impl WorkRunner {
             .map_err(|_| MountError::Poisoned)?;
         let (sender, adopt) = tokio::sync::mpsc::channel(16);
         Ok(Self {
+            health: Default::default(),
             signer: config.settlement_key.clone(),
             clocks,
             work_mount,
@@ -1282,6 +1284,12 @@ impl WorkRunner {
                     return false;
                 }
             };
+        let mut complete = snapshots.len() == asked.len();
+        let tip = snapshots
+            .iter()
+            .flatten()
+            .max_by_key(|s| s.block().height)
+            .map(|s| (s.block().height, s.certified_at_ms()));
         let mut reads = asked.into_iter().zip(snapshots).peekable();
         let mut scheduled = Vec::new();
         for (index, clock) in self.clocks.iter_mut().enumerate() {
@@ -1289,7 +1297,8 @@ impl WorkRunner {
                 continue;
             }
             let Some(((_, question), Some(snapshot))) = reads.next() else {
-                return false;
+                complete = false;
+                continue;
             };
             let sink = BoundedSink(source, OBSERVATION_MAX_AGE);
             let signer = &self.signer;
@@ -1304,10 +1313,12 @@ impl WorkRunner {
                 answered
             });
         }
-        futures::future::join_all(scheduled)
+        let answered = futures::future::join_all(scheduled)
             .await
             .into_iter()
-            .all(|answered| answered)
+            .all(|ok| ok);
+        let advancing = tip.is_some_and(|(height, stamp)| self.health.record(height, stamp));
+        complete && answered && advancing
     }
 
     /// Suspends every channel's admission while no fresh read can arrive.
@@ -1330,7 +1341,7 @@ impl WorkRunner {
     ) -> Result<(), MountError>
     where
         S: FinalizedWorkView + TxSink + Sync,
-        D: Fn() -> F,
+        D: Fn(u64) -> F,
         F: core::future::Future<
                 Output = Option<(S, Option<hellas_chain::client::FinalizedBlocks>)>,
             >,
@@ -1345,10 +1356,19 @@ impl WorkRunner {
                 }
             }
             if chain.is_none() {
+                let mut cursor = 0;
+                for clock in &self.clocks {
+                    if let Driven::Channel(channel) = &clock.driven
+                        && let Ok(height) = channel.service.with_state(|s| s.cursor().0).await
+                    {
+                        cursor = cursor.max(height);
+                    }
+                }
+                let floor = self.health.reconnect_floor(cursor);
                 chain = tokio::select! {
                     biased;
                     _ = &mut stop => break,
-                    dialed = dial() => dialed,
+                    dialed = dial(floor) => dialed,
                 };
             }
             if let Some((source, _)) = chain.as_ref()
@@ -1488,7 +1508,7 @@ impl ChainWorkRunner {
         let config = Mutex::new(self.settings.borrow().chain.clone());
         let current = Mutex::new(self.settings.subscribe());
         self.runner
-            .run_over(stop, || {
+            .run_over(stop, |floor| {
                 let config = match config.lock() {
                     Ok(mut config) => {
                         let mut current = current.lock().unwrap_or_else(|error| error.into_inner());
@@ -1501,7 +1521,8 @@ impl ChainWorkRunner {
                     Err(error) => error.into_inner().clone(),
                 };
                 async move {
-                    match crate::client_chain::connect_at(&config, OBSERVATION_MAX_AGE, 0).await {
+                    match crate::client_chain::connect_at(&config, OBSERVATION_MAX_AGE, floor).await
+                    {
                         Ok(remote) => {
                             let blocks = remote.watch_finalized();
                             Some((WorkBlocks::new(remote), Some(blocks)))

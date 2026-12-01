@@ -786,9 +786,9 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
     journal
         .append(
             &ChannelRecord::Anchored {
+                recent: true,
                 height: expired,
                 payload: payload_at(expired),
-
                 pending: None,
             }
             .encode(),

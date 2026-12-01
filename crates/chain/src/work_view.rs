@@ -37,6 +37,7 @@ impl WorkChannelQuery {
 pub struct WorkChannelSnapshot {
     query: WorkChannelQuery,
     block: LatestBlock,
+    certified_at_ms: u64,
     edge: Option<Edge>,
     record: Option<ChannelRecord>,
     live_funding: BTreeSet<CoinId>,
@@ -61,8 +62,15 @@ impl WorkChannelSnapshot {
                 live.insert(*id);
             }
         }
-        Self::new(query, snapshot.block, edge, slot, live)
-            .map_err(|error| QueryError::Remote(format!("invalid channel record: {error:?}")))
+        Self::new(
+            query,
+            snapshot.block,
+            snapshot.certified_at_ms,
+            edge,
+            slot,
+            live,
+        )
+        .map_err(|error| QueryError::Remote(format!("invalid channel record: {error:?}")))
     }
 
     /// Assembles objects read from the same certified root.
@@ -72,6 +80,7 @@ impl WorkChannelSnapshot {
     pub fn new(
         query: WorkChannelQuery,
         block: LatestBlock,
+        certified_at_ms: u64,
         edge: Option<Edge>,
         slot: Option<RegistryChunk>,
         live_funding: BTreeSet<CoinId>,
@@ -80,6 +89,7 @@ impl WorkChannelSnapshot {
         Ok(Self {
             query,
             block,
+            certified_at_ms,
             edge,
             record,
             live_funding,
@@ -94,6 +104,11 @@ impl WorkChannelSnapshot {
     #[must_use]
     pub const fn block(&self) -> &LatestBlock {
         &self.block
+    }
+    /// Timestamp from the same finalized block as the object proofs.
+    #[must_use]
+    pub const fn certified_at_ms(&self) -> u64 {
+        self.certified_at_ms
     }
     /// Live edge, if present.
     #[must_use]
@@ -124,6 +139,7 @@ impl WorkChannelSnapshot {
     pub fn observed_channel(&self) -> hellas_channel::model::setup::ObservedChannel<'_> {
         hellas_channel::model::setup::ObservedChannel {
             height: self.block.height,
+            certified_at_ms: self.certified_at_ms,
             payload: self.block.payload.0,
             payment: self.edge(),
             record: self.record(),
@@ -141,6 +157,7 @@ impl WorkChannelSnapshot {
         Some(hellas_channel::work_open::FinalizedSetup {
             query: query.clone(),
             height: self.block.height,
+            certified_at_ms: self.certified_at_ms,
             payload: self.block.payload.0,
             payment: self.edge,
             record: self.record,
@@ -275,6 +292,7 @@ mod tests {
         let snapshot = WorkChannelSnapshot::new(
             query.clone(),
             block.clone(),
+            100,
             None,
             record.to_chunk(),
             BTreeSet::new(),
@@ -291,7 +309,7 @@ mod tests {
             ..query
         };
         assert_eq!(
-            WorkChannelSnapshot::new(other, block, None, record.to_chunk(), BTreeSet::new()),
+            WorkChannelSnapshot::new(other, block, 100, None, record.to_chunk(), BTreeSet::new()),
             Err(RecordFault::Edge)
         );
     }

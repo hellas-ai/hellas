@@ -344,6 +344,7 @@ pub async fn observe<V: SigVerifier>(
         store
             .commit(
                 ChannelRecord::Anchored {
+                    recent: crate::work::certified_recent(observed.certified_at_ms),
                     height,
                     payload,
                     pending,
@@ -373,6 +374,7 @@ pub async fn observe<V: SigVerifier>(
     store
         .commit(
             ChannelRecord::Anchored {
+                recent: crate::work::certified_recent(observed.certified_at_ms),
                 height,
                 payload,
                 pending,

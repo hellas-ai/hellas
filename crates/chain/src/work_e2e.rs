@@ -314,7 +314,23 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                 + hellas_kernel::MAX_BLOCK_TIME_LEAD_MS / 2;
             let started = devnet.seal_at(future).await;
             assert_eq!(started.timestamp(), future);
-            let read = snapshot(&devnet, 0, &setup).await;
+            let remote = crate::client::RemoteLightClient::connect(
+                devnet.light_client_url(0),
+                devnet.proof_verifier(),
+            )
+            .await
+            .unwrap();
+            let read = remote
+                .work_channel_snapshot(WorkChannelQuery {
+                    edge: setup.edge(),
+                    funding: BTreeSet::new(),
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .into_inner();
+            // A verified proof carries its block's signed timestamp.
+            assert_eq!(read.certified_at_ms(), started.timestamp());
             let contest = read.record().unwrap();
             assert_eq!(contest.lanes[0], if opener == Side::B { PRICE } else { 0 });
             if opener == Side::A {

@@ -789,10 +789,11 @@ impl Channel<PaymentFunding> {
                 self.book.proposal_exchange(*work_id, *pending)
             }
             ChannelRecord::Anchored {
+                recent,
                 height,
                 payload,
                 pending,
-            } => self.apply_anchored(*height, payload, *pending),
+            } => self.apply_anchored(*height, payload, *pending, *recent),
             ChannelRecord::JobProposed {
                 authorization,
                 client_signature,
@@ -983,6 +984,7 @@ impl Channel<PaymentFunding> {
         height: u64,
         payload: &[u8; 32],
         pending: Option<Contest>,
+        recent: bool,
     ) -> Result<Applied, ChannelStateError> {
         let applied = self.anchoring(height, payload)?;
         if let Some(record) = pending {
@@ -1020,7 +1022,7 @@ impl Channel<PaymentFunding> {
         self.funding.cursor = (height, *payload);
         let changed = self.funding.pending != pending;
         self.funding.pending = pending;
-        if advanced {
+        if advanced && recent {
             self.confirm_payments(payer);
         }
         if pending.is_none() && self.funding.close_settled.is_some() {

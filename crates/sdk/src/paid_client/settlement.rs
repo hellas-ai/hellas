@@ -9,7 +9,7 @@ use hellas_private::StoreLocation;
 
 /// The certified read of one client channel a close step decides from.
 pub(super) async fn channel_read(
-    chain: &WorkBlocks<RemoteLightClient>,
+    chain: &impl hellas_chain::FinalizedWorkView,
     channel: &hellas_channel::model::work::PaidChannel,
 ) -> Result<hellas_chain::WorkChannelSnapshot> {
     Ok(chain
@@ -35,9 +35,9 @@ pub(super) async fn channel_read(
 /// retained start while it can still land and signs a replacement once it
 /// cannot, and a fresh start is handed to the chain as soon as it is signed:
 /// its inclusion window is counted in blocks from the read it was signed at.
-/// A source that fails is replaced by the next configured validator, which
-/// is first read at its next block. Each step waits for the next finalized
-/// block; this loop has no deadline. Returns the source that observed the
+/// A failed read triggers redial. A source that stops advancing must be
+/// replaced by one with a later certified height. The health poll also
+/// wakes when the subscribed source stops emitting blocks. Returns the source that observed the
 /// close.
 pub(super) async fn settle_close<C>(
     client: &mut C,
@@ -49,25 +49,20 @@ where
 {
     let mut source_config = config.clone();
     let mut source = None;
-    let mut replaced = false;
+    let mut health = SourceHealth::default();
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
-            let floor = client.client().await?.state().cursor().0;
+            let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
             let connected =
                 match crate::client_chain::connect_at(&source_config, timeout, floor).await {
                     // Every validator answered for another chain: no rotation helps.
                     Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
-                    Ok(remote) => remote
-                        .finalized_blocks()
-                        .await
-                        .map(|blocks| (remote, blocks)),
+                    Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
                     Err(error) => Err(error),
                 };
             match connected {
-                Ok((remote, mut blocks)) => {
-                    if !replaced || blocks.next().await.is_ok() {
-                        source = Some((WorkBlocks::new(remote).with_min_height(floor), blocks));
-                    }
+                Ok((remote, blocks)) => {
+                    source = Some((WorkBlocks::new(remote).with_min_height(floor), blocks));
                 }
                 Err(error) => {
                     tracing::debug!(%error, "paid settlement is waiting for a chain source");
@@ -76,16 +71,16 @@ where
             }
             continue;
         };
-        match close_step(client, chain).await {
+        match close_step(client, chain, &mut health).await {
             Ok(true) => return Ok(source.expect("the source that settled").0),
-            Ok(false) if blocks.next().await.is_ok() => continue,
-            Ok(false)
-            | Err(
+            Ok(false) => {
+                super::next_wake(Some(blocks), OBSERVATION_POLL, std::future::pending()).await;
+            }
+            Err(
                 PaidClientError::Query(_)
                 | PaidClientError::CatchUp(hellas_channel::work_close::CatchUpError::Source(_)),
             ) => {
                 source = None;
-                replaced = true;
                 source_config.chain.rotate_validators();
             }
             Err(error) => return Err(error),
@@ -96,7 +91,11 @@ where
 /// One read, one close step, and a start signed and sent if none is live.
 /// Returns whether the close is settled; the read that shows it settled
 /// can also submit stake recovery after the evidence filing cutoff.
-async fn close_step<C>(client: &mut C, chain: &WorkBlocks<RemoteLightClient>) -> Result<bool>
+async fn close_step<C>(
+    client: &mut C,
+    chain: &WorkBlocks<RemoteLightClient>,
+    health: &mut SourceHealth,
+) -> Result<bool>
 where
     C: ClientChannel + Send,
 {
@@ -114,15 +113,23 @@ where
         && snapshot.block().height < channel.payment_terms().horizon.get()
         && !endpoint.state().signatures_frozen()
     {
-        let start = match endpoint.prepare_close().await {
-            Err(hellas_channel::work_close::CloseError::Draining) => return Ok(false),
-            result => result?,
-        };
-        drop(endpoint);
-        chain
-            .submit(hellas_kernel::Tx::move_action(start))
-            .await
-            .map_err(hellas_channel::work_close::CatchUpError::from)?;
+        match endpoint.prepare_close().await {
+            Ok(start) => {
+                drop(endpoint);
+                chain
+                    .submit(hellas_kernel::Tx::move_action(start))
+                    .await
+                    .map_err(hellas_channel::work_close::CatchUpError::from)?;
+            }
+            Err(hellas_channel::work_close::CloseError::Draining) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
+        return Err(hellas_chain::QueryError::StateUnavailable(
+            "the finalized source has not advanced to a recent block".into(),
+        )
+        .into());
     }
     Ok(false)
 }

@@ -266,8 +266,9 @@ mod proposal_tests {
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
-        observer.observe_ready(fixture::ready()).await.unwrap();
-        assert_eq!(waiting.await.unwrap(), Ok(fixture::ready()));
+        let ready = fixture::ready();
+        observer.observe_ready(ready.clone()).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), Ok(ready));
     }
 
     #[tokio::test]

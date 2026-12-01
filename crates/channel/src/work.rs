@@ -110,7 +110,10 @@ mod observation;
 use hellas_rpc::pb::work::Refusable;
 
 use observation::Observation;
-pub use observation::{OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL};
+pub(crate) use observation::certified_recent;
+pub use observation::{
+    OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, SourceHealth,
+};
 
 mod client_channel;
 pub use client_channel::{ClientChannel, ClientService};
@@ -501,8 +504,11 @@ impl PaidEndpoint {
         signer: Secp256k1Signer,
     ) -> Result<Self, EndpointError> {
         bind(&ready, &store, &signer)?;
-        let observation =
-            Observation::initially_ready(ready.finalized_height(), store.state().cursor().0);
+        let observation = Observation::initially_ready(
+            ready.finalized_height(),
+            ready.certified_at_ms(),
+            store.state().cursor().0,
+        );
         Ok(Self {
             store,
             signer,
@@ -1087,7 +1093,11 @@ impl PaidEndpoint {
         let certificate_signature = signature(&request.certificate_signature)
             .ok_or(PaymentError::Malformed("certificate signature"))?;
 
-        let defer = self.state().pending().is_none() && self.observation.check().is_err();
+        let defer = if self.state().pending().is_some() {
+            !self.observation.recent_at(self.state().cursor().0)
+        } else {
+            self.observation.check().is_err()
+        };
 
         let signed_result = self
             .state()
@@ -1348,6 +1358,13 @@ impl PaidEndpoint {
         self.store.close().await
     }
 
+    fn note_advance(&mut self, observed: &ObservedChannel<'_>) {
+        if observed.height > self.state().cursor().0 {
+            self.observation
+                .saw_height(observed.height, observed.certified_at_ms);
+        }
+    }
+
     /// Applies one certified read of this channel.
     ///
     /// # Errors
@@ -1358,6 +1375,7 @@ impl PaidEndpoint {
         &mut self,
         observed: &ObservedChannel<'_>,
     ) -> Result<&Channel, WorkStoreError> {
+        self.note_advance(observed);
         observe(&mut self.store, observed, &Secp256k1Verifier::new()).await?;
         Ok(self.store.state())
     }
@@ -1993,21 +2011,19 @@ impl Drop for ChannelDriver<'_> {
 }
 
 impl ChannelDriver<'_> {
-    async fn note_height(&self, height: u64) -> Result<(), CatchUpError> {
+    async fn note_height(&self, observed: &ObservedChannel<'_>) -> Result<(), CatchUpError> {
         let mut endpoint = self
             .service
             .endpoint()
             .await
             .map_err(|_| CatchUpError::Busy)?;
-        if height > endpoint.state().cursor().0 {
-            endpoint.observation.saw_height(height);
-        }
+        endpoint.note_advance(observed);
         Ok(())
     }
 
     /// Applies one certified read under the same lock used by payments.
     pub async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
-        self.note_height(observed.height).await?;
+        self.note_height(observed).await?;
         let mut store = self.store().await?;
         observe(&mut store, observed, &Secp256k1Verifier::new()).await?;
         let cursor = store.state().cursor().0;
@@ -2038,7 +2054,7 @@ impl ChannelDriver<'_> {
     where
         T: TxSink + ?Sized,
     {
-        self.note_height(observed.height).await?;
+        self.note_height(observed).await?;
         let progress = advance_close(observed, sink, self, &Secp256k1Verifier::new()).await;
         self.service.changed.notify_waiters();
         progress
@@ -2104,7 +2120,9 @@ impl ChannelObserver {
         }
         let height = ready.finalized_height();
         bind(&ready, &endpoint.store, &endpoint.signer)?;
-        let confirmed = endpoint.observation.confirm(height);
+        let confirmed = endpoint
+            .observation
+            .confirm(height, ready.certified_at_ms());
         if matches!(confirmed, Ok(()) | Err(EndpointError::ObservationStale)) {
             endpoint.ready = Some(ready);
         }
@@ -3203,6 +3221,7 @@ impl PaidEndpoint {
     where
         T: TxSink + ?Sized,
     {
+        self.note_advance(observed);
         advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
     }
 

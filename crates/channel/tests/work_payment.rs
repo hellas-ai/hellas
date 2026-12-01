@@ -832,7 +832,41 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
             .unwrap(),
         (0, true)
     );
-    let h = CURSOR + 1;
+    let payment = hellas_channel::test_support::channel::payment_object();
+    let descriptor = hellas_channel::test_support::channel::descriptor();
+    for height in [CURSOR + 1, CURSOR + 2] {
+        let mut old = hellas_channel::test_support::channel::observed_at(height, &payment, None);
+        old.certified_at_ms = 100_000 + height;
+        fixture
+            .service
+            .advance_close(&old, &hellas_channel::test_support::channel::NullSink)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .service
+                .observe_ready(descriptor.check_ready(&old).unwrap())
+                .await,
+            Err(EndpointError::ObservationStale)
+        );
+        assert_eq!(
+            fixture.service.readiness().await,
+            Err(EndpointError::ObservationStale)
+        );
+        assert_eq!(
+            fixture
+                .service
+                .with_state(|s| (
+                    s.cursor().0,
+                    s.max_executable_certificate(hellas_kernel::Side::A)
+                ))
+                .await
+                .unwrap(),
+            (height, 0)
+        );
+        assert!(!paying.is_finished());
+    }
+    let h = CURSOR + 3;
     hellas_channel::test_support::channel::observe_service(&fixture.service, h, None).await;
     fixture
         .service

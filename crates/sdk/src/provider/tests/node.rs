@@ -1533,6 +1533,7 @@ async fn write_contested_channel(root: &Path) -> StartId {
     commit(
         &mut store,
         ChannelRecord::Anchored {
+            recent: true,
             height: CONTEST_HEIGHT,
             payload: payload_at(CONTEST_HEIGHT),
             pending: Some(pending),
@@ -1719,6 +1720,7 @@ fn unanswered_offer(query: WorkChannelQuery) -> WorkChannelSnapshot {
             state_root: hellas_chain::domain::Digest::from([0xd4; 32]),
             finalization: Vec::new(),
         },
+        hellas_channel::test_support::channel::now_ms(),
         None,
         None,
         live,
@@ -1731,6 +1733,7 @@ fn answering(snapshot: &WorkChannelSnapshot, query: WorkChannelQuery) -> WorkCha
     WorkChannelSnapshot::new(
         query,
         snapshot.block().clone(),
+        snapshot.certified_at_ms(),
         snapshot.edge().copied(),
         snapshot.record().and_then(Contest::to_chunk),
         BTreeSet::new(),
@@ -1877,6 +1880,7 @@ impl FinalizedWorkView for NodeChain {
                     state_root: hellas_chain::domain::Digest::from([0xd1; 32]),
                     finalization: Vec::new(),
                 },
+                hellas_channel::test_support::channel::now_ms(),
                 held.payment,
                 held.pending,
                 live_funding,
@@ -2227,6 +2231,7 @@ impl OfferFixture {
                 state_root: hellas_chain::domain::Digest::from([0xd3; 32]),
                 finalization: Vec::new(),
             },
+            hellas_channel::test_support::channel::now_ms(),
             Some(payment),
             pending,
             BTreeSet::new(),
@@ -2446,7 +2451,7 @@ impl RunningPaidNode {
         let (stop, stopped) = oneshot::channel();
         let runner_task = tokio::spawn(async move {
             runner
-                .run_over(stopped, move || {
+                .run_over(stopped, move |_| {
                     let source = source.clone();
                     async move { Some((source, None)) }
                 })
@@ -3500,7 +3505,7 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
         let chain = chain.clone();
         tokio::spawn(async move {
             runner
-                .run_over(stopped, move || {
+                .run_over(stopped, move |_| {
                     let chain = chain.clone();
                     async move { Some((chain, None)) }
                 })
@@ -3566,6 +3571,121 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     );
 }
 
+/// Both observers query a responsive tip repeatedly. Only a source at the
+/// next height qualifies for reconnect, including while admission is closed.
+#[tokio::test]
+async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
+    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE, PaidEndpoint};
+
+    let root = temp();
+    write_setup_journal(root.path()).await;
+    let start = write_contested_channel(root.path()).await;
+    let mount = MountedWork::default();
+    let mut runner = runner(root.path(), provider_policy(), &mount).await;
+    let closing = Chain::routed([ready_channel_snapshot(
+        RESPONSE_HEIGHT,
+        Some(pending_contest(false)),
+    )]);
+    assert!(runner.tick(&closing).await);
+    assert_eq!(responded(&closing), start);
+    let (stop, stopped) = oneshot::channel();
+    let (advanced, change) = oneshot::channel();
+    let replacement = Chain::routed([ready_channel_snapshot(
+        RESPONSE_HEIGHT + 1,
+        Some(pending_contest(true)),
+    )]);
+    let closing_service = mount
+        .service(
+            &vouched_context(default_route_peer()),
+            descriptor().channel().id(),
+        )
+        .unwrap()
+        .unwrap();
+    let provider_task = {
+        let advanced = Mutex::new(Some(advanced));
+        tokio::spawn(runner.run_over(stopped, move |floor| {
+            let source = if floor <= RESPONSE_HEIGHT {
+                closing.clone()
+            } else {
+                assert_eq!(floor, RESPONSE_HEIGHT + 1);
+                if let Some(advanced) = advanced.lock().unwrap().take() {
+                    let _ = advanced.send(());
+                }
+                replacement.clone()
+            };
+            async move { Some((source, None)) }
+        }))
+    };
+    let payer_root = temp();
+    let location = StoreLocation::for_test(payer_root.path());
+    let content = hellas_channel::test_support::channel::content_store(payer_root.path()).await;
+    let desc = descriptor();
+    let store = ChannelStore::open(
+        &location,
+        desc.channel().clone(),
+        Side::A,
+        origin(),
+        content,
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap();
+    let first = ready_channel_snapshot(ORIGIN, None);
+    let ready = desc.check_ready(&first.observed_channel()).unwrap();
+    let service = ClientService::new(
+        PaidEndpoint::new(ready, store, OfferFixture::first().client()).unwrap(),
+    );
+    let stuck = Chain::single();
+    let payer = tokio::spawn(crate::paid_client::run_observer(
+        service.observer(),
+        desc,
+        stuck,
+        None,
+        move |floor| {
+            assert_eq!(floor, LIVE_TIP + 1);
+            async move { Ok((Chain::routed([ready_channel_snapshot(floor, None)]), None)) }
+        },
+    ));
+    let observer = service.observer();
+    tokio::time::timeout(HANG_GUARD, observer.fresh_readiness())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observer.with_state(|s| s.cursor().0).await.unwrap(),
+        LIVE_TIP
+    );
+    tokio::time::pause();
+    tokio::time::advance(OBSERVATION_MAX_AGE).await;
+    tokio::time::resume();
+    tokio::time::timeout(HANG_GUARD, change)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let resumed = observer
+                .readiness()
+                .await
+                .is_ok_and(|r| r.finalized_height() > LIVE_TIP);
+            let closing_cursor = closing_service
+                .with_state(|s| (s.cursor().0, s.is_closing()))
+                .await
+                .unwrap();
+            if resumed && closing_cursor == (RESPONSE_HEIGHT + 1, true) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    provider_task.await.unwrap().unwrap();
+    payer.abort();
+    let _ = payer.await;
+}
+
 /// One poll reads every channel in one batch, so a read the source holds
 /// stalls them all — for at most the certified-age bound, after which the
 /// read is abandoned, the source redialled, and every channel advances.
@@ -3589,9 +3709,15 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         release,
     });
     let (stop, stopped) = oneshot::channel();
+    let dials = AtomicUsize::new(0);
     let observing = tokio::spawn(async move {
         runner
-            .run_over(stopped, move || {
+            .run_over(stopped, move |_| {
+                if dials.fetch_add(1, Ordering::SeqCst) > 0 {
+                    for offer in [first, second] {
+                        source.set_snapshot(offer.ready_snapshot(LIVE_TIP + 1, None));
+                    }
+                }
                 let source = source.clone();
                 async move { Some((source, None)) }
             })
@@ -4534,7 +4660,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
         let source = source.clone();
         tokio::spawn(async move {
             runner
-                .run_over(stopped, move || {
+                .run_over(stopped, move |_| {
                     let source = source.clone();
                     async move { Some((source, None)) }
                 })
@@ -4659,7 +4785,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     let (stop, stopped) = oneshot::channel();
     stop.send(()).unwrap();
     restarted
-        .run_over(stopped, move || {
+        .run_over(stopped, move |_| {
             let source = source.clone();
             async move { Some((source, None)) }
         })

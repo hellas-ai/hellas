@@ -117,6 +117,7 @@ pub fn observed_at<'a>(
 ) -> ObservedChannel<'a> {
     ObservedChannel {
         height,
+        certified_at_ms: now_ms(),
         payload: payload_at(height),
         payment: Some(payment),
         record,

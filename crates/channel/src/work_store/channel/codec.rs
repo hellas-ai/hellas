@@ -62,6 +62,7 @@ impl ChannelRecord {
                 out.push(u8::from(*pending));
             }
             Self::Anchored {
+                recent,
                 height,
                 payload,
                 pending,
@@ -69,6 +70,7 @@ impl ChannelRecord {
                 out.push(tag::ANCHORED);
                 put_u64(&mut out, *height);
                 out.extend_from_slice(payload);
+                out.push(u8::from(*recent));
                 put_option(&mut out, pending.as_ref(), put_pending);
             }
             Self::JobProposed {
@@ -189,6 +191,7 @@ impl ChannelRecord {
             tag::ANCHORED => Self::Anchored {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
+                recent: crate::work_store::take_bool(&mut cursor, ChannelStateError::Malformed)?,
                 pending: take_option(&mut cursor, ChannelStateError::Malformed, take_pending)?,
             },
             tag::PROPOSED => Self::JobProposed {

@@ -405,16 +405,17 @@ pub enum ChannelRecord {
     /// block: what happened in between is not replayed, it is what this
     /// state already shows. The edge either still stands or it does not,
     /// and the pending-close slot holds the contest consensus itself is
-    /// deciding — the records that read it implies (`CloseOpened`,
-    /// `CloseSettled`, expired jobs) are committed before this one.
+    /// deciding — the records that read it implies (`CloseSettled`,
+    /// expired jobs) are committed before this one.
     Anchored {
         /// Certified height the state was read at.
         height: u64,
         /// That block's payload digest.
         payload: [u8; 32],
-        /// That block's timestamp, in milliseconds. The clock every close
-        /// deadline is measured on, and the age admission is judged by.
-
+        /// Whether that block's certified timestamp was recent when the read
+        /// was applied. Only a recent advance banks retained receipts, and
+        /// replay keeps the decision made at the time.
+        recent: bool,
         /// The edge's pending-close slot at that block.
         pending: Option<Contest>,
     },

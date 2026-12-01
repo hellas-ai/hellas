@@ -52,7 +52,9 @@ use std::sync::Arc;
 
 use crate::work_config::WorkConfig;
 use hellas_channel::model::bundle::SetupId;
-use hellas_channel::work::{OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL};
+use hellas_channel::work::{
+    OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, SourceHealth,
+};
 
 /// How long a client accepts its funds being locked by a paid channel.
 ///
@@ -301,26 +303,55 @@ impl Drop for PaidWorkSession {
     }
 }
 
+/// Waits for the subscribed source's next block, a defence request or `poll`.
+/// A failed subscription leaves the poll and the source-health check in charge.
+async fn next_wake(
+    blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
+    poll: Duration,
+    defence: impl Future<Output = ()>,
+) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inventory class B/C: the certified-read poll the response window is sized for"
+    )]
+    let wait = tokio::time::sleep(poll);
+    tokio::select! {
+        Ok(()) = async {
+            match blocks {
+                Some(blocks) => blocks.next().await,
+                None => std::future::pending().await,
+            }
+        } => {},
+        () = defence => {},
+        () = wait => {},
+    }
+}
+
 async fn observe_client(
     client: &ChannelObserver,
     descriptor: &WorkChannelDescriptor,
-    remote: &RemoteLightClient,
-    floor: u64,
+    chain: &(impl hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink + Sync),
+    health: &mut SourceHealth,
 ) -> Result<()> {
-    let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
     tokio::time::timeout(
         OBSERVATION_MAX_AGE,
         async {
-            let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
+            let snapshot = settlement::channel_read(chain, descriptor.channel()).await?;
             let observed = snapshot.observed_channel();
-            client.drive()?.advance_close(&observed, &chain).await?;
+            client.drive()?.advance_close(&observed, chain).await?;
             match descriptor.check_ready(&observed) {
                 Ok(ready) => match client.observe_ready(ready).await {
                     Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
                     Err(error) => return Err(error.into()),
                 },
                 Err(_) => client.observe_unavailable(observed.height).await?,
+            }
+            if !health.record(observed.height, observed.certified_at_ms) {
+                return Err(hellas_chain::QueryError::StateUnavailable(
+                    "the finalized source has not advanced to a recent block".into(),
+                )
+                .into());
             }
             Ok::<_, PaidClientError>(())
         }
@@ -336,55 +367,75 @@ fn spawn_observer(
     client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
     config: WorkConfig,
-    mut remote: RemoteLightClient,
+    remote: RemoteLightClient,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut source_config = config.clone();
-        let mut blocks = remote.watch_finalized();
-        loop {
-            if client
-                .with_state(|state| state.close_settled().is_some())
-                .await
-                .unwrap_or(false)
-            {
-                break;
+    let blocks = remote.watch_finalized();
+    let mut sources = config;
+    tokio::spawn(run_observer(
+        client,
+        descriptor,
+        WorkBlocks::new(remote),
+        Some(blocks),
+        move |floor| {
+            sources.chain.rotate_validators();
+            let config = sources.clone();
+            async move {
+                let remote =
+                    crate::client_chain::connect_at(&config, OBSERVATION_MAX_AGE, floor).await?;
+                let blocks = remote.watch_finalized();
+                Ok((WorkBlocks::new(remote).with_min_height(floor), Some(blocks)))
             }
-            let Ok(floor) = client.with_state(|state| state.cursor().0).await else {
-                let _ = client.suspend().await;
+        },
+    ))
+}
+
+/// Runs the payer observer over certified channel sources selected by minimum height.
+pub(crate) async fn run_observer<S, D, F>(
+    client: ChannelObserver,
+    descriptor: WorkChannelDescriptor,
+    mut chain: S,
+    mut blocks: Option<hellas_chain::client::FinalizedBlocks>,
+    mut dial: D,
+) where
+    S: hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink + Sync,
+    D: FnMut(u64) -> F,
+    F: Future<
+        Output = Result<
+            (S, Option<hellas_chain::client::FinalizedBlocks>),
+            hellas_chain::QueryError,
+        >,
+    >,
+{
+    let mut health = SourceHealth::default();
+    loop {
+        if client
+            .with_state(|state| state.close_settled().is_some())
+            .await
+            .unwrap_or(false)
+        {
+            break;
+        }
+        if let Err(error) = observe_client(&client, &descriptor, &chain, &mut health).await {
+            let _ = client.suspend().await;
+            tracing::debug!(%error, "paid client observation unavailable");
+            let Ok(cursor) = client.with_state(|state| state.cursor().0).await else {
                 break;
             };
-            if let Err(error) = observe_client(&client, &descriptor, &remote, floor).await {
-                let _ = client.suspend().await;
-                tracing::debug!(%error, "paid client observation unavailable");
-                source_config.chain.rotate_validators();
-                match crate::client_chain::connect_at(&source_config, OBSERVATION_MAX_AGE, floor)
-                    .await
-                {
-                    Ok(next) => {
-                        blocks = next.watch_finalized();
-                        remote = next;
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "waiting for a verified remote chain source");
-                    }
+            match dial(health.reconnect_floor(cursor)).await {
+                Ok((next, wake)) => {
+                    blocks = wake;
+                    chain = next;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "waiting for a verified remote chain source");
                 }
             }
-            // Poll before the last locally observed advance ages out.
-            let left = client.freshness().await.unwrap_or_default();
-            let next = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class B/C: the certified-read poll the response window is sized for"
-            )]
-            let wait = tokio::time::sleep(next);
-            tokio::select! {
-                // A refused subscription leaves the health timer active.
-                Ok(()) = blocks.next() => {},
-                () = client.defense_requested() => {},
-                () = wait => {},
-            }
         }
-    })
+        // Poll before the last locally observed advance ages out.
+        let left = client.freshness().await.unwrap_or_default();
+        let poll = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
+        next_wake(blocks.as_mut(), poll, client.defense_requested()).await;
+    }
 }
 
 async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Digest) -> Result<()> {
@@ -716,37 +767,27 @@ impl PaidWorkSession {
             within(args.timeout, "initial channel observation", async {
                 // Readiness changes only with a read of a newer block, so a
                 // read that leaves the channel unready waits for one.
-                let mut blocks = remote.finalized_blocks().await.ok();
+                let mut blocks = remote.watch_finalized();
+                let mut health = SourceHealth::default();
                 while client.readiness().await.is_err()
                     && !client.with_state(|state| state.is_closing()).await?
                 {
-                    let floor = client.with_state(|state| state.cursor().0).await?;
-                    let step: Result<()> = match blocks.as_mut() {
-                        Some(blocks) => async {
-                            observe_client(&client.observer(), &descriptor, &remote, floor).await?;
-                            if client.readiness().await.is_err() {
-                                blocks.next().await?;
-                            }
-                            Ok(())
-                        }.await,
-                        None => Err(PaidClientError::MissingState("finalized block subscription")),
-                    };
-                    if let Err(error) = step {
-                        client.observer().suspend().await?;
+                    let cursor = client.with_state(|state| state.cursor().0).await?;
+                    let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
+                    let observer = client.observer();
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health).await;
+                    if observed.is_ok() && client.readiness().await.is_err() {
+                        next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
+                    }
+                    if let Err(error) = observed {
+                        observer.suspend().await?;
                         tracing::debug!(%error, "paid client observation unavailable");
                         source_config.chain.rotate_validators();
                         match crate::client_chain::connect_at(
-                            &source_config, OBSERVATION_MAX_AGE, floor,
+                            &source_config, OBSERVATION_MAX_AGE, health.reconnect_floor(cursor),
                         ).await {
-                            // A new source is read from its next block on, which also
-                            // paces a source whose reads keep failing.
                             Ok(next) => {
-                                blocks = next.finalized_blocks().await.ok();
-                                if let Some(waiting) = blocks.as_mut()
-                                    && waiting.next().await.is_err()
-                                {
-                                    blocks = None;
-                                }
+                                blocks = next.watch_finalized();
                                 remote = next;
                             }
                             Err(error) => tracing::debug!(%error, "waiting for a verified remote chain source"),

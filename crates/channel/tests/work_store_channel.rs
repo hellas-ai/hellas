@@ -369,9 +369,9 @@ const RECEIPT_HEIGHT: u64 = 150;
 /// `height`, stamped one second per height.
 fn cursor_at(height: u64) -> ChannelRecord {
     ChannelRecord::Anchored {
+        recent: true,
         height,
         payload: payload_at(height),
-
         pending: None,
     }
 }
@@ -1642,6 +1642,7 @@ async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
     let payment = fixture::payment_object();
     let observed = hellas_channel::model::setup::ObservedChannel {
         height,
+        certified_at_ms: fixture::now_ms(),
         payload: payload_at(height),
 
         payment: Some(&payment),
@@ -2152,9 +2153,9 @@ async fn the_cursor_only_moves_forward_to_a_certified_read() {
     let error = commit_with_content(
         &mut store,
         ChannelRecord::Anchored {
+            recent: true,
             height: anchor + 1,
             payload: [0x99; 32],
-
             pending: None,
         },
         &verifier,
@@ -2187,6 +2188,7 @@ async fn the_cursor_only_moves_forward_to_a_certified_read() {
     commit_all(
         &mut store,
         &[ChannelRecord::Anchored {
+            recent: true,
             height: anchor + 1_001,
             payload: payload_at(anchor + 1_001),
             pending: Some(pending),
@@ -2250,23 +2252,24 @@ fn the_record_codec_is_exact_and_ordered() {
     let job = job_at(&channel, 1, 0);
 
     let cursor = ChannelRecord::Anchored {
+        recent: true,
         height: 0x0102_0304_0506_0708,
         payload: [0xab; 32],
-
         pending: None,
     };
     let bytes = cursor.encode();
-    // Tag, finalized height, payload and optional contest.
+    // Tag, finalized height, payload, recency and optional contest.
     let mut expected = vec![0_u8];
     expected.extend_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
     expected.extend_from_slice(&[0xab; 32]);
+    expected.push(1);
     expected.push(0);
     assert_eq!(bytes, expected);
     assert_eq!(ChannelRecord::decode(&bytes), Ok(cursor));
     let with_slot = ChannelRecord::Anchored {
+        recent: true,
         height: 7,
         payload: [0xab; 32],
-
         pending: Some(pending_record(&channel)),
     };
     assert_eq!(ChannelRecord::decode(&with_slot.encode()), Ok(with_slot));
@@ -2963,6 +2966,7 @@ async fn one_contest_admits_one_answer() {
     store
         .commit(
             ChannelRecord::Anchored {
+                recent: true,
                 height: RECEIPT_HEIGHT,
                 payload: payload_at(RECEIPT_HEIGHT),
                 pending: Some(contest),
@@ -3040,6 +3044,7 @@ async fn closed_store(root: &std::path::Path) -> ChannelStore {
         &mut store,
         &[
             ChannelRecord::Anchored {
+                recent: true,
                 height,
                 payload: payload_at(height),
                 pending: Some(record),
