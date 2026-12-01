@@ -4,6 +4,77 @@ use hellas_private::Durability::Crash;
 use hellas_private::StoreLocation;
 use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
+/// An operator closes a channel from the provider side. The provider signs
+/// the Start and, once both windows pass, the contested Close; the payer only
+/// observes, and the close pays the provider for its job.
+#[test]
+fn an_operator_closes_a_paid_channel_from_the_provider_side() {
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            let mut session = sealing_while(
+                &mut case.devnet,
+                Duration::from_millis(100),
+                PaidWorkSession::open(
+                    case.options.clone(),
+                    case.endpoint.clone(),
+                    client_settlement(),
+                    case.owner.clone(),
+                    SessionOpenMode::Any,
+                    SessionFundingOptions::default(),
+                ),
+            )
+            .await
+            .unwrap();
+            let setup_id = session.setup_id();
+            let result = session
+                .run(
+                    Some(case.prepared_input.clone()),
+                    &empty_content(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.credited_cumulative, PRICE);
+            session.shutdown().await;
+            drop(session);
+            assert!(case.provider.close_channel(result.channel_id).await);
+            assert!(
+                !case
+                    .provider
+                    .close_channel(hellas_auth::Digest::from([7; 32]))
+                    .await,
+                "an unknown channel is refused"
+            );
+            // Observing never signs or submits, so only the provider closes.
+            let receipt = sealing_while(&mut case.devnet, Duration::from_millis(100), async {
+                loop {
+                    if let Some(receipt) = hellas_sdk::paid_client::finalized_channel_settlement(
+                        &case.options,
+                        setup_id,
+                        case.owner.principal(),
+                        case.owner.delegate(),
+                    )
+                    .await
+                    .unwrap()
+                    {
+                        break receipt;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await;
+            assert_eq!(receipt.channel, result.channel_id);
+            assert_eq!(receipt.provider_payout, PRICE);
+            assert_eq!(receipt.client_returned, CLIENT_FUNDING - PRICE);
+            case.provider.shutdown().await.unwrap();
+            case.devnet.shutdown().await;
+        })
+    });
+}
+
 #[test]
 fn paid_settlement_finishes_after_full_provider_shutdown() {
     run(|runtime| {

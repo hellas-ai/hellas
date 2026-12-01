@@ -351,6 +351,18 @@ impl Core {
             .with_core(self.clone())?)
     }
 
+    /// Asks the paid-work clock that drives `channel` to start its close.
+    /// Returns whether one does.
+    pub async fn close_channel(&self, channel: hellas_auth::Digest) -> bool {
+        let chains: Vec<_> = self.runtime.paid.lock().await.values().cloned().collect();
+        for paid in chains {
+            if paid.request_close(channel).await {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn administration(
         &self,
     ) -> Option<hellas_authority::grant_service::WorkAdministration> {

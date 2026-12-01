@@ -31,6 +31,12 @@ pub(super) struct Paid {
     watcher: Mutex<Option<WorkWatcher>>,
 }
 impl Paid {
+    /// Whether this chain's running clock drives `channel` and will close it.
+    pub async fn request_close(&self, channel: hellas_auth::Digest) -> bool {
+        let running = self.watcher.lock().unwrap().is_some();
+        running && self.work.request_close(channel).await
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.work.stop_pending();
         let watcher = self.watcher.lock().unwrap().take();

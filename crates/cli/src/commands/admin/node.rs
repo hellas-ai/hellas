@@ -427,8 +427,18 @@ where
             let record: AdministrationRecord = decode_dag_cbor(&response.record)?;
             println!("{}", serde_json::to_string(&record)?);
         }
-        AdminCommand::Work { command, offer_out } => {
-            let value: WorkControlCommand = read(&command)?;
+        AdminCommand::Work {
+            command,
+            offer_out,
+            action,
+        } => {
+            let value: WorkControlCommand = match (action, command) {
+                (Some(super::WorkAction::CloseChannel { channel }), _) => {
+                    WorkControlCommand::CloseChannel { channel }
+                }
+                (None, Some(command)) => read(&command)?,
+                (None, None) => anyhow::bail!("a Work command file or subcommand is required"),
+            };
             ensure!(
                 offer_out.is_none() || matches!(value, WorkControlCommand::Offers { id: Some(_) }),
                 "--offer-out requires Offers with one explicit allowance ID"

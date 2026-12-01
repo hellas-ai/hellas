@@ -356,6 +356,10 @@ impl OfferAllocator {
                     if payer.owner().to_bytes() != principal || payer.signer().to_bytes() != key {
                         return Err(invalid());
                     }
+                    // A disabled policy closes every channel, so it opens none.
+                    if !current.enabled && snapshot.edge().is_none() {
+                        return refused(OfferRefusal::NoPolicy);
+                    }
                     let (_, offer) = state
                         .offer()
                         .ok_or_else(|| unavailable("missing retained offer"))?;
@@ -379,8 +383,8 @@ impl OfferAllocator {
                 held.push(state);
             }
         }
-        // Retained offers above remain resumable under their signed terms.
-        // Disabling the policy only stops new quotes and deposit allocations.
+        // Retained offers above remain resumable under their signed terms
+        // while the policy is enabled.
         if !current.enabled {
             return refused(OfferRefusal::NoPolicy);
         }

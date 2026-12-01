@@ -32,7 +32,11 @@ and daily node-key sessions cannot change paid terms. Raw administration also ac
 `{"DisablePaidPolicy":{"expected_revision":N}}`. Set and disable share startup's
 owner/passkey checks and idempotent comparison. The expected revision is checked
 before equality: a stale request fails; equal terms at the current revision
-retain their revision and salt.
+retain their revision and salt. Disabling the policy also starts a
+unilateral close of every open channel; `hellas admin work close-channel
+CHANNEL_ID` closes one. The provider signs a Start for both lane balances,
+the payer keeps its whole response window, and the close settles once both
+windows have passed.
 
 The example admits Compute programs for the evaluator shown by `hellas routes`.
 Each `{"kind":"compute", ...}` admission is one rule. A single rule must
@@ -96,9 +100,9 @@ For unattended service startup, `serve --config provider.toml` also accepts the
 policy itself under `[paid_policy]`, without the command wrapper or
 `expected_revision`. The provisioned owner passkey authenticates the change;
 startup compares against journaled terms under the writer lock. Identical terms
-retain their salt and revision. Removing the section disables new automatic
-offers, increments the policy revision once, and preserves all existing channel
-journals and signed terms. Restarting with the section still absent is a no-op.
+retain their salt and revision. Removing the section disables the policy: no
+new automatic offers, one revision increment, and a close of every open
+channel; channel journals and signed terms are kept. Restarting with the section still absent is a no-op.
 This never funds or delegates coins. See [the shared TOML schema](http-gateway.md#shared-toml-configuration)
 and [NixOS settings](nix.md).
 

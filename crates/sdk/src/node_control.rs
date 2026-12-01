@@ -494,7 +494,8 @@ impl HostControlHandler for ControlSession {
         if request.command.len() > MAX_COMMAND_BYTES {
             return Err(invalid());
         }
-        let work = match self.core.as_ref().and_then(Weak::upgrade) {
+        let core = self.core.as_ref().and_then(Weak::upgrade);
+        let work = match &core {
             Some(core) => core.administration(),
             None => self.work.clone(),
         }
@@ -504,6 +505,16 @@ impl HostControlHandler for ControlSession {
             .execute(caller, grant_id(&request.authorization)?, command)
             .await
             .map_err(node_error)?;
+        // The authority checked the right; the daemon's channel clock closes.
+        if let hellas_authority::model::grant::admin::WorkControlReply::CloseRequested { channel } =
+            &result
+            && !core.ok_or_else(unsupported)?.close_channel(*channel).await
+        {
+            return Err(WireStatus::new(
+                WireCode::NotFound,
+                "no running paid-work clock drives this channel",
+            ));
+        }
         let reply = encode_bounded(
             &result,
             hellas_authority::model::grant::admin::MAX_ADMIN_BYTES,

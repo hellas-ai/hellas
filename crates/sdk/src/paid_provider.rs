@@ -181,6 +181,7 @@ pub struct MountedWork {
     setups: Arc<std::sync::OnceLock<MountedSetup>>,
     anchors: Arc<std::sync::OnceLock<Arc<offers::OfferChain>>>,
     mounted_changed: tokio::sync::watch::Sender<bool>,
+    close: CloseRequests,
 }
 
 impl Default for MountedWork {
@@ -192,7 +193,28 @@ impl Default for MountedWork {
             setups: Default::default(),
             anchors: Default::default(),
             mounted_changed: tokio::sync::watch::channel(true).0,
+            close: Default::default(),
         }
+    }
+}
+
+/// One channel to close, answered with whether the clock drives it.
+type CloseRequest = (Digest, oneshot::Sender<bool>);
+
+/// Where operator close requests reach the running clock: the sender of
+/// the clock discovered last, if any.
+#[derive(Clone, Default)]
+struct CloseRequests(Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<CloseRequest>>>>);
+
+impl CloseRequests {
+    /// Routes later requests to a new clock.
+    fn attach(&self) -> tokio::sync::mpsc::UnboundedReceiver<CloseRequest> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
     }
 }
 
@@ -393,6 +415,23 @@ impl WorkHandler for MountedWorkService {
 }
 
 impl MountedWork {
+    /// Asks the running clock to open a unilateral close of `channel` at its
+    /// next certified read. Returns whether a clock drives that channel; a
+    /// clock that has stopped answers no.
+    pub async fn request_close(&self, channel: Digest) -> bool {
+        let sender = self
+            .close
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (reply, answer) = oneshot::channel();
+        match sender {
+            Some(sender) if sender.send((channel, reply)).is_ok() => answer.await.unwrap_or(false),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn upload_stream(
         &self,
         requests: hellas_store::content::UploadRequests,
@@ -793,6 +832,8 @@ struct DrivenChannel {
     service: WorkService,
     descriptor: Option<WorkChannelDescriptor>,
     driver: Option<AcceptedWorkDriver>,
+    /// The operator, or a disabled paid policy, asked this provider to close.
+    close_requested: bool,
 }
 
 impl DrivenChannel {
@@ -867,6 +908,8 @@ async fn drive_channel<T: TxSink + Sync>(
             );
         }
     };
+    let busy =
+        busy || (channel.close_requested && start_close(channel, snapshot, sink, setup).await);
     if let Err(error) = channel.refresh(snapshot).await {
         let _ = channel.service.suspend().await;
         debug!(setup, %error, "channel observation did not renew admission");
@@ -874,6 +917,49 @@ async fn drive_channel<T: TxSink + Sync>(
         warn!(setup, %error, "an accepted paid job did not resume");
     }
     (true, busy)
+}
+
+/// Opens this provider's close of a live, uncontested channel before its
+/// horizon, as the payer's close step does: the journal signs the Start, or
+/// returns the one it holds while that can still be included, and the clock
+/// resubmits a retained Start on later reads. Returns whether a Start is now
+/// in flight.
+async fn start_close<T: TxSink + Sync>(
+    channel: &DrivenChannel,
+    snapshot: &WorkChannelSnapshot,
+    sink: &T,
+    setup: &str,
+) -> bool {
+    let height = snapshot.block().height;
+    let open = snapshot.edge().is_some()
+        && snapshot.record().is_none()
+        && channel
+            .service
+            .with_state(|state| {
+                height < state.channel().payment_terms().horizon.get() && !state.signatures_frozen()
+            })
+            .await
+            .unwrap_or(false);
+    if !open {
+        return false;
+    }
+    match channel.service.prepare_close().await {
+        Ok(start) => match sink.submit(hellas_kernel::Tx::move_action(start)).await {
+            Ok(_) => {
+                info!(setup, "this provider started the channel's close");
+                true
+            }
+            Err(error) => {
+                warn!(setup, %error, "the channel's close start was not taken");
+                false
+            }
+        },
+        Err(hellas_channel::work_close::CloseError::Draining) => false,
+        Err(error) => {
+            warn!(setup, %error, "the channel's close could not start");
+            false
+        }
+    }
 }
 
 /// One setup journal on a clock.
@@ -1063,6 +1149,7 @@ impl SetupClock {
             service: service.clone(),
             descriptor,
             driver: mount.driver.clone(),
+            close_requested: false,
         }));
         match self.route_peer {
             Some(peer) => mount.mount(peer, &service).await?,
@@ -1078,6 +1165,9 @@ pub struct WorkRunner {
     /// Every validator a missing close history may be asked of; `None` for
     /// a clock that has only the source it is handed.
     validators: Option<crate::work_config::WorkConfig>,
+    /// The owner's paid policy; disabling it closes every channel.
+    authority: Option<hellas_authority::node::NodeCoordinator>,
+    close_requests: tokio::sync::mpsc::UnboundedReceiver<CloseRequest>,
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
@@ -1201,6 +1291,8 @@ impl WorkRunner {
         Ok(Self {
             health: Default::default(),
             validators: None,
+            authority: None,
+            close_requests: work_mount.close.attach(),
             signer: config.settlement_key.clone(),
             clocks,
             work_mount,
@@ -1380,6 +1472,44 @@ impl WorkRunner {
         complete && answered && advancing
     }
 
+    /// Marks every channel to close once the owner has disabled the paid
+    /// policy, and each one an operator named.
+    async fn mark_closes(&mut self) {
+        let disabled = match &self.authority {
+            Some(authority) => matches!(
+                authority.paid_policy().await,
+                Ok(Some(policy)) if !policy.enabled
+            ),
+            None => false,
+        };
+        for clock in &mut self.clocks {
+            if let Driven::Channel(channel) = &mut clock.driven {
+                channel.close_requested |= disabled;
+            }
+        }
+        while let Ok(request) = self.close_requests.try_recv() {
+            self.answer_close(request).await;
+        }
+    }
+
+    /// Marks the named channel to close, answering whether this clock drives it.
+    async fn answer_close(&mut self, (id, reply): CloseRequest) {
+        let mut found = false;
+        for clock in &mut self.clocks {
+            if let Driven::Channel(channel) = &mut clock.driven
+                && channel
+                    .service
+                    .with_state(|state| state.channel().id() == id)
+                    .await
+                    .unwrap_or(false)
+            {
+                channel.close_requested = true;
+                found = true;
+            }
+        }
+        let _ = reply.send(found);
+    }
+
     /// Suspends every channel's admission while no fresh read can arrive.
     async fn suspend_all(&self) {
         for clock in &self.clocks {
@@ -1407,12 +1537,15 @@ impl WorkRunner {
     {
         let mut chain = None;
         loop {
+            self.mark_closes().await;
             if self.clocks.is_empty() {
                 tokio::select! {
                     biased;
                     _ = &mut stop => break,
                     Some(clock) = self.adopt.recv() => self.clocks.push(clock),
+                    Some(request) = self.close_requests.recv() => self.answer_close(request).await,
                 }
+                continue;
             }
             if chain.is_none() {
                 let mut cursor = 0;
@@ -1454,6 +1587,7 @@ impl WorkRunner {
                 biased;
                 _ = &mut stop => break,
                 Some(clock) = self.adopt.recv() => self.clocks.push(clock),
+                Some(request) = self.close_requests.recv() => self.answer_close(request).await,
                 Some(()) = async {
                     use futures::StreamExt;
                     self.clocks.iter().filter_map(|clock| match &clock.driven {
@@ -1472,6 +1606,7 @@ impl WorkRunner {
         }
         self.adopt.close();
         while self.adopt.try_recv().is_ok() {}
+        self.close_requests.close();
         let result = self.unmount_all().await;
         info!("the paid-work clock stopped, and its journals are closed");
         result
@@ -1497,6 +1632,7 @@ impl WorkRunner {
         addresses: Vec<String>,
     ) -> ChainWorkRunner {
         self.validators = Some(chain.clone());
+        self.authority = Some(authority.clone());
         let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
         let chain = Arc::new(offers::OfferChain::new(current.clone()));
         if self.work_mount.anchors.set(chain.clone()).is_err() {
@@ -1991,6 +2127,7 @@ mod tests {
             service,
             descriptor: Some(fixture.descriptor.clone()),
             driver: Some(driver),
+            close_requested: false,
         };
         assert!(channel.resume_accepted().await.unwrap());
 

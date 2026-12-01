@@ -32,6 +32,11 @@ pub enum WorkControlCommand {
     DisablePaidPolicy {
         expected_revision: Revision,
     },
+    /// Start a unilateral close of one of this provider's paid channels.
+    /// The authority checks the right; the host's channel watcher closes it.
+    CloseChannel {
+        channel: hellas_auth::Digest,
+    },
     SetPaidPolicy {
         expected_revision: Revision,
         #[serde(deserialize_with = "owner_paid_policy")]
@@ -89,6 +94,10 @@ pub struct AllowanceSummary {
 pub enum WorkControlReply {
     PaidPolicyChanged {
         revision: Revision,
+    },
+    /// The channel's watcher will open its close at its next certified read.
+    CloseRequested {
+        channel: hellas_auth::Digest,
     },
     ResourceChanged {
         resource: ResourceId,
