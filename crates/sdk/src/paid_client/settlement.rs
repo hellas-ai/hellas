@@ -543,15 +543,8 @@ fn receipt(
     funding_value: u64,
     settled: &hellas_channel::model::setup::SettlementEvidence,
 ) -> Result<FinalizedChannelSettlement> {
-    let paid_to = |owner| {
-        settled
-            .payouts
-            .iter()
-            .filter(|p| p.owner() == owner)
-            .try_fold(0u64, |sum, p| sum.checked_add(p.value()))
-            .ok_or(PaidClientError::InputMismatch("total close payout"))
-    };
-    let parties = channel.payment_terms().parties;
+    let [client_returned, provider_payout] =
+        paid_to_owners(channel.payment_terms(), &settled.payouts)?;
     Ok(FinalizedChannelSettlement {
         network: channel.network(),
         channel: channel.id(),
@@ -560,7 +553,57 @@ fn receipt(
         height: settled.height,
         payload: settled.payload,
         funding_value,
-        client_returned: paid_to(parties.get(hellas_kernel::Side::A).owner())?,
-        provider_payout: paid_to(parties.get(hellas_kernel::Side::B).owner())?,
+        client_returned,
+        provider_payout,
     })
+}
+
+/// What a Close paid each side's owner. Owners cannot tell the sides apart
+/// when one principal buys from its own provider, so each output is matched
+/// in the kernel's output order: each side's own payout, A then B, then each
+/// side's forfeit remainder. A remainder counts for its side only when it
+/// pays that side's owner. Coins two sides would issue identically are
+/// indistinguishable on chain; the earlier side in that order takes them.
+fn paid_to_owners(
+    terms: &hellas_kernel::ChannelTerms,
+    payouts: &[hellas_kernel::Payout],
+) -> Result<[u64; 2]> {
+    use hellas_kernel::Side;
+    let pays_own = |side: Side, payout: hellas_kernel::Payout| {
+        let party = terms.parties.get(side);
+        party.is_destination(payout, false) || party.is_destination(payout, true)
+    };
+    let pays_forfeit = |side: Side, payout: hellas_kernel::Payout| {
+        side.get(&terms.side)
+            .route
+            .remainder
+            .is_some_and(|destination| destination.payout(payout.value()) == payout)
+    };
+    let mut slots = [
+        (Side::A, true),
+        (Side::B, true),
+        (Side::A, false),
+        (Side::B, false),
+    ]
+    .into_iter();
+    let mut paid = [0u64; 2];
+    for payout in payouts {
+        let (side, own) = slots
+            .by_ref()
+            .find(|&(side, own)| {
+                if own {
+                    pays_own(side, *payout)
+                } else {
+                    pays_forfeit(side, *payout)
+                }
+            })
+            .ok_or(PaidClientError::InputMismatch("close payout destination"))?;
+        if own || payout.owner() == terms.parties.get(side).owner() {
+            let total = side.get_mut(&mut paid);
+            *total = total
+                .checked_add(payout.value())
+                .ok_or(PaidClientError::InputMismatch("total close payout"))?;
+        }
+    }
+    Ok(paid)
 }
