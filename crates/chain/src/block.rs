@@ -29,6 +29,8 @@ pub(crate) enum ValidationError {
     ParentMismatch { parsed: Digest, expected: Digest },
     #[error("height mismatch: parsed={parsed} expected={expected}")]
     HeightMismatch { parsed: Height, expected: Height },
+    #[error("timestamp {timestamp} exceeds local upper bound {latest}")]
+    TimestampTooFarAhead { timestamp: u64, latest: u64 },
     #[error("timestamp before parent: timestamp={timestamp} parent_timestamp={parent_timestamp}")]
     TimestampRegression {
         timestamp: u64,
@@ -123,8 +125,8 @@ impl HellasBlock {
     /// follower never runs it: it ingests blocks that already carry a
     /// finalization certificate, checked by `ConsensusVerifier`, so the
     /// context/height/timestamp agreement is already settled by the
-    /// quorum that signed them. It reads no clock, so every validator
-    /// reaches the same verdict.
+    /// quorum that signed them. Validators check the upper bound against
+    /// their local clock before signing.
     #[cfg(feature = "full-node")]
     pub(crate) fn validate(
         &self,
@@ -132,6 +134,7 @@ impl HellasBlock {
         expected_height: Height,
         expected_parent: Digest,
         parent_timestamp: u64,
+        now_ms: u64,
     ) -> Result<(), ValidationError> {
         if &self.context != expected_context {
             return Err(ValidationError::ContextMismatch);
@@ -152,6 +155,13 @@ impl HellasBlock {
             return Err(ValidationError::TimestampRegression {
                 timestamp: self.timestamp,
                 parent_timestamp,
+            });
+        }
+        let latest = now_ms.saturating_add(hellas_kernel::MAX_BLOCK_TIME_LEAD_MS);
+        if self.timestamp > latest {
+            return Err(ValidationError::TimestampTooFarAhead {
+                timestamp: self.timestamp,
+                latest,
             });
         }
         Ok(())
@@ -281,14 +291,29 @@ mod tests {
     }
 
     #[test]
-    fn validate_bounds_timestamp_by_parent_only() {
+    fn validate_bounds_timestamp_by_parent_and_local_lead() {
         let context = context();
         let validate = |timestamp, parent_timestamp| {
-            block(timestamp).validate(&context, Height::new(1), Digest::EMPTY, parent_timestamp)
+            block(timestamp).validate(
+                &context,
+                Height::new(1),
+                Digest::EMPTY,
+                parent_timestamp,
+                10_000,
+            )
         };
 
         assert_eq!(validate(10_000, 10_000), Ok(()));
-        assert_eq!(validate(10_001, 10_000), Ok(()));
+        assert_eq!(validate(15_000, 10_000), Ok(()));
+        for timestamp in [15_001, u64::MAX] {
+            assert_eq!(
+                validate(timestamp, 10_000),
+                Err(ValidationError::TimestampTooFarAhead {
+                    timestamp,
+                    latest: 15_000
+                })
+            );
+        }
         assert_eq!(
             validate(9_999, 10_000),
             Err(ValidationError::TimestampRegression {

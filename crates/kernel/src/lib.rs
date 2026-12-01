@@ -38,8 +38,8 @@ pub use work_timing::WorkJobDeadlines;
 pub use block::Block;
 pub use canonical::{BufferWriter, Cursor, Decode, DecodeError, Encode, Writer};
 pub use consts::{
-    MAX_EDGE_INPUTS, MAX_EDGE_LIFETIME_BLOCKS, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-    MAX_REGISTRY_CHUNKS, MAX_START_VALIDITY_BLOCKS, MAX_WEBAUTHN_DATA_LENGTH,
+    MAX_BLOCK_TIME_LEAD_MS, MAX_EDGE_INPUTS, MAX_EDGE_LIFETIME_BLOCKS, MAX_EDGE_OUTPUTS,
+    MAX_PARTY_INPUTS, MAX_REGISTRY_CHUNKS, MAX_START_VALIDITY_BLOCKS, MAX_WEBAUTHN_DATA_LENGTH,
     REGISTRY_CHUNK_DATA_CAPACITY,
 };
 pub use context::{BlockHash, BlockHeight, Context, Cost, Fees};

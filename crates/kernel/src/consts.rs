@@ -148,5 +148,11 @@ pub(crate) const SIG_PLACEHOLDER: &[u8] = b"hellas.sig.placeholder.v1";
 /// Maximum prepaid channel lifetime in finalized blocks.
 pub const MAX_EDGE_LIFETIME_BLOCKS: u64 = 1_000_000;
 
+/// Maximum lead of a block timestamp over an endorsing validator's wall clock.
+///
+/// Consensus rejects a block stamped further ahead, so a finalized timestamp is
+/// at most this far ahead of an honest clock. The kernel itself never reads time.
+pub const MAX_BLOCK_TIME_LEAD_MS: u64 = 5_000;
+
 /// Domain for the canonical symmetric channel terms commitment.
 pub(crate) const CHANNEL_TERMS_DOMAIN: &[u8] = b"hellas.terms.channel.v1";

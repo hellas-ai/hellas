@@ -50,7 +50,7 @@ use hellas_kernel::NetworkId;
 #[cfg(feature = "validator")]
 use hellas_rpc::SubmitTxOutcome;
 #[cfg(feature = "full-node")]
-use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::{counter::Counter, gauge::Gauge};
 #[cfg(feature = "full-node")]
 use rand::Rng;
 #[cfg(feature = "full-node")]
@@ -269,6 +269,8 @@ pub struct Application {
     genesis_allocations: Arc<Vec<(SettlementKey, u64)>>,
     #[cfg(feature = "full-node")]
     finalized_height: Registered<Gauge>,
+    #[cfg(feature = "full-node")]
+    timestamp_ahead: Registered<Counter>,
     owner_index: OwnerIndex,
     #[cfg(feature = "full-node")]
     verifier: Arc<ChainVerifier>,
@@ -311,6 +313,12 @@ impl Application {
             "Highest finalized block height",
             Gauge::default(),
         );
+        #[cfg(feature = "full-node")]
+        let timestamp_ahead = context.register(
+            "blocks_rejected_timestamp_ahead",
+            "Proposals refused for a timestamp beyond the validator clock lead",
+            Counter::default(),
+        );
         let (state_root, sync_target) = empty_state(
             context,
             partition_prefix,
@@ -328,6 +336,8 @@ impl Application {
             genesis_allocations: Arc::new(genesis_allocations),
             #[cfg(feature = "full-node")]
             finalized_height,
+            #[cfg(feature = "full-node")]
+            timestamp_ahead,
             owner_index,
             #[cfg(feature = "full-node")]
             verifier: Arc::new(ChainVerifier::new()),
@@ -472,7 +482,7 @@ where
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
     ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
         Box::pin(async move {
-            let (_, consensus_context) = context;
+            let (runtime, consensus_context) = context;
             let mut ancestry = Box::pin(ancestry);
             let block = ancestry.next().await?;
             let parent = ancestry.next().await?;
@@ -481,7 +491,14 @@ where
                 Height::new(parent.height().get() + 1),
                 parent.digest(),
                 parent.timestamp(),
+                runtime.current().epoch_millis(),
             ) {
+                if matches!(
+                    err,
+                    crate::block::ValidationError::TimestampTooFarAhead { .. }
+                ) {
+                    self.timestamp_ahead.inc();
+                }
                 warn!(%err, payload = ?block.digest(), "block validation failed");
                 return None;
             }

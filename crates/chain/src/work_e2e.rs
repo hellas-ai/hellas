@@ -310,7 +310,8 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                 );
             }
             // A proposer clock ahead of both watchers does not delay defense.
-            let future = hellas_auth::authority::UnixMillis::now().unwrap().0 + 3_600_000;
+            let future = hellas_auth::authority::UnixMillis::now().unwrap().0
+                + hellas_kernel::MAX_BLOCK_TIME_LEAD_MS / 2;
             let started = devnet.seal_at(future).await;
             assert_eq!(started.timestamp(), future);
             let read = snapshot(&devnet, 0, &setup).await;
