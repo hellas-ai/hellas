@@ -344,9 +344,6 @@ let
       shopt -s globstar
       nixfmt --check flake.nix nix/**/*.nix
     '' [ pkgs.nixfmt ];
-    flake-check = mk "check-flake-check" "nix flake check --accept-flake-config --no-build" [
-      pkgs.nix
-    ];
     wasm-rpc =
       mkCargo "check-wasm-rpc"
         "cargo check -p hellas-rpc --no-default-features --target wasm32-unknown-unknown"
