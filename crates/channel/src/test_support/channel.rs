@@ -233,6 +233,15 @@ pub const TEST_TIMING: ChannelTiming = ChannelTiming {
     evidence: 91,
 };
 
+/// A test source that either holds the anchor's certified block or another one.
+pub fn certified(matches: bool) -> crate::work::AnchorCertification {
+    if matches {
+        crate::work::AnchorCertification::Certified
+    } else {
+        crate::work::AnchorCertification::NotCertified
+    }
+}
+
 pub fn payment_terms() -> ChannelTerms {
     let side = [(CAP_A, DEPOSIT_A, 0, 0), (0, DEPOSIT_B, PRICE, 40)].map(
         |(cap, deposit, violation, job_price_max)| SideTerms {
@@ -515,7 +524,7 @@ async fn send_frames(
     }
     let response = service
         .accept_with_anchor(wire, None, |anchor| async move {
-            anchor == anchor_at(anchor.height.get())
+            certified(anchor == anchor_at(anchor.height.get()))
         })
         .await;
     connection.cancel();

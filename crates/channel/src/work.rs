@@ -2402,8 +2402,10 @@ impl WorkService {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
     ) -> AcceptWorkResponse {
-        self.accept_with_anchor(request, execution, |_| core::future::ready(false))
-            .await
+        self.accept_with_anchor(request, execution, |_| {
+            core::future::ready(AnchorCertification::NotCertified)
+        })
+        .await
     }
 
     /// Admits a proposal, authenticating older finalized anchors with the caller's chain source.
@@ -2415,7 +2417,7 @@ impl WorkService {
     ) -> AcceptWorkResponse
     where
         F: Fn(WorkAnchor) -> Fut + Send + Sync,
-        Fut: Future<Output = bool> + Send,
+        Fut: Future<Output = AnchorCertification> + Send,
     {
         let proposal = match self.endpoint().await {
             Ok(endpoint) => endpoint.authenticate_proposal(request),
@@ -2456,10 +2458,19 @@ impl WorkService {
                     anchor.height.get() == height && anchor.payload.as_bytes() == &payload;
                 if !current && ready.check_caught_up(height).is_ok() {
                     drop(endpoint);
-                    if !verify_anchor(anchor).await {
-                        return acceptance_response(Err(Refusal::invalid(
-                            "proposal anchor is not a certified block",
-                        )));
+                    match verify_anchor(anchor).await {
+                        AnchorCertification::Certified => {}
+                        AnchorCertification::NotCertified => {
+                            return acceptance_response(Err(Refusal::invalid(
+                                "proposal anchor is not a certified block",
+                            )));
+                        }
+                        AnchorCertification::Unavailable => {
+                            return acceptance_response(Err(Refusal::new(
+                                endpoint_refusal(EndpointError::ObservationStale),
+                                "no certified source could check the proposal anchor",
+                            )));
+                        }
                     }
                     if anchor.height.get() > height
                         && let Err(error) = self.wait_for_anchor(anchor).await
@@ -2717,6 +2728,17 @@ impl WorkService {
             }),
         }
     }
+}
+
+/// What a finalized source says about a proposal's anchor block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorCertification {
+    /// The source holds a certified block with this height and payload.
+    Certified,
+    /// The source's certified block at this height has another payload.
+    NotCertified,
+    /// No source answered for this height; the proposal may be retried.
+    Unavailable,
 }
 
 /// `NotAdmitting` is retryable for [`EndpointError::CatchingUp`]'s

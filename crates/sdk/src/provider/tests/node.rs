@@ -1,7 +1,7 @@
 use crate::paid_provider::{MountedWork, WorkRunner, WorkRunnerConfig};
 use hellas_chain::FinalizedWorkView;
 use hellas_channel::test_support::channel::{
-    client, provider, provider_producer, signer, work_policy,
+    certified, client, provider, provider_producer, signer, work_policy,
 };
 use hellas_channel::work::WorkBackend;
 use hellas_channel::work_close::TxSink;
@@ -870,15 +870,14 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
             .to_vec(),
         prepared_input: first_request.prepared_input.clone(),
     };
-    let response =
-        tokio::time::timeout(
-            HANG_GUARD,
-            service.accept_with_anchor(&expired, None, |candidate| async move {
-                candidate == anchor(1)
-            }),
-        )
-        .await
-        .expect("known expiry does not wait for admission");
+    let response = tokio::time::timeout(
+        HANG_GUARD,
+        service.accept_with_anchor(&expired, None, |candidate| async move {
+            certified(candidate == anchor(1))
+        }),
+    )
+    .await
+    .expect("known expiry does not wait for admission");
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));

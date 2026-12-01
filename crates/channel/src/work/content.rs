@@ -513,8 +513,10 @@ impl WorkService {
         context: TransportContext,
         connection: admission::Cancellation,
     ) -> Result<ResponseStream<pb::UploadResponse>, WireStatus> {
-        self.upload_opened_with_anchor(upload, context, connection, |_| core::future::ready(false))
-            .await
+        self.upload_opened_with_anchor(upload, context, connection, |_| {
+            core::future::ready(super::AnchorCertification::NotCertified)
+        })
+        .await
     }
 
     /// Authenticates an ahead anchor before waiting for the local observer.
@@ -527,7 +529,7 @@ impl WorkService {
     ) -> Result<ResponseStream<pb::UploadResponse>, WireStatus>
     where
         F: FnOnce(WorkAnchor) -> Fut,
-        Fut: Future<Output = bool>,
+        Fut: Future<Output = super::AnchorCertification>,
     {
         let (opening, request, exporter, hints, requests) = upload.into_parts();
         let mut endpoint = self
@@ -557,8 +559,17 @@ impl WorkService {
                 biased;
                 () = connection.cancelled() => return Err(status(Error::Denied)),
                 result = async {
-                    if !verify_anchor(anchor).await {
-                        return Err(status(Error::Denied));
+                    match verify_anchor(anchor).await {
+                        super::AnchorCertification::Certified => {}
+                        super::AnchorCertification::NotCertified => {
+                            return Err(status(Error::Denied));
+                        }
+                        super::AnchorCertification::Unavailable => {
+                            return Err(WireStatus::new(
+                                hellas_wire::WireCode::Unavailable,
+                                "no certified source could check the proposal anchor",
+                            ));
+                        }
                     }
                     self.wait_for_anchor(anchor).await.map_err(status)
                 } => result?,

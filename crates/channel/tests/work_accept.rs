@@ -311,9 +311,9 @@ async fn serve_waiting_accept(
         inbound,
         |request| async move {
             let accept = worker.accept_with_anchor(&request, None, |anchor| {
-                std::future::ready(
+                std::future::ready(hellas_channel::test_support::channel::certified(
                     anchor == hellas_channel::test_support::channel::anchor_at(CURSOR),
-                )
+                ))
             });
             tokio::pin!(accept);
             assert!(futures::poll!(&mut accept).is_pending());
@@ -2588,7 +2588,9 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
     let mut acceptance =
         Box::pin(
             provider.accept_with_anchor(&request, None, |anchor| async move {
-                anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get())
+                hellas_channel::test_support::channel::certified(
+                    anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get()),
+                )
             }),
         );
     assert!(futures::poll!(&mut acceptance).is_pending());

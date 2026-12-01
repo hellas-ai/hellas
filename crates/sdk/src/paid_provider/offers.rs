@@ -53,20 +53,38 @@ impl OfferChain {
         Ok(client)
     }
 
-    pub(super) async fn certifies(&self, anchor: hellas_kernel::WorkAnchor) -> bool {
-        let Ok(chain) = self.client().await else {
-            return false;
+    /// A failed, empty or late read says nothing about the anchor: the source
+    /// is dropped and the proposal can be retried. Only a certified block of
+    /// another payload at that height refutes it.
+    pub(super) async fn certifies(
+        &self,
+        anchor: hellas_kernel::WorkAnchor,
+    ) -> hellas_channel::work::AnchorCertification {
+        use hellas_channel::work::AnchorCertification;
+        let read = async {
+            let chain = self.client().await.ok()?;
+            chain
+                .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(
+                    anchor.height.get(),
+                ))
+                .await
+                .ok()
+                .flatten()
         };
-        chain
-            .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(
-                anchor.height.get(),
-            ))
+        let block = tokio::time::timeout(hellas_channel::work::OBSERVATION_MAX_AGE, read)
             .await
-            .is_ok_and(|block| {
-                block.is_some_and(|block| {
-                    block.snapshot.payload.as_ref() == anchor.payload.as_bytes()
-                })
-            })
+            .ok()
+            .flatten();
+        match block {
+            Some(block) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => {
+                AnchorCertification::Certified
+            }
+            Some(_) => AnchorCertification::NotCertified,
+            None => {
+                self.forget().await;
+                AnchorCertification::Unavailable
+            }
+        }
     }
 
     /// Drops a client whose read failed, so the next offer dials afresh.

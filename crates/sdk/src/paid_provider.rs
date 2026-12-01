@@ -328,14 +328,14 @@ impl MountedWorkService {
         self.service.payer()
     }
 
-    async fn certifies(&self, anchor: hellas_kernel::WorkAnchor) -> bool {
-        let Some(source) = self.anchors.get() else {
-            return false;
-        };
-        let bound = OBSERVATION_MAX_AGE;
-        tokio::time::timeout(bound, source.certifies(anchor))
-            .await
-            .unwrap_or(false)
+    async fn certifies(
+        &self,
+        anchor: hellas_kernel::WorkAnchor,
+    ) -> hellas_channel::work::AnchorCertification {
+        match self.anchors.get() {
+            Some(source) => source.certifies(anchor).await,
+            None => hellas_channel::work::AnchorCertification::Unavailable,
+        }
     }
 }
 
@@ -1602,11 +1602,14 @@ mod tests {
             service: service.clone(),
             driver: None,
         };
-        let mut acceptance = Box::pin(
-            service.accept_with_anchor(&wire, None, |candidate| async move {
-                candidate == hellas_channel::test_support::channel::anchor_at(1)
-            }),
-        );
+        let mut acceptance =
+            Box::pin(
+                service.accept_with_anchor(&wire, None, |candidate| async move {
+                    hellas_channel::test_support::channel::certified(
+                        candidate == hellas_channel::test_support::channel::anchor_at(1),
+                    )
+                }),
+            );
         assert!(
             futures::poll!(&mut acceptance).is_pending(),
             "stale observation must not abandon the signed proposal"
