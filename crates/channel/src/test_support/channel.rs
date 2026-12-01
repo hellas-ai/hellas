@@ -116,6 +116,7 @@ pub fn observed_at<'a>(
     record: Option<&'a hellas_kernel::ChannelRecord>,
 ) -> ObservedChannel<'a> {
     ObservedChannel {
+        settlement: None,
         height,
         certified_at_ms: now_ms(),
         payload: payload_at(height),

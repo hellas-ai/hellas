@@ -678,7 +678,7 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
         assert!(snapshot.live_funding().is_empty());
         let absent = WorkChannelQuery {
             edge: EdgeId::from_bytes([0xaa; 32]),
-            ..query
+            funding: query.funding,
         };
         let other = f
             .client

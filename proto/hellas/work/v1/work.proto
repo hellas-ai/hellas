@@ -239,9 +239,16 @@ message AdmitCertificateResponse {
     WorkRefused refused = 2;
     // Signed cumulative retained while the watcher seeks a certified floor.
     uint64 awaiting_confirmation = 3;
-    // Signed cumulative received after unilateral recovery closed.
+    // Signed cumulative the pending contest can no longer raise to.
     uint64 cooperative_only = 4;
+    WorkSettledShort settled_short = 5;
   }
+}
+
+message WorkSettledShort {
+  uint64 signed_cumulative = 1;
+  uint64 paid = 2;
+  uint64 shortfall = 3;
 }
 
 message WorkPaid {

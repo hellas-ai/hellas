@@ -4,8 +4,8 @@ use crate::model::setup::ObservedChannel;
 use crate::model::work::PaidChannel;
 use crate::work::EndpointError;
 use crate::work_store::{
-    Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, Role, TerminalOutcome,
-    WorkStoreError,
+    Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, JobPhase, Role,
+    TerminalOutcome, WorkStoreError,
 };
 pub(crate) use agreed::facts as agreed_facts;
 pub use agreed::{AgreedConsent, agreed_close, prepare_agreed};
@@ -325,6 +325,51 @@ pub fn due_violation(state: &Channel, observed: &ObservedChannel<'_>, against: S
     )))
 }
 
+/// Freeze the channel at the first certified read that proves its edge absent.
+/// Receipt outcomes are decided when the included Close has been recovered.
+/// Returns where the Close is to be found.
+pub async fn observe_absence<V: SigVerifier>(
+    store: &mut ChannelStore,
+    edge: hellas_kernel::EdgeId,
+    read: &ObservedChannel<'_>,
+    verifier: &V,
+) -> Result<EdgeConsumed, WorkStoreError> {
+    if edge != store.state().channel().edge() || read.payment.is_some() || read.record.is_some() {
+        return Err(ChannelStateError::Malformed.into());
+    }
+    store.state().anchoring(read.height, &read.payload)?;
+    let consumed = if let Some(consumed) = store.state().edge_consumed() {
+        consumed
+    } else {
+        end_open_jobs(store, read.height, read.payload, false, verifier).await?;
+        store
+            .commit(
+                ChannelRecord::EdgeConsumed {
+                    height: read.height,
+                    payload: read.payload,
+                },
+                verifier,
+            )
+            .await?
+            .edge_consumed()
+            .ok_or(ChannelStateError::Malformed)?
+    };
+    if store.state().cursor().0 < consumed.height {
+        store
+            .commit(
+                ChannelRecord::Anchored {
+                    recent: false,
+                    height: consumed.height,
+                    payload: consumed.payload,
+                    pending: None,
+                },
+                verifier,
+            )
+            .await?;
+    }
+    Ok(consumed)
+}
+
 pub async fn observe<V: SigVerifier>(
     store: &mut ChannelStore,
     observed: &ObservedChannel<'_>,
@@ -339,7 +384,25 @@ pub async fn observe<V: SigVerifier>(
     {
         return Err(ChannelStateError::Malformed.into());
     }
-    let settled = observed.payment.is_none() && state.close_settled().is_none();
+    let settlement = match (observed.payment, observed.settlement) {
+        (None, Some(proof))
+            if observed.record.is_none()
+                && proof.edge == state.channel().edge()
+                && proof.height <= height
+                && (proof.height != height || proof.payload == payload) =>
+        {
+            Some(proof)
+        }
+        (None, None) => return Err(ChannelStateError::MissingSettlement.into()),
+        (Some(_), None) => None,
+        _ => return Err(ChannelStateError::Malformed.into()),
+    };
+    if let Some(proof) = settlement {
+        state.check_settlement(proof)?;
+    }
+    if observed.payment.is_some() && state.edge_consumed().is_some() {
+        return Err(ChannelStateError::Malformed.into());
+    }
     if observed.payment.is_some() && pending.is_some() {
         store
             .commit(
@@ -354,8 +417,8 @@ pub async fn observe<V: SigVerifier>(
             .await?;
         return end_open_jobs(store, height, payload, true, verifier).await;
     }
-    if settled {
-        end_open_jobs(store, height, payload, false, verifier).await?;
+    if let Some(proof) = settlement {
+        observe_absence(store, proof.edge, observed, verifier).await?;
     } else if observed.payment.is_some() && pending.is_none() {
         // A missed window leaves too little local evidence to charge credit.
         let gap = height.saturating_sub(state.cursor().0);
@@ -366,9 +429,12 @@ pub async fn observe<V: SigVerifier>(
                 .await?;
         }
     }
-    if settled {
+    if let Some(evidence) = settlement {
         store
-            .commit(ChannelRecord::CloseSettled { height, payload }, verifier)
+            .commit(
+                ChannelRecord::SettlementVerified(Box::new(evidence.clone())),
+                verifier,
+            )
             .await?;
     }
     store
@@ -566,7 +632,7 @@ async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier
         let mut store = channel.store().await?;
         observe(&mut store, observed, verifier).await?;
         let state = store.state();
-        if state.close_settled().is_some() {
+        if state.edge_consumed().is_some() {
             return Ok(CloseProgress::Settled);
         }
         (

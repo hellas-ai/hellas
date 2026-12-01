@@ -2,6 +2,11 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(feature = "work-watcher")]
+mod settlement;
+#[cfg(feature = "work-watcher")]
+pub use settlement::{ChannelHistory, CloseHistory};
+
 use crate::light_client::{LatestBlock, QueryError};
 use hellas_kernel::{
     ChannelRecord, CoinId, Edge, EdgeId, RecordFault, RegistryChunk, parse_channel_record,
@@ -41,6 +46,8 @@ pub struct WorkChannelSnapshot {
     edge: Option<Edge>,
     record: Option<ChannelRecord>,
     live_funding: BTreeSet<CoinId>,
+    #[cfg(feature = "work-watcher")]
+    settlement: Option<hellas_channel::model::setup::SettlementEvidence>,
 }
 
 impl WorkChannelSnapshot {
@@ -93,6 +100,8 @@ impl WorkChannelSnapshot {
             edge,
             record,
             live_funding,
+            #[cfg(feature = "work-watcher")]
+            settlement: None,
         })
     }
     /// Objects requested at this height.
@@ -143,6 +152,7 @@ impl WorkChannelSnapshot {
             payload: self.block.payload.0,
             payment: self.edge(),
             record: self.record(),
+            settlement: self.settlement.as_ref(),
         }
     }
     /// Projects the read for a retained Open with the same edge and funding inputs.

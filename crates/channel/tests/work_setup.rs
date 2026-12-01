@@ -23,6 +23,7 @@ fn readiness_tracks_the_committed_edge_and_contest_at_a_single_height() {
     ));
     assert!(matches!(
         descriptor.check_ready(&ObservedChannel {
+            settlement: None,
             payment: None,
             ..live
         }),
@@ -30,6 +31,7 @@ fn readiness_tracks_the_committed_edge_and_contest_at_a_single_height() {
     ));
     assert!(matches!(
         descriptor.check_ready(&ObservedChannel {
+            settlement: None,
             height: fixture::HORIZON,
             ..live
         }),

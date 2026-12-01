@@ -335,24 +335,39 @@ async fn next_wake(
 async fn observe_client(
     client: &ChannelObserver,
     descriptor: &WorkChannelDescriptor,
-    chain: &(impl hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink + Sync),
+    chain: &(
+         impl hellas_chain::FinalizedWorkView
+         + hellas_chain::work_view::ChannelHistory
+         + hellas_channel::work_close::TxSink
+     ),
     health: &mut SourceHealth,
+    history: &mut Option<hellas_chain::work_view::CloseHistory>,
 ) -> Result<()> {
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
     tokio::time::timeout(
         OBSERVATION_MAX_AGE,
         async {
-            let snapshot = settlement::channel_read(chain, descriptor.channel()).await?;
-            let observed = snapshot.observed_channel();
-            client.drive()?.advance_close(&observed, chain).await?;
-            match descriptor.check_ready(&observed) {
-                Ok(ready) => match client.observe_ready(ready).await {
-                    Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(_) => client.observe_unavailable(observed.height).await?,
+            let mut snapshot = settlement::channel_read(chain, descriptor.channel()).await?;
+            let complete = if snapshot.edge().is_none() {
+                let consumed = client
+                    .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
+                    .await?;
+                snapshot.recover_close(&consumed, history, chain).await?
+            } else {
+                true
+            };
+            if complete {
+                let observed = snapshot.observed_channel();
+                client.drive()?.advance_close(&observed, chain).await?;
+                match descriptor.check_ready(&observed) {
+                    Ok(ready) => match client.observe_ready(ready).await {
+                        Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
+                        Err(error) => return Err(error.into()),
+                    },
+                    Err(_) => client.observe_unavailable(observed.height).await?,
+                }
             }
-            if !health.record(observed.height, observed.certified_at_ms) {
+            if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
                 return Err(hellas_chain::QueryError::StateUnavailable(
                     "the finalized source has not advanced to a recent block".into(),
                 )
@@ -402,7 +417,10 @@ pub(crate) async fn run_observer<S, D, F>(
     mut blocks: Option<hellas_chain::client::FinalizedBlocks>,
     mut dial: D,
 ) where
-    S: hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink + Sync,
+    S: hellas_chain::FinalizedWorkView
+        + hellas_chain::work_view::ChannelHistory
+        + hellas_channel::work_close::TxSink
+        + Sync,
     D: FnMut(u64) -> F,
     F: Future<
         Output = Result<
@@ -412,15 +430,18 @@ pub(crate) async fn run_observer<S, D, F>(
     >,
 {
     let mut health = SourceHealth::default();
+    let mut history = None;
     loop {
         if client
-            .with_state(|state| state.close_settled().is_some())
+            .with_state(|state| state.settlement().is_some())
             .await
             .unwrap_or(false)
         {
             break;
         }
-        if let Err(error) = observe_client(&client, &descriptor, &chain, &mut health).await {
+        if let Err(error) =
+            observe_client(&client, &descriptor, &chain, &mut health, &mut history).await
+        {
             let _ = client.suspend().await;
             tracing::debug!(%error, "paid client observation unavailable");
             let Ok(cursor) = client.with_state(|state| state.cursor().0).await else {
@@ -753,11 +774,19 @@ impl PaidWorkSession {
         let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
         let initially_ready = ready.is_some();
         let client = ClientService::new(PaidEndpoint::recover(mounted, settlement_key)?);
-        client
-            .observer()
-            .drive()?
-            .advance_close(&snapshot.observed_channel(), &chain)
-            .await?;
+        if snapshot.edge().is_some() {
+            client
+                .observer()
+                .drive()?
+                .advance_close(&snapshot.observed_channel(), &chain)
+                .await?;
+        } else {
+            // The observer recovers the Close from the blocks this journal missed.
+            client
+                .observer()
+                .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
+                .await?;
+        }
         if let Some(ready) = ready {
             // A recovered cursor needs a newer finalized height to renew admission.
             match client.observer().observe_ready(ready).await {
@@ -774,13 +803,14 @@ impl PaidWorkSession {
                 // read that leaves the channel unready waits for one.
                 let mut blocks = remote.watch_finalized();
                 let mut health = SourceHealth::default();
+                let mut history = None;
                 while client.readiness().await.is_err()
                     && !client.with_state(|state| state.is_closing()).await?
                 {
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, &mut history).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
                         next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
                     }
@@ -906,13 +936,14 @@ impl PaidWorkSession {
         let payable = self
             .client
             .with_state(|state| {
-                state.job_by_id(work).is_some_and(|job| {
-                    job.phase() == hellas_channel::work_store::JobPhase::Verified
-                        && job.result().is_some_and(|(result, _)| {
-                            result.outcome
-                                == hellas_channel::model::work::WorkResultOutcome::Finished
-                        })
-                })
+                !state.is_closing()
+                    && state.job_by_id(work).is_some_and(|job| {
+                        job.phase() == hellas_channel::work_store::JobPhase::Verified
+                            && job.result().is_some_and(|(result, _)| {
+                                result.outcome
+                                    == hellas_channel::model::work::WorkResultOutcome::Finished
+                            })
+                    })
             })
             .await?;
         if !payable {
@@ -1063,6 +1094,13 @@ impl PaidWorkSession {
         }
         // A fresh job still depends on the provider seeing the preceding
         // certificate. Repair its acknowledgement even without active-job replay.
+        if client.with_state(|state| state.is_closing()).await? {
+            return if prepared.is_none() {
+                Ok(None)
+            } else {
+                Err(hellas_channel::work::EndpointError::NotAdmitting.into())
+            };
+        }
         if *needs_recovery
             && let Some(work_id) = client
                 .with_state(|state| {
@@ -1075,13 +1113,6 @@ impl PaidWorkSession {
             // A lost acknowledgement never requires fresh admission: these
             // exact certificate bytes are already durable on the client.
             pay_on(dialer, client, work_id).await?;
-        }
-        if client.with_state(|state| state.is_closing()).await? {
-            return if prepared.is_none() {
-                Ok(None)
-            } else {
-                Err(hellas_channel::work::EndpointError::NotAdmitting.into())
-            };
         }
         let ready = fresh_readiness(client, args.timeout).await?;
         if recover && *needs_recovery {

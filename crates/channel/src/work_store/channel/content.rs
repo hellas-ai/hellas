@@ -352,7 +352,7 @@ impl ChannelStore {
                         .state()
                         .job_by_id(*work)
                         .is_some_and(|job| job.result().is_some())
-                    || self.state().close_settled().is_some()
+                    || self.state().edge_consumed().is_some()
             })
             .collect::<Vec<_>>();
         for work in ended {

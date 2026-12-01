@@ -312,6 +312,7 @@ impl Job {
         ChannelRecord::JobTerminated {
             work_id: self.work_id,
             outcome: TerminalOutcome::Certified {
+                settlement: None,
                 signed_result: Box::new((
                     self.result,
                     party_signer(self.authorization.worker)
@@ -450,6 +451,47 @@ async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotat
             store.state().banked_certificate(payer).unwrap().0,
             job.certificate
         );
+    }
+}
+
+#[tokio::test]
+async fn a_settled_short_acknowledgement_accounts_for_one_receipt() {
+    use hellas_channel::work::{PaidEndpoint, PaymentError};
+    use hellas_rpc::pb::work::{
+        AdmitCertificateResponse, WorkSettledShort, admit_certificate_response::Outcome,
+    };
+
+    let root = temp();
+    let ready = fixture::ready();
+    let channel = ready.channel();
+    let mut store = open_on(root.path(), channel.clone(), Side::A).await;
+    let first = job_at(channel, 1, 0);
+    let second = job_at(channel, 2, PRICE);
+    for job in [&first, &second] {
+        commit_all(&mut store, &client_sequence(channel, job).await).await;
+    }
+    let endpoint = PaidEndpoint::new(ready, store, client()).unwrap();
+    let acknowledge = |paid| {
+        endpoint.acknowledged(
+            second.work_id,
+            &AdmitCertificateResponse {
+                outcome: Some(Outcome::SettledShort(WorkSettledShort {
+                    signed_cumulative: 2 * PRICE,
+                    paid,
+                    shortfall: 1,
+                })),
+            },
+        )
+    };
+    assert!(matches!(
+        acknowledge(PRICE - 1),
+        Err(PaymentError::SettledShort { shortfall: 1, .. })
+    ));
+    for paid in [0, 2 * PRICE - 1, u64::MAX] {
+        assert!(matches!(
+            acknowledge(paid),
+            Err(PaymentError::Malformed("settled receipt amounts"))
+        ));
     }
 }
 
@@ -1638,6 +1680,7 @@ async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
     advance(&mut store, height - 1).await;
     let payment = fixture::payment_object();
     let observed = hellas_channel::model::setup::ObservedChannel {
+        settlement: None,
         height,
         certified_at_ms: fixture::now_ms(),
         payload: payload_at(height),
@@ -1870,6 +1913,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
             ChannelRecord::JobTerminated {
                 work_id: job.work_id,
                 outcome: TerminalOutcome::Certified {
+                    settlement: None,
                     signed_result: Box::new((
                         job.result,
                         provider().sign(payload(result_digest(&channel, &job.result))),
@@ -1887,6 +1931,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
             ChannelRecord::JobTerminated {
                 work_id: job.work_id,
                 outcome: TerminalOutcome::Certified {
+                    settlement: None,
                     signed_result: Box::new((
                         job.result,
                         provider().sign(payload(result_digest(&channel, &job.result))),
@@ -1973,6 +2018,7 @@ async fn a_payment_must_be_the_one_this_position_admits() {
             ChannelRecord::JobTerminated {
                 work_id: job.work_id,
                 outcome: TerminalOutcome::Certified {
+                    settlement: None,
                     signed_result: Box::new((
                         job.result,
                         provider().sign(payload(result_digest(&channel, &job.result))),
@@ -2039,6 +2085,7 @@ async fn a_payment_must_be_the_one_this_position_admits() {
             ChannelRecord::JobTerminated {
                 work_id: job.work_id,
                 outcome: TerminalOutcome::Certified {
+                    settlement: None,
                     signed_result: Box::new((
                         job.result,
                         provider().sign(payload(result_digest(&channel, &job.result))),
@@ -2386,6 +2433,7 @@ fn the_record_codec_is_exact_and_ordered() {
     let swapped = ChannelRecord::JobTerminated {
         work_id: job.work_id,
         outcome: TerminalOutcome::Certified {
+            settlement: None,
             signed_result: Box::new((
                 job.result,
                 provider().sign(payload(result_digest(&channel, &job.result))),
@@ -3045,7 +3093,7 @@ async fn closed_store(root: &std::path::Path) -> ChannelStore {
             ChannelRecord::CloseResponded {
                 answer: Box::new(answer(&channel, &record)),
             },
-            ChannelRecord::CloseSettled {
+            ChannelRecord::EdgeConsumed {
                 height: height + 20,
                 payload: payload_at(height + 20),
             },
@@ -3244,7 +3292,7 @@ async fn a_checkpoint_replays_to_what_the_frames_replayed_to() {
     assert!(closed.close_prepared().is_some());
     assert!(closed.pending().is_some());
     assert!(closed.close_responded().is_some());
-    assert!(closed.close_settled().is_some());
+    assert!(closed.edge_consumed().is_some());
     assert!(closed.last_payment(hellas_kernel::Side::A).is_some());
 }
 
@@ -3303,7 +3351,7 @@ async fn a_duty_survives_repeated_rotation() {
         "the certificate a close still has to carry",
     );
     assert!(
-        reopened.state().close_settled().is_some() && reopened.state().close_responded().is_none(),
+        reopened.state().edge_consumed().is_some() && reopened.state().close_responded().is_none(),
         "final settlement retires the pending answer",
     );
 }

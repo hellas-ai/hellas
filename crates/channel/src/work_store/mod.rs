@@ -15,9 +15,9 @@ pub mod setup;
 use hellas_kernel::Cursor;
 
 pub use channel::{
-    Channel, ChannelRecord, ChannelStateError, ChannelStore, CloseSettlement, FinalizedHeight,
+    Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, FinalizedHeight,
     Funding, JobBook, JobPhase, JobState, JobTerminal, PaidCertificate, PaymentFunding,
-    TerminalOutcome,
+    ReceiptSettlement, TerminalOutcome,
 };
 pub use journal::{JournalError, Role};
 pub use setup::{

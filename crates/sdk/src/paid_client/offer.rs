@@ -545,12 +545,10 @@ impl RetainedSetups {
                     continue;
                 }
             }
-            if let Some(payment) = store.state().edge()
-                && store.state().end() == Some(hellas_channel::work_store::SetupEnd::Complete)
-            {
+            if let Some(origin) = store.state().origin() {
                 let snapshot = chain
                     .work_channel_snapshot(WorkChannelQuery {
-                        edge: payment,
+                        edge: origin.edge,
                         funding: Default::default(),
                     })
                     .await?

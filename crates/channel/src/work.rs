@@ -380,6 +380,7 @@ const fn channel_refusal(error: &ChannelStateError) -> WorkRefusal {
         | ChannelStateError::WrongChannel { .. }
         | ChannelStateError::CursorBehind { .. }
         | ChannelStateError::CursorNotContiguous { .. }
+        | ChannelStateError::MissingSettlement
         | ChannelStateError::Malformed => WorkRefusal::Invalid,
     }
 }
@@ -1131,6 +1132,7 @@ impl PaidEndpoint {
                 )
             })?;
         let outcome = TerminalOutcome::Certified {
+            settlement: self.state().receipt_settlement(work_id),
             signed_result: Box::new(signed_result),
             certificate,
             binding: Box::new(binding),
@@ -1144,16 +1146,24 @@ impl PaidEndpoint {
         };
         let state = self.store.commit(record, &Secp256k1Verifier::new()).await?;
         let cumulative = certificate.cumulative;
-        if cumulative <= state.ledger(certificate.payer).credited_cumulative() {
-            Ok(cumulative)
-        } else if state.close_settled().is_some()
-            || state.pending().is_some_and(|record| {
-                !record.can_raise(
-                    hellas_kernel::BlockHeight::new(state.cursor().0),
-                    state.channel().payment_terms().timing.response,
-                )
-            })
+        if let Some(crate::work_store::ReceiptSettlement::SettledShort { paid, shortfall }) =
+            state.receipt_settlement(work_id)
         {
+            Err(PaymentError::SettledShort {
+                cumulative,
+                paid,
+                shortfall,
+            })
+        } else if state.edge_consumed().is_some() && state.settlement().is_none() {
+            Err(PaymentError::AwaitingConfirmation { cumulative })
+        } else if cumulative <= state.ledger(certificate.payer).credited_cumulative() {
+            Ok(cumulative)
+        } else if state.pending().is_some_and(|record| {
+            !record.can_raise(
+                hellas_kernel::BlockHeight::new(state.cursor().0),
+                state.channel().payment_terms().timing.response,
+            )
+        }) {
             Err(PaymentError::CooperativeOnly { cumulative })
         } else {
             Err(PaymentError::AwaitingConfirmation { cumulative })
@@ -1378,6 +1388,21 @@ impl PaidEndpoint {
         self.note_advance(observed);
         observe(&mut self.store, observed, &Secp256k1Verifier::new()).await?;
         Ok(self.store.state())
+    }
+
+    /// Records the first certified read that proves the edge consumed, and
+    /// returns the blocks its Close lies between.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkStoreError`] when the read shows the edge or is behind the cursor.
+    pub async fn observe_absence(
+        &mut self,
+        read: &ObservedChannel<'_>,
+    ) -> Result<crate::work_store::EdgeConsumed, WorkStoreError> {
+        let edge = self.state().channel().edge();
+        crate::work_close::observe_absence(&mut self.store, edge, read, &Secp256k1Verifier::new())
+            .await
     }
 }
 
@@ -1794,6 +1819,14 @@ pub enum PaymentError {
     /// The contest no longer admits a raise to this signed amount.
     #[error("signed payment {cumulative} requires cooperative settlement")]
     CooperativeOnly { cumulative: u64 },
+    #[error(
+        "finalized close paid {paid} with a shortfall of {shortfall} on signed cumulative {cumulative}"
+    )]
+    SettledShort {
+        cumulative: u64,
+        paid: u64,
+        shortfall: u64,
+    },
     /// The shared client endpoint is unavailable.
     #[error(transparent)]
     Endpoint(#[from] EndpointError),
@@ -2178,6 +2211,25 @@ impl ChannelObserver {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| EndpointError::CatchingUp)?;
         Ok(ChannelDriver { service: self })
+    }
+
+    /// Disables admission and payment replay while the watcher locates the
+    /// finalized Close, and returns the blocks it lies between.
+    pub async fn observe_absence(
+        &self,
+        edge: hellas_kernel::EdgeId,
+        read: &ObservedChannel<'_>,
+    ) -> Result<crate::work_store::EdgeConsumed, CatchUpError> {
+        let mut driver = self.drive().map_err(|_| CatchUpError::Busy)?;
+        let mut store = driver.store().await?;
+        let consumed =
+            crate::work_close::observe_absence(&mut store, edge, read, &Secp256k1Verifier::new())
+                .await?;
+        drop(store);
+        self.observe_unavailable(read.height)
+            .await
+            .map_err(|_| CatchUpError::Busy)?;
+        Ok(consumed)
     }
 
     /// Applies one certified read and services whatever close duty it
@@ -2642,6 +2694,15 @@ impl WorkService {
                 Err(PaymentError::CooperativeOnly { cumulative }) => {
                     AdmitOutcome::CooperativeOnly(cumulative)
                 }
+                Err(PaymentError::SettledShort {
+                    cumulative,
+                    paid,
+                    shortfall,
+                }) => AdmitOutcome::SettledShort(hellas_rpc::pb::work::WorkSettledShort {
+                    signed_cumulative: cumulative,
+                    paid,
+                    shortfall,
+                }),
                 Ok(credited_cumulative) => AdmitOutcome::Paid(WorkPaid {
                     credited_cumulative,
                 }),
@@ -3452,6 +3513,7 @@ impl PaidEndpoint {
                 ChannelRecord::JobTerminated {
                     work_id,
                     outcome: TerminalOutcome::Certified {
+                        settlement: None,
                         signed_result: Box::new((result, result_signature)),
                         certificate,
                         binding: Box::new(binding),
@@ -3495,18 +3557,19 @@ impl PaidEndpoint {
         work_id: Digest,
         response: &AdmitCertificateResponse,
     ) -> Result<u64, PaymentError> {
-        let signed = self
+        let certificate = self
             .state()
             .payment(work_id)
             .ok_or(PaymentError::NoSuchJob)?
-            .certificate
-            .cumulative;
+            .certificate;
+        let signed = certificate.cumulative;
         let outcome = response
             .outcome
             .as_ref()
             .ok_or(PaymentError::Malformed("outcome"))?;
         let amount = match outcome {
             AdmitOutcome::Paid(paid) => paid.credited_cumulative,
+            AdmitOutcome::SettledShort(settled) => settled.signed_cumulative,
             AdmitOutcome::AwaitingConfirmation(amount) | AdmitOutcome::CooperativeOnly(amount) => {
                 *amount
             }
@@ -3530,6 +3593,32 @@ impl PaidEndpoint {
             }
             AdmitOutcome::CooperativeOnly(_) => {
                 Err(PaymentError::CooperativeOnly { cumulative: signed })
+            }
+            AdmitOutcome::SettledShort(settled) => {
+                let previous = self
+                    .state()
+                    .terminals()
+                    .filter_map(|terminal| match &terminal.outcome {
+                        TerminalOutcome::Certified {
+                            certificate: earlier,
+                            ..
+                        } if earlier.payer == certificate.payer && earlier.cumulative < signed => {
+                            Some(earlier.cumulative)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if settled.shortfall == 0
+                    || settled.paid.checked_add(settled.shortfall) != Some(signed - previous)
+                {
+                    return Err(PaymentError::Malformed("settled receipt amounts"));
+                }
+                Err(PaymentError::SettledShort {
+                    cumulative: signed,
+                    paid: settled.paid,
+                    shortfall: settled.shortfall,
+                })
             }
             _ => Ok(signed),
         }

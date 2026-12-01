@@ -152,14 +152,14 @@ mod id_pins {
         use super::services::work::{
             AcceptWork, AdmitCertificate, AgreeClose, GetStanding, Open, StreamResult, Work,
         };
-        // AdmitCertificate distinguishes confirmed, pending, and cooperative-only receipts.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xf7031028);
+        // AdmitCertificate distinguishes confirmed, pending, cooperative-only and settled-short receipts.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x9ac5fa74);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
         assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
         assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x2148fd40);
         assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x6f6bc033);
         assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0xe127ef67);
-        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0xbb44f8ff);
+        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0x2f6a6257);
     }
 
     /// The handshake carrier is its own service, so its ids are its own.

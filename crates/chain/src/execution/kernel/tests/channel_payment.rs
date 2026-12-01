@@ -1,9 +1,13 @@
 //! Feed real watcher moves into the kernel and inspect the resulting worker coin.
 use crate::execution::working_set::BlockWorkingSet;
 use hellas_channel::{
+    model::setup::{ObservedChannel, SettlementEvidence},
     test_support::{channel as f, transport::transport_pair},
     work::{PaymentError, admit_payment},
-    work_close::{BlockSourceError, TxSink},
+    work_close::{
+        BlockSourceError, CloseChannel as _, TxSink, agreed_close, contested_close, prepare_agreed,
+    },
+    work_store::ReceiptSettlement,
 };
 use hellas_kernel::{
     BlockHash, BlockHeight, ChannelAction, ChannelRecord, Context, Payout, Secp256k1Verifier, Side,
@@ -61,12 +65,23 @@ async fn pay(job: &mut f::Checked) -> Result<u64, PaymentError> {
 
 #[tokio::test]
 async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
-    for (opener, before_start, missed_window) in [
-        (Side::B, true, false),
-        (Side::B, false, false),
-        (Side::A, false, false),
-        (Side::B, false, true),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ClosePath {
+        ObservedRaise,
+        MissedRaise,
+        Omitted,
+        Agreed,
+    }
+    use ClosePath::*;
+    for (opener, before_start, path) in [
+        (Side::B, true, ObservedRaise),
+        (Side::B, false, ObservedRaise),
+        (Side::A, false, ObservedRaise),
+        (Side::B, false, Omitted),
+        (Side::B, false, Agreed),
+        (Side::B, false, MissedRaise),
     ] {
+        let missed_window = matches!(path, Omitted | Agreed);
         let verifying = opener == Side::B && !before_start && !missed_window;
         let mut job = if verifying {
             f::delivered_job().await
@@ -202,11 +217,13 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             store = apply(store, height, &response);
             contest = record(&store);
             assert_eq!(contest.lanes[0], f::PRICE);
-            job.service
-                .advance_close(&f::observed_at(height, &edge, Some(&contest)), &sink)
-                .await
-                .unwrap();
-            assert_eq!(pay(&mut job).await.unwrap(), f::PRICE);
+            if path != MissedRaise {
+                job.service
+                    .advance_close(&f::observed_at(height, &edge, Some(&contest)), &sink)
+                    .await
+                    .unwrap();
+                assert_eq!(pay(&mut job).await.unwrap(), f::PRICE);
+            }
         } else {
             assert_eq!(
                 job.service
@@ -224,20 +241,46 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             );
         }
         let end = start_height + f::TEST_TIMING.response.max(f::TEST_TIMING.evidence);
-        job.service
-            .advance_close(&f::observed_at(end, &edge, Some(&contest)), &sink)
-            .await
-            .unwrap();
-        let close = sink.take();
+        let (close_height, close) = match path {
+            Agreed => {
+                let read = f::observed_at(height, &edge, Some(&contest));
+                job.client.observe(&read).await.unwrap();
+                let worker = {
+                    let mut driver = job.service.drive().unwrap();
+                    let mut journal = driver.store().await.unwrap();
+                    prepare_agreed(&mut journal, &f::provider(), None)
+                        .await
+                        .unwrap()
+                };
+                let payer = job.client.agree_close(Some(&worker)).await.unwrap();
+                (
+                    height,
+                    agreed_close(job.ready.channel(), &read, [payer, worker]).unwrap(),
+                )
+            }
+            MissedRaise => (
+                end,
+                contested_close(job.ready.channel(), &edge, &contest, end).unwrap(),
+            ),
+            ObservedRaise | Omitted => {
+                job.service
+                    .advance_close(&f::observed_at(end, &edge, Some(&contest)), &sink)
+                    .await
+                    .unwrap();
+                (end, sink.take())
+            }
+        };
+        // The Close lands in the block after the last read that showed the edge.
+        let close_height = close_height + 1;
         let Tx::Close { outputs, .. } = &close else {
             panic!("expected a mature close")
         };
         for (index, payout) in outputs.iter().enumerate() {
             store.insert_coin_slot(payout.id(id, index), None);
         }
-        store = apply(store, end, &close);
+        store = apply(store, close_height, &close);
         // The responder also receives the ten-unit understatement penalty.
-        let worker_value = if missed_window {
+        let worker_value = if path == Omitted {
             64
         } else if opener == Side::A {
             84
@@ -246,5 +289,77 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         };
         let coin = Payout::new(f::provider().party_key(), worker_value).id(id, 1);
         assert_eq!(store.coin(coin).unwrap().value(), worker_value);
+        assert!(store.edge(id).is_none());
+        let Tx::Close { proof, .. } = &close else {
+            unreachable!()
+        };
+        let lanes = match proof {
+            hellas_kernel::Proof::Agreed { lanes, .. } => *lanes,
+            hellas_kernel::Proof::Contested { .. } => contest.lanes,
+            _ => unreachable!(),
+        };
+        let evidence = SettlementEvidence {
+            edge: id,
+            height: close_height,
+            payload: f::payload_at(close_height),
+            lanes,
+            payouts: outputs.iter().copied().collect(),
+        };
+        let read = ObservedChannel {
+            payment: None,
+            record: None,
+            settlement: Some(&evidence),
+            ..f::observed_at(close_height + 1, &edge, None)
+        };
+        let absent = ObservedChannel {
+            settlement: None,
+            ..read
+        };
+        job.service.observe_absence(id, &absent).await.unwrap();
+        assert!(matches!(
+            pay(&mut job).await,
+            Err(PaymentError::AwaitingConfirmation {
+                cumulative: f::PRICE
+            })
+        ));
+        job.service.advance_close(&read, &sink).await.unwrap();
+        let expected = if path == Omitted {
+            assert!(matches!(
+                pay(&mut job).await,
+                Err(PaymentError::SettledShort {
+                    cumulative: f::PRICE,
+                    paid: 0,
+                    shortfall: f::PRICE
+                })
+            ));
+            ReceiptSettlement::SettledShort {
+                paid: 0,
+                shortfall: f::PRICE,
+            }
+        } else {
+            assert_eq!(pay(&mut job).await.unwrap(), f::PRICE);
+            ReceiptSettlement::Paid { amount: f::PRICE }
+        };
+        {
+            let mut driver = job.service.drive().unwrap();
+            let mut journal = driver.store().await.unwrap();
+            journal.rotate().await.unwrap();
+            let content = journal.content_store();
+            journal.close().await.unwrap();
+            content.close().await;
+        }
+        let journal = f::store_at(
+            job.provider_root.path(),
+            &job.ready,
+            Side::B,
+            close_height + 1,
+        )
+        .await;
+        assert_eq!(journal.state().receipt_settlement(job.id), Some(expected));
+        assert_eq!(journal.state().settlement(), Some(&evidence));
+        assert_eq!(
+            journal.state().banked_cumulative(Side::A),
+            lanes[Side::A.index()]
+        );
     }
 }

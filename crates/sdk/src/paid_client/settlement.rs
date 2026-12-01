@@ -8,20 +8,24 @@ use hellas_kernel::{Key, NetworkId};
 use hellas_private::StoreLocation;
 
 /// The certified read of one client channel a close step decides from.
-pub(super) async fn channel_read(
-    chain: &impl hellas_chain::FinalizedWorkView,
+// Proof reads are also reached from deeply nested gateway request futures.
+pub(super) fn channel_read<'a>(
+    chain: &'a impl hellas_chain::FinalizedWorkView,
     channel: &hellas_channel::model::work::PaidChannel,
-) -> Result<hellas_chain::WorkChannelSnapshot> {
-    Ok(chain
-        .work_channel_snapshot(WorkChannelQuery {
-            edge: channel.edge(),
-            funding: Default::default(),
-        })
-        .await?
-        .ok_or(PaidClientError::MissingState(
-            "no certified channel state is available",
-        ))?
-        .into_inner())
+) -> futures::future::BoxFuture<'a, Result<hellas_chain::WorkChannelSnapshot>> {
+    let query = WorkChannelQuery {
+        edge: channel.edge(),
+        funding: Default::default(),
+    };
+    Box::pin(async move {
+        Ok(chain
+            .work_channel_snapshot(query)
+            .await?
+            .ok_or(PaidClientError::MissingState(
+                "no certified channel state is available",
+            ))?
+            .into_inner())
+    })
 }
 
 /// Drives one client close to finality.
@@ -37,19 +41,20 @@ pub(super) async fn channel_read(
 /// its inclusion window is counted in blocks from the read it was signed at.
 /// A failed read triggers redial. A source that stops advancing must be
 /// replaced by one with a later certified height. The health poll also
-/// wakes when the subscribed source stops emitting blocks. Returns the source that observed the
-/// close.
+/// wakes when the subscribed source stops emitting blocks. A consumed edge's
+/// Close is recovered one batch of missed blocks per wake-up.
 pub(super) async fn settle_close<C>(
     client: &mut C,
     config: &WorkConfig,
     timeout: std::time::Duration,
-) -> Result<WorkBlocks<RemoteLightClient>>
+) -> Result<()>
 where
     C: ClientChannel + Send,
 {
     let mut source_config = config.clone();
     let mut source = None;
     let mut health = SourceHealth::default();
+    let mut history: Option<hellas_chain::work_view::CloseHistory> = None;
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
             let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
@@ -71,10 +76,15 @@ where
             }
             continue;
         };
-        match close_step(client, chain, &mut health).await {
-            Ok(true) => return Ok(source.expect("the source that settled").0),
+        match close_step(client, chain, &mut health, &mut history).await {
+            Ok(true) => return Ok(()),
             Ok(false) => {
-                super::next_wake(Some(blocks), OBSERVATION_POLL, std::future::pending()).await;
+                let poll = if history.is_some() {
+                    OBSERVATION_SETUP_POLL
+                } else {
+                    OBSERVATION_POLL
+                };
+                super::next_wake(Some(blocks), poll, std::future::pending()).await;
             }
             Err(
                 PaidClientError::Query(_)
@@ -95,34 +105,47 @@ async fn close_step<C>(
     client: &mut C,
     chain: &WorkBlocks<RemoteLightClient>,
     health: &mut SourceHealth,
+    history: &mut Option<hellas_chain::work_view::CloseHistory>,
 ) -> Result<bool>
 where
     C: ClientChannel + Send,
 {
     use hellas_channel::work_close::TxSink as _;
     let channel = client.client().await?.state().channel().clone();
-    let snapshot = channel_read(chain, &channel).await?;
-    let mut endpoint = client.client().await?;
-    endpoint
-        .advance_close(&snapshot.observed_channel(), chain)
-        .await?;
-    if endpoint.state().close_settled().is_some() {
-        return Ok(true);
-    }
-    if snapshot.record().is_none()
-        && snapshot.block().height < channel.payment_terms().horizon.get()
-        && !endpoint.state().signatures_frozen()
-    {
-        match endpoint.prepare_close().await {
-            Ok(start) => {
-                drop(endpoint);
-                chain
-                    .submit(hellas_kernel::Tx::move_action(start))
-                    .await
-                    .map_err(hellas_channel::work_close::CatchUpError::from)?;
+    let mut snapshot = channel_read(chain, &channel).await?;
+    let complete = if snapshot.edge().is_none() {
+        let consumed = client
+            .client()
+            .await?
+            .observe_absence(&snapshot.observed_channel())
+            .await?;
+        snapshot.recover_close(&consumed, history, chain).await?
+    } else {
+        true
+    };
+    if complete {
+        let mut endpoint = client.client().await?;
+        endpoint
+            .advance_close(&snapshot.observed_channel(), chain)
+            .await?;
+        if endpoint.state().settlement().is_some() {
+            return Ok(true);
+        }
+        if snapshot.record().is_none()
+            && snapshot.block().height < channel.payment_terms().horizon.get()
+            && !endpoint.state().signatures_frozen()
+        {
+            match endpoint.prepare_close().await {
+                Ok(start) => {
+                    drop(endpoint);
+                    chain
+                        .submit(hellas_kernel::Tx::move_action(start))
+                        .await
+                        .map_err(hellas_channel::work_close::CatchUpError::from)?;
+                }
+                Err(hellas_channel::work_close::CloseError::Draining) => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(hellas_channel::work_close::CloseError::Draining) => {}
-            Err(error) => return Err(error.into()),
         }
     }
     if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
@@ -236,14 +259,13 @@ pub fn channel_is_settled(
         let closed = recovery.journal.close().await;
         result?;
         closed?;
-        Ok(recovery.journal.state().close_settled().is_some())
+        Ok(recovery.journal.state().settlement().is_some())
     })
 }
 
 /// Recover a specific channel's settlement from its signed journals, one
-/// certified read of the channel, and its two payout coins. Returns `None`
-/// for a channel that has not closed. A payout coin already spent is an
-/// error, never a zero-spend result.
+/// certified read of the channel, and the included close. Its outputs remain
+/// verifiable after the payout coins are spent.
 /// Stop/drop any session owning this channel before calling this function.
 pub fn finalized_channel_settlement(
     args: &PaidWorkOptions,
@@ -265,7 +287,7 @@ async fn finalized_channel_settlement_inner(
     let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
     let result = async {
         observe_settlement(&mut recovery).await?;
-        settlement_receipt(&recovery).await
+        settlement_receipt(&recovery)
     }
     .await;
     let closed = recovery.journal.close().await;
@@ -300,23 +322,15 @@ async fn settle_channel_inner(
     let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
         let timeout = super::read_timeout(args.timeout);
-        let chain = settle_close(&mut endpoint, &args.config, timeout).await?;
+        settle_close(&mut endpoint, &args.config, timeout).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let channel = endpoint.state().channel();
         let settled = endpoint
             .state()
-            .close_settled()
-            .expect("loop observed the close");
-        receipt(
-            &chain,
-            channel,
-            recovery.setup_id,
-            recovery.funding_value,
-            recovery.origin_height,
-            settled,
-        )
-        .await
+            .settlement()
+            .ok_or(PaidClientError::MissingState("included channel close"))?;
+        receipt(channel, recovery.setup_id, recovery.funding_value, settled)
     }
     .await;
     let closed = endpoint.close().await;
@@ -362,7 +376,6 @@ struct SettlementRecovery {
     chain: WorkBlocks<RemoteLightClient>,
     setup_id: SetupId,
     funding_value: u64,
-    origin_height: u64,
 }
 
 fn checked_descriptor(
@@ -475,110 +488,79 @@ async fn open_settlement(
         chain,
         setup_id,
         funding_value,
-        origin_height: origin.height,
     })
 }
 
 /// Observing may record closure, but never signs, submits, or pays for work.
+/// A consumed edge's Close is recovered from the blocks this journal missed.
 async fn observe_settlement(recovery: &mut SettlementRecovery) -> Result<()> {
-    if recovery.journal.state().close_settled().is_none() {
-        let channel = recovery.journal.state().channel().clone();
-        let snapshot = channel_read(&recovery.chain, &channel).await?;
-        hellas_channel::work_close::observe(
+    if recovery.journal.state().settlement().is_some() {
+        return Ok(());
+    }
+    let verifier = Secp256k1Verifier::new();
+    let mut snapshot = channel_read(&recovery.chain, recovery.journal.state().channel()).await?;
+    if snapshot.edge().is_none() {
+        let consumed = hellas_channel::work_close::observe_absence(
             &mut recovery.journal,
+            snapshot.query().edge,
             &snapshot.observed_channel(),
-            &Secp256k1Verifier::new(),
+            &verifier,
         )
         .await?;
+        let mut history = None;
+        while !snapshot
+            .recover_close(&consumed, &mut history, &recovery.chain)
+            .await?
+        {}
     }
+    hellas_channel::work_close::observe(
+        &mut recovery.journal,
+        &snapshot.observed_channel(),
+        &verifier,
+    )
+    .await?;
     Ok(())
 }
 
-async fn settlement_receipt(
-    recovery: &SettlementRecovery,
-) -> Result<Option<FinalizedChannelSettlement>> {
-    let Some(settled) = recovery.journal.state().close_settled() else {
-        return Ok(None);
-    };
-    receipt(
-        &recovery.chain,
-        recovery.journal.state().channel(),
-        recovery.setup_id,
-        recovery.funding_value,
-        recovery.origin_height,
-        settled,
-    )
-    .await
-    .map(Some)
+fn settlement_receipt(recovery: &SettlementRecovery) -> Result<Option<FinalizedChannelSettlement>> {
+    let state = recovery.journal.state();
+    state
+        .settlement()
+        .map(|close| {
+            receipt(
+                state.channel(),
+                recovery.setup_id,
+                recovery.funding_value,
+                close,
+            )
+        })
+        .transpose()
 }
 
-async fn receipt(
-    chain: &WorkBlocks<RemoteLightClient>,
+fn receipt(
     channel: &hellas_channel::model::work::PaidChannel,
     setup_id: SetupId,
     funding_value: u64,
-    origin_height: u64,
-    settled: hellas_channel::work_store::CloseSettlement,
+    settled: &hellas_channel::model::setup::SettlementEvidence,
 ) -> Result<FinalizedChannelSettlement> {
-    let (height, payload, client_returned, provider_payout) =
-        close_payouts(chain, channel, origin_height, settled).await?;
+    let paid_to = |owner| {
+        settled
+            .payouts
+            .iter()
+            .filter(|p| p.owner() == owner)
+            .try_fold(0u64, |sum, p| sum.checked_add(p.value()))
+            .ok_or(PaidClientError::InputMismatch("total close payout"))
+    };
+    let parties = channel.payment_terms().parties;
     Ok(FinalizedChannelSettlement {
         network: channel.network(),
         channel: channel.id(),
         setup_id,
         edge: channel.edge(),
-        height,
-        payload,
+        height: settled.height,
+        payload: settled.payload,
         funding_value,
-        client_returned,
-        provider_payout,
+        client_returned: paid_to(parties.get(hellas_kernel::Side::A).owner())?,
+        provider_payout: paid_to(parties.get(hellas_kernel::Side::B).owner())?,
     })
-}
-
-/// Read payouts from the actual included close, including zero returns and outputs already spent.
-/// The journal can first observe absence several blocks after the close. Follow certified parents
-/// back to the block that consumed the edge.
-async fn close_payouts(
-    chain: &WorkBlocks<RemoteLightClient>,
-    channel: &hellas_channel::model::work::PaidChannel,
-    origin_height: u64,
-    settled: hellas_channel::work_store::CloseSettlement,
-) -> Result<(u64, [u8; 32], u64, u64)> {
-    use hellas_chain::{FinalizedBlockQuery, FinalizedBlockView, domain::Transaction};
-    let parties = channel.payment_terms().parties;
-    let mut expected = hellas_chain::domain::Digest::from(settled.payload);
-    for height in (origin_height..=settled.height).rev() {
-        let block = chain
-            .client()
-            .get_finalized_block(FinalizedBlockQuery::Payload(expected))
-            .await?
-            .ok_or(PaidClientError::MissingState("certified close history"))?;
-        let view = FinalizedBlockView::decode(&block)
-            .map_err(|_| PaidClientError::InputMismatch("certified close history"))?;
-        if view.height() != height || view.payload() != expected {
-            return Err(PaidClientError::InputMismatch("close history parent"));
-        }
-        for transaction in view.txs() {
-            if let Transaction::Kernel(hellas_kernel::Tx::Close { input, outputs, .. }) =
-                transaction
-                && *input == channel.edge()
-            {
-                let paid_to = |owner| {
-                    outputs
-                        .iter()
-                        .filter(|p| p.owner() == owner)
-                        .try_fold(0u64, |sum, p| sum.checked_add(p.value()))
-                        .ok_or(PaidClientError::InputMismatch("total close payout"))
-                };
-                return Ok((
-                    height,
-                    view.payload().into(),
-                    paid_to(parties.get(hellas_kernel::Side::A).owner())?,
-                    paid_to(parties.get(hellas_kernel::Side::B).owner())?,
-                ));
-            }
-        }
-        expected = view.parent();
-    }
-    Err(PaidClientError::MissingState("included channel close"))
 }

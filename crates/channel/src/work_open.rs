@@ -42,6 +42,7 @@ impl FinalizedSetup {
             payload: self.payload,
             payment: self.payment.as_ref(),
             record: self.record.as_ref(),
+            settlement: None,
         }
     }
 }
@@ -346,7 +347,15 @@ fn mount<'a, V: SigVerifier>(
             verifier,
         )
         .await?;
-        observe(&mut channel, &read.observed_channel(), verifier).await?;
+        let observed = read.observed_channel();
+        // A channel consumed while this endpoint was away mounts frozen; its
+        // watcher then recovers the Close from the blocks it missed.
+        if observed.payment.is_some() {
+            observe(&mut channel, &observed, verifier).await?;
+        } else {
+            crate::work_close::observe_absence(&mut channel, origin.edge, &observed, verifier)
+                .await?;
+        }
         Ok(channel)
     })
 }

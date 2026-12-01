@@ -165,8 +165,12 @@ impl ChannelRecord {
                 out.push(tag::CLOSE_RESPONDED);
                 out.extend_from_slice(&encode_kernel(answer.as_ref()));
             }
-            Self::CloseSettled { height, payload } => {
-                out.push(tag::CLOSE_SETTLED);
+            Self::SettlementVerified(evidence) => {
+                out.push(tag::SETTLEMENT_VERIFIED);
+                put_settlement(&mut out, evidence);
+            }
+            Self::EdgeConsumed { height, payload } => {
+                out.push(tag::EDGE_CONSUMED);
                 put_u64(&mut out, *height);
                 out.extend_from_slice(payload);
             }
@@ -259,7 +263,10 @@ impl ChannelRecord {
             tag::CLOSE_RESPONDED => Self::CloseResponded {
                 answer: Box::new(decode_kernel(cursor.rest())?),
             },
-            tag::CLOSE_SETTLED => Self::CloseSettled {
+            tag::SETTLEMENT_VERIFIED => {
+                Self::SettlementVerified(Box::new(take_settlement(&mut cursor)?))
+            }
+            tag::EDGE_CONSUMED => Self::EdgeConsumed {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
             },
@@ -282,13 +289,25 @@ impl ChannelRecord {
 pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
     match outcome {
         TerminalOutcome::Certified {
+            settlement,
             signed_result,
             certificate,
             binding,
             binding_signature,
             certificate_signature,
         } => {
-            out.push(outcome_code::CERTIFIED);
+            match settlement {
+                None => out.push(outcome_code::CERTIFIED),
+                Some(ReceiptSettlement::Paid { amount }) => {
+                    out.push(outcome_code::SETTLED_PAID);
+                    put_u64(out, *amount);
+                }
+                Some(ReceiptSettlement::SettledShort { paid, shortfall }) => {
+                    out.push(outcome_code::SETTLED_SHORT);
+                    put_u64(out, *paid);
+                    put_u64(out, *shortfall);
+                }
+            }
             out.extend_from_slice(&signed_result.0.encode());
             out.extend_from_slice(signed_result.1.as_bytes());
             out.extend_from_slice(&encode_kernel(certificate));
@@ -337,7 +356,19 @@ pub(super) fn put_outcome(out: &mut Vec<u8>, outcome: &TerminalOutcome) {
 /// Reads back exactly what [`put_outcome`] wrote.
 pub(super) fn take_outcome(cursor: &mut Cursor<'_>) -> Result<TerminalOutcome, ChannelStateError> {
     Ok(match cursor.byte().ok_or(ChannelStateError::Malformed)? {
-        outcome_code::CERTIFIED => TerminalOutcome::Certified {
+        code @ (outcome_code::CERTIFIED
+        | outcome_code::SETTLED_PAID
+        | outcome_code::SETTLED_SHORT) => TerminalOutcome::Certified {
+            settlement: match code {
+                outcome_code::SETTLED_PAID => Some(ReceiptSettlement::Paid {
+                    amount: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                }),
+                outcome_code::SETTLED_SHORT => Some(ReceiptSettlement::SettledShort {
+                    paid: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                    shortfall: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                }),
+                _ => None,
+            },
             signed_result: Box::new((private_record(cursor)?, signature(cursor)?)),
             certificate: certificate(cursor)?,
             binding: Box::new(private_record(cursor)?),
@@ -384,6 +415,43 @@ pub(super) fn signature(cursor: &mut Cursor<'_>) -> Result<Sig, ChannelStateErro
     Ok(Sig::from_bytes(bytes))
 }
 
+fn put_settlement(out: &mut Vec<u8>, evidence: &SettlementEvidence) {
+    out.extend_from_slice(&encode_kernel(&evidence.edge));
+    put_u64(out, evidence.height);
+    out.extend_from_slice(&evidence.payload);
+    for amount in evidence.lanes {
+        put_u64(out, amount);
+    }
+    put_u64(out, evidence.payouts.len() as u64);
+    for payout in &evidence.payouts {
+        out.extend_from_slice(&encode_kernel(payout));
+    }
+}
+
+fn take_settlement(cursor: &mut Cursor<'_>) -> Result<SettlementEvidence, ChannelStateError> {
+    let edge = cursor.field().ok_or(ChannelStateError::Malformed)?;
+    let height = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+    let payload = cursor.array().ok_or(ChannelStateError::Malformed)?;
+    let lanes = [
+        cursor.u64().ok_or(ChannelStateError::Malformed)?,
+        cursor.u64().ok_or(ChannelStateError::Malformed)?,
+    ];
+    let count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+    if count > hellas_kernel::MAX_EDGE_OUTPUTS as u64 {
+        return Err(ChannelStateError::Malformed);
+    }
+    let payouts = (0..count)
+        .map(|_| cursor.field().ok_or(ChannelStateError::Malformed))
+        .collect::<Result<_, _>>()?;
+    Ok(SettlementEvidence {
+        edge,
+        height,
+        payload,
+        lanes,
+        payouts,
+    })
+}
+
 pub(super) fn digest(cursor: &mut Cursor<'_>) -> Result<Digest, ChannelStateError> {
     Ok(Digest::from_bytes(
         cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
@@ -423,7 +491,8 @@ impl Channel<PaymentFunding> {
                     close_intent,
                     agreed_consent,
                     close_responded,
-                    close_settled,
+                    edge_consumed,
+                    settlement,
                     retained_roots,
                     contest_jobs,
                     result_witnesses,
@@ -508,9 +577,12 @@ impl Channel<PaymentFunding> {
         put_option(&mut out, close_responded.as_deref(), |out, answer| {
             put_bytes(out, &encode_kernel(answer))
         });
-        put_option(&mut out, close_settled.as_ref(), |out, settlement| {
-            put_u64(out, settlement.height);
-            out.extend_from_slice(&settlement.payload);
+        put_option(&mut out, edge_consumed.as_ref(), |out, consumed| {
+            put_u64(out, consumed.height);
+            out.extend_from_slice(&consumed.payload);
+            put_u64(out, consumed.live_height);
+            put_u64(out, consumed.live_lanes[0]);
+            put_u64(out, consumed.live_lanes[1]);
         });
         put_option(&mut out, pending_proposal.as_ref(), |out, id| {
             out.extend_from_slice(id.as_bytes())
@@ -534,6 +606,9 @@ impl Channel<PaymentFunding> {
             put_option(&mut out, evidence.as_deref(), |out, evidence| {
                 out.extend_from_slice(&encode_kernel(evidence));
             });
+        }
+        if let Some(evidence) = settlement {
+            put_settlement(&mut out, evidence);
         }
         out
     }
@@ -653,12 +728,22 @@ impl Channel<PaymentFunding> {
                 ChannelStateError::Malformed,
             )?)?))
         })?;
-        let close_settled = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
-            Ok(CloseSettlement {
+        let edge_consumed = take_option(&mut cursor, ChannelStateError::Malformed, |cursor| {
+            Ok(EdgeConsumed {
                 height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
                 payload: cursor.array::<32>().ok_or(ChannelStateError::Malformed)?,
+                live_height: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                live_lanes: [
+                    cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                    cursor.u64().ok_or(ChannelStateError::Malformed)?,
+                ],
             })
         })?;
+        if edge_consumed.is_some_and(|consumed| {
+            consumed.live_height < origin_height || consumed.live_height >= consumed.height
+        }) {
+            return Err(ChannelStateError::Malformed);
+        }
         let pending_proposal = take_option(&mut cursor, ChannelStateError::Malformed, digest)?;
         let pending = take_option(&mut cursor, ChannelStateError::Malformed, take_pending)?;
         let count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
@@ -709,6 +794,11 @@ impl Channel<PaymentFunding> {
             })
         };
         let violation = [evidence()?, evidence()?];
+        let settlement = if cursor.is_empty() {
+            None
+        } else {
+            Some(Box::new(take_settlement(&mut cursor)?))
+        };
         let mut highest_signed = [0; 2];
         for terminal in terminals.values() {
             if let TerminalOutcome::Certified { certificate, .. } = &terminal.outcome {
@@ -728,7 +818,8 @@ impl Channel<PaymentFunding> {
                 close_intent,
                 agreed_consent,
                 close_responded,
-                close_settled,
+                edge_consumed,
+                settlement,
                 retained_roots,
                 contest_jobs,
                 result_witnesses,

@@ -326,6 +326,16 @@ fn push_kernel<E: Encode>(out: &mut Vec<u8>, value: &E) {
     out.extend_from_slice(&crate::model::work::encode_kernel(value));
 }
 
+/// Lane values and outputs of the finalized Close that consumed this edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementEvidence {
+    pub edge: hellas_kernel::EdgeId,
+    pub height: u64,
+    pub payload: [u8; 32],
+    pub lanes: [u64; 2],
+    pub payouts: Vec<hellas_kernel::Payout>,
+}
+
 /// A proof-backed read from one finalized block.
 #[derive(Clone, Copy, Debug)]
 pub struct ObservedChannel<'a> {
@@ -334,6 +344,7 @@ pub struct ObservedChannel<'a> {
     pub payload: [u8; 32],
     pub payment: Option<&'a Edge>,
     pub record: Option<&'a ChannelRecord>,
+    pub settlement: Option<&'a SettlementEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

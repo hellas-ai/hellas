@@ -1280,7 +1280,7 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
     .unwrap();
     journal
         .append(
-            &ChannelRecord::CloseSettled {
+            &ChannelRecord::EdgeConsumed {
                 height: 1,
                 payload: [0; 32],
             }

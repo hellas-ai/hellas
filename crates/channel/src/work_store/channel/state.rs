@@ -82,7 +82,8 @@ impl Channel<PaymentFunding> {
                 close_intent: None,
                 agreed_consent: None,
                 close_responded: None,
-                close_settled: None,
+                edge_consumed: None,
+                settlement: None,
                 retained_roots: BTreeMap::new(),
                 contest_jobs: BTreeMap::new(),
                 result_witnesses: BTreeMap::new(),
@@ -151,7 +152,8 @@ impl Channel<PaymentFunding> {
         // a channel that would credit a second payment.
         if [Side::A, Side::B].into_iter().any(|payer| {
             self.ledger(payer).credited_cumulative() > self.highest_signed_cumulative(payer)
-                || (self.ledger(payer).credited_cumulative() != 0
+                || (self.settlement().is_none()
+                    && self.ledger(payer).credited_cumulative() != 0
                     && !self
                         .book
                         .terminals
@@ -256,7 +258,7 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::Malformed);
             }
         }
-        if (self.funding.close_settled.is_some() && !self.funding.retained_roots.is_empty())
+        if (self.funding.edge_consumed.is_some() && !self.funding.retained_roots.is_empty())
             || self.funding.retained_roots.values().any(|root| {
                 root.bytes() == 0 || root.bytes() > hellas_store::content::MAX_TREE_BYTES as u64
             })
@@ -277,6 +279,7 @@ impl Channel<PaymentFunding> {
                 losses[payer.index()] = losses[payer.index()].saturating_add(*price);
             }
             if let TerminalOutcome::Certified {
+                settlement: _,
                 signed_result,
                 certificate,
                 binding,
@@ -323,6 +326,31 @@ impl Channel<PaymentFunding> {
                     }
                 }
             }
+        }
+        if let Some(evidence) = self.settlement() {
+            if self.edge_consumed().is_none()
+                || evidence.edge != self.channel().edge()
+                || evidence.height > self.cursor().0
+                || self
+                    .receipt_outcomes(evidence)
+                    .into_iter()
+                    .any(|(id, outcome)| self.receipt_settlement(id) != Some(outcome))
+                || Side::ALL.into_iter().any(|payer| {
+                    self.banked_cumulative(payer)
+                        != self
+                            .highest_signed_cumulative(payer)
+                            .min(evidence.lanes[payer.index()])
+                })
+            {
+                return Err(ChannelStateError::Malformed);
+            }
+        } else if self
+            .book
+            .terminals
+            .keys()
+            .any(|id| self.receipt_settlement(*id).is_some())
+        {
+            return Err(ChannelStateError::Malformed);
         }
         if losses != self.ledger.each_ref().map(CreditLedger::released_unpaid) {
             return Err(ChannelStateError::Malformed);
@@ -532,7 +560,7 @@ impl Channel<PaymentFunding> {
     /// The maximum amount secured by the live close options at this cursor.
     fn secured_limit(&self, payer: Side) -> u64 {
         let now = hellas_kernel::BlockHeight::new(self.cursor().0);
-        if self.close_settled().is_some() {
+        if self.edge_consumed().is_some() {
             return self.ledger(payer).credited_cumulative();
         }
         let mut limit = u64::MAX;
@@ -650,7 +678,7 @@ impl Channel<PaymentFunding> {
     pub fn signatures_frozen(&self) -> bool {
         let now = hellas_kernel::BlockHeight::new(self.cursor().0);
         self.pending().is_some()
-            || self.close_settled().is_some()
+            || self.edge_consumed().is_some()
             || self.includable_close_start(now.get()).is_some()
             || self
                 .agreed_consent()
@@ -679,8 +707,19 @@ impl Channel<PaymentFunding> {
 
     /// Returns the finalized close of this channel's edge.
     #[must_use]
-    pub const fn close_settled(&self) -> Option<CloseSettlement> {
-        self.funding.close_settled
+    pub const fn edge_consumed(&self) -> Option<EdgeConsumed> {
+        self.funding.edge_consumed
+    }
+
+    pub fn settlement(&self) -> Option<&SettlementEvidence> {
+        self.funding.settlement.as_deref()
+    }
+
+    pub fn receipt_settlement(&self, work: Digest) -> Option<ReceiptSettlement> {
+        match &self.book.terminals.get(&work)?.outcome {
+            TerminalOutcome::Certified { settlement, .. } => *settlement,
+            _ => None,
+        }
     }
 
     /// Returns the banked certificate, with the client signature that makes
@@ -704,7 +743,7 @@ impl Channel<PaymentFunding> {
     #[must_use]
     pub fn is_closing(&self) -> bool {
         self.funding.pending.is_some()
-            || self.funding.close_settled.is_some()
+            || self.funding.edge_consumed.is_some()
             || self.close_intent().is_some()
             || (self.funding.close_intent.is_some()
                 && self.funding.close_prepared.is_none()
@@ -926,7 +965,7 @@ impl Channel<PaymentFunding> {
                 if !validity.contains(hellas_kernel::BlockHeight::new(self.cursor().0))
                     || (self.close_intent().is_some()
                         && (self.close_prepared().is_some() || self.agreed_consent().is_some()))
-                    || self.close_settled().is_some()
+                    || self.edge_consumed().is_some()
                 {
                     return Err(ChannelStateError::Closing {
                         step: "recording close intent",
@@ -941,7 +980,7 @@ impl Channel<PaymentFunding> {
                 if self.agreed_consent() == Some(consent.as_ref()) {
                     return Ok(Applied::Redundant);
                 }
-                if self.close_settled().is_some()
+                if self.edge_consumed().is_some()
                     || self.agreed_consent().is_some()
                     || self.close_intent() != Some(consent.validity)
                     || consent.side != self.side
@@ -959,11 +998,9 @@ impl Channel<PaymentFunding> {
             ChannelRecord::CloseResponded { answer } => {
                 self.apply_close_responded(answer, verifier)
             }
-            ChannelRecord::CloseSettled { height, payload } => {
-                self.apply_close_settled(CloseSettlement {
-                    height: *height,
-                    payload: *payload,
-                })
+            ChannelRecord::SettlementVerified(evidence) => self.apply_settlement(evidence),
+            ChannelRecord::EdgeConsumed { height, payload } => {
+                self.apply_edge_consumed(*height, *payload)
             }
         }
     }
@@ -1004,7 +1041,7 @@ impl Channel<PaymentFunding> {
                                 && (!previous.exit[i] || next.exit[i])
                                 && (!previous.slashed[i] || next.slashed[i])
                         }) => {}
-                None if self.funding.close_settled.is_some() => {}
+                None if self.funding.edge_consumed.is_some() => {}
                 _ => return Err(ChannelStateError::Malformed),
             }
         }
@@ -1025,7 +1062,7 @@ impl Channel<PaymentFunding> {
         if advanced && recent {
             self.confirm_payments(payer);
         }
-        if pending.is_none() && self.funding.close_settled.is_some() {
+        if pending.is_none() && self.funding.edge_consumed.is_some() {
             self.funding.close_responded = None;
         }
         Ok(if changed { Applied::Changed } else { applied })
@@ -1088,7 +1125,7 @@ impl Channel<PaymentFunding> {
         let received = self.highest_certificate(opener.other());
         if self.close_intent() != Some(*validity)
             || self.pending().is_some()
-            || self.close_settled().is_some()
+            || self.edge_consumed().is_some()
             || self.close_prepared().is_some()
             || *own != self.highest_signed_cumulative(*opener)
             || owed.as_ref().map(|s| s.cert) != received.map(|(c, _)| c)
@@ -1194,20 +1231,139 @@ impl Channel<PaymentFunding> {
         Ok(Applied::Changed)
     }
 
-    fn apply_close_settled(
+    pub(crate) fn check_settlement(
+        &self,
+        evidence: &SettlementEvidence,
+    ) -> Result<(), ChannelStateError> {
+        if let Some(previous) = self.settlement() {
+            return if previous == evidence {
+                Ok(())
+            } else {
+                Err(ChannelStateError::Conflict {
+                    what: "finalized settlement",
+                })
+            };
+        }
+        if evidence.edge != self.channel().edge()
+            || self.edge_consumed().is_some_and(|read| {
+                evidence.height <= read.live_height
+                    || evidence.height > read.height
+                    || (evidence.height == read.height && evidence.payload != read.payload)
+            })
+            || evidence.payouts.len() > hellas_kernel::MAX_EDGE_OUTPUTS
+            || Side::ALL.into_iter().any(|side| {
+                evidence.lanes[side.index()] > self.channel().payment_terms().side[side.index()].cap
+            })
+        {
+            return Err(ChannelStateError::Malformed);
+        }
+        if self.edge_consumed().is_none() || evidence.height >= self.cursor().0 {
+            self.anchoring(evidence.height, &evidence.payload)?;
+        }
+        Ok(())
+    }
+
+    fn apply_settlement(
         &mut self,
-        settlement: CloseSettlement,
+        evidence: &SettlementEvidence,
     ) -> Result<Applied, ChannelStateError> {
-        if self.funding.close_settled == Some(settlement) {
+        self.check_settlement(evidence)?;
+        if self.settlement().is_some() {
             return Ok(Applied::Redundant);
         }
-        if self.funding.close_settled.is_some() {
-            return Err(ChannelStateError::Conflict {
-                what: "this edge's close",
-            });
+        self.refuse_open_job("reconciling finalized settlement")?;
+        if self.edge_consumed().is_none() {
+            self.apply_edge_consumed(evidence.height, evidence.payload)?;
+        }
+        for (work, outcome) in self.receipt_outcomes(evidence) {
+            if let TerminalOutcome::Certified { settlement, .. } = &mut self
+                .book
+                .terminals
+                .get_mut(&work)
+                .ok_or(ChannelStateError::Malformed)?
+                .outcome
+            {
+                *settlement = Some(outcome);
+            }
+        }
+        for payer in Side::ALL {
+            let covered = self
+                .highest_signed_cumulative(payer)
+                .min(evidence.lanes[payer.index()]);
+            self.ledger[payer.index()] =
+                CreditLedger::restore(covered, self.ledger(payer).released_unpaid());
+        }
+        if evidence.height > self.cursor().0 {
+            self.funding.cursor = (evidence.height, evidence.payload);
+        }
+        self.funding.pending = None;
+        self.funding.close_responded = None;
+        self.funding.settlement = Some(Box::new(evidence.clone()));
+        Ok(Applied::Changed)
+    }
+
+    fn receipt_outcomes(&self, evidence: &SettlementEvidence) -> Vec<(Digest, ReceiptSettlement)> {
+        let mut receipts: Vec<_> = self
+            .book
+            .terminals
+            .values()
+            .filter_map(|job| match &job.outcome {
+                TerminalOutcome::Certified { certificate, .. } => Some((
+                    certificate.payer.index(),
+                    certificate.cumulative,
+                    job.work_id,
+                )),
+                _ => None,
+            })
+            .collect();
+        receipts.sort_unstable();
+        let mut previous = [0; 2];
+        receipts
+            .into_iter()
+            .map(|(lane, cumulative, work)| {
+                let amount = cumulative - previous[lane];
+                let paid = evidence.lanes[lane]
+                    .saturating_sub(previous[lane])
+                    .min(amount);
+                previous[lane] = cumulative;
+                (
+                    work,
+                    if paid == amount {
+                        ReceiptSettlement::Paid { amount }
+                    } else {
+                        ReceiptSettlement::SettledShort {
+                            paid,
+                            shortfall: amount - paid,
+                        }
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Applied before the read that proved absence moves the cursor, so the
+    /// cursor and contest are still the journal's last live read.
+    fn apply_edge_consumed(
+        &mut self,
+        height: u64,
+        payload: [u8; 32],
+    ) -> Result<Applied, ChannelStateError> {
+        if let Some(consumed) = self.funding.edge_consumed {
+            return if (consumed.height, consumed.payload) == (height, payload) {
+                Ok(Applied::Redundant)
+            } else {
+                Err(ChannelStateError::Conflict {
+                    what: "this edge's close",
+                })
+            };
         }
         self.refuse_open_job("closing the edge")?;
-        self.funding.close_settled = Some(settlement);
+        self.funding.edge_consumed = Some(EdgeConsumed {
+            height,
+            payload,
+            live_height: self.funding.cursor.0,
+            live_lanes: self.funding.pending.map_or([0; 2], |contest| contest.lanes),
+        });
         self.funding.contest_jobs.clear();
         self.funding.result_witnesses.clear();
         self.funding.retained_roots.clear();
@@ -1714,7 +1870,7 @@ impl Channel<PaymentFunding> {
     /// while the edge is live, including after reopening a contested journal.
     pub(crate) fn awaiting_contest_receipt(&self, job: &JobState) -> bool {
         self.pending().is_some()
-            && self.close_settled().is_none()
+            && self.edge_consumed().is_none()
             && job.authorization().worker == self.side
             && job.phase() == JobPhase::Delivered
             && job.result().is_some()
@@ -1794,9 +1950,19 @@ impl Channel<PaymentFunding> {
                 field: "binding work_id",
             });
         }
+        if matches!(
+            outcome,
+            TerminalOutcome::Certified {
+                settlement: Some(_),
+                ..
+            }
+        ) {
+            return Err(ChannelStateError::Malformed);
+        }
         let job = self.book.open_job(work_id, "terminating the job")?;
         match outcome {
             TerminalOutcome::Certified {
+                settlement: _,
                 signed_result,
                 certificate,
                 binding,
@@ -1993,6 +2159,7 @@ impl Channel<PaymentFunding> {
             work_id: job.work_id,
             phase: job.phase,
             outcome: TerminalOutcome::Certified {
+                settlement: None,
                 signed_result: Box::new(*signed_result),
                 certificate: *certificate,
                 binding: Box::new(*binding),
@@ -2378,10 +2545,7 @@ mod retained_tests {
             .unwrap();
             assert_eq!(reopened.retained_roots().get(&id), Some(&finished));
             reopened
-                .apply_close_settled(CloseSettlement {
-                    height: fixture::CURSOR,
-                    payload: fixture::payload_at(fixture::CURSOR),
-                })
+                .apply_edge_consumed(fixture::CURSOR, fixture::payload_at(fixture::CURSOR))
                 .unwrap();
             assert!(reopened.retained_roots().is_empty());
         }

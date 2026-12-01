@@ -337,7 +337,7 @@ impl PaidEndpoint {
         }
         self.store.check_authority().map_err(|_| Error::Denied)?;
         let work = work_id(self.state().channel(), authorization);
-        if self.state().terminal_by_id(work).is_some() || self.state().close_settled().is_some() {
+        if self.state().terminal_by_id(work).is_some() || self.state().edge_consumed().is_some() {
             return Err(Error::Denied);
         }
         if matches!(self.observation.check(), Err(EndpointError::NotAdmitting)) {

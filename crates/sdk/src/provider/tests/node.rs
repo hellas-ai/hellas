@@ -929,6 +929,16 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
 #[derive(Clone)]
 struct UnansweredSubmissions(Chain);
 
+/// The fixture retains no block history.
+impl hellas_chain::work_view::ChannelHistory for UnansweredSubmissions {
+    async fn history_block(
+        &self,
+        _height: u64,
+    ) -> Result<Option<hellas_chain::FinalizedBlock>, QueryError> {
+        Ok(None)
+    }
+}
+
 impl FinalizedWorkView for UnansweredSubmissions {
     async fn work_channel_snapshot(
         &self,
@@ -1516,6 +1526,7 @@ async fn write_contested_channel(root: &Path) -> StartId {
         ChannelRecord::JobTerminated {
             work_id: id,
             outcome: TerminalOutcome::Certified {
+                settlement: None,
                 signed_result: Box::new((
                     result,
                     provider().sign(signing_hash(result_digest(&channel, &result))),
@@ -1741,6 +1752,16 @@ fn answering(snapshot: &WorkChannelSnapshot, query: WorkChannelQuery) -> WorkCha
     .unwrap()
 }
 
+/// The fixture retains no block history.
+impl hellas_chain::work_view::ChannelHistory for Chain {
+    async fn history_block(
+        &self,
+        _height: u64,
+    ) -> Result<Option<hellas_chain::FinalizedBlock>, QueryError> {
+        Ok(None)
+    }
+}
+
 impl FinalizedWorkView for Chain {
     async fn work_channel_snapshot(
         &self,
@@ -1852,6 +1873,16 @@ impl NodeChain {
         };
         held.pending = record.to_chunk();
         held.height
+    }
+}
+
+/// The fixture retains no block history.
+impl hellas_chain::work_view::ChannelHistory for NodeChain {
+    async fn history_block(
+        &self,
+        _height: u64,
+    ) -> Result<Option<hellas_chain::FinalizedBlock>, QueryError> {
+        Ok(None)
     }
 }
 

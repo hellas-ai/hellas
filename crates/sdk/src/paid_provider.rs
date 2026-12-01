@@ -7,6 +7,7 @@ use crate::work_router::{UnmountedWork, not_ready};
 use futures::future::BoxFuture;
 use hellas_auth::Digest;
 use hellas_chain::work_blocks::advance_paid_work_clock;
+use hellas_chain::work_view::ChannelHistory;
 use hellas_chain::{FinalizedWorkView, WorkBlocks, WorkChannelQuery, WorkChannelSnapshot};
 use hellas_channel::model::bundle::SetupId;
 use hellas_channel::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChannelDescriptor};
@@ -877,6 +878,7 @@ async fn drive_channel<T: TxSink + Sync>(
 
 /// One setup journal on a clock.
 struct SetupClock {
+    history: Option<hellas_chain::work_view::CloseHistory>,
     /// The setup this journal stakes, so a log line names which one.
     setup_id: SetupId,
     /// The authenticated peer whose configured route names this setup.
@@ -919,13 +921,16 @@ impl SetupClock {
             Driven::Channel(channel) => channel
                 .service
                 .with_state(|state| {
-                    Asked::Channel(WorkChannelQuery {
-                        edge: state.channel().edge(),
-                        funding: Default::default(),
+                    state.settlement().is_none().then(|| {
+                        Asked::Channel(WorkChannelQuery {
+                            edge: state.channel().edge(),
+                            funding: Default::default(),
+                        })
                     })
                 })
                 .await
-                .ok(),
+                .ok()
+                .flatten(),
             Driven::Done => None,
         }
     }
@@ -1234,6 +1239,7 @@ impl WorkRunner {
         setup_mount.mount(peer, setup_id, &service)?;
         Ok((
             SetupClock {
+                history: None,
                 busy: false,
                 setup_id,
                 route_peer: Some(peer),
@@ -1253,7 +1259,7 @@ impl WorkRunner {
     /// so the caller redials another validator.
     pub async fn tick<S>(&mut self, source: &S) -> bool
     where
-        S: FinalizedWorkView + TxSink + Sync,
+        S: FinalizedWorkView + ChannelHistory + TxSink + Sync,
     {
         while let Ok(clock) = self.adopt.try_recv() {
             self.clocks.push(clock);
@@ -1305,6 +1311,31 @@ impl WorkRunner {
             let work_mount = &self.work_mount;
             let setup_mount = &self.setup_mount;
             scheduled.push(async move {
+                let mut snapshot = snapshot.into_inner();
+                if snapshot.edge().is_none()
+                    && let Driven::Channel(channel) = &clock.driven
+                {
+                    let consumed = match channel.service.observe_absence(snapshot.query().edge, &snapshot.observed_channel()).await {
+                        Ok(consumed) => consumed,
+                        Err(error) => {
+                            warn!(%error, "channel absence could not be recorded");
+                            return false;
+                        }
+                    };
+                    let step = snapshot.recover_close(&consumed, &mut clock.history, source);
+                    match tokio::time::timeout(OBSERVATION_POLL, step).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => {
+                            clock.busy = true;
+                            return true;
+                        }
+                        Ok(Err(error)) => {
+                            warn!(%error, "channel close history unavailable");
+                            return false;
+                        }
+                        Err(_) => return false,
+                    }
+                }
                 let answered = clock
                     .tick(&question, &snapshot, &sink, signer, work_mount, setup_mount)
                     .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
@@ -1340,7 +1371,7 @@ impl WorkRunner {
         dial: D,
     ) -> Result<(), MountError>
     where
-        S: FinalizedWorkView + TxSink + Sync,
+        S: FinalizedWorkView + ChannelHistory + TxSink + Sync,
         D: Fn(u64) -> F,
         F: core::future::Future<
                 Output = Option<(S, Option<hellas_chain::client::FinalizedBlocks>)>,

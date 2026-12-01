@@ -34,8 +34,7 @@ impl Confirmed {
                 let stamp = Duration::from_millis(certified_at_ms);
                 // A finalized stamp may lead an honest clock by the validator bound.
                 // Reject larger leads and count the original age across host sleep.
-                (stamp <= now.saturating_add(CERTIFIED_MAX_LEAD))
-                    .then(|| now.saturating_sub(stamp))
+                (stamp <= now.saturating_add(CERTIFIED_MAX_LEAD)).then(|| now.saturating_sub(stamp))
             });
         Self {
             wall,

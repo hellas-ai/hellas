@@ -6,7 +6,7 @@ use crate::{
         WorkBlocks, advance_paid_work_clock,
         test_channel::{PRICE, journal, offer, signer},
     },
-    work_view::{FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
+    work_view::{CloseHistory, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
 };
 use hellas_channel::{
     model::{
@@ -20,6 +20,7 @@ use hellas_channel::{
     },
     work_close::{CloseProgress, TxSink},
     work_open::{SetupProgress, advance_setup, setup_query},
+    work_store::{ReceiptSettlement, TerminalOutcome},
 };
 use hellas_client::work::{
     CollectResultOutcome, CollectedResult, collect_result, payment::pay_for_result,
@@ -374,6 +375,7 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                 }
             ));
             devnet.seal().await;
+            let close_height = maturity + 1;
             let (a, b) = if opener == Side::A {
                 (87, 25)
             } else {
@@ -392,6 +394,72 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     assert_eq!(coins[0].1.delegation, hellas_kernel::CoinDelegation::None);
                 }
             }
+            // The payer last read the edge live before the close. Its journal
+            // bounds the walk to the blocks it missed; with the tip moved on by a
+            // batch, the walk resumes across nodes at the last authenticated parent.
+            for _ in 0..CloseHistory::BATCH {
+                devnet.seal().await;
+            }
+            let payer = opened.client.observer();
+            let mut history = None;
+            let mut node = 0;
+            let recovered = loop {
+                let source = devnet.light_client(node);
+                let mut read = snapshot(&devnet, node, &setup).await;
+                let consumed = payer
+                    .observe_absence(setup.edge(), &read.observed_channel())
+                    .await
+                    .unwrap();
+                assert!(consumed.live_height < close_height);
+                if read
+                    .recover_close(&consumed, &mut history, &source)
+                    .await
+                    .unwrap()
+                {
+                    payer
+                        .drive()
+                        .unwrap()
+                        .advance_close(&read.observed_channel(), &payer_blocks)
+                        .await
+                        .unwrap();
+                    break read.observed_channel().settlement.cloned().unwrap();
+                }
+                assert!(
+                    history.is_some(),
+                    "a batch below the gap leaves the walk resumable"
+                );
+                node = 1 - node;
+            };
+            assert_eq!(node, 1, "the gap spans more than one batch");
+            assert_eq!(recovered.height, close_height);
+            assert_eq!(recovered.lanes, [PRICE, 0]);
+            assert_eq!(
+                recovered.payouts,
+                [
+                    Payout::new(signer(Side::A).party_key(), a),
+                    Payout::new(signer(Side::B).party_key(), b)
+                ]
+            );
+            let outcomes = payer
+                .with_state(|state| {
+                    (
+                        state.settlement().cloned(),
+                        state
+                            .terminals()
+                            .filter_map(|job| match &job.outcome {
+                                TerminalOutcome::Certified { settlement, .. } => Some(*settlement),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcomes.0.as_ref(), Some(&recovered));
+            assert_eq!(
+                outcomes.1,
+                [Some(ReceiptSettlement::Paid { amount: PRICE })]
+            );
             devnet.shutdown().await;
         });
     }

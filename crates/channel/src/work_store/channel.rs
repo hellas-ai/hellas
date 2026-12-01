@@ -5,6 +5,7 @@
 //! checks every transition at its recorded cursor height, preserving per-job
 //! credit limits and terminal outcomes across restart.
 
+use crate::model::setup::SettlementEvidence;
 use hellas_kernel::Cursor;
 use hex::encode as hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,8 @@ const CHANNEL_KEY: &[u8] = b"hellas.work.channel-journal-key.v1";
 /// Why a channel record is not one this state may hold.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ChannelStateError {
+    #[error("the consumed channel lacks a verified close")]
+    MissingSettlement,
     /// A private-record rule refused the record's own contents.
     #[error(transparent)]
     Record(#[from] PaidWorkError),
@@ -277,6 +280,13 @@ impl JobPhase {
     }
 }
 
+/// The portion of one signed receipt paid by the finalized closing lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptSettlement {
+    Paid { amount: u64 },
+    SettledShort { paid: u64, shortfall: u64 },
+}
+
 /// How one job ended, permanently.
 ///
 /// Only [`Self::Certified`] records payment. The other outcomes end the
@@ -287,6 +297,8 @@ pub enum TerminalOutcome {
     /// bytes a recovered endpoint re-sends: the job is closed, so this is
     /// the only remaining copy of what was agreed.
     Certified {
+        /// Final disposition once the edge has closed.
+        settlement: Option<ReceiptSettlement>,
         /// The provider receipt keeps success independently checkable after rotation.
         signed_result: Box<(WorkResult, Sig)>,
         /// The scalar consensus will settle.
@@ -384,6 +396,8 @@ mod outcome_code {
     pub(super) const FAILED: u8 = 3;
     pub(super) const INDETERMINATE: u8 = 4;
     pub(super) const RELEASED_UNPAID: u8 = 5;
+    pub(super) const SETTLED_PAID: u8 = 6;
+    pub(super) const SETTLED_SHORT: u8 = 7;
 }
 
 /// One durable step of a channel's life.
@@ -405,7 +419,7 @@ pub enum ChannelRecord {
     /// block: what happened in between is not replayed, it is what this
     /// state already shows. The edge either still stands or it does not,
     /// and the pending-close slot holds the contest consensus itself is
-    /// deciding — the records that read it implies (`CloseSettled`,
+    /// deciding — the records that read it implies (`EdgeConsumed`,
     /// expired jobs) are committed before this one.
     Anchored {
         /// Certified height the state was read at.
@@ -523,7 +537,11 @@ pub enum ChannelRecord {
     CloseResponded {
         answer: Box<Move>,
     },
-    CloseSettled {
+    /// The finalized Close that consumed the edge: its lanes and payouts.
+    SettlementVerified(Box<SettlementEvidence>),
+    /// The first read that found the edge consumed. The journal's last
+    /// live read, applied before it, bounds the search for the Close.
+    EdgeConsumed {
         /// Height of the first read that found the edge consumed.
         height: u64,
         /// That block's payload digest.
@@ -542,9 +560,10 @@ mod tag {
     pub(super) const VERIFIED: u8 = 6;
     pub(super) const TERMINATED: u8 = 7;
     pub(super) const RECEIPT_RETAINED: u8 = 15;
+    pub(super) const SETTLEMENT_VERIFIED: u8 = 16;
     pub(super) const CLOSE_PREPARED: u8 = 8;
     pub(super) const CLOSE_INTENT: u8 = 9;
-    pub(super) const CLOSE_SETTLED: u8 = 10;
+    pub(super) const EDGE_CONSUMED: u8 = 10;
     pub(super) const CLOSE_RESPONDED: u8 = 11;
     pub(super) const AGREED_CONSENT: u8 = 14;
     pub(super) const RESULT_WITNESSED: u8 = 13;
@@ -703,7 +722,8 @@ pub struct PaymentState {
     close_prepared: Option<Box<Move>>,
 
     close_responded: Option<Box<Move>>,
-    close_settled: Option<CloseSettlement>,
+    edge_consumed: Option<EdgeConsumed>,
+    settlement: Option<Box<SettlementEvidence>>,
     retained_roots: BTreeMap<Digest, ContentRef>,
     // Admitted work still eligible for a Violate after a finalized Start retired its reservation.
     contest_jobs: BTreeMap<Digest, (WorkAuthorization, [Sig; 2])>,
@@ -711,15 +731,21 @@ pub struct PaymentState {
     violation: [Option<Box<WorkViolation>>; 2],
 }
 
-/// Where this channel's edge was first seen consumed.
+/// Where this channel's edge was first seen consumed, and what the journal
+/// last read of it live.
 ///
-/// The durable answer to "was this channel settled". What it paid is
-/// the two payout coins the kernel issues at fixed ids, read by whoever
-/// needs the amounts.
+/// The Close that consumed it is in a block above `live_height` and at or
+/// below `height`, so recovering its lanes reads only the blocks this
+/// journal did not observe. What the Close paid is in
+/// [`Channel::settlement`] once recovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CloseSettlement {
+pub struct EdgeConsumed {
     /// Height of the first read that found the edge consumed.
     pub height: u64,
     /// That block's payload digest.
     pub payload: [u8; 32],
+    /// Height of the last read that found the edge live.
+    pub live_height: u64,
+    /// Contest lanes at that read; zero when no contest was recorded.
+    pub live_lanes: [u64; 2],
 }
