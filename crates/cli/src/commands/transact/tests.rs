@@ -19,6 +19,7 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
         &["--max-close-window", "10"],
         &["--max-miss-penalty", "2"],
         &["--min-filing-blocks", "4"],
+        &["--min-response-wait", "1s"],
         &["--allow-uncovered-deposit"],
         &["--validator", "ws://localhost"],
         &["--address", "127.0.0.1:1"],

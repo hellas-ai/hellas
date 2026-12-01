@@ -59,9 +59,13 @@ dispatch, delivery and grace. The response window W is the number of blocks to
 answer a turn. The evidence window E is the earliest contested close after the
 first record. On a secured channel E must cover admission + dispatch + delivery
 + the promised filing margin F. The example commits W = 600 and E = F = 0.
-When a standing policy omits the windows, the provider derives the default W
-from 10 minutes of observed block production. A secured channel's default F
-is 1 hour at that rate, and its default E is admission + dispatch + delivery + F.
+Explicit W must allow at least two blocks. When a standing policy omits W,
+the provider budgets ten minutes at the faster of two consecutive certified
+intervals spanning up to sixteen blocks. Both samples must average 10 ms to
+60 s per block. The budget assumes at most one watcher poll (7.5 s) per block,
+giving W a minimum of 80 blocks. A missing or implausible sample refuses the
+automatic quote. A secured channel's default F budgets one hour at the same
+rate, and its default E is admission + dispatch + delivery + F.
 Each signed offer carries the resulting block counts.
 
 To secure B's work at the example price, one possible policy has a deposit of 22,
@@ -115,8 +119,10 @@ Payment must fall strictly before the channel admission horizon. The provider's
 `channel_lifetime_blocks` sets the span to that horizon on new offers. The
 client checks job duration against `--max-payment-blocks` and max(W, E) against
 `--max-close-window`, both in finalized blocks. It also checks `--max-miss-penalty`
-and `--min-filing-blocks`. A quote reports each side's cap, deposit, penalties,
-award, remainder, highest job price and coverage. The maximum unilateral wait
+and `--min-filing-blocks`, and refuses a response window that observed block
+production says spans less than `--min-response-wait` (default: the watcher's
+poll). A quote reports each side's cap, deposit, penalties, award, remainder,
+highest job price and coverage. The maximum unilateral wait
 counts from the first record. Its wall-clock estimate uses observed block
 production. A halted chain freezes every window. The `--timeout` flag limits how long the
 caller waits.

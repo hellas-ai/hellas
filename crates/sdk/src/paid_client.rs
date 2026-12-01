@@ -70,6 +70,10 @@ pub struct LockLimit {
     pub max_miss_penalty: u64,
     /// Fewest finalized blocks accepted for filing evidence.
     pub min_filing_blocks: u64,
+    /// Shortest real time a response window must span after its Start's
+    /// block, measured against sampled certified block intervals. The
+    /// default is the watcher's poll, the longest it can take to see a Start.
+    pub min_response_wait: Duration,
     /// Accept a provider deposit that is not covered.
     pub allow_uncovered_deposit: bool,
 }
@@ -81,6 +85,7 @@ impl Default for LockLimit {
             close_window: 10_000,
             max_miss_penalty: 0,
             min_filing_blocks: 0,
+            min_response_wait: OBSERVATION_POLL,
             allow_uncovered_deposit: false,
         }
     }

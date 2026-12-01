@@ -174,6 +174,10 @@ pub struct ClientArgs {
     /// Minimum filing opportunity, in blocks, on a secured channel.
     #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().min_filing_blocks)]
     min_filing_blocks: u64,
+    /// Shortest real time the provider's response window must span, judged
+    /// from observed block production. Defaults to the watcher's poll interval.
+    #[arg(long, requires = "provider", conflicts_with = "access", value_parser = duration)]
+    min_response_wait: Option<Duration>,
     /// Accept counterparty terms whose deposit does not fully deter all simultaneous faults.
     #[arg(long, requires = "provider", conflicts_with = "access")]
     allow_uncovered_deposit: bool,
@@ -319,6 +323,9 @@ impl ClientArgs {
                 close_window: self.max_close_window,
                 max_miss_penalty: self.max_miss_penalty,
                 min_filing_blocks: self.min_filing_blocks,
+                min_response_wait: self
+                    .min_response_wait
+                    .unwrap_or(LockLimit::default().min_response_wait),
                 allow_uncovered_deposit: self.allow_uncovered_deposit,
             },
             timeout: self.timeout,

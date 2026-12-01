@@ -151,30 +151,92 @@ pub(crate) async fn connect_until(
     }
 }
 
-/// Mean interval over the last sixteen certified blocks available to this client.
-pub(crate) async fn observed_block_ms<C: hellas_chain::LightClient>(chain: &C) -> Option<u64> {
-    observed_block_ms_at(chain, hellas_chain::FinalizedBlockQuery::Latest).await
+/// Samples the latest certified block intervals.
+pub(crate) async fn latest_block_rate<C: hellas_chain::LightClient>(
+    chain: &C,
+) -> Option<BlockRate> {
+    block_rate(chain, hellas_chain::FinalizedBlockQuery::Latest).await
 }
 
+/// The faster of two adjoining certified intervals sizes the offer. A single
+/// forward jump at the tip cannot make the other interval appear slower.
 pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
 ) -> Option<u64> {
-    use hellas_chain::{FinalizedBlockQuery, FinalizedBlockView};
-    let tip = chain.get_finalized_block(query).await.ok()??;
-    let tip = FinalizedBlockView::decode(&tip).ok()?;
-    let span = tip.height().saturating_sub(1).min(16);
-    if span == 0 {
+    Some(block_rate(chain, query).await?.planning_ms)
+}
+
+pub(crate) struct BlockRate {
+    /// The actual mean, displayed beside an offer's block counts.
+    pub(crate) mean_ms: u64,
+    /// The faster adjoining interval, capped at the watcher poll.
+    pub(crate) planning_ms: u64,
+}
+
+impl BlockRate {
+    fn measured(start: u64, middle: u64, end: u64, half_span: u64) -> Option<Self> {
+        use hellas_channel::model::paid_policy::OfferTiming;
+        let first = middle.checked_sub(start)?.checked_div(half_span)?;
+        let second = end.checked_sub(middle)?.checked_div(half_span)?;
+        let planning_ms = OfferTiming::planning_interval_ms(first)?
+            .min(OfferTiming::planning_interval_ms(second)?);
+        Some(Self {
+            mean_ms: end
+                .checked_sub(start)?
+                .checked_div(half_span.checked_mul(2)?)?,
+            planning_ms,
+        })
+    }
+}
+
+async fn block_rate<C: hellas_chain::LightClient>(
+    chain: &C,
+    query: hellas_chain::FinalizedBlockQuery,
+) -> Option<BlockRate> {
+    use hellas_chain::FinalizedBlockQuery;
+    let (tip, end) = certified_stamp(chain, query).await?;
+    let half_span = (tip.saturating_sub(1) / 2).min(8);
+    if half_span == 0 {
         return None;
     }
-    let past = chain
-        .get_finalized_block(FinalizedBlockQuery::Height(tip.height() - span))
-        .await
-        .ok()??;
-    let past = FinalizedBlockView::decode(&past).ok()?;
-    if past.height() != tip.height() - span {
-        return None;
+    let (_, start) =
+        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?;
+    let (_, middle) = certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?;
+    BlockRate::measured(start, middle, end, half_span)
+}
+
+// Each read decodes a full certified block. Keep only its height and timestamp
+// in the caller while it samples the next block.
+fn certified_stamp<C: hellas_chain::LightClient>(
+    chain: &C,
+    query: hellas_chain::FinalizedBlockQuery,
+) -> futures::future::BoxFuture<'_, Option<(u64, u64)>> {
+    Box::pin(async move {
+        let block = chain.get_finalized_block(query).await.ok()??;
+        let view = hellas_chain::FinalizedBlockView::decode(&block).ok()?;
+        if let hellas_chain::FinalizedBlockQuery::Height(height) = query
+            && view.height() != height
+        {
+            return None;
+        }
+        Some((view.height(), view.timestamp()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockRate;
+
+    #[test]
+    fn a_leading_tip_does_not_shorten_the_automatic_response_window() {
+        let ordinary = BlockRate::measured(1_000, 9_000, 17_000, 8).unwrap();
+        let jump = hellas_kernel::MAX_BLOCK_TIME_LEAD_MS;
+        let ahead = BlockRate::measured(1_000, 9_000, 17_000 + jump, 8).unwrap();
+        assert_eq!(ordinary.planning_ms, 1_000);
+        assert_eq!(ahead.planning_ms, ordinary.planning_ms);
+        assert!(ahead.mean_ms > ordinary.mean_ms);
+        assert!(BlockRate::measured(1_000, 1_000, 9_000, 8).is_none());
+        assert!(BlockRate::measured(1_000, 9_000, 999_000, 8).is_none());
     }
-    let duration = tip.timestamp().checked_sub(past.timestamp())? / span;
-    (duration > 0).then_some(duration)
 }

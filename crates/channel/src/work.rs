@@ -110,10 +110,10 @@ mod observation;
 use hellas_rpc::pb::work::Refusable;
 
 use observation::Observation;
-pub(crate) use observation::certified_recent;
 pub use observation::{
     OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, SourceHealth,
 };
+pub(crate) use observation::{OBSERVATION_POLL_MS, certified_recent};
 
 mod client_channel;
 pub use client_channel::{ClientChannel, ClientService};

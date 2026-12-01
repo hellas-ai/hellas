@@ -375,6 +375,29 @@ async fn a_quote_checks_collateral_price_and_lock_duration_before_funding() {
     assert!(!journal_root.exists());
 }
 
+#[test]
+fn a_quote_needs_a_response_window_the_watcher_can_answer() {
+    use super::offer::check_response;
+    let wait = LockLimit::default().min_response_wait;
+    let rate = crate::client_chain::BlockRate {
+        mean_ms: 1_500,
+        planning_ms: 1_000,
+    };
+    // A 7.5 s poll spans 8 one-second blocks; the answer lands after the block it saw.
+    assert!(matches!(
+        check_response(wait, 9, Some(&rate)),
+        Err(PaidClientError::ResponseBelow {
+            quoted: 9,
+            minimum: 10
+        })
+    ));
+    check_response(wait, 10, Some(&rate)).unwrap();
+    assert!(matches!(
+        check_response(wait, 10, None),
+        Err(PaidClientError::BlockRateUnavailable)
+    ));
+}
+
 async fn serve_open<M>(
     transport: &IrohTransport,
     bundle: ProviderEnrollmentBundle,
@@ -831,7 +854,11 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: policy.fixed_price,
-        max_lock: Default::default(),
+        // The fixture chain seals far faster than a watcher polls.
+        max_lock: LockLimit {
+            min_response_wait: Duration::ZERO,
+            ..Default::default()
+        },
         timeout: None,
     };
     let settlement = crate::test_support::signer(1);

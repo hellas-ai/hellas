@@ -136,7 +136,9 @@ and waits until the payment is final. The signed channel terms determine job dea
 height. `--max-payment-blocks` bounds the job interval. `--max-close-window`
 bounds the maximum unilateral wait after a start, max(response, evidence),
 in finalized blocks. `--max-miss-penalty` caps the buyer's missed-turn charge.
-`--min-filing-blocks` sets the minimum filing margin.
+`--min-filing-blocks` sets the minimum filing margin. `--min-response-wait`
+refuses a response window shorter than this much observed block production;
+the default is the watcher's poll interval, so a close can always be answered.
 `--allow-uncovered-deposit` accepts counterparty terms that leave some
 simultaneously provable penalties discounted or make a violation cheaper than
 an understatement. Quotes show these terms before funding. Wall-clock

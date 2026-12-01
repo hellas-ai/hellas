@@ -32,6 +32,14 @@ pub enum PaidClientError {
     )]
     FilingBelow { quoted: u64, minimum: u64 },
     #[error(
+        "provider's response window is {quoted} finalized blocks, fewer than the {minimum} this watcher needs to answer a close. Nothing was signed or paid."
+    )]
+    ResponseBelow { quoted: u64, minimum: u64 },
+    #[error(
+        "no certified block interval of 10 ms to 60 s was available to size the response window. Nothing was signed or paid."
+    )]
+    BlockRateUnavailable,
+    #[error(
         "provider's deposit is uncovered (deposit shortfall {}, violation penalty shortfall {}). Nothing was signed or paid.",
         .0.deposit, .0.violation
     )]

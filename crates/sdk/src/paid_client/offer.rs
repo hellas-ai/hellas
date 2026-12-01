@@ -11,6 +11,7 @@ pub struct PaidQuote {
     pub policy: ProviderChannelPolicy,
     pub terms: ChannelTerms,
     pub observed_height: u64,
+    /// Mean of the certified block intervals sampled when the quote was checked.
     pub observed_block_ms: Option<u64>,
     pub funding_value: u64,
     input_count: usize,
@@ -148,7 +149,11 @@ where
         .ok_or(PaidClientError::MissingState("offer response"))
 }
 
-fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
+fn check_quote(
+    args: &PaidWorkOptions,
+    quote: Quote,
+    rate: Option<&crate::client_chain::BlockRate>,
+) -> Result<PaidQuote> {
     let policy: ProviderChannelPolicy = hellas_rpc::protocol::value::decode_canonical_bounded(
         &quote.provider_channel_policy,
         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
@@ -161,6 +166,7 @@ fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
         .validate(observed)
         .map_err(|_| PaidClientError::InputMismatch("quoted terms"))?;
     let deadline_offsets = check_policy(args, &policy, &terms)?;
+    check_response(args.max_lock.min_response_wait, terms.timing.response, rate)?;
     if terms
         .funding_value(
             Side::A,
@@ -177,11 +183,38 @@ fn check_quote(args: &PaidWorkOptions, quote: Quote) -> Result<PaidQuote> {
         policy,
         terms,
         observed_height: quote.observed_height,
-        observed_block_ms: None,
+        observed_block_ms: rate.map(|rate| rate.mean_ms),
         funding_value: quote.funding_value,
         input_count: quote.input_count as usize,
         deadline_offsets,
     })
+}
+
+/// A shorter window lets the provider start a close the payer's watcher
+/// cannot answer in time, and collect the missed-turn penalty.
+pub(super) fn check_response(
+    wait: Duration,
+    response: u64,
+    rate: Option<&crate::client_chain::BlockRate>,
+) -> Result<()> {
+    if wait.is_zero() {
+        return Ok(());
+    }
+    let minimum = rate
+        .and_then(|rate| {
+            hellas_channel::model::paid_policy::OfferTiming::response_blocks_spanning(
+                u64::try_from(wait.as_millis()).ok()?,
+                rate.planning_ms,
+            )
+        })
+        .ok_or(PaidClientError::BlockRateUnavailable)?;
+    if response < minimum {
+        return Err(PaidClientError::ResponseBelow {
+            quoted: response,
+            minimum,
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn check_policy(
@@ -266,10 +299,20 @@ pub async fn request_paid_quote(
     owner: hellas_auth::authority::PrincipalId,
 ) -> Result<PaidQuote> {
     args.validate()?;
+    let timeout = super::read_timeout(args.timeout);
+    let rate = tokio::time::timeout(timeout, async {
+        let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
+            .await
+            .ok()?;
+        crate::client_chain::latest_block_rate(&chain).await
+    })
+    .await
+    .ok()
+    .flatten();
     let connection = OfferConnection::open(args, endpoint).await?;
     match connection.request(args, signer, owner, None).await? {
         Outcome::Quote(quote) => {
-            let mut quote = check_quote(args, quote)?;
+            let quote = check_quote(args, quote, rate.as_ref())?;
             let client = quote.terms.parties.get(Side::A);
             if client.owner().as_bytes() != owner.as_bytes()
                 || client.signer() != signer.party_key()
@@ -286,16 +329,6 @@ pub async fn request_paid_quote(
             {
                 return Err(PaidClientError::InputMismatch("quote client party"));
             }
-            let timeout = super::read_timeout(args.timeout);
-            quote.observed_block_ms = tokio::time::timeout(timeout, async {
-                let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
-                    .await
-                    .ok()?;
-                crate::client_chain::observed_block_ms(&chain).await
-            })
-            .await
-            .ok()
-            .flatten();
             Ok(quote)
         }
         Outcome::Refused(refused) => Err(PaidClientError::OfferRefused(refused.code)),

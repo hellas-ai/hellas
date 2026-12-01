@@ -401,7 +401,7 @@ impl OfferAllocator {
                     .await,
                 )
                 .ok_or_else(|| {
-                    unavailable("finalized block rate unavailable for default offer windows")
+                    unavailable("default offer windows need three certified timestamps spanning two intervals of 10 ms to 60 s per block")
                 })?
         };
         let expiry = horizon

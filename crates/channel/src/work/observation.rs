@@ -5,8 +5,9 @@ use super::EndpointError;
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub(crate) const OBSERVATION_POLL_MS: u64 = 7_500;
 /// Longest interval between certified reads.
-pub const OBSERVATION_POLL: Duration = Duration::from_millis(7_500);
+pub const OBSERVATION_POLL: Duration = Duration::from_millis(OBSERVATION_POLL_MS);
 /// Poll interval while an Open or close transaction is in flight.
 pub const OBSERVATION_SETUP_POLL: Duration = Duration::from_millis(500);
 /// Maximum age of a certified read.

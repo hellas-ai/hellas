@@ -2267,7 +2267,11 @@ async fn finish(case: Box<Case>) {
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: JOB_PRICE,
-        max_lock: Default::default(),
+        // The fixture chain seals far faster than a watcher polls.
+        max_lock: hellas_sdk::paid_client::LockLimit {
+            min_response_wait: std::time::Duration::ZERO,
+            ..Default::default()
+        },
         timeout: Some(Duration::from_secs(120)),
     };
     compute_and_settle(

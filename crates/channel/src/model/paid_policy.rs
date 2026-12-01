@@ -49,11 +49,34 @@ impl From<ChannelTiming> for OfferTiming {
 }
 
 impl OfferTiming {
+    const RESPONSE_TARGET_MS: u64 = 600_000;
+    const FILING_TARGET_MS: u64 = 3_600_000;
+
+    /// Refuse samples outside 10 ms to one minute per finalized block. The
+    /// default budget never assumes blocks take longer than a watcher poll.
+    pub fn planning_interval_ms(measured_ms: u64) -> Option<u64> {
+        (10..=60_000)
+            .contains(&measured_ms)
+            .then(|| measured_ms.min(crate::work::OBSERVATION_POLL_MS))
+    }
+
+    /// Fewest response blocks in which a watcher that sees a Start up to
+    /// `wait_ms` after its block can still answer it: the blocks finalized
+    /// meanwhile, then inclusion after the block it saw.
+    pub fn response_blocks_spanning(wait_ms: u64, measured_ms: u64) -> Option<u64> {
+        Self::planning_interval_ms(measured_ms)
+            .map(|interval| wait_ms.div_ceil(interval) + ChannelTiming::MIN_RESPONSE_BLOCKS)
+    }
+
     pub fn resolve(self, staked: bool, observed_block_ms: Option<u64>) -> Option<ChannelTiming> {
-        let blocks = |ms: u64| observed_block_ms.filter(|n| *n > 0).map(|n| ms.div_ceil(n));
-        let response = self.response.or_else(|| blocks(600_000))?;
+        let interval = observed_block_ms.and_then(Self::planning_interval_ms);
+        let blocks = |ms: u64| interval.map(|n| ms.div_ceil(n));
+        let response = self.response.or_else(|| blocks(Self::RESPONSE_TARGET_MS))?;
+        if response < ChannelTiming::MIN_RESPONSE_BLOCKS {
+            return None;
+        }
         let filing = if staked {
-            self.filing.or_else(|| blocks(3_600_000))?
+            self.filing.or_else(|| blocks(Self::FILING_TARGET_MS))?
         } else {
             self.filing.unwrap_or(0)
         };
@@ -306,5 +329,30 @@ pub(crate) mod timing {
         d: D,
     ) -> Result<ChannelTiming, D::Error> {
         Timing::deserialize(d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_and_automatic_response_windows_enforce_their_minima() {
+        let mut plan = OfferTiming::from(crate::test_support::channel::payment_terms().timing);
+        plan.response = Some(1);
+        assert!(plan.resolve(false, None).is_none());
+        plan.response = Some(2);
+        assert_eq!(plan.resolve(false, None).unwrap().response, 2);
+
+        plan.response = None;
+        plan.filing = None;
+        plan.evidence = None;
+        let timing = plan.resolve(true, Some(60_000)).unwrap();
+        assert_eq!(timing.response, 80);
+        assert_eq!(timing.filing, 480);
+        assert_eq!(plan.resolve(false, Some(1_000)).unwrap().response, 600);
+        for unusable in [0, 9, 60_001, u64::MAX] {
+            assert!(plan.resolve(false, Some(unusable)).is_none());
+        }
     }
 }

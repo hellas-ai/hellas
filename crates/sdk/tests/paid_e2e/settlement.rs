@@ -1434,6 +1434,9 @@ fn cli_buys_a_paid_job_end_to_end() {
                 .arg(&job_dir)
                 .arg("--provider")
                 .arg(case.options.provider.to_string())
+                // The fixture chain seals far faster than a watcher polls.
+                .arg("--min-response-wait")
+                .arg("1ms")
                 .arg("--timeout")
                 .arg("120s");
             for address in &case.options.provider_addrs {
