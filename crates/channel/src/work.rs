@@ -3391,15 +3391,14 @@ impl PaidEndpoint {
     ///
     /// This is the only place an [`LaneCert`] is built outside
     /// a test, and neither it nor the binding beside it is a choice:
-    /// both come out of [`next_payment`], from this client's own
-    /// credited total and the price its own authorization fixed. There
-    /// is nothing here a provider quoted.
+    /// both come out of [`next_payment`], from this client's previous
+    /// signed cumulative and the price its own authorization fixed.
+    /// There is nothing here a provider quoted.
     ///
-    /// The journal then runs
-    /// [`crate::model::work::CreditLedger::credit_payment`] over the
-    /// job it recorded itself, so the two signatures below are made
-    /// before the ledger has agreed and released after it has — a
-    /// certificate the ledger refuses is one whose bytes never leave.
+    /// The journal then runs [`crate::model::work::validate_payment`]
+    /// over the job it recorded itself, so the two signatures below are
+    /// made before the journal has agreed and released after it has — a
+    /// certificate the journal refuses is one whose bytes never leave.
     ///
     /// Called again for a job this channel has already paid for, it
     /// returns the retained bytes rather than signing a second

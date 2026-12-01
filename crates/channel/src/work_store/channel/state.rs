@@ -516,7 +516,7 @@ impl Channel<PaymentFunding> {
     /// Highest payment credited as enforceable by this endpoint. Retained
     /// certificates above this amount remain available for Raise or Agreed.
     #[must_use]
-    pub fn max_executable_certificate(&self, payer: Side) -> u64 {
+    pub fn banked_cumulative(&self, payer: Side) -> u64 {
         self.ledger(payer).credited_cumulative()
     }
 
@@ -687,10 +687,10 @@ impl Channel<PaymentFunding> {
     /// it spendable. A higher retained certificate may still await coverage.
     ///
     /// The pair rather than the amount, because a close carries both:
-    /// [`Self::max_executable_certificate`] answers "how much", and this
+    /// [`Self::banked_cumulative`] answers "how much", and this
     /// answers "with what".
     #[must_use]
-    pub fn executable_certificate(&self, payer: Side) -> Option<(LaneCert, Sig)> {
+    pub fn banked_certificate(&self, payer: Side) -> Option<(LaneCert, Sig)> {
         let amount = self.ledger(payer).credited_cumulative();
         self.book
             .terminals
@@ -1980,9 +1980,9 @@ impl Channel<PaymentFunding> {
         // consensus sees. It runs here, on commit and on replay both,
         // over the job this journal itself recorded.
         let payer = job.authorization.worker.other();
-        let mut sequence = CreditLedger::restore(self.highest_signed_cumulative(payer), 0);
-        sequence.credit_payment(
+        crate::model::work::validate_payment(
             &self.funding.channel,
+            self.highest_signed_cumulative(payer),
             &job.authorization,
             &result,
             binding,

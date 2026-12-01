@@ -1224,7 +1224,7 @@ async fn disconnect_before_the_terminal_can_charge_only_the_workers_local_credit
                 state.ledger(hellas_kernel::Side::A).released_unpaid(),
                 PRICE
             );
-            assert_eq!(state.max_executable_certificate(hellas_kernel::Side::A), 0);
+            assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), 0);
             assert!(state.payment(id).is_none());
         })
         .await

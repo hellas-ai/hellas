@@ -447,7 +447,7 @@ async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotat
             job.authorization.price
         );
         assert_eq!(
-            store.state().executable_certificate(payer).unwrap().0,
+            store.state().banked_certificate(payer).unwrap().0,
             job.certificate
         );
     }
@@ -613,10 +613,7 @@ async fn one_paid_job_moves_every_ledger_once() {
         ),
         "the one job rests at a certified terminal",
     );
-    assert_eq!(
-        state.max_executable_certificate(hellas_kernel::Side::A),
-        PRICE
-    );
+    assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
 }
 
 /// The same sequence on the client, whose one certificate credits the
@@ -2739,9 +2736,7 @@ async fn a_retained_close_start_admits_no_further_work() {
     let paid = job_at(&channel, 1, 0);
     commit_all(&mut store, &provider_sequence(&channel, &paid).await).await;
     assert_eq!(
-        store
-            .state()
-            .max_executable_certificate(hellas_kernel::Side::A),
+        store.state().banked_cumulative(hellas_kernel::Side::A),
         PRICE
     );
 
@@ -2766,9 +2761,7 @@ async fn a_retained_close_start_admits_no_further_work() {
         "unexpected error: {error}"
     );
     assert_eq!(
-        store
-            .state()
-            .max_executable_certificate(hellas_kernel::Side::A),
+        store.state().banked_cumulative(hellas_kernel::Side::A),
         PRICE,
         "and it moves nothing",
     );

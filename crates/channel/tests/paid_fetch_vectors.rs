@@ -5,9 +5,9 @@ use hellas_channel::test_support::test_responses_contract;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, PaidChannel, PaidChannelPolicy, PaidWorkError, PrivateRecord,
-        WorkAuthorization, WorkResult, WorkResultOutcome, check_result, next_payment,
-        private_policy_commitment, result_digest, work_id,
+        PaidChannel, PaidChannelPolicy, PaidWorkError, PrivateRecord, WorkAuthorization,
+        WorkResult, WorkResultOutcome, check_result, next_payment, private_policy_commitment,
+        result_digest, validate_payment, work_id,
     },
 };
 use hellas_kernel::{
@@ -667,9 +667,7 @@ fn fetch_result_pays_through_the_shared_ledger() {
     assert_eq!(binding.work_id, work_id(&channel, &authorization));
     assert_eq!(binding.result_digest, result_digest(&channel, &result));
     assert_eq!(binding.certificate_digest, certificate.digest(network()));
-    CreditLedger::new()
-        .credit_payment(&channel, &authorization, &result, &binding, &certificate)
-        .unwrap();
+    validate_payment(&channel, 0, &authorization, &result, &binding, &certificate).unwrap();
 }
 
 #[test]

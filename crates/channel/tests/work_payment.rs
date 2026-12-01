@@ -184,10 +184,7 @@ async fn one_certificate_pays_for_one_job() {
             state.ledger(hellas_kernel::Side::A).credited_cumulative(),
             PRICE
         );
-        assert_eq!(
-            state.max_executable_certificate(hellas_kernel::Side::A),
-            PRICE
-        );
+        assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
         assert!(
             state.terminals().next().is_some(),
             "the admitted certificate is this channel's one terminal",
@@ -241,10 +238,7 @@ async fn one_certificate_pays_for_one_job() {
             state.ledger(hellas_kernel::Side::A).credited_cumulative(),
             PRICE
         );
-        assert_eq!(
-            state.max_executable_certificate(hellas_kernel::Side::A),
-            PRICE
-        );
+        assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
     }
     assert_eq!(
         client_store
@@ -427,7 +421,7 @@ async fn assert_nothing_credited(service: &WorkService, what: &str) {
         "{what} credits nothing",
     );
     assert_eq!(
-        state.max_executable_certificate(hellas_kernel::Side::A),
+        state.banked_cumulative(hellas_kernel::Side::A),
         0,
         "{what} is not banked either",
     );
@@ -545,7 +539,7 @@ async fn an_uncomputed_job_is_not_paid_for() {
         state.ledger(hellas_kernel::Side::A).credited_cumulative(),
         0
     );
-    assert_eq!(state.max_executable_certificate(hellas_kernel::Side::A), 0);
+    assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), 0);
     assert_eq!(
         state.jobs().next().map(JobState::phase),
         Some(JobPhase::Accepted),
@@ -696,7 +690,7 @@ async fn a_job_charged_as_released_unpaid_is_not_paid_for_as_well() {
             0
         );
         assert_eq!(
-            state.max_executable_certificate(hellas_kernel::Side::A),
+            state.banked_cumulative(hellas_kernel::Side::A),
             0,
             "a job already expired is not banked as well",
         );
@@ -825,7 +819,7 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
         fixture
             .service
             .with_state(|s| (
-                s.max_executable_certificate(hellas_kernel::Side::A),
+                s.banked_cumulative(hellas_kernel::Side::A),
                 s.payment(id).is_some()
             ))
             .await
@@ -856,10 +850,7 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
         assert_eq!(
             fixture
                 .service
-                .with_state(|s| (
-                    s.cursor().0,
-                    s.max_executable_certificate(hellas_kernel::Side::A)
-                ))
+                .with_state(|s| (s.cursor().0, s.banked_cumulative(hellas_kernel::Side::A)))
                 .await
                 .unwrap(),
             (height, 0)
@@ -922,7 +913,7 @@ async fn a_retained_receipt_is_confirmed_by_an_open_channel_after_the_job_deadli
     assert_eq!(
         fixture
             .service
-            .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+            .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
             .await
             .unwrap(),
         PRICE
@@ -949,7 +940,7 @@ async fn stale_provider_payment_wait_has_one_deadline() {
     assert_eq!(
         fixture
             .service
-            .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+            .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
             .await
             .unwrap(),
         0
@@ -978,7 +969,7 @@ async fn pending_provider_payment_wakes_on_shutdown() {
         assert_eq!(
             fixture
                 .service
-                .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+                .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             0
@@ -1014,7 +1005,7 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
             assert_eq!(
                 fixture
                     .service
-                    .with_state(|s| s.max_executable_certificate(hellas_kernel::Side::A))
+                    .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
                     .await
                     .unwrap(),
                 0
@@ -1041,9 +1032,7 @@ async fn client_close_recovery_does_not_require_new_work_readiness() {
     assert!(recovered.state().is_closing());
     assert_eq!(recovered.prepare_close().await.unwrap(), start);
     assert_eq!(
-        recovered
-            .state()
-            .max_executable_certificate(hellas_kernel::Side::A),
+        recovered.state().banked_cumulative(hellas_kernel::Side::A),
         PRICE
     );
 }
@@ -1104,7 +1093,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         let expected = if payment_first { PRICE } else { 0 };
         assert_eq!(
             client
-                .with_state(|state| state.max_executable_certificate(hellas_kernel::Side::A))
+                .with_state(|state| state.banked_cumulative(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             expected
@@ -1112,7 +1101,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         assert_eq!(
             fixture
                 .service
-                .with_state(|state| state.max_executable_certificate(hellas_kernel::Side::A))
+                .with_state(|state| state.banked_cumulative(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             expected

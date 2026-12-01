@@ -1876,7 +1876,7 @@ async fn provider_close_offline(
         .unwrap();
     assert_eq!(result.credited_cumulative, PRICE);
     let certificate = session
-        .with_state(|state| state.executable_certificate(hellas_kernel::Side::A))
+        .with_state(|state| state.banked_certificate(hellas_kernel::Side::A))
         .await
         .unwrap()
         .unwrap();

@@ -18,10 +18,10 @@ use hellas_channel::test_support::channel as fixture;
 use hellas_channel::{
     job,
     model::work::{
-        CreditLedger, PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1,
-        PrivateRecord, WorkAuthorization, WorkResult, WorkResultOutcome, check_result,
-        decode_transcript, encode_transcript, next_payment, payment_binding_digest,
-        private_policy_commitment, result_digest, work_id,
+        PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1, PrivateRecord,
+        WorkAuthorization, WorkResult, WorkResultOutcome, check_result, decode_transcript,
+        encode_transcript, next_payment, payment_binding_digest, private_policy_commitment,
+        result_digest, validate_payment, work_id,
     },
 };
 use hellas_kernel::{
@@ -786,9 +786,9 @@ fn the_payment_transition_is_checked_arithmetic() {
     );
 }
 
-/// One job's whole payment, as the ledger credits it.
+/// One job's whole payment at a signed position.
 ///
-/// Returns the four values `credit_payment` takes beside the channel, so
+/// Returns the four values `validate_payment` checks beside the channel, so
 /// a mutation below can move exactly one of them.
 fn payment_at(
     credited: u64,
@@ -803,19 +803,18 @@ fn payment_at(
     (authorization, result, certificate, binding)
 }
 
-/// The ledger credits exactly the payment this position produces.
+/// Validation accepts exactly the payment this position produces.
 ///
 /// Every mutation below moves one field and leaves the rest of the
 /// payment intact, and every one of them is refused by name. A rule that
 /// answered them all with one message would be a rule six inputs happen
 /// to trip rather than six checks.
 #[test]
-fn the_ledger_credits_only_the_payment_this_position_produces() {
+fn validation_accepts_only_the_payment_this_position_produces() {
     let channel = channel();
     let (authorization, result, certificate, binding) = payment_at(0, 1);
 
-    CreditLedger::new()
-        .credit_payment(&channel, &authorization, &result, &binding, &certificate)
+    validate_payment(&channel, 0, &authorization, &result, &binding, &certificate)
         .expect("a legal payment");
 
     let elsewhere = Digest::from_bytes([0x7a; 32]);
@@ -845,13 +844,7 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
     for (field, mutated) in bindings {
         assert_ne!(mutated, binding, "{field} is the one thing varied");
         assert_eq!(
-            CreditLedger::new().credit_payment(
-                &channel,
-                &authorization,
-                &result,
-                &mutated,
-                &certificate,
-            ),
+            validate_payment(&channel, 0, &authorization, &result, &mutated, &certificate),
             Err(PaidWorkError::Mismatch { field })
         );
     }
@@ -881,20 +874,14 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
     ];
     for (field, mutated) in certificates {
         assert_ne!(mutated, certificate, "{field} is the one thing varied");
-        // The binding is left alone, so it is the binding this ledger
+        // The binding is left alone, so it is the binding this signed
         // position expects and the check in front passes. What refuses
         // each case is therefore the certificate's own field and not its
         // neighbour — which also covers the case the neighbour cannot
         // see: an offered certificate that is not the one the binding
         // names.
         assert_eq!(
-            CreditLedger::new().credit_payment(
-                &channel,
-                &authorization,
-                &result,
-                &binding,
-                &mutated,
-            ),
+            validate_payment(&channel, 0, &authorization, &result, &binding, &mutated),
             Err(PaidWorkError::Mismatch { field })
         );
     }
@@ -907,8 +894,9 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
     let (other_certificate, other_binding) =
         next_payment(&channel, &authorization, &result, 0).expect("a legal payment");
     assert_eq!(
-        CreditLedger::new().credit_payment(
+        validate_payment(
             &channel,
+            0,
             &authorization,
             &other_result,
             &other_binding,
@@ -923,7 +911,7 @@ fn the_ledger_credits_only_the_payment_this_position_produces() {
 ///
 /// Two things scope a payment, and neither is a channel id inside the
 /// binding. The certificate names an edge and a terms body, which the
-/// ledger checks; and the binding is signed as a digest that binds the
+/// validation checks; and the binding is signed as a digest that binds the
 /// network and the channel, so a client signature made on one channel
 /// does not verify on another. Both are asserted, because a reader who
 /// noticed only the missing field would conclude the wrong thing.
@@ -946,7 +934,7 @@ fn a_payment_does_not_cross_channels() {
         ..certificate
     };
     assert_eq!(
-        CreditLedger::new().credit_payment(&channel, &authorization, &result, &binding, &foreign,),
+        validate_payment(&channel, 0, &authorization, &result, &binding, &foreign),
         Err(PaidWorkError::Mismatch {
             field: "certificate edge"
         })
@@ -970,41 +958,59 @@ fn a_payment_does_not_cross_channels() {
 /// likes.
 ///
 /// Three distinct jobs in order, and then a fourth that restates a
-/// cumulative the ledger has already passed.
+/// cumulative the payer has already signed past.
 #[test]
 fn a_payment_must_continue_the_credited_total() {
     let channel = channel();
-    let mut ledger = CreditLedger::new();
     let mut credited = 0;
     for nonce in 0..3_u64 {
         let (authorization, result, certificate, binding) = payment_at(credited, nonce);
-        ledger
-            .credit_payment(&channel, &authorization, &result, &binding, &certificate)
-            .expect("a legal payment");
+        validate_payment(
+            &channel,
+            credited,
+            &authorization,
+            &result,
+            &binding,
+            &certificate,
+        )
+        .expect("a legal payment");
         credited += 250;
-        assert_eq!(ledger.credited_cumulative(), credited);
+        assert_eq!(certificate.cumulative, credited);
     }
     assert_eq!(credited, 750);
 
     // MUTATION: a fresh job whose payment was built at cumulative zero —
-    // internally consistent, and a restatement of an amount this ledger
-    // has already credited.
+    // internally consistent, and a restatement of an amount already
+    // signed.
     let (authorization, result, certificate, binding) = payment_at(0, 7);
     assert_eq!(certificate.cumulative, 250);
     assert_eq!(
-        ledger.credit_payment(&channel, &authorization, &result, &binding, &certificate,),
+        validate_payment(
+            &channel,
+            credited,
+            &authorization,
+            &result,
+            &binding,
+            &certificate,
+        ),
         Err(PaidWorkError::Mismatch {
             field: "certificate cumulative"
         })
     );
-    assert_eq!(ledger.credited_cumulative(), 750);
+    assert_eq!(credited, 750);
 
-    // The control: the same job at this ledger's own position.
+    // The control: the same job at the signed position.
     let (authorization, result, certificate, binding) = payment_at(750, 7);
-    ledger
-        .credit_payment(&channel, &authorization, &result, &binding, &certificate)
-        .expect("the position this ledger is at");
-    assert_eq!(ledger.credited_cumulative(), 1_000);
+    validate_payment(
+        &channel,
+        credited,
+        &authorization,
+        &result,
+        &binding,
+        &certificate,
+    )
+    .expect("the signed position");
+    assert_eq!(certificate.cumulative, 1_000);
 }
 
 /// The binding digest is what the client signs, and every field of the

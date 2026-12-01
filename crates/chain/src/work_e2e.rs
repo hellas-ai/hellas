@@ -218,7 +218,7 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     assert_eq!(
         opened
             .service
-            .with_state(|state| state.max_executable_certificate(Side::A))
+            .with_state(|state| state.banked_cumulative(Side::A))
             .await
             .expect("the endpoint is reachable"),
         PRICE,

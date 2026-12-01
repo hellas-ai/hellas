@@ -5,7 +5,7 @@
 //! Digests bind the network and channel. Consensus settles the cumulative
 //! certificate, while these private records identify the job it paid for.
 //!
-//! [`CreditLedger`] checks cumulative payment arithmetic. Durable endpoint
+//! [`validate_payment`] checks cumulative payment arithmetic. Durable endpoint
 //! state in `hellas-channel` prevents duplicate job payments across restarts.
 //! Payment requires an authenticated result that obeys the declared stop rule.
 //! The shared authorization and result also support signed violation evidence.
@@ -799,22 +799,23 @@ pub fn check_result(
 /// because neither is checkable without the other. A certificate alone
 /// is a number, and a binding alone names a certificate that need not
 /// exist. Both endpoints call this — the client to build what it signs,
-/// [`CreditLedger::credit_payment`] to rebuild what it is handed — so
-/// a rule enforced by construction here cannot be enforced differently
-/// by the two of them.
+/// [`validate_payment`] to rebuild what it is handed — so a rule
+/// enforced by construction here cannot be enforced differently by the
+/// two of them.
 ///
 /// Nothing it produces is a function of anything but the channel, the
-/// job, and `credited`. In particular there is no price argument: the
-/// price is the one the authorization both parties signed fixes, and a
-/// caller that could pass another would be a caller that could set it.
+/// job, and `previous_signed`. In particular there is no price argument:
+/// the price is the one the authorization both parties signed fixes, and
+/// a caller that could pass another would be a caller that could set it.
 ///
-/// It builds a payment for whatever `credited` it is given, and will
-/// therefore build a second payment for a job that already has one.
-/// Nothing here can tell the two apart, and nothing here tries:
-/// [`CreditLedger::credit_payment`] is where a job is paid for at most
-/// once.
+/// It builds a payment for whatever `previous_signed` it is given, and
+/// will therefore build a second payment for a job that already has one.
+/// Nothing here can tell the two apart, and nothing here tries: the
+/// channel journal, which holds one terminal per job, is where a job is
+/// paid for at most once.
 ///
 /// The payer's cap is committed in the channel terms.
+///
 /// # Errors
 ///
 /// [`PaidWorkError::Mismatch`] when the result does not answer this
@@ -825,7 +826,7 @@ pub fn next_payment(
     channel: &PaidChannel,
     authorization: &WorkAuthorization,
     result: &WorkResult,
-    credited: u64,
+    previous_signed: u64,
 ) -> Result<(LaneCert, PaymentBindingV1), PaidWorkError> {
     if result.outcome != WorkResultOutcome::Finished {
         return Err(PaidWorkError::Mismatch {
@@ -835,11 +836,12 @@ pub fn next_payment(
 
     let work_id = work_id(channel, authorization);
     let result_digest = check_result(channel, work_id, result)?;
-    let cumulative = credited
-        .checked_add(authorization.price)
-        .ok_or(PaidWorkError::Overflow {
-            field: "earned cumulative",
-        })?;
+    let cumulative =
+        previous_signed
+            .checked_add(authorization.price)
+            .ok_or(PaidWorkError::Overflow {
+                field: "earned cumulative",
+            })?;
     let payer = authorization.worker.other();
     let capacity = channel.payment_terms.side[payer.index()].cap;
     if cumulative > capacity {
@@ -906,78 +908,74 @@ impl CreditLedger {
     pub(crate) const fn charge_unpaid_release(&mut self, price: u64) {
         self.released_unpaid = self.released_unpaid.saturating_add(price);
     }
+}
 
-    /// Checks that a certificate and its binding pay for exactly this
-    /// job, and credits it if they do.
-    ///
-    /// This is the join between the private evidence and the one number
-    /// consensus sees, and it is the only place the two meet. It
-    /// establishes that the certificate the client is about to sign —
-    /// or that a provider is about to bank — settles this channel's
-    /// credited total plus exactly one job's authorized price, for a
-    /// result the provider signed against exactly that job.
-    ///
-    /// What the caller still owns: keeping this ledger — one per
-    /// channel, across restarts — and verifying the client's signatures
-    /// over the binding and over the certificate. This function reads
-    /// bodies, never signatures.
-    ///
-    /// # Errors
-    ///
-    /// [`PaidWorkError::Mismatch`] when the binding or the certificate is
-    /// not the one this job at this ledger position produces, and
-    /// whatever [`next_payment`] refuses about the job itself.
-    pub fn credit_payment(
-        &mut self,
-        channel: &PaidChannel,
-        authorization: &WorkAuthorization,
-        result: &WorkResult,
-        binding: &PaymentBindingV1,
-        certificate: &LaneCert,
-    ) -> Result<(), PaidWorkError> {
-        let (expected_certificate, expected_binding) =
-            next_payment(channel, authorization, result, self.credited_cumulative)?;
+/// Checks that a certificate and its binding pay for exactly this job,
+/// as the next signature after `previous_signed`.
+///
+/// This is the join between the private evidence and the one number
+/// consensus sees. It establishes that the certificate settles the
+/// payer's previous signed cumulative plus exactly one job's authorized
+/// price, for a result the provider signed against exactly that job.
+/// Whether finalized state covers the certificate is a separate
+/// question, answered by the journal.
+///
+/// It reads bodies, never signatures: the caller verifies the client's
+/// signatures over the binding and over the certificate.
+///
+/// # Errors
+///
+/// [`PaidWorkError::Mismatch`] when the binding or the certificate is
+/// not the one this job at this position produces, and whatever
+/// [`next_payment`] refuses about the job itself.
+pub fn validate_payment(
+    channel: &PaidChannel,
+    previous_signed: u64,
+    authorization: &WorkAuthorization,
+    result: &WorkResult,
+    binding: &PaymentBindingV1,
+    certificate: &LaneCert,
+) -> Result<(), PaidWorkError> {
+    let (expected_certificate, expected_binding) =
+        next_payment(channel, authorization, result, previous_signed)?;
 
-        let expected = [
-            (
-                "certificate edge",
-                certificate.edge == expected_certificate.edge,
-            ),
-            (
-                "certificate terms",
-                certificate.terms_hash == expected_certificate.terms_hash,
-            ),
-            (
-                "certificate payer",
-                certificate.payer == expected_certificate.payer,
-            ),
-            (
-                "certificate cumulative",
-                certificate.cumulative == expected_certificate.cumulative,
-            ),
-            (
-                "binding work_id",
-                binding.work_id.as_bytes() == expected_binding.work_id.as_bytes(),
-            ),
-            (
-                "binding result_digest",
-                binding.result_digest.as_bytes() == expected_binding.result_digest.as_bytes(),
-            ),
-            (
-                "binding certificate_digest",
-                binding.certificate_digest.as_bytes()
-                    == expected_binding.certificate_digest.as_bytes(),
-            ),
-        ];
-        for (field, holds) in expected {
-            if !holds {
-                return Err(PaidWorkError::Mismatch { field });
-            }
+    let expected = [
+        (
+            "certificate edge",
+            certificate.edge == expected_certificate.edge,
+        ),
+        (
+            "certificate terms",
+            certificate.terms_hash == expected_certificate.terms_hash,
+        ),
+        (
+            "certificate payer",
+            certificate.payer == expected_certificate.payer,
+        ),
+        (
+            "certificate cumulative",
+            certificate.cumulative == expected_certificate.cumulative,
+        ),
+        (
+            "binding work_id",
+            binding.work_id.as_bytes() == expected_binding.work_id.as_bytes(),
+        ),
+        (
+            "binding result_digest",
+            binding.result_digest.as_bytes() == expected_binding.result_digest.as_bytes(),
+        ),
+        (
+            "binding certificate_digest",
+            binding.certificate_digest.as_bytes() == expected_binding.certificate_digest.as_bytes(),
+        ),
+    ];
+    for (field, holds) in expected {
+        if !holds {
+            return Err(PaidWorkError::Mismatch { field });
         }
-
-        self.credited_cumulative = expected_certificate.cumulative;
-        Ok(())
     }
+
+    Ok(())
 }
 pub(crate) fn check_fixed_price(price: u64) -> Result<(), PaidWorkError> {
     if price == 0 {

@@ -94,7 +94,7 @@ async fn an_incoming_payment_after_signature_leaves_the_retained_start_unchanged
     assert_eq!(
         paid.service
             .with_state(|s| (
-                s.max_executable_certificate(Side::A),
+                s.banked_cumulative(Side::A),
                 s.payment(paid.id).unwrap().certificate.cumulative
             ))
             .await
@@ -167,7 +167,7 @@ async fn an_old_agreement_prevents_a_new_receipt_being_acknowledged_as_banked() 
     fixture::observe_service(&job.service, old.validity.through, None).await;
     assert_eq!(
         job.service
-            .with_state(|s| s.max_executable_certificate(Side::A))
+            .with_state(|s| s.banked_cumulative(Side::A))
             .await
             .unwrap(),
         0
@@ -212,7 +212,7 @@ async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_
         content.close().await;
     }
     let mut worker = fixture::store_at(job.provider_root.path(), &job.ready, Side::B, height).await;
-    assert_eq!(worker.state().max_executable_certificate(Side::A), 0);
+    assert_eq!(worker.state().banked_cumulative(Side::A), 0);
     let offer = prepare_agreed(&mut worker, &fixture::provider(), None)
         .await
         .unwrap();

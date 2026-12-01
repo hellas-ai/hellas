@@ -192,7 +192,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
                 );
                 assert_eq!(
                     job.service
-                        .with_state(|s| s.max_executable_certificate(Side::A))
+                        .with_state(|s| s.banked_cumulative(Side::A))
                         .await
                         .unwrap(),
                     0
@@ -210,7 +210,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         } else {
             assert_eq!(
                 job.service
-                    .with_state(|s| s.max_executable_certificate(Side::A))
+                    .with_state(|s| s.banked_cumulative(Side::A))
                     .await
                     .unwrap(),
                 0
