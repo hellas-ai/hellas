@@ -151,11 +151,55 @@ pub(crate) async fn connect_until(
     }
 }
 
-/// Samples the latest certified block intervals.
-pub(crate) async fn latest_block_rate<C: hellas_chain::LightClient>(
-    chain: &C,
-) -> Option<BlockRate> {
-    block_rate(chain, hellas_chain::FinalizedBlockQuery::Latest).await
+/// A configured validator that still retains the finalized block at
+/// `height`, asking each in turn. `None` only when every one answered that
+/// it does not: one that fails to answer proves nothing.
+pub(crate) async fn history_source(
+    config: &WorkConfig,
+    height: u64,
+) -> Result<Option<RemoteLightClient>, QueryError> {
+    let verifier = Arc::new(
+        hellas_chain::proof_verify::ProofVerifier::for_profile(&config.chain).map_err(invalid)?,
+    );
+    let mut failed = None;
+    for url in config.chain.validators().iter().cloned() {
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            let client = RemoteLightClient::connect(url, Arc::clone(&verifier)).await?;
+            let block = client
+                .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(height))
+                .await?;
+            Ok::<_, QueryError>(block.map(|_| client))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(QueryError::StateUnavailable(
+                "a validator did not answer for channel history".into(),
+            ))
+        });
+        match answer {
+            Ok(Some(client)) => return Ok(Some(client)),
+            Ok(None) => {}
+            Err(error) => failed = Some(error),
+        }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+/// The latest certified tip, and the block interval below it when the tip
+/// itself is recent enough to judge offered terms by.
+pub(crate) struct CertifiedTip {
+    pub(crate) height: u64,
+    pub(crate) rate: Option<BlockRate>,
+}
+
+pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(chain: &C) -> Option<CertifiedTip> {
+    let (height, stamp) = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
+    let rate = if hellas_channel::work::certified_recent(stamp) {
+        rate_below(chain, height, stamp).await
+    } else {
+        None
+    };
+    Some(CertifiedTip { height, rate })
 }
 
 /// The faster of two adjoining certified intervals sizes the offer. A single
@@ -164,7 +208,8 @@ pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
 ) -> Option<u64> {
-    Some(block_rate(chain, query).await?.planning_ms)
+    let (tip, end) = certified_stamp(chain, query).await?;
+    Some(rate_below(chain, tip, end).await?.planning_ms)
 }
 
 pub(crate) struct BlockRate {
@@ -190,12 +235,12 @@ impl BlockRate {
     }
 }
 
-async fn block_rate<C: hellas_chain::LightClient>(
+async fn rate_below<C: hellas_chain::LightClient>(
     chain: &C,
-    query: hellas_chain::FinalizedBlockQuery,
+    tip: u64,
+    end: u64,
 ) -> Option<BlockRate> {
     use hellas_chain::FinalizedBlockQuery;
-    let (tip, end) = certified_stamp(chain, query).await?;
     let half_span = (tip.saturating_sub(1) / 2).min(8);
     if half_span == 0 {
         return None;

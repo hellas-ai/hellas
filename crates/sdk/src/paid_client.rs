@@ -56,41 +56,6 @@ use hellas_channel::work::{
     OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, SourceHealth,
 };
 
-/// How long a client accepts its funds being locked by a paid channel.
-///
-/// The two parts are measured in different units, so each has its own bound:
-/// the chain has no fixed block time to convert one into the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LockLimit {
-    /// Most finalized blocks from a job's proposal to its payment deadline.
-    pub payment_blocks: u64,
-    /// Longest unilateral close wait `max(W, E)`, in finalized blocks.
-    pub close_window: u64,
-    /// Highest missed-turn penalty accepted on this side.
-    pub max_miss_penalty: u64,
-    /// Fewest finalized blocks accepted for filing evidence.
-    pub min_filing_blocks: u64,
-    /// Shortest real time a response window must span after its Start's
-    /// block, measured against sampled certified block intervals. The
-    /// default is the watcher's poll, the longest it can take to see a Start.
-    pub min_response_wait: Duration,
-    /// Accept a provider deposit that is not covered.
-    pub allow_uncovered_deposit: bool,
-}
-
-impl Default for LockLimit {
-    fn default() -> Self {
-        Self {
-            payment_blocks: 10_000,
-            close_window: 10_000,
-            max_miss_penalty: 0,
-            min_filing_blocks: 0,
-            min_response_wait: OBSERVATION_POLL,
-            allow_uncovered_deposit: false,
-        }
-    }
-}
-
 /// Options shared by all jobs on a paid channel.
 #[derive(Clone)]
 pub struct PaidWorkOptions {
@@ -105,8 +70,8 @@ pub struct PaidWorkOptions {
     /// The most a job may cost. A quote above it is refused; a job's own
     /// signed price must equal the price the provider quotes.
     pub expected_price: u64,
-    /// Offers that could lock funds for longer are refused before funding.
-    pub max_lock: LockLimit,
+    /// Every quoted term is held to these limits before funding.
+    pub acceptance: hellas_channel::model::acceptance::TermsAcceptance,
     /// Bounds retries while a provider is not ready; `None` waits until done.
     /// A session's overall lifetime is controlled by its caller.
     pub timeout: Option<Duration>,
@@ -141,25 +106,11 @@ pub type QuoteObserver = Arc<dyn Fn(&PaidQuote) + Send + Sync>;
 /// Funding constraints shared by native and gateway session opening.
 #[derive(Clone, Default)]
 pub struct SessionFundingOptions {
-    /// Maximum actual funding for a newly quoted channel. Reopening a retained
-    /// channel does not reserve or fund again and does not apply this cap.
-    pub max_funding: Option<u64>,
     /// Durable application reservation for fresh funding; omitted for callers
     /// that do not need an application-level reservation.
     pub approval: Option<Arc<dyn FundingApproval>>,
     /// Display or record the accepted terms before prompting the owner.
     pub on_quote: Option<QuoteObserver>,
-}
-
-impl SessionFundingOptions {
-    pub(crate) fn check_quote(&self, funding_value: u64) -> Result<()> {
-        if self.max_funding.is_some_and(|limit| funding_value > limit) {
-            return Err(PaidClientError::InvalidOptions(
-                "quote exceeds caller funding cap",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Chain reads keep their recovery bound even when the caller sets none.
@@ -633,7 +584,6 @@ impl PaidWorkSession {
                         .await?
                     }
                 };
-                funding.check_quote(quote.funding_value)?;
                 if let Some(job) = intent.job.as_deref() {
                     job.check_policy(&quote.policy)?;
                 }
@@ -669,7 +619,7 @@ impl PaidWorkSession {
         store.set_content_store(args.content.clone());
         signed.check()?;
         let policy = signed.offer().policy.clone();
-        offer::check_policy(&args, &policy, signed.offer().proposal.terms())?;
+        offer::check_offer(&args, &policy, signed.offer().proposal.terms())?;
         if let Some(job) = intent.job.as_deref() {
             job.check_policy(&policy)?;
         }

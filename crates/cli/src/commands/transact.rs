@@ -3,6 +3,7 @@ use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
+use hellas_channel::model::acceptance::{FundingLimit, OwnRemainder, TermsAcceptance};
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
 use hellas_rpc::Assurance;
 use hellas_sdk::BackendState;
@@ -10,7 +11,7 @@ use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::{LockLimit, PaidQuote, PaidWorkOptions},
+    paid_client::{PaidQuote, PaidWorkOptions},
 };
 use std::{
     io::Write as _,
@@ -163,21 +164,35 @@ pub struct ClientArgs {
     timeout: Option<Duration>,
     /// Refuse a provider whose payment deadline is more than this many
     /// finalized blocks after a job's proposal.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
     max_payment_blocks: u64,
     /// Maximum unilateral wait after a contest starts, in finalized blocks.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().close_window)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_close_window)]
     max_close_window: u64,
+    /// Most finalized blocks from now to the channel's horizon.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_horizon_blocks)]
+    max_horizon_blocks: u64,
+    /// Most this buyer funds one channel with, collateral and fees included.
+    /// Defaults to --max-deposit plus 100 jobs at the quoted price. Zero
+    /// reuses an open channel and never funds a new one.
+    #[arg(long, requires = "provider", conflicts_with = "access")]
+    max_funding: Option<u64>,
+    /// Most collateral the buyer posts. Zero posts none.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_deposit)]
+    max_deposit: u64,
     /// Maximum penalty the buyer accepts for missing an answer.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().max_miss_penalty)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_miss_penalty)]
     max_miss_penalty: u64,
     /// Minimum filing opportunity, in blocks, on a secured channel.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = LockLimit::default().min_filing_blocks)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().min_filing_blocks)]
     min_filing_blocks: u64,
     /// Shortest real time the provider's response window must span, judged
     /// from observed block production. Defaults to the watcher's poll interval.
     #[arg(long, requires = "provider", conflicts_with = "access", value_parser = duration)]
     min_response_wait: Option<Duration>,
+    /// Least the provider forfeits for a proven violation of a job.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().min_counterparty_violation)]
+    min_provider_violation_penalty: u64,
     /// Accept counterparty terms whose deposit does not fully deter all simultaneous faults.
     #[arg(long, requires = "provider", conflicts_with = "access")]
     allow_uncovered_deposit: bool,
@@ -318,15 +333,23 @@ impl ClientArgs {
             apple_policy: self.apple_policy()?,
             assurance,
             expected_price: price,
-            max_lock: LockLimit {
-                payment_blocks: self.max_payment_blocks,
-                close_window: self.max_close_window,
+            acceptance: TermsAcceptance {
+                max_payment_blocks: self.max_payment_blocks,
+                max_close_window: self.max_close_window,
+                max_horizon_blocks: self.max_horizon_blocks,
+                max_funding: self
+                    .max_funding
+                    .map_or(TermsAcceptance::default().max_funding, FundingLimit::Total),
+                max_deposit: self.max_deposit,
                 max_miss_penalty: self.max_miss_penalty,
                 min_filing_blocks: self.min_filing_blocks,
                 min_response_wait: self
                     .min_response_wait
-                    .unwrap_or(LockLimit::default().min_response_wait),
-                allow_uncovered_deposit: self.allow_uncovered_deposit,
+                    .unwrap_or(TermsAcceptance::default().min_response_wait),
+                min_counterparty_violation: self.min_provider_violation_penalty,
+                allow_uncovered: self.allow_uncovered_deposit,
+                works: false,
+                own_remainder: OwnRemainder::OwnerOrNowhere,
             },
             timeout: self.timeout,
         })

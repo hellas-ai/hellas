@@ -50,7 +50,7 @@ impl Confirmed {
 }
 
 /// Whether a certified timestamp is recent enough to establish live coverage.
-pub(crate) fn certified_recent(certified_at_ms: u64) -> bool {
+pub fn certified_recent(certified_at_ms: u64) -> bool {
     Confirmed::new(certified_at_ms)
         .age()
         .is_some_and(|age| age < OBSERVATION_MAX_AGE)

@@ -107,7 +107,12 @@ impl OfferTiming {
 pub struct OfferPolicy {
     pub channel_lifetime_blocks: u64,
     pub max_open_offers: u32,
-    #[serde(default = "default_fee_payer", with = "FeePayer")]
+    /// Shortest real time an offered response window must span at the
+    /// latest certified block rate: the longest this provider's watcher
+    /// takes to see a Start. Defaults to the watcher poll.
+    #[serde(default = "watcher_poll_ms")]
+    pub min_response_wait_ms: u64,
+    #[serde(default = "default_fee_payer", with = "SideName")]
     pub fee_payer: Side,
     #[serde(with = "side_policy")]
     pub a: SideTerms,
@@ -119,11 +124,14 @@ pub struct OfferPolicy {
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Side")]
-enum FeePayer {
+pub(super) enum SideName {
     A,
     B,
 }
 
+const fn watcher_poll_ms() -> u64 {
+    crate::work::OBSERVATION_POLL_MS
+}
 const fn redelegate() -> bool {
     true
 }
@@ -286,6 +294,40 @@ impl PaidPolicy {
         Ok(())
     }
 }
+impl PaidPolicy {
+    /// The provider's limits, run on the terms it is about to quote or
+    /// grant. Its own windows, both sides' collateral and where its own
+    /// forfeits go come from this policy, so those limits are the policy's
+    /// own values; what the payer
+    /// chooses (the horizon, its keys and delegation) and the block rate the
+    /// windows meet are what the check decides.
+    pub fn acceptance(
+        &self,
+        timing: &ChannelTiming,
+        own_funding: u64,
+    ) -> super::acceptance::TermsAcceptance {
+        let b = &self.offers.b;
+        super::acceptance::TermsAcceptance {
+            min_response_wait: std::time::Duration::from_millis(self.offers.min_response_wait_ms),
+            max_payment_blocks: timing
+                .admission
+                .saturating_add(timing.dispatch)
+                .saturating_add(timing.delivery)
+                .saturating_add(timing.grace),
+            max_close_window: timing.response.max(timing.evidence),
+            min_filing_blocks: timing.filing,
+            max_horizon_blocks: self.offers.channel_lifetime_blocks,
+            max_funding: super::acceptance::FundingLimit::Total(own_funding),
+            max_deposit: b.deposit,
+            max_miss_penalty: b.penalty.miss,
+            works: true,
+            own_remainder: super::acceptance::OwnRemainder::Exactly(b.route.remainder),
+            allow_uncovered: true,
+            min_counterparty_violation: self.offers.a.penalty.violation,
+        }
+    }
+}
+
 impl StoredPaidPolicy {
     pub fn provider_policy(
         &self,

@@ -16,36 +16,13 @@ pub enum PaidClientError {
     )]
     PriceAbove { quoted: u64, maximum: u64 },
     #[error(
-        "provider's payment deadline is {quoted} finalized blocks after a job's proposal, more than the {maximum} you accept. Nothing was signed or paid."
+        "{}. Nothing was signed or paid.",
+        hellas_channel::model::acceptance::TermsRefused { by: hellas_kernel::Side::A, refusal: *.0 }
+            .read_by(hellas_kernel::Side::A)
     )]
-    PaymentBlocksAbove { quoted: u64, maximum: u64 },
-    #[error(
-        "provider's close window is {quoted} finalized blocks, longer than the {maximum} you accept. Nothing was signed or paid."
-    )]
-    CloseWindowAbove { quoted: u64, maximum: u64 },
-    #[error(
-        "your missed-turn penalty is {quoted}, more than the {maximum} you accept. Nothing was signed or paid."
-    )]
-    MissPenaltyAbove { quoted: u64, maximum: u64 },
-    #[error(
-        "provider's filing window is {quoted} finalized blocks, fewer than the {minimum} you require. Nothing was signed or paid."
-    )]
-    FilingBelow { quoted: u64, minimum: u64 },
-    #[error(
-        "provider's response window is {quoted} finalized blocks, fewer than the {minimum} this watcher needs to answer a close. Nothing was signed or paid."
-    )]
-    ResponseBelow { quoted: u64, minimum: u64 },
-    #[error(
-        "no certified block interval of 10 ms to 60 s was available to size the response window. Nothing was signed or paid."
-    )]
-    BlockRateUnavailable,
-    #[error(
-        "provider's deposit is uncovered (deposit shortfall {}, violation penalty shortfall {}). Nothing was signed or paid.",
-        .0.deposit, .0.violation
-    )]
-    UncoveredDeposit(hellas_kernel::Shortfall),
-    #[error("provider refused offer request ({0}). Nothing was paid.")]
-    OfferRefused(i32),
+    TermsRefused(hellas_channel::model::acceptance::TermsRefusal),
+    #[error("{0}. Nothing was paid.")]
+    OfferRefused(hellas_channel::model::offer::OfferRefusal),
     #[error(transparent)]
     Offer(#[from] hellas_channel::model::offer::PaidOfferError),
     #[error("invalid paid-work options: {0}")]

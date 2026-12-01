@@ -212,6 +212,15 @@ fn provider_enrollment(identity: &NodeIdentity) -> hellas_rpc::ProviderEnrollmen
     )
 }
 
+/// The same options with fresh funding limited to `max_funding`; zero only
+/// reopens a retained channel.
+fn capped(options: &PaidWorkOptions, max_funding: u64) -> PaidWorkOptions {
+    let mut options = options.clone();
+    options.acceptance.max_funding =
+        hellas_channel::model::acceptance::FundingLimit::Total(max_funding);
+    options
+}
+
 /// A valid, root-signed enrollment of the same node that the provider does not present.
 fn other_provider(options: &PaidWorkOptions) -> PaidWorkOptions {
     let other = enrollment(
@@ -407,6 +416,8 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
             },
             channel_lifetime_blocks: CHANNEL_LIFETIME,
             max_open_offers: 2,
+            // The fixture chain seals far faster than a watcher polls.
+            min_response_wait_ms: 0,
             redelegate_payout: true,
         },
     }
@@ -816,15 +827,17 @@ async fn check_client_funding(devnet: &Devnet, approvals: &Approvals, expected: 
         let scope = out
             .delegation()
             .scope()
-            .expect("the owner explicitly authorizes the quoted deposit");
+            .expect("the owner explicitly authorizes its own deposit limit");
+        assert_eq!(out.delegate(), Some(client_settlement().party_key()));
         assert_eq!(
-            out.delegation(),
-            hellas_channel::model::setup::funding_delegation(
-                CLIENT_FUNDING,
-                paid_policy().offers.a,
-                client_settlement().party_key(),
-                scope.expiry
-            )
+            scope,
+            hellas_kernel::DepositScope {
+                max_deposit: CLIENT_DEPOSIT,
+                max_award: CLIENT_DEPOSIT,
+                remainder: hellas_kernel::PayoutDestination::commitment(None),
+                max_job_price: 0,
+                expiry: scope.expiry,
+            }
         );
         let change = reshape.outputs().as_slice()[1];
         assert_eq!(change.owner(), CLIENT_OWNER.key().into_kernel());
@@ -1191,9 +1204,10 @@ async fn paid_fixture_for(
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: PRICE,
-        // The fixture chain seals far faster than a watcher polls.
-        max_lock: hellas_sdk::paid_client::LockLimit {
+        acceptance: hellas_channel::model::acceptance::TermsAcceptance {
+            // The fixture chain seals far faster than a watcher polls.
             min_response_wait: std::time::Duration::ZERO,
+            max_deposit: CLIENT_DEPOSIT,
             ..Default::default()
         },
         timeout: Some(Duration::from_secs(120)),
@@ -1317,9 +1331,16 @@ async fn paid_setup(
     // it need not lose a scheduling race to the proof-attempt observer.
     if never_catches_up {
         let error = (&mut open).await.err().expect("proof reads remain bounded");
+        // A payer posting collateral scopes it from a certified height,
+        // so it asks for no quote while no proof can be read.
         assert!(
-            matches!(error, hellas_sdk::paid_client::PaidClientError::Owner(hellas_sdk::client_owner::ClientOwnerError::Timeout(timeout)) if Some(timeout) == options.timeout),
-            "typed proof read expiry: {error}"
+            matches!(
+                error,
+                hellas_sdk::paid_client::PaidClientError::MissingState(
+                    "a certified height to bound the deposit scope"
+                )
+            ),
+            "typed proof read refusal: {error}"
         );
         assert!(
             approvals.0.lock().unwrap().is_empty(),

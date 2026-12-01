@@ -38,14 +38,13 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
                 job.digest(),
             );
             let mut session = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: None,
                 },
             )
@@ -224,14 +223,13 @@ fn paid_attempt_reopens_after_input_is_purged() {
             let mut attempt = ExecutionAttempt::reopen_paid(&path, job, input, price).unwrap();
             assert_eq!(attempt.inspect().unwrap().work, Some(work));
             let mut session = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Retained,
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: None,
                 },
             )
@@ -479,17 +477,16 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             let path = paid_path(&case, &job, "executor");
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
             let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let executor = |attempt, max_funding, settle| Executor {
+            let executor = |attempt, options, settle| Executor {
                 backend: hellas_sdk::Backend::paid(
                     None,
-                    case.options.clone(),
+                    options,
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                 ),
                 funding: SessionFundingOptions {
                     on_quote: None,
-                    max_funding,
                     approval: None,
                 },
                 attempt: Some(attempt),
@@ -503,7 +500,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 })
             };
             let attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE).unwrap();
-            let refused = executor(attempt, Some(0), false)
+            let refused = executor(attempt, capped(&case.options, 0), false)
                 .run(
                     &job,
                     &signer,
@@ -515,14 +512,16 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 .await;
             assert!(matches!(
                 refused,
-                Err(ExecutionError::Paid(PaidClientError::InvalidOptions(_)))
+                Err(ExecutionError::Paid(PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )))
             ));
             let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             assert!(!attempt.inspect().unwrap().target_bound);
             let completed = sealing_while(
                 &mut case.devnet,
                 PAID_JOB_SEAL_PERIOD,
-                Box::pin(executor(attempt, None, false).run(
+                Box::pin(executor(attempt, case.options.clone(), false).run(
                     &job,
                     &signer,
                     None,
@@ -539,7 +538,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             assert!(attempt.inspect().unwrap().reported);
             // Nothing is sealed while settling: finality never arrives.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let replayed = executor(attempt, None, true)
+            let replayed = executor(attempt, case.options.clone(), true)
                 .run(
                     &job,
                     &signer,
@@ -593,13 +592,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut mismatch,
                     job.input(),
-                    elsewhere,
+                    capped(&elsewhere, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(CLIENT_FUNDING),
                         approval: Some(gate.clone())
                     }
                 )
@@ -615,18 +613,19 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, 0),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(0),
                         approval: None
                     },
                 )
                 .await,
-                Err(ExecutionError::Paid(PaidClientError::InvalidOptions(_)))
+                Err(ExecutionError::Paid(PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )))
             ));
             assert!(case.approvals.0.lock().unwrap().is_empty());
             assert!(!unfunded.inspect().unwrap().target_bound);
@@ -634,13 +633,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(CLIENT_FUNDING),
                         approval: Some(gate.clone())
                     }
                 )
@@ -662,13 +660,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(CLIENT_FUNDING),
                         approval: Some(gate.clone()),
                     },
                 ),
@@ -693,13 +690,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 let mut session = open_attempt(
                     &mut attempt,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, if n == 0 { CLIENT_FUNDING } else { 0 }),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(if n == 0 { CLIENT_FUNDING } else { 0 }),
                         approval: None,
                     },
                 )
@@ -785,13 +781,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut attempt,
                     wrong.input(),
-                    case.options.clone(),
+                    capped(&case.options, 0),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(0),
                         approval: None
                     },
                 )
@@ -811,13 +806,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut attempt,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, 0),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(0),
                         approval: None,
                     },
                 ),
@@ -916,13 +910,12 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             let mut session = open_attempt(
                 &mut attempt,
                 job.input(),
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: None,
                 },
             )
@@ -1049,13 +1042,12 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             let mut session = open_attempt(
                 &mut attempt,
                 job.input(),
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: None,
                 },
             )
@@ -1296,13 +1288,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut first_attempt,
             first.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
                 on_quote: None,
-                max_funding: Some(0),
                 approval: None,
             },
         )
@@ -1348,13 +1339,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut second_attempt,
             second.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
                 on_quote: None,
-                max_funding: Some(0),
                 approval: None,
             },
         )
@@ -1387,13 +1377,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut first_attempt,
             first.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
                 on_quote: None,
-                max_funding: Some(0),
                 approval: None,
             },
         )

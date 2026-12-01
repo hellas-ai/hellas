@@ -13,11 +13,11 @@ use hellas_kernel::{
 
 use super::*;
 use hellas_chain::LightClient as _;
-use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
+use hellas_channel::model::acceptance::{Offered, TermsRefusal, TermsRefused, check_scope};
+use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{CoinId, Key, MAX_PARTY_INPUTS};
 use hellas_rpc::pb::work::{
-    OfferGranted, OfferRefusalCode, OfferRefused, Quote, RequestOfferRequest, RequestOfferResponse,
-    request_offer_response::Outcome,
+    OfferGranted, Quote, RequestOfferRequest, RequestOfferResponse, request_offer_response::Outcome,
 };
 use std::collections::BTreeSet;
 
@@ -169,13 +169,16 @@ fn invalid() -> WireStatus {
 fn unavailable(error: impl std::fmt::Display) -> WireStatus {
     WireStatus::new(hellas_wire::WireCode::Unavailable, error.to_string())
 }
-fn refused(code: OfferRefusalCode, required: u64) -> RequestOfferResponse {
-    RequestOfferResponse {
-        outcome: Some(Outcome::Refused(OfferRefused {
-            code: code as i32,
-            required,
-        })),
-    }
+fn refused(refusal: OfferRefusal) -> Result<RequestOfferResponse, WireStatus> {
+    Ok(RequestOfferResponse {
+        outcome: Some(Outcome::Refused(refusal.to_wire().map_err(unavailable)?)),
+    })
+}
+/// The terms refused by `by`'s limits, logged as this provider reads it.
+fn refused_terms(by: Side, refusal: TermsRefusal) -> Result<RequestOfferResponse, WireStatus> {
+    let terms = TermsRefused { by, refusal };
+    debug!(refusal = %terms.read_by(Side::B), "offer terms refused");
+    refused(OfferRefusal::Terms(terms))
 }
 fn granted(offer: &SignedPaidOffer) -> Result<RequestOfferResponse, WireStatus> {
     Ok(RequestOfferResponse {
@@ -273,6 +276,10 @@ impl OfferAllocator {
             .iter()
             .map(|c| CoinId::from_bytes(c.as_slice().try_into().expect("checked coin")))
             .collect::<Vec<_>>();
+        let client_delegation = CoinDelegation::decode_exact(&request.client_delegation)
+            .ok()
+            .filter(|delegation| delegation.key() == Some(Key::from_bytes(key)))
+            .ok_or_else(invalid)?;
         if coins.iter().collect::<BTreeSet<_>>().len() != coins.len() {
             return Err(invalid());
         }
@@ -293,10 +300,10 @@ impl OfferAllocator {
         let mut registry = self.registry.lock().await;
         let current = self.authority.paid_policy().await.map_err(unavailable)?;
         let Some(current) = current else {
-            return Ok(refused(OfferRefusalCode::NoPolicy, 0));
+            return refused(OfferRefusal::NoPolicy);
         };
         if !current.enabled && registry.is_empty() {
-            return Ok(refused(OfferRefusalCode::NoPolicy, 0));
+            return refused(OfferRefusal::NoPolicy);
         }
         current.policy.check().map_err(unavailable)?;
         if current.policy.offers.channel_lifetime_blocks
@@ -305,10 +312,8 @@ impl OfferAllocator {
             return Err(unavailable("offer lifetime exceeds chain maximum"));
         }
         let chain = self.chain.client().await.map_err(unavailable)?;
-        let tip = chain
-            .get_latest_block()
+        let tip = crate::client_chain::certified_tip(&chain)
             .await
-            .map_err(unavailable)?
             .ok_or_else(|| unavailable("no finalized state"))?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
@@ -359,7 +364,7 @@ impl OfferAllocator {
         // Retained offers above remain resumable under their signed terms.
         // Disabling the policy only stops new quotes and deposit allocations.
         if !current.enabled {
-            return Ok(refused(OfferRefusalCode::NoPolicy, 0));
+            return refused(OfferRefusal::NoPolicy);
         }
         let quoted = if request.quoted_terms.is_empty() {
             if !coins.is_empty() {
@@ -370,7 +375,7 @@ impl OfferAllocator {
             Some(ChannelTerms::decode_exact(&request.quoted_terms).map_err(|_| invalid())?)
         };
         if open >= current.policy.offers.max_open_offers {
-            return Ok(refused(OfferRefusalCode::OfferLimit, 0));
+            return refused(OfferRefusal::OfferLimit);
         }
         let now = BlockHeight::new(tip.height);
         let offers = &current.policy.offers;
@@ -479,7 +484,9 @@ impl OfferAllocator {
                 }
                 after = page.next_holdings();
                 if after.is_none() {
-                    return Ok(refused(OfferRefusalCode::NoFundingAvailable, b_required));
+                    return refused(OfferRefusal::NoFundingAvailable {
+                        required: b_required,
+                    });
                 }
             }
         }
@@ -487,13 +494,39 @@ impl OfferAllocator {
         let required = preliminary
             .funding_value(Side::A, now, input_count, hellas_chain::domain::KERNEL_FEES)
             .map_err(|_| invalid())?;
-        let a = hellas_channel::model::setup::funding_delegation(
-            required,
-            offers.a,
-            client_node,
-            expiry,
-        );
+        // The client's owner, not this policy, scopes the client's funding.
+        let a = if required == 0 {
+            CoinDelegation::None
+        } else {
+            client_delegation
+        };
+        if offers.a.deposit > 0
+            && let Err(refusal) = check_scope(a.scope().as_ref(), &offers.a, now, expiry)
+        {
+            return refused_terms(Side::A, refusal);
+        }
         let terms = make_terms(a, provider_delegation);
+        let acceptance = current.policy.acceptance(&policy.timing, b_required);
+        match acceptance.check(Offered {
+            terms: &terms,
+            own: Side::B,
+            now,
+            block_ms: tip.rate.as_ref().map(|rate| rate.planning_ms),
+            own_funding: b_required,
+            price: policy.fixed_price,
+        }) {
+            Ok(_) => {}
+            Err(refusal @ TermsRefusal::BlockRateUnavailable) => {
+                return Err(unavailable(
+                    TermsRefused {
+                        by: Side::B,
+                        refusal,
+                    }
+                    .read_by(Side::B),
+                ));
+            }
+            Err(refusal) => return refused_terms(Side::B, refusal),
+        }
         if let Some(quoted) = quoted {
             if quoted != terms {
                 return Err(invalid());
@@ -516,18 +549,18 @@ impl OfferAllocator {
             let mut total = 0u64;
             for id in &coins {
                 let Some(coin) = funding.coin(*id).map_err(WireStatus::from)? else {
-                    return Ok(refused(OfferRefusalCode::NeedsFunding, required));
+                    return refused(OfferRefusal::NeedsFunding { required });
                 };
                 if coin.owner != Key::from_bytes(principal).into() || coin.delegation != a {
-                    return Ok(refused(OfferRefusalCode::NeedsFunding, required));
+                    return refused(OfferRefusal::NeedsFunding { required });
                 }
                 total = total.checked_add(coin.value).ok_or_else(invalid)?;
             }
             if total != required {
-                return Ok(refused(OfferRefusalCode::NeedsFunding, required));
+                return refused(OfferRefusal::NeedsFunding { required });
             }
         } else if required != 0 {
-            return Ok(refused(OfferRefusalCode::NeedsFunding, required));
+            return refused(OfferRefusal::NeedsFunding { required });
         }
         let allocation = Funding::new(
             crate::work_config::coin_list(&coins).ok_or_else(invalid)?,

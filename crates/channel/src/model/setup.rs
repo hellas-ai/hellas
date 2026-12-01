@@ -98,32 +98,6 @@ pub struct ProviderChannelPolicy {
     pub timing: ChannelTiming,
 }
 
-/// Least authority needed by a node to fund this side's quoted deposit.
-pub fn funding_delegation(
-    funding_value: u64,
-    side: SideTerms,
-    signer: hellas_kernel::Key,
-    expiry: BlockHeight,
-) -> hellas_kernel::CoinDelegation {
-    use hellas_kernel::{CoinDelegation, DepositScope, PayoutDestination};
-    if funding_value == 0 {
-        return CoinDelegation::None;
-    }
-    if side.deposit == 0 {
-        return CoinDelegation::Plain(signer);
-    }
-    CoinDelegation::Scoped(
-        signer,
-        DepositScope {
-            max_deposit: side.deposit,
-            max_award: side.route.award,
-            remainder: PayoutDestination::commitment(side.route.remainder),
-            max_job_price: side.job_price_max,
-            expiry,
-        },
-    )
-}
-
 impl ProviderChannelPolicy {
     pub fn payment_terms(
         &self,

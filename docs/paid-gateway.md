@@ -59,7 +59,15 @@ dispatch, delivery and grace. The response window W is the number of blocks to
 answer a turn. The evidence window E is the earliest contested close after the
 first record. On a secured channel E must cover admission + dispatch + delivery
 + the promised filing margin F. The example commits W = 600 and E = F = 0.
-Explicit W must allow at least two blocks. When a standing policy omits W,
+Explicit W must allow at least two blocks. Before quoting or granting, the
+provider also refuses a W that spans less than `offers.min_response_wait_ms`
+(default: its watcher poll, 7,500) at the latest certified block rate, a
+horizon too near for one job, and a buyer signing with its own settlement key.
+The buyer's request carries the funding delegation its owner will sign; the
+provider puts it in the buyer's party unchanged and refuses terms it does not
+admit. Its refusal names the term, the offered value and the limit, and the
+buyer's client adds the flag that sets that limit when the limit is its own.
+When a standing policy omits W,
 the provider budgets ten minutes at the faster of two consecutive certified
 intervals spanning up to sixteen blocks. Both samples must average 10 ms to
 60 s per block. The budget assumes at most one watcher poll (7.5 s) per block,
@@ -116,11 +124,15 @@ transaction and payment journals, and prints decoded text.
 Each paid job derives its acceptance, dispatch, delivery and payment deadlines
 from its finalized proposal height and the channel's signed timing margins.
 Payment must fall strictly before the channel admission horizon. The provider's
-`channel_lifetime_blocks` sets the span to that horizon on new offers. The
-client checks job duration against `--max-payment-blocks` and max(W, E) against
-`--max-close-window`, both in finalized blocks. It also checks `--max-miss-penalty`
-and `--min-filing-blocks`, and refuses a response window that observed block
-production says spans less than `--min-response-wait` (default: the watcher's
+`channel_lifetime_blocks` sets the span to that horizon on new offers. Both
+sides hold the complete terms to the same kind of limits before signing. The
+client checks job duration against `--max-payment-blocks`, the horizon against
+`--max-horizon-blocks`, and max(W, E) against `--max-close-window`, all in
+finalized blocks. It also checks its funding, deposit and missed-turn penalty
+against `--max-funding`, `--max-deposit` and `--max-miss-penalty`, the
+provider's stake against `--min-provider-violation-penalty` and, on a staked
+channel, `--min-filing-blocks`. It refuses a response window that observed
+block production says spans less than `--min-response-wait` (default: the watcher's
 poll). A quote reports each side's cap, deposit, penalties, award, remainder,
 highest job price and coverage. The maximum unilateral wait
 counts from the first record. Its wall-clock estimate uses observed block

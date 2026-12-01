@@ -133,15 +133,26 @@ Paid jobs act for the home's principal key, `<home>/principal.key`, created on
 first use; `--passkey FILE` points at a key held outside the home. `hellas
 faucet [--amount N]` pays it devnet coins from a random public faucet account
 and waits until the payment is final. The signed channel terms determine job deadlines from the finalized proposal
-height. `--max-payment-blocks` bounds the job interval. `--max-close-window`
-bounds the maximum unilateral wait after a start, max(response, evidence),
-in finalized blocks. `--max-miss-penalty` caps the buyer's missed-turn charge.
-`--min-filing-blocks` sets the minimum filing margin. `--min-response-wait`
-refuses a response window shorter than this much observed block production;
-the default is the watcher's poll interval, so a close can always be answered.
+height. Before funding, the buyer holds every quoted term to its own limits.
+`--max-payment-blocks` bounds the job interval and `--max-horizon-blocks`
+(default 100,000) the blocks to the channel horizon; a horizon too near for
+one job is refused. `--max-close-window` bounds the maximum unilateral wait
+after a start, max(response, evidence), in finalized blocks.
+`--min-response-wait` refuses a response window shorter than this much
+observed block production; the default is the watcher's poll interval, so a
+close can always be answered. `--min-filing-blocks` sets the minimum filing
+margin against a staked provider. `--max-funding` caps what one channel
+locks, fees included; the default is `--max-deposit` plus 100 jobs at the
+quoted price, and zero only reuses an open channel. `--max-deposit` (default
+0) caps the buyer's collateral, and the owner's funding delegation is scoped
+to it, not to the provider's terms. `--max-miss-penalty` caps the buyer's
+missed-turn charge. The buyer's own forfeits may go only to its own owner.
+`--min-provider-violation-penalty` (default 0) is the least the provider must
+forfeit for a proven violation.
 `--allow-uncovered-deposit` accepts counterparty terms that leave some
 simultaneously provable penalties discounted or make a violation cheaper than
-an understatement. Quotes show these terms before funding. Wall-clock
+an understatement. A buyer may buy from a provider with the same owner, never
+with the same settlement key. Quotes show these terms before funding. Wall-clock
 estimates use the observed block rate. `--timeout` controls the caller's own wait.
 
 The default chain is the shipped devnet. Select a compiled chain with
@@ -528,7 +539,7 @@ The SDK's `execution` module provides `ExecutionAttempt` and a borrowed
 attempt at a caller-owned private path with the original `JobInput` and exact
 `ExecutionTerms`. For a new paid attempt, `open_paid_session` binds the target
 before selecting its channel. A retained channel uses its signed policy without
-a fresh quote or funding approval; a zero funding cap permits that reuse.
+a fresh quote or funding approval; a zero `max_funding` permits only that reuse.
 Fresh funding checks the actual quote and approval before owner signing. Grant callers use
 `open_grant_session` with the selected resource. Use a new path for each
 intentional execution; an existing path binds the original input, target and

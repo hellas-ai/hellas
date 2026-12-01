@@ -86,10 +86,11 @@ impl WorkSetupHandler for UnmountedWork {
         Ok(hellas_rpc::pb::work::RequestOfferResponse {
             outcome: Some(
                 hellas_rpc::pb::work::request_offer_response::Outcome::Refused(
-                    hellas_rpc::pb::work::OfferRefused {
-                        code: hellas_rpc::pb::work::OfferRefusalCode::NoPolicy as i32,
-                        required: 0,
-                    },
+                    hellas_channel::model::offer::OfferRefusal::NoPolicy
+                        .to_wire()
+                        .map_err(|error| {
+                            WireStatus::new(WireCode::Unavailable, error.to_string())
+                        })?,
                 ),
             ),
         })

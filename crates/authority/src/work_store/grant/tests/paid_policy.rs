@@ -45,6 +45,7 @@ fn paid() -> PaidPolicy {
             b: side(0, 0, 0, 10),
             channel_lifetime_blocks: 200,
             max_open_offers: 2,
+            min_response_wait_ms: 7_500,
             redelegate_payout: true,
         },
     }

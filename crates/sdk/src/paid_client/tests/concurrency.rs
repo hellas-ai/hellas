@@ -144,7 +144,7 @@ async fn paid_concurrency(cancel: bool) {
                 apple_policy: Default::default(),
                 assurance: Assurance::ProducerSigned,
                 expected_price: PRICE,
-                max_lock: Default::default(),
+                acceptance: Default::default(),
                 timeout: None,
             },
             descriptor: fixture.descriptor.clone(),
@@ -501,7 +501,7 @@ pub(crate) async fn cached_paid_backend() -> (
         apple_policy: Default::default(),
         assurance: Assurance::ProducerSigned,
         expected_price: PRICE,
-        max_lock: Default::default(),
+        acceptance: Default::default(),
         timeout: None,
     };
     let owner = Arc::new(

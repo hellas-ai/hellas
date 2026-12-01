@@ -281,7 +281,7 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
 }
 
 #[tokio::test]
-async fn a_quote_checks_collateral_price_and_lock_duration_before_funding() {
+async fn a_quote_above_the_accepted_price_is_refused_before_funding() {
     let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
     let fixture = crate::test_support::PaidFixture::on_network(policy.network);
     let config = fixture.config.clone();
@@ -295,107 +295,25 @@ async fn a_quote_checks_collateral_price_and_lock_duration_before_funding() {
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: policy.fixed_price,
-        max_lock: Default::default(),
+        acceptance: Default::default(),
         timeout: Some(Duration::from_secs(30)),
     };
-    let mut terms = policy.payment_terms(
+    let terms = policy.payment_terms(
         fixture.proposal.parties(),
         BlockHeight::new(500),
         fixture.proposal.terms().side,
         Side::A,
     );
-    terms.side[0].penalty.miss = 0;
-    let deadlines = super::offer::check_policy(&args, &policy, &terms).unwrap();
-    let exact = LockLimit {
-        payment_blocks: deadlines.payment.get(),
-        close_window: terms.timing.response.max(terms.timing.evidence),
-        ..Default::default()
-    };
-    let at = PaidWorkOptions {
-        max_lock: exact,
-        ..args.clone()
-    };
-    assert_eq!(
-        super::offer::check_policy(&at, &policy, &terms).unwrap(),
-        deadlines
-    );
-    for bound in [
-        LockLimit {
-            payment_blocks: exact.payment_blocks - 1,
-            ..exact
-        },
-        LockLimit {
-            close_window: exact.close_window - 1,
-            ..exact
-        },
-        LockLimit {
-            min_filing_blocks: terms.timing.filing + 1,
-            ..exact
-        },
-    ] {
-        assert!(
-            super::offer::check_policy(
-                &PaidWorkOptions {
-                    max_lock: bound,
-                    ..args.clone()
-                },
-                &policy,
-                &terms
-            )
-            .is_err()
-        );
-    }
+    super::offer::check_offer(&args, &policy, &terms).unwrap();
     let cheaper = PaidWorkOptions {
         expected_price: policy.fixed_price - 1,
-        ..args.clone()
+        ..args
     };
     assert!(matches!(
-        super::offer::check_policy(&cheaper, &policy, &terms),
+        super::offer::check_offer(&cheaper, &policy, &terms),
         Err(PaidClientError::PriceAbove { .. })
     ));
-    terms.side[0].penalty.miss = 1;
-    assert!(super::offer::check_policy(&at, &policy, &terms).is_err());
-    terms.side[0].penalty.miss = 0;
-    terms.side[1].deposit = 1;
-    assert!(super::offer::check_policy(&at, &policy, &terms).is_err());
-    assert!(
-        super::offer::check_policy(
-            &PaidWorkOptions {
-                max_lock: LockLimit {
-                    allow_uncovered_deposit: true,
-                    ..exact
-                },
-                ..at
-            },
-            &policy,
-            &terms
-        )
-        .is_ok()
-    );
     assert!(!journal_root.exists());
-}
-
-#[test]
-fn a_quote_needs_a_response_window_the_watcher_can_answer() {
-    use super::offer::check_response;
-    let wait = LockLimit::default().min_response_wait;
-    let rate = crate::client_chain::BlockRate {
-        mean_ms: 1_500,
-        planning_ms: 1_000,
-    };
-    // A 7.5 s poll spans 8 one-second blocks; the answer lands after the block it saw.
-    assert!(matches!(
-        check_response(wait, 9, Some(&rate)),
-        Err(PaidClientError::ResponseBelow {
-            quoted: 9,
-            minimum: 10
-        })
-    ));
-    check_response(wait, 10, Some(&rate)).unwrap();
-    assert!(matches!(
-        check_response(wait, 10, None),
-        Err(PaidClientError::BlockRateUnavailable)
-    ));
 }
 
 async fn serve_open<M>(
@@ -804,22 +722,19 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
                                     );
                                     let mut sides =
                                         hellas_channel::test_support::channel::payment_terms().side;
-                                    sides[0].penalty.miss = 0;
+                                    // The client posts no collateral by default.
+                                    sides[0] = hellas_kernel::SideTerms {
+                                        cap: sides[0].cap,
+                                        ..Default::default()
+                                    };
                                     let parties = hellas_kernel::Parties::new(
                                         hellas_kernel::PartyKeys::new(
                                             principal,
                                             signer,
-                                            hellas_channel::model::setup::funding_delegation(
-                                                1000,
-                                                sides[0],
-                                                signer,
-                                                hellas_kernel::BlockHeight::new(
-                                                    500 + policy
-                                                        .timing
-                                                        .response
-                                                        .max(policy.timing.evidence),
-                                                ),
-                                            ),
+                                            <hellas_kernel::CoinDelegation as hellas_kernel::Decode>::decode_exact(
+                                                &request.client_delegation,
+                                            )
+                                            .unwrap(),
                                         ),
                                         hellas_kernel::PartyKeys::sole(
                                             crate::test_support::signer(2).party_key(),
@@ -834,7 +749,7 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
                                         ),
                                     )
                                 },
-                                funding_value: 1000,
+                                funding_value: hellas_channel::test_support::channel::CAP_A,
                             })),
                         })
                     },
@@ -854,8 +769,8 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
         expected_price: policy.fixed_price,
-        // The fixture chain seals far faster than a watcher polls.
-        max_lock: LockLimit {
+        acceptance: hellas_channel::model::acceptance::TermsAcceptance {
+            // The fixture chain seals far faster than a watcher polls.
             min_response_wait: Duration::ZERO,
             ..Default::default()
         },

@@ -309,7 +309,7 @@ impl Runtime {
                         require_apple_cdhash.as_deref(),
                     )?,
                     expected_price: *max_price,
-                    max_lock: Default::default(),
+                    acceptance: Default::default(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
                 };
                 return Ok(PreparedBackend::Paid {

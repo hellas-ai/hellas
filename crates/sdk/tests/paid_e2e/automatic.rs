@@ -341,10 +341,11 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
                     return Ok(RequestOfferResponse {
                         outcome: Some(
                             hellas_rpc::pb::work::request_offer_response::Outcome::Refused(
-                                hellas_rpc::pb::work::OfferRefused {
-                                    code: OfferRefusalCode::NeedsFunding as i32,
+                                hellas_channel::model::offer::OfferRefusal::NeedsFunding {
                                     required: FUNDING,
-                                },
+                                }
+                                .to_wire()
+                                .unwrap(),
                             ),
                         ),
                     }
@@ -620,6 +621,9 @@ async fn request(
     let mut request = RequestOfferRequest {
         client_principal: owner.principal().as_bytes().to_vec(),
         client_key: key.party_key().to_bytes().to_vec(),
+        client_delegation: hellas_channel::model::work::encode_kernel(
+            &hellas_kernel::CoinDelegation::Plain(key.party_key()),
+        ),
         funding_coins: Vec::new(),
         quoted_terms: Vec::new(),
         signature: vec![],
@@ -1751,6 +1755,8 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         .unwrap()
         .delegated_coins(delegate)[0]
         .0;
+    // The provider's own settlement key cannot buy from it, so its stake
+    // never funds a client side.
     refused(
         request(
             &endpoint,
@@ -1763,7 +1769,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         )
         .await
         .unwrap(),
-        OfferRefusalCode::NeedsFunding,
+        OfferRefusalCode::TermsRefused,
     );
     for coins in [vec![short_coin], vec![payment_coins[1], short_coin]] {
         refused(
@@ -2268,7 +2274,7 @@ async fn finish(case: Box<Case>) {
         apple_policy: Default::default(),
         expected_price: JOB_PRICE,
         // The fixture chain seals far faster than a watcher polls.
-        max_lock: hellas_sdk::paid_client::LockLimit {
+        acceptance: hellas_channel::model::acceptance::TermsAcceptance {
             min_response_wait: std::time::Duration::ZERO,
             ..Default::default()
         },

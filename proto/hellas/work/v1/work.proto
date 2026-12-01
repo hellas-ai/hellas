@@ -63,6 +63,10 @@ message RequestOfferRequest {
   bytes signature = 4;
   // Canonical terms accepted from the quote, empty for a fresh quote.
   bytes quoted_terms = 5;
+  // Canonical coin delegation the client's owner grants for its funding,
+  // derived from the client's own limits. The provider builds the client
+  // party from it and never chooses the client's deposit scope.
+  bytes client_delegation = 6;
 }
 
 message RequestOfferResponse {
@@ -86,6 +90,9 @@ message OfferGranted { bytes offer = 1; }
 message OfferRefused {
   OfferRefusalCode code = 1;
   uint64 required = 2;
+  // Canonical `TermsRefused`: the refused term and whose limits refused it.
+  // Present exactly with OFFER_REFUSAL_CODE_TERMS_REFUSED.
+  bytes terms = 3;
 }
 
 enum OfferRefusalCode {
@@ -94,6 +101,9 @@ enum OfferRefusalCode {
   OFFER_REFUSAL_CODE_NEEDS_FUNDING = 2;
   OFFER_REFUSAL_CODE_NO_FUNDING_AVAILABLE = 3;
   OFFER_REFUSAL_CODE_OFFER_LIMIT = 4;
+  // The provider's own acceptance limits, or the client's delegation,
+  // do not admit the terms this request would produce. `terms` says which.
+  OFFER_REFUSAL_CODE_TERMS_REFUSED = 5;
 }
 
 message ExchangeSetupRequest {

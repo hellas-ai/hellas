@@ -276,7 +276,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     apple_policy: Default::default(),
                     assurance: Assurance::ProducerSigned,
                     expected_price: PRICE,
-                    max_lock: Default::default(),
+                    acceptance: Default::default(),
                     timeout: Some(Duration::from_secs(5)),
                 },
                 descriptor: fixture.descriptor.clone(),

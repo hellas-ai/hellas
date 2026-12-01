@@ -173,11 +173,12 @@ mod id_pins {
     #[test]
     fn work_setup_ids_are_stable() {
         use super::services::work_setup::{ExchangeSetup, Open, RequestOffer, WorkSetup};
-        // RequestOffer carries the bilateral terms, funding and observed height.
-        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x2cad156f);
+        // RequestOffer carries the client's funding delegation beside the terms,
+        // and its refusal carries the refused term.
+        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x8e5c949a);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0xcbe4ebd5);
         assert_eq!(<ExchangeSetup as MethodMarker>::METHOD_ID, 0x22ad0cc7);
-        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0xab43e231);
+        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0xd771e26e);
     }
 
     #[cfg(feature = "host-control")]

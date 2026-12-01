@@ -269,14 +269,13 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 allow: std::sync::atomic::AtomicBool::new(false),
             });
             let error = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, CLIENT_FUNDING - 1),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 hellas_sdk::paid_client::SessionOpenMode::Job(&job),
                 hellas_sdk::paid_client::SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(CLIENT_FUNDING - 1),
                     approval: Some(gate.clone()),
                 },
             )
@@ -285,20 +284,19 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             .expect("over-cap quote refused");
             assert!(matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::InvalidOptions(
-                    "quote exceeds caller funding cap"
+                hellas_sdk::paid_client::PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
                 )
             ));
             assert!(gate.amounts.lock().unwrap().is_empty());
             let error = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, CLIENT_FUNDING),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 hellas_sdk::paid_client::SessionOpenMode::Job(&job),
                 hellas_sdk::paid_client::SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(CLIENT_FUNDING),
                     approval: Some(gate.clone()),
                 },
             )
@@ -342,13 +340,12 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 open_attempt(
                     &mut attempt,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     hellas_sdk::paid_client::SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(CLIENT_FUNDING),
                         approval: Some(gate.clone()),
                     }
                 )
@@ -363,14 +360,13 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 &mut case.devnet,
                 Duration::from_millis(100),
                 PaidWorkSession::open(
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING + 100),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     hellas_sdk::paid_client::SessionOpenMode::Job(&job),
                     hellas_sdk::paid_client::SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(CLIENT_FUNDING + 100),
                         approval: Some(gate.clone()),
                     },
                 ),
@@ -457,14 +453,13 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             );
             gate.allow.store(false, std::sync::atomic::Ordering::SeqCst);
             let mut retained = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 hellas_sdk::paid_client::SessionOpenMode::Job(&job),
                 hellas_sdk::paid_client::SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: Some(gate.clone()),
                 },
             )
@@ -1437,6 +1432,9 @@ fn cli_buys_a_paid_job_end_to_end() {
                 // The fixture chain seals far faster than a watcher polls.
                 .arg("--min-response-wait")
                 .arg("1ms")
+                // The fixture provider asks the buyer for collateral.
+                .arg("--max-deposit")
+                .arg(CLIENT_DEPOSIT.to_string())
                 .arg("--timeout")
                 .arg("120s");
             for address in &case.options.provider_addrs {

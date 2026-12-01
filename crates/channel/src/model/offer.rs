@@ -1,4 +1,5 @@
 //! A signed paid-channel offer with two independently funded sides.
+use crate::model::acceptance::TermsRefused;
 use crate::model::grant::records::check_grant_provider;
 use crate::model::{
     bundle::ChannelSetup,
@@ -8,6 +9,7 @@ use crate::model::{
 use hellas_auth::{Digest, PublicKey, Signature};
 use hellas_kernel::{PayloadHash, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::ProviderEnrollmentBundle;
+use hellas_rpc::pb::work::{OfferRefusalCode, OfferRefused};
 use hellas_rpc::protocol::value::{BoundedCborError, decode_canonical_bounded, encode_bounded};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
@@ -24,17 +26,85 @@ pub fn request_digest(
         .flat_map(|coin| coin.iter().copied())
         .collect();
     hellas_auth::hash_tuple(
-        "hellas.work.offer-request.v2",
+        "hellas.work.offer-request.v3",
         &[
             network.as_str().as_bytes(),
             provider.as_bytes(),
             &request.client_principal,
             &request.client_key,
+            &request.client_delegation,
             &coins,
             &request.quoted_terms,
             exporter,
         ],
     )
+}
+
+/// Largest canonical [`TermsRefused`] an offer refusal carries.
+pub const MAX_TERMS_REFUSED_BYTES: usize = 256;
+
+/// Why a provider answered an offer request with neither a quote nor an
+/// offer. Read by the client it refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OfferRefusal {
+    #[error("the provider offers no paid channels now")]
+    NoPolicy,
+    #[error("the provider does not see the client funding of exactly {required} this offer needs")]
+    NeedsFunding { required: u64 },
+    #[error("the provider has no free coin of {required} to fund its side of the channel")]
+    NoFundingAvailable { required: u64 },
+    #[error("the provider already holds as many open offers as its policy allows")]
+    OfferLimit,
+    #[error("{}", .0.read_by(hellas_kernel::Side::A))]
+    Terms(TermsRefused),
+}
+
+impl OfferRefusal {
+    pub fn to_wire(self) -> Result<OfferRefused, BoundedCborError> {
+        let (code, required, terms) = match self {
+            Self::NoPolicy => (OfferRefusalCode::NoPolicy, 0, Vec::new()),
+            Self::NeedsFunding { required } => {
+                (OfferRefusalCode::NeedsFunding, required, Vec::new())
+            }
+            Self::NoFundingAvailable { required } => {
+                (OfferRefusalCode::NoFundingAvailable, required, Vec::new())
+            }
+            Self::OfferLimit => (OfferRefusalCode::OfferLimit, 0, Vec::new()),
+            Self::Terms(refused) => (
+                OfferRefusalCode::TermsRefused,
+                0,
+                encode_bounded(&refused, MAX_TERMS_REFUSED_BYTES)?,
+            ),
+        };
+        Ok(OfferRefused {
+            code: code as i32,
+            required,
+            terms,
+        })
+    }
+
+    /// `None` for an unassigned code, or terms that are absent, present
+    /// on another code, or not one canonical [`TermsRefused`].
+    pub fn from_wire(refused: &OfferRefused) -> Option<Self> {
+        let code = OfferRefusalCode::try_from(refused.code).ok()?;
+        if code != OfferRefusalCode::TermsRefused && !refused.terms.is_empty() {
+            return None;
+        }
+        Some(match code {
+            OfferRefusalCode::Unspecified => return None,
+            OfferRefusalCode::NoPolicy => Self::NoPolicy,
+            OfferRefusalCode::NeedsFunding => Self::NeedsFunding {
+                required: refused.required,
+            },
+            OfferRefusalCode::NoFundingAvailable => Self::NoFundingAvailable {
+                required: refused.required,
+            },
+            OfferRefusalCode::OfferLimit => Self::OfferLimit,
+            OfferRefusalCode::TermsRefused => {
+                Self::Terms(decode_canonical_bounded(&refused.terms, MAX_TERMS_REFUSED_BYTES).ok()?)
+            }
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -210,6 +280,7 @@ mod tests {
                 .as_bytes()
                 .to_vec(),
             client_key: key.party_key().to_bytes().to_vec(),
+            client_delegation: vec![3; 4],
             funding_coins: vec![vec![1; 32], vec![2; 32]],
             signature: vec![],
         };
@@ -227,7 +298,7 @@ mod tests {
             )
         };
         verify(&original, network, provider, &exporter).unwrap();
-        for field in 0..4 {
+        for field in 0..5 {
             let mut changed = original.clone();
             match field {
                 0 => {
@@ -243,7 +314,8 @@ mod tests {
                         .to_bytes()
                         .to_vec()
                 }
-                2 => changed.funding_coins[0][0] ^= 1,
+                2 => changed.client_delegation[0] ^= 1,
+                3 => changed.funding_coins[0][0] ^= 1,
                 _ => changed.funding_coins.swap(0, 1),
             }
             assert!(

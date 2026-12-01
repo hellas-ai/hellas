@@ -79,14 +79,13 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 // The SDK retries funding visibility on the same connection;
                 // a failed session open must fail the test, not start another.
                 let open = PaidWorkSession::open(
-                    case.options.clone(),
+                    capped(&case.options, if n == 0 { 1000 } else { 0 }),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionOpenMode::Job(&job),
                     SessionFundingOptions {
                         on_quote: None,
-                        max_funding: Some(if n == 0 { 1000 } else { 0 }),
                         approval: Some(budget.clone()),
                     },
                 );
@@ -169,14 +168,13 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             endpoint.prepare_close().await.unwrap();
             drop(endpoint); // Crash after the close intent is durable, before submission.
             let mut session = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(0),
                     approval: Some(budget.clone()),
                 },
             )
@@ -251,14 +249,13 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             })
             .await;
             let refused = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 1000),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
                     on_quote: None,
-                    max_funding: Some(1000),
                     approval: Some(budget.clone()),
                 },
             )

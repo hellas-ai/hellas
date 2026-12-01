@@ -1,5 +1,5 @@
 use super::*;
-use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
+use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
@@ -15,6 +15,8 @@ pub struct PaidQuote {
     pub observed_block_ms: Option<u64>,
     pub funding_value: u64,
     input_count: usize,
+    /// The funding authority this client asked for, derived from its own limits.
+    delegation: hellas_kernel::CoinDelegation,
     /// Finalized block offsets measured from each job's certified proposal anchor.
     pub deadline_offsets: hellas_kernel::WorkJobDeadlines,
 }
@@ -55,11 +57,13 @@ impl OfferConnection {
         args: &PaidWorkOptions,
         signer: &Secp256k1Signer,
         owner: hellas_auth::authority::PrincipalId,
+        delegation: hellas_kernel::CoinDelegation,
         accepted: Option<(&Funding, &ChannelTerms)>,
     ) -> Result<Outcome> {
         let mut request = RequestOfferRequest {
             client_principal: owner.as_bytes().to_vec(),
             client_key: signer.party_key().to_bytes().to_vec(),
+            client_delegation: hellas_channel::model::work::encode_kernel(&delegation),
             quoted_terms: accepted
                 .map(|(_, terms)| hellas_channel::model::work::encode_kernel(terms))
                 .unwrap_or_default(),
@@ -152,6 +156,7 @@ where
 fn check_quote(
     args: &PaidWorkOptions,
     quote: Quote,
+    delegation: hellas_kernel::CoinDelegation,
     rate: Option<&crate::client_chain::BlockRate>,
 ) -> Result<PaidQuote> {
     let policy: ProviderChannelPolicy = hellas_rpc::protocol::value::decode_canonical_bounded(
@@ -165,8 +170,7 @@ fn check_quote(
     terms
         .validate(observed)
         .map_err(|_| PaidClientError::InputMismatch("quoted terms"))?;
-    let deadline_offsets = check_policy(args, &policy, &terms)?;
-    check_response(args.max_lock.min_response_wait, terms.timing.response, rate)?;
+    check_offer(args, &policy, &terms)?;
     if terms
         .funding_value(
             Side::A,
@@ -179,6 +183,8 @@ fn check_quote(
     {
         return Err(PaidClientError::InputMismatch("quoted funding"));
     }
+    // Funding checks the same terms again at its own certified tip.
+    let deadline_offsets = accept(args, &policy, &terms, observed, rate, quote.funding_value)?;
     Ok(PaidQuote {
         policy,
         terms,
@@ -186,42 +192,41 @@ fn check_quote(
         observed_block_ms: rate.map(|rate| rate.mean_ms),
         funding_value: quote.funding_value,
         input_count: quote.input_count as usize,
+        delegation,
         deadline_offsets,
     })
 }
 
-/// A shorter window lets the provider start a close the payer's watcher
-/// cannot answer in time, and collect the missed-turn penalty.
-pub(super) fn check_response(
-    wait: Duration,
-    response: u64,
-    rate: Option<&crate::client_chain::BlockRate>,
-) -> Result<()> {
-    if wait.is_zero() {
-        return Ok(());
-    }
-    let minimum = rate
-        .and_then(|rate| {
-            hellas_channel::model::paid_policy::OfferTiming::response_blocks_spanning(
-                u64::try_from(wait.as_millis()).ok()?,
-                rate.planning_ms,
-            )
-        })
-        .ok_or(PaidClientError::BlockRateUnavailable)?;
-    if response < minimum {
-        return Err(PaidClientError::ResponseBelow {
-            quoted: response,
-            minimum,
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn check_policy(
+/// Holds the complete offered terms to this client's limits, as side A.
+fn accept(
     args: &PaidWorkOptions,
     policy: &ProviderChannelPolicy,
     terms: &ChannelTerms,
+    now: hellas_kernel::BlockHeight,
+    rate: Option<&crate::client_chain::BlockRate>,
+    funding_value: u64,
 ) -> Result<hellas_kernel::WorkJobDeadlines> {
+    args.acceptance
+        .check(hellas_channel::model::acceptance::Offered {
+            terms,
+            own: Side::A,
+            now,
+            block_ms: rate.map(|rate| rate.planning_ms),
+            own_funding: funding_value,
+            price: policy.fixed_price,
+        })
+        .map_err(PaidClientError::TermsRefused)
+}
+
+/// Offer integrity: the policy belongs to this network, prices within the
+/// caller's maximum, and is exactly what the channel terms commit to.
+/// A retained channel is reopened under this check alone; the limits apply
+/// to fresh funding.
+pub(super) fn check_offer(
+    args: &PaidWorkOptions,
+    policy: &ProviderChannelPolicy,
+    terms: &ChannelTerms,
+) -> Result<()> {
     if policy.network != args.config.network() {
         return Err(PaidClientError::InputMismatch("quoted network"));
     }
@@ -251,45 +256,28 @@ pub(super) fn check_policy(
     {
         return Err(PaidClientError::InputMismatch("quoted lane limits"));
     }
-    let limit = args.max_lock;
-    let miss = terms.side[0].penalty.miss;
-    if miss > limit.max_miss_penalty {
-        return Err(PaidClientError::MissPenaltyAbove {
-            quoted: miss,
-            maximum: limit.max_miss_penalty,
-        });
+    Ok(())
+}
+
+/// A provider's refusal, read as a typed value.
+fn refusal(refused: &hellas_rpc::pb::work::OfferRefused) -> PaidClientError {
+    OfferRefusal::from_wire(refused).map_or(
+        PaidClientError::InputMismatch("offer refusal"),
+        PaidClientError::OfferRefused,
+    )
+}
+
+/// The payout delegation the client's party must carry: none without
+/// funding, otherwise exactly the authority this client asked for.
+fn expected_delegation(
+    funding_value: u64,
+    delegation: hellas_kernel::CoinDelegation,
+) -> hellas_kernel::CoinDelegation {
+    if funding_value == 0 {
+        hellas_kernel::CoinDelegation::None
+    } else {
+        delegation
     }
-    if terms.timing.filing < limit.min_filing_blocks {
-        return Err(PaidClientError::FilingBelow {
-            quoted: terms.timing.filing,
-            minimum: limit.min_filing_blocks,
-        });
-    }
-    if !limit.allow_uncovered_deposit && !terms.side[1].covered() {
-        return Err(PaidClientError::UncoveredDeposit(terms.side[1].shortfall()));
-    }
-    let deadline_offsets = policy
-        .timing
-        .deadlines(
-            hellas_kernel::BlockHeight::new(0),
-            hellas_kernel::BlockHeight::new(u64::MAX),
-        )
-        .ok_or(PaidClientError::InputMismatch("quoted job deadlines"))?;
-    let payment_blocks = deadline_offsets.payment.get();
-    if payment_blocks > limit.payment_blocks {
-        return Err(PaidClientError::PaymentBlocksAbove {
-            quoted: payment_blocks,
-            maximum: limit.payment_blocks,
-        });
-    }
-    let close_window = terms.timing.response.max(terms.timing.evidence);
-    if close_window > limit.close_window {
-        return Err(PaidClientError::CloseWindowAbove {
-            quoted: close_window,
-            maximum: limit.close_window,
-        });
-    }
-    Ok(deadline_offsets)
 }
 
 pub async fn request_paid_quote(
@@ -300,38 +288,44 @@ pub async fn request_paid_quote(
 ) -> Result<PaidQuote> {
     args.validate()?;
     let timeout = super::read_timeout(args.timeout);
-    let rate = tokio::time::timeout(timeout, async {
+    let tip = tokio::time::timeout(timeout, async {
         let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
             .await
             .ok()?;
-        crate::client_chain::latest_block_rate(&chain).await
+        crate::client_chain::certified_tip(&chain).await
     })
     .await
     .ok()
     .flatten();
+    let delegation = args
+        .acceptance
+        .funding_delegation(
+            signer.party_key(),
+            tip.as_ref()
+                .map(|tip| hellas_kernel::BlockHeight::new(tip.height)),
+        )
+        .ok_or(PaidClientError::MissingState(
+            "a certified height to bound the deposit scope",
+        ))?;
+    let rate = tip.and_then(|tip| tip.rate);
     let connection = OfferConnection::open(args, endpoint).await?;
-    match connection.request(args, signer, owner, None).await? {
+    match connection
+        .request(args, signer, owner, delegation, None)
+        .await?
+    {
         Outcome::Quote(quote) => {
-            let quote = check_quote(args, quote, rate.as_ref())?;
+            let quote = check_quote(args, quote, delegation, rate.as_ref())?;
             let client = quote.terms.parties.get(Side::A);
             if client.owner().as_bytes() != owner.as_bytes()
                 || client.signer() != signer.party_key()
                 || client.payout_delegation()
-                    != hellas_channel::model::setup::funding_delegation(
-                        quote.funding_value,
-                        quote.terms.side[0],
-                        client.signer(),
-                        quote
-                            .terms
-                            .rent_until()
-                            .ok_or(PaidClientError::InputMismatch("quote expiry"))?,
-                    )
+                    != expected_delegation(quote.funding_value, delegation)
             {
                 return Err(PaidClientError::InputMismatch("quote client party"));
             }
             Ok(quote)
         }
-        Outcome::Refused(refused) => Err(PaidClientError::OfferRefused(refused.code)),
+        Outcome::Refused(refused) => Err(refusal(&refused)),
         _ => Err(PaidClientError::InputMismatch("expected quote")),
     }
 }
@@ -345,12 +339,11 @@ pub(super) async fn fund_offer(
     quote: PaidQuote,
     controls: crate::client_owner::FundingControls<'_>,
 ) -> Result<SignedPaidOffer> {
-    check_policy(args, &quote.policy, &quote.terms)?;
-    let current = chain
-        .get_latest_block()
-        .await?
+    check_offer(args, &quote.policy, &quote.terms)?;
+    let tip = crate::client_chain::certified_tip(chain)
+        .await
         .ok_or(PaidClientError::MissingState("certified funding height"))?;
-    let height = hellas_kernel::BlockHeight::new(current.height);
+    let height = hellas_kernel::BlockHeight::new(tip.height);
     quote
         .terms
         .validate(height)
@@ -376,16 +369,17 @@ pub(super) async fn fund_offer(
             "funding value changed since quote",
         ));
     }
-    let expected = hellas_channel::model::setup::funding_delegation(
+    accept(
+        args,
+        &quote.policy,
+        &quote.terms,
+        height,
+        tip.rate.as_ref(),
         quote.funding_value,
-        quote.terms.side[0],
-        owner.delegate(),
-        quote
-            .terms
-            .rent_until()
-            .ok_or(PaidClientError::InputMismatch("quote expiry"))?,
-    );
-    if quote.terms.parties.get(Side::A).payout_delegation() != expected {
+    )?;
+    if quote.terms.parties.get(Side::A).payout_delegation()
+        != expected_delegation(quote.funding_value, quote.delegation)
+    {
         return Err(PaidClientError::InputMismatch("quote delegation"));
     }
     let principal = owner.principal();
@@ -403,21 +397,30 @@ pub(super) async fn fund_offer(
     // before the provider's finalized view reaches it, so a funding refusal
     // asks again at each new block. The exact signed request is reused; this
     // cannot create another funding signature or a work proposal.
-    let needs_funding = hellas_rpc::pb::work::OfferRefusalCode::NeedsFunding as i32;
     let deadline = tokio::time::Instant::now() + super::read_timeout(args.timeout);
     let mut blocks = chain.finalized_blocks().await?;
     let offer = loop {
         match connection
-            .request(args, signer, principal, Some((&funding, &quote.terms)))
+            .request(
+                args,
+                signer,
+                principal,
+                quote.delegation,
+                Some((&funding, &quote.terms)),
+            )
             .await?
         {
             Outcome::Granted(granted) => break SignedPaidOffer::decode(&granted.offer)?,
-            Outcome::Refused(refused) if refused.code == needs_funding => {
-                tokio::time::timeout_at(deadline, blocks.next())
-                    .await
-                    .map_err(|_| PaidClientError::OfferRefused(needs_funding))??;
-            }
-            Outcome::Refused(refused) => return Err(PaidClientError::OfferRefused(refused.code)),
+            Outcome::Refused(refused) => match refusal(&refused) {
+                needs_funding @ PaidClientError::OfferRefused(OfferRefusal::NeedsFunding {
+                    ..
+                }) => {
+                    tokio::time::timeout_at(deadline, blocks.next())
+                        .await
+                        .map_err(|_| needs_funding)??;
+                }
+                error => return Err(error),
+            },
             _ => return Err(PaidClientError::InputMismatch("expected funded offer")),
         }
     };
@@ -572,7 +575,7 @@ impl RetainedSetups {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
-    use hellas_rpc::pb::work::{OfferRefusalCode, OfferRefused, RequestOfferResponse};
+    use hellas_rpc::pb::work::{OfferRefusalCode, RequestOfferResponse};
     use hellas_wire::{WireCode, WireStatus};
 
     #[tokio::test(start_paused = true)]
@@ -608,10 +611,11 @@ mod retry_tests {
                 Err(WireStatus::new(WireCode::Unavailable, "initializing"))
             } else {
                 Ok(RequestOfferResponse {
-                    outcome: Some(Outcome::Refused(OfferRefused {
-                        code: OfferRefusalCode::NeedsFunding as i32,
-                        required: 401,
-                    })),
+                    outcome: Some(Outcome::Refused(
+                        OfferRefusal::NeedsFunding { required: 401 }
+                            .to_wire()
+                            .unwrap(),
+                    )),
                 })
             })
         })
@@ -632,10 +636,11 @@ mod retry_tests {
                 Err(WireStatus::new(WireCode::Unavailable, "initializing"))
             } else {
                 Ok(RequestOfferResponse {
-                    outcome: Some(Outcome::Refused(OfferRefused {
-                        code: OfferRefusalCode::NoFundingAvailable as i32,
-                        required: 0,
-                    })),
+                    outcome: Some(Outcome::Refused(
+                        OfferRefusal::NoFundingAvailable { required: 0 }
+                            .to_wire()
+                            .unwrap(),
+                    )),
                 })
             })
         })
