@@ -306,7 +306,6 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
             current.ip_addrs().collect::<Vec<_>>(),
             address.ip_addrs().collect::<Vec<_>>()
         );
-        send(&provider, &provider_access).await;
         let second = BackendKey::Fetch {
             service: "added".into(),
             method: "responses".into(),
@@ -325,6 +324,9 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                 .is_ok()
         );
         drop(second_permit);
+        // A served request holds its backend slot until its job task ends,
+        // after the response reaches the client; admit before sending.
+        send(&provider, &provider_access).await;
         assert!(!direct.is_finished());
         assert!(!remote.is_finished());
         release.add_permits(2);
