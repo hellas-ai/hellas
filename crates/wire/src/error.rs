@@ -7,4 +7,7 @@ pub enum TransportError {
     Io(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The peer did not finish the named exchange within its one budget.
+    #[error("{0} timed out")]
+    TimedOut(&'static str),
 }
