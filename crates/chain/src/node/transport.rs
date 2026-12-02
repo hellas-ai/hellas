@@ -79,7 +79,7 @@ impl FullNode {
                                 Trust::Schedule(crate::indexer::trusted_epochs::TrustedEpochs::with_genesis(profile.trust().clone(), profile.genesis_json().as_bytes()).map_err(invalid)?, Arc::new(crate::proof_verify::ProofVerifier::for_profile(profile).map_err(invalid)?))
                             }
                         };
-                        let network = Network::new(endpoint.clone(), trust);
+                        let network = Network::new(endpoint.clone(), trust, context.child("network"));
                         for address in &config.peers { network.seed(address.clone()); }
                         for validator in &config.genesis().validators {
                             if let Ok(raw) = hex::decode(&validator.public_key)
@@ -290,13 +290,16 @@ impl ChainSyncHandler for SyncService {
         let stream = futures_util::stream::unfold(
             (source.progress.clone(), source),
             |(mut progress, source)| async move {
-                let wake = tokio::time::timeout(Duration::from_secs(5), progress.changed()).await;
+                let wake = tokio::select! {
+                    changed = progress.changed() => Some(changed),
+                    () = source.network.runtime.context().sleep(Duration::from_secs(5)) => None,
+                };
                 match wake {
-                    Ok(Ok(())) | Err(_) => {
+                    Some(Ok(())) | None => {
                         let response = source.get_latest_block(pb::GetLatestBlockRequest {}).await;
                         Some((response, (progress, source)))
                     }
-                    Ok(Err(_)) => None,
+                    Some(Err(_)) => None,
                 }
             },
         );
@@ -389,8 +392,11 @@ impl NodeHandler for NodeService {
     }
 }
 
-pub(super) async fn dispatch<S>(transport: Arc<IrohTransport>, server: S)
-where
+pub(super) async fn dispatch<S>(
+    transport: Arc<IrohTransport>,
+    server: S,
+    context: &runtime::Context,
+) where
     S: Dispatcher<IrohTransport> + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send,
 {
@@ -412,9 +418,9 @@ where
             continue;
         }
         let request = if calls.is_empty() {
-            match tokio::time::timeout(Duration::from_secs(30), requests.recv()).await {
-                Ok(request) => request,
-                Err(_) => break,
+            tokio::select! {
+                request = requests.recv() => request,
+                () = context.sleep(Duration::from_secs(30)) => break,
             }
         } else {
             tokio::select! {
@@ -443,18 +449,23 @@ async fn serve(service: SyncService, network: Network) {
                 if !handshakes.admit(match incoming.remote_addr() { iroh::endpoint::IncomingAddr::Ip(addr) => Some(addr.ip()), _ => None }, network.manager().now_ms()) { incoming.refuse(); continue; }
                 let (service, network) = (service.clone(), network.clone());
                 connections.spawn(async move {
-                    let Ok(Ok(connection)) = tokio::time::timeout(RPC_TIMEOUT, incoming).await else { return; };
+                    let context = network.runtime.context();
+                    let connection = tokio::select! {
+                        connection = incoming => connection,
+                        () = context.sleep(RPC_TIMEOUT) => return,
+                    };
+                    let Ok(connection) = connection else { return; };
                     let id = connection.remote_id();
                     if network.manager().is_blocked(peer(id)) { connection.close(0u32.into(), b"peer quarantined"); return; }
                     let alpn = connection.alpn().to_vec();
                     let transport = Arc::new(IrohTransport::new(connection));
                     if alpn == ChainSync::ALPN.as_bytes() {
                         let server = Admission(ChainSyncServer(service), network.manager());
-                        tokio::join!(dispatch(transport, server), network.discover(id.into()));
+                        tokio::join!(dispatch(transport, server, context), network.discover(id.into()));
                     } else if alpn == Node::ALPN.as_bytes() {
                         dispatch(transport, hellas_wire::serve::AccountingDispatcher::new(NodeServer(NodeService {
                             id: network.endpoint.id(), service_alpns: vec![Node::ALPN.into(), ChainSync::ALPN.into()], network: network.clone(),
-                        }), network.manager())).await;
+                        }), network.manager()), context).await;
                     }
                 });
             }
@@ -490,8 +501,13 @@ pub(crate) async fn serve_validator_endpoint(
     endpoint: iroh::Endpoint,
     database: UtxoDatabase<runtime::Context>,
     verifier: ConsensusVerifier,
+    context: runtime::Context,
 ) {
-    let network = Network::new(endpoint.clone(), Trust::Genesis(Arc::new(verifier)));
+    let network = Network::new(
+        endpoint.clone(),
+        Trust::Genesis(Arc::new(verifier)),
+        context,
+    );
     commonware_glue::stateful::db::AttachableResolver::attach_database(&network, database).await;
     let (progress, receiver) = watch::channel(NodeState::Ready { height: 0 });
     let service = SyncService {
@@ -500,14 +516,13 @@ pub(crate) async fn serve_validator_endpoint(
         network: network.clone(),
     };
     let mut activity = activity.subscribe();
+    let runtime = network.runtime.clone();
     let notify = async move {
         // Marshal persistence may finish after consensus reports finalization.
         // A bounded periodic wake also catches that publication and lagged events.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "inventory class B: marshal persistence"
-        )]
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // It is a deadline, so a stream of other events cannot postpone it.
+        let context = runtime.context();
+        let mut wake = context.current();
         loop {
             tokio::select! {
                 event = activity.recv() => match event {
@@ -516,7 +531,7 @@ pub(crate) async fn serve_validator_endpoint(
                     Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
-                _ = tick.tick() => {},
+                () = context.sleep_until(wake) => wake = context.current() + Duration::from_secs(1),
             }
             progress.send_modify(|_| {});
         }

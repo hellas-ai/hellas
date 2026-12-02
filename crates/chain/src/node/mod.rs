@@ -11,7 +11,7 @@ use crate::{domain::SettlementKey, execution::store::UtxoDatabase};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::CertifiableBlock as _;
 use commonware_cryptography::Digestible as _;
-use commonware_runtime::{Spawner as _, Supervisor as _, tokio as runtime};
+use commonware_runtime::{Clock as _, Spawner as _, Supervisor as _, tokio as runtime};
 use std::{num::NonZeroU64, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -285,6 +285,11 @@ pub struct ChainView(LocalLightClient);
 /// Commonware's Context owns its Tokio runtime. Keep its final owner outside
 /// an async task, including when an application drops its last query handle.
 pub(crate) struct RuntimeGuard(pub Option<runtime::Context>);
+impl RuntimeGuard {
+    pub(crate) fn context(&self) -> &runtime::Context {
+        self.0.as_ref().expect("only drop takes the context")
+    }
+}
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
         if let Some(context) = self.0.take() {
@@ -670,7 +675,8 @@ impl Core {
                 Ok::<_, QueryError>(())
             };
             let result = tokio::select! {
-                result = tokio::time::timeout(RECOVERY_TIMEOUT, recovery) => result.map_err(storage).and_then(|result| result.map_err(Error::from)),
+                result = recovery => result.map_err(Error::from),
+                () = context.sleep(RECOVERY_TIMEOUT) => Err(storage(commonware_runtime::Error::Timeout)),
                 _ = stopped.cancelled() => Err(readiness.stopped_error()),
             };
             if let Err(error) = result {
@@ -737,6 +743,7 @@ impl Core {
             indexer.clone(),
             info,
             config.validators.clone(),
+            network.runtime.clone(),
             readiness.clone(),
         );
         Ok(Arc::new(Self {

@@ -67,8 +67,12 @@ pub struct LocalLightClient {
 enum TransactionIngress {
     #[cfg(feature = "validator")]
     Mempool(Mempool),
+    /// Forwarding waits on the node's runtime clock.
     #[cfg(feature = "full-node")]
-    Validators(std::sync::Arc<[String]>),
+    Validators {
+        addresses: std::sync::Arc<[String]>,
+        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
+    },
 }
 
 impl LocalLightClient {
@@ -102,6 +106,7 @@ impl LocalLightClient {
         chain_indexer: ChainIndexer,
         consensus_info: ConsensusInfo,
         validators: Vec<String>,
+        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
         readiness: std::sync::Arc<crate::node::Readiness>,
     ) -> Self {
         Self {
@@ -109,7 +114,10 @@ impl LocalLightClient {
             owner_index,
             chain_indexer,
             consensus_info,
-            ingress: TransactionIngress::Validators(validators.into()),
+            ingress: TransactionIngress::Validators {
+                addresses: validators.into(),
+                runtime,
+            },
             readiness: Some(readiness),
             runtime: None,
             #[cfg(feature = "full-node")]
@@ -141,7 +149,7 @@ impl LocalLightClient {
         match &self.ingress {
             TransactionIngress::Mempool(pool) => pool,
             #[cfg(feature = "full-node")]
-            TransactionIngress::Validators(_) => unreachable!("full nodes forward submissions"),
+            TransactionIngress::Validators { .. } => unreachable!("full nodes forward submissions"),
         }
     }
 
@@ -874,18 +882,19 @@ impl LightClient for LocalLightClient {
                     }
                 }
                 #[cfg(feature = "full-node")]
-                TransactionIngress::Validators(validators) => {
+                TransactionIngress::Validators { addresses, runtime } => {
+                    use commonware_runtime::Clock as _;
                     let mut error = QueryError::Connect("no validator seed is reachable".into());
-                    for address in validators.iter() {
-                        let result =
-                            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                                crate::client::forward_submission(address, tx.clone()).await
-                            })
-                            .await;
+                    for address in addresses.iter() {
+                        let forward = crate::client::forward_submission(address, tx.clone());
+                        let result = tokio::select! {
+                            result = forward => Some(result),
+                            () = runtime.context().sleep(std::time::Duration::from_secs(5)) => None,
+                        };
                         match result {
-                            Ok(Ok(outcome)) => return Ok(outcome),
-                            Ok(Err(failure)) => error = failure,
-                            Err(_) => {}
+                            Some(Ok(outcome)) => return Ok(outcome),
+                            Some(Err(failure)) => error = failure,
+                            None => {}
                         }
                     }
                     Err(error)

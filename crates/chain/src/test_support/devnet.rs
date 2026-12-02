@@ -373,6 +373,7 @@ impl Devnet {
                     endpoint,
                     database.clone(),
                     fixture.verifier.clone(),
+                    context.child("chain_sync"),
                 ));
 
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -668,20 +669,15 @@ impl Devnet {
         let (stop, mut stopped) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
             loop {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "test fixture: the heartbeat is a wall-clock idle check"
-                )]
-                let idle = tokio::time::sleep(HEARTBEAT);
                 tokio::select! {
                     _ = stopped.changed() => return,
-                    () = idle => {},
+                    () = context.sleep(HEARTBEAT) => {},
                 }
                 let mut tip = sealer.tip.lock().await;
                 let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
-                    sealer.seal(&mut tip, false, now).await;
+                    sealer.seal(&context, &mut tip, false, now).await;
                 }
             }
         });
@@ -724,7 +720,9 @@ impl Devnet {
     ) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
             let mut tip = self.sealer.tip.lock().await;
-            self.sealer.seal(&mut tip, true, timestamp).await
+            self.sealer
+                .seal(self.context(), &mut tip, true, timestamp)
+                .await
         })
     }
 
@@ -837,7 +835,13 @@ impl Devnet {
 impl Sealer {
     /// Seals the next block on `tip`; with `include_mempool`, everything
     /// the validators' mempools have taken since the last block goes in.
-    async fn seal(&self, tip: &mut Tip, include_mempool: bool, now: u64) -> HellasBlock {
+    async fn seal(
+        &self,
+        context: &Runtime,
+        tip: &mut Tip,
+        include_mempool: bool,
+        now: u64,
+    ) -> HellasBlock {
         let mut fresh = Vec::new();
         let mut proposed = BTreeSet::new();
         for validator in self.validators.iter().filter(|_| include_mempool) {
@@ -972,21 +976,21 @@ impl Sealer {
         }
         for node in &self.full_nodes {
             let mut progress = node.finalized();
-            tokio::time::timeout(crate::node::RECOVERY_TIMEOUT, async {
+            let caught_up = async {
                 while progress.borrow_and_update().executed_height() < tip.height {
                     progress.changed().await.unwrap();
                 }
                 node.wait_ready().await.unwrap();
-            })
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "full node at {:?} did not reach {}: {error}; {:?}",
+            };
+            tokio::select! {
+                () = caught_up => {}
+                () = context.sleep(crate::node::RECOVERY_TIMEOUT) => panic!(
+                    "full node at {:?} did not reach {} within one recovery cycle; {:?}",
                     *node.finalized().borrow(),
                     tip.height,
                     node.peer_registry()
-                )
-            });
+                ),
+            }
             assert_eq!(
                 node.view()
                     .unwrap()

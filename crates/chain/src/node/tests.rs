@@ -210,7 +210,8 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
             .bind()
             .await
             .unwrap();
-        let network = replication::Network::new(endpoint.clone(), trust.clone());
+        let network =
+            replication::Network::new(endpoint.clone(), trust.clone(), runtime.child("network"));
         let (receiver, handler) = handler::init(runtime.child("handler"), NZUsize!(256));
         let resolver = commonware_resolver::opaque::init::<_, _, _, PublicKey>(
             runtime.child("resolver"),
@@ -620,13 +621,12 @@ impl hellas_rpc::services::chain_sync::ChainSyncHandler for CorruptSource {
                 // operations for the initial target are allowed to complete.
                 // This deliberate busy response forces retry/target advancement;
                 // it does not impose a hang limit on the test.
-                if tokio::time::timeout(
-                    Duration::from_millis(200),
-                    state.advanced.subscribe().wait_for(|advanced| *advanced),
-                )
-                .await
-                .is_err()
-                {
+                let mut advanced = state.advanced.subscribe();
+                let advanced = tokio::select! {
+                    _ = advanced.wait_for(|advanced| *advanced) => true,
+                    () = hellas_channel::test_support::context().sleep(Duration::from_millis(200)) => false,
+                };
+                if !advanced {
                     return Err(hellas_wire::WireStatus::new(
                         hellas_wire::WireCode::Unavailable,
                         "state source busy",
@@ -684,6 +684,7 @@ fn certified_peer_fetch_spends_one_token_and_waits_for_local_refill() {
     };
     run_qmdb(|runtime| async move {
         let directory = tempfile::tempdir().unwrap();
+        let context = runtime.child("network");
         let mut fixture = Fixture::new(runtime, directory.path()).await;
         let block = fixture.next().await;
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -693,6 +694,7 @@ fn certified_peer_fetch_spends_one_token_and_waits_for_local_refill() {
         let mut network = super::replication::Network::new(
             endpoint,
             Trust::Genesis(Arc::new(fixture.committee.verifier.clone())),
+            context,
         );
         let mut sources = Vec::new();
         for _ in 0..6 {
@@ -1148,6 +1150,7 @@ fn validator_archive_seeds_execution_over_iroh() {
             endpoint.clone(),
             fixture.database.clone(),
             fixture.committee.verifier.clone(),
+            runtime.child("chain_sync"),
         ));
         let block = fixture.next().await;
         archive
@@ -1408,8 +1411,11 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     .bind()
                     .await
                     .unwrap();
-                let network =
-                    replication::Network::new(endpoint.clone(), Trust::Genesis(Arc::new(verifier)));
+                let network = replication::Network::new(
+                    endpoint.clone(),
+                    Trust::Genesis(Arc::new(verifier)),
+                    context.child("network"),
+                );
                 let readiness = Arc::new(Readiness::default());
                 let mut changes = readiness.state.subscribe();
                 app.publication = Some(pipeline::Publication {
@@ -1549,6 +1555,7 @@ async fn serve_source(server: CorruptSource) -> (iroh::Endpoint, tokio::task::Jo
                     super::transport::dispatch(
                         Arc::new(IrohTransport::new(connection)),
                         ChainSyncServer(server),
+                        &hellas_channel::test_support::context(),
                     )
                     .await;
                 }
@@ -1667,7 +1674,8 @@ fn rejects_foreign_chain(target_network: hellas_kernel::NetworkId, target_balanc
                 .bind()
                 .await
                 .unwrap();
-            let network = replication::Network::new(client.clone(), trust);
+            let network =
+                replication::Network::new(client.clone(), trust, runtime.child("network"));
             network.seed(endpoint.addr());
             assert!(
                 network

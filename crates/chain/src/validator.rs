@@ -39,7 +39,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::io;
 use std::sync::atomic::AtomicI64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -1018,16 +1018,16 @@ fn run(
             "seconds since the validator process started",
             uptime_gauge.clone(),
         );
-        let boot = Instant::now();
-        ::tokio::spawn(async move {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class C: deliberate uptime metric timer"
-            )]
-            let mut tick = ::tokio::time::interval(Duration::from_secs(1));
+        let boot = context.current();
+        context.child("uptime").spawn(move |context| async move {
+            // Each second is a deadline from boot, so a late wake cannot drift it.
+            let mut seconds = 0;
             loop {
-                tick.tick().await;
-                uptime_gauge.set(boot.elapsed().as_secs() as i64);
+                seconds += 1;
+                context
+                    .sleep_until(boot + Duration::from_secs(seconds))
+                    .await;
+                uptime_gauge.set(seconds as i64);
             }
         });
 
@@ -1091,13 +1091,17 @@ fn run(
         // a floor. Reachability must not bypass probing a larger committee.
         let has_other_validator = scheme.participants().iter().any(|key| key != &me);
         if plan.may_state_sync() && has_other_validator {
-            match ::tokio::time::timeout(PROBE_WAIT, probe_mailbox.subscribe()).await {
-                Ok(Ok(floor)) => {
+            let floor = ::tokio::select! {
+                floor = probe_mailbox.subscribe() => Some(floor),
+                () = context.sleep(PROBE_WAIT) => None,
+            };
+            match floor {
+                Some(Ok(floor)) => {
                     info!(round = ?floor.round(), "state syncing from a peer-certified floor");
                     plan = plan.with_floor(floor);
                 }
-                Ok(Err(_)) => panic!("floor probe stopped"),
-                Err(_) => info!("no peer offered a finalization; starting from genesis"),
+                Some(Err(_)) => panic!("floor probe stopped"),
+                None => info!("no peer offered a finalization; starting from genesis"),
             }
         }
         crate::execution::pipeline::verify_floor(&plan, &trust)
@@ -1279,6 +1283,7 @@ fn run(
             databases.clone(),
             crate::ConsensusVerifier::new(&consensus_info, genesis_digest)
                 .expect("provisioned consensus identity"),
+            context.child("chain_sync"),
         ));
         let light_client_rpc_state = LightClientRpcState::new(context.child("light_client"));
         let light_client_server_handle = if let Some(addr) = validator_config.light_client_bind {
