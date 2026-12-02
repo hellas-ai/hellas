@@ -460,11 +460,13 @@ impl Core {
         Ok(())
     }
     pub(crate) fn abandon(&self, reservation: ReservationId, object: ContentId, output: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state.active.remove(&(reservation, object));
-            if let Some(work) = state.work.get_mut(&reservation) {
-                work.output_remaining += output;
-            }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active.remove(&(reservation, object));
+        if let Some(work) = state.work.get_mut(&reservation) {
+            work.output_remaining += output;
         }
     }
 }

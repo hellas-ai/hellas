@@ -437,53 +437,27 @@ pub trait LightClient: Clone + Send + Sync + 'static {
     /// Serves `GetObjectProofs`; only a node holding state answers.
     fn get_object_proofs(
         &self,
-        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
-    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError>> + Send
-    {
-        async {
-            Err(QueryError::StateUnavailable(
-                "current object proofs are unavailable".into(),
-            ))
-        }
-    }
+        request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError>> + Send;
 
     /// Serves `GetObjects`, the same read without proofs.
     fn get_plain_objects(
         &self,
-        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
-    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError>> + Send
-    {
-        async {
-            Err(QueryError::StateUnavailable(
-                "current objects are unavailable".into(),
-            ))
-        }
-    }
+        request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError>> + Send;
 
     /// At most [`crate::proof_verify::MAX_CURRENT_KEYS`] objects at the latest root.
     fn get_objects(
         &self,
-        _keys: Vec<ObjectKey>,
-    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send {
-        async {
-            Err(QueryError::StateUnavailable(
-                "finalized objects are unavailable".into(),
-            ))
-        }
-    }
+        keys: Vec<ObjectKey>,
+    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send;
 
     /// One page of `owner`'s holdings after `after`, at the latest root.
     fn get_holdings(
         &self,
-        _owner: SettlementKey,
-        _after: Option<ObjectKey>,
-    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send {
-        async {
-            Err(QueryError::StateUnavailable(
-                "finalized holdings are unavailable".into(),
-            ))
-        }
-    }
+        owner: SettlementKey,
+        after: Option<ObjectKey>,
+    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send;
 
     fn get_state_root(&self) -> impl Future<Output = Result<Option<Digest>, QueryError>> + Send;
 

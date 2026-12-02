@@ -1439,10 +1439,9 @@ pub trait WorkBackend: Sync {
     fn execute(
         &self,
         input: Admitted<PreparedInvocation>,
-    ) -> impl core::future::Future<Output = Result<Vec<OutputEventEnvelope>, BackendFault>> + Send
-    {
-        async move { Err(AdmissionError::Unsupported(input.capacity_domain()).into()) }
-    }
+    ) -> impl core::future::Future<Output = Result<Vec<OutputEventEnvelope>, BackendFault>> + Send;
+    /// Publishes every event but the terminal one as progress. Backends that
+    /// produce events as they run publish each as it arrives instead.
     fn execute_stream(
         &self,
         input: Admitted<PreparedInvocation>,

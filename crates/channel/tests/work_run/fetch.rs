@@ -41,6 +41,14 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
         }
 
+        async fn execute(
+            &self,
+            _input: Admitted,
+        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
+        {
+            unreachable!("paid fetch streams")
+        }
+
         async fn execute_stream(
             &self,
             input: Admitted,

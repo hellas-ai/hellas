@@ -120,6 +120,8 @@ impl LightClient for ObservedClient {
     forward! {
         get_state_root() -> Option<Digest>;
         get_plain_objects(request: GetObjectProofsRequest) -> hellas_rpc::pb::chain::GetObjectsResponse;
+        get_objects(keys: Vec<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
+        get_holdings(owner: crate::domain::SettlementKey, after: Option<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
         get_finalization(payload: Digest) -> Option<Vec<u8>>;
         get_latest_block() -> Option<LatestBlock>;
         get_applied_finalized_block(query: FinalizedBlockQuery) -> Option<FinalizedBlock>;

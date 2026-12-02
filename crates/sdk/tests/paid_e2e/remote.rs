@@ -31,12 +31,28 @@ struct ObservationGate {
 }
 
 macro_rules! forward {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, QueryError> { self.local.$name($($arg),*).await }
     };
 }
 impl hellas_chain::LightClient for Source {
     forward!(get_state_root() -> Option<hellas_chain::domain::Digest>);
+    forward!(
+        get_plain_objects(
+            request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> hellas_rpc::pb::chain::GetObjectsResponse
+    );
+    forward!(
+        get_objects(
+            keys: Vec<hellas_chain::domain::ObjectKey>,
+        ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
+    );
+    forward!(
+        get_holdings(
+            owner: hellas_chain::domain::SettlementKey,
+            after: Option<hellas_chain::domain::ObjectKey>,
+        ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
+    );
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
     forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
     forward!(get_validators() -> Vec<String>);

@@ -32,7 +32,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -343,12 +343,13 @@ impl GrantService {
                 )
             ) {
                 let source = Arc::new(error);
-                if let Ok(mut held) = self.inner.lock()
-                    && !matches!(held.status, ServiceStatus::Failed(_))
-                {
+                // A poisoned runtime still has to stop admitting on the failed store.
+                let mut held = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if !matches!(held.status, ServiceStatus::Failed(_)) {
                     held.discard();
                     held.status = ServiceStatus::Failed(source.clone());
                 }
+                drop(held);
                 NodeStoreError::Completion(source)
             } else {
                 error
@@ -680,15 +681,15 @@ impl GrantService {
                     }
                     .unwrap_or_else(|_| Err(BackendFault::caused_by(ExecutionError::Panicked)));
                     // Retain live RAM accounting until the physical content owner is gone.
-                    let _ = job_content.end().await;
+                    if let Err(error) = job_content.end().await {
+                        tracing::warn!(?id, %error, "grant job content could not be released");
+                    }
                     if let Err(error) = service.finish(id, &input, output).await {
                         tracing::error!(?id, %error, "grant completion could not be made durable");
-                        if let Ok(mut held) = service.inner.lock() {
-                            held.fail(error);
-                            if let Some(live) = held.live.get_mut(&id) {
-                                live.phase =
-                                    LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
-                            }
+                        let mut held = service.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        held.fail(error);
+                        if let Some(live) = held.live.get_mut(&id) {
+                            live.phase = LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
                         }
                     }
                     service.node.changed.notify_waiters();

@@ -321,18 +321,24 @@ impl Pool {
     /// Force-remove the cached connection for a peer (if any). The
     /// caller can immediately re-dial via [`Pool::connection`].
     pub fn invalidate(&self, peer_id: EndpointId) {
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            cache.remove(&peer_id);
-        }
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.remove(&peer_id);
     }
 
     /// Mark the pool as closed; cached connections are dropped and no
     /// new dials are accepted.
     pub fn shutdown(&self) {
         self.inner.closed.set();
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            cache.clear();
-        }
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clear();
     }
 }
 

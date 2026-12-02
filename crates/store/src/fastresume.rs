@@ -255,15 +255,19 @@ impl Records {
             return;
         }
         let identity = FileIdentity::of(metadata);
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(identity, indexed.clone());
-        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.insert(identity, indexed.clone());
     }
 
     pub(crate) fn forget(&self, identity: FileIdentity) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(&identity);
-        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.remove(&identity);
     }
 }
 
@@ -433,10 +437,12 @@ impl Records {
             return 0;
         };
         let count = parsed.len();
-        if let Ok(mut entries) = self.entries.lock() {
-            for (identity, indexed) in parsed {
-                entries.entry(identity).or_insert(indexed);
-            }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (identity, indexed) in parsed {
+            entries.entry(identity).or_insert(indexed);
         }
         count
     }

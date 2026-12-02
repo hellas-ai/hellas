@@ -464,9 +464,11 @@ impl RpcPermitGuard {
             return;
         };
         let now = self.manager.now_ms();
-        if let Ok(mut registry) = self.manager.lock() {
-            registry.release(now, permit, outcome);
-        }
+        self.manager
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(now, permit, outcome);
         self.manager.released.send_replace(());
     }
 }

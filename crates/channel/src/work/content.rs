@@ -480,14 +480,17 @@ impl WorkService {
         })])
     }
     async fn discard_pending_content(&self, work: Digest, reservation: u64) {
-        if let Ok(mut endpoint) = self.endpoint().await {
-            let store = &mut endpoint.store;
-            let cleaned = store.discard_unaccepted_content(work, reservation).await;
-            if (cleaned.is_ok() || store.check_authority().is_err())
-                && store.has_content_scope(work, reservation)
-                && let Some(content) = store.contents.get_mut(&work)
-            {
-                content.2 = None;
+        match self.endpoint().await {
+            Err(error) => tracing::warn!(%error, "unaccepted content could not be discarded"),
+            Ok(mut endpoint) => {
+                let store = &mut endpoint.store;
+                let cleaned = store.discard_unaccepted_content(work, reservation).await;
+                if (cleaned.is_ok() || store.check_authority().is_err())
+                    && store.has_content_scope(work, reservation)
+                    && let Some(content) = store.contents.get_mut(&work)
+                {
+                    content.2 = None;
+                }
             }
         }
         self.changed.notify_waiters();

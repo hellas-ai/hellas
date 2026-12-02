@@ -127,10 +127,13 @@ impl GrantWork {
         {
             return;
         }
-        let _ = self
+        if let Err(error) = self
             .service
             .end_pending(ChannelId(job.channel), job.id, Some(reservation))
-            .await;
+            .await
+        {
+            tracing::warn!(%error, "unaccepted grant content could not be discarded");
+        }
         self.service.node.changed.notify_waiters();
     }
     pub async fn upload_stream(

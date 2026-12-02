@@ -491,10 +491,13 @@ impl Drop for Lease {
         if self.failed {
             self.worker = None;
         }
-        if let Ok(mut state) = self.pool.state.lock() {
-            state.workers[self.index].worker = self.worker.take();
-            state.workers[self.index].busy = false;
-        }
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.workers[self.index].worker = self.worker.take();
+        state.workers[self.index].busy = false;
     }
 }
 

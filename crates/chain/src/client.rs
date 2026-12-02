@@ -266,6 +266,17 @@ impl LightClient for RemoteLightClient {
             .map_err(QueryError::from)
     }
 
+    /// A remote source serves only proven reads; relays do not pass on
+    /// unproven objects.
+    async fn get_plain_objects(
+        &self,
+        _request: GetObjectProofsRequest,
+    ) -> Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError> {
+        Err(QueryError::StateUnavailable(
+            "current objects are unavailable".into(),
+        ))
+    }
+
     async fn get_objects(
         &self,
         keys: Vec<crate::domain::ObjectKey>,

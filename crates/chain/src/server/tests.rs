@@ -46,6 +46,35 @@ impl LightClientApi for MempoolClient {
         panic!("unused test method")
     }
 
+    async fn get_object_proofs(
+        &self,
+        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError> {
+        panic!("unused test method")
+    }
+
+    async fn get_plain_objects(
+        &self,
+        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError> {
+        panic!("unused test method")
+    }
+
+    async fn get_objects(
+        &self,
+        _keys: Vec<crate::domain::ObjectKey>,
+    ) -> Result<Option<crate::Verified<crate::ObjectSnapshot>>, QueryError> {
+        panic!("unused test method")
+    }
+
+    async fn get_holdings(
+        &self,
+        _owner: crate::domain::SettlementKey,
+        _after: Option<crate::domain::ObjectKey>,
+    ) -> Result<Option<crate::Verified<crate::ObjectSnapshot>>, QueryError> {
+        panic!("unused test method")
+    }
+
     async fn get_finalization(&self, _payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {
         panic!("unused test method")
     }

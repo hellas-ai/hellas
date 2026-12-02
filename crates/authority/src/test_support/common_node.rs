@@ -362,6 +362,13 @@ impl hellas_channel::work::WorkBackend for NoBackend {
         let domain = backend.domain();
         Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
     }
+    async fn execute(
+        &self,
+        input: hellas_channel::work::Admitted,
+    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+        let domain = input.capacity_domain();
+        Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
+    }
 }
 
 /// Provision through the native service, then reopen for a fixture that needs raw read access.

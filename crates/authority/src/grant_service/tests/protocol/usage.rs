@@ -123,6 +123,13 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
         {
             hellas_channel::work::WorkBackend::try_admit(&self.health, backend, _caller)
         }
+        async fn execute(
+            &self,
+            _input: hellas_channel::work::Admitted,
+        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
+        {
+            unreachable!("grant execution always streams")
+        }
         async fn execute_stream(
             &self,
             input: hellas_channel::work::Admitted,

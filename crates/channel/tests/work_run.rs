@@ -321,6 +321,12 @@ async fn admitted_progress_sees_only_the_signed_output_prefix() {
             let domain = backend.domain();
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
         }
+        async fn execute(
+            &self,
+            _input: hellas_channel::work::Admitted,
+        ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+            unreachable!("run_admitted streams")
+        }
         async fn execute_stream(
             &self,
             _input: hellas_channel::work::Admitted,

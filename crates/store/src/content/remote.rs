@@ -120,9 +120,11 @@ impl Drop for RemoteSession {
             // The session owns the in-flight call; no async mutex can hide it
             // from cancellation. Dropping it resets the wire stream.
             self.call.take();
-            if let Ok(mut state) = self.state.lock() {
-                state.active = false;
-            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active = false;
         }
     }
 }
