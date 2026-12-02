@@ -996,8 +996,11 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.quote_price()).await?;
-            let policy = target.backend.policy().cloned();
+            let (price, policy) = within(deadline, async {
+                let price = target.quote_price().await?;
+                Ok((price, target.backend.render_policy().await?))
+            })
+            .await?;
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
             let admission = policy
