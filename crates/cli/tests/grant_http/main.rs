@@ -1,7 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 #![cfg(unix)]
 mod contact;
 mod headless;
@@ -12,6 +8,7 @@ mod local_whisper;
 mod managed;
 mod offer_gateway;
 
+use commonware_runtime::Clock as _;
 use hellas_authority::test_support::common_node;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -292,7 +289,9 @@ impl Process {
                 self.child.try_wait().unwrap().is_none(),
                 "process exited: {log}"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            hellas_channel::test_support::context()
+                .sleep(Duration::from_millis(50))
+                .await;
         }
     }
     async fn stop(&mut self) {
