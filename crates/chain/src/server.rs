@@ -28,7 +28,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, broadcast},
     task::{JoinHandle, JoinSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_tungstenite::accept_async_with_config;
@@ -194,7 +194,6 @@ async fn serve_listener<T: LightClientApi>(
     info!(addr = ?listener.local_addr(), "light client rpc server started");
     let mut connections = JoinSet::new();
     let mut handshakes = hellas_wire::admission::Handshakes::default();
-    let epoch = Instant::now();
     loop {
         let accepted = tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => continue,
@@ -210,7 +209,7 @@ async fn serve_listener<T: LightClientApi>(
         let Some(slot) = slots.try_acquire(Some(peer.ip())) else {
             continue;
         };
-        if !handshakes.admit(Some(peer.ip()), epoch.elapsed().as_millis() as u64) {
+        if !handshakes.admit(Some(peer.ip()), state.now().0) {
             continue;
         }
         let service =
@@ -231,35 +230,42 @@ async fn serve_connection<T>(
 where
     T: LightClientApi,
 {
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config())),
-    )
-    .await??;
+    let ws = service
+        .state
+        .context
+        .timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config())),
+        )
+        .await??;
     let transport = hellas_wire::ws::accept_upgraded(ws, None)?;
     serve_light_client_transport(transport, service).await
 }
 
 /// No new RPC Open within the idle deadline ends the connection, including quiet
 /// subscriptions. Clients can reopen them; keepalives do not extend this budget.
-struct IdleTransport<T>(T);
+struct IdleTransport<T> {
+    transport: T,
+    context: Arc<commonware_runtime::tokio::Context>,
+}
 impl<T: StreamTransport + Sync> StreamTransport for IdleTransport<T> {
     type Stream = T::Stream;
     type Error = T::Error;
     fn context(&self) -> TransportContext {
-        self.0.context()
+        self.transport.context()
     }
     async fn open(
         &self,
         method: u32,
         headers: hellas_wire::Metadata,
     ) -> Result<Self::Stream, Self::Error> {
-        self.0.open(method, headers).await
+        self.transport.open(method, headers).await
     }
     async fn accept(&self) -> Result<Option<hellas_wire::Inbound<Self::Stream>>, Self::Error> {
-        tokio::time::timeout(IDLE_TIMEOUT, self.0.accept())
-            .await
-            .unwrap_or(Ok(None))
+        tokio::select! {
+            inbound = self.transport.accept() => inbound,
+            () = self.context.sleep(IDLE_TIMEOUT) => Ok(None),
+        }
     }
 }
 
@@ -279,8 +285,10 @@ where
     C: LightClientApi,
 {
     service.subscriptions = Arc::new(Semaphore::new(MAX_SUBSCRIPTIONS));
+    let context = service.state.context.clone();
+    let lifetime = context.sleep(MAX_CONNECTION_LIFETIME);
     let serving = hellas_wire::serve_dispatched(
-        IdleTransport(transport),
+        IdleTransport { transport, context },
         "light-client",
         Some(MAX_DISPATCHES),
         || {
@@ -291,8 +299,9 @@ where
             )
         },
     );
-    if let Ok(result) = tokio::time::timeout(MAX_CONNECTION_LIFETIME, serving).await {
-        result?;
+    tokio::select! {
+        result = serving => result?,
+        () = lifetime => {}
     }
     Ok(())
 }

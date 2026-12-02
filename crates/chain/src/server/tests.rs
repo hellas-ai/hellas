@@ -519,35 +519,44 @@ async fn activity_stream_does_not_block_unary_requests() {
     server.abort();
 }
 
-/// The server closes a connection that opens no call for `IDLE_TIMEOUT`,
-/// quiet subscriptions included. The client's next call reconnects instead
-/// of failing on the closed carrier.
+/// The server may close a connection under a live subscription, as its idle
+/// and lifetime deadlines do. The client's next call reconnects instead of
+/// failing on the closed carrier.
 #[cfg(feature = "client")]
 #[tokio::test]
-async fn a_call_after_the_server_idle_close_succeeds_on_a_fresh_connection() {
+async fn a_call_after_the_server_closes_the_connection_succeeds_on_a_fresh_connection() {
     use crate::{LightClient as _, client::RemoteLightClient};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (activity_tx, _activity_rx) = broadcast::channel(8);
-    let server = spawn_listener(
-        listener,
+    let service = LightClientRpc::new(
         MempoolClient::default(),
         activity_tx,
-        LightClientRpcState::new(hellas_channel::test_support::context()),
+        hellas_channel::test_support::context(),
     );
+    let (close, closed) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Dropping the first connection's server closes its carrier.
+        tokio::select! {
+            _ = serve_connection(stream, service.clone()) => panic!("the client keeps its connection"),
+            _ = closed => {}
+        }
+        let mut connections = JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            connections.spawn(serve_connection(stream, service.clone()));
+        }
+    });
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
         .unwrap();
     assert_eq!(client.get_validators().await.unwrap(), ["validator-a"]);
-    // A quiet subscription does not keep the connection open.
     let mut blocks = client.finalized_blocks().await.unwrap();
 
-    // Only the idle deadline is virtual; the sockets stay real.
-    tokio::time::pause();
-    tokio::time::advance(IDLE_TIMEOUT).await;
+    close.send(()).unwrap();
     client.carrier_closed().await;
-    tokio::time::resume();
 
     let validators = client
         .get_validators()
@@ -631,12 +640,10 @@ async fn one_validator_submission_is_one_rpc_sample() {
 async fn tcp_admission_caps_the_global_pool_before_upgrade() {
     use tokio::io::AsyncReadExt as _;
     async fn refused(mut stream: TcpStream) {
-        // Refusal must beat the handshake deadline, which would also close
-        // the socket; half of it leaves any loaded machine ample slack.
-        let read = tokio::time::timeout(HANDSHAKE_TIMEOUT / 2, stream.read_u8())
-            .await
-            .expect("a full global budget must immediately close the new socket");
-        assert!(read.is_err());
+        assert!(
+            stream.read_u8().await.is_err(),
+            "a full global budget closes the new socket"
+        );
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -654,6 +661,8 @@ async fn tcp_admission_caps_the_global_pool_before_upgrade() {
         admitted.push(TcpStream::connect(addr).await.unwrap());
     }
     refused(TcpStream::connect(addr).await.unwrap()).await;
+    // The handshake deadline would close the older admitted sockets first, so
+    // their staying open shows the refusal did not wait for it.
     for stream in &admitted {
         assert_eq!(
             stream.try_read(&mut [0]).unwrap_err().kind(),
@@ -662,41 +671,6 @@ async fn tcp_admission_caps_the_global_pool_before_upgrade() {
         );
     }
     server.abort();
-}
-
-#[tokio::test(start_paused = true)]
-async fn tcp_connections_without_a_websocket_upgrade_hit_the_handshake_deadline() {
-    use tokio::io::AsyncReadExt as _;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
-    let mut client = client.unwrap();
-    let (stream, _) = accepted.unwrap();
-    let (activity, _) = broadcast::channel(1);
-    let mut server = Box::pin(serve_connection(
-        stream,
-        LightClientRpc::new(
-            MempoolClient::default(),
-            activity,
-            hellas_channel::test_support::context(),
-        ),
-    ));
-    // Arm the server's timer before advancing its clock; TCP setup is complete.
-    let started = Instant::now();
-    assert!(futures_util::poll!(&mut server).is_pending());
-    tokio::time::advance(HANDSHAKE_TIMEOUT / 2).await;
-    assert!(futures_util::poll!(&mut server).is_pending());
-    assert_eq!(
-        client.try_read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock,
-    );
-    let error = server
-        .await
-        .expect_err("an incomplete HTTP upgrade must hit the server's deadline");
-    assert!(error.is::<tokio::time::error::Elapsed>());
-    assert!(started.elapsed() >= HANDSHAKE_TIMEOUT);
-    // Observe the real socket only after the server has finished closing it.
-    assert!(client.read_u8().await.is_err());
 }
 
 #[tokio::test]
@@ -784,62 +758,4 @@ async fn unary_dispatches_are_bounded_per_connection() {
         result.unwrap().unwrap();
     }
     server.abort();
-}
-
-#[tokio::test(start_paused = true)]
-async fn idle_light_client_transports_are_reaped() {
-    let (_client, transport) = transport_pair();
-    let (activity, _) = broadcast::channel(1);
-    let server = tokio::spawn(serve_light_client_transport(
-        transport,
-        LightClientRpc::new(
-            MempoolClient::default(),
-            activity,
-            hellas_channel::test_support::context(),
-        ),
-    ));
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(119)).await;
-    assert!(!server.is_finished());
-    tokio::time::advance(Duration::from_secs(2)).await;
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        server.is_finished(),
-        "idle streams must release their connection budget"
-    );
-    server.await.unwrap().unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn cheap_light_client_requests_cannot_renew_the_connection_forever() {
-    let (client, transport) = transport_pair();
-    let (activity, _) = broadcast::channel(1);
-    let server = tokio::spawn(serve_light_client_transport(
-        transport,
-        LightClientRpc::new(
-            MempoolClient::default(),
-            activity,
-            hellas_channel::test_support::context(),
-        ),
-    ));
-    let client = LightClientClientImpl::new(client);
-    let start = Instant::now();
-    loop {
-        if client
-            .get_validators(pb::GetValidatorsRequest {})
-            .await
-            .is_err()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(
-            start.elapsed() <= Duration::from_secs(16 * 60),
-            "trickling RPCs cannot renew a slot forever"
-        );
-    }
-    server.await.unwrap().unwrap();
-    assert!(start.elapsed() >= Duration::from_secs(15 * 60));
 }

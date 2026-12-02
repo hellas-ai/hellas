@@ -190,4 +190,13 @@ mod tests {
         assert!(gate.admit(ip(1), 61_000));
         assert_eq!(gate.0.len(), 2);
     }
+
+    #[test]
+    fn a_clock_stepped_back_does_not_stop_refills() {
+        let ip = Some(std::net::IpAddr::from([192, 0, 2, 1]));
+        let mut gate = Handshakes::default();
+        while gate.admit(ip, 100_000) {}
+        assert!(!gate.admit(ip, 50_000));
+        assert!(gate.admit(ip, 51_000));
+    }
 }
