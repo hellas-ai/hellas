@@ -591,7 +591,13 @@ impl PaidWorkSession {
                 return Err(PaidClientError::NoRetainedChannel);
             }
             None => {
-                let quote = match intent.quote.take() {
+                // A quote of a retained setup funds nothing; once that
+                // channel is gone, new funding needs a quote of its own.
+                let quote = match intent
+                    .quote
+                    .take()
+                    .filter(|quote| quote.retained_setup().is_none())
+                {
                     Some(quote) => quote,
                     None => {
                         within(

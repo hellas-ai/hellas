@@ -1547,6 +1547,19 @@ async fn paid_finish(case: PaidScenario) {
             .load(std::sync::atomic::Ordering::SeqCst)
             > connections
     );
+    // A later quote names this client's funded channel under its signed
+    // terms: the delegation scope expires from the original height, and
+    // the quoted funding exceeds a zero funding limit. Both still match
+    // this client's retained setup.
+    let retained_quote = hellas_sdk::paid_client::request_paid_quote(
+        &capped(&options, 0),
+        &endpoint,
+        &client_settlement(),
+        owner.principal(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retained_quote.retained_setup(), Some(setup_id));
     session.shutdown().await;
     drop(session);
     endpoint.close().await;

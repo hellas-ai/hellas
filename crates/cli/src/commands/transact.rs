@@ -711,9 +711,13 @@ fn print_quote(quote: &PaidQuote) {
         }
         None => format!("{blocks} blocks"),
     };
+    let funding = match quote.retained_setup() {
+        Some(_) => "already funded".to_owned(),
+        None => format!("{} funding", quote.funding_value),
+    };
     eprintln!(
-        "Paid quote: {price} per job, {} funding. Fee payer {:?}.",
-        quote.funding_value, terms.fee_payer
+        "Paid quote: {price} per job, {funding}. Fee payer {:?}.",
+        terms.fee_payer
     );
     eprintln!(
         "Job deadlines from proposal (blocks): acceptance +{}, dispatch +{}, delivery +{}, payment +{}.",

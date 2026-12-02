@@ -15,10 +15,27 @@ pub struct PaidQuote {
     pub observed_block_ms: Option<u64>,
     pub funding_value: u64,
     input_count: usize,
-    /// The funding authority this client asked for, derived from its own limits.
-    delegation: hellas_kernel::CoinDelegation,
+    funding: QuoteFunding,
     /// Finalized block offsets measured from each job's certified proposal anchor.
     pub deadline_offsets: hellas_kernel::WorkJobDeadlines,
+}
+
+#[derive(Clone, Debug)]
+enum QuoteFunding {
+    /// New funding, under the delegation this client asked for.
+    New(hellas_kernel::CoinDelegation),
+    /// The terms of a setup this client already funded. Such a quote funds nothing.
+    Retained(SetupId),
+}
+
+impl PaidQuote {
+    /// The setup this quote describes, if this client already funded it.
+    pub fn retained_setup(&self) -> Option<SetupId> {
+        match self.funding {
+            QuoteFunding::Retained(id) => Some(id),
+            QuoteFunding::New(_) => None,
+        }
+    }
 }
 
 struct OfferConnection {
@@ -153,9 +170,11 @@ where
         .ok_or(PaidClientError::MissingState("offer response"))
 }
 
-fn check_quote(
+async fn check_quote(
     args: &PaidWorkOptions,
     quote: Quote,
+    signer: &Secp256k1Signer,
+    owner: hellas_auth::authority::PrincipalId,
     delegation: hellas_kernel::CoinDelegation,
     rate: Option<&crate::client_chain::BlockRate>,
 ) -> Result<PaidQuote> {
@@ -183,8 +202,38 @@ fn check_quote(
     {
         return Err(PaidClientError::InputMismatch("quoted funding"));
     }
+    let client = terms.parties.get(Side::A);
+    if client.owner().as_bytes() != owner.as_bytes() || client.signer() != signer.party_key() {
+        return Err(PaidClientError::InputMismatch("quote client party"));
+    }
     // Funding checks the same terms again at its own certified tip.
-    let deadline_offsets = accept(args, &policy, &terms, observed, rate, quote.funding_value)?;
+    let fresh =
+        if client.payout_delegation() == expected_delegation(quote.funding_value, delegation) {
+            accept(args, &policy, &terms, observed, rate, quote.funding_value)
+        } else {
+            Err(PaidClientError::InputMismatch("quote delegation"))
+        };
+    // A provider quotes a live channel this client already funded under
+    // that channel's signed terms: their delegation carries the deposit
+    // scope expiry of the original height, and the funding they quote is
+    // already spent. Recognize them from this client's own setup journal.
+    // Like reopening it, they answer to offer integrity, not to the limits.
+    let (funding, deadline_offsets) = match fresh {
+        Ok(offsets) => (QuoteFunding::New(delegation), offsets),
+        Err(error) => match retained_setup(args, &policy, &terms).await? {
+            Some(id) => (
+                QuoteFunding::Retained(id),
+                terms
+                    .timing
+                    .deadlines(
+                        hellas_kernel::BlockHeight::new(0),
+                        hellas_kernel::BlockHeight::new(u64::MAX),
+                    )
+                    .ok_or(PaidClientError::InputMismatch("quoted terms"))?,
+            ),
+            None => return Err(error),
+        },
+    };
     Ok(PaidQuote {
         policy,
         terms,
@@ -192,9 +241,27 @@ fn check_quote(
         observed_block_ms: rate.map(|rate| rate.mean_ms),
         funding_value: quote.funding_value,
         input_count: quote.input_count as usize,
-        delegation,
+        funding,
         deadline_offsets,
     })
+}
+
+/// The retained setup with exactly these signed terms and policy. Session
+/// open, not the quote, decides whether its channel is still live.
+async fn retained_setup(
+    args: &PaidWorkOptions,
+    policy: &ProviderChannelPolicy,
+    terms: &ChannelTerms,
+) -> Result<Option<SetupId>> {
+    let retained =
+        RetainedSetups::discover(&args.journal_root(), args.config.network(), args.provider)
+            .await?;
+    Ok(retained
+        .setups
+        .iter()
+        .map(|setup| setup.offer.offer())
+        .find(|offer| offer.proposal.terms() == terms && &offer.policy == policy)
+        .map(|offer| offer.proposal.setup_id()))
 }
 
 /// Holds the complete offered terms to this client's limits, as side A.
@@ -314,16 +381,7 @@ pub async fn request_paid_quote(
         .await?
     {
         Outcome::Quote(quote) => {
-            let quote = check_quote(args, quote, delegation, rate.as_ref())?;
-            let client = quote.terms.parties.get(Side::A);
-            if client.owner().as_bytes() != owner.as_bytes()
-                || client.signer() != signer.party_key()
-                || client.payout_delegation()
-                    != expected_delegation(quote.funding_value, delegation)
-            {
-                return Err(PaidClientError::InputMismatch("quote client party"));
-            }
-            Ok(quote)
+            check_quote(args, quote, signer, owner, delegation, rate.as_ref()).await
         }
         Outcome::Refused(refused) => Err(refusal(&refused)),
         _ => Err(PaidClientError::InputMismatch("expected quote")),
@@ -339,6 +397,9 @@ pub(super) async fn fund_offer(
     quote: PaidQuote,
     controls: crate::client_owner::FundingControls<'_>,
 ) -> Result<SignedPaidOffer> {
+    let QuoteFunding::New(delegation) = quote.funding else {
+        return Err(PaidClientError::InputMismatch("quote of a retained setup"));
+    };
     check_offer(args, &quote.policy, &quote.terms)?;
     let tip = crate::client_chain::certified_tip(chain)
         .await
@@ -378,7 +439,7 @@ pub(super) async fn fund_offer(
         quote.funding_value,
     )?;
     if quote.terms.parties.get(Side::A).payout_delegation()
-        != expected_delegation(quote.funding_value, quote.delegation)
+        != expected_delegation(quote.funding_value, delegation)
     {
         return Err(PaidClientError::InputMismatch("quote delegation"));
     }
@@ -405,7 +466,7 @@ pub(super) async fn fund_offer(
                 args,
                 signer,
                 principal,
-                quote.delegation,
+                delegation,
                 Some((&funding, &quote.terms)),
             )
             .await?
