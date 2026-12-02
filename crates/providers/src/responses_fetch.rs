@@ -105,10 +105,8 @@ pub async fn execute_responses_request(
     })
 }
 
-/// Codex currently reads the standard `openai-model` response header. The
-/// `x-openai-model` spelling is accepted as its compatibility fallback; the
-/// standard spelling therefore wins when both are present. Repeated values of
-/// either spelling are hostile unless they agree exactly.
+/// Prefer the standard `openai-model` header. Repeated values of either
+/// spelling must agree.
 fn effective_model_from_headers(
     headers: &reqwest::header::HeaderMap,
 ) -> Result<Option<String>, FetchProviderError> {

@@ -1,7 +1,6 @@
 pub mod audio_speech;
 pub mod audio_transcriptions;
 pub mod chat_completions;
-pub mod codex_responses;
 pub mod completions;
 pub mod images;
 pub mod responses;
