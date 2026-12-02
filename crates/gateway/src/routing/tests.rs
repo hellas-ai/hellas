@@ -475,6 +475,29 @@ fn throttling_without_retry_after_does_not_invent_a_cooldown() {
 }
 
 #[test]
+fn a_late_retry_after_applies_only_to_the_backend_instance_that_sent_it() {
+    let memory = Arc::new(RoutingState::default());
+    let routes = vec![row(&["a"], None)];
+    let work = Fake::new();
+    work.backends.lock().unwrap()[0].instance = 1;
+    let old = Routing::new(routes.clone(), work.clone(), memory.clone()).unwrap();
+    let mut request = choose(&old, None, None).unwrap();
+    request.next();
+    let reused = Routing::new(routes.clone(), work, memory.clone()).unwrap();
+    let replacement = Fake::new();
+    replacement.backends.lock().unwrap()[0].instance = 2;
+    let replaced = Routing::new(routes, replacement, memory).unwrap();
+
+    let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), "60".parse().unwrap())]);
+    request.observe(429, &headers);
+    assert_eq!(
+        choose(&reused, None, None).err().unwrap().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(order_of(choose(&replaced, None, None).unwrap()), ["a"]);
+}
+
+#[test]
 fn retry_after_uses_only_valid_upstream_durations_and_dates() {
     assert_eq!(retry_delay(&HeaderMap::new()), None);
     for (value, expected) in [

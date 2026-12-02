@@ -30,7 +30,7 @@ struct Binding {
 #[derive(Default)]
 struct State {
     bindings: HashMap<ContentId, Binding>,
-    cooldown: HashMap<String, (Instant, u16)>,
+    cooldown: HashMap<(String, u64), (Instant, u16)>,
     next: usize,
 }
 
@@ -127,7 +127,7 @@ impl Selection {
             let mut state = self.routing.memory.state.lock().unwrap();
             let previous = state
                 .cooldown
-                .entry(backend.clone())
+                .entry((backend.clone(), self.routing.instances[backend]))
                 .or_insert((until, status));
             if until > previous.0 {
                 *previous = (until, status);
@@ -300,6 +300,7 @@ impl Routing {
         .collect();
         let mut state = self.memory.state.lock().unwrap();
         let now = Instant::now();
+        state.cooldown.retain(|_, (until, _)| *until > now);
         state.bindings.retain(|_, b| {
             now.duration_since(b.touched) < SESSION_IDLE
                 && b.connection.as_ref().is_none_or(|c| c.strong_count() > 0)
@@ -368,8 +369,8 @@ impl Routing {
         candidates.sort_by_cached_key(|(position, b)| order(b, *position, count, state.next));
         let mut unavailable = (503, Duration::ZERO);
         candidates.retain(|(_, backend)| {
-            if let Some((until, status)) = state.cooldown.get(&backend.id)
-                && *until > now
+            if let Some((until, status)) =
+                state.cooldown.get(&(backend.id.clone(), backend.instance))
             {
                 unavailable = (*status, until.saturating_duration_since(now));
                 false
