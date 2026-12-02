@@ -14,15 +14,6 @@ use {
     },
 };
 tokio::task_local! {
-    /// Pause this task's bootstrap after staging is durable, before publication.
-    /// The first notification announces the pause; the second releases it.
-    pub static BOOTSTRAP_COMMIT_PAUSE: (
-        std::sync::Arc<tokio::sync::Notify>,
-        std::sync::Arc<tokio::sync::Notify>,
-    );
-}
-
-tokio::task_local! {
     /// Exit this task's process, as power loss would, when bootstrap reaches
     /// the named phase ("staged" or "published"). Only a child process may set it.
     pub static BOOTSTRAP_CRASH: String;
@@ -52,13 +43,6 @@ pub fn pending_content(
     work: Digest,
 ) -> hellas_store::content::JobContent {
     service.pending_content(channel, work).unwrap()
-}
-
-pub(crate) async fn pause_bootstrap_commit() {
-    if let Ok((entered, release)) = BOOTSTRAP_COMMIT_PAUSE.try_with(Clone::clone) {
-        entered.notify_one();
-        release.notified().await;
-    }
 }
 
 pub fn budget() -> BudgetNode {
