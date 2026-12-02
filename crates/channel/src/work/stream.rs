@@ -227,7 +227,7 @@ impl WorkService {
             match reserved {
                 Err(DeliverError::Endpoint(EndpointError::ObservationStale)) => {
                     // Keep this stream's position; every wake rechecks its authorization.
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), changed).await;
+                    changed.await;
                 }
                 result => return result,
             }
@@ -294,7 +294,7 @@ impl WorkService {
                 let facts = match reserved {
                     Ok(facts) => facts,
                     Err(DeliverError::NoResult { phase: JobPhase::HalfSigned | JobPhase::Accepted | JobPhase::Running | JobPhase::Streaming }) => {
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), changed).await;
+                        changed.await;
                         continue;
                     }
                     Err(error) => {
@@ -356,7 +356,7 @@ impl WorkService {
                         Err(error) => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, error.to_string())); return; }
                     }
                 }
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), changed).await;
+                changed.await;
             }
         })
     }

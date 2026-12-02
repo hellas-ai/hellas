@@ -2600,11 +2600,14 @@ impl WorkService {
 
     /// Ends a job once its released result is a signed failure.
     pub(super) async fn end_failed_delivery(&self, work_id: Digest) -> Result<(), RunError> {
-        self.endpoint()
+        let result = self
+            .endpoint()
             .await?
             .end_failed_delivery(work_id)
             .await
-            .map_err(RunError::Store)
+            .map_err(RunError::Store);
+        self.changed.notify_waiters();
+        result
     }
 
     /// Releases one job's answer, or says why not.
@@ -2708,6 +2711,8 @@ impl WorkService {
                 break result;
             }
         };
+        // Announced once the wait is over, so this call never wakes itself.
+        self.changed.notify_waiters();
         AdmitCertificateResponse {
             outcome: Some(match outcome {
                 Err(PaymentError::AwaitingConfirmation { cumulative }) => {
@@ -2790,10 +2795,10 @@ impl WorkHandler for WorkService {
         {
             return Err(denied());
         }
-        let consent = endpoint
-            .agree_close(Some(&other))
-            .await
-            .map_err(|_| denied())?;
+        let consent = endpoint.agree_close(Some(&other)).await;
+        drop(endpoint);
+        self.changed.notify_waiters();
+        let consent = consent.map_err(|_| denied())?;
         Ok(hellas_rpc::pb::work::AgreeCloseResponse {
             consent: consent.encode(),
         })
