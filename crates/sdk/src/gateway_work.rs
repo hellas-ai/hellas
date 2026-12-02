@@ -635,6 +635,17 @@ impl Backend {
             BackendState::Paid(paid) => paid.policy.as_ref(),
         }
     }
+    /// The invocation policy for rendering a new job. A grant's provider can revise its resource.
+    pub async fn render_policy(&self) -> Result<Option<InvocationPolicy>, GrantClientError> {
+        match &self.state {
+            BackendState::Grant(grant) => grant
+                .options
+                .current_invocation_policy(grant.policy.resource, &grant.transport)
+                .await
+                .map(Some),
+            _ => Ok(self.policy().cloned()),
+        }
+    }
     /// The endpoint requests reach their provider through, if remote.
     pub fn endpoint(&self) -> Option<&iroh::Endpoint> {
         match &self.state {
@@ -1426,7 +1437,11 @@ impl WorkExecutionBackend for ExecutorGateway {
                     }
                 };
             }
-            Ok(backend.policy().map(|policy| policy.limits.step_bound()))
+            backend
+                .render_policy()
+                .await
+                .map(|policy| policy.map(|policy| policy.limits.step_bound()))
+                .map_err(|error| WorkGatewayError::PreProposal(Box::new(grant_error(error))))
         })
     }
     fn fetch(

@@ -255,6 +255,31 @@ pub struct GrantSessionOptions {
     pub control_timeout: Duration,
 }
 impl GrantSessionOptions {
+    pub(crate) async fn current_invocation_policy(
+        &self,
+        resource: hellas_auth::authority::ResourceId,
+        transport: &GrantTransport,
+    ) -> Result<InvocationPolicy> {
+        let offer = GrantTarget::from_offer(&self.target)?
+            .discover(
+                self.principal,
+                &self.signer,
+                transport,
+                self.target.trust(),
+                &self.application,
+                self.control_timeout,
+            )
+            .await?;
+        offer
+            .offer()
+            .grant
+            .policies
+            .iter()
+            .find(|policy| policy.resource == resource)
+            .map(|policy| policy.invocation_policy.clone())
+            .ok_or_else(|| GrantError::OutOfScope.into())
+    }
+
     /// Authenticate an existing access credential to read content in the credential's authorized closure.
     pub async fn model_content(
         &self,

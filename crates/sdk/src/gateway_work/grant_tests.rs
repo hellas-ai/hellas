@@ -496,6 +496,25 @@ async fn paused_terms_are_denied_at_the_gateway() {
 }
 
 #[tokio::test]
+async fn grant_step_bound_tracks_the_provider_resource_revision() {
+    let fixture = Fixture::builder().build().await;
+    let mut policy = fixture.host.allowance.policies[0].clone();
+    let initial = policy.invocation_policy.limits.step_bound();
+    assert_eq!(
+        fixture.gateway.max_steps("test").await.unwrap(),
+        Some(initial)
+    );
+    policy.revision.0 += 1;
+    policy.invocation_policy.limits.max_steps = initial - 1;
+    fixture.host.revise_policy(policy).await;
+    assert_eq!(
+        fixture.gateway.max_steps("test").await.unwrap(),
+        Some(initial - 1)
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn refreshed_https_bounds_are_checked_before_proposal() {
     for change in 0..5 {
         let fixture = Fixture::builder().build().await;
@@ -518,27 +537,7 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
                 fixture.request(Some(6)),
             )
             .unwrap();
-        let admin = hellas_authority::test_support::common_node::WorkAdmin::new(
-            fixture.host.world.service.clone(),
-            fixture.host.world.secret(ROOT),
-            vec![policy.clone()],
-        )
-        .await;
-        let grant = &fixture.host.allowance;
-        admin
-            .command(WorkControlCommand::Revise {
-                id: ids::ALLOWANCE,
-                expected_revision: grant.revision,
-                terms: hellas_authority::model::grant::admin::AllowanceTerms {
-                    policies: grant.policies.iter().map(|p| p.name.clone()).collect(),
-                    budget: grant.budget,
-                    max_job_millis: grant.max_job_millis,
-                    enabled: true,
-                    allow_account_backed: grant.allow_account_backed,
-                },
-            })
-            .await
-            .unwrap();
+        fixture.host.revise_policy(policy).await;
         drop(guard);
         assert!(stream.next().await.unwrap().is_err());
         assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
