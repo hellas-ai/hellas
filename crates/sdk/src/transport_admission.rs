@@ -1,8 +1,14 @@
 //! One admission path for standalone providers and host-owned iroh endpoints.
+use commonware_runtime::Clock as _;
+use hellas_auth::authority::UnixMillis;
 use hellas_wire::admission::{ConnectionPermit, ConnectionSlots, Handshakes, KeyedSlots};
 use iroh::endpoint::{Connection, Incoming, IncomingAddr};
-use std::{net::IpAddr, sync::Arc, time::Duration};
-use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(crate) const MAX_CONNECTIONS: usize = 128;
 pub(crate) const PER_IP: usize = 4;
@@ -25,7 +31,6 @@ pub(crate) struct Admission {
     handshakes: ConnectionSlots,
     rates: Handshakes,
     identities: Arc<KeyedSlots<[u8; 32]>>,
-    epoch: Instant,
 }
 impl Admission {
     pub(crate) fn new() -> Self {
@@ -34,18 +39,21 @@ impl Admission {
             handshakes: ConnectionSlots::new(16, 2, 8),
             rates: Handshakes::default(),
             identities: Arc::new(KeyedSlots::new(PER_IDENTITY)),
-            epoch: Instant::now(),
         }
     }
 
     /// Refuse before spawning or awaiting a handshake when any budget is full.
-    pub(crate) fn accept(&mut self, incoming: Incoming) -> Option<PendingConnection> {
+    pub(crate) fn accept(
+        &mut self,
+        incoming: Incoming,
+        now: SystemTime,
+    ) -> Option<PendingConnection> {
         let ip = source_ip(incoming.remote_addr());
         let permits = (|| {
             let slot = self.slots.try_acquire(ip)?;
             let handshake = self.handshakes.try_acquire(ip)?;
             self.rates
-                .admit(ip, self.epoch.elapsed().as_millis() as u64)
+                .admit(ip, UnixMillis::from(now).0)
                 .then_some((slot, handshake))
         })();
         let Some((slot, handshake)) = permits else {
@@ -68,11 +76,15 @@ pub(crate) struct PendingConnection {
     identities: Arc<KeyedSlots<[u8; 32]>>,
 }
 impl PendingConnection {
-    pub(crate) async fn finish(self) -> Option<AdmittedConnection> {
-        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.incoming.accept().ok()?)
-            .await
-            .ok()?
-            .ok()?;
+    /// The connection's one lifetime deadline starts when its handshake completes.
+    pub(crate) async fn finish(
+        self,
+        context: &commonware_runtime::tokio::Context,
+    ) -> Option<AdmittedConnection> {
+        let connection = tokio::select! {
+            connection = self.incoming.accept().ok()? => connection.ok()?,
+            () = context.sleep(HANDSHAKE_TIMEOUT) => return None,
+        };
         let Some(identity) = self
             .identities
             .try_acquire(*connection.remote_id().as_bytes())
@@ -84,7 +96,7 @@ impl PendingConnection {
             connection,
             _slot: self.slot,
             _identity: identity,
-            deadline: Instant::now() + MAX_LIFETIME,
+            deadline: context.current() + MAX_LIFETIME,
         })
     }
 }
@@ -94,11 +106,18 @@ pub(crate) struct AdmittedConnection {
     pub(crate) connection: Connection,
     _slot: ConnectionPermit,
     _identity: OwnedSemaphorePermit,
-    deadline: Instant,
+    deadline: SystemTime,
 }
 impl AdmittedConnection {
-    pub(crate) async fn run<F: Future>(&self, serve: F) -> Option<F::Output> {
-        tokio::time::timeout_at(self.deadline, serve).await.ok()
+    pub(crate) async fn run<F: Future>(
+        &self,
+        context: &commonware_runtime::tokio::Context,
+        serve: F,
+    ) -> Option<F::Output> {
+        tokio::select! {
+            output = serve => Some(output),
+            () = context.sleep_until(self.deadline) => None,
+        }
     }
 }
 impl Drop for AdmittedConnection {
@@ -110,6 +129,7 @@ impl Drop for AdmittedConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_runtime::Supervisor as _;
     use iroh::{Endpoint, EndpointAddr, endpoint::presets};
 
     #[tokio::test]
@@ -125,6 +145,7 @@ mod tests {
         let endpoint = server.clone();
         let (admitted_tx, mut admitted_rx) = tokio::sync::mpsc::channel(2);
         let serving = tokio::spawn(async move {
+            let context = hellas_channel::test_support::context();
             let mut admission = Admission::new();
             admission.slots = ConnectionSlots::new(2, 2, 2);
             let mut tasks = tokio::task::JoinSet::new();
@@ -133,12 +154,13 @@ mod tests {
                     _ = tasks.join_next(), if !tasks.is_empty() => {},
                     incoming = endpoint.accept() => {
                         let Some(incoming) = incoming else { break; };
-                        let Some(pending) = admission.accept(incoming) else { continue; };
+                        let Some(pending) = admission.accept(incoming, context.current()) else { continue; };
                         let admitted_tx = admitted_tx.clone();
+                        let context = context.child("connection");
                         tasks.spawn(async move {
-                            let Some(connection) = pending.finish().await else { return; };
+                            let Some(connection) = pending.finish(&context).await else { return; };
                             let _ = admitted_tx.send(()).await;
-                            connection.run(connection.connection.closed()).await;
+                            connection.run(&context, connection.connection.closed()).await;
                         });
                     }
                 }

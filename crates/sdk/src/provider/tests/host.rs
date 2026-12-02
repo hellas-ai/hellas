@@ -165,11 +165,11 @@ impl Host {
                         .await
                     {
                         let _ = super::super::serve_loop(
+                            &hellas_channel::test_support::context(),
                             transport,
                             server,
                             tokio::sync::watch::channel(false).1,
                             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-                            tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
                         )
                         .await;
                     }

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use commonware_runtime::Clock as _;
 use hellas_attestation::RootProver;
 use hellas_rpc::open::OpenDispatcher;
 use hellas_rpc::pb::execute::{OpenRequest, OpenResponse, open_response};
@@ -26,7 +27,7 @@ pub enum ProviderError {
 }
 
 use crate::paid_provider::MountedSetup;
-use crate::transport_admission::{IDLE_TIMEOUT, MAX_LIFETIME};
+use crate::transport_admission::IDLE_TIMEOUT;
 use crate::work_router::WorkRouter;
 use hellas_rpc::services::node::{Node, NodeServer};
 use hellas_rpc::services::work::Work;
@@ -90,6 +91,7 @@ pub(crate) fn served_alpns(remote_control: bool) -> Vec<Vec<u8>> {
 
 #[derive(Clone)]
 pub(crate) struct Services {
+    pub context: Arc<commonware_runtime::tokio::Context>,
     pub open_identity: Arc<ProviderOpen>,
     pub node: NodeHandlerImpl,
     pub setup: MountedSetup,
@@ -105,6 +107,7 @@ impl Services {
     ) -> Result<(), ProviderError> {
         let alpn = conn.alpn().to_vec();
         let Self {
+            context,
             open_identity,
             node: node_handler,
             setup,
@@ -114,7 +117,7 @@ impl Services {
         } = self;
         let manager = node_handler.directory.manager();
         if alpn == hellas_rpc::services::content::Content::ALPN.as_bytes() {
-            return serve_content(conn, content, quiesce).await;
+            return serve_content(&context, conn, content, quiesce).await;
         }
         if alpn == hellas_rpc::services::host_control::HostControl::ALPN.as_bytes() {
             return tokio::select! {
@@ -128,11 +131,11 @@ impl Services {
         if alpn == <Node as ServiceMarker>::ALPN.as_bytes() {
             let server = AccountingDispatcher::new(NodeServer(node_handler), manager);
             let _ = serve_loop(
+                &context,
                 transport,
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
-                tokio::time::Instant::now() + MAX_LIFETIME,
             )
             .await;
             Ok(())
@@ -145,29 +148,27 @@ impl Services {
                 manager,
             );
             let _ = serve_loop(
+                &context,
                 transport,
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
-                tokio::time::Instant::now() + MAX_LIFETIME,
             )
             .await;
             Ok(())
         } else if alpn == Work::ALPN.as_bytes() {
+            // accept_iroh bounds its own handshake.
             let connection = tokio::select! {
                 _ = quiescing(&mut quiesce) => return Ok(()),
-                connection = tokio::time::timeout(IDLE_TIMEOUT, work.accept_iroh(&transport, open_identity.clone())) => {
-                    let Ok(connection) = connection else { return Ok(()); };
-                    connection?
-                },
+                connection = work.accept_iroh(&transport, open_identity.clone()) => connection?,
             };
             let server = AccountingDispatcher::new(connection, manager);
             let _ = serve_loop(
+                &context,
                 transport,
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
-                tokio::time::Instant::now() + MAX_LIFETIME,
             )
             .await;
             Ok(())
@@ -179,6 +180,7 @@ impl Services {
 }
 
 pub(crate) async fn serve_content(
+    context: &commonware_runtime::tokio::Context,
     connection: Connection,
     content: hellas_store::content::DiskStore,
     mut quiesce: watch::Receiver<bool>,
@@ -188,11 +190,11 @@ pub(crate) async fn serve_content(
         hellas_store::content::Scope::Public,
     );
     let serving = serve_loop(
+        context,
         Arc::new(IrohTransport::new(connection)),
         hellas_rpc::services::content::ContentServer(service),
         quiesce.clone(),
         RPC_CONNECTION_IDLE_TIMEOUT,
-        tokio::time::Instant::now() + MAX_LIFETIME,
     );
     // Public reads and watches carry no reply obligation during shutdown.
     tokio::select! {
@@ -208,12 +210,14 @@ async fn quiescing(receiver: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Serves one connection until it ends, quiesces or stays idle for
+/// `idle_timeout`. Its lifetime bound belongs to the caller.
 pub(crate) async fn serve_loop<T, S>(
+    context: &commonware_runtime::tokio::Context,
     transport: Arc<T>,
     server: S,
     mut quiesce: watch::Receiver<bool>,
     idle_timeout: Duration,
-    deadline: tokio::time::Instant,
 ) -> Result<(), WireStatus>
 where
     T: StreamTransport + Send + Sync + 'static,
@@ -244,14 +248,11 @@ where
     });
 
     let mut dispatches = JoinSet::new();
-    let lifetime = tokio::time::sleep_until(deadline);
-    tokio::pin!(lifetime);
     let mut draining = false;
     let mut result = Ok(());
     loop {
         if dispatches.len() >= MAX_RPC_IN_FLIGHT_PER_CONNECTION {
             tokio::select! {
-                _ = &mut lifetime => { result = Err(WireStatus::new(WireCode::PermissionDenied, "connection expired")); break; },
                 _ = quiescing(&mut quiesce) => { draining = true; break; }
                 completed = dispatches.join_next() => log_dispatch_result(completed),
             }
@@ -261,13 +262,12 @@ where
         let idle = dispatches.is_empty();
         let next = tokio::select! {
             biased;
-            _ = &mut lifetime => { result = Err(WireStatus::new(WireCode::PermissionDenied, "connection expired")); break; },
             _ = quiescing(&mut quiesce) => { draining = true; break; }
             next = async {
                 if idle {
-                    match tokio::time::timeout(idle_timeout, inbound_rx.recv()).await {
-                        Ok(next) => next,
-                        Err(_) => { result = Err(WireStatus::new(WireCode::PermissionDenied, "connection idle")); None }
+                    tokio::select! {
+                        next = inbound_rx.recv() => next,
+                        () = context.sleep(idle_timeout) => { result = Err(WireStatus::new(WireCode::PermissionDenied, "connection idle")); None }
                     }
                 } else {
                     inbound_rx.recv().await

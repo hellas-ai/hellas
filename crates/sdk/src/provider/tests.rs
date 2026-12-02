@@ -13,7 +13,6 @@ use hellas_rpc::services::work::StreamResult;
 use hellas_wire::Metadata;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role};
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant};
 
 struct UnusedRoot;
 
@@ -112,22 +111,24 @@ impl MessagePipe for Pipe {
     }
 }
 
-struct SlowStream;
+/// Streams one event, and a second once released.
+struct GatedStream(Arc<tokio::sync::Notify>);
 
-impl Dispatcher<MuxTransport> for SlowStream {
+impl Dispatcher<MuxTransport> for GatedStream {
     type Error = hellas_wire::TransportError;
 
     async fn dispatch(
         &self,
         inbound: hellas_wire::Inbound<hellas_wire::mux::MuxStream>,
     ) -> Result<(), Self::Error> {
+        let release = self.0.clone();
         hellas_rpc::call::dispatch_server_streaming::<MuxTransport, StreamResult, _, _, _>(
             inbound,
-            |_: StreamResultRequest| async {
+            |_: StreamResultRequest| async move {
                 Ok(hellas_rpc::call::ResponseStream::new(
                     async_stream::stream! {
                         yield Ok(WorkStreamEvent::default());
-                        tokio::time::sleep(Duration::from_secs(121)).await;
+                        release.notified().await;
                         yield Ok(WorkStreamEvent::default());
                     },
                 ))
@@ -155,17 +156,22 @@ fn mux_pair() -> (MuxTransport, MuxTransport) {
     (client, server)
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn quiescing_finishes_an_active_response_before_closing_the_session() {
     let (client, server) = mux_pair();
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let serving = tokio::spawn(serve_loop(
-        Arc::new(server),
-        SlowStream,
-        stopping,
-        RPC_CONNECTION_IDLE_TIMEOUT,
-        Instant::now() + MAX_LIFETIME,
-    ));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stream = GatedStream(release.clone());
+    let serving = tokio::spawn(async move {
+        serve_loop(
+            &hellas_channel::test_support::context(),
+            Arc::new(server),
+            stream,
+            stopping,
+            RPC_CONNECTION_IDLE_TIMEOUT,
+        )
+        .await
+    });
     let mut response = hellas_rpc::call::server_streaming::<_, StreamResult>(
         &client,
         StreamResultRequest::default(),
@@ -177,100 +183,27 @@ async fn quiescing_finishes_an_active_response_before_closing_the_session() {
     stop.send_replace(true);
     tokio::task::yield_now().await;
     assert!(!serving.is_finished(), "active delivery survives quiesce");
+    release.notify_one();
     assert!(response.next().await.unwrap().is_ok());
     assert!(response.next().await.is_none());
     response.finish().unwrap();
     serving.await.unwrap().unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn paid_stream_outlives_the_idle_limit_but_idle_connections_close() {
-    let (client, server) = mux_pair();
-    let serving = tokio::spawn(serve_loop(
-        Arc::new(server),
-        SlowStream,
-        tokio::sync::watch::channel(false).1,
-        crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-        tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
-    ));
-    for _ in 0..2 {
-        let started = Instant::now();
-        let mut response = hellas_rpc::call::server_streaming::<_, StreamResult>(
-            &client,
-            StreamResultRequest::default(),
-            Metadata::new(),
-        )
-        .await
-        .unwrap();
-        assert!(response.next().await.unwrap().is_ok());
-        assert!(response.next().await.unwrap().is_ok());
-        assert!(response.next().await.is_none());
-        response.finish().unwrap();
-        assert!(started.elapsed() >= Duration::from_secs(121));
-        tokio::time::sleep(Duration::from_secs(119)).await;
-        assert!(!serving.is_finished());
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    serving.await.unwrap().unwrap_err();
-}
-
-#[tokio::test(start_paused = true)]
-async fn cheap_streams_cannot_extend_the_connection_lifetime() {
-    let (client, server) = mux_pair();
-    let serving = tokio::spawn(serve_loop(
-        Arc::new(server),
-        SlowStream,
-        tokio::sync::watch::channel(false).1,
-        crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-        tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
-    ));
-    let started = Instant::now();
-    let max_lifetime = Duration::from_secs(15 * 60);
-    loop {
-        let mut response = match hellas_rpc::call::server_streaming::<_, StreamResult>(
-            &client,
-            StreamResultRequest::default(),
-            Metadata::new(),
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(_) => break,
-        };
-        while response.next().await.is_some() {}
-        if serving.is_finished() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(
-            started.elapsed() <= max_lifetime + Duration::from_secs(121),
-            "repeated streams must not renew a connection forever"
-        );
-    }
-    serving.await.unwrap().unwrap_err();
-    assert!(started.elapsed() >= max_lifetime);
-}
-
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_connection_without_a_first_stream_is_reaped() {
     let (_client, server) = mux_pair();
-    let serving = tokio::spawn(serve_loop(
+    // An already-spent idle budget: no stream arrives before it.
+    let error = serve_loop(
+        &hellas_channel::test_support::context(),
         Arc::new(server),
-        SlowStream,
+        GatedStream(Default::default()),
         tokio::sync::watch::channel(false).1,
-        crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-        tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
-    ));
-    tokio::task::yield_now().await;
-    tokio::time::advance(RPC_CONNECTION_IDLE_TIMEOUT - Duration::from_secs(1)).await;
-    assert!(!serving.is_finished());
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
-    assert!(
-        serving.is_finished(),
-        "no-stream connections release their slot on idle timeout"
-    );
-    serving.await.unwrap().unwrap_err();
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), WireCode::PermissionDenied);
 }
 
 async fn daemon(

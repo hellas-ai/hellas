@@ -298,11 +298,11 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             .await
             .expect("the handshake completes");
         serve_loop(
+            &hellas_channel::test_support::context(),
             Arc::new(IrohTransport::new(connection)),
             WorkSetupServer(witness),
             tokio::sync::watch::channel(false).1,
             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-            tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
         )
         .await
     });
@@ -366,6 +366,7 @@ async fn exchange_routed_setup(
         hellas_rpc::peer_directory_config(),
     ));
     let handler = NodeHandlerImpl::new(
+        Arc::new(hellas_channel::test_support::context()),
         server.id(),
         "peer-routed-setup-test".to_string(),
         Vec::new(),
@@ -385,6 +386,7 @@ async fn exchange_routed_setup(
             .await
             .expect("the routed setup handshake completes");
         Services {
+            context: Arc::new(hellas_channel::test_support::context()),
             open_identity: test_remote_execution(),
             node: handler,
             setup,
@@ -2423,6 +2425,7 @@ impl RunningPaidNode {
             hellas_rpc::peer_directory_config(),
         ));
         let node_handler = NodeHandlerImpl::new(
+            Arc::new(hellas_channel::test_support::context()),
             endpoint.id(),
             "paid-node-e2e".to_string(),
             Vec::new(),
@@ -2452,6 +2455,7 @@ impl RunningPaidNode {
                         Err(error) => panic!("the test node negotiates a connection: {error}"),
                     };
                     if let Err(error) = (Services {
+                        context: Arc::new(hellas_channel::test_support::context()),
                         open_identity: execution,
                         node: node_handler,
                         setup,

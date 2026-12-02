@@ -149,6 +149,12 @@ impl NodeCoordinator {
         Ok((store, now))
     }
 
+    /// The node's runtime context. Services that serve this node's sessions
+    /// time them on it rather than holding a clock of their own.
+    pub fn context(&self) -> Arc<commonware_runtime::tokio::Context> {
+        self.context.clone()
+    }
+
     /// Wall time from the runtime clock.
     pub(crate) fn now(&self) -> UnixMillis {
         UnixMillis::from(self.context.current())

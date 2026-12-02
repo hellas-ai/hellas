@@ -621,13 +621,17 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             .admit(&WorkRouter::grants(f.service.clone()), Some(&profile))
             .await;
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let mut serving = tokio::spawn(crate::provider::serve_loop(
-            Arc::new(IrohTransport::new(pair.incoming.connection().clone())),
-            server,
-            stopped,
-            crate::transport_admission::IDLE_TIMEOUT,
-            tokio::time::Instant::now() + crate::transport_admission::MAX_LIFETIME,
-        ));
+        let transport = Arc::new(IrohTransport::new(pair.incoming.connection().clone()));
+        let mut serving = tokio::spawn(async move {
+            crate::provider::serve_loop(
+                &hellas_channel::test_support::context(),
+                transport,
+                server,
+                stopped,
+                crate::transport_admission::IDLE_TIMEOUT,
+            )
+            .await
+        });
         let remote = RemoteStore::new(
             IrohTransport::new(pair.outgoing.connection().clone()),
             Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),

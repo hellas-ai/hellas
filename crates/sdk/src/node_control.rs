@@ -364,6 +364,7 @@ where
 {
     let (_quiesce, quiescing) = tokio::sync::watch::channel(false);
     let mut failed = server.failed.subscribe();
+    let context = server.node.context();
     tokio::select! {
         biased;
         failure = failed.wait_for(Option::is_some) => {
@@ -372,11 +373,11 @@ where
         result = tokio::time::timeout_at(
             deadline,
             crate::provider::serve_loop(
+                &context,
                 Arc::new(transport),
                 server,
                 quiescing,
                 IDLE_TIMEOUT,
-                deadline,
             ),
         ) => result.map_err(|_| denied())?,
     }

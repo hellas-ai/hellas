@@ -7,7 +7,7 @@ use crate::{
     },
     work_router::WorkRouter,
 };
-use commonware_runtime::Supervisor as _;
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_authority::grant_service::{GrantService, WorkAdministration};
 use hellas_wire::peers::{PeerDirectory, PeerId};
 use std::sync::{Arc, Mutex};
@@ -204,6 +204,7 @@ impl Bound {
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
         let core_options = core.upgrade().ok_or("daemon stopped")?;
+        let context = Arc::new(core_options.runtime.options.context.child("provider"));
         let content = core_options.runtime.options.content.clone();
         let control = core_options
             .control()?
@@ -222,6 +223,7 @@ impl Bound {
             hellas_rpc::peer_directory_config(),
         ));
         let mut node = crate::provider::NodeHandlerImpl::new(
+            Arc::new(context.child("node")),
             self.endpoint.id(),
             hellas_rpc::GIT_REV.into(),
             vec![],
@@ -233,6 +235,7 @@ impl Bound {
             .map(|alpn| String::from_utf8_lossy(alpn).into_owned())
             .collect();
         let services = crate::provider::Services {
+            context: context.clone(),
             open_identity: self.open.clone(),
             node,
             setup: self.paid.setup.clone(),
@@ -257,18 +260,19 @@ impl Bound {
                 incoming.refuse();
                 continue;
             }
-            let Some(pending) = admission.accept(incoming) else {
+            let Some(pending) = admission.accept(incoming, context.current()) else {
                 continue;
             };
             let services = services.clone();
             let mut stopped = quiesced.clone();
             tasks.spawn(async move {
+                let context = services.context.clone();
                 let admitted = tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => return,
-                    admitted = pending.finish() => match admitted { Some(admitted) => admitted, None => return },
+                    admitted = pending.finish(&context) => match admitted { Some(admitted) => admitted, None => return },
                 };
                 let connection = admitted.connection.clone();
-                if let Some(Err(error)) = admitted.run(services.serve(connection, stopped)).await {
+                if let Some(Err(error)) = admitted.run(&context, services.serve(connection, stopped)).await {
                     tracing::warn!(%error, "iroh request failed");
                 }
             });
