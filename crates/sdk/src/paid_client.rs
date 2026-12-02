@@ -250,6 +250,13 @@ pub struct PaidWorkSession {
     needs_recovery: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaidChannelAdmission {
+    Open,
+    AwaitingSettlement,
+    Settled,
+}
+
 impl Drop for PaidWorkSession {
     fn drop(&mut self) {
         // Dropping the sole client owner removes payment authority; stop its observer.
@@ -486,6 +493,22 @@ pub enum SessionOpenMode<'a> {
 }
 
 impl PaidWorkSession {
+    pub(crate) async fn admission(&self) -> Result<PaidChannelAdmission> {
+        self.with_state(|state| {
+            let terms = state.channel().payment_terms();
+            let height = hellas_kernel::BlockHeight::new(state.cursor().0);
+            if state.is_settled() {
+                PaidChannelAdmission::Settled
+            } else if state.is_closing() || terms.timing.deadlines(height, terms.horizon).is_none()
+            {
+                PaidChannelAdmission::AwaitingSettlement
+            } else {
+                PaidChannelAdmission::Open
+            }
+        })
+        .await
+    }
+
     pub(crate) fn state_key(&self) -> String {
         self.args.config.chain.state_key()
     }

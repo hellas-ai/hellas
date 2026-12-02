@@ -9,6 +9,8 @@ pub enum PaidClientError {
     Owner(#[from] crate::client_owner::ClientOwnerError),
     #[error("no retained open channel with this provider")]
     NoRetainedChannel,
+    #[error("funded channel {0} is no longer admitting work; waiting for settlement")]
+    AwaitingSettlement(hellas_auth::Digest),
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
     #[error(
