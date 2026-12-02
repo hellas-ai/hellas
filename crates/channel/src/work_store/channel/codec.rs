@@ -501,7 +501,7 @@ impl Channel<PaymentFunding> {
                     edge_consumed,
                     settlement,
                     retained_roots,
-                    contest_jobs,
+                    pruned_losses,
                     result_witnesses,
                     violation,
                 },
@@ -553,12 +553,17 @@ impl Channel<PaymentFunding> {
         put_u64(&mut out, terminals.len() as u64);
         for terminal in terminals.values() {
             let JobTerminal {
-                work_id,
+                work_id: _,
                 phase,
                 outcome,
+                proposal,
             } = terminal;
-            out.extend_from_slice(work_id.as_bytes());
             out.push(phase.code());
+            out.extend_from_slice(&encode_kernel(&proposal.authorization));
+            out.extend_from_slice(proposal.payer_signature.as_bytes());
+            put_option(&mut out, proposal.worker_signature.as_ref(), |out, sig| {
+                out.extend_from_slice(sig.as_bytes())
+            });
             put_outcome(&mut out, outcome);
         }
         for payer in [Side::A, Side::B] {
@@ -600,10 +605,8 @@ impl Channel<PaymentFunding> {
             out.extend_from_slice(work.as_bytes());
             put_content(&mut out, root);
         }
-        put_u64(&mut out, contest_jobs.len() as u64);
-        for (authorization, signatures) in contest_jobs.values() {
-            out.extend_from_slice(&encode_kernel(authorization));
-            out.extend_from_slice(&encode_kernel(signatures));
+        for amount in pruned_losses {
+            put_u64(&mut out, *amount);
         }
         put_u64(&mut out, result_witnesses.len() as u64);
         for signed in result_witnesses.values() {
@@ -684,11 +687,7 @@ impl Channel<PaymentFunding> {
         let terminals_len = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut terminals = BTreeMap::new();
         for _ in 0..terminals_len {
-            let terminal = JobTerminal {
-                work_id: digest(&mut cursor)?,
-                phase: JobPhase::from_code(cursor.byte().ok_or(ChannelStateError::Malformed)?)?,
-                outcome: take_outcome(&mut cursor)?,
-            };
+            let terminal = take_terminal(&mut cursor, &channel)?;
             if terminals.insert(terminal.work_id, terminal).is_some() {
                 return Err(ChannelStateError::Malformed);
             }
@@ -759,10 +758,10 @@ impl Channel<PaymentFunding> {
         }
         let pending_proposal = take_option(&mut cursor, ChannelStateError::Malformed, digest)?;
         let pending = take_option(&mut cursor, ChannelStateError::Malformed, take_pending)?;
-        let count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
+        let root_count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut retained_roots = BTreeMap::new();
         let mut previous = None;
-        for _ in 0..count {
+        for _ in 0..root_count {
             let work = digest(&mut cursor)?;
             let root = take_content(&mut cursor)?;
             if previous.is_some_and(|previous| previous >= work) {
@@ -773,20 +772,10 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::Malformed);
             }
         }
-        let mut contest_jobs = BTreeMap::new();
-        for _ in 0..cursor.u64().ok_or(ChannelStateError::Malformed)? {
-            let authorization = cursor.field().ok_or(ChannelStateError::Malformed)?;
-            let signatures = cursor.field().ok_or(ChannelStateError::Malformed)?;
-            if contest_jobs
-                .insert(
-                    work_id(&channel, &authorization),
-                    (authorization, signatures),
-                )
-                .is_some()
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-        }
+        let pruned_losses = [
+            cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            cursor.u64().ok_or(ChannelStateError::Malformed)?,
+        ];
         let witness_count = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut result_witnesses = BTreeMap::new();
         for _ in 0..witness_count {
@@ -840,7 +829,7 @@ impl Channel<PaymentFunding> {
                 edge_consumed,
                 settlement,
                 retained_roots,
-                contest_jobs,
+                pruned_losses,
                 result_witnesses,
                 violation,
             },
@@ -860,6 +849,24 @@ impl Channel<PaymentFunding> {
             Err(ChannelStateError::Malformed)
         }
     }
+}
+
+fn take_terminal(
+    cursor: &mut Cursor<'_>,
+    channel: &PaidChannel,
+) -> Result<JobTerminal, ChannelStateError> {
+    let phase = JobPhase::from_code(cursor.byte().ok_or(ChannelStateError::Malformed)?)?;
+    let proposal = ArchivedProposal {
+        authorization: cursor.field().ok_or(ChannelStateError::Malformed)?,
+        payer_signature: signature(cursor)?,
+        worker_signature: take_option(cursor, ChannelStateError::Malformed, signature)?,
+    };
+    Ok(JobTerminal {
+        work_id: work_id(channel, &proposal.authorization),
+        phase,
+        outcome: take_outcome(cursor)?,
+        proposal: Box::new(proposal),
+    })
 }
 
 fn put_pending(out: &mut Vec<u8>, pending: &Contest) {

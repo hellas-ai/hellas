@@ -618,18 +618,14 @@ async fn a_deadline_crossed_in_a_whole_window_gap_expires_the_job() {
         hellas_channel::test_support::channel::observe_service(&fixture.service, height, None)
             .await;
     }
-    let outcome = fixture
+    fixture
         .service
-        .with_state(|state| state.terminals().next().map(|t| t.outcome.clone()))
+        .with_state(|state| {
+            assert!(state.terminal_by_id(fixture.id).is_none());
+            assert_eq!(state.ledger(hellas_kernel::Side::A).released_unpaid(), 0);
+        })
         .await
         .expect("the endpoint is reachable");
-    assert!(
-        matches!(
-            outcome,
-            Some(hellas_channel::work_store::TerminalOutcome::Expired { .. })
-        ),
-        "{outcome:?}"
-    );
 }
 
 /// Exactly one terminal accounts for a released job.
@@ -658,27 +654,25 @@ async fn a_job_charged_as_released_unpaid_is_not_paid_for_as_well() {
             None,
         )
         .await;
-        let (open_job, defaulted) = provider
+        provider
             .with_state(|state| {
-                (
-                    state.jobs().next().is_some(),
-                    matches!(
-                        state.terminals().next().map(|t| &t.outcome),
-                        Some(hellas_channel::work_store::TerminalOutcome::ReleasedUnpaid { .. })
-                    ),
-                )
+                assert!(state.job_by_id(id).is_none());
+                assert!(state.terminal_by_id(id).is_none());
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).released_unpaid(),
+                    PRICE
+                );
             })
             .await
             .expect("the endpoint is reachable");
-        assert!(!open_job, "the released job is closed");
-        assert!(defaulted, "and rests at a released-unpaid terminal");
     }
 
     let paid = pay_over_wire(&fixture.service, &mut fixture.client, id).await;
     let Err(PaymentError::Refused { refusal, .. }) = paid else {
         panic!("an unpaid terminal takes no payment: {paid:?}");
     };
-    assert_eq!(refusal, WorkRefusal::Conflict);
+    // Once the terminal is pruned, the binding names an unknown work ID.
+    assert_eq!(refusal, WorkRefusal::Invalid);
     {
         let state = fixture
             .service

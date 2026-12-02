@@ -955,6 +955,7 @@ impl State {
             health.quarantined |= overrun || health.consecutive_faults >= 3;
         }
         book.rest_at(JobTerminal {
+            proposal: (),
             work_id: work,
             phase: job.phase(),
             outcome: GrantTerminal {
@@ -1252,6 +1253,7 @@ impl State {
                         .insert(
                             work,
                             JobTerminal {
+                                proposal: (),
                                 work_id: work,
                                 phase: JobPhase::from_code(phase)?,
                                 outcome: terminal,

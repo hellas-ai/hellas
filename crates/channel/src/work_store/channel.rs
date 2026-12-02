@@ -303,7 +303,7 @@ pub enum ReceiptSettlement {
 pub enum TerminalOutcome {
     /// The client's certificate paid for the job. These are the exact
     /// bytes a recovered endpoint re-sends: the job is closed, so this is
-    /// the only remaining copy of what was agreed.
+    /// the remaining copy of what was agreed while this receipt is retained.
     Certified {
         /// Final disposition once the edge has closed.
         settlement: Option<ReceiptSettlement>,
@@ -386,13 +386,15 @@ impl TerminalOutcome {
 /// The retained terminal for one work ID.
 ///
 /// Replays and retries consult this record to avoid completing or paying
-/// the same job twice. A channel retains a terminal for each finished job.
+/// the same job twice. The channel retains recent terminals and its outstanding close evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobTerminal<F: Funding = PaymentFunding> {
     /// The job that ended.
     pub work_id: Digest,
     /// The phase it had reached when it ended.
     pub phase: JobPhase,
+    /// Signed proposal evidence retained by the funding journal.
+    pub proposal: F::ProposalEvidence,
     /// How it ended.
     pub outcome: F::Terminal,
 }
@@ -589,7 +591,8 @@ mod tag {
 /// is deliberately not in here: it is the one variable-width thing a
 /// proposal cannot know, and it is charged where it is known, at
 /// [`ChannelRecord::JobResult`], which is still ahead of the provider's
-/// own signature leaving the process.
+/// own signature leaving the process. A terminal carries forward the active
+/// job's authorization and payer signature and derives the work ID from them.
 const JOB_TAIL_BYTES: usize = 2 * (WorkResult::ENCODED_SIZE + Sig::LENGTH)
     + PaymentBindingV1::ENCODED_SIZE
     + LaneCert::MAX_ENCODED_SIZE
@@ -738,10 +741,28 @@ pub struct PaymentState {
     edge_consumed: Option<EdgeConsumed>,
     settlement: Option<Box<Settlement>>,
     retained_roots: BTreeMap<Digest, ContentRef>,
-    // Admitted work still eligible for a Violate after a finalized Start retired its reservation.
-    contest_jobs: BTreeMap<Digest, (WorkAuthorization, [Sig; 2])>,
+    pruned_losses: [u64; 2],
     result_witnesses: BTreeMap<Digest, SignedWorkResult>,
     violation: [Option<Box<WorkViolation>>; 2],
+}
+
+/// Authorization and consents held while a paid terminal can still be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchivedProposal {
+    /// Determines the work ID, payer, price and retention deadlines.
+    pub authorization: WorkAuthorization,
+    payer_signature: Sig,
+    worker_signature: Option<Sig>,
+}
+
+impl From<&JobState> for Box<ArchivedProposal> {
+    fn from(job: &JobState) -> Self {
+        Box::new(ArchivedProposal {
+            authorization: job.authorization,
+            payer_signature: job.client_signature,
+            worker_signature: job.provider_signature,
+        })
+    }
 }
 
 /// Where this channel's edge was first seen consumed, and what the journal

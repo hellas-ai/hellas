@@ -400,7 +400,9 @@ impl ChannelStore {
                 // answered with and the terminal that pays for it — because
                 // by then there is no refusal left that costs nothing.
                 if let Some(tail) = record.checkpoint_tail() {
-                    let len = next.checkpoint_for_storage().len().saturating_add(tail);
+                    // Every outstanding proposal can still acquire its own receipt.
+                    let reserved = tail.saturating_mul(next.jobs().len());
+                    let len = next.checkpoint_for_storage().len().saturating_add(reserved);
                     if len > MAX_CHECKPOINT_BYTES {
                         return Err(JournalError::CheckpointTooLarge { len }.into());
                     }
