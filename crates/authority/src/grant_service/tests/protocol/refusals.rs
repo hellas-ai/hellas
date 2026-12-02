@@ -201,6 +201,6 @@ async fn grant_refusals_preserve_the_typed_reason() {
         assert_eq!(refusal(response), expected, "{case:?}");
         assert_eq!(fixture.backend.calls.load(Ordering::SeqCst), 0, "{case:?}");
         assert_eq!(fixture.backend.slots.available_permits(), 1, "{case:?}");
-        within(fixture.world.service.drain()).await.unwrap();
+        fixture.world.service.drain().await.unwrap();
     }
 }

@@ -448,7 +448,7 @@ mod tests {
                 assert!(futures::poll!(&mut connecting).is_pending());
                 tokio::time::resume();
                 release.notify_one();
-                hellas_authority::test_support::within(connecting).await
+                connecting.await
             },
         );
         accepted.unwrap();
@@ -647,12 +647,7 @@ mod tests {
                 send.write_all(&bytes).await.unwrap();
                 send.finish().unwrap();
                 assert_eq!(recv.read_u8().await.unwrap(), VERSION);
-                assert_eq!(
-                    hellas_authority::test_support::within(recv.read_u8())
-                        .await
-                        .unwrap(),
-                    VERSION
-                );
+                assert_eq!(recv.read_u8().await.unwrap(), VERSION);
                 drop(stalled);
             }
         );
@@ -814,11 +809,7 @@ mod tests {
                     send.write_u8(VERSION).await.unwrap();
                     send.write_u32(u32::MAX).await.unwrap();
                     send.flush().await.unwrap();
-                    assert!(
-                        hellas_authority::test_support::within(recv.read_u8())
-                            .await
-                            .is_err()
-                    );
+                    assert!(recv.read_u8().await.is_err());
                     oversized.close(0u32.into(), b"done");
                 }
                 let connection = client

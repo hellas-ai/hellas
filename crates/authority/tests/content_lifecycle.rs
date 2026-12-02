@@ -109,14 +109,14 @@ impl Fixture {
         .await
     }
     async fn clean(&self) {
-        common::within(async {
+        async {
             loop {
                 if self.node.ram_pool().stats().unwrap().outstanding == 0 {
                     return;
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
     }
 }
@@ -188,10 +188,7 @@ async fn partial_and_completed_unaccepted_content_end_on_connection_loss_or_dead
                 connection.cancel();
             }
             if let Some((send, mut replies)) = held {
-                assert!(matches!(
-                    common::within(replies.next()).await,
-                    Some(Err(_)) | None
-                ));
+                assert!(matches!(replies.next().await, Some(Err(_)) | None));
                 drop((send, replies));
             }
             f.clean().await;
@@ -213,7 +210,7 @@ async fn accepted_ram_content_ends_at_physical_completion_and_result_delivery_su
         ),
         "{response:?}"
     );
-    common::within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     assert_eq!(
         f.node.ram_pool().held(),
         0,
@@ -222,7 +219,7 @@ async fn accepted_ram_content_ends_at_physical_completion_and_result_delivery_su
     connection.cancel();
     assert_eq!(f.backend.slots.available_permits(), 0);
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     let events: Vec<_> = f
         .work
         .stream(StreamResultRequest {
@@ -271,7 +268,7 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
                 work.accept(&wire).await
             }),
     );
-    common::within(entered.notified()).await;
+    entered.notified().await;
     let (at_gate, gate_entered) = tokio::sync::oneshot::channel();
     let at_gate = Arc::new(std::sync::Mutex::new(Some(at_gate)));
     let (unblock, blocked) = std::sync::mpsc::channel();
@@ -297,13 +294,13 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
             .set_pin(&scope, &PinName::new("gate".into()).unwrap(), None, None)
             .await
     });
-    common::within(gate_entered).await.unwrap();
+    gate_entered.await.unwrap();
     release.notify_one();
     caller.abort();
     let _ = caller.await;
     unblock.send(()).unwrap();
-    common::within(blocker).await.unwrap().unwrap();
-    common::within(f.backend.started.notified()).await;
+    blocker.await.unwrap().unwrap();
+    f.backend.started.notified().await;
     assert_eq!(f.node.ram_pool().held(), 0);
     let retry = f.work.accept(&f.wire).await;
     assert!(matches!(
@@ -311,7 +308,7 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
         Some(accept_work_response::Outcome::Accepted(_))
     ));
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     assert_eq!(f.backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -347,15 +344,15 @@ async fn blocked_generic_upload_progress_retains_live_authority_at_the_carrier()
         });
         let mut call = ContentClientImpl::new(client).upload().await.unwrap();
         call.send(f.frames[0].clone()).await.unwrap();
-        common::within(gate.blocked.notified()).await;
+        gate.blocked.notified().await;
         if expire {
             f.clock.set(f.authorization.acceptance_deadline_ms);
         } else {
             connection.cancel();
         }
-        assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
+        assert!(!matches!(call.next().await, Some(Ok(_))));
         assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
-        let _ = common::within(serving).await.unwrap();
+        let _ = serving.await.unwrap();
         f.clean().await;
     }
 }
@@ -425,9 +422,9 @@ async fn an_opening_on_another_connection_cannot_share_a_pending_upload_owner() 
         ),
         "{accepted:?}"
     );
-    common::within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
 }
 
 #[tokio::test]
@@ -535,11 +532,11 @@ async fn grant_root_completion_consults_the_policy_with_full_reference_and_reque
     .unwrap();
     assert!(observed.lock().unwrap().iter().any(|(object,scope)| *object==proposal.authorization.input_content && matches!(scope,ScopeKind::Work {job,reservation,..} if job.id==proposal.work() && *reservation!=0)));
     connection.cancel();
-    common::within(async {
+    async {
         while content.ram_pool().held() != 0 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     world.service.drain().await.unwrap();
 }
@@ -622,10 +619,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     );
     assert_eq!(f.node.ram_pool().held(), held);
     paid.prepare_close().await.unwrap();
-    assert!(matches!(
-        common::within(pending.next()).await,
-        Some(Err(_)) | None
-    ));
+    assert!(matches!(pending.next().await, Some(Err(_)) | None));
     drop((send, pending));
     f.clean().await;
     let mut grant = f
@@ -640,10 +634,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     assert!(grant.next().await.unwrap().unwrap().missing);
     assert_eq!(f.node.ram_pool().held(), first_bytes(&f.frames[0]));
     f.service.drain().await.unwrap();
-    assert!(matches!(
-        common::within(grant.next()).await,
-        Some(Err(_)) | None
-    ));
+    assert!(matches!(grant.next().await, Some(Err(_)) | None));
     drop(grant);
     f.clean().await;
     assert_eq!(f.node.ram_pool().held(), 0);

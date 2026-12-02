@@ -77,7 +77,7 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
     let (first, uploads) = grant_upload_requests(&first, &principal(1).1, network(), [7; 32]);
     upload(&ContentClientImpl::new(client.clone()), uploads).await;
     let id = accepted_id(rpc.accept_work(first.clone()).await.unwrap());
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     assert_eq!(accepted_id(rpc.accept_work(first).await.unwrap()), id);
     let (second, uploads) = grant_upload_requests(&second, &principal(1).1, network(), [7; 32]);
     upload(&ContentClientImpl::new(client.clone()), uploads).await;
@@ -109,7 +109,7 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
     ));
     assert!(stream.next().await.is_none());
     stream.finish().unwrap();
-    within(service.drain()).await.unwrap();
+    service.drain().await.unwrap();
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     service
         .administer(async |store, _| {

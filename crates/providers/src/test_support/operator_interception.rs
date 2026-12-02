@@ -33,7 +33,6 @@ where
         .unwrap();
         let control = reqwest::Client::builder()
             .tls_certs_only([ca])
-            .timeout(super::HANG_GUARD)
             .build()
             .unwrap();
         let response = control.post(&url).body("CONTROL").send().await.unwrap();
@@ -122,14 +121,8 @@ where
     ] {
         child.env(variable, format!("http://{proxy_address}"));
     }
-    let result = tokio::time::timeout(super::HANG_GUARD, child.output())
-        .await
-        .unwrap()
-        .unwrap();
-    let requests = tokio::time::timeout(super::HANG_GUARD, upstream)
-        .await
-        .unwrap()
-        .unwrap();
+    let result = child.output().await.unwrap();
+    let requests = upstream.await.unwrap();
     proxy_task.abort();
     assert!(proxy_task.await.unwrap_err().is_cancelled());
     assert!(

@@ -209,11 +209,11 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                     .is_err(),
                     "{denial:?}"
                 );
-                within(async {
+                async {
                     while f.staged() {
                         tokio::task::yield_now().await;
                     }
-                })
+                }
                 .await;
             }
             let response = f.work.accept(&f.request).await;
@@ -229,7 +229,7 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                 !f.staged(),
                 "{denial:?}, upload={upload}: refused proposal kept its stage"
             );
-            within(f.service.drain()).await.unwrap();
+            f.service.drain().await.unwrap();
         }
     }
 }
@@ -265,10 +265,10 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         request(&store, 2)
     };
     accepted_id(accept_grant(&f.work, &next, &principal(1).1).await);
-    within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     assert_eq!(f.backend.calls.load(Ordering::SeqCst), 1);
     f.backend.finish.release();
-    within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
 }
 
 #[tokio::test]

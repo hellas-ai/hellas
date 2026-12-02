@@ -7,7 +7,6 @@
 //! transport, so the request is framed, routed by method id, decoded,
 //! and answered rather than handed to a function.
 
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_private::StoreLocation;
 use std::sync::Arc;
 use support::temp;
@@ -424,7 +423,7 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
                 .unwrap();
         }
     };
-    let (ab, ba, (), (), ()) = tokio::time::timeout(HANG_GUARD, async {
+    let (ab, ba, (), (), ()) = async {
         tokio::join!(
             send_accept(a.clone(), &mut payer_a, from_a),
             send_accept(b.clone(), &mut payer_b, from_b),
@@ -432,9 +431,8 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
             serve_waiting_accept(b, worker_b, &waiting),
             advance
         )
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_ne!(ab, ba);
     for observer in &observers {
         observer
@@ -541,12 +539,12 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
             None,
         );
         tokio::pin!(sending);
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+        async {
             tokio::select! {
                 result = &mut sending => panic!("request completed before interruption: {result:?}"),
                 _ = entered.notified() => {},
             }
-        }).await.unwrap();
+        }.await;
     }
     serving.abort();
     let _ = serving.await;
@@ -2491,7 +2489,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
         .await
     });
     // No server is running yet, so the request must wait for its response.
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while observer
             .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
             .await
@@ -2500,9 +2498,8 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
         {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let payment = hellas_channel::test_support::channel::payment_object();
     observer
         .drive()

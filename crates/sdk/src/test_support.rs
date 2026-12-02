@@ -361,13 +361,12 @@ pub async fn accept_uploaded(
     let (wire, upload) = upload_paid_input(fixture, service, client, request).await;
     let response = service.accept(&wire, None).await;
     drop(upload);
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     response
 }
 

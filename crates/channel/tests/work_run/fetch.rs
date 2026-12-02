@@ -1,6 +1,5 @@
 use super::*;
 use hellas_channel::model::work::PrivateRecord as _;
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_channel::test_support::channel::accept_uploaded_client;
 use hellas_channel::work::{
     Admitted, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, fetch_result_stream,
@@ -103,7 +102,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         let mut prefixes = 0;
         let prefix_seen = tokio::sync::Notify::new();
         let ready = fetch_ready();
-        let (delivery, ()) = tokio::time::timeout(HANG_GUARD, async {
+        let (delivery, ()) = async {
             tokio::join!(
                 fetch_result_stream(transport.clone(), &mut client, &ready, id, |event| {
                     assert!(!worker.is_finished());
@@ -127,9 +126,8 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
                     release.notify_one();
                 }
             )
-        })
-        .await
-        .unwrap();
+        }
+        .await;
         delivery.unwrap();
         assert_eq!(prefixes, 1);
         assert!(matches!(
@@ -484,7 +482,7 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     let mut received = 0;
     let mut height = CURSOR;
     let watching = client.clone();
-    let delivered = tokio::time::timeout(HANG_GUARD, async {
+    let delivered = async {
         let progress = async {
             loop {
                 let expires = tokio::time::Instant::now() + service.freshness().await.unwrap();
@@ -502,14 +500,8 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
             }) => delivery,
             () = progress => unreachable!(),
         }
-    })
+    }
     .await
-    .unwrap_or_else(|error| {
-        panic!(
-            "{error}: received {received} prefixes, server finished={}",
-            serving.is_finished()
-        )
-    })
     .unwrap();
     assert_eq!(received, 256);
     client
@@ -826,11 +818,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
         )
         .await
         .unwrap();
-    let first = tokio::time::timeout(HANG_GUARD, frames.next())
-        .await
-        .expect("a restarted ephemeral result promptly refuses missing bodies")
-        .unwrap()
-        .unwrap();
+    let first = frames.next().await.unwrap().unwrap();
     assert!(matches!(
         first.outcome,
         Some(hellas_rpc::pb::work::work_stream_event::Outcome::Refused(_))

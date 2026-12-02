@@ -87,11 +87,11 @@ async fn authority_expiry_wakes_delivery_and_rejects_buffered_output() {
                 )
                 .await,
             );
-            within(backend.started.notified()).await;
+            backend.started.notified().await;
             let cache = cache::cached(&service, id);
             if completed {
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
             }
             let other_writer = if expires == AccessTarget::Credential {
                 let reader = cache::another_application(&service, &secret).await;
@@ -131,12 +131,7 @@ async fn authority_expiry_wakes_delivery_and_rejects_buffered_output() {
                 cache::discarded(&cache);
             }
             let Some(work_stream_event::Outcome::Refused(refusal)) =
-                tokio::time::timeout(HANG_GUARD, next)
-                    .await
-                    .expect("allowance expiry must wake an idle stream")
-                    .unwrap()
-                    .unwrap()
-                    .outcome
+                next.await.unwrap().unwrap().outcome
             else {
                 panic!("expired delivery must refuse buffered output and terminal");
             };
@@ -150,17 +145,13 @@ async fn authority_expiry_wakes_delivery_and_rejects_buffered_output() {
                 "{expires:?}"
             );
             assert!(stream.next().await.is_none());
-            tokio::time::timeout(HANG_GUARD, cache.cancellation().cancelled())
-                .await
-                .unwrap();
+            cache.cancellation().cancelled().await;
             cache::discarded(&cache);
             if !completed {
-                tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-                    .await
-                    .expect("expiry wakes the execution without a mutation or output");
+                backend.cancelled.notified().await;
             }
             backend.finish.release();
-            within(service.drain()).await.unwrap();
+            service.drain().await.unwrap();
             let state = snapshot(&service).await;
             assert_eq!(
                 state

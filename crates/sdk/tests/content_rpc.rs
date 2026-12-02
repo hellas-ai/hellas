@@ -119,13 +119,7 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_ok()
-    );
+    assert!(watch.next().await.unwrap().is_ok());
     drop(watch);
     let changed = remote
         .pins(&Scope::Owner, "rpc/", Default::default())
@@ -170,10 +164,7 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
     drop(upload);
     drop(remote);
     drop(client);
-    let _ = tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, serving)
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = serving.await.unwrap();
     assert_eq!(
         store
             .pins(&Scope::Owner, "rpc/", Default::default())
@@ -379,27 +370,12 @@ async fn an_open_public_watch_cannot_delay_standalone_provider_shutdown() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    watch.next().await.unwrap().unwrap();
     // The stream has delivered an event and is still open; do not close its
     // transport or drop the watch before waiting for the real provider stop.
     assert!(futures::poll!(watch.next()).is_pending());
-    tokio::time::timeout(
-        hellas_channel::test_support::HANG_GUARD,
-        provider.shutdown(),
-    )
-    .await
-    .expect("public watch cannot hold the provider's reply drain")
-    .unwrap();
-    assert!(
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-            .await
-            .unwrap()
-            .is_none_or(|event| event.is_err())
-    );
+    provider.shutdown().await.unwrap();
+    assert!(watch.next().await.is_none_or(|event| event.is_err()));
     drop(watch);
     drop(remote);
     client.close().await;

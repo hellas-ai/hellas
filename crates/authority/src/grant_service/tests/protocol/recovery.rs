@@ -166,6 +166,6 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
         );
         assert!(stream.next().await.is_none());
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
     }
 }

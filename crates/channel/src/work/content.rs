@@ -778,8 +778,7 @@ mod carrier_tests {
         ));
         // A native carrier need not poll this callback again until its next ACK.
         // Producing that ACK must be able to acquire the same actual writer.
-        let next = tokio::time::timeout(crate::test_support::HANG_GUARD, service.endpoint()).await;
-        assert!(next.is_ok(), "a dormant callback owns the endpoint permit");
+        drop(service.endpoint().await);
         drop(writer);
     }
 }

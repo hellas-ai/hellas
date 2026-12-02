@@ -43,12 +43,13 @@ async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_devi
     let id = accepted_id(
         crate::test_support::accept_grant(&work, &proposal.request(), &FRIEND.node_key()).await,
     );
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     backend.finish.release();
     let mut stream = work.stream(delivery::delivery_request(&proposal.authorization, id));
     let mut transcript = Vec::new();
     loop {
-        let event = within(stream.next())
+        let event = stream
+            .next()
             .await
             .expect("compute stream terminal")
             .unwrap();
@@ -69,7 +70,7 @@ async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_devi
         }
     }
     assert!(stream.next().await.is_none());
-    within(world.service.drain()).await.unwrap();
+    world.service.drain().await.unwrap();
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(world.used(BudgetNode::Machine, Meter::Requests).await, 1);
     for meter in [Meter::InputTokens, Meter::OutputTokens, Meter::DeviceMillis] {
@@ -113,7 +114,7 @@ async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journal
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(backend.slots.available_permits(), 1);
     assert_eq!(world.used(BudgetNode::Machine, Meter::Requests).await, 0);
-    within(world.service.drain()).await.unwrap();
+    world.service.drain().await.unwrap();
 }
 
 fn no_closure_payloads_on_disk(root: &std::path::Path, objects: &[Vec<u8>]) {
@@ -288,11 +289,11 @@ async fn unseen_grant_program_closure_reaches_only_the_ram_backend_and_never_fil
         }
     }
     assert_eq!(accepted_id(work.accept(&request).await), id);
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     assert_eq!(inspected.load(Ordering::SeqCst), 1);
     no_closure_payloads_on_disk(directory.path(), &objects);
     backend.finish.release();
-    within(world.service.drain()).await.unwrap();
+    world.service.drain().await.unwrap();
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(world.used(BudgetNode::Machine, Meter::Requests).await, 1);
     no_closure_payloads_on_disk(directory.path(), &objects);

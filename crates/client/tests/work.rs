@@ -225,12 +225,7 @@ async fn a_retained_model_proposal_reuploads_its_share_after_upload_connection_l
 
 #[cfg(feature = "models")]
 async fn model_job_restart(provider_held: bool) {
-    tokio::time::timeout(
-        hellas_channel::test_support::HANG_GUARD,
-        model_job_restart_inner(provider_held),
-    )
-    .await
-    .expect("the model proposal recovery completes");
+    model_job_restart_inner(provider_held).await;
 }
 
 #[cfg(feature = "models")]

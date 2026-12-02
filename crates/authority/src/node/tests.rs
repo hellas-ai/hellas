@@ -555,7 +555,7 @@ async fn session_checks_binding_before_calling_the_authenticator_and_propagates_
 #[tokio::test]
 async fn configured_machine_changes_reach_work_admission() {
     use crate::model::grant::configuration::ConfiguredBudget;
-    use common::{actors::*, ids, within};
+    use common::{actors::*, ids};
     use hellas_rpc::pb::work::{GrantRefusalCode, accept_work_response::Outcome};
     let directory = tempfile::tempdir().unwrap();
     let finish = Arc::new(tokio::sync::Semaphore::new(0));
@@ -603,7 +603,7 @@ async fn configured_machine_changes_reach_work_admission() {
             .outcome,
         Some(Outcome::Accepted(_))
     ));
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
 
     reconcile(1).await;
     let second = world.proposal(FRIEND, ids::ALLOWANCE, 2).await;
@@ -623,10 +623,10 @@ async fn configured_machine_changes_reach_work_admission() {
             .outcome,
         Some(Outcome::Accepted(_))
     ));
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
 
     finish.add_permits(2);
-    within(world.service.drain()).await.unwrap();
+    world.service.drain().await.unwrap();
     assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 

@@ -13,7 +13,6 @@ use hellas_chain::{
     config::ValidatorConfig,
     domain::{ObjectKey, SettlementKey, Transaction},
 };
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_kernel::SoftPasskey;
 use hellas_kernel::{Auth, CoinId, Secp256k1Signer};
 use hellas_sdk::coin_owner::OwnerReshape;
@@ -59,7 +58,7 @@ impl Drop for Validator {
     }
 }
 async fn coin(client: &RemoteLightClient, id: CoinId) -> hellas_chain::domain::Coin {
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         loop {
             if let Ok(Some(snapshot)) = client.get_objects(vec![ObjectKey::Coin(id)]).await
                 && let Some(coin) = snapshot.coin(id).unwrap()
@@ -68,9 +67,8 @@ async fn coin(client: &RemoteLightClient, id: CoinId) -> hellas_chain::domain::C
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    })
+    }
     .await
-    .expect("coin finalized")
 }
 fn result_coin(output: Output) -> CoinId {
     let text = String::from_utf8(output.stdout).unwrap();
@@ -158,7 +156,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
     let key_path = home.path().join("owner.key");
     hellas_private::write_secret_file(&key_path, ".key", &[21; 32]).unwrap();
     let started = std::time::Instant::now();
-    let (validator, rpc, config, chain_path) = start_validator(
+    let (_validator, rpc, config, chain_path) = start_validator(
         home.path(),
         1,
         [
@@ -171,24 +169,15 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
     let verifier = std::sync::Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&profile).unwrap(),
     );
-    let client = tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
-                && let Ok(info) = client.get_consensus_info().await
-            {
-                let _ = info;
-                break client;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = loop {
+        if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
+            && let Ok(info) = client.get_consensus_info().await
+        {
+            let _ = info;
+            break client;
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "validator did not start: {}",
-            std::fs::read_to_string(&validator.log).unwrap()
-        )
-    });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     eprintln!("single-validator RPC ready after {:?}", started.elapsed());
     let mut owner_ids = Vec::new();
     for index in 0..2 {

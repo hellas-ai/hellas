@@ -42,6 +42,7 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../clippy.toml
+      ../.config/nextest.toml
       ../crates
       ../proto
       # Documentation that tests check against the implementation.
@@ -73,25 +74,19 @@ let
       NIX_CFLAGS_LINK = "--ld-path=${stdenv.cc.bintools}/bin/${stdenv.cc.targetPrefix}ld";
     };
 
-  muslTestBuild =
-    lib.optionalString
-      (stdenv.hostPlatform.isMusl && stdenv.buildPlatform.canExecute stdenv.hostPlatform)
-      ''
-        cargo test --locked --release --target ${targetTriple} \
-          -p hellas-sdk --features hellas-chain/validator \
-          --no-run --message-format=json-render-diagnostics > bootstrap-test-build.json
-      '';
+  # Release packages run their tests under nextest, so the one slow-timeout in
+  # .config/nextest.toml bounds them as it bounds the ci.nix gates.
+  nextestRelease = "cargo nextest run --cargo-profile release --target ${targetTriple} --show-progress counter";
+
+  muslTestSelection = "--locked -p hellas-sdk --features hellas-chain/validator";
+  muslTestBuild = lib.optionalString (
+    stdenv.hostPlatform.isMusl && stdenv.buildPlatform.canExecute stdenv.hostPlatform
+  ) "cargo test --release --target ${targetTriple} ${muslTestSelection} --no-run";
   # Exercise the musl UDP regressions wherever the build host can run the target.
   muslChecks = lib.optionalString (muslTestBuild != "") ''
-    ${muslTestBuild}
-    bootstrapTestBinary=$(${pkgs.buildPackages.jq}/bin/jq -sre '
-      [.[] | select(.reason == "compiler-artifact" and .profile.test == true
-        and .target.name == "hellas_sdk" and .target.kind == ["lib"]
-        and .executable != null) | .executable]
-      | if length == 1 then .[0] else error("expected one SDK test executable") end
-    ' bootstrap-test-build.json)
-    "$bootstrapTestBinary" node_control::bootstrap::tests::pairing_commits_the_saved_credential_and_cannot_be_replayed --exact
-    "$bootstrapTestBinary" node_control::bootstrap::tests::provider_runtime_dials_tls_relay_with_default_stack --exact
+    ${nextestRelease} ${muslTestSelection} --lib \
+      -E 'test(=node_control::bootstrap::tests::pairing_commits_the_saved_credential_and_cannot_be_replayed)' \
+      -E 'test(=node_control::bootstrap::tests::provider_runtime_dials_tls_relay_with_default_stack)'
   '';
 
   # Crane builds the workspace's external dependencies once (`cargoDeps`) and
@@ -210,6 +205,8 @@ let
           CARGO_BUILD_TARGET = targetTriple;
           CARGO_PROFILE_RELEASE_STRIP = "false";
           doCheck = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
+          cargoTestCommand = nextestRelease;
+          nativeBuildInputs = craneArgs.nativeBuildInputs ++ [ pkgs.buildPackages.cargo-nextest ];
           separateDebugInfo = true;
           stripAllList = [ "bin" ];
           meta.mainProgram = "hellas";
@@ -217,6 +214,7 @@ let
         // builtins.removeAttrs args [ "toolchain" ];
       cargoArtifacts = builder.buildDepsOnly (
         builtins.removeAttrs packageArgs [
+          "cargoTestCommand"
           "preBuild"
           "postBuild"
           "installPhaseCommand"

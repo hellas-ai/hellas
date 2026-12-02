@@ -370,9 +370,7 @@ mod proposal_tests {
         let hold = tokio::spawn(async move {
             holding.pins(&bound, "", Cursor::default()).await.unwrap();
         });
-        waiting
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
+        waiting.recv().unwrap();
         let observer = client.observer();
         let proposal = JobProposal {
             prepared_input: fixture::bundle(1),
@@ -387,13 +385,7 @@ mod proposal_tests {
         );
         release.send(()).unwrap();
         hold.await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(crate::test_support::HANG_GUARD, observed)
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        assert_eq!(observed.await.unwrap(), 0);
         assert_eq!(node.stats().unwrap().used, 0);
         assert_eq!(node.stats().unwrap().outstanding, 0);
         assert_eq!(node.ram_pool().held(), 0);

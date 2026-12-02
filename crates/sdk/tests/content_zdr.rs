@@ -518,7 +518,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
     }
     for funding in ["paid", "grant"] {
         for phase in ["accepted", "success", "checkpoint"] {
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+            async {
                 let root = tempfile::tempdir().unwrap();
                 let data = root.path().join("data"); std::fs::create_dir(&data).unwrap();
                 let seed = hex::encode(rand::random::<[u8;32]>());
@@ -572,7 +572,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                         scan(root.path(),&canaries).await.unwrap();
                     }
                 }
-            }).await.unwrap();
+            }.await;
         }
     }
 }

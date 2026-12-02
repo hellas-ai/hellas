@@ -129,29 +129,25 @@ async fn exercise(from_environment: bool) {
         vec!["list"],
         vec!["destroy", "machine1"],
     ] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_hellas"))
-                .args([
-                    "machines",
-                    "--credential-source",
-                    source.to_str().unwrap(),
-                    "--provider-config",
-                    config.to_str().unwrap(),
-                ])
-                .args(&command)
-                .env("OTEL_SDK_DISABLED", "true")
-                // The explicit configuration must take precedence over the environment.
-                .env(
-                    "RUNPOD_BASE_URL",
-                    if from_environment { &base } else { "not a URL" },
-                )
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hellas"))
+            .args([
+                "machines",
+                "--credential-source",
+                source.to_str().unwrap(),
+                "--provider-config",
+                config.to_str().unwrap(),
+            ])
+            .args(&command)
+            .env("OTEL_SDK_DISABLED", "true")
+            // The explicit configuration must take precedence over the environment.
+            .env(
+                "RUNPOD_BASE_URL",
+                if from_environment { &base } else { "not a URL" },
+            )
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
         assert!(
             output.status.success(),
             "{command:?}: {}",

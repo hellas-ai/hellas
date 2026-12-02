@@ -618,10 +618,7 @@ mod tests {
         let (accepting, proposal) = (service.clone(), wire.clone());
         let caller =
             tokio::spawn(async move { accepting.accept(&proposal, Some(execution)).await });
-        tokio::time::timeout(crate::test_support::HANG_GUARD, entered)
-            .await
-            .unwrap()
-            .unwrap();
+        entered.await.unwrap();
         assert_eq!(
             capacity.available_permits(),
             0,
@@ -635,10 +632,7 @@ mod tests {
             "the owned transition retains staged bytes while the real SQLite worker waits"
         );
         release.send(()).unwrap();
-        let response =
-            tokio::time::timeout(crate::test_support::HANG_GUARD, service.accept(&wire, None))
-                .await
-                .unwrap();
+        let response = service.accept(&wire, None).await;
         let work = client.accepted(&response).await.unwrap();
         let (executed, permit) = executed.await.unwrap();
         assert_eq!(
@@ -1269,7 +1263,7 @@ mod tests {
             }
         }
         drop(release);
-        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        async {
             let mut endpoint = service.endpoint().await.unwrap();
             endpoint
                 .store
@@ -1288,9 +1282,8 @@ mod tests {
                 endpoint.state().job_by_id(work).unwrap().phase(),
                 JobPhase::Streaming
             );
-        })
-        .await
-        .expect("the detached durable append finishes and the journal remains writable");
+        }
+        .await;
         // Finish the content pool's asynchronous close before reopening its upper.
         service
             .endpoint()
@@ -1493,10 +1486,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let resumed = tokio::time::timeout(crate::test_support::HANG_GUARD, &mut next)
-            .await
-            .expect("finalized progress must wake the same stream")
-            .unwrap();
+        let resumed = (&mut next).await.unwrap();
         if !matches!(after, AfterPause::Resume) {
             match resumed {
                 Ok(WorkStreamEvent {

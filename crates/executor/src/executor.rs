@@ -694,32 +694,22 @@ mod content_tests {
                 ))
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), blocked)
-            .await
-            .unwrap()
-            .unwrap();
+        blocked.await.unwrap();
         executing.abort();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), executing)
-                .await
-                .unwrap()
-                .unwrap_err()
-                .is_cancelled()
-        );
+        assert!(executing.await.unwrap_err().is_cancelled());
         assert_eq!(executor.inner.gpu_active.available_permits(), 0);
         assert_eq!(executor.inner.gpu_capacity.available_permits(), 0);
         release.send(()).unwrap();
         // The first blocked Core read completed; later checks must not block.
         drop(release);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        async {
             while executor.inner.gpu_capacity.available_permits() == 0
                 || executor.inner.gpu_active.available_permits() == 0
             {
                 tokio::task::yield_now().await;
             }
-        })
-        .await
-        .unwrap();
+        }
+        .await;
         assert_eq!(executor.inner.gpu_active.available_permits(), 1);
     }
 }

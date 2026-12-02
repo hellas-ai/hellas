@@ -17,13 +17,6 @@ use std::{
     },
 };
 
-pub use hellas_channel::test_support::HANG_GUARD;
-pub async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(HANG_GUARD, future)
-        .await
-        .expect("test operation hung")
-}
-
 #[derive(Clone)]
 pub struct TestClock(Arc<AtomicU64>);
 impl TestClock {

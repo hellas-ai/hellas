@@ -104,13 +104,12 @@ async fn upload(
     }
 }
 async fn claims_released(service: &WorkService) {
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 async fn shutdown(service: WorkService, node: DiskStore) {
     assert_eq!(service.content_upload_count().await.unwrap(), 0);
@@ -922,7 +921,7 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
         atomic::{AtomicUsize, Ordering},
     };
     for end in ["close", "cancel", "deadline"] {
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+        async {
             let root = tempfile::tempdir().unwrap();
             let ready = ready_of(&descriptor_with(fetch_policy()), CURSOR);
             let (service, node) = service(&root.path().join("provider"), &ready).await;
@@ -998,8 +997,7 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
             assert_eq!(node.ram_pool().held(), 0);
             assert_eq!(node.stats().unwrap().outstanding, 0);
             assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
-        })
-        .await
-        .unwrap();
+        }
+        .await;
     }
 }

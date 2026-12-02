@@ -363,7 +363,7 @@ async fn serve_open<M>(
 
 #[tokio::test]
 async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance_or_party() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    async {
         let server = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&[4; 32]))
             .alpns(vec![
@@ -462,9 +462,8 @@ async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance
         task.await.unwrap();
         dialer.endpoint.close().await;
         server.close().await;
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[test]

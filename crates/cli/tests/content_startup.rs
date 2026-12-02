@@ -85,20 +85,16 @@ async fn standalone_store_refuses_a_work_owned_upper_before_any_cleanup() {
         format!("[content]\nupper = {:?}\n", upper.to_str().unwrap()),
     )
     .unwrap();
-    let output = tokio::time::timeout(
-        hellas_channel::test_support::HANG_GUARD,
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_hellas"))
-            .arg("--home")
-            .arg(root.path())
-            .args(["store", "--content-config"])
-            .arg(config)
-            .args(["stat", "missing"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("standalone store failed to refuse")
-    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hellas"))
+        .arg("--home")
+        .arg(root.path())
+        .args(["store", "--content-config"])
+        .arg(config)
+        .args(["stat", "missing"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(

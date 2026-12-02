@@ -677,13 +677,12 @@ async fn an_opener_cannot_adopt_the_temporary_root_scope_while_its_pin_is_commit
             )
             .await
     });
-    tokio::time::timeout(crate::HANG_GUARD, async {
+    async {
         while store.core.state.lock().unwrap().generation == generation {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let adopting = store.open_work(recovery_job(), vec![object], object.bytes());
     tokio::pin!(adopting);
     assert!(adopting.as_mut().now_or_never().is_none());

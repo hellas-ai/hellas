@@ -83,9 +83,9 @@ async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_bin
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
         let request = delivery_request(&a, id);
         let mut stream = work.stream(request.clone());
         assert!(matches!(
@@ -159,9 +159,9 @@ async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() 
         )
         .await,
     );
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     backend.finish.release();
-    within(service.drain()).await.unwrap();
+    service.drain().await.unwrap();
     let node = service.node();
     let admin = crate::test_support::session(&node, &secret).await;
     let mut scope = snapshot(&service)
@@ -250,10 +250,10 @@ async fn extending_expired_authority_does_not_revive_an_unpolled_response() {
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         if completed {
             backend.finish.release();
-            within(service.drain()).await.unwrap();
+            service.drain().await.unwrap();
         }
         let binding = service
             .bind_delivery(&work.access, &delivery_request(&a, id))
@@ -277,12 +277,10 @@ async fn extending_expired_authority_does_not_revive_an_unpolled_response() {
             .await
             .unwrap();
         if !completed {
-            tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-                .await
-                .expect("the expired execution cannot revive after extension");
+            backend.cancelled.notified().await;
             assert_eq!(backend.slots.available_permits(), 0);
             backend.finish.release();
-            within(service.drain()).await.unwrap();
+            service.drain().await.unwrap();
             assert_eq!(backend.slots.available_permits(), 1);
         }
     }
@@ -306,7 +304,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         let delivery = service
             .bind_delivery(&work.access, &delivery_request(&a, id))
             .await
@@ -345,11 +343,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         .await
         .unwrap();
         let count = calls.load(Ordering::SeqCst);
-        let error = tokio::time::timeout(HANG_GUARD, waiting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
+        let error = waiting.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(calls.load(Ordering::SeqCst), count);
         let error = futures::future::poll_fn(|cx| {
@@ -359,7 +353,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
     }
 }
 
@@ -368,7 +362,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
     use hellas_rpc::services::work::{WorkClientImpl, WorkServer};
     for target in [AccessTarget::Credential, AccessTarget::Grant] {
         for (allowed, recovered) in [(0, false), (1, false), (0, true)] {
-            tokio::time::timeout(Duration::from_secs(30), async {
+            async {
                 let dir = tempfile::tempdir().unwrap();
                 let (store, secret) = setup_with_credential(dir.path()).await;
                 let request = request(&store, 1);
@@ -384,9 +378,9 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                     )
                     .await,
                 );
-                within(backend.started.notified()).await;
+                backend.started.notified().await;
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
                 let (service, work) = if recovered {
                     service.content.close().await;
                     drop(work);
@@ -454,7 +448,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                 gate.blocked.notified().await;
                 assert_eq!(gate.sent.load(Ordering::SeqCst), allowed);
                 revoke_access(&service, &secret, &credential, target).await;
-                assert_err!(within(reading).await.unwrap(),
+                assert_err!(reading.await.unwrap(),
                     error if error.code == hellas_wire::WireCode::Internal);
                 let _ = serving.await.unwrap();
                 assert_eq!(
@@ -462,9 +456,8 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                     allowed,
                     "revocation cannot release another frame"
                 );
-            })
-            .await
-            .unwrap();
+            }
+            .await;
         }
     }
 }

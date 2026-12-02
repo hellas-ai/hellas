@@ -837,16 +837,14 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
         // Every read resolves at once against the committed block; none waits
         // for the cursor, and nothing is published below.
         let coin = hellas_kernel::CoinId::from_bytes(ids[0].0);
-        let (objects, held, snapshot) =
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
-                tokio::join!(
-                    local.get_objects(vec![ObjectKey::Coin(coin), ObjectKey::Edge(edge)]),
-                    local.get_holdings(owner, None),
-                    local.work_channel_snapshot(query.clone()),
-                )
-            })
-            .await
-            .expect("reads inside the window do not wait for publication");
+        let (objects, held, snapshot) = async {
+            tokio::join!(
+                local.get_objects(vec![ObjectKey::Coin(coin), ObjectKey::Edge(edge)]),
+                local.get_holdings(owner, None),
+                local.work_channel_snapshot(query.clone()),
+            )
+        }
+        .await;
         assert_eq!(index.cursor().payload, floor.digest());
         let objects = objects.unwrap().unwrap();
         assert_eq!(objects.block.state_root, root);

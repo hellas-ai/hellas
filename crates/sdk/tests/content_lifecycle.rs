@@ -190,7 +190,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
         .await;
     }
     for phase in ["proposal", "accepted", "result", "terminal-checkpoint"] {
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+        async {
             let root = tempfile::tempdir().unwrap();
             let log = std::fs::File::create(root.path().join("child.log")).unwrap();
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -284,6 +284,6 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             let credited: hellas_rpc::call::WithTrailer<_> = handler.admit_certificate(paid.clone(), TransportContext::default()).await.unwrap().into();
             assert_eq!(client.acknowledged(work, &credited.response).unwrap(), fixture::PRICE);
             serving.abort();
-        }).await.unwrap();
+        }.await;
     }
 }

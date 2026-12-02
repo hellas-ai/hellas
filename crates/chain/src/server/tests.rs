@@ -1,7 +1,6 @@
 use super::*;
 use crate::{Mempool, light_client::QueryError};
 use bytes::Bytes;
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_kernel::Encode as _;
 use hellas_kernel::test_support::valid_open_tx;
 use hellas_rpc::pb::services::light_client::LightClientClientImpl;
@@ -320,22 +319,18 @@ async fn bound_and_relay_transports_answer_from_one_node_state() {
             wire.submit_work_response(request).await
         }));
     }
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while blocker.started.load(Ordering::SeqCst) < 4 {
             blocker.notify.notified().await;
         }
-    })
-    .await
-    .expect("four response workers start");
+    }
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let overflow = tokio::time::timeout(
-        HANG_GUARD,
-        wire_b.submit_work_response(response_request.clone()),
-    )
-    .await
-    .expect("the second transport receives a prompt saturation result")
-    .expect_err("all sixteen node response permits are held by the first transport");
+    let overflow = wire_b
+        .submit_work_response(response_request.clone())
+        .await
+        .expect_err("all sixteen node response permits are held by the first transport");
     assert_eq!(overflow.code(), WireCode::ResourceExhausted, "{overflow:?}");
 
     blocker.release.add_permits(16);
@@ -528,10 +523,7 @@ async fn activity_stream_does_not_block_unary_requests() {
         .unwrap();
     let _activity = client.subscribe_activity(Vec::new()).await.unwrap();
 
-    let validators = tokio::time::timeout(HANG_GUARD, client.get_validators())
-        .await
-        .expect("unary request was blocked behind activity stream")
-        .unwrap();
+    let validators = client.get_validators().await.unwrap();
     assert_eq!(validators, ["validator-a"]);
 
     server.abort();
@@ -570,16 +562,13 @@ async fn a_call_after_the_server_idle_close_succeeds_on_a_fresh_connection() {
     client.carrier_closed().await;
     tokio::time::resume();
 
-    let validators = tokio::time::timeout(HANG_GUARD, client.get_validators())
+    let validators = client
+        .get_validators()
         .await
-        .expect("the call must not hang on the closed connection")
         .expect("the call must reconnect after the server closed the idle connection");
     assert_eq!(validators, ["validator-a"]);
     // The ended subscription resubscribes on the fresh connection.
-    tokio::time::timeout(HANG_GUARD, blocks.next())
-        .await
-        .expect("an ended subscription wakes its follower")
-        .expect("the follower resubscribes");
+    blocks.next().await.expect("the follower resubscribes");
     server.abort();
 }
 
@@ -741,34 +730,25 @@ async fn subscriptions_are_capped_without_starving_unary_requests() {
                 .unwrap(),
         );
     }
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while activity.receiver_count() < 8 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let mut excess = client
         .subscribe_activity(pb::SubscribeActivityRequest::default())
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(HANG_GUARD, excess.next())
-            .await
-            .expect("the ninth subscription must be refused")
-            .is_none()
-    );
+    assert!(excess.next().await.is_none());
     assert_eq!(
         excess.finish().unwrap_err().code,
         WireCode::ResourceExhausted
     );
-    let validators = tokio::time::timeout(
-        HANG_GUARD,
-        client.get_validators(pb::GetValidatorsRequest {}),
-    )
-    .await
-    .expect("subscriptions leave unary dispatch capacity")
-    .unwrap();
+    let validators = client
+        .get_validators(pb::GetValidatorsRequest {})
+        .await
+        .unwrap();
     assert_eq!(validators.validators, ["validator-a"]);
     assert_eq!(activity.receiver_count(), 8);
     server.abort();
@@ -795,13 +775,12 @@ async fn unary_dispatches_are_bounded_per_connection() {
         let client = client.clone();
         calls.spawn(async move { client.get_validators(pb::GetValidatorsRequest {}).await });
     }
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while blocker.started.load(Ordering::SeqCst) < 16 {
             blocker.notify.notified().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         blocker.started.load(Ordering::SeqCst),

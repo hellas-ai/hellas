@@ -16,9 +16,8 @@ use tokio::sync::Semaphore;
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
     hellas_authority::test_support::chat_resource, hellas_authority::test_support::ids,
-    hellas_authority::test_support::use_https, hellas_authority::test_support::within,
-    hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::ROOT,
-    hellas_channel::test_support::assert_err,
+    hellas_authority::test_support::use_https, hellas_channel::test_support::actors::FRIEND,
+    hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::assert_err,
 };
 
 use hellas_channel::test_support::backend::{Backend, Completion, Reply};
@@ -321,7 +320,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
         )
         .unwrap();
     let mut events = Vec::new();
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         events.push(event.unwrap());
     }
     let WorkEvent::Accepted(accepted) = &events[0] else {
@@ -411,7 +410,7 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
         )
         .unwrap();
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
     // Admission includes durable writes. Wait for the producer's progress before
@@ -419,7 +418,7 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
     let first = tokio::select! {
         event = stream.next() => event,
         _ = fixture.host.backend.started.notified() => {
-            within(stream.next()).await
+            stream.next().await
         }
     }
     .unwrap()
@@ -524,7 +523,7 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
             .await
             .unwrap();
         drop(guard);
-        assert!(within(stream.next()).await.unwrap().is_err());
+        assert!(stream.next().await.unwrap().is_err());
         assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
         fixture.shutdown().await;
@@ -633,7 +632,7 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
         .await
         .unwrap();
     drop(guard);
-    assert!(within(stream.next()).await.unwrap().is_err());
+    assert!(stream.next().await.unwrap().is_err());
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
     fixture.shutdown().await;
@@ -737,11 +736,11 @@ async fn streams_outlast_the_control_timeout_while_they_progress() {
         )
         .unwrap();
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head { .. }
         )))
@@ -761,7 +760,7 @@ async fn streams_outlast_the_control_timeout_while_they_progress() {
     pace.release(); // The usage chunk.
     fixture.host.backend.finish.release();
     let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
@@ -784,9 +783,9 @@ async fn silent_first_result_outlasts_the_control_timeout() {
             fixture.request(None),
         )
         .unwrap();
-    within(fixture.host.backend.started.notified()).await;
+    fixture.host.backend.started.notified().await;
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
     tokio::time::pause();
@@ -798,7 +797,7 @@ async fn silent_first_result_outlasts_the_control_timeout() {
     tokio::time::resume();
     fixture.host.backend.first.as_ref().unwrap().release();
     let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
@@ -823,7 +822,7 @@ async fn silent_later_result_outlasts_the_control_timeout() {
         .unwrap();
     // The acceptance, then the response head.
     for _ in 0..2 {
-        within(stream.next()).await.unwrap().unwrap();
+        stream.next().await.unwrap().unwrap();
     }
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -836,7 +835,7 @@ async fn silent_later_result_outlasts_the_control_timeout() {
     pace.release();
     pace.release();
     let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
@@ -859,9 +858,9 @@ async fn silent_work_still_ends_at_the_signed_deadline() {
             fixture.request(None),
         )
         .unwrap();
-    within(fixture.host.backend.started.notified()).await;
+    fixture.host.backend.started.notified().await;
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
     tokio::time::pause();
@@ -878,7 +877,7 @@ async fn silent_work_still_ends_at_the_signed_deadline() {
     // Keep execution blocked: only the provider's signed expiry may end delivery.
     tokio::time::advance(Duration::from_secs(15)).await;
     tokio::time::resume();
-    let error = within(stream.next()).await.unwrap().unwrap_err();
+    let error = stream.next().await.unwrap().unwrap_err();
     assert!(
         matches!(
             error,
@@ -917,12 +916,12 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
         if disconnect {
             drop(stream);
             // Finish while the other request still owns the mutex.
-            within(run).await.unwrap();
+            run.await.unwrap();
             assert_eq!(held.as_ref().unwrap().store().next_nonce().unwrap(), 2);
             drop(held);
         } else {
             drop(held);
-            within(run).await.unwrap();
+            run.await.unwrap();
             let events: Vec<_> = futures::StreamExt::collect(stream).await;
             assert!(
                 events
@@ -987,7 +986,7 @@ async fn disconnect_during_control_does_not_propose() {
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
         drop(stream);
-        within(run).await.unwrap();
+        run.await.unwrap();
     }
     drop(held);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
@@ -1204,8 +1203,8 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
     ) -> T {
         let network = network.clone();
         // Blocking work keeps the gateway clock fixed until the caller gets
-        // its response or the real-time hang guard expires.
-        tokio::task::spawn_blocking(move || network.block_on(within(operation)))
+        // its response.
+        tokio::task::spawn_blocking(move || network.block_on(operation))
             .await
             .unwrap()
     }
@@ -1348,12 +1347,12 @@ async fn grant_concurrency(cancel: bool) {
         }
         _ => panic!("acceptance must be first"),
     };
-    let first_id = accepted(within(first.next()).await.unwrap().unwrap());
-    let second_id = accepted(within(second.next()).await.unwrap().unwrap());
+    let first_id = accepted(first.next().await.unwrap().unwrap());
+    let second_id = accepted(second.next().await.unwrap().unwrap());
     assert_ne!(first_id, second_id);
     for stream in [&mut first, &mut second] {
         assert!(matches!(
-            within(stream.next()).await.unwrap().unwrap(),
+            stream.next().await.unwrap().unwrap(),
             WorkEvent::Output(_)
         ));
     }
@@ -1388,13 +1387,13 @@ async fn grant_concurrency(cancel: bool) {
     }
     if cancel {
         assert!(fixture.gateway.jobs.cancel(first_job.id()));
-        assert!(within(first.next()).await.is_none());
+        assert!(first.next().await.is_none());
     }
     drop(first);
     fixture.host.backend.finish.release();
     fixture.host.backend.finish.release();
     let mut terminal = false;
-    while let Some(event) = within(second.next()).await {
+    while let Some(event) = second.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
@@ -1436,7 +1435,7 @@ async fn resources_from_one_grant(concurrent: bool) {
     };
     let finish = |mut stream: hellas_gateway::WorkFetchStream| async move {
         let mut terminal = false;
-        while let Some(event) = within(stream.next()).await {
+        while let Some(event) = stream.next().await {
             terminal |=
                 matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
         }
@@ -1446,11 +1445,11 @@ async fn resources_from_one_grant(concurrent: bool) {
         let mut first = send("test");
         let mut second = send("second");
         assert!(matches!(
-            within(first.next()).await.unwrap().unwrap(),
+            first.next().await.unwrap().unwrap(),
             WorkEvent::Accepted(_)
         ));
         assert!(matches!(
-            within(second.next()).await.unwrap().unwrap(),
+            second.next().await.unwrap().unwrap(),
             WorkEvent::Accepted(_)
         ));
         let next = ExecutorGateway::prepare(

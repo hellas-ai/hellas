@@ -74,10 +74,10 @@ async fn revoke_discards_active_and_completed_bodies_without_delivery_polling() 
                 )
                 .await,
             );
-            within(backend.started.notified()).await;
+            backend.started.notified().await;
             if completed {
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
             }
             let cache = cached(&service, id);
             assert!(cache.bytes() > 0);
@@ -105,12 +105,10 @@ async fn revoke_discards_active_and_completed_bodies_without_delivery_polling() 
             }
             discarded(&cache);
             if !completed {
-                tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-                    .await
-                    .unwrap();
+                backend.cancelled.notified().await;
                 assert_eq!(backend.slots.available_permits(), 0);
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
             }
             discarded(&cache);
             if target == AccessTarget::Credential {
@@ -184,15 +182,13 @@ async fn completed_cache_expires_without_a_delivery_or_mutation_and_never_owns_t
         )
         .await,
     );
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     backend.finish.release();
-    within(service.drain()).await.unwrap();
+    service.drain().await.unwrap();
     let cache = cached(&service, id);
     assert!(cache.bytes() > 0);
     clock.set(UnixMillis(1100));
-    tokio::time::timeout(HANG_GUARD, cache.cancellation().cancelled())
-        .await
-        .unwrap();
+    cache.cancellation().cancelled().await;
     discarded(&cache);
     drop(work);
     drop(service);
@@ -254,17 +250,15 @@ async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_co
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         let cache = cached(&service, id);
         assert!(cache.bytes() > 0);
         revoke_access(&service, &secret, &credential, AccessTarget::Credential).await;
         discarded(&cache);
-        tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-            .await
-            .unwrap();
+        backend.cancelled.notified().await;
         assert_eq!(backend.slots.available_permits(), 0);
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
         discarded(&cache);
         let state = snapshot(&service).await;
         let used = state
@@ -312,10 +306,10 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         if completed {
             backend.finish.release();
-            within(service.drain()).await.unwrap();
+            service.drain().await.unwrap();
         }
         let cache = cached(&service, id);
         assert!(cache.bytes() > 0);
@@ -368,12 +362,10 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
         assert_err!(service.bind_delivery(&work.access, &delivery::delivery_request(&a, id)).await,
             refusal if refusal.grant.as_ref().unwrap().code == GrantRefusalCode::OutOfScope as i32);
         if !completed {
-            tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-                .await
-                .unwrap();
+            backend.cancelled.notified().await;
             assert_eq!(backend.slots.available_permits(), 0);
             backend.finish.release();
-            within(service.drain()).await.unwrap();
+            service.drain().await.unwrap();
         }
         discarded(&cache);
         let state = snapshot(&service).await;

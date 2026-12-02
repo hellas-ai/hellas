@@ -95,26 +95,20 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 let opened = if n == 0 {
                     sealing_while(&mut case.devnet, Duration::from_millis(100), open).await
                 } else {
-                    tokio::time::timeout(Duration::from_secs(120), open)
-                        .await
-                        .expect("retained channel reopens without advancing the chain")
+                    open.await
                 };
                 let mut session = opened.unwrap_or_else(|error| panic!("opening job {n}: {error}"));
                 assert_eq!(
                     *setup_id.get_or_insert(session.setup_id()),
                     session.setup_id()
                 );
-                let result = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    hellas_sdk::transact::transact(
-                        &mut session,
-                        &job,
-                        &producer,
-                        hellas_sdk::transact::TransactionOptions::default(),
-                    ),
+                let result = hellas_sdk::transact::transact(
+                    &mut session,
+                    &job,
+                    &producer,
+                    hellas_sdk::transact::TransactionOptions::default(),
                 )
                 .await
-                .expect("consecutive retained job completes")
                 .unwrap_or_else(|error| panic!("executing job {n}: {error:?}"));
                 assert_eq!(result.credited_cumulative, PRICE * (n + 1));
                 assert_eq!(

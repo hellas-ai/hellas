@@ -32,7 +32,7 @@ impl RootProver for UnusedRoot {
 
 #[tokio::test]
 async fn paid_provider_advertises_work_services_and_serves_no_chain_sync() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    async {
         let fixture = crate::test_support::PaidFixture::new();
         let identity = NodeIdentity::from_secret_bytes([4; 32], [2; 32]).unwrap();
         let root = Arc::new(UnusedRoot);
@@ -91,9 +91,8 @@ async fn paid_provider_advertises_work_services_and_serves_no_chain_sync() {
         }
         client.close().await;
         provider.shutdown().await.unwrap();
-    })
-    .await
-    .expect("paid provider protocol negotiation completes");
+    }
+    .await;
 }
 
 struct Pipe(mpsc::UnboundedSender<Bytes>, mpsc::UnboundedReceiver<Bytes>);

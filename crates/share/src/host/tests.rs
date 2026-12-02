@@ -104,7 +104,6 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(ca.as_ref().der()).unwrap())
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(HANG_GUARD)
         .build()
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -164,11 +163,10 @@ use hellas_auth::authority::{CredentialSecret, GrantId, Revision};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
-    hellas_authority::test_support::HANG_GUARD, hellas_authority::test_support::Node,
-    hellas_authority::test_support::TestClock, hellas_authority::test_support::authority,
-    hellas_authority::test_support::ids, hellas_channel::test_support::Rights,
-    hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::PROVIDER,
-    hellas_channel::test_support::actors::ROOT,
+    hellas_authority::test_support::Node, hellas_authority::test_support::TestClock,
+    hellas_authority::test_support::authority, hellas_authority::test_support::ids,
+    hellas_channel::test_support::Rights, hellas_channel::test_support::actors::FRIEND,
+    hellas_channel::test_support::actors::PROVIDER, hellas_channel::test_support::actors::ROOT,
 };
 const ROOT_GRANT: GrantId = ids::ROOT_GRANT;
 const ALLOWANCE: GrantId = GrantId([7; 16]);
@@ -407,10 +405,7 @@ impl ShareFixture {
 async fn controlled_gateway_projects_the_shared_tls_response() {
     let fixture = ShareFixtureBuilder::default().start().await;
     let before = fixture.upstream.calls.load(Ordering::SeqCst);
-    let response = tokio::time::timeout(HANG_GUARD, fixture.request().send())
-        .await
-        .unwrap()
-        .unwrap();
+    let response = fixture.request().send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let value: serde_json::Value = response.json().await.unwrap();
     assert_eq!(value["output"][0]["content"][0]["text"], "hello");
@@ -431,18 +426,10 @@ async fn revoke_held_upstream() {
         .start()
         .await;
     let pending = tokio::spawn(fixture.request().send());
-    tokio::time::timeout(HANG_GUARD, held.started.notified())
-        .await
-        .unwrap();
+    held.started.notified().await;
     fixture.revoke_application().await;
-    tokio::time::timeout(HANG_GUARD, held.dropped.notified())
-        .await
-        .expect("revocation closes the upstream body");
-    let response = tokio::time::timeout(HANG_GUARD, pending)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    held.dropped.notified().await;
+    let response = pending.await.unwrap().unwrap();
     // Revocation reaches the client as a typed refusal after the upstream closes.
     let status = response.status();
     let body = response.text().await.unwrap();

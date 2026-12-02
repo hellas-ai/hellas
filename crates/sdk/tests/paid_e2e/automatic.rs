@@ -579,10 +579,7 @@ impl Provider {
     }
     async fn shutdown(mut self) {
         self.endpoint.close().await;
-        tokio::time::timeout(Duration::from_secs(30), self.clock.shutdown())
-            .await
-            .unwrap()
-            .unwrap();
+        self.clock.shutdown().await.unwrap();
         self.serving.await.unwrap();
         self.content.close().await;
     }
@@ -2310,7 +2307,7 @@ async fn finish(case: Box<Case>) {
     assert_eq!(held.iter().filter(|(_, v)| *v == 12).count(), 3);
     assert_eq!(held.iter().filter(|(_, v)| *v == CREDITED).count(), 1);
     let transport = connect_offer(&endpoint, &provider).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    async {
         loop {
             let response = hellas_rpc::call::unary::<_,hellas_rpc::services::work_setup::ExchangeSetup>(
                 &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
@@ -2318,7 +2315,7 @@ async fn finish(case: Box<Case>) {
             if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
             tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
-    }).await.expect("the unanswered offer durably expires at its horizon");
+    }.await;
     drop(transport);
     let port = provider.port();
     provider.shutdown().await;

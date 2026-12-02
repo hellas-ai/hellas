@@ -5,13 +5,13 @@ use crate::{
     work_router::{WorkConnection, WorkRouter},
 };
 use hellas_auth::authority::{AuthorityId, CredentialSecret};
+use hellas_channel::test_support::assert_err;
 use hellas_rpc::authentication::MAX_AUTHENTICATION_MESSAGE_BYTES;
 use hellas_rpc::pb::work::{FundingKind, WorkRoute};
 use hellas_rpc::services::work::{AcceptWork, Open, Work, WorkClientImpl};
 use hellas_wire::{Dispatcher, Metadata, WireCode};
 use iroh::{EndpointAddr, TransportAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use {hellas_authority::test_support::within, hellas_channel::test_support::assert_err};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApplicationAttack {
@@ -119,7 +119,7 @@ fn current(f: &Fixture) {
 
 #[tokio::test]
 async fn funding_is_fixed_for_the_authenticated_connection() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
         current(&f);
         let router = WorkRouter::both(
@@ -166,21 +166,20 @@ async fn funding_is_fixed_for_the_authenticated_connection() {
                 .unwrap();
             let inbound = other.incoming.accept().await.unwrap().unwrap();
             assert_err!(
-                within(Dispatcher::<IrohTransport>::dispatch(&server, inbound)).await,
+                Dispatcher::<IrohTransport>::dispatch(&server, inbound).await,
                 hellas_wire::TransportError::Protocol(_)
             );
             other.close().await;
             drop(server);
             pair.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    async {
         let f = Fixture::new().await;
         current(&f);
         let router = WorkRouter::grants(f.service.clone());
@@ -272,14 +271,13 @@ async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
             pair.close().await;
         }
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
         current(&f);
         let router = WorkRouter::both(
@@ -328,9 +326,7 @@ async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
             );
             pair.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }.await;
 }
 
 #[tokio::test]
@@ -357,14 +353,14 @@ async fn revoked_credentials_are_rejected_before_work_body_decoding() {
         .unwrap();
     let inbound = pair.incoming.accept().await.unwrap().unwrap();
     assert_err!(
-        within(Dispatcher::<IrohTransport>::dispatch(&server, inbound)).await,
+        Dispatcher::<IrohTransport>::dispatch(&server, inbound).await,
         hellas_wire::TransportError::Protocol(_)
     );
     use hellas_wire::{RecvHalf as _, Stream as _};
     let (_send, mut recv) = stream.split();
-    assert!(within(recv.next()).await.is_none());
+    assert!(recv.next().await.is_none());
     assert_eq!(recv.trailer().unwrap().status, WireCode::PermissionDenied);
-    within(pair.outgoing.connection().closed()).await;
+    pair.outgoing.connection().closed().await;
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     drop(server);
     pair.close().await;
@@ -372,7 +368,7 @@ async fn revoked_credentials_are_rejected_before_work_body_decoding() {
 
 #[tokio::test]
 async fn public_connections_leave_grant_capacity_and_sessions_recover_after_close() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    async {
         let f = Fixture::new().await;
         current(&f);
         let router = WorkRouter::both(
@@ -440,14 +436,13 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
         {
             endpoint.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    async {
         let f = Fixture::new().await;
         current(&f);
         let router = WorkRouter::grants(f.service.clone());
@@ -504,14 +499,13 @@ async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
         for endpoint in [first, second, newcomer, provider] {
             endpoint.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn cancelling_application_authentication_closes_the_uncached_connection() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
         let pair = Pair::new().await;
         let link = WorkLink::new(
@@ -549,9 +543,8 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
         assert!(dialing.await.err().unwrap().is_cancelled());
         transport.connection().closed().await;
         pair.close().await;
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
@@ -764,15 +757,15 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             .await
             .unwrap();
         assert!(
-            matches!(within(watch.next()).await.unwrap().unwrap(), hellas_store::content::PinEvent::Set { name, value: Some(_), .. } if name == selected)
+            matches!(watch.next().await.unwrap().unwrap(), hellas_store::content::PinEvent::Set { name, value: Some(_), .. } if name == selected)
         );
         if draining {
             // Keep the authenticated watch and credential alive through the actual
             // Work reply drain; no expiry, revocation or client disconnect helps it.
             assert!(futures::poll!(watch.next()).is_pending());
             stop.send_replace(true);
-            within(f.service.drain()).await.unwrap();
-            within(&mut serving).await.unwrap().unwrap();
+            f.service.drain().await.unwrap();
+            (&mut serving).await.unwrap().unwrap();
         } else {
             node.grant(
                 &administrator,
@@ -785,7 +778,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             .await
             .unwrap();
         }
-        assert!(matches!(within(watch.next()).await, Some(Err(_)) | None));
+        assert!(matches!(watch.next().await, Some(Err(_)) | None));
         if !draining {
             assert!(matches!(
                 remote.stat(&Scope::Owner, &at).await,
@@ -800,7 +793,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
         drop(watch);
         stop.send_replace(true);
         if !draining {
-            within(serving).await.unwrap().unwrap();
+            serving.await.unwrap().unwrap();
         }
         pair.close().await;
     }

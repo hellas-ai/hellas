@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// Open, acceptance, execution, streamed delivery and payment use real SDK/RPC.
 #[tokio::test]
 async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_refuse() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    async {
         let fixture = PaidFixture::new();
         let service = fixture.provider().await;
         let server = Endpoint::builder(presets::Minimal)
@@ -393,7 +393,5 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         client_endpoint.close().await;
         server.close().await;
         serving.await.unwrap();
-    })
-    .await
-    .unwrap();
+    }.await;
 }

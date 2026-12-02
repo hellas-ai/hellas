@@ -353,8 +353,6 @@ fn a_fifo_replacing_an_indexed_name_is_refused_before_reading() {
     std::thread::spawn(move || {
         send.send(open_indexed_file(object, 14, &entry)).unwrap();
     });
-    assert!(
-        matches!(receive.recv_timeout(crate::HANG_GUARD).expect("FIFO open blocked"),
-        Err(StoreError::Read { source, .. }) if source.kind() == io::ErrorKind::InvalidInput)
-    );
+    assert!(matches!(receive.recv().expect("FIFO open blocked"),
+        Err(StoreError::Read { source, .. }) if source.kind() == io::ErrorKind::InvalidInput));
 }

@@ -143,7 +143,7 @@ async fn connect(
 
 #[tokio::test]
 async fn configure_commits_and_publishes_after_the_control_connection_closes() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let opts = options(&f);
         let core = Core::open(opts, Document::default()).await.unwrap();
@@ -202,13 +202,13 @@ async fn configure_commits_and_publishes_after_the_control_connection_closes() {
             serde_json::to_value(view.document).unwrap()
         );
         restored.shutdown().await.unwrap();
-    })
+    }
     .await;
 }
 
 #[tokio::test]
 async fn watch_reports_configure_and_cancellation_without_echoing_keys() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let core = Core::open(options(&f), Document::default()).await.unwrap();
         let (_client, _server, connection, rpc, served) = connect(&f, core.clone()).await;
@@ -258,7 +258,7 @@ port: 0, backends: vec!["missing".into()] });
         let restored = Core::restore(options(&f), None).await.unwrap();
         assert_eq!(restored.watch().0.revision, Revision(2));
         restored.shutdown().await.unwrap();
-    }).await;
+    }.await;
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
         actors::{FRIEND, PROVIDER},
         backend::{Backend as Fake, Completion, Reply},
     };
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let access = access(&f).await;
         let mut opts = options(&f);
@@ -440,7 +440,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
         for (_, remote) in providers {
             remote.shutdown().await;
         }
-    })
+    }
     .await;
 }
 
@@ -448,7 +448,7 @@ mod iroh;
 
 #[tokio::test]
 async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let opts = options(&f);
         let profile_path = opts
@@ -554,7 +554,7 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
         server.close().await;
         f.content.close().await;
         f.node.close().await;
-    })
+    }
     .await;
 }
 
@@ -621,7 +621,7 @@ async fn rejected_profile(authorized: bool) {
 
 #[tokio::test]
 async fn retired_listener_drain_does_not_block_configure_or_close_admission() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let core = Core::open(options(&f), Document::default()).await.unwrap();
         let (_client, _server, _connection, rpc, _served) = connect(&f, core.clone()).await;
@@ -670,14 +670,14 @@ async fn retired_listener_drain_does_not_block_configure_or_close_admission() {
         stopping.await.unwrap();
         f.node.close().await;
         f.content.close().await;
-    })
+    }
     .await;
 }
 
 #[cfg(feature = "compute")]
 #[tokio::test]
 async fn unrelated_configure_keeps_the_local_backend_instance() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let document: Document = serde_json::from_value(serde_json::json!({
             "listeners": {}, "routes": [],
@@ -704,8 +704,7 @@ async fn unrelated_configure_keeps_the_local_backend_instance() {
         core.shutdown().await.unwrap();
         f.node.close().await;
         f.content.close().await;
-    })
-    .await;
+    }.await;
 }
 
 #[tokio::test]
@@ -1097,7 +1096,7 @@ async fn configuration_publication_keeps_admission_closed_until_snapshot_swap() 
 
 #[tokio::test]
 async fn execution_bounds_change_only_at_owner_approved_startup() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let core = Core::open(options(&f), Document::default()).await.unwrap();
         let (_client, _server, connection, rpc, served) = connect(&f, core.clone()).await;
@@ -1132,6 +1131,6 @@ async fn execution_bounds_change_only_at_owner_approved_startup() {
             .unwrap();
         assert_eq!(core.watch().0.revision, Revision(1));
         core.shutdown().await.unwrap();
-    })
+    }
     .await;
 }

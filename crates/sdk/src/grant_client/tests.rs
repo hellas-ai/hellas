@@ -11,9 +11,8 @@ use hellas_wire::{MethodMarker, ServiceMarker, StreamTransport};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use {
-    hellas_authority::test_support::HANG_GUARD, hellas_authority::test_support::definition,
-    hellas_authority::test_support::policy, hellas_channel::test_support::assert_err,
-    hellas_channel::test_support::network,
+    hellas_authority::test_support::definition, hellas_authority::test_support::policy,
+    hellas_channel::test_support::assert_err, hellas_channel::test_support::network,
 };
 mod connections;
 
@@ -663,8 +662,11 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
                 "unexpected Open response failure: {response:?}",
             );
             tokio::time::pause();
-            if let Ok(Ok(_)) =
-                tokio::time::timeout(HANG_GUARD, transport.connection().accept_bi()).await
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                hellas_channel::test_support::HANG_GUARD,
+                transport.connection().accept_bi(),
+            )
+            .await
             {
                 panic!("client sent another request after failed Open");
             }
@@ -729,23 +731,14 @@ async fn stalled_transport_setup_keeps_its_control_timeout() {
         options,
         GrantTransport::Remote(client.clone()),
     ));
-    let connection = hellas_authority::test_support::within(async {
-        provider.accept().await.unwrap().await.unwrap()
-    })
-    .await;
+    let connection = async { provider.accept().await.unwrap().await.unwrap() }.await;
     let transport = IrohTransport::new(connection);
-    let inbound = hellas_authority::test_support::within(transport.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let inbound = transport.accept().await.unwrap().unwrap();
     assert_eq!(inbound.method_id, Open::METHOD_ID);
     // Keep Open unanswered: timing out job execution is not needed to bound setup.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
-    let result = tokio::time::timeout(HANG_GUARD, opening)
-        .await
-        .expect("control deadline must end stalled setup")
-        .unwrap();
+    let result = opening.await.unwrap();
     tokio::time::resume();
     assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
     assert!(!journal.exists());

@@ -59,7 +59,7 @@ async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
 }
 
 async fn paid_concurrency(cancel: bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    async {
         let fixture = PaidFixture::new();
         let provider = fixture.provider().await;
         let (started, mut starts) = mpsc::unbounded_channel();
@@ -299,9 +299,8 @@ async fn paid_concurrency(cancel: bool) {
         server.close().await;
         serving.abort();
         let _ = serving.await;
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
@@ -396,7 +395,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
 
 #[tokio::test]
 async fn gateway_retires_an_idle_paid_channel_after_close() {
-    hellas_authority::test_support::within(retire_closed_paid_channel()).await;
+    retire_closed_paid_channel().await;
 }
 
 async fn retire_closed_paid_channel() {

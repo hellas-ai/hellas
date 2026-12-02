@@ -330,10 +330,7 @@ fn unwinding_keeps_fixture_storage_until_aborted_tasks_finish() {
         assert!(panic.is_err());
         release.send(()).unwrap();
         assert!(
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, stopped)
-                .await
-                .unwrap()
-                .unwrap(),
+            stopped.await.unwrap(),
             "fixture storage was removed before task cleanup"
         );
     });

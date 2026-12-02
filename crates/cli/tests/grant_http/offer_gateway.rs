@@ -463,11 +463,7 @@ async fn approved_offer_streams_from_the_private_ca_upstream() {
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let mut stream = response.bytes_stream();
-    let first = tokio::time::timeout(hellas_authority::test_support::HANG_GUARD, stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&first).contains("hello"));
     host.https.finish.add_permits(1);
     while let Some(chunk) = stream.next().await {
@@ -657,14 +653,13 @@ async fn metrics_scrape_observes_gateway_and_serve_work() {
             b"hellas.gateway.http.requests".as_slice(),
             b"hellas.execution.executions_completed".as_slice(),
         ];
-        tokio::time::timeout(HANG_GUARD, async {
+        async {
             while !names.is_empty() {
                 let body = exports.recv().await.unwrap();
                 names.retain(|name| !body.windows(name.len()).any(|window| window == *name));
             }
-        })
-        .await
-        .expect("both instruments must also reach OTLP");
+        }
+        .await;
         collector.abort();
     }
 }

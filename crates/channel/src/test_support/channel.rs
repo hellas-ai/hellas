@@ -528,13 +528,12 @@ async fn send_frames(
         })
         .await;
     connection.cancel();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the fixture upload carrier releases its claims");
+    }
+    .await;
     response
 }
 

@@ -482,9 +482,9 @@ mod timeout_tests {
             // Wait for the resulting stop so End always encounters the race.
             drop(recv);
             assert_eq!(
-                tokio::time::timeout(OUTER_TIMEOUT, client_send.stopped())
+                client_send
+                    .stopped()
                     .await
-                    .expect("the peer observes STOP_SENDING")
                     .expect("the connection remains live"),
                 Some(stop_code.into()),
             );
@@ -530,10 +530,7 @@ mod timeout_tests {
         });
         let (_send, mut recv) =
             IrohStream::new(client_send, client_recv, OUTER_TIMEOUT, OUTER_TIMEOUT).split();
-        tokio::time::timeout(OUTER_TIMEOUT, response)
-            .await
-            .unwrap()
-            .unwrap();
+        response.await.unwrap();
         // Reading starts after the sender's shutdown, so success cannot depend
         // on application scheduling draining the final frame before close_send.
         assert_eq!(recv.next().await.unwrap().unwrap(), expected);
@@ -557,28 +554,23 @@ mod timeout_tests {
 
         // An unterminated varint used to retain `accept_lock` forever.
         let (stalled_send, mut stalled_recv) = raw_stream(&client_connection, &[0x80]).await;
-        let result = tokio::time::timeout(OUTER_TIMEOUT, transport.accept())
-            .await
-            .expect("the Open deadline fires");
+        let result = transport.accept().await;
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("the partial Open was accepted"),
         };
         assert!(matches!(error, IrohTransportError::OpenFrameTimeout));
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, stalled_send.stopped())
+            stalled_send
+                .stopped()
                 .await
-                .expect("the peer observes STOP_SENDING")
                 .expect("the connection remains live")
                 .is_some(),
             "the timed-out request direction is reset",
         );
         let mut byte = [0u8; 1];
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, stalled_recv.read(&mut byte))
-                .await
-                .expect("the peer observes the response reset")
-                .is_err(),
+            stalled_recv.read(&mut byte).await.is_err(),
             "the timed-out response direction is reset",
         );
 
@@ -586,9 +578,9 @@ mod timeout_tests {
         // can be accepted on the same connection.
         let next_open = framed(open_frame(42));
         let (_next_send, _next_recv) = raw_stream(&client_connection, &next_open).await;
-        let inbound = tokio::time::timeout(OUTER_TIMEOUT, transport.accept())
+        let inbound = transport
+            .accept()
             .await
-            .expect("a later accept is not locked out")
             .expect("the connection remains usable")
             .expect("the next stream is accepted");
         assert_eq!(inbound.method_id, 42);
@@ -643,9 +635,9 @@ mod timeout_tests {
         let body = framed(Frame::Body(Bytes::from_static(b"slow request")));
         prefix.extend_from_slice(&body[..body.len() - 2]);
         let (mut stalled_send, _stalled_recv) = raw_stream(&client_connection, &prefix).await;
-        let inbound = tokio::time::timeout(OUTER_TIMEOUT, transport.accept())
+        let inbound = transport
+            .accept()
             .await
-            .expect("Open is complete")
             .expect("transport accepts Open")
             .expect("stream is present");
         let (server_send, recv) = inbound.stream.split();
@@ -671,9 +663,9 @@ mod timeout_tests {
         tokio::time::resume();
         drop(server_send);
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, stalled_send.stopped())
+            stalled_send
+                .stopped()
                 .await
-                .expect("the peer observes STOP_SENDING")
                 .expect("the connection remains live")
                 .is_some(),
             "timing out the recv half resets its paired send half too",
@@ -713,17 +705,17 @@ mod timeout_tests {
 
         let (client_send, recv) = stream.split();
         let mut recv = Box::pin(recv);
-        let error = tokio::time::timeout(OUTER_TIMEOUT, recv.next())
+        let error = recv
+            .next()
             .await
-            .expect("the partial-response deadline fires")
             .expect("the partial-frame deadline yields one error")
             .expect_err("the incomplete response frame is rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         drop(client_send);
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, server_send.stopped())
+            server_send
+                .stopped()
                 .await
-                .expect("the server observes STOP_SENDING")
                 .expect("the connection remains live")
                 .is_some(),
         );
@@ -762,19 +754,14 @@ mod timeout_tests {
         drop(server_send);
 
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, client_send.stopped())
+            client_send
+                .stopped()
                 .await
-                .expect("the peer observes STOP_SENDING")
                 .expect("the connection remains live")
                 .is_some(),
         );
         let mut byte = [0u8; 1];
-        assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, client_recv.read(&mut byte))
-                .await
-                .expect("the peer observes the response reset")
-                .is_err(),
-        );
+        assert!(client_recv.read(&mut byte).await.is_err(),);
 
         client.close().await;
         server.close().await;
@@ -824,9 +811,8 @@ mod timeout_tests {
             .await
             .expect("a later streaming body is allowed");
         assert_eq!(
-            tokio::time::timeout(OUTER_TIMEOUT, recv.next())
+            recv.next()
                 .await
-                .expect("later body is not timed out")
                 .expect("later body arrives")
                 .expect("later body decodes"),
             Bytes::from_static(b"second"),
@@ -870,17 +856,9 @@ mod timeout_tests {
                 assert!(poll!(write.as_mut()).is_pending());
                 gate.revoke();
             }
-            let error = tokio::time::timeout(OUTER_TIMEOUT, write)
-                .await
-                .unwrap()
-                .unwrap_err();
+            let error = write.await.unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-            assert!(
-                tokio::time::timeout(OUTER_TIMEOUT, client_recv.read_to_end(4 * 1024 * 1024))
-                    .await
-                    .unwrap()
-                    .is_err()
-            );
+            assert!(client_recv.read_to_end(4 * 1024 * 1024).await.is_err());
             client.close().await;
             server.close().await;
         }
@@ -993,10 +971,7 @@ mod timeout_tests {
         drop(send);
 
         assert!(
-            tokio::time::timeout(OUTER_TIMEOUT, client_recv.read_to_end(4 * 1024 * 1024))
-                .await
-                .expect("the peer observes the reset")
-                .is_err(),
+            client_recv.read_to_end(4 * 1024 * 1024).await.is_err(),
             "the blocked response stream is reset instead of retaining a dispatch slot",
         );
 

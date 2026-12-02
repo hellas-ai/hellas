@@ -61,8 +61,6 @@ use super::super::*;
 use iroh::SecretKey;
 use tokio::task::JoinHandle;
 
-use hellas_channel::test_support::HANG_GUARD;
-
 fn assert_retryable_not_ready(refusal: WorkRefused) {
     assert_eq!(refusal.code, WorkRefusalCode::NotReady as i32);
     assert!(WorkRefusal::NotReady.is_retryable());
@@ -322,9 +320,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             })
             .await
     });
-    tokio::time::timeout(HANG_GUARD, first_entered.notified())
-        .await
-        .expect("the first handler starts");
+    first_entered.notified().await;
 
     let second_transport = IrohTransport::new(connection.clone());
     let second = tokio::spawn(async move {
@@ -335,9 +331,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             })
             .await
     });
-    tokio::time::timeout(HANG_GUARD, second_entered.notified())
-        .await
-        .expect("the second handler starts while the first is blocked");
+    second_entered.notified().await;
     release_first.notify_one();
     first
         .await
@@ -349,9 +343,8 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
         .expect("the second RPC succeeds");
 
     connection.close(0_u32.into(), b"concurrency test complete");
-    let closed = tokio::time::timeout(HANG_GUARD, serving)
+    let closed = serving
         .await
-        .expect("the server observes connection close")
         .expect("the server task does not panic")
         .expect_err("the server reports its closed client transport");
     assert_eq!(closed.code(), hellas_wire::WireCode::Unavailable);
@@ -838,12 +831,8 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     let observer_source = source.clone();
     let observing = tokio::spawn(async move { runner.tick(&observer_source).await });
     entered.acquire().await.unwrap().forget();
-    let repeated = tokio::time::timeout(
-        HANG_GUARD,
-        accept_mounted_route(&work_mount, first_route_peer(), first_request.clone()),
-    )
-    .await
-    .expect("a lost acknowledgement does not wait for admission");
+    let repeated =
+        accept_mounted_route(&work_mount, first_route_peer(), first_request.clone()).await;
     assert_eq!(
         repeated, accepted,
         "only the existing co-signature is returned"
@@ -870,14 +859,11 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
             .to_vec(),
         prepared_input: first_request.prepared_input.clone(),
     };
-    let response = tokio::time::timeout(
-        HANG_GUARD,
-        service.accept_with_anchor(&expired, None, |candidate| async move {
+    let response = service
+        .accept_with_anchor(&expired, None, |candidate| async move {
             certified(candidate == anchor(1))
-        }),
-    )
-    .await
-    .expect("known expiry does not wait for admission");
+        })
+        .await;
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
@@ -2510,10 +2496,9 @@ impl RunningPaidNode {
 
     async fn connect(&self, alpn: &[u8]) -> (IrohTransport, Connection) {
         let connecting = self.client.connect(self.target.clone(), alpn);
-        let connection = match tokio::time::timeout(HANG_GUARD, connecting).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => panic!("the advertised ALPN is dialable: {error}"),
-            Err(_) => panic!("the advertised ALPN dial timed out"),
+        let connection = match connecting.await {
+            Ok(connection) => connection,
+            Err(error) => panic!("the advertised ALPN is dialable: {error}"),
         };
         let closing = connection.clone();
         let transport = IrohTransport::new(connection);
@@ -2660,18 +2645,15 @@ impl RunningPaidNode {
     /// invocation has made its signed terminal durable.
     async fn wait_for_result(&self, authorization: &WorkAuthorization) -> Vec<OutputEventEnvelope> {
         let id = work_id(descriptor().channel(), authorization);
-        let delivered = tokio::time::timeout(HANG_GUARD, async {
+        let (delivered, transcript) = async {
             loop {
                 if let Some(delivered) = self.stream_result(id).await {
                     break delivered;
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        let Ok((delivered, transcript)) = delivered else {
-            panic!("the accepted job's result reaches the client")
-        };
         let expected = match hellas_channel::job::paid_terminal_result(
             descriptor().channel(),
             authorization,
@@ -2701,7 +2683,7 @@ impl RunningPaidNode {
     }
 
     async fn wait_for_mount(&self) {
-        let mounted = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 if self
                     .work_mount
@@ -2718,9 +2700,8 @@ impl RunningPaidNode {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(mounted.is_ok(), "the production clock mounts the channel");
         assert!(
             self.setup_mount
                 .service(&self.context(), proposed().setup_id())
@@ -2731,7 +2712,7 @@ impl RunningPaidNode {
     }
 
     async fn wait_for_cursor(&self, height: u64) {
-        let caught_up = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 let cursor = match self
                     .work_mount
@@ -2746,12 +2727,8 @@ impl RunningPaidNode {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(
-            caught_up.is_ok(),
-            "the driven journal catches up to the contest snapshot",
-        );
     }
 
     async fn shutdown(mut self) {
@@ -2821,7 +2798,7 @@ async fn run_advertised_paid_exchange(
 
     // The observer must publish readiness before the first request. Request
     // handling itself has no validator connection and cannot refresh it.
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         loop {
             if let Some(service) = node
                 .work_mount
@@ -2833,9 +2810,8 @@ async fn run_advertised_paid_exchange(
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the channel observer publishes readiness");
+    }
+    .await;
 
     if contested {
         let contest_height = source.open_contest();
@@ -3210,7 +3186,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
 
         assert!(runner.tick(&chain).await, "the recovery read answers");
 
-        let finished = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 let phase = match mount
                     .service(
@@ -3237,12 +3213,8 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(
-            finished.is_ok(),
-            "the recovered accepted job reaches one durable result"
-        );
 
         assert!(runner.tick(&chain).await, "the next recovery read answers");
         tokio::task::yield_now().await;
@@ -3327,7 +3299,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
             .handler(&context, request.route.as_ref())
             .unwrap()
             .expect("restarted channel is mounted");
-        let delivered = tokio::time::timeout(HANG_GUARD, async {
+        let delivered = async {
             let mut stream = handler
                 .stream_result(request.clone(), context.clone())
                 .await
@@ -3337,9 +3309,8 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
                 last = Some(event.expect("delivery succeeds").outcome);
             }
             last
-        })
-        .await
-        .expect("retained result is immediately collectable");
+        }
+        .await;
         assert!(matches!(
             delivered,
             Some(Some(
@@ -3363,9 +3334,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
             .expect("refusal is answered");
         let Some(Ok(hellas_rpc::pb::work::WorkStreamEvent {
             outcome: Some(hellas_rpc::pb::work::work_stream_event::Outcome::Refused(refusal)),
-        })) = tokio::time::timeout(HANG_GUARD, stream.next())
-            .await
-            .expect("a finalized contest terminates delivery")
+        })) = stream.next().await
         else {
             panic!("cached readiness must not release data after a finalized contest");
         };
@@ -3428,11 +3397,7 @@ async fn open_result_stream_stops(shutdown: bool) {
         .stream_result(request, context.clone())
         .await
         .unwrap();
-    let first = tokio::time::timeout(HANG_GUARD, stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
     assert!(matches!(
         first.outcome,
         Some(hellas_rpc::pb::work::work_stream_event::Outcome::Prefix(_))
@@ -3469,9 +3434,8 @@ async fn open_result_stream_stops(shutdown: bool) {
         assert!(runner.tick(&chain).await);
         backend.finish();
     }
-    let next = tokio::time::timeout(HANG_GUARD, &mut next)
+    let next = (&mut next)
         .await
-        .unwrap()
         .expect("the open stream terminates with a refusal");
     let shown = format!("{next:?}");
     assert!(
@@ -3523,7 +3487,7 @@ async fn the_clock_does_not_starve_the_request_path() {
     ) else {
         panic!("the channel is mounted before the chain is read")
     };
-    let answered = tokio::time::timeout(HANG_GUARD, async move {
+    let answered = async move {
         let mut context = vouched_context(default_route_peer());
         context.open_exporter = Some([7; 32]);
         let (request, uploads) = upload_messages(signed_accept_request(), [7; 32]);
@@ -3537,10 +3501,10 @@ async fn the_clock_does_not_starve_the_request_path() {
         .await?;
         let response = dispatch.accept_work(request, context).await?;
         Ok::<WithTrailer<AcceptWorkResponse>, WireStatus>(response.into())
-    })
+    }
     .await;
     match answered {
-        Ok(Ok(response)) => {
+        Ok(response) => {
             assert!(
                 matches!(
                     response.response.outcome,
@@ -3549,14 +3513,9 @@ async fn the_clock_does_not_starve_the_request_path() {
                 "the request is accepted while the close clock is waiting",
             );
         }
-        Ok(Err(error)) => panic!("the request path is reachable: {error}"),
-        Err(_) => panic!("an inbound request waited on the clock's chain read"),
+        Err(error) => panic!("the request path is reachable: {error}"),
     }
-    let entered = tokio::time::timeout(HANG_GUARD, backend.wait_for_call()).await;
-    assert!(
-        entered.is_ok(),
-        "the accepted job reaches its executor without joining the close clock",
-    );
+    backend.wait_for_call().await;
 
     backend.finish();
     chain.release();
@@ -3743,10 +3702,7 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
         },
     ));
     let observer = service.observer();
-    tokio::time::timeout(HANG_GUARD, observer.fresh_readiness())
-        .await
-        .unwrap()
-        .unwrap();
+    observer.fresh_readiness().await.unwrap();
     assert_eq!(
         observer.with_state(|s| s.cursor().0).await.unwrap(),
         LIVE_TIP
@@ -3754,11 +3710,8 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
     tokio::time::pause();
     tokio::time::advance(OBSERVATION_MAX_AGE).await;
     tokio::time::resume();
-    tokio::time::timeout(HANG_GUARD, change)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(HANG_GUARD, async {
+    change.await.unwrap();
+    async {
         loop {
             let resumed = observer
                 .readiness()
@@ -3773,9 +3726,8 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     stop.send(()).unwrap();
     provider_task.await.unwrap().unwrap();
     payer.abort();
@@ -3820,12 +3772,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
             .await
             .unwrap();
     });
-    tokio::time::timeout(HANG_GUARD, entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
-    let held = tokio::time::timeout(HANG_GUARD, async {
+    entered.acquire().await.unwrap().forget();
+    let held = async {
         loop {
             if let Some(service) = mount
                 .service(
@@ -3839,9 +3787,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the second channel advances once the held read is abandoned");
+    }
+    .await;
     let mut authorization = second.authorization(LIVE_TIP);
     let height = held.with_state(|state| state.cursor().0).await.unwrap();
     authorization.anchor = anchor(height);
@@ -3860,10 +3807,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         response.outcome,
     );
     stop.send(()).unwrap();
-    tokio::time::timeout(HANG_GUARD, observing)
-        .await
-        .expect("shutdown cancels the blocked read")
-        .unwrap();
+    observing.await.unwrap();
     assert!(
         held.readiness().await.is_err(),
         "already-held handlers cannot admit after shutdown"
@@ -4188,7 +4132,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         response.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while !paid
             .with_state(|state| state.jobs().any(|job| job.phase() == JobPhase::Ready))
             .await
@@ -4196,9 +4140,8 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let before_paid = paid.with_state(Channel::checkpoint).await.unwrap();
     let mut context = vouched_context(peer);
     context.open_exporter = Some([7; 32]);
@@ -4226,13 +4169,12 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         response.response.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while admin.used(id, BudgetNode::Machine, Meter::Requests).await == 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         paid.with_state(Channel::checkpoint).await.unwrap(),
@@ -4763,7 +4705,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
                 .await
         })
     };
-    let held = tokio::time::timeout(HANG_GUARD, async {
+    let held = async {
         loop {
             if let Some(service) = mount
                 .service(
@@ -4777,9 +4719,8 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let (request, frames) = upload_messages(signed_accept_request(), [7; 32]);
     let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(descriptor().channel(), &authorization);
@@ -4843,11 +4784,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     blocker.await.unwrap().unwrap();
     match result {
         Ok(result) => result.unwrap().unwrap(),
-        Err(_) => tokio::time::timeout(HANG_GUARD, stopping)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
+        Err(_) => stopping.await.unwrap().unwrap(),
     }
     assert!(
         waited,

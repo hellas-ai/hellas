@@ -801,23 +801,19 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             case.provider_content.close().await;
             let mut attempt =
                 ExecutionAttempt::open_paid(&offline_path, job.input(), PRICE).unwrap();
-            let mut session = tokio::time::timeout(
-                Duration::from_secs(30),
-                open_attempt(
-                    &mut attempt,
-                    job.input(),
-                    capped(&case.options, 0),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: None,
-                    },
-                ),
+            let mut session = open_attempt(
+                &mut attempt,
+                job.input(),
+                capped(&case.options, 0),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionFundingOptions {
+                    on_quote: None,
+                    approval: None,
+                },
             )
             .await
-            .expect("retained opening does not contact provider")
             .unwrap();
             assert_eq!(Some(session.setup_id()), setup_id);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);

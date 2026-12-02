@@ -1020,7 +1020,10 @@ fn run(
         );
         let boot = Instant::now();
         ::tokio::spawn(async move {
-            #[expect(clippy::disallowed_methods, reason = "inventory class C: deliberate uptime metric timer")]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inventory class C: deliberate uptime metric timer"
+            )]
             let mut tick = ::tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
@@ -1195,10 +1198,7 @@ fn run(
             blocker: oracle.clone(),
             automaton: deferred.clone(),
             relay: deferred,
-            reporter: ActivityReporter::new(
-                marshal_mailbox.clone(),
-                activity_tx.clone(),
-            ),
+            reporter: ActivityReporter::new(marshal_mailbox.clone(), activity_tx.clone()),
             strategy: Sequential,
             partition: format!("{partition_prefix}-simplex"),
             mailbox_size,

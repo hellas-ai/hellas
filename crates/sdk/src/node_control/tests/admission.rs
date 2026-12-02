@@ -1,5 +1,4 @@
 use super::*;
-use hellas_authority::test_support::HANG_GUARD;
 
 #[tokio::test]
 async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
@@ -34,9 +33,7 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
         if seed == 63 {
             accepted.unwrap_err();
             if let Ok(connection) = client_connection {
-                tokio::time::timeout(HANG_GUARD, connection.closed())
-                    .await
-                    .unwrap();
+                connection.closed().await;
             }
         } else {
             let task = serve(&f.service, accepted.unwrap());
@@ -146,11 +143,11 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
         }
     );
     // Await admission deterministically before testing the third connection.
-    hellas_authority::test_support::within(async {
+    async {
         while service.remote_capacity.handshakes.available_permits() != MAX_CONNECTIONS - 2 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     let error = service.serve_iroh(accepted3).await.unwrap_err();
     assert_eq!(error.code(), WireCode::ResourceExhausted);
@@ -181,11 +178,11 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
     )
     .await
     .unwrap();
-    hellas_authority::test_support::within(async {
+    async {
         while service.remote_capacity.sessions.available_permits() != MAX_CONNECTIONS - 1 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     // Once authenticated, even a full pre-auth pool cannot evict the owner.
     let remaining = service

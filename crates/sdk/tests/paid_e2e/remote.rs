@@ -658,13 +658,12 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     // retained journal has to stop at that tip: halt the chain for this part.
     case.devnet.stop_certifying().await;
     let height = case.devnet.height();
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while session.with_state(|state| state.cursor().0).await.unwrap() < height {
             tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let expected = session
         .with_state(|state| state.checkpoint())
         .await
@@ -689,12 +688,12 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
             SessionOpenMode::Retained,
             SessionFundingOptions::default(),
         ));
-        tokio::time::timeout(HANG_GUARD, async {
+        async {
             tokio::select! {
                 result = &mut opening => panic!("opening ended before initial observation: {:?}; applied reads {}, first blocked {}", result.err(), gate.reads.load(Ordering::SeqCst), gate.first_blocked.load(Ordering::SeqCst)),
                 permit = gate.entered.acquire() => permit.unwrap().forget(),
             }
-        }).await.unwrap();
+        }.await;
         assert_eq!(
             gate.first_blocked.load(Ordering::SeqCst),
             3,

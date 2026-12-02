@@ -44,12 +44,12 @@ async fn verified_usage_survives_error_status_and_late_settlement_without_faulti
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         if late {
             clock.set(UnixMillis(a.terminal_deadline_ms.0 + 1));
         }
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
         let state = snapshot(&service).await;
         assert_eq!(
             state
@@ -207,7 +207,7 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
         let id = accepted_id(
             crate::test_support::accept_grant(&work, &proposal.request(), &FRIEND.node_key()).await,
         );
-        within(async {
+        async {
             loop {
                 let state = world.snapshot().await;
                 if state
@@ -219,7 +219,7 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
         {
             let health = world.snapshot().await.resource_health(resource).unwrap();

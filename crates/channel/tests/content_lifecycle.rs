@@ -229,13 +229,12 @@ async fn pending_upload_fixture() -> (
 }
 
 async fn wait_for_pending_cleanup(node: &DiskStore) {
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while node.stats().unwrap().outstanding != 0 || node.stats().unwrap().used != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().objects, 0);
 }
 
@@ -292,11 +291,7 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
             connection.cancel();
         } else {
             assert!(
-                tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, upload.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_err(),
+                upload.next().await.unwrap().is_err(),
                 "{end} must end the input upload"
             );
         }
@@ -789,13 +784,12 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
     );
     assert_eq!(service.content_upload_count().await.unwrap(), 1);
     connection.cancel();
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let work = work_id(fixture::ready().channel(), &fixture::authorization());
     let _input = service
         .begin_run(work, &service.readiness().await.unwrap())

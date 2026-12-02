@@ -244,15 +244,15 @@ async fn cancelling_a_content_monitor_releases_its_queued_authority_writer() {
     drop(ended);
     drop(held);
     assert_eq!(
-        common::within(futures::future::poll_fn(|cx| {
+        futures::future::poll_fn(|cx| {
             carrier.poll_write(cx, &mut |_| std::task::Poll::Ready(Ok(1)))
-        }))
+        })
         .await
         .unwrap(),
         1
     );
     f.revoke().await;
-    common::within(scope.ended()).await;
+    scope.ended().await;
     assert!(
         futures::future::poll_fn(|cx| {
             carrier.poll_write(cx, &mut |_| std::task::Poll::Ready(Ok(1)))
@@ -379,13 +379,13 @@ async fn blocked_rpc_carrier_stops_on_revocation_or_expiry_without_another_write
                 })
                 .await
         });
-        common::within(gate.blocked.notified()).await;
+        gate.blocked.notified().await;
         if expire {
             f.clock.set(UnixMillis(1050));
         } else {
             f.revoke().await;
         }
-        assert!(common::within(request).await.unwrap().is_err());
+        assert!(request.await.unwrap().is_err());
         assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
         serving.abort();
     }
@@ -452,15 +452,15 @@ async fn idle_work_upload_ends_on_its_proposal_cancellation_or_deadline() {
         })
         .await
         .unwrap();
-        assert!(!common::within(call.next()).await.unwrap().unwrap().complete);
+        assert!(!call.next().await.unwrap().unwrap().complete);
         if expire {
             f.clock.set(authorization.acceptance_deadline_ms);
         } else {
             cancellation.cancel();
         }
-        assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
+        assert!(!matches!(call.next().await, Some(Ok(_))));
         assert!(call.finish().is_err());
-        common::within(serving).await.unwrap();
+        serving.await.unwrap();
         store.end_work(&local).await.unwrap();
     }
 }
@@ -503,9 +503,9 @@ async fn idle_watch_ends_on_revocation_without_a_pin_event() {
         .unwrap();
     assert!(futures::poll!(call.next()).is_pending());
     f.revoke().await;
-    assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
+    assert!(!matches!(call.next().await, Some(Ok(_))));
     assert!(call.finish().is_err());
-    common::within(serving).await.unwrap();
+    serving.await.unwrap();
 }
 
 #[derive(Clone, Default)]
@@ -631,7 +631,7 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
             )
             .await
     });
-    common::within(gate.blocked.notified()).await;
+    gate.blocked.notified().await;
     let node = f.service.node();
     let revision = {
         let (store, _) = node.lock().await.unwrap();
@@ -643,12 +643,12 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
             .revision()
     };
     // This must complete while the network is blocked: staging holds no writer.
-    common::within(node.revoke_credential(&f.admin, GrantId([0; 16]), f.secret.id(), revision))
+    node.revoke_credential(&f.admin, GrantId([0; 16]), f.secret.id(), revision)
         .await
         .unwrap();
     gate.open.store(true, Ordering::SeqCst);
     gate.ready.wake();
-    assert!(common::within(task).await.unwrap().is_err());
+    assert!(task.await.unwrap().is_err());
     assert!(
         store
             .stat(&Scope::Owner, &at("acquired"))
@@ -719,7 +719,7 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
         accepted.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    common::within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     f.clock
         .set(UnixMillis(authorization.acceptance_deadline_ms.0 + 1));
     assert!(store.stat(&scope, &at("input")).await.unwrap().is_some());
@@ -732,7 +732,7 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
         input_bytes
     );
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     assert!(store.stat(&scope, &at("input")).await.is_err());
     store.end_work(&local).await.unwrap();
 }
