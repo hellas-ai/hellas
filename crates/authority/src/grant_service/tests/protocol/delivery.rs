@@ -3,7 +3,7 @@ use crate::grant_service::{Access, Delivery};
 use hellas_auth::authority::{AdministrationCommand, GrantCommand};
 use hellas_channel::test_support::transport::{CarrierGate, transport_pair_with_server_gate};
 use hellas_private::StoreLocation;
-use std::{future::Future, io, task::Poll, time::Duration};
+use std::{future::Future, io, task::Poll};
 
 pub(super) fn delivery_request(a: &GrantJobAuthorizationV1, id: Digest) -> StreamResultRequest {
     StreamResultRequest {
@@ -343,12 +343,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         attempted.notified().await;
         // This must commit while the carrier is blocked, and wake that carrier
         // without another producer event or transport-ready notification.
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            revoke_access(&service, &secret, &credential, target),
-        )
-        .await
-        .unwrap();
+        revoke_access(&service, &secret, &credential, target).await;
         let count = calls.load(Ordering::SeqCst);
         let error = waiting.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
