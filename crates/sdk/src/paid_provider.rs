@@ -20,6 +20,7 @@ use hellas_channel::work::{
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
 use hellas_channel::work_open::{SetupAdvance, SetupDriveError, SetupProgress, SetupQuery};
+use hellas_channel::work_store::setup::SetupEnd;
 use hellas_channel::work_store::{ChannelStore, SetupStore, discover_setups};
 use hellas_kernel::{NetworkId, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::call::{WithTrailer, with_trailer as wt};
@@ -829,6 +830,7 @@ enum Driven {
 /// Live acceptance and recovery use the same journaled running marker.
 struct DrivenChannel {
     service: WorkService,
+    mounted: bool,
     descriptor: Option<WorkChannelDescriptor>,
     driver: Option<AcceptedWorkDriver>,
     /// The operator, or a disabled paid policy, asked this provider to close.
@@ -1113,6 +1115,40 @@ impl SetupClock {
         }
     }
 
+    async fn retire_if_ended(
+        &mut self,
+        work_mount: &MountedWork,
+        setup_mount: &MountedSetup,
+        registry: &OfferRegistry,
+    ) {
+        if let Driven::Channel(channel) = &self.driven
+            && let Ok(Some(id)) = channel
+                .service
+                .with_state(|state| state.is_settled().then(|| state.channel().id()))
+                .await
+        {
+            if channel.mounted {
+                work_mount
+                    .mounted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+            }
+            if let Err(error) = channel.service.close().await {
+                warn!(%error, "settled channel could not be closed");
+            }
+            self.driven = Driven::Done;
+        }
+        if matches!(self.driven, Driven::Done) {
+            registry.lock().await.remove(&self.setup_id);
+            if let Some(peer) = self.route_peer
+                && let Err(error) = setup_mount.clear(peer, self.setup_id).await
+            {
+                warn!(%error, "ended setup could not be unmounted");
+            }
+        }
+    }
+
     /// Transfers the mounted store returned by setup, preserving its exclusive lock.
     async fn take_mount(
         &mut self,
@@ -1141,20 +1177,28 @@ impl SetupClock {
         );
         let service = WorkService::close_only(CloseEndpoint::new(store, signer.clone())?);
         service.require_observer().await?;
+        let mounted = match self.route_peer {
+            Some(peer) => match mount.mount(peer, &service).await {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(setup, %error, "driving channel without its peer route");
+                    false
+                }
+            },
+            None => false,
+        };
         self.driven = Driven::Channel(Box::new(DrivenChannel {
-            service: service.clone(),
+            service,
+            mounted,
             descriptor,
             driver: mount.driver.clone(),
             close_requested: false,
         }));
-        if let Some(peer) = self.route_peer
-            && let Err(error) = mount.mount(peer, &service).await
-        {
-            warn!(setup, %error, "driving channel without its peer route");
-        }
         Ok(())
     }
 }
+
+type OfferRegistry = Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>;
 
 /// The clock, over every paid-work journal this node owns.
 pub struct WorkRunner {
@@ -1168,7 +1212,7 @@ pub struct WorkRunner {
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
-    registry: BTreeMap<SetupId, SetupService>,
+    registry: OfferRegistry,
     clocks: Vec<SetupClock>,
     signer: Secp256k1Signer,
     work_mount: MountedWork,
@@ -1240,7 +1284,7 @@ impl WorkRunner {
             .into_iter()
             .filter(|s| s.side == hellas_kernel::Side::B)
         {
-            let store = SetupStore::open(
+            let mut store = SetupStore::open(
                 &config.journal_root(),
                 config.network(),
                 setup.setup_id,
@@ -1248,7 +1292,14 @@ impl WorkRunner {
                 &Secp256k1Verifier::new(),
             )
             .await?;
-            let recovered = match (
+            if matches!(
+                store.state().end(),
+                Some(SetupEnd::Aborted(_) | SetupEnd::Faulted(_))
+            ) {
+                store.close().await;
+                continue;
+            }
+            let mut recovered = match (
                 store.state().origin(),
                 store.state().close_descriptor(),
                 &setup_mount.2,
@@ -1264,10 +1315,17 @@ impl WorkRunner {
                 .map(|store| (store, origin)),
                 _ => None,
             };
+            if let Some((channel, _)) = &mut recovered {
+                unmatched.remove(&ChannelStore::journal_key(channel.state().channel()));
+                if channel.state().is_settled() {
+                    channel.close().await?;
+                    store.close().await;
+                    continue;
+                }
+            }
             let (mut clock, service, policy) = Self::adopt_setup(&config, store, &setup_mount)?;
             registry.insert(setup.setup_id, service);
             if let Some((store, origin)) = recovered {
-                unmatched.remove(&ChannelStore::journal_key(store.state().channel()));
                 clock
                     .take_mount(store, &config.settlement_key, &policy, &work_mount, origin)
                     .await?;
@@ -1297,7 +1355,7 @@ impl WorkRunner {
             config,
             sender,
             adopt,
-            registry,
+            registry: Arc::new(tokio::sync::Mutex::new(registry)),
         })
     }
 
@@ -1360,8 +1418,6 @@ impl WorkRunner {
         while let Ok(clock) = self.adopt.try_recv() {
             self.clocks.push(clock);
         }
-        self.clocks
-            .retain(|clock| !matches!(clock.driven, Driven::Done));
         let mut asked = Vec::new();
         for (index, clock) in self.clocks.iter().enumerate() {
             if let Some(question) = clock.asked().await {
@@ -1407,6 +1463,7 @@ impl WorkRunner {
             let work_mount = &self.work_mount;
             let setup_mount = &self.setup_mount;
             let validators = self.validators.as_ref();
+            let registry = &self.registry;
             scheduled.push(async move {
                 let mut snapshot = snapshot.into_inner();
                 if snapshot.edge().is_none()
@@ -1457,6 +1514,7 @@ impl WorkRunner {
                     .tick(&question, &snapshot, &sink, signer, work_mount, setup_mount)
                     .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
                     .await;
+                clock.retire_if_ended(work_mount, setup_mount, registry).await;
                 work_mount.mounted_changed.send_modify(|_| {});
                 answered
             });
@@ -1465,6 +1523,8 @@ impl WorkRunner {
             .await
             .into_iter()
             .all(|ok| ok);
+        self.clocks
+            .retain(|clock| !matches!(clock.driven, Driven::Done));
         let advancing = tip.is_some_and(|(height, stamp)| self.health.record(height, stamp));
         complete && answered && advancing
     }
@@ -1644,7 +1704,7 @@ impl WorkRunner {
                 authority,
                 provider,
                 settings: current,
-                registry: Arc::new(tokio::sync::Mutex::new(self.registry.clone())),
+                registry: self.registry.clone(),
                 adopt: self.sender.clone(),
                 mount: MountedSetup(
                     self.setup_mount.0.clone(),
@@ -2122,6 +2182,7 @@ mod tests {
         };
         let channel = DrivenChannel {
             service,
+            mounted: false,
             descriptor: Some(fixture.descriptor.clone()),
             driver: Some(driver),
             close_requested: false,

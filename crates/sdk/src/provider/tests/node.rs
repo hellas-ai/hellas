@@ -3074,7 +3074,9 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
     write_setup_journal(dir.path()).await;
     write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
-    let mut runner = runner(dir.path(), provider_policy(), &mount).await;
+    let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
+    let setups = MountedSetup::with_content_store(content.clone());
+    let mut runner = discover_two_route_runner(dir.path(), &mount, &setups, &content).await;
     let service = mount
         .service(
             &vouched_context(default_route_peer()),
@@ -3121,6 +3123,24 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
         receipt,
         Some(hellas_channel::work_store::ReceiptSettlement::Unverifiable)
     );
+    assert_eq!(runner.journal_count(), 0);
+    assert!(
+        mount
+            .service(
+                &vouched_context(default_route_peer()),
+                descriptor().channel().id()
+            )
+            .unwrap()
+            .is_none()
+    );
+    let recovered = discover_two_route_runner(
+        dir.path(),
+        &MountedWork::default(),
+        &MountedSetup::with_content_store(content.clone()),
+        &content,
+    )
+    .await;
+    assert_eq!(recovered.journal_count(), 0);
     let reads = chain.snapshot_reads();
     assert!(runner.tick(&chain).await);
     assert_eq!(

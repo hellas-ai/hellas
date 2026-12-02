@@ -100,7 +100,7 @@ pub(super) struct OfferAllocator {
     pub authority: hellas_authority::node::NodeCoordinator,
     pub provider: hellas_rpc::ProviderEnrollmentBundle,
     pub settings: tokio::sync::watch::Receiver<WorkSettings>,
-    pub registry: Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>,
+    pub registry: OfferRegistry,
     pub adopt: tokio::sync::mpsc::Sender<SetupClock>,
     pub mount: MountedSetup,
 }
@@ -114,7 +114,7 @@ type OfferCall = (
 pub(super) struct AutomaticOffers {
     calls: tokio::sync::mpsc::Sender<OfferCall>,
     worker: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
-    registry: Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>,
+    registry: OfferRegistry,
 }
 
 impl std::fmt::Debug for AutomaticOffers {
@@ -313,9 +313,9 @@ impl OfferAllocator {
         )
         .map_err(|_| invalid())?;
 
-        // Serialize policy selection, reservation and adoption. A runner tick can
-        // advance a journal while this lock prevents a second allocation.
-        let mut registry = self.registry.lock().await;
+        // This worker alone allocates. The observer can retire entries while
+        // these reads are in flight.
+        let registry: Vec<_> = self.registry.lock().await.values().cloned().collect();
         let current = self.authority.paid_policy().await.map_err(unavailable)?;
         let Some(current) = current else {
             return refused(OfferRefusal::NoPolicy);
@@ -335,7 +335,8 @@ impl OfferAllocator {
             .ok_or_else(|| unavailable("no finalized state"))?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
-        for service in registry.values() {
+        let mut peer_has_unopened_offer = false;
+        for service in registry {
             let state = service.state().await.map_err(unavailable)?;
             let bundle = state
                 .bundle()
@@ -351,6 +352,10 @@ impl OfferAllocator {
             let live = offer_is_live(&state, &snapshot)?;
             if live {
                 open += 1;
+                let (owner_peer, offer) = state
+                    .offer()
+                    .ok_or_else(|| unavailable("missing retained offer"))?;
+                peer_has_unopened_offer |= *owner_peer == peer && snapshot.edge().is_none();
                 let payer = bundle.parties().get(Side::A);
                 if payer.owner().to_bytes() == principal || payer.signer().to_bytes() == key {
                     if payer.owner().to_bytes() != principal || payer.signer().to_bytes() != key {
@@ -360,9 +365,6 @@ impl OfferAllocator {
                     if !current.enabled && snapshot.edge().is_none() {
                         return refused(OfferRefusal::NoPolicy);
                     }
-                    let (_, offer) = state
-                        .offer()
-                        .ok_or_else(|| unavailable("missing retained offer"))?;
                     if request.quoted_terms.is_empty() {
                         return quote(
                             &offer.offer().policy,
@@ -396,7 +398,9 @@ impl OfferAllocator {
         } else {
             Some(ChannelTerms::decode_exact(&request.quoted_terms).map_err(|_| invalid())?)
         };
-        if open >= current.policy.offers.max_open_offers {
+        // A vouched peer holds at most one unopened offer, so one peer cannot
+        // take every open offer slot and the coins reserved behind them.
+        if peer_has_unopened_offer || open >= current.policy.offers.max_open_offers {
             return refused(OfferRefusal::OfferLimit);
         }
         let now = BlockHeight::new(tip.height);
@@ -620,7 +624,10 @@ impl OfferAllocator {
         .map_err(unavailable)?;
         let (clock, service, _) =
             WorkRunner::adopt_setup(&self.config, store, mount).map_err(unavailable)?;
-        registry.insert(provisioned.setup_id, service);
+        self.registry
+            .lock()
+            .await
+            .insert(provisioned.setup_id, service);
         adoption.send(clock);
         if self.adopt.is_closed() {
             return Err(unavailable("paid observer stopped"));
