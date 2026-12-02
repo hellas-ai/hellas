@@ -591,15 +591,19 @@ impl PaidWorkSession {
                 return Err(PaidClientError::NoRetainedChannel);
             }
             None => {
-                // A quote of a retained setup funds nothing; once that
-                // channel is gone, new funding needs a quote of its own.
-                let quote = match intent
-                    .quote
-                    .take()
-                    .filter(|quote| quote.retained_setup().is_none())
-                {
+                // Funding is decided at this tip. A quote the caller kept
+                // is used only if it can still fund a channel here; one of
+                // a setup that has since ended, or one past its horizon,
+                // gives way to a fresh quote.
+                let tip = crate::client_chain::certified_tip(&remote)
+                    .await
+                    .ok_or(PaidClientError::MissingState("certified funding height"))?;
+                let fundable = |quote: PaidQuote| {
+                    quote.fundable_at(&args, &settlement_key, owner.principal(), &tip)
+                };
+                let quote = match intent.quote.take().and_then(|quote| fundable(quote).ok()) {
                     Some(quote) => quote,
-                    None => {
+                    None => fundable(
                         within(
                             connection_timeout,
                             "paid provider connection",
@@ -610,14 +614,14 @@ impl PaidWorkSession {
                                 owner.principal(),
                             ),
                         )
-                        .await?
-                    }
+                        .await?,
+                    )?,
                 };
                 if let Some(job) = intent.job.as_deref() {
-                    job.check_policy(&quote.policy)?;
+                    job.check_policy(&quote.quote.policy)?;
                 }
                 if let Some(observe) = &funding.on_quote {
-                    observe(&quote);
+                    observe(&quote.quote);
                 }
                 let signed = offer::fund_offer(
                     &args,

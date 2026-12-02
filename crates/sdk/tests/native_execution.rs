@@ -1912,16 +1912,45 @@ async fn paid_finish(case: PaidScenario) {
     assert_eq!(earnings.len(), 2);
     assert!(earnings.contains(&principal[0]));
     eprintln!("H4 settlement complete; opening second channel");
+    // Neither kept quote can fund now: the retained one names the channel
+    // just settled, and no job fits before the first quote's horizon. A
+    // session opened with either asks for a fresh quote instead, which a
+    // zero funding limit refuses and the real limits fund.
+    let refused = hellas_sdk::execution::open_paid_session(
+        capped(&options, 0),
+        endpoint.clone(),
+        client_settlement(),
+        owner.clone(),
+        SessionFundingOptions::default(),
+        hellas_sdk::execution::PaidOpen::Job(&job, Some(&retained_quote)),
+        None,
+    )
+    .await
+    .err()
+    .expect("the fresh quote exceeds a zero funding limit");
+    assert!(
+        matches!(
+            refused,
+            hellas_sdk::execution::ExecutionError::Paid(
+                hellas_sdk::paid_client::PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )
+            )
+        ),
+        "{refused}"
+    );
+    devnet.seal_through(quote.terms.horizon.get()).await;
     let mut second = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
-        PaidWorkSession::open(
+        hellas_sdk::execution::open_paid_session(
             options.clone(),
             endpoint.clone(),
             client_settlement(),
             owner.clone(),
-            SessionOpenMode::Any,
             SessionFundingOptions::default(),
+            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
+            None,
         ),
     )
     .await

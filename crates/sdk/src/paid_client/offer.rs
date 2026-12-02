@@ -36,6 +36,66 @@ impl PaidQuote {
             QuoteFunding::New(_) => None,
         }
     }
+
+    /// This quote, once every check funding makes at `tip` passes. A quote
+    /// of a retained setup funds nothing, and one whose terms no longer fit
+    /// a job before their horizon is refused, so its holder asks again.
+    pub(super) fn fundable_at(
+        self,
+        args: &PaidWorkOptions,
+        signer: &Secp256k1Signer,
+        owner: hellas_auth::authority::PrincipalId,
+        tip: &crate::client_chain::CertifiedTip,
+    ) -> Result<FundableQuote> {
+        let QuoteFunding::New(delegation) = self.funding else {
+            return Err(PaidClientError::InputMismatch("quote of a retained setup"));
+        };
+        check_offer(args, &self.policy, &self.terms)?;
+        let height = hellas_kernel::BlockHeight::new(tip.height);
+        self.terms
+            .validate(height)
+            .map_err(|_| PaidClientError::InputMismatch("quote expired before funding"))?;
+        let client = self.terms.parties.get(Side::A);
+        if client.owner().as_bytes() != owner.as_bytes() || client.signer() != signer.party_key() {
+            return Err(PaidClientError::InputMismatch("quote client party"));
+        }
+        if self
+            .terms
+            .funding_value(
+                Side::A,
+                height,
+                self.input_count,
+                hellas_chain::domain::KERNEL_FEES,
+            )
+            .ok()
+            != Some(self.funding_value)
+        {
+            return Err(PaidClientError::InputMismatch(
+                "funding value changed since quote",
+            ));
+        }
+        accept(
+            args,
+            &self.policy,
+            &self.terms,
+            height,
+            tip.rate.as_ref(),
+            self.funding_value,
+        )?;
+        if client.payout_delegation() != expected_delegation(self.funding_value, delegation) {
+            return Err(PaidClientError::InputMismatch("quote delegation"));
+        }
+        Ok(FundableQuote {
+            quote: self,
+            delegation,
+        })
+    }
+}
+
+/// A quote that funds a new channel at the certified tip it was checked at.
+pub(super) struct FundableQuote {
+    pub(super) quote: PaidQuote,
+    delegation: hellas_kernel::CoinDelegation,
 }
 
 struct OfferConnection {
@@ -394,55 +454,9 @@ pub(super) async fn fund_offer(
     signer: &Secp256k1Signer,
     owner: &crate::client_owner::ClientOwner,
     chain: &RemoteLightClient,
-    quote: PaidQuote,
+    FundableQuote { quote, delegation }: FundableQuote,
     controls: crate::client_owner::FundingControls<'_>,
 ) -> Result<SignedPaidOffer> {
-    let QuoteFunding::New(delegation) = quote.funding else {
-        return Err(PaidClientError::InputMismatch("quote of a retained setup"));
-    };
-    check_offer(args, &quote.policy, &quote.terms)?;
-    let tip = crate::client_chain::certified_tip(chain)
-        .await
-        .ok_or(PaidClientError::MissingState("certified funding height"))?;
-    let height = hellas_kernel::BlockHeight::new(tip.height);
-    quote
-        .terms
-        .validate(height)
-        .map_err(|_| PaidClientError::InputMismatch("quote expired before funding"))?;
-    let client = quote.terms.parties.get(Side::A);
-    if client.owner().as_bytes() != owner.principal().as_bytes()
-        || client.signer() != signer.party_key()
-    {
-        return Err(PaidClientError::InputMismatch("quote client party"));
-    }
-    if quote
-        .terms
-        .funding_value(
-            Side::A,
-            height,
-            quote.input_count,
-            hellas_chain::domain::KERNEL_FEES,
-        )
-        .ok()
-        != Some(quote.funding_value)
-    {
-        return Err(PaidClientError::InputMismatch(
-            "funding value changed since quote",
-        ));
-    }
-    accept(
-        args,
-        &quote.policy,
-        &quote.terms,
-        height,
-        tip.rate.as_ref(),
-        quote.funding_value,
-    )?;
-    if quote.terms.parties.get(Side::A).payout_delegation()
-        != expected_delegation(quote.funding_value, delegation)
-    {
-        return Err(PaidClientError::InputMismatch("quote delegation"));
-    }
     let principal = owner.principal();
     let funding = owner
         .fund_scoped(

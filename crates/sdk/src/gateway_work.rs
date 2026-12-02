@@ -467,7 +467,8 @@ pub enum BackendState {
 pub struct PaidBackend {
     /// Absent until quoted; saved jobs already carry their policy.
     pub(crate) policy: Option<InvocationPolicy>,
-    quote: Arc<tokio::sync::OnceCell<crate::paid_client::PaidQuote>>,
+    /// The last quote, replaced by each quote a session open funds under.
+    quote: Arc<std::sync::Mutex<Option<crate::paid_client::PaidQuote>>>,
     pub options: crate::paid_client::PaidWorkOptions,
     pub endpoint: iroh::Endpoint,
     pub settlement_key: hellas_kernel::Secp256k1Signer,
@@ -478,17 +479,23 @@ pub struct PaidBackend {
 impl PaidBackend {
     async fn quote(
         &self,
-    ) -> Result<&crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
-        self.quote
-            .get_or_try_init(|| {
-                crate::paid_client::request_paid_quote(
-                    &self.options,
-                    &self.endpoint,
-                    &self.settlement_key,
-                    self.owner.principal(),
-                )
-            })
-            .await
+    ) -> Result<crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
+        if let Some(quote) = self.cached_quote() {
+            return Ok(quote);
+        }
+        let quote = crate::paid_client::request_paid_quote(
+            &self.options,
+            &self.endpoint,
+            &self.settlement_key,
+            self.owner.principal(),
+        )
+        .await?;
+        *self.quote.lock().unwrap() = Some(quote.clone());
+        Ok(quote)
+    }
+
+    fn cached_quote(&self) -> Option<crate::paid_client::PaidQuote> {
+        self.quote.lock().unwrap().clone()
     }
 
     async fn terms(&self) -> Result<(InvocationPolicy, u64), crate::paid_client::PaidClientError> {
@@ -639,7 +646,7 @@ impl Backend {
         let BackendState::Paid(paid) = &mut self.state else {
             return Ok(None);
         };
-        let quote = paid.quote().await?.clone();
+        let quote = paid.quote().await?;
         paid.options.expected_price = quote.policy.fixed_price;
         paid.policy = Some(quote.policy.invocation_policy.clone());
         Ok(Some(quote))
@@ -1196,13 +1203,20 @@ impl Backend {
                     let job = Job::from_input(price, input)?;
                     let mut options = options.clone();
                     options.expected_price = price;
+                    let cached = target.cached_quote();
+                    let replace = target.quote.clone();
                     let mut session = open_paid_session(
                         options,
                         endpoint.clone(),
                         settlement_key.clone(),
                         owner.clone(),
-                        Default::default(),
-                        PaidOpen::Job(&job, target.quote.get()),
+                        crate::paid_client::SessionFundingOptions {
+                            approval: None,
+                            on_quote: Some(Arc::new(move |quote| {
+                                *replace.lock().unwrap() = Some(quote.clone());
+                            })),
+                        },
+                        PaidOpen::Job(&job, cached.as_ref()),
                         None,
                     )
                     .await?;
