@@ -439,7 +439,8 @@ fn repair(https: &HttpsResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
 pub struct Backend {
     id: String,
     instance: u64,
-    jobs: Arc<hellas_gateway::jobs::Jobs>,
+    /// The job table of the gateway that prepared this backend.
+    jobs: Option<Arc<hellas_gateway::jobs::Jobs>>,
     evaluator: Option<String>,
     slots: Arc<Semaphore>,
     capacity: usize,
@@ -557,7 +558,7 @@ impl Backend {
         Self {
             id: String::new(),
             instance: 0,
-            jobs: Default::default(),
+            jobs: None,
             evaluator: None,
             slots: Arc::new(Semaphore::new(1)),
             capacity: 1,
@@ -852,11 +853,12 @@ impl ExecutorGateway {
     pub fn new(
         backends: std::collections::BTreeMap<String, BackendEntry>,
         signer: Arc<hellas_auth::ProducerSigningKey>,
+        context: commonware_runtime::tokio::Context,
     ) -> Arc<Self> {
         Self::prepare(
             backends,
             signer,
-            Arc::new(hellas_gateway::jobs::Jobs::default()),
+            Arc::new(hellas_gateway::jobs::Jobs::new(Default::default(), context)),
             None,
             &Default::default(),
         )
@@ -897,7 +899,7 @@ impl ExecutorGateway {
                 .iter()
                 .find(|info| info.id == id)
                 .map_or_else(rand::random, |info| info.instance);
-            backend.jobs = jobs.clone();
+            backend.jobs = Some(jobs.clone());
             backend.evaluator = entry.evaluator;
             backend.capacity = entry.max_in_flight.get();
             backend.slots = match previous
@@ -1058,7 +1060,11 @@ impl Backend {
     }
 
     fn health(&self, error: Option<String>) {
-        self.jobs.change(|| {
+        let jobs = self
+            .jobs
+            .as_ref()
+            .expect("a backend reports health only after its gateway prepared it");
+        jobs.change(|| {
             let down = error.is_some();
             let mut stored = self.error.lock().unwrap();
             if *stored == error {
@@ -1775,6 +1781,7 @@ mod output_tests {
         let gateway = ExecutorGateway::new(
             [("local".into(), entry())].into(),
             Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         let first = gateway.backends["local"]
             .slots
@@ -1806,7 +1813,7 @@ mod output_tests {
 
     #[tokio::test]
     async fn close_failure_preserves_a_delivered_result_and_finishes_the_job() {
-        let jobs = Arc::new(hellas_gateway::jobs::Jobs::default());
+        let jobs = crate::test_support::jobs();
         let job = crate::test_support::request_job(&jobs);
         job.accepted();
         let (_, mut events) = jobs.watch(|_| ());
@@ -1833,6 +1840,7 @@ mod output_tests {
             )]
             .into(),
             Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         let backend = gateway.backend("paid").unwrap();
         let first = backend.slots.clone().acquire_owned().await.unwrap();

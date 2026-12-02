@@ -48,6 +48,7 @@ async fn handle(
     };
     let request = image_request(&request);
     let (width, height) = (request.width, request.height);
+    let jobs = selected.job.jobs();
     pipeline::buffered(
         &state.work,
         selected,
@@ -57,7 +58,10 @@ async fn handle(
                 return Err(pipeline::invalid_output("unexpected model response"));
             };
             let png = image.png(width, height).map_err(pipeline::invalid_output)?;
-            Ok(Reply::Json(images::render(&png, crate::now_unix() as u64)))
+            Ok(Reply::Json(images::render(
+                &png,
+                crate::unix_seconds(jobs.now()),
+            )))
         },
     )
     .await

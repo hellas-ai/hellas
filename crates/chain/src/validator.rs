@@ -1280,7 +1280,7 @@ fn run(
             crate::ConsensusVerifier::new(&consensus_info, genesis_digest)
                 .expect("provisioned consensus identity"),
         ));
-        let light_client_rpc_state = LightClientRpcState::default();
+        let light_client_rpc_state = LightClientRpcState::new(context.child("light_client"));
         let light_client_server_handle = if let Some(addr) = validator_config.light_client_bind {
             Some(
                 spawn_light_client_server(

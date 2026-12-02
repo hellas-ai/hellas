@@ -103,7 +103,7 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
                 zdr: true,
             },
             paid.clone(),
-            Arc::new(crate::jobs::Jobs::default()),
+            crate::test_support::jobs(),
             config,
         )
         .await
@@ -352,7 +352,7 @@ async fn proxy(paid: Arc<Proxied>) -> (crate::test_support::server::Server, temp
             zdr: false,
         },
         paid,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         config,
     )
     .await
@@ -382,7 +382,7 @@ async fn configured_models_passthrough_takes_precedence_over_authenticated_disco
                 body: (method != "HEAD").then_some("provider models"),
                 transcript: vec![],
             }),
-            Arc::new(crate::jobs::Jobs::default()),
+            crate::test_support::jobs(),
             vec![route],
         )
         .await
@@ -578,7 +578,7 @@ async fn signed_single_route_registers_response_for_followup() {
     let app = crate::router::router(
         config,
         work.clone(),
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -616,7 +616,7 @@ async fn duplicate_session_header_never_discards_an_unknown_continuation() {
     let app = crate::router::router(
         config,
         work.clone(),
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -690,7 +690,7 @@ async fn named_http_transcription_routes_by_multipart_model() {
     let app = crate::router::router(
         vec![http(crate::audio::PATH, Some(vec!["hosted".into()]))],
         work.clone(),
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -832,7 +832,7 @@ async fn failover_uses_each_backends_own_destination_without_caller_credentials(
         let app = crate::router::router(
             vec![route.clone()],
             work.clone(),
-            Arc::new(crate::jobs::Jobs::default()),
+            crate::test_support::jobs(),
             Default::default(),
         )
         .await

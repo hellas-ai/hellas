@@ -169,7 +169,7 @@ async fn paid_concurrency(cancel: bool) {
         )
         .unwrap();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
-        let jobs = Arc::new(hellas_gateway::jobs::Jobs::default());
+        let jobs = crate::test_support::jobs();
         let mut request_jobs = Vec::new();
         let mut tasks = Vec::new();
         let mut streams = Vec::new();
@@ -417,6 +417,7 @@ async fn retire_closed_paid_channel() {
         )]
         .into(),
         Arc::new(ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+        hellas_channel::test_support::context(),
     );
     // Close the idle retained channel through its real journal and endpoint.
     cached

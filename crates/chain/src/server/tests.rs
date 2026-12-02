@@ -190,7 +190,7 @@ async fn kernel_submit_boundary_accepts_only_exact_bounded_canonical_bytes() {
     let client = MempoolClient::default();
     let mempool = client.mempool.clone();
     let (activity_tx, _activity_rx) = broadcast::channel(1);
-    let rpc = LightClientRpc::new(client, activity_tx);
+    let rpc = LightClientRpc::new(client, activity_tx, hellas_channel::test_support::context());
     let tx = valid_open_tx().expect("valid kernel open fixture");
     let mut canonical = vec![0; KernelTx::MAX_ENCODED_SIZE];
     let encoded_len = tx.write_to(&mut canonical);
@@ -254,7 +254,7 @@ async fn round2_full_is_observable() {
     );
 
     let (activity_tx, _activity_rx) = broadcast::channel(1);
-    let rpc = LightClientRpc::new(client, activity_tx);
+    let rpc = LightClientRpc::new(client, activity_tx, hellas_channel::test_support::context());
     let fixture = kernel_fixture_at(10, 400, 7, 8).expect("overflow fixture");
     let mut canonical = vec![0; KernelTx::MAX_ENCODED_SIZE];
     let encoded_len = fixture.open.write_to(&mut canonical);
@@ -269,7 +269,7 @@ async fn round2_full_is_observable() {
 
 #[tokio::test]
 async fn bound_and_relay_transports_answer_from_one_node_state() {
-    let state = LightClientRpcState::default();
+    let state = LightClientRpcState::new(hellas_channel::test_support::context());
     let blocker = Arc::new(ResponseBlocker::default());
     let client = MempoolClient {
         response_blocker: Some(blocker.clone()),
@@ -395,7 +395,7 @@ async fn response_attempts_share_verified_sources_and_reset_only_at_a_new_height
     *client.forced_submit_outcome.lock().unwrap() = Some(SubmitTxOutcome::ValidationRejected);
     let height = client.height.clone();
     let (activity, _) = broadcast::channel(1);
-    let rpc = LightClientRpc::new(client, activity);
+    let rpc = LightClientRpc::new(client, activity, hellas_channel::test_support::context());
     let other_connection = rpc.clone();
     let request = synthetic_response_request();
     let peer = |id: u16, authenticated: bool| {
@@ -506,7 +506,7 @@ async fn activity_stream_does_not_block_unary_requests() {
         listener,
         MempoolClient::default(),
         activity_tx,
-        LightClientRpcState::default(),
+        LightClientRpcState::new(hellas_channel::test_support::context()),
     );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
@@ -534,7 +534,7 @@ async fn a_call_after_the_server_idle_close_succeeds_on_a_fresh_connection() {
         listener,
         MempoolClient::default(),
         activity_tx,
-        LightClientRpcState::default(),
+        LightClientRpcState::new(hellas_channel::test_support::context()),
     );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
@@ -561,17 +561,16 @@ async fn a_call_after_the_server_idle_close_succeeds_on_a_fresh_connection() {
 
 #[test]
 fn activity_event_contains_validator_observation_timestamp() {
-    let before = unix_time_ms();
-    let event = activity_to_proto(ConsensusActivity::Nullify {
-        epoch: 1,
-        view: 2,
-        signer: 3,
-        signature: vec![4],
-    });
-    let after = unix_time_ms();
-
-    assert_eq!(event.relay_timestamps.len(), 1);
-    assert!((before..=after).contains(&event.relay_timestamps[0]));
+    let event = activity_to_proto(
+        ConsensusActivity::Nullify {
+            epoch: 1,
+            view: 2,
+            signer: 3,
+            signature: vec![4],
+        },
+        UnixMillis(1_700_000_000_000),
+    );
+    assert_eq!(event.relay_timestamps, [1_700_000_000_000]);
 }
 
 /// One submission to one validator is one `rpc_ms` sample.
@@ -597,7 +596,7 @@ async fn one_validator_submission_is_one_rpc_sample() {
         listener,
         MempoolClient::default(),
         activity_tx,
-        LightClientRpcState::default(),
+        LightClientRpcState::new(hellas_channel::test_support::context()),
     );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
@@ -646,7 +645,7 @@ async fn tcp_admission_caps_the_global_pool_before_upgrade() {
         listener,
         MempoolClient::default(),
         activity,
-        LightClientRpcState::default(),
+        LightClientRpcState::new(hellas_channel::test_support::context()),
         hellas_wire::admission::ConnectionSlots::new(3, 1, 1),
     ));
     // Loopback peers skip the per-source caps (1 here) but not the global pool.
@@ -676,7 +675,11 @@ async fn tcp_connections_without_a_websocket_upgrade_hit_the_handshake_deadline(
     let (activity, _) = broadcast::channel(1);
     let mut server = Box::pin(serve_connection(
         stream,
-        LightClientRpc::new(MempoolClient::default(), activity),
+        LightClientRpc::new(
+            MempoolClient::default(),
+            activity,
+            hellas_channel::test_support::context(),
+        ),
     ));
     // Arm the server's timer before advancing its clock; TCP setup is complete.
     let started = Instant::now();
@@ -702,7 +705,11 @@ async fn subscriptions_are_capped_without_starving_unary_requests() {
     let (activity, _) = broadcast::channel(16);
     let server = tokio::spawn(serve_light_client_transport(
         transport,
-        LightClientRpc::new(MempoolClient::default(), activity.clone()),
+        LightClientRpc::new(
+            MempoolClient::default(),
+            activity.clone(),
+            hellas_channel::test_support::context(),
+        ),
     ));
     let client = LightClientClientImpl::new(client);
     let mut held = Vec::new();
@@ -751,6 +758,7 @@ async fn unary_dispatches_are_bounded_per_connection() {
                 ..Default::default()
             },
             activity,
+            hellas_channel::test_support::context(),
         ),
     ));
     let client = Arc::new(LightClientClientImpl::new(client));
@@ -784,7 +792,11 @@ async fn idle_light_client_transports_are_reaped() {
     let (activity, _) = broadcast::channel(1);
     let server = tokio::spawn(serve_light_client_transport(
         transport,
-        LightClientRpc::new(MempoolClient::default(), activity),
+        LightClientRpc::new(
+            MempoolClient::default(),
+            activity,
+            hellas_channel::test_support::context(),
+        ),
     ));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(119)).await;
@@ -806,7 +818,11 @@ async fn cheap_light_client_requests_cannot_renew_the_connection_forever() {
     let (activity, _) = broadcast::channel(1);
     let server = tokio::spawn(serve_light_client_transport(
         transport,
-        LightClientRpc::new(MempoolClient::default(), activity),
+        LightClientRpc::new(
+            MempoolClient::default(),
+            activity,
+            hellas_channel::test_support::context(),
+        ),
     ));
     let client = LightClientClientImpl::new(client);
     let start = Instant::now();

@@ -47,7 +47,7 @@ async fn handle(
     super::dispatch::serve(
         OpenAiResponsesAdaptor,
         "OpenAI Responses",
-        super::dispatch::render_context("resp"),
+        super::dispatch::render_context("resp", selection.job.now()),
         FetchBackend { state, selection },
         body,
     )

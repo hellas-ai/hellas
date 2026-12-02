@@ -114,7 +114,7 @@ fn proof() -> OpenProof {
     )
 }
 fn current(f: &Fixture) {
-    f.clock.set(UnixMillis::now().unwrap_or_default());
+    f.clock.set(hellas_channel::test_support::now());
 }
 
 #[tokio::test]

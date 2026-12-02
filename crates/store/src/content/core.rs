@@ -1,11 +1,11 @@
 use super::{reservation::Reservation, *};
 use bytes::Bytes;
-use hellas_auth::authority::UnixMillis;
 use hellas_rpc::{ContentId, ContentRef};
 use hellas_xet::Chunk;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 #[derive(Clone)]
@@ -502,7 +502,7 @@ impl Stored {
 }
 fn live(pin: &PinValue) -> bool {
     pin.expires
-        .is_none_or(|expires| UnixMillis::now().is_ok_and(|now| now < expires))
+        .is_none_or(|expires| SystemTime::now() < SystemTime::from(expires))
 }
 fn readable(scope: &Scope, name: &PinName, pin: &PinValue) -> bool {
     if !live(pin) {

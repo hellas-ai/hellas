@@ -57,6 +57,7 @@ impl super::Backend {
     pub async fn open_fetch(
         &self,
         signer: Arc<hellas_auth::ProducerSigningKey>,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<Backend, Box<dyn std::error::Error + Send + Sync>> {
         let BackendKind::Fetch {
             service,
@@ -66,7 +67,7 @@ impl super::Backend {
         else {
             return Err("not a Fetch backend".into());
         };
-        let entry = upstream.entry()?;
+        let entry = upstream.entry(context)?;
         let policy = self.fetch_policy()?;
         let mut routes = FetchRouteRegistry::new();
         routes.register(FetchRoute::new(service, method), entry)?;
@@ -81,7 +82,10 @@ impl super::Backend {
 }
 
 impl Upstream {
-    fn entry(&self) -> Result<FetchRouteEntry, Box<dyn std::error::Error + Send + Sync>> {
+    fn entry(
+        &self,
+        context: commonware_runtime::tokio::Context,
+    ) -> Result<FetchRouteEntry, Box<dyn std::error::Error + Send + Sync>> {
         let capabilities = Default::default();
         Ok(match self {
             Self::Http {
@@ -116,6 +120,7 @@ impl Upstream {
                             allow_private_addresses: *allow_private_addresses,
                         },
                         credentials,
+                        context,
                     )?),
                     Arc::new(hellas_providers::HttpFetchAdaptorFactory::new()?),
                     capabilities,

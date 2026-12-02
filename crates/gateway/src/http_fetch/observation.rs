@@ -3,7 +3,7 @@ use hellas_authority::model::http_usage::Usage;
 use hellas_authority::model::http_usage::UsageDecoder;
 #[cfg(test)]
 use std::io::Write;
-use std::time::Instant;
+use std::{sync::Arc, time::SystemTime};
 
 #[derive(Clone)]
 pub(super) struct Metrics {
@@ -52,7 +52,9 @@ impl Metrics {
 
 pub(super) struct Observation {
     pub(super) span: tracing::Span,
-    started: Instant,
+    /// The gateway's job table, whose clock times this response.
+    jobs: Arc<crate::jobs::Jobs>,
+    started: SystemTime,
     complete: bool,
     status: u16,
     bytes: u64,
@@ -69,7 +71,7 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    pub(super) fn new(metrics: &Metrics, route: &str) -> Self {
+    pub(super) fn new(metrics: &Metrics, route: &str, jobs: Arc<crate::jobs::Jobs>) -> Self {
         #[cfg(not(feature = "otel"))]
         let _ = (metrics, route);
         Self {
@@ -87,7 +89,8 @@ impl Observation {
                 hellas.response.time_to_first_byte = tracing::field::Empty,
                 hellas.response.complete = tracing::field::Empty,
                 error.type = tracing::field::Empty, otel.status_code = tracing::field::Empty),
-            started: Instant::now(),
+            started: jobs.now(),
+            jobs,
             complete: false,
             status: 0,
             bytes: 0,
@@ -135,7 +138,7 @@ impl Observation {
 
     pub(super) fn chunk(&mut self, bytes: &[u8]) {
         if self.first_byte.is_none() {
-            self.first_byte = Some(self.started.elapsed().as_secs_f64());
+            self.first_byte = Some(self.jobs.elapsed(self.started).as_secs_f64());
         }
         self.bytes += bytes.len() as u64;
         self.usage.push(bytes);
@@ -197,7 +200,7 @@ impl Drop for Observation {
             self.metrics.requests.add(1, &labels);
             self.metrics
                 .duration
-                .record(self.started.elapsed().as_secs_f64(), &labels);
+                .record(self.jobs.elapsed(self.started).as_secs_f64(), &labels);
             if let Some(ttfb) = self.first_byte {
                 self.metrics.first_byte.record(ttfb, &labels);
             }
@@ -231,7 +234,8 @@ mod tests {
     fn compressed_usage_survives_fragmentation_without_changing_wire_accounting() {
         let wire = gzip(b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":400,\"cache_read_input_tokens\":1244}}}\n\ndata: {\"usage\":{\"output_tokens\":99}}\n\n");
         for size in 1..=wire.len() {
-            let mut observed = Observation::new(&Metrics::new(), "/v1/messages");
+            let mut observed =
+                Observation::new(&Metrics::new(), "/v1/messages", crate::test_support::jobs());
             observed.content(Some("text/event-stream; charset=utf-8"), Some("gzip"));
             for chunk in wire.chunks(size) {
                 observed.chunk(chunk);
@@ -262,7 +266,11 @@ mod tests {
             (corrupt.as_slice(), "gzip"),
             (wire.as_slice(), "br"),
         ] {
-            let mut observed = Observation::new(&Metrics::new(), "/v1/responses");
+            let mut observed = Observation::new(
+                &Metrics::new(),
+                "/v1/responses",
+                crate::test_support::jobs(),
+            );
             observed.content(Some("application/json"), Some(encoding));
             observed.chunk(bytes);
             observed.complete();
@@ -276,7 +284,8 @@ mod tests {
     fn compressed_observation_stops_at_its_budget() {
         let data = b": ping\n\n".repeat(32 * 1024 * 1024 / 8 + 1);
         let wire = gzip(&data);
-        let mut observed = Observation::new(&Metrics::new(), "/v1/messages");
+        let mut observed =
+            Observation::new(&Metrics::new(), "/v1/messages", crate::test_support::jobs());
         observed.content(Some("text/event-stream"), Some("gzip"));
         observed.chunk(&wire);
         observed.complete();

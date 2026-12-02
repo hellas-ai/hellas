@@ -439,7 +439,7 @@ async fn issue_work_profile_at(
 ) -> PathBuf {
     use hellas_auth::authority as auth;
     let profile = hellas_sdk::node_control::profile::ClientProfile::load(administrator).unwrap();
-    let now = hellas_auth::authority::UnixMillis::now().unwrap_or_default();
+    let now = hellas_channel::test_support::now();
     let scope = auth::GrantSpec {
         authority: profile.authority,
         subject,

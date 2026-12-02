@@ -736,7 +736,7 @@ async fn test_router(
             max_tokens: 128,
         })],
         work,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -857,7 +857,7 @@ async fn undecodable_output_is_reported_as_unprocessable() {
             .find_map(|data| serde_json::from_str(data).ok())
             .unwrap()
     };
-    let context = || crate::dispatch::render_context("t");
+    let context = || crate::dispatch::render_context("t", std::time::SystemTime::UNIX_EPOCH);
     let messages = json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]});
     let responses = json!({"model":"m","input":"hi"});
     for stream in [false, true] {

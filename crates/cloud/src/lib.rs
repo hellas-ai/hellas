@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use hellas_providers::HttpSecretConfig;
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 pub mod runpod;
 
@@ -61,11 +62,12 @@ pub struct Machine {
     pub console_url: Option<String>,
 }
 
+/// Each call resolves the provider credential at `now`.
 #[async_trait]
 pub trait Provider: Send + Sync {
-    async fn create(&self, request: &CreateMachine) -> Result<Machine>;
-    async fn list(&self) -> Result<Vec<Machine>>;
-    async fn destroy(&self, id: &str) -> Result<()>;
+    async fn create(&self, request: &CreateMachine, now: SystemTime) -> Result<Machine>;
+    async fn list(&self, now: SystemTime) -> Result<Vec<Machine>>;
+    async fn destroy(&self, id: &str, now: SystemTime) -> Result<()>;
 }
 
 /// Provider selection and its implementation-specific settings.

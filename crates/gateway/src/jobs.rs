@@ -1,5 +1,6 @@
 //! Live requests, their reservations, cancellation and owned execution tasks.
 use crate::{WorkGatewayBusy, WorkShutdownError};
+use commonware_runtime::Clock as _;
 use hellas_channel::work::admission::Cancellation;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,6 +9,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 use tokio::sync::broadcast;
 mod limits;
@@ -88,6 +90,8 @@ impl From<WorkGatewayBusy> for Refusal {
 }
 
 pub struct Jobs {
+    /// The gateway's one clock: requests, routes and archives read time here.
+    context: Arc<commonware_runtime::tokio::Context>,
     limit: Arc<RequestLimit>,
     state: Mutex<Table>,
     draining: tokio::sync::Mutex<()>,
@@ -126,19 +130,24 @@ impl Table {
         });
     }
 }
-impl Default for Jobs {
-    fn default() -> Self {
-        Self::new(Arc::new(RequestLimit::default()))
-    }
-}
 impl Jobs {
-    pub fn new(limit: Arc<RequestLimit>) -> Self {
+    pub fn new(limit: Arc<RequestLimit>, context: commonware_runtime::tokio::Context) -> Self {
         Self {
+            context: Arc::new(context),
             limit,
             state: Mutex::default(),
             draining: Default::default(),
             events: broadcast::channel(1024).0,
         }
+    }
+
+    pub(crate) fn now(&self) -> SystemTime {
+        self.context.current()
+    }
+
+    /// A wall clock stepped backwards reads as no time at all.
+    pub(crate) fn elapsed(&self, started: SystemTime) -> Duration {
+        self.now().duration_since(started).unwrap_or_default()
     }
 
     /// Register work whose acceptance was recovered from a journal.
@@ -149,7 +158,7 @@ impl Jobs {
     }
 
     pub fn admit(self: &Arc<Self>, request: &Request) -> Result<Arc<Job>, Refusal> {
-        self.register(request, Some(self.limit.admit()?))
+        self.register(request, Some(self.limit.admit(self.now())?))
     }
 
     fn register(
@@ -196,7 +205,7 @@ impl Jobs {
             Ok(job)
         })();
         if let Some(reservation) = reservation {
-            reservation.finish(Outcome::Rejected);
+            reservation.finish(Outcome::Rejected, self.now());
         }
         admitted.map_err(Into::into)
     }
@@ -289,6 +298,13 @@ pub struct Job {
     reservation: Mutex<Option<limits::Hold>>,
 }
 impl Job {
+    pub(crate) fn now(&self) -> SystemTime {
+        self.jobs.now()
+    }
+    /// The job table, for readers of the gateway's time that outlive this job.
+    pub(crate) fn jobs(&self) -> Arc<Jobs> {
+        self.jobs.clone()
+    }
     pub fn proposal(&self) -> Arc<AtomicBool> {
         self.proposed.clone()
     }
@@ -386,7 +402,7 @@ impl Job {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(reservation) = reservation {
-            reservation.finish(outcome);
+            reservation.finish(outcome, self.now());
         }
     }
 }

@@ -130,7 +130,7 @@ async fn app(names: &[&str], work: Arc<Fake>) -> Router {
     crate::router::router(
         names.iter().map(|n| options(n)).collect(),
         work,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -196,10 +196,13 @@ async fn transcriptions_carry_provenance_through_archive_in_both_formats() {
     let base = app(&["tiny"], fake.clone()).await;
     let root = tempfile::tempdir().unwrap();
     for zdr in [false, true] {
-        let policy = crate::archive::Policy::new(crate::ArchiveOptions {
-            directory: root.path().join(if zdr { "zdr" } else { "retaining" }),
-            zdr,
-        });
+        let policy = crate::archive::Policy::new(
+            crate::ArchiveOptions {
+                directory: root.path().join(if zdr { "zdr" } else { "retaining" }),
+                zdr,
+            },
+            crate::test_support::jobs(),
+        );
         policy.prepare();
         let app = base.clone().layer(axum::middleware::from_fn_with_state(
             policy,
@@ -297,10 +300,13 @@ async fn shared_audio_path_uses_multipart_model_and_its_own_body_limit() {
     let base = app(&["tiny", "second"], fake.clone()).await;
     let root = tempfile::tempdir().unwrap();
     for zdr in [false, true] {
-        let policy = crate::archive::Policy::new(crate::ArchiveOptions {
-            directory: root.path().join(if zdr { "zdr" } else { "retaining" }),
-            zdr,
-        });
+        let policy = crate::archive::Policy::new(
+            crate::ArchiveOptions {
+                directory: root.path().join(if zdr { "zdr" } else { "retaining" }),
+                zdr,
+            },
+            crate::test_support::jobs(),
+        );
         policy.prepare();
         let app = base.clone().layer(axum::middleware::from_fn_with_state(
             policy,
@@ -384,7 +390,7 @@ async fn invalid_family_and_capacity_are_startup_errors() {
         crate::router::router(
             vec![route],
             Arc::new(Fake::default()),
-            Arc::new(crate::jobs::Jobs::default()),
+            crate::test_support::jobs(),
             Default::default()
         )
         .await
@@ -396,10 +402,13 @@ async fn zdr_accepts_large_valid_multipart_wav() {
     let fake = Arc::new(Fake::default());
     let base = app(&["tiny"], fake.clone()).await;
     let root = tempfile::tempdir().unwrap();
-    let policy = crate::archive::Policy::new(crate::ArchiveOptions {
-        directory: root.path().into(),
-        zdr: true,
-    });
+    let policy = crate::archive::Policy::new(
+        crate::ArchiveOptions {
+            directory: root.path().into(),
+            zdr: true,
+        },
+        crate::test_support::jobs(),
+    );
     policy.prepare();
     let app = base.layer(axum::middleware::from_fn_with_state(
         policy,

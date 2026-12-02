@@ -473,11 +473,18 @@ pub fn gateway(
         )]
         .into(),
         signer,
+        hellas_channel::test_support::context(),
     )
 }
 
+pub fn jobs() -> std::sync::Arc<hellas_gateway::jobs::Jobs> {
+    std::sync::Arc::new(hellas_gateway::jobs::Jobs::new(
+        Default::default(),
+        hellas_channel::test_support::context(),
+    ))
+}
 pub fn job() -> std::sync::Arc<hellas_gateway::jobs::Job> {
-    request_job(&std::sync::Arc::new(hellas_gateway::jobs::Jobs::default()))
+    request_job(&jobs())
 }
 pub fn request_job(
     jobs: &std::sync::Arc<hellas_gateway::jobs::Jobs>,

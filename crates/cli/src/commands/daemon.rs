@@ -1,5 +1,6 @@
 //! Both command forms translate into the SDK's single daemon document.
 use anyhow::{Context, Result, ensure};
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
@@ -646,7 +647,7 @@ async fn options(
     owner: Option<&hellas_kernel::SoftPasskey>,
     profile: &hellas_chain::genesis::ChainProfile,
     node: hellas_authority::node::NodeCoordinator,
-    endpoint: Option<iroh::Endpoint>,
+    context: commonware_runtime::tokio::Context,
 ) -> Result<hellas_sdk::daemon::Options> {
     let settlement = hellas_sdk::identity::settlement_signer(identity)?;
     let content = hellas_store::content::DiskStore::open(
@@ -672,8 +673,9 @@ async fn options(
             .cloned()
             .map(|owner| Arc::new(owner) as Arc<dyn Authenticator>),
         node,
+        context,
         content,
-        endpoint,
+        endpoint: None,
         remote_control: Default::default(),
     })
 }
@@ -684,6 +686,7 @@ pub async fn gateway(
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: Option<&hellas_kernel::SoftPasskey>,
     chain: &hellas_chain::genesis::ChainProfile,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let configured = match args.config {
@@ -732,9 +735,13 @@ pub async fn gateway(
         .tempdir_in(home)?;
     let ephemeral = hellas_kernel::SoftPasskey::from_secret_scalar(rand::random())
         .map_err(|_| anyhow::anyhow!("invalid ephemeral key"))?;
-    let (node, access) =
-        super::admin::gateway_authority(&home.child(temporary.path()), identity, &ephemeral)
-            .await?;
+    let (node, access) = super::admin::gateway_authority(
+        &home.child(temporary.path()),
+        identity,
+        &ephemeral,
+        runtime,
+    )
+    .await?;
     let options = options(
         home.clone(),
         home.child("content"),
@@ -742,7 +749,7 @@ pub async fn gateway(
         owner,
         chain,
         node.clone(),
-        None,
+        runtime.child("daemon"),
     )
     .await?;
     context.content = Some(options.content.clone());
@@ -804,6 +811,7 @@ pub async fn gateway(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     home: &StoreLocation,
     identity: &hellas_sdk::identity::LocalIdentity,
@@ -811,6 +819,7 @@ pub async fn serve(
     chain: &hellas_chain::genesis::ChainProfile,
     args: ServeArgs,
     content_dir: StoreLocation,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let ServeArgs {
@@ -839,20 +848,22 @@ pub async fn serve(
             identity,
             owner.context("--config requires --passkey")?,
             &ownership,
+            hellas_auth::authority::UnixMillis::from(runtime.current()),
         )
         .await?;
         let authorization = store.state().authority().root_grant();
         (None, store, Some((state, credential, authorization)))
     } else {
         let (endpoint, store) = tokio::select! {
-            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership) => result?,
+            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership, runtime) => result?,
             signal = &mut shutdown => return Ok(signal?),
         };
         (endpoint, store, None)
     };
+    let clock = runtime.child("authority");
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
+        Arc::new(move || hellas_auth::authority::UnixMillis::from(clock.current())),
     );
     let mut options = options(
         home.clone(),
@@ -861,9 +872,10 @@ pub async fn serve(
         owner,
         chain,
         node,
-        endpoint,
+        runtime.child("daemon"),
     )
     .await?;
+    options.endpoint = endpoint;
     options.remote_control = hellas_sdk::node_control::RemoteControlAdmission::credential_gated();
     run_daemon(
         options,

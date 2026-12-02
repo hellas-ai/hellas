@@ -308,7 +308,7 @@ async fn fixture_with_allocations(
             operations: operations.clone(),
         },
         activity,
-        crate::server::LightClientRpcState::default(),
+        crate::server::LightClientRpcState::new(hellas_channel::test_support::context()),
     );
     let remote = RemoteLightClient::connect(format!("ws://{address}"), proof_verifier.clone())
         .await

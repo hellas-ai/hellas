@@ -3,6 +3,8 @@
 use hellas_private::StoreLocation;
 
 use clap::{Parser, Subcommand};
+use commonware_runtime::{Clock as _, Runner as _, tokio::Context};
+use hellas_auth::authority::UnixMillis;
 use iroh::EndpointId;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -225,20 +227,14 @@ fn main() {
     }
 
     platform_hardening::install_fatal_panic_hook();
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("error: failed to start async runtime: {error}");
-            std::process::exit(1);
-        }
-    };
-    runtime.block_on(async_main());
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    commonware_runtime::tokio::Runner::new(
+        commonware_runtime::tokio::Config::new().with_worker_threads(workers),
+    )
+    .start(async_main);
 }
 
-async fn async_main() {
+async fn async_main(context: Context) {
     // Parse the CLI first so we can honour the global `--log-file`
     // flag in the subscriber setup. clap's parser is cheap; doing it
     // before tracing init means very early subscriber-internal failures
@@ -304,6 +300,7 @@ async fn async_main() {
         cli,
         home,
         selected_chain,
+        &context,
         #[cfg(feature = "otel")]
         metrics,
     )
@@ -320,6 +317,7 @@ async fn dispatch(
     cli: Cli,
     home: StoreLocation,
     selected_chain: hellas_chain::genesis::ChainProfile,
+    context: &Context,
     #[cfg(feature = "otel")] metrics: Option<(SocketAddr, metrics::MetricsBundle)>,
 ) -> anyhow::Result<()> {
     let content_dir = home.child("content");
@@ -354,7 +352,7 @@ async fn dispatch(
         }
         #[cfg(unix)]
         Commands::Machines(args) => {
-            return machines::run(args).await;
+            return machines::run(args, context.current()).await;
         }
         Commands::Program {
             model_id,
@@ -416,12 +414,17 @@ async fn dispatch(
             Ok(())
         }
         Commands::Share(args) => {
-            commands::admin::share(args, &local_identity, passkey, &home).await
+            let now = UnixMillis::from(context.current());
+            commands::admin::share(args, &local_identity, passkey, &home, now).await
         }
-        Commands::Admin(args) => commands::admin::run(args, &local_identity, passkey, &home).await,
+        Commands::Admin(args) => {
+            let now = UnixMillis::from(context.current());
+            commands::admin::run(args, &local_identity, passkey, &home, now).await
+        }
         Commands::Pair { invite, name } => {
             let passkey = passkey.expect("pairing acts for the principal");
-            commands::admin::pair(&invite, &name, &local_identity, passkey, &home).await
+            let now = UnixMillis::from(context.current());
+            commands::admin::pair(&invite, &name, &local_identity, passkey, &home, now).await
         }
         Commands::Store(args) => {
             commands::store::run(args, &home, Some(&local_identity), passkey).await
@@ -435,6 +438,7 @@ async fn dispatch(
                 &selected_chain,
                 args,
                 content_dir,
+                context,
                 #[cfg(feature = "otel")]
                 metrics,
             )
@@ -447,6 +451,7 @@ async fn dispatch(
                 &local_identity,
                 owner.as_ref(),
                 &selected_chain,
+                context,
                 #[cfg(feature = "otel")]
                 metrics,
             )

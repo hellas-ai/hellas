@@ -123,7 +123,7 @@ async fn discovery_lists_models_from_native_and_fetch_routes_once() {
             row(&["c"], Some("chat")),
         ],
         Fake::new(),
-        Default::default(),
+        crate::test_support::jobs(),
         Default::default(),
         &models,
     )
@@ -476,7 +476,8 @@ fn throttling_without_retry_after_does_not_invent_a_cooldown() {
 
 #[test]
 fn retry_after_uses_only_valid_upstream_durations_and_dates() {
-    assert_eq!(retry_delay(&HeaderMap::new()), None);
+    let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(retry_delay(&HeaderMap::new(), now), None);
     for (value, expected) in [
         ("invalid", None),
         ("-2", None),
@@ -485,11 +486,11 @@ fn retry_after_uses_only_valid_upstream_durations_and_dates() {
     ] {
         let headers =
             HeaderMap::from_iter([("retry-after".parse().unwrap(), value.parse().unwrap())]);
-        assert_eq!(retry_delay(&headers), expected);
+        assert_eq!(retry_delay(&headers, now), expected);
     }
-    let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(60));
+    let date = httpdate::fmt_http_date(now + Duration::from_secs(60));
     let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), date.parse().unwrap())]);
-    assert!((59..=60).contains(&retry_delay(&headers).unwrap().as_secs()));
+    assert_eq!(retry_delay(&headers, now), Some(Duration::from_secs(60)));
 }
 
 #[test]

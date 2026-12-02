@@ -105,8 +105,8 @@ where
         move |State(state): State<Arc<TextState>>,
               axum::Extension(selection): axum::Extension<crate::routing::Selection>,
               axum::Extension(body): axum::Extension<serde_json::Value>| async move {
+            let context = super::dispatch::render_context(id, selection.job.now());
             let backend = super::backend::GatewayBackend::new(state, selection);
-            let context = super::dispatch::render_context(id);
             super::dispatch::serve(adaptor, surface, context, backend, body).await
         },
     )

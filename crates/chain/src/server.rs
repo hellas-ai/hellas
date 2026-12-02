@@ -3,6 +3,7 @@ use crate::{
     ConsensusActivity, ConsensusInfo, FinalizedBlock, FinalizedBlockQuery, LatestBlock,
     LightClient as LightClientApi, MAX_CANONICAL_TRANSACTION_BYTES, ProposalInfo,
 };
+use commonware_runtime::Clock as _;
 use futures_util::StreamExt as _;
 use hellas_auth::authority::UnixMillis;
 use hellas_kernel::{Decode as _, Move as KernelMove, Tx as KernelTx};
@@ -63,16 +64,23 @@ pub struct LightClientRpcState {
     general_route: Arc<GeneralSubmitRoute>,
     general_sources: Arc<tokio::sync::Mutex<SubmissionSourceTable>>,
     response_sources: Arc<tokio::sync::Mutex<SubmissionSourceTable>>,
+    /// The node's runtime; activity and relay handshakes are stamped with its time.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
-impl Default for LightClientRpcState {
-    fn default() -> Self {
+impl LightClientRpcState {
+    pub fn new(context: commonware_runtime::tokio::Context) -> Self {
         Self {
             response_route: Arc::new(WorkResponseRoute::default()),
             general_route: Arc::new(GeneralSubmitRoute::default()),
             general_sources: Arc::new(tokio::sync::Mutex::new(SubmissionSourceTable::default())),
             response_sources: Arc::new(tokio::sync::Mutex::new(SubmissionSourceTable::default())),
+            context: Arc::new(context),
         }
+    }
+
+    pub(crate) fn now(&self) -> UnixMillis {
+        UnixMillis::from(self.context.current())
     }
 }
 
@@ -113,8 +121,12 @@ impl SubmissionSourceTable {
 }
 
 impl<T> LightClientRpc<T> {
-    pub fn new(client: T, activity_tx: broadcast::Sender<ConsensusActivity>) -> Self {
-        Self::with_state(client, activity_tx, LightClientRpcState::default())
+    pub fn new(
+        client: T,
+        activity_tx: broadcast::Sender<ConsensusActivity>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
+        Self::with_state(client, activity_tx, LightClientRpcState::new(context))
     }
 
     pub fn with_state(
@@ -497,6 +509,7 @@ where
     ) -> impl Future<Output = Result<ActivityStream, WireStatus>> + Send {
         let activity_tx = self.activity_tx.clone();
         let subscriptions = self.subscriptions.clone();
+        let state = self.state.clone();
         async move {
             let permit = subscriptions.try_acquire_owned().map_err(|_| {
                 WireStatus::new(
@@ -507,10 +520,11 @@ where
             let urgent_events = request.urgent_events;
             let stream = BroadcastStream::new(activity_tx.subscribe()).filter_map(move |event| {
                 let urgent_events = urgent_events.clone();
+                let observed = state.now();
                 async move {
                     match event {
                         Ok(activity) if activity_is_requested(&urgent_events, &activity) => {
-                            Some(Ok(activity_to_proto(activity)))
+                            Some(Ok(activity_to_proto(activity, observed)))
                         }
                         Ok(_) => None,
                         Err(err) => Some(Err(WireStatus::new(
@@ -680,11 +694,7 @@ fn activity_is_requested(urgent_events: &[i32], activity: &ConsensusActivity) ->
     urgent_events.is_empty() || urgent_events.contains(&activity_kind(activity))
 }
 
-fn unix_time_ms() -> u64 {
-    UnixMillis::now().unwrap_or_default().0
-}
-
-fn activity_to_proto(activity: ConsensusActivity) -> ActivityEvent {
+fn activity_to_proto(activity: ConsensusActivity, observed: UnixMillis) -> ActivityEvent {
     let event = match activity {
         ConsensusActivity::Notarize {
             proposal,
@@ -740,7 +750,7 @@ fn activity_to_proto(activity: ConsensusActivity) -> ActivityEvent {
         event: Some(event),
         // The validator is the first observer in the transport path. Relays
         // may append later observations, preserving this source timestamp.
-        relay_timestamps: vec![unix_time_ms()],
+        relay_timestamps: vec![observed.0],
         edge_colo: String::new(),
     }
 }

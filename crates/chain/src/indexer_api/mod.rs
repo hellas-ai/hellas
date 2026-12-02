@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use commonware_runtime::{Runner as _, tokio};
+use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, tokio};
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 
@@ -34,7 +34,7 @@ pub fn run(options: OriginOptions) -> OriginResult<()> {
     let runtime = tokio::Config::new()
         .with_storage_directory(options.chain.indexer().into_path_buf())
         .with_tcp_nodelay(Some(true));
-    tokio::Runner::new(runtime).start(move |_context| async move {
+    tokio::Runner::new(runtime).start(move |context| async move {
         let node = crate::node::FullNode::start_indexed(
             crate::node::Config::for_indexed_profile(
                 options.chain,
@@ -44,7 +44,7 @@ pub fn run(options: OriginOptions) -> OriginResult<()> {
             options.partition_prefix,
         )
         .await?;
-        let state = OriginState::new(node.clone())?;
+        let state = OriginState::new(node.clone(), context.child("indexer_api"))?;
         let app = router(state.clone());
         let listener = ::tokio::net::TcpListener::bind(options.listen).await?;
         let result = ::tokio::select! {
@@ -63,10 +63,12 @@ struct OriginState {
     verifier: Arc<ProofVerifier>,
     network_id: String,
     owner_proofs: crate::node::FullNode,
+    /// Proof bundles are stamped with its time.
+    context: Arc<tokio::Context>,
 }
 
 impl OriginState {
-    fn new(node: crate::node::FullNode) -> OriginResult<Self> {
+    fn new(node: crate::node::FullNode, context: tokio::Context) -> OriginResult<Self> {
         let publication = node
             .publication()
             .ok_or("node did not open its read index")?;
@@ -76,6 +78,7 @@ impl OriginState {
             verifier: publication.verifier,
             network_id: node.config().genesis().network_id.clone(),
             owner_proofs: node,
+            context: Arc::new(context),
         })
     }
 }
@@ -531,9 +534,7 @@ use crate::http_api::{failure, representation, respond};
 
 fn proof_bundle(state: &OriginState, finalized: crate::FinalizedBlock) -> ProofBundle {
     let mut bundle = state.verifier.bundle(finalized);
-    bundle.observed_at_ms = hellas_auth::authority::UnixMillis::now()
-        .unwrap_or_default()
-        .0;
+    bundle.observed_at_ms = hellas_auth::authority::UnixMillis::from(state.context.current()).0;
     bundle
 }
 
@@ -542,7 +543,6 @@ mod tests {
     use super::*;
     use crate::owner_proof::OWNER_PAGE_LIMIT;
     use commonware_cryptography::Digestible as _;
-    use commonware_runtime::Supervisor as _;
     use tower::ServiceExt as _;
 
     async fn published_router(
@@ -555,7 +555,8 @@ mod tests {
         )
         .await;
         h.append(Vec::new()).await;
-        (router(OriginState::new(h.node.clone()).unwrap()), h)
+        let state = OriginState::new(h.node.clone(), context.child("api")).unwrap();
+        (router(state), h)
     }
 
     #[test]
@@ -675,7 +676,7 @@ mod tests {
                 "origin-ws-cap",
             )
             .await;
-            let app = router(OriginState::new(h.node.clone()).unwrap());
+            let app = router(OriginState::new(h.node.clone(), context.child("api")).unwrap());
             let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .unwrap();
@@ -765,7 +766,7 @@ mod tests {
                 "origin-empty",
             )
             .await;
-            let app = router(OriginState::new(h.node.clone()).unwrap());
+            let app = router(OriginState::new(h.node.clone(), context.child("api")).unwrap());
             for suffix in ["", "/proof"] {
                 let response = app
                     .clone()
@@ -867,7 +868,7 @@ mod tests {
             );
             let latest = h.append(Vec::new()).await;
             let tx = crate::proof_verify::transaction_digest(&first_block.txs()[0]);
-            let state = OriginState::new(h.node.clone()).unwrap();
+            let state = OriginState::new(h.node.clone(), context.child("api")).unwrap();
             let verifier = state.verifier.clone();
             let app = router(state);
             let object_request = hellas_rpc::pb::chain::GetObjectProofsRequest {
@@ -1105,7 +1106,7 @@ mod tests {
                 "origin-empty",
             )
             .await;
-            let app = router(OriginState::new(h.node.clone()).unwrap());
+            let app = router(OriginState::new(h.node.clone(), context.child("api")).unwrap());
             let request =
                 axum::http::Request::builder().uri("/api/v1/addresses/not-an-owner/proof");
             let response = app
@@ -1141,7 +1142,7 @@ mod tests {
                 "origin-empty",
             )
             .await;
-            let app = router(OriginState::new(h.node.clone()).unwrap());
+            let app = router(OriginState::new(h.node.clone(), context.child("api")).unwrap());
             let request = axum::http::Request::builder()
                 .uri("/api/v1/transactions/0000000000000000000000000000000000000000000000000000000000000000/proof?height=bad");
             let request = request.header(header::ACCEPT, "application/x-protobuf");

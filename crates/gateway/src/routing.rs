@@ -3,7 +3,6 @@ use crate::{
     affinity::{Hints, family},
 };
 use axum::http::{HeaderMap, StatusCode};
-use hellas_auth::authority::UnixMillis;
 use hellas_rpc::ContentId;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -11,7 +10,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 const MAX_BINDINGS: usize = 16_384;
@@ -24,13 +23,13 @@ pub struct RoutingError(pub String);
 struct Binding {
     backend: Option<(String, u64)>,
     pending: Option<Arc<AtomicBool>>,
-    touched: Instant,
+    touched: SystemTime,
     connection: Option<Weak<()>>,
 }
 #[derive(Default)]
 struct State {
     bindings: HashMap<ContentId, Binding>,
-    cooldown: HashMap<String, (Instant, u16)>,
+    cooldown: HashMap<String, (SystemTime, u16)>,
     next: usize,
 }
 
@@ -120,10 +119,11 @@ impl Selection {
         state.next = state.next.wrapping_add(1);
     }
     pub fn observe(&self, status: u16, headers: &HeaderMap) {
-        if let (Some(backend), Some(delay)) = (&self.backend, retry_delay(headers))
+        let now = self.job.now();
+        if let (Some(backend), Some(delay)) = (&self.backend, retry_delay(headers, now))
             && (status == 429 || status >= 500)
         {
-            let until = Instant::now() + delay.min(Duration::from_secs(u32::MAX as u64));
+            let until = now + delay.min(Duration::from_secs(u32::MAX as u64));
             let mut state = self.routing.memory.state.lock().unwrap();
             let previous = state
                 .cooldown
@@ -145,6 +145,7 @@ impl Selection {
                 self.routing.instances[self.backend.as_ref()?],
             ),
             family: family(path).into(),
+            jobs: self.job.jobs(),
         })
     }
 }
@@ -299,9 +300,10 @@ impl Routing {
         .filter_map(|(kind, id)| id.as_ref().map(|id| self.key(kind, &[family, id])))
         .collect();
         let mut state = self.memory.state.lock().unwrap();
-        let now = Instant::now();
+        let now = job.now();
         state.bindings.retain(|_, b| {
-            now.duration_since(b.touched) < SESSION_IDLE
+            // A wall clock stepped backwards keeps the binding.
+            now.duration_since(b.touched).unwrap_or_default() < SESSION_IDLE
                 && b.connection.as_ref().is_none_or(|c| c.strong_count() > 0)
         });
         let mut pinned = None;
@@ -371,7 +373,7 @@ impl Routing {
             if let Some((until, status)) = state.cooldown.get(&backend.id)
                 && *until > now
             {
-                unavailable = (*status, until.saturating_duration_since(now));
+                unavailable = (*status, until.duration_since(now).unwrap_or_default());
                 false
             } else {
                 backend.in_flight < backend.max_in_flight
@@ -447,6 +449,8 @@ pub(crate) struct ResponseBinding {
     routing: Arc<Routing>,
     backend: (String, u64),
     family: String,
+    /// The gateway's job table: response ids arrive after the job may be gone.
+    jobs: Arc<crate::jobs::Jobs>,
 }
 impl ResponseBinding {
     pub fn observe(&self, value: &serde_json::Value) {
@@ -474,19 +478,20 @@ impl ResponseBinding {
                 continue;
             };
             let key = self.routing.key(kind, &[&self.family, id]);
+            let now = self.jobs.now();
             let mut state = self.routing.memory.state.lock().unwrap();
             if let Some(binding) = state.bindings.get_mut(&key) {
                 if binding.backend.as_ref() != Some(&self.backend) {
                     binding.backend = None;
                 }
-                binding.touched = Instant::now();
+                binding.touched = now;
             } else if state.bindings.len() < MAX_BINDINGS {
                 state.bindings.insert(
                     key,
                     Binding {
                         backend: Some(self.backend.clone()),
                         pending: None,
-                        touched: Instant::now(),
+                        touched: now,
                         connection: None,
                     },
                 );
@@ -494,7 +499,7 @@ impl ResponseBinding {
         }
     }
 }
-fn retry_delay(headers: &HeaderMap) -> Option<Duration> {
+fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let value = headers.get("retry-after")?.to_str().ok()?;
     value
         .parse::<u64>()
@@ -502,7 +507,6 @@ fn retry_delay(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
         .or_else(|| {
             let date = httpdate::parse_http_date(value).ok()?;
-            let now = UNIX_EPOCH + Duration::from_millis(UnixMillis::now().ok()?.0);
             Some(date.duration_since(now).unwrap_or_default())
         })
 }

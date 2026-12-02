@@ -1,6 +1,7 @@
 //! One-shot owner bootstrap on the normal, independently pinned node transport.
 //! The pairing secret is delivered through the authenticated machine console.
 use super::*;
+use commonware_runtime::Clock as _;
 use hellas_authority::work_store::grant::{NodeStore, PreparedBootstrap};
 use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
@@ -82,14 +83,17 @@ impl Invitation {
 /// after success, preserving its pin and direct addresses without rebinding.
 /// The store itself decides whether initialization is allowed; no receipt file
 /// can reset an existing authority. Accepted writes finish despite disconnection.
+/// The owner may pair long after the invitation was printed, so the store
+/// initializes at the time of the owner's request, read from `context`.
 pub async fn accept(
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
     directory: &StoreLocation,
     network: hellas_kernel::NetworkId,
     provider: Option<ProviderEnrollmentBundle>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<NodeStore, WireStatus> {
-    let now = UnixMillis::now().map_err(|_| unavailable())?;
+    let now = UnixMillis::from(context.current());
     let remaining = invitation.expires.0.checked_sub(now.0).ok_or_else(denied)?;
     if remaining == 0
         || remaining > PAIRING_LIFETIME.as_millis() as u64
@@ -159,7 +163,7 @@ pub async fn accept(
             tracing::warn!("owner bootstrap target refused");
             continue;
         }
-        let now = UnixMillis::now().map_err(|_| unavailable())?;
+        let now = UnixMillis::from(context.current());
         if now.0 >= invitation.expires.0 {
             return Err(denied());
         }
@@ -192,14 +196,15 @@ pub async fn accept(
 /// Only verifiers cross the wire. Save the corresponding credential before this
 /// call; after a lost reply authenticate normally and inspect its exact ID.
 /// Connecting and admission are bounded; durable completion inherits the caller's deadline.
+/// An invitation expired at `now` is refused before dialing.
 pub async fn connect(
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
     root: GrantId,
     approval: PreparedBootstrap,
+    now: UnixMillis,
 ) -> Result<(), WireStatus> {
     let (_close, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let now = UnixMillis::now().map_err(|_| unavailable())?;
         if now.0 >= invitation.expires.0 || invitation.addresses.len() > 16 {
             return Err(denied());
         }
@@ -277,6 +282,7 @@ fn transport_alpns() -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hellas_channel::test_support::now;
     use hellas_private::StoreLocation;
     use {hellas_authority::test_support::common_node, hellas_channel::test_support::actors::ROOT};
 
@@ -372,7 +378,7 @@ mod tests {
         (server, client)
     }
     fn invitation(server: &iroh::Endpoint) -> Invitation {
-        let mut invitation = Invitation::create(server, UnixMillis::now().unwrap()).unwrap();
+        let mut invitation = Invitation::create(server, now()).unwrap();
         // These endpoints bind loopback explicitly. Avoid waiting for asynchronous
         // address advertisement; this fixture knows its exact direct sockets.
         invitation.addresses = server.bound_sockets();
@@ -409,6 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_bootstrap_commit_outlives_handshake_timeout() {
+        let context = hellas_channel::test_support::context();
         use hellas_authority::test_support::BOOTSTRAP_COMMIT_PAUSE;
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
@@ -427,12 +434,13 @@ mod tests {
                     &store_location,
                     hellas_channel::test_support::network(),
                     None,
+                    &context,
                 ),
             ),
             async {
                 let connecting = COMMIT_WAIT.scope(
                     waiting.clone(),
-                    connect(&client, &invitation, root, approval),
+                    connect(&client, &invitation, root, approval, now()),
                 );
                 tokio::pin!(connecting);
                 tokio::select! {
@@ -458,11 +466,11 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
-                UnixMillis::now().unwrap(),
+                now(),
             )
             .await
             .unwrap(),
-            Arc::new(|| UnixMillis::now().unwrap()),
+            Arc::new(now),
         );
         node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
             .await
@@ -482,7 +490,7 @@ mod tests {
         let (root, approval, _) = prepared(server.id());
         tokio::time::pause();
         let started = Instant::now();
-        let error = connect(&client, &invitation, root, approval)
+        let error = connect(&client, &invitation, root, approval, now())
             .await
             .unwrap_err();
         assert_eq!(error.code(), WireCode::Unavailable);
@@ -498,7 +506,7 @@ mod tests {
         let (server, client) = endpoints().await;
         let invitation = invitation(&server);
         let (root, approval, _) = prepared(server.id());
-        let connecting = connect(&client, &invitation, root, approval);
+        let connecting = connect(&client, &invitation, root, approval, now());
         tokio::pin!(connecting);
         let (_connection, _send) = tokio::select! {
             result = &mut connecting => panic!("completed before the server received the request: {result:?}"),
@@ -536,6 +544,7 @@ mod tests {
                 self.0.assert(digest).await
             }
         }
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -561,8 +570,9 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
-            connect(&client, &invitation, root, approval),
+            connect(&client, &invitation, root, approval, now()),
         );
         accepted.unwrap();
         connected.unwrap();
@@ -585,7 +595,7 @@ mod tests {
                 root,
                 approval,
                 None,
-                UnixMillis::now().unwrap()
+                now()
             )
             .await
             .is_err()
@@ -597,6 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_bootstrap_does_not_block_a_valid_owner() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -613,6 +624,7 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 let stalled = staller
@@ -659,6 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_invitation_cannot_initialize_or_send_approval() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -672,17 +685,23 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             )
             .await
             .is_err()
         );
-        assert!(connect(&client, &invitation, root, approval).await.is_err());
+        assert!(
+            connect(&client, &invitation, root, approval, now())
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         client.close().await;
         server.close().await;
     }
     #[tokio::test]
     async fn pairing_commits_the_saved_credential_and_cannot_be_replayed() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -695,8 +714,9 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
-            connect(&client, &invitation, root, approval.clone()),
+            connect(&client, &invitation, root, approval.clone(), now()),
         );
         server_result.unwrap();
         client_result.unwrap();
@@ -705,11 +725,11 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
-                UnixMillis::now().unwrap(),
+                now(),
             )
             .await
             .unwrap(),
-            Arc::new(|| UnixMillis::now().unwrap()),
+            Arc::new(now),
         );
         node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
             .await
@@ -722,7 +742,7 @@ mod tests {
                 root,
                 approval,
                 None,
-                UnixMillis::now().unwrap()
+                now()
             )
             .await
             .is_err()
@@ -732,6 +752,7 @@ mod tests {
     }
     #[tokio::test]
     async fn wrong_pairing_exhausts_the_invitation_without_creating_authority() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -747,11 +768,12 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 for _ in 0..MAX_PAIRING_ATTEMPTS {
                     assert!(
-                        connect(&client, &wrong, root, approval.clone())
+                        connect(&client, &wrong, root, approval.clone(), now())
                             .await
                             .is_err()
                     );
@@ -765,6 +787,7 @@ mod tests {
     }
     #[tokio::test]
     async fn replacement_invitation_refuses_old_secret_and_prebootstrap_authentication() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -785,6 +808,7 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 assert!(
@@ -798,7 +822,11 @@ mod tests {
                 );
                 let mut offline = approval.clone();
                 offline.target = None;
-                assert!(connect(&client, &current, root, offline).await.is_err());
+                assert!(
+                    connect(&client, &current, root, offline, now())
+                        .await
+                        .is_err()
+                );
                 // Refuse an oversized declared length before allocating its body.
                 for _ in 0..=MAX_PAIRING_ATTEMPTS {
                     let oversized = client
@@ -827,11 +855,13 @@ mod tests {
                     .is_err()
                 );
                 assert!(
-                    connect(&client, &old, root, approval.clone())
+                    connect(&client, &old, root, approval.clone(), now())
                         .await
                         .is_err()
                 );
-                connect(&client, &current, root, approval).await.unwrap();
+                connect(&client, &current, root, approval, now())
+                    .await
+                    .unwrap();
             },
         );
         result.unwrap();

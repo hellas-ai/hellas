@@ -205,7 +205,7 @@ impl NodeStore {
         provider: Option<ProviderEnrollmentBundle>,
         now: UnixMillis,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new();
+        let clock = super::super::clock::ClockBound::new()?;
         clock.check(now)?;
         let authority = AuthorityState::bootstrap(
             root_grant,
@@ -327,7 +327,7 @@ impl NodeStore {
         directory: &StoreLocation,
         network: NetworkId,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new();
+        let clock = super::super::clock::ClockBound::new()?;
         let (identity_lock, marker) = read_marker(directory, network)?;
         let (mut journal, replay) =
             Journal::open_existing(directory, "grants", marker.journal_id()).await?;

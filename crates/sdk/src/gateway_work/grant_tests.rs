@@ -184,6 +184,7 @@ impl FixtureBuilder {
                 })
                 .collect(),
             Arc::new(ProducerSigningKey::from_secret_bytes([8; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         Fixture {
             host,
@@ -1227,6 +1228,7 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
         ]
         .into(),
         first.options().signer.clone(),
+        hellas_channel::test_support::context(),
     );
     let mut routes = routes(&first.gateway.backends["test"], "first");
     for route in &mut routes {

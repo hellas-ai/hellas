@@ -409,7 +409,7 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
     use hellas_rpc::services::work::Work;
     use hellas_wire::Dispatcher;
     let f = Fixture::new().await;
-    f.clock.set(UnixMillis::now().unwrap_or_default());
+    f.clock.set(hellas_channel::test_support::now());
     let provider = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(iroh::SecretKey::from_bytes(&[2; 32]))
         .alpns(vec![Work::ALPN.as_bytes().to_vec()])

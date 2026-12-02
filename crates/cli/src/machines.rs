@@ -23,7 +23,7 @@ enum MachineCommand {
         id: String,
     },
 }
-pub async fn run(args: MachinesArgs) -> Result<()> {
+pub async fn run(args: MachinesArgs, now: std::time::SystemTime) -> Result<()> {
     let source = args
         .credential_source
         .context("--credential-source is required")?;
@@ -46,10 +46,13 @@ pub async fn run(args: MachinesArgs) -> Result<()> {
                 &spec,
                 64 * 1024,
             )?)?;
-            println!("{}", serde_json::to_string(&provider.create(&spec).await?)?);
+            println!(
+                "{}",
+                serde_json::to_string(&provider.create(&spec, now).await?)?
+            );
         }
-        MachineCommand::List => println!("{}", serde_json::to_string(&provider.list().await?)?),
-        MachineCommand::Destroy { id } => provider.destroy(&id).await?,
+        MachineCommand::List => println!("{}", serde_json::to_string(&provider.list(now).await?)?),
+        MachineCommand::Destroy { id } => provider.destroy(&id, now).await?,
     }
     Ok(())
 }

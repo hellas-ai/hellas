@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use hellas_providers::{HttpSecret, HttpSecretConfig};
@@ -87,10 +87,16 @@ impl RunPod {
         })
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        now: SystemTime,
+    ) -> Result<Value> {
         let token = self
             .credential
-            .resolve()
+            .resolve(now)
             .await
             .map_err(|_| Error::Credential)?;
         let mut request = self
@@ -121,7 +127,7 @@ impl RunPod {
 
 #[async_trait]
 impl Provider for RunPod {
-    async fn create(&self, request: &CreateMachine) -> Result<Machine> {
+    async fn create(&self, request: &CreateMachine, now: SystemTime) -> Result<Machine> {
         validate_request(request)?;
         let template_id = self
             .config
@@ -130,7 +136,7 @@ impl Provider for RunPod {
             .ok_or(Error::Invalid("provider template required for creation"))?;
         validate_id(template_id)?;
         let template = self
-            .request(Method::GET, &format!("/templates/{template_id}"), None)
+            .request(Method::GET, &format!("/templates/{template_id}"), None, now)
             .await?;
         validate_template(request, template_id, &template)?;
         // The API expands the template into the pod configuration.
@@ -144,6 +150,7 @@ impl Provider for RunPod {
                     "cloud": self.config.cloud,
                     "gpu": {"id": request.accelerator, "count": request.accelerator_count}
                 })),
+                now,
             )
             .await
             .map_err(|source| Error::CreationUnconfirmed {
@@ -160,7 +167,7 @@ impl Provider for RunPod {
                 source: Box::new(source),
             })?;
         let live = self
-            .request(Method::GET, &format!("/pods/{id}"), None)
+            .request(Method::GET, &format!("/pods/{id}"), None, now)
             .await
             .map_err(|_| Error::Allocated {
                 id: id.clone(),
@@ -187,11 +194,11 @@ impl Provider for RunPod {
         })
     }
 
-    async fn list(&self) -> Result<Vec<Machine>> {
+    async fn list(&self, now: SystemTime) -> Result<Vec<Machine>> {
         let mut machines = Vec::new();
         let mut path = String::from("/pods");
         loop {
-            let page = self.request(Method::GET, &path, None).await?;
+            let page = self.request(Method::GET, &path, None, now).await?;
             for pod in page["pods"].as_array().ok_or(Error::Response)? {
                 machines.push(machine(pod)?);
             }
@@ -207,9 +214,9 @@ impl Provider for RunPod {
         }
     }
 
-    async fn destroy(&self, id: &str) -> Result<()> {
+    async fn destroy(&self, id: &str, now: SystemTime) -> Result<()> {
         validate_id(id)?;
-        self.request(Method::DELETE, &format!("/pods/{id}"), None)
+        self.request(Method::DELETE, &format!("/pods/{id}"), None, now)
             .await?;
         Ok(())
     }
@@ -469,7 +476,10 @@ mod tests {
             }),
         )
         .unwrap();
-        let created = provider.create(&spec()).await.unwrap();
+        let created = provider
+            .create(&spec(), SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap();
         assert_eq!(created.id, "pod1");
         assert!(
             !serde_json::to_string(&created)
@@ -477,8 +487,14 @@ mod tests {
                 .contains("never-project")
         );
         hellas_private::write_atomically(&path, ".tmp", br#"{"token":"rotated"}"#).unwrap();
-        assert_eq!(provider.list().await.unwrap().len(), 1);
-        provider.destroy(&created.id).await.unwrap();
+        assert_eq!(
+            provider.list(SystemTime::UNIX_EPOCH).await.unwrap().len(),
+            1
+        );
+        provider
+            .destroy(&created.id, SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap();
         server.join().unwrap();
     }
 
@@ -542,7 +558,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(provider.create(&spec()).await, Err(Error::Allocated { id, .. }) if id == "pod1")
+            matches!(provider.create(&spec(), SystemTime::UNIX_EPOCH).await, Err(Error::Allocated { id, .. }) if id == "pod1")
         );
         server.join().unwrap();
     }
@@ -573,7 +589,10 @@ mod tests {
             },
         )
         .unwrap();
-        let error = provider.create(&spec()).await.unwrap_err();
+        let error = provider
+            .create(&spec(), SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap_err();
         assert!(!error.to_string().contains("private-detail"));
         let Error::CreationUnconfirmed { name, source } = error else {
             panic!("allocation failure must retain reconciliation advice")
@@ -611,7 +630,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let result = provider.list().await;
+            let result = provider.list(SystemTime::UNIX_EPOCH).await;
             if redirect {
                 assert!(matches!(result, Err(Error::HttpStatus(_))));
             } else {

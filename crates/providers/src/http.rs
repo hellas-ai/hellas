@@ -2,6 +2,7 @@
 //! provider credentials are origin-scoped and held in memory.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -65,12 +66,14 @@ impl std::fmt::Debug for HttpCredential {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpFetchProvider {
     environment: ContentId,
     policy: HttpEgressPolicy,
     credentials: Arc<Vec<HttpCredential>>,
     clients: Arc<clients::Clients>,
+    /// Refreshable credentials resolve at its time.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
 fn fault(message: &'static str) -> FetchProviderError {
@@ -81,6 +84,7 @@ impl HttpFetchProvider {
     pub fn new(
         policy: HttpEgressPolicy,
         credentials: Vec<HttpCredential>,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<Self, FetchProviderError> {
         if policy.allow_private_addresses && policy.allowed_hosts.is_empty() {
             return Err(fault("private egress requires an explicit host allowlist"));
@@ -162,6 +166,7 @@ impl HttpFetchProvider {
             policy,
             credentials: Arc::new(credentials),
             clients: Arc::new(clients::Clients::default()),
+            context: Arc::new(context),
         })
     }
 
@@ -274,7 +279,10 @@ impl HttpFetchProvider {
             );
         }
         if let Some(credential) = credential {
-            let secret = credential.header_value.resolve().await?;
+            let secret = credential
+                .header_value
+                .resolve(self.context.current())
+                .await?;
             let mut value =
                 HeaderValue::from_str(&secret).map_err(|_| fault("invalid credential header"))?;
             value.set_sensitive(true);

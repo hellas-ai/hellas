@@ -180,8 +180,11 @@ impl Relays {
         for _ in 0..6 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             urls.push(format!("ws://{}", listener.local_addr().unwrap()));
-            let service =
-                hellas_chain::LightClientRpc::new(source.clone(), devnet.validator_activity(0));
+            let service = hellas_chain::LightClientRpc::new(
+                source.clone(),
+                devnet.validator_activity(0),
+                hellas_channel::test_support::context(),
+            );
             let source = source.clone();
             let disconnect = disconnect.clone();
             let mut stop = disconnect.subscribe();

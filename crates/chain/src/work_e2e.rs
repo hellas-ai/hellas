@@ -8,6 +8,7 @@ use crate::{
     },
     work_view::{CloseRecovery, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
 };
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_channel::{
     model::{
         bundle::ChannelSetup,
@@ -247,6 +248,7 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     balance: 12,
                 },
             ];
+            let context = runtime.child("proposer_clock");
             let mut devnet = Devnet::start(
                 runtime,
                 DevnetConfig {
@@ -311,7 +313,7 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                 );
             }
             // A proposer clock ahead of both watchers does not delay defense.
-            let future = hellas_auth::authority::UnixMillis::now().unwrap().0
+            let future = hellas_auth::authority::UnixMillis::from(context.current()).0
                 + hellas_kernel::MAX_BLOCK_TIME_LEAD_MS / 2;
             let started = devnet.seal_at(future).await;
             assert_eq!(started.timestamp(), future);

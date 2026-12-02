@@ -444,13 +444,13 @@ async fn start_provider_for(
         &location.child("provider").child("authority"),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
-        UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(|| UnixMillis::now().unwrap()),
+        Arc::new(hellas_channel::test_support::now),
     );
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), routes);
     executor.fetch_max_in_flight = 1;
@@ -487,7 +487,9 @@ async fn start_provider_for(
     let native = if let Some(http) = http {
         document.backends.insert("fetch".into(), http.clone());
         drop(execution);
-        http.open_fetch(signer.clone()).await.unwrap()
+        http.open_fetch(signer.clone(), hellas_channel::test_support::context())
+            .await
+            .unwrap()
     } else {
         hellas_sdk::Backend::fetch(execution, work_policy())
     };
@@ -501,6 +503,7 @@ async fn start_provider_for(
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover: Some(Arc::new(SoftwareRoot)),
             home: location,
             signer,
@@ -909,6 +912,7 @@ async fn check_gateway_quote(
         )]
         .into(),
         Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+        hellas_channel::test_support::context(),
     );
     let setups = async || {
         hellas_channel::work_store::discover_setups(
@@ -1040,6 +1044,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
                     discovery: false,
                     endpoint: None,
                     remote_control: Default::default(),
+                    context: hellas_channel::test_support::context(),
                     prover: None,
                     home: StoreLocation::for_test(&case.client_home),
                     signer: Arc::new(FRIEND.node_key()),

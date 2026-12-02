@@ -123,6 +123,7 @@ indexer = [
     "domain-consensus",
 ]
 server = [
+    "dep:commonware-runtime",
     "dep:hellas-rpc",
     "hellas-rpc/chain",
     "dep:futures-util",

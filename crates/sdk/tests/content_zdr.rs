@@ -546,11 +546,11 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                 if let Some(grant) = grant {
                     assert!(grant.starts_with(&data));
                     let enrollment = hellas_channel::test_support::software_enrollment(2, *iroh::SecretKey::from_bytes(&[2;32]).public().as_bytes());
-                    let store = hellas_authority::work_store::grant::NodeStore::open(&hellas_private::StoreLocation::for_test(&grant.join("provider")), common::network(), Some(enrollment), hellas_auth::authority::UnixMillis::now().unwrap(),).await.unwrap();
+                    let store = hellas_authority::work_store::grant::NodeStore::open(&hellas_private::StoreLocation::for_test(&grant.join("provider")), common::network(), Some(enrollment), hellas_channel::test_support::now(),).await.unwrap();
                     let backend = Backend { finish:Completion::Immediate, ..Default::default() };
                     let calls = backend.calls.clone();
                     let content = common::content_store(&grant.join("provider")).await;
-                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], Arc::new(||hellas_auth::authority::UnixMillis::now().unwrap()), content.clone()).unwrap();
+                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], Arc::new(hellas_channel::test_support::now), content.clone()).unwrap();
                     service.drain().await.unwrap(); assert_eq!(calls.load(Ordering::SeqCst),0);
                     assert_eq!(content.ram_pool().held(),0);
                     assert!(content.pins(&Scope::Owner,"",Cursor::default()).await.unwrap().pins.is_empty());

@@ -18,7 +18,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
-use commonware_runtime::{Handle, Supervisor as _};
+use commonware_runtime::{Clock as _, Handle, Supervisor as _};
 use hellas_kernel::{Auth, BlockHash, BlockHeight, CoinId, Context as KernelContext, PayloadHash};
 
 use crate::HellasBlock;
@@ -386,7 +386,7 @@ impl Devnet {
                         consensus_info.clone(),
                     ),
                     events,
-                    crate::LightClientRpcState::default(),
+                    crate::LightClientRpcState::new(context.child("light_client")),
                 );
                 rpc.spawn(serve_light_client(listener, service));
 
@@ -664,6 +664,7 @@ impl Devnet {
     /// heartbeat stops between seals at shutdown.
     pub fn keep_certifying(&mut self) {
         let sealer = self.sealer.clone();
+        let context = self.context().child("heartbeat");
         let (stop, mut stopped) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
             loop {
@@ -677,7 +678,7 @@ impl Devnet {
                     () = idle => {},
                 }
                 let mut tip = sealer.tip.lock().await;
-                let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
+                let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
                     sealer.seal(&mut tip, false, now).await;
@@ -706,7 +707,14 @@ impl Devnet {
     /// asserts can rest on one validator's private opinion of the state.
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
-        self.seal_at(hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0))
+        self.seal_at(hellas_auth::authority::UnixMillis::from(self.context().current()).0)
+    }
+
+    /// The devnet's runtime, which proposer clocks read; teardown takes it.
+    fn context(&self) -> &Runtime {
+        self.runtime_guard
+            .as_ref()
+            .expect("a running devnet holds its runtime")
     }
 
     /// Finalizes the next block using the supplied proposer clock.

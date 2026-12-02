@@ -64,8 +64,19 @@ pub async fn execution(
     Arc::new(RouteExecution { work, packages })
 }
 
+pub fn jobs() -> Arc<crate::jobs::Jobs> {
+    jobs_with(Default::default())
+}
+
+pub fn jobs_with(limit: Arc<crate::jobs::RequestLimit>) -> Arc<crate::jobs::Jobs> {
+    Arc::new(crate::jobs::Jobs::new(
+        limit,
+        hellas_channel::test_support::context(),
+    ))
+}
+
 pub fn job() -> Arc<crate::jobs::Job> {
-    Arc::new(crate::jobs::Jobs::default())
+    jobs()
         .admit(&crate::jobs::Request {
             origin: crate::jobs::Origin::Local,
             method: "POST".into(),

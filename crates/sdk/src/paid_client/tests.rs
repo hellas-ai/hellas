@@ -795,6 +795,7 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         )]
         .into(),
         Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+        hellas_channel::test_support::context(),
     );
     assert_eq!(
         gateway.max_steps("paid").await.unwrap(),

@@ -15,6 +15,7 @@ test-support = ["dep:rcgen", "dep:tempfile", "dep:tokio-rustls"]
 [dependencies]
 async-stream = { workspace = true }
 base64.workspace = true
+commonware-runtime.workspace = true
 futures.workspace = true
 hellas-adaptors.workspace = true
 hellas-auth.workspace = true
@@ -46,6 +47,7 @@ x509-cert.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-providers = { path = ".", features = ["test-support"] }
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

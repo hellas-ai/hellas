@@ -36,6 +36,7 @@ fn gateway_waits_for_slow_funding_finality() {
                 )]
                 .into(),
                 Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+                hellas_channel::test_support::context(),
             );
             let started = tokio::time::Instant::now();
             let request = gateway

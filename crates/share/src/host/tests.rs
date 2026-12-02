@@ -207,7 +207,7 @@ impl ShareFixtureBuilder {
             Arc::new(hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new().unwrap()),
             FetchRoutePolicy::default(),
         ).unwrap()).unwrap();
-        let clock = TestClock::new(hellas_auth::authority::UnixMillis::now().unwrap_or_default());
+        let clock = TestClock::new(hellas_channel::test_support::now());
         let mut allowance = Allowance::responses(ALLOWANCE, FRIEND);
         allowance.definition.policies = configuration.resources().to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
@@ -242,7 +242,7 @@ impl ShareFixtureBuilder {
         });
         let node = hellas_authority::node::NodeCoordinator::new(
             world.store,
-            Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap()),
+            Arc::new(hellas_channel::test_support::now),
         );
         hellas_authority::test_support::common_node::apply_configuration(&node, &configuration)
             .await;
@@ -297,7 +297,7 @@ impl ShareFixtureBuilder {
         let offer = offers.remove(0);
         let pinned = UnpinnedOffer::decode(
             &offer.encode().unwrap(),
-            hellas_auth::authority::UnixMillis::now().unwrap_or_default(),
+            hellas_channel::test_support::now(),
         )
         .unwrap()
         .pin(&hellas_sdk::client::ProviderTrustAnchor::new(
@@ -322,8 +322,8 @@ impl ShareFixtureBuilder {
                 .into(),
                 issuance: None,
                 delegation_depth: 0,
-                not_before: UnixMillis::now().unwrap_or_default(),
-                expires: UnixMillis(UnixMillis::now().unwrap_or_default().0 + 60_000),
+                not_before: hellas_channel::test_support::now(),
+                expires: UnixMillis(hellas_channel::test_support::now().0 + 60_000),
             };
             let grant = hellas_auth::authority::GrantId([0xa7; 16]);
             node.grant(
@@ -613,6 +613,7 @@ fn runtime(
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
+        context: hellas_channel::test_support::context(),
         prover,
         chain: hellas_chain::chain_dir::ChainDir::open(
             &home,

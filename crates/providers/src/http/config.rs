@@ -4,7 +4,12 @@ use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
 use hellas_auth::authority::UnixMillis;
 use hellas_executor::{FetchProviderError, FetchRouteEntry, FetchRoutePolicy};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io::Read,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,16 +95,16 @@ pub struct CredentialRefresh {
     pub command: Vec<String>,
     pub expires_field: String,
     #[serde(skip)]
-    lock: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+    lock: Arc<tokio::sync::Mutex<Option<SystemTime>>>,
 }
 
 impl CredentialRefresh {
-    fn due(&self, object: &serde_json::Value) -> Result<bool, FetchProviderError> {
+    fn due(&self, object: &serde_json::Value, now: SystemTime) -> Result<bool, FetchProviderError> {
         let expiry = credential_field(object, &self.expires_field)
             .and_then(serde_json::Value::as_f64)
             .filter(|value| value.is_finite())
             .ok_or_else(|| super::fault("credential expiry unavailable"))?;
-        Ok(expiry <= (UnixMillis::now().unwrap_or_default().0 as f64 / 1_000.) + 30.)
+        Ok(expiry <= (UnixMillis::from(now).0 as f64 / 1_000.) + 30.)
     }
     async fn run(&self) -> Result<(), FetchProviderError> {
         use tracing::Instrument;
@@ -155,7 +160,8 @@ impl From<&str> for HttpSecret {
 }
 
 impl HttpSecret {
-    pub async fn resolve(&self) -> Result<String, FetchProviderError> {
+    /// The header value at `now`, refreshing a credential that expires soon.
+    pub async fn resolve(&self, now: SystemTime) -> Result<String, FetchProviderError> {
         match self {
             Self::Value(value) => Ok(value.clone()),
             Self::Store { store, key, prefix } => {
@@ -184,18 +190,18 @@ impl HttpSecret {
                 };
                 let mut object = read_credential(path.clone()).await?;
                 if let Some(refresh) = refresh
-                    && refresh.due(&object)?
+                    && refresh.due(&object, now)?
                 {
                     let Some(retry_at) = guard.as_mut() else {
                         return Err(super::fault("credential refresh lock unavailable"));
                     };
-                    if retry_at.is_some_and(|deadline| deadline > std::time::Instant::now()) {
+                    if retry_at.is_some_and(|deadline| deadline > now) {
                         return Err(super::fault("credential refresh is cooling down"));
                     }
-                    **retry_at = Some(std::time::Instant::now() + Duration::from_secs(30));
+                    **retry_at = Some(now + Duration::from_secs(30));
                     refresh.run().await?;
                     object = read_credential(path.clone()).await?;
-                    if refresh.due(&object)? {
+                    if refresh.due(&object, now)? {
                         return Err(super::fault("credential refresh did not renew the token"));
                     }
                     **retry_at = None;
@@ -297,6 +303,7 @@ impl HttpProviderConfig {
     pub fn into_entry(
         self,
         capabilities: FetchRoutePolicy,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<FetchRouteEntry, FetchProviderError> {
         let mut credentials = Vec::new();
         for config in self.credentials {
@@ -319,6 +326,7 @@ impl HttpProviderConfig {
                 allow_private_addresses: self.allow_private_addresses,
             },
             credentials,
+            context,
         )?;
         FetchRouteEntry::new(
             std::sync::Arc::new(provider),
@@ -348,18 +356,25 @@ mod tests {
             .unwrap()
             .into_secret()
             .unwrap();
-        assert!(source.resolve().await.is_err());
+        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
         for token in ["first", "rotated"] {
             store.set("token", token.as_bytes()).unwrap();
-            assert_eq!(source.resolve().await.unwrap(), format!("Bearer {token}"));
+            assert_eq!(
+                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                format!("Bearer {token}")
+            );
         }
         for invalid in [b"".as_slice(), b"\xffPRIVATE-PAYLOAD".as_slice()] {
             store.set("token", invalid).unwrap();
-            let error = source.resolve().await.unwrap_err().to_string();
+            let error = source
+                .resolve(SystemTime::UNIX_EPOCH)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(!error.contains("PRIVATE-PAYLOAD"));
         }
         store.delete("token").unwrap();
-        assert!(source.resolve().await.is_err());
+        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
         for (name, extra) in [
             ("secret_env", serde_json::json!("IGNORED")),
             ("secret_file", serde_json::json!("ignored")),
@@ -395,7 +410,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let source = serde_json::from_value::<HttpSecretConfig>(serde_json::json!({"secret_store":{"backend":"native","service":service,"key":"http-token"},"prefix":"Bearer "})).unwrap().into_secret().unwrap();
-        let result = source.resolve().await;
+        let result = source.resolve(SystemTime::UNIX_EPOCH).await;
         tokio::task::spawn_blocking(move || store.delete("http-token"))
             .await
             .unwrap()
@@ -444,7 +459,10 @@ mod tests {
                 &serde_json::to_vec(&serde_json::json!({"tokens":{"access_token":token}})).unwrap(),
             )
             .unwrap();
-            assert_eq!(source.resolve().await.unwrap(), format!("Bearer {token}"));
+            assert_eq!(
+                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                format!("Bearer {token}")
+            );
         }
         hellas_private::write_atomically(
             &path,
@@ -452,7 +470,7 @@ mod tests {
             b"{\"tokens\":{\"refresh_token\":\"private\"}}",
         )
         .unwrap();
-        assert!(source.resolve().await.is_err());
+        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
         let refresh = CredentialRefresh {
             command: vec!["unused".into()],
             expires_field: "/tokens/expires_at".into(),
@@ -460,15 +478,25 @@ mod tests {
         };
         assert!(
             refresh
-                .due(&serde_json::json!({"tokens":{"expires_at":0}}))
+                .due(
+                    &serde_json::json!({"tokens":{"expires_at":0}}),
+                    SystemTime::UNIX_EPOCH
+                )
                 .unwrap()
         );
         assert!(
             !refresh
-                .due(&serde_json::json!({"tokens":{"expires_at":4102444800_u64}}))
+                .due(
+                    &serde_json::json!({"tokens":{"expires_at":4102444800_u64}}),
+                    SystemTime::UNIX_EPOCH
+                )
                 .unwrap()
         );
-        assert!(refresh.due(&serde_json::json!({"tokens":{}})).is_err());
+        assert!(
+            refresh
+                .due(&serde_json::json!({"tokens":{}}), SystemTime::UNIX_EPOCH)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -499,7 +527,10 @@ mod tests {
                 lock: Default::default(),
             }),
         };
-        let (a, b) = tokio::join!(source.resolve(), source.resolve());
+        let (a, b) = tokio::join!(
+            source.resolve(SystemTime::UNIX_EPOCH),
+            source.resolve(SystemTime::UNIX_EPOCH)
+        );
         assert!(a.is_err() && b.is_err());
         assert_eq!(std::fs::read_to_string(counter).unwrap(), "attempt\n");
     }
@@ -528,7 +559,10 @@ mod tests {
             prefix: "Bearer ".into(),
             refresh: Some(refresh),
         };
-        let (a, b) = tokio::join!(source.resolve(), source.resolve());
+        let (a, b) = tokio::join!(
+            source.resolve(SystemTime::UNIX_EPOCH),
+            source.resolve(SystemTime::UNIX_EPOCH)
+        );
         assert_eq!(a.unwrap(), "Bearer new");
         assert_eq!(b.unwrap(), "Bearer new");
         assert_eq!(std::fs::read_to_string(counter).unwrap(), "one\n");
@@ -543,7 +577,7 @@ mod tests {
             prefix: "Bearer ".into(),
             refresh: None,
         };
-        assert!(source.resolve().await.is_err());
+        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
         for value in ["first", "rotated"] {
             hellas_private::write_atomically(
                 &path,
@@ -551,17 +585,24 @@ mod tests {
                 &serde_json::to_vec(&serde_json::json!({"access_token":value})).unwrap(),
             )
             .unwrap();
-            assert_eq!(source.resolve().await.unwrap(), format!("Bearer {value}"));
+            assert_eq!(
+                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                format!("Bearer {value}")
+            );
         }
         hellas_private::write_atomically(&path, ".tmp", b"{\"refresh_token\":\"DO-NOT-LEAK\"}")
             .unwrap();
-        let error = source.resolve().await.unwrap_err().to_string();
+        let error = source
+            .resolve(SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(!error.contains("DO-NOT-LEAK"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(source.resolve().await.is_err());
+            assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
         }
     }
 }

@@ -258,7 +258,7 @@ async fn saved_configuration(
         &root,
         hellas_authority::model::grant::grant_network(),
         None,
-        hellas_auth::authority::UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();
@@ -363,7 +363,7 @@ async fn saved_paid_policy(cli: &Cli) -> hellas_channel::model::paid_policy::Sto
         &root,
         hellas_authority::model::grant::grant_network(),
         None,
-        hellas_auth::authority::UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();

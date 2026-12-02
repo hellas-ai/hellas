@@ -5,7 +5,6 @@ use crate::genesis::Genesis;
 use crate::{LightClient, LightClientRpc, LightClientRpcState, serve_light_client_transport};
 use commonware_codec::Encode;
 use commonware_cryptography::Signer;
-use hellas_auth::authority::UnixMillis;
 use hellas_wire::PeerIdentity;
 use hellas_wire::relay_auth::{
     NETWORK_HEADER, NONCE_BYTES, NONCE_HEADER, RelayAdmission, RelayAdmissionError,
@@ -33,7 +32,7 @@ pub enum RelayConnectError {
     Admission(#[from] RelayAdmissionError),
     #[error("invalid relay header: {0}")]
     Header(#[from] tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue),
-    #[error("system clock is before the Unix epoch")]
+    #[error("system clock is past the last representable millisecond")]
     Clock,
     #[error("relay WebSocket failed: {0}")]
     WebSocket(#[from] hellas_wire::ws::WsError),
@@ -116,7 +115,7 @@ pub async fn serve_light_client_relay<C>(
 where
     C: LightClient,
 {
-    let timestamp_ms = UnixMillis::now().map_err(|_| RelayConnectError::Clock)?.0;
+    let timestamp_ms = rpc_state.now().0;
     if timestamp_ms == u64::MAX {
         return Err(RelayConnectError::Clock);
     }

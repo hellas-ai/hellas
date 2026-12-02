@@ -285,7 +285,7 @@ async fn daemon(
     let home = StoreLocation::for_test(root);
     let journal = home.child("authority");
     let (enrollment, signer) = crate::test_identity::enrollment(transport.public());
-    let now = hellas_auth::authority::UnixMillis::now().unwrap();
+    let now = hellas_channel::test_support::now();
     let store = match NodeStore::open(
         &journal,
         hellas_authority::model::grant::grant_network(),
@@ -307,7 +307,7 @@ async fn daemon(
     };
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap()),
+        Arc::new(hellas_channel::test_support::now),
     );
     let signer = Arc::new(signer);
     Daemon::open(
@@ -315,6 +315,7 @@ async fn daemon(
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover,
             chain: chain.unwrap_or_else(|| {
                 crate::test_support::chain_dir(root, hellas_channel::test_support::network())

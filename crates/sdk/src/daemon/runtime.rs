@@ -1,5 +1,6 @@
 use super::Result;
 use crate::{Backend, BackendEntry, BackendState, daemon_config::BackendKind};
+use commonware_runtime::Supervisor as _;
 use hellas_attestation::ApplePolicy;
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_store::content::DiskStore;
@@ -28,6 +29,8 @@ pub struct Options {
     pub owner: Option<Arc<dyn hellas_authority::authenticator::Authenticator>>,
     pub chain: hellas_chain::chain_dir::ChainDir,
     pub node: hellas_authority::node::NodeCoordinator,
+    /// The daemon's runtime context; its gateway and fetch providers take children.
+    pub context: commonware_runtime::tokio::Context,
     /// Provider content; the core restores all retained chains before cleanup.
     pub content: DiskStore,
 }
@@ -234,7 +237,12 @@ impl Runtime {
         let _ = execution;
         let (backend, evaluator) = match &configured.kind {
             BackendKind::Fetch { .. } => (
-                configured.open_fetch(self.options.signer.clone()).await?,
+                configured
+                    .open_fetch(
+                        self.options.signer.clone(),
+                        self.options.context.child("fetch"),
+                    )
+                    .await?,
                 None,
             ),
             BackendKind::Grant {

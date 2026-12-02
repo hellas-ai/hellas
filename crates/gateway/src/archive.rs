@@ -7,7 +7,8 @@ use serde_json::json;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Instant,
+    sync::Arc,
+    time::SystemTime,
 };
 use tokio::io::AsyncWriteExt;
 #[cfg(test)]
@@ -22,14 +23,17 @@ pub struct ArchiveOptions {
 #[derive(Clone)]
 pub(crate) struct Policy {
     pub options: ArchiveOptions,
+    /// The gateway's job table, whose clock stamps and times each exchange.
+    jobs: Arc<crate::jobs::Jobs>,
     #[cfg(feature = "otel")]
     failures: opentelemetry::metrics::Counter<u64>,
 }
 
 impl Policy {
-    pub(crate) fn new(options: ArchiveOptions) -> Self {
+    pub(crate) fn new(options: ArchiveOptions, jobs: Arc<crate::jobs::Jobs>) -> Self {
         Self {
             options,
+            jobs,
             #[cfg(feature = "otel")]
             failures: opentelemetry::global::meter("hellas.gateway.archive")
                 .u64_counter("hellas.gateway.archive.failures")
@@ -136,6 +140,7 @@ pub(crate) async fn record(
         parts.method.as_str(),
         &body,
         &parts.headers,
+        policy.jobs.now(),
     )
     .await
     {
@@ -180,7 +185,7 @@ async fn archive_response(
     }
     let (parts, body) = response.into_parts();
     if body.is_end_stream() {
-        if let Err(error) = archive.finish().await {
+        if let Err(error) = archive.finish(policy.jobs.now()).await {
             policy.failed("finish", &error);
         }
         return axum::response::Response::from_parts(parts, body);
@@ -204,7 +209,7 @@ async fn archive_response(
                 yield frame;
             }
             if let Some(mut exchange) = archive
-                && let Err(error) = exchange.finish().await
+                && let Err(error) = exchange.finish(policy.jobs.now()).await
             {
                 policy.failed("finish", &error);
             }
@@ -221,7 +226,7 @@ pub(super) struct Exchange {
     directory: PathBuf,
     metadata: serde_json::Value,
     response: tokio::fs::File,
-    started: Instant,
+    started: SystemTime,
     bytes: usize,
 }
 
@@ -232,12 +237,13 @@ impl Exchange {
         method: &str,
         body: &Bytes,
         headers: &HeaderMap,
+        started: SystemTime,
     ) -> io::Result<Self> {
         let root = root.to_owned();
         let body = body.clone();
         let mut metadata = json!({
             "version": 1, "path": path, "method": method, "complete": false,
-            "started_unix_ms": UnixMillis::now().unwrap_or_default().0,
+            "started_unix_ms": UnixMillis::from(started).0,
             "request_bytes": body.len(),
             "request_content_type": headers.get("content-type").and_then(|value| value.to_str().ok()),
             "request_content_encoding": headers.get("content-encoding").and_then(|value| value.to_str().ok()),
@@ -268,7 +274,7 @@ impl Exchange {
             directory,
             metadata,
             response: tokio::fs::File::from_std(response),
-            started: Instant::now(),
+            started,
             bytes: 0,
         })
     }
@@ -295,10 +301,12 @@ impl Exchange {
         Ok(())
     }
 
-    pub(super) async fn finish(&mut self) -> io::Result<()> {
+    pub(super) async fn finish(&mut self, now: SystemTime) -> io::Result<()> {
         self.response.sync_all().await?;
         self.metadata["response_bytes"] = json!(self.bytes);
-        self.metadata["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        // A wall clock stepped backwards reads as no time at all.
+        let duration = now.duration_since(self.started).unwrap_or_default();
+        self.metadata["duration_ms"] = json!(duration.as_millis() as u64);
         self.metadata["complete"] = json!(true);
         self.save().await
     }

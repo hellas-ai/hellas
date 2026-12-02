@@ -12,11 +12,11 @@ use hellas_rpc::provenance::{ExecutionProvenance, parse_public_key};
 
 use serde_json::Value as JsonValue;
 
-use super::{json_error, next_id, now_unix, sse_data, sse_event_data, sse_response};
+use super::{json_error, next_id, sse_data, sse_event_data, sse_response, unix_seconds};
 
-/// The response ids and creation time `prefix` names for one request.
-pub(super) fn render_context(prefix: &str) -> RenderContext {
-    RenderContext::new(next_id(prefix), next_id("msg"), now_unix())
+/// The response ids `prefix` names and creation time `now` for one request.
+pub(super) fn render_context(prefix: &str, now: std::time::SystemTime) -> RenderContext {
+    RenderContext::new(next_id(prefix), next_id("msg"), unix_seconds(now) as i64)
 }
 
 /// Serve one wire-format request on `backend`: parse it, run it, render the

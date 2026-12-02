@@ -9,10 +9,13 @@ use futures::StreamExt;
 use tower::ServiceExt;
 
 fn policy(directory: &Path) -> Policy {
-    Policy::new(ArchiveOptions {
-        directory: directory.into(),
-        zdr: false,
-    })
+    Policy::new(
+        ArchiveOptions {
+            directory: directory.into(),
+            zdr: false,
+        },
+        crate::test_support::jobs(),
+    )
 }
 
 async fn exchange(directory: &Path) -> Exchange {
@@ -22,6 +25,7 @@ async fn exchange(directory: &Path) -> Exchange {
         "POST",
         &Bytes::from_static(b"synthetic request"),
         &HeaderMap::new(),
+        std::time::SystemTime::UNIX_EPOCH,
     )
     .await
     .unwrap()
@@ -38,10 +42,13 @@ fn router(directory: &Path, required: bool) -> Router {
             post(|body: Bytes| async move { (StatusCode::TOO_MANY_REQUESTS, body) }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            Policy::new(ArchiveOptions {
-                directory: directory.into(),
-                zdr: required,
-            }),
+            Policy::new(
+                ArchiveOptions {
+                    directory: directory.into(),
+                    zdr: required,
+                },
+                crate::test_support::jobs(),
+            ),
             record,
         ))
 }

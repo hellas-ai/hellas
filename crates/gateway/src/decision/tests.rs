@@ -85,7 +85,7 @@ async fn app(work: Arc<Fake>) -> Router {
             max_tokens: 128,
         })],
         work,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await

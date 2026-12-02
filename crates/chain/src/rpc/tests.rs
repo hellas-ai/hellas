@@ -16,6 +16,7 @@ use commonware_codec::Encode as _;
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
 use commonware_runtime::{Handle, Supervisor as _};
+use hellas_channel::test_support::context;
 use hellas_kernel::{BlockHash, BlockHeight, Context as KernelContext, PartyAuth};
 use std::collections::BTreeSet;
 
@@ -191,7 +192,8 @@ fn answer_at_the_next_blocks_deadline_is_refused() {
         run_qmdb(move |runtime| async move {
             let fixture = response_fixture_at(runtime, "response_deadline", 1, Some(tip)).await;
             let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-            let rpc = crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx);
+            let rpc =
+                crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx, context());
             let mut bytes = vec![0; hellas_kernel::Move::MAX_ENCODED_SIZE];
             let written = fixture.cases.valid.write_to(&mut bytes);
             bytes.truncate(written);
@@ -244,7 +246,8 @@ fn round7_general_ids_cannot_block_response() {
     run_qmdb(|runtime| async move {
         let fixture = response_fixture(runtime, "round7_response_source_isolation").await;
         let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-        let rpc = crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx);
+        let rpc =
+            crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx, context());
         let general = hellas_kernel::test_support::valid_open_tx().expect("general tx fixture");
         let mut general_bytes = vec![0; hellas_kernel::Tx::MAX_ENCODED_SIZE];
         let written = general.write_to(&mut general_bytes);
@@ -440,7 +443,7 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
         let written = tx.write_to(&mut bytes);
         bytes.truncate(written);
         let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-        let rpc = crate::server::LightClientRpc::new(fixture.client, activity_tx);
+        let rpc = crate::server::LightClientRpc::new(fixture.client, activity_tx, context());
         let error = LightClientHandler::submit_tx(
             &rpc,
             SubmitTxRequest {

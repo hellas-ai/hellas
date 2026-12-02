@@ -64,7 +64,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             records::{Offer, SignedOffer},
         };
         use {hellas_authority::test_support::definition, hellas_channel::test_support::network};
-        let now = hellas_auth::authority::UnixMillis::now().unwrap_or_default();
+        let now = hellas_channel::test_support::now();
         let grant = definition(GrantId([1; 16]), principal(1).0);
         let grant_policy = grant.policies[0].invocation_policy.clone();
         let grant_runner = hellas_auth::PublicKey::Secp256k1(
@@ -85,7 +85,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             Arc::new(producer.clone()),
             super::recovery::Backend::default(),
             vec![],
-            Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
+            Arc::new(hellas_channel::test_support::now),
             hellas_authority::test_support::content_store(&fixture.root.path().join("grants")).await,
         )
         .unwrap();

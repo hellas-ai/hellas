@@ -60,6 +60,7 @@ fn options(f: &Fixture) -> Options {
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
+        context: hellas_channel::test_support::context(),
         prover: None,
         chain: crate::test_support::chain_dir(
             home.as_ref(),

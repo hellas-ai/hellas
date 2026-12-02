@@ -402,14 +402,11 @@ async fn content_daemon(
         &home.child("authority"),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
-        hellas_auth::authority::UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(
-        store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap()),
-    );
+    let node = NodeCoordinator::new(store, Arc::new(hellas_channel::test_support::now));
     let chain = hellas_chain::chain_dir::ChainDir::open(
         &home,
         &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
@@ -420,6 +417,7 @@ async fn content_daemon(
             discovery: false,
             endpoint,
             remote_control: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover: None,
             home,
             signer,

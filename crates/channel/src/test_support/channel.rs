@@ -104,9 +104,7 @@ pub fn payload_at(height: u64) -> [u8; 32] {
 
 /// The local clock, as a fixture block's certified timestamp.
 pub fn now_ms() -> u64 {
-    hellas_auth::authority::UnixMillis::now()
-        .expect("the local clock reads")
-        .0
+    super::now().0
 }
 
 /// A proof-checked read of one edge and its optional contest at the given height.

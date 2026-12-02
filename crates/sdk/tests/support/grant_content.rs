@@ -79,7 +79,7 @@ impl Fixture {
             (vec![], 2),
         )
         .await;
-        let now = UnixMillis::now().unwrap();
+        let now = hellas_channel::test_support::now();
         let calls = Arc::new(AtomicUsize::new(0));
         let backend = Backend {
             calls: calls.clone(),

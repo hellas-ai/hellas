@@ -3,6 +3,7 @@ use crate::daemon_config::{Document, Listener};
 use crate::{BackendEntry, ExecutorGateway};
 use arc_swap::ArcSwap;
 use axum::{Router, extract::Request, response::Response};
+use commonware_runtime::Supervisor as _;
 use futures::FutureExt;
 use hellas_auth::authority::{AuthenticatedCaller, AuthenticatedSession, GrantId, Revision};
 use hellas_authority::{model::grant::configuration::ConfigurationDocument, node::NodeCoordinator};
@@ -152,7 +153,7 @@ impl Core {
             options.prover = None;
         }
         let limit = Arc::new(RequestLimit::default());
-        let jobs = Arc::new(Jobs::new(limit.clone()));
+        let jobs = Arc::new(Jobs::new(limit.clone(), options.context.child("gateway")));
         let work = ExecutorGateway::prepare(
             BTreeMap::new(),
             options.signer.clone(),
@@ -649,6 +650,7 @@ impl Core {
                         directory: self.runtime.options.home.join("gateway-archive"),
                         zdr: *zdr,
                     },
+                    self.jobs.clone(),
                     *require_auth,
                 )
                 .await?,
@@ -839,6 +841,7 @@ mod tests {
                 discovery: false,
                 endpoint: None,
                 remote_control: Default::default(),
+                context: hellas_channel::test_support::context(),
                 prover: None,
                 chain: crate::test_support::chain_dir(
                     root.path(),

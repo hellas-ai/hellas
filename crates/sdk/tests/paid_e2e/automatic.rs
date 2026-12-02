@@ -405,8 +405,7 @@ impl Provider {
         )
         .await
         .unwrap();
-        let authority =
-            NodeCoordinator::new(store, Arc::new(|| UnixMillis::now().unwrap_or_default()));
+        let authority = NodeCoordinator::new(store, Arc::new(hellas_channel::test_support::now));
         let key = Arc::new(ProducerSigningKey::from_secret_bytes([2; 32]).unwrap());
         let content = hellas_channel::test_support::channel::content_store(root).await;
         let grants = hellas_authority::grant_service::GrantService::from_node(
@@ -2152,7 +2151,7 @@ fn grant_composition<'a>(
         let credential =
             common_node::execution_credential(&node, secret, subject, definition.id).await;
         let caller = hellas_authority::test_support::session(&node, secret).await;
-        let now = UnixMillis::now().unwrap();
+        let now = hellas_channel::test_support::now();
         let signed = SignedOffer::sign(
             Offer {
                 network: hellas_authority::model::grant::grant_network(),
