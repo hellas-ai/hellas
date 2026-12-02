@@ -477,7 +477,7 @@ pub struct Controls<'a> {
 }
 
 /// `operation` until `deadline`, waited on `context`.
-pub(crate) async fn within<T>(
+pub async fn within<T>(
     context: &commonware_runtime::tokio::Context,
     deadline: Option<SystemTime>,
     operation: impl std::future::Future<Output = T>,

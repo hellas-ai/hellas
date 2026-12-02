@@ -154,7 +154,7 @@ impl WorkRouter {
                     );
                     handshake::acknowledge(&mut send, handshake::Framing::Substream).await?;
                     // The session ends at its expiry on the node's clock.
-                    let expiry = (grants.node().context(), SystemTime::from(session.expires()));
+                    let expiry = SystemTime::from(session.expires());
                     Ok((
                         Funding::Grants(grants.for_session(session, binding, authorization)),
                         Some(expiry),
@@ -170,10 +170,11 @@ impl WorkRouter {
         drop(pending);
         let connection = lease.connection.clone();
         let cancellation = lease.cancellation.clone();
+        let context = self.context.clone();
         lease.expiry = Some(tokio::spawn(async move {
             let expiry = async {
                 match expiry {
-                    Some((context, deadline)) => context.sleep_until(deadline).await,
+                    Some(deadline) => context.sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
             };

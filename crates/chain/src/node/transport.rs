@@ -26,7 +26,6 @@ pub(super) struct Lease {
     pub(super) network: Network,
     endpoint: iroh::Endpoint,
     thread: StdMutex<Option<std::thread::JoinHandle<()>>>,
-    runtime: Arc<RuntimeGuard>,
 }
 struct HaltOnExit(Arc<Readiness>);
 impl Drop for HaltOnExit {
@@ -102,7 +101,7 @@ impl FullNode {
                         }
                     };
                     let _halt = HaltOnExit(core.readiness.clone());
-                    let _ = started.send(Ok((core.clone(), network.clone(), Arc::new(RuntimeGuard(Some(context.child("lifetime")))))));
+                    let _ = started.send(Ok((core.clone(), network.clone())));
                     let mut tasks = std::mem::take(&mut *core.tasks.lock().unwrap());
                     serving.spawn(serve(SyncService::new(&core, network.clone()), network.clone()));
                     let done = futures_util::future::select_all(tasks.0.iter_mut());
@@ -118,7 +117,7 @@ impl FullNode {
                 });
             })
             .map_err(storage)?;
-        let (core, network, runtime) = ready
+        let (core, network) = ready
             .await
             .map_err(|_| storage("chain startup task stopped"))??;
         let node = Self(Arc::new(Lease {
@@ -128,7 +127,6 @@ impl FullNode {
             network,
             config: retained_config,
             thread: StdMutex::new(Some(thread)),
-            runtime,
         }));
         starting.disarm();
         Ok(node)
@@ -194,7 +192,7 @@ impl FullNode {
     }
     fn read_view(&self) -> ChainView {
         let client = self.0.core.client.clone();
-        ChainView(client.retain_node(self.0.runtime.clone(), self.0.network.clone()))
+        ChainView(client.retain_node(self.0.network.clone()))
     }
 
     pub fn endpoint_addr(&self) -> iroh::EndpointAddr {

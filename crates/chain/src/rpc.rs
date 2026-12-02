@@ -57,10 +57,9 @@ pub struct LocalLightClient {
     readiness: Option<std::sync::Arc<crate::node::Readiness>>,
     chain_indexer: ChainIndexer,
     consensus_info: ConsensusInfo,
+    /// A full node's network, which also holds its runtime alive for reads.
     #[cfg(feature = "full-node")]
     history: Option<crate::node::replication::Network>,
-    #[cfg(feature = "full-node")]
-    runtime: Option<std::sync::Arc<crate::node::RuntimeGuard>>,
 }
 
 #[derive(Clone)]
@@ -93,8 +92,6 @@ impl LocalLightClient {
             chain_indexer,
             consensus_info,
             #[cfg(feature = "full-node")]
-            runtime: None,
-            #[cfg(feature = "full-node")]
             history: None,
         }
     }
@@ -119,19 +116,13 @@ impl LocalLightClient {
                 runtime,
             },
             readiness: Some(readiness),
-            runtime: None,
             #[cfg(feature = "full-node")]
             history: None,
         }
     }
 
     #[cfg(feature = "full-node")]
-    pub(crate) fn retain_node(
-        mut self,
-        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
-        history: crate::node::replication::Network,
-    ) -> Self {
-        self.runtime = Some(runtime);
+    pub(crate) fn retain_node(mut self, history: crate::node::replication::Network) -> Self {
         self.history = Some(history);
         self
     }

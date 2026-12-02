@@ -272,7 +272,7 @@ pub async fn connect_local(
         let stream = hellas_wire::local::connect_stream(path)
             .await
             .map_err(|_| unavailable())?;
-        authenticate_tls(stream, config, server, authority, credential, key).await
+        connect_tls(stream, config, server, authority, credential, key).await
     };
     tokio::select! {
         connected = connecting => connected,
@@ -322,33 +322,8 @@ pub async fn connect_iroh(
 
 /// Connect local TLS before sending any application credential. The supplied trust
 /// store, server name and authority must be independently configured by the caller.
-/// The handshake ends at its deadline on `context`.
+/// Unbounded: the caller bounds the handshake once.
 pub async fn connect_tls<S>(
-    context: &commonware_runtime::tokio::Context,
-    stream: S,
-    config: Arc<hellas_wire::tls::ClientConfig>,
-    server: hellas_wire::tls::ServerName<'static>,
-    authority: AuthorityId,
-    credential: &CredentialSecret,
-    key: SessionKey<'_>,
-) -> Result<
-    (
-        HostControlClientImpl<hellas_wire::mux::MuxTransport>,
-        SessionChallenge,
-    ),
-    WireStatus,
->
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::select! {
-        connected = authenticate_tls(stream, config, server, authority, credential, key) => connected,
-        () = context.sleep(HANDSHAKE_TIMEOUT) => Err(denied()),
-    }
-}
-
-/// The unbounded TLS and application handshake; callers bound it once.
-async fn authenticate_tls<S>(
     stream: S,
     config: Arc<hellas_wire::tls::ClientConfig>,
     server: hellas_wire::tls::ServerName<'static>,

@@ -143,20 +143,17 @@ pub(crate) async fn within<T>(
     stage: &'static str,
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let Some(deadline) = deadline else {
-        return work.await;
-    };
     // Boxed: callers bound whole stages, whose state must not be copied
     // through this frame.
-    let work = Box::pin(work);
-    let result = tokio::select! {
-        result = work => result,
-        () = context.sleep_until(deadline) => return Err(PaidClientError::Timeout { stage }),
-    };
+    let result = crate::execution::within(context, deadline, Box::pin(work))
+        .await
+        .map_err(|_| PaidClientError::Timeout { stage })?;
     // A stage that gave up at this same deadline, such as source selection,
     // reports the operation's expiry rather than its own.
     match result {
-        Err(_) if context.current() >= deadline => Err(PaidClientError::Timeout { stage }),
+        Err(_) if deadline.is_some_and(|deadline| context.current() >= deadline) => {
+            Err(PaidClientError::Timeout { stage })
+        }
         result => result,
     }
 }

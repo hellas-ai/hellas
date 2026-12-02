@@ -164,7 +164,7 @@ fn stream_response_with_idle_timeout(
         let mut received = 0_usize;
 
         loop {
-            let idle = context.sleep_until(context.current() + idle_timeout);
+            let idle = context.sleep(idle_timeout);
             let next = tokio::select! {
                 next = chunks.next() => Some(next),
                 () = idle => None,

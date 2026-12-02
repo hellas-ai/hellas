@@ -1059,16 +1059,10 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
             .unwrap()
     }
 
-    let entry = |fixture: &Fixture| {
-        let mut backend = fixture.gateway.backends["test"].as_ref().clone();
-        if let BackendState::Grant(grant) = &mut backend.state {
-            grant.options.control_timeout = Duration::from_millis(500);
-        }
-        crate::BackendEntry {
-            backend,
-            evaluator: None,
-            max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
-        }
+    let entry = |fixture: &Fixture| crate::BackendEntry {
+        backend: fixture.gateway.backends["test"].as_ref().clone(),
+        evaluator: None,
+        max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
     };
     let work = ExecutorGateway::new(
         [

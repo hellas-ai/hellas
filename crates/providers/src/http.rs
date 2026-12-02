@@ -356,7 +356,7 @@ impl HttpFetchProvider {
             let mut upstream = response.bytes_stream();
             let mut received = 0usize;
             loop {
-                let idle = context.sleep_until(context.current() + IDLE);
+                let idle = context.sleep(IDLE);
                 let next = tokio::select! {
                     next = upstream.next() => Some(next),
                     () = idle => None,

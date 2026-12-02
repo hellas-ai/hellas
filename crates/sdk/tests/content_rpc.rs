@@ -8,7 +8,7 @@ use hellas_authority::{
     node::{NodeCoordinator, SessionKey},
     test_support as common,
 };
-use hellas_channel::test_support::{actors::ROOT, context};
+use hellas_channel::test_support::actors::ROOT;
 use hellas_rpc::ContentRef;
 use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
 use hellas_store::content::*;
@@ -40,7 +40,6 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         tokio::io::duplex(hellas_wire::transport::DEFAULT_STREAM_WINDOW as usize);
     let serving = tokio::spawn(async move { control.serve_tls(server_stream, server).await });
     let (client, _) = connect_tls(
-        &context(),
         client,
         client_config,
         name,

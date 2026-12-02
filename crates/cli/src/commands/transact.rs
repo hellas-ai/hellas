@@ -398,15 +398,9 @@ async fn within<T>(
     deadline: Option<SystemTime>,
     work: impl std::future::Future<Output = super::CliResult<T>>,
 ) -> super::CliResult<T> {
-    let Some(deadline) = deadline else {
-        return work.await;
-    };
-    tokio::select! {
-        result = work => result,
-        () = context.sleep_until(deadline) => {
-            Err(ExecutionError::Stopped(RequestStopped::Deadline).into())
-        }
-    }
+    hellas_sdk::execution::within(context, deadline, work)
+        .await
+        .map_err(ExecutionError::Stopped)?
 }
 
 /// A resolved backend and the command-owned attempt.
