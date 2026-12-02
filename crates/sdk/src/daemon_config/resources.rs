@@ -1,11 +1,11 @@
 use super::*;
 use hellas_auth::{Digest, authority::Revision};
+use hellas_authority::model::grant::responses::ResponsesResource;
 use hellas_authority::model::grant::{
     configuration::{ConfiguredBudget, NodeConfiguration},
     pricing::{Pricing, UnitPrice},
     records::{ConfigChange, GrantPolicy},
     resource::{AccountingProfile, HttpsResource, PathModelPolicy},
-    responses::ResponsesResource,
 };
 use hellas_client::model::ModelSpec;
 use hellas_gateway::Presentation;
@@ -42,8 +42,26 @@ pub enum ResourceKind {
     },
     Responses {
         responses: ResponsesResource,
+        #[serde(default)]
+        limits: ResponsesLimits,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponsesLimits {
+    pub max_request_body_bytes: std::num::NonZeroU32,
+    pub max_output_events: std::num::NonZeroU32,
+}
+
+impl Default for ResponsesLimits {
+    fn default() -> Self {
+        Self {
+            max_request_body_bytes: std::num::NonZeroU32::new(64 << 10).unwrap(),
+            max_output_events: std::num::NonZeroU32::new(4096).unwrap(),
+        }
+    }
+}
+
 fn account_backed(https: &HttpsResource, credentials: &[Credential]) -> bool {
     credentials.iter().any(|credential| {
         credential.allowed_origins.contains(&https.origin)
@@ -256,6 +274,13 @@ impl Document {
     }
 }
 impl Resource {
+    /// Derive the signed resource terms for one explicitly configured Fetch backend.
+    pub fn fetch_policy(&self, backend: &Backend) -> Result<GrantPolicy, crate::daemon::Error> {
+        if !matches!(backend.kind, BackendKind::Fetch { .. }) {
+            return Err("expected a Fetch backend".into());
+        }
+        self.policy(backend, &[], &Default::default(), false)
+    }
     fn policy(
         &self,
         backend: &Backend,
@@ -314,15 +339,35 @@ impl Resource {
                             (Some(https.clone()), None)
                         }
                         (
-                            ResourceKind::Responses { responses },
+                            ResourceKind::Responses { responses, limits },
                             Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. },
-                        ) => (None, Some(responses.clone())),
+                        ) => (None, Some((responses, limits))),
                         _ => return Err("resource and backend protocols disagree".into()),
                     };
                     let mut policy = backend.fetch_policy()?;
                     if !model_route {
+                        let limits = responses.map(|(_, limits)| *limits).unwrap_or_default();
+                        let body_bytes = limits.max_request_body_bytes.get();
+                        if body_bytes as usize > hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+                            return Err(
+                                "request body limit exceeds the Fetch protocol maximum".into()
+                            );
+                        }
+                        if limits.max_output_events.get() as usize
+                            > hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS
+                        {
+                            return Err("event limit exceeds the Fetch protocol maximum".into());
+                        }
+                        // The signed request envelope encodes its payload as CBOR
+                        // integers (up to two bytes per octet), plus signatures,
+                        // route, manifest and canonical invocation policy.
+                        let prepared_bytes = if responses.is_some() {
+                            2 * body_bytes + (64 << 10)
+                        } else {
+                            128 << 10
+                        };
                         policy.limits = Limits {
-                            max_upload_bytes: 128 << 10,
+                            max_upload_bytes: u64::from(prepared_bytes),
                             max_output_bytes: if responses.is_some() {
                                 1 << 20
                             } else {
@@ -335,24 +380,29 @@ impl Resource {
                             if let Admission::Fetch { admission } = admission {
                                 admission.limits =
                                     hellas_rpc::protocol::invocation::fetch::FetchLimits {
-                                        max_request_body_bytes: 64 << 10,
-                                        max_output_events: 4096,
+                                        max_request_body_bytes: body_bytes,
+                                        max_output_events: limits.max_output_events.get(),
                                         max_spool_bytes: if responses.is_some() {
                                             4 << 20
                                         } else {
                                             8 << 20
                                         },
                                         max_encoded_result_frame: 4 << 20,
-                                        max_encoded_prepared_input: 128 << 10,
+                                        max_encoded_prepared_input: prepared_bytes,
                                     };
                             }
                         }
                     }
-                    (policy, None, https, responses)
+                    (
+                        policy,
+                        None,
+                        https,
+                        responses.map(|(resource, _)| resource.clone()),
+                    )
                 }
                 _ => return Err("resource and backend protocols disagree".into()),
             };
-        Ok(GrantPolicy {
+        let policy = GrantPolicy {
             resource: self.resource,
             account: self.account,
             revision: Revision(1),
@@ -366,6 +416,8 @@ impl Resource {
                 revision: Revision(1),
                 rates: self.rates.clone(),
             },
-        })
+        };
+        policy.validate()?;
+        Ok(policy)
     }
 }

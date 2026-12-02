@@ -2,11 +2,15 @@
 use anyhow::{Context, Result, ensure};
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
+use hellas_authority::model::grant::responses::ResponsesResource;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
 use hellas_sdk::daemon::{Core, Options};
-use hellas_sdk::daemon_config::{Backend, BackendKind, Document, Listener};
+use hellas_sdk::daemon_config::{
+    Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
+};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -70,6 +74,20 @@ pub enum BackendCommand {
         url: String,
         #[arg(long)]
         key_file: PathBuf,
+    },
+    /// Share a bounded OpenAI Platform Responses resource over Work.
+    AddResponses {
+        name: String,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        max_output_tokens: NonZeroU32,
+        #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
+        max_request_body_bytes: NonZeroU32,
+        #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
+        max_output_events: NonZeroU32,
     },
     Rm {
         name: String,
@@ -442,6 +460,40 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             key_file,
         }) => {
             expand_upstream(document, &name, &url, &key_file)?;
+        }
+        Edit::Backend(BackendCommand::AddResponses {
+            name,
+            key_file,
+            model,
+            max_output_tokens,
+            max_request_body_bytes,
+            max_output_events,
+        }) => {
+            validate_name(&name)?;
+            let resource = Resource::new(
+                name.clone(),
+                name.clone(),
+                ResourceKind::Responses {
+                    responses: ResponsesResource {
+                        model,
+                        max_output_tokens: max_output_tokens.get(),
+                        settings: Default::default(),
+                    },
+                    limits: ResponsesLimits {
+                        max_request_body_bytes,
+                        max_output_events,
+                    },
+                },
+            );
+            hellas_share::ResponsesUpstream {
+                service: name,
+                method: "responses".into(),
+                upstream: Upstream::OpenaiResponses {
+                    secret: Some(key(&key_file)?),
+                },
+                max_in_flight: NonZeroUsize::MIN,
+            }
+            .configure(document, resource)?;
         }
         Edit::Backend(BackendCommand::Rm { name }) => document
             .remove_backend(&name)
@@ -1277,6 +1329,96 @@ mod tests {
         .await
         .unwrap();
         assert!(document.routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn responses_backend_flags_set_resource_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("key");
+        hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
+        for (flags, expected) in [
+            (vec![], (65536, 4096)),
+            (
+                vec![
+                    "--max-request-body-bytes",
+                    "262144",
+                    "--max-output-events",
+                    "6000",
+                ],
+                (262144, 6000),
+            ),
+        ] {
+            let args = [
+                "hellas",
+                "backend",
+                "add-responses",
+                "account",
+                "--key-file",
+                key.to_str().unwrap(),
+                "--model",
+                "fixture",
+                "--max-output-tokens",
+                "17",
+            ];
+            let parsed = crate::Cli::try_parse_from(args.into_iter().chain(flags)).unwrap();
+            let crate::Commands::Backend { command, .. } = parsed.command else {
+                unreachable!()
+            };
+            let mut doc = Document::default();
+            apply(
+                &mut doc,
+                Edit::Backend(command),
+                &model_context(root.path()),
+            )
+            .await
+            .unwrap();
+            let ResourceKind::Responses { responses, limits } = &doc.resources[0].kind else {
+                unreachable!()
+            };
+            assert_eq!(
+                (responses.model.as_str(), responses.max_output_tokens),
+                ("fixture", 17)
+            );
+            assert_eq!(
+                (
+                    limits.max_request_body_bytes.get(),
+                    limits.max_output_events.get()
+                ),
+                expected
+            );
+            let policy = doc.resources[0]
+                .fetch_policy(&doc.backends["account"])
+                .unwrap()
+                .invocation_policy;
+            let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
+                &policy.admissions[..]
+            else {
+                unreachable!()
+            };
+            assert_eq!(admission.limits.max_output_events, expected.1);
+            let signer = hellas_auth::ProducerSigningKey::from_secret_bytes([7; 32]).unwrap();
+            let mut body = br#"{"model":"fixture","input":"x","max_output_tokens":17}"#.to_vec();
+            body.resize(expected.0 as usize, b' ');
+            let events = hellas_rpc::fetch::build_input_events_with_retention(
+                "account",
+                "responses",
+                &body,
+                admission.contract.manifest_id(),
+                hellas_rpc::Assurance::ProducerSigned,
+                &signer,
+                hellas_rpc::Retention::Ephemeral,
+            )
+            .unwrap();
+            let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
+                &events,
+                &admission.contract,
+                signer.public_key(),
+                policy.canonical_bytes().unwrap(),
+                [9; 32],
+            )
+            .unwrap();
+            policy.admit(&prepared, &signer.public_key()).unwrap();
+        }
     }
 
     #[test]

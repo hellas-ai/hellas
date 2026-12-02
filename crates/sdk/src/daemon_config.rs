@@ -7,7 +7,7 @@ mod entries;
 mod fetch;
 mod resources;
 pub use hellas_channel::model::acceptance::PaidAcceptance;
-pub use resources::{Resource, ResourceKind};
+pub use resources::{Resource, ResourceKind, ResponsesLimits};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,9 +154,7 @@ pub enum Upstream {
         secret: Option<String>,
     },
     /// The host owns this bounded Responses implementation and its credentials.
-    ExternalResponses {
-        contract: hellas_rpc::FetchContract,
-    },
+    ExternalResponses { contract: hellas_rpc::FetchContract },
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

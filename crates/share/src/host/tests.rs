@@ -487,6 +487,7 @@ fn share_document(key: &str) -> anyhow::Result<Document> {
             account,
             kind: ResourceKind::Responses {
                 responses: responses_resource(),
+                limits: Default::default(),
             },
             config_change: Default::default(),
             rates: pricing().rates,

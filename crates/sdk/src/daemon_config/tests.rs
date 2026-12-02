@@ -311,6 +311,7 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
         "operator".into(),
         "operator".into(),
         ResourceKind::Responses {
+            limits: Default::default(),
             responses: ResponsesResource {
                 model: "one".into(),
                 max_output_tokens: 64,

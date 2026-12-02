@@ -60,17 +60,18 @@ impl ResponsesUpstream {
         {
             backends.push(id.clone());
         }
-        candidate.backends.insert(
-            id,
-            Backend {
-                max_in_flight: self.max_in_flight,
-                kind: BackendKind::Fetch {
-                    service: self.service,
-                    method: self.method,
-                    upstream: self.upstream,
-                },
+        let backend = Backend {
+            max_in_flight: self.max_in_flight,
+            kind: BackendKind::Fetch {
+                service: self.service,
+                method: self.method,
+                upstream: self.upstream,
             },
-        );
+        };
+        resource
+            .fetch_policy(&backend)
+            .map_err(anyhow::Error::from_boxed)?;
+        candidate.backends.insert(id, backend);
         if let Some(old) = candidate
             .resources
             .iter_mut()
