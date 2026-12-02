@@ -25,11 +25,10 @@ pub struct PaidTerms {
 
 impl PaidTerms {
     pub fn for_resource(self, resource: &GrantPolicy) -> Result<PaidPolicy> {
-        anyhow::ensure!(resource.responses.is_some() && resource.https.is_none()
-            && resource.invocation_policy.admissions.iter().all(|a| matches!(a,
-                hellas_rpc::protocol::invocation::Admission::Fetch { admission }
-                    if admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-            )), "publishing a shared offer requires a bounded Responses resource");
+        anyhow::ensure!(
+            resource.responses.is_some(),
+            "publishing a shared offer requires a Responses resource"
+        );
         let policy = PaidPolicy {
             channel_policy: self.channel_policy,
             fixed_price: self.fixed_price,

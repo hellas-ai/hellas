@@ -459,7 +459,6 @@ where
     Ok(())
 }
 
-/// Submit only the retained credential's verifier and confirm the exact durable record.
 async fn offline(
     command: AdminCommand,
     identity: &LocalIdentity,

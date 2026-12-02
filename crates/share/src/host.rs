@@ -20,10 +20,6 @@ impl ResponsesUpstream {
             matches!(resource.kind, ResourceKind::Responses { .. }),
             "expected a Responses resource"
         );
-        ensure!(
-            !matches!(self.upstream, Upstream::Http { .. }),
-            "expected a Responses upstream"
-        );
         if let Some(existing) = document.backends.get(&resource.backend) {
             ensure!(
                 matches!(&existing.kind, BackendKind::Fetch { service, method, .. } if service == &self.service && method == &self.method),
