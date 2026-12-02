@@ -78,6 +78,7 @@ hellas-rpc = { workspace = true, default-features = false, features = [
     "host-control",
 ] }
 hellas-sdk = { workspace = true, default-features = false }
+hellas-share.workspace = true
 hellas-store = { workspace = true }
 hellas-wire = { workspace = true, features = [
     "unix",

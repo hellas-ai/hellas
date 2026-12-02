@@ -28,6 +28,7 @@ use tokio::{sync::Semaphore, time::Instant};
 
 use crate::application_handshake as handshake;
 mod admission;
+pub mod admin;
 pub mod bootstrap;
 mod content;
 mod daemon;

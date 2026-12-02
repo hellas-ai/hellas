@@ -2,8 +2,8 @@ use super::{AdminArgs, AdminCommand, OfflineArgs};
 use crate::commands::contributions::offer_fingerprints;
 use anyhow::{Context, Result, ensure};
 use hellas_auth::authority::{
-    AdministrationCommand, AdministrationRecord, Credential, CredentialCommand, CredentialHolder,
-    CredentialId, GrantCommand, GrantId, GrantSpec, NodeKey, Ownership, Revision,
+    AdministrationRecord, Credential, CredentialHolder, CredentialId, GrantCommand, GrantId,
+    GrantSpec, NodeKey, Ownership, Revision,
 };
 use hellas_authority::model::grant::admin::{
     MAX_ADMIN_BYTES, WorkControlCommand, WorkControlReply,
@@ -11,19 +11,19 @@ use hellas_authority::model::grant::admin::{
 use hellas_authority::model::grant::records::{decode_enrollment, grant_transport};
 use hellas_private::StoreLocation;
 use hellas_rpc::{
-    pb::host::{
-        BindProviderRequest, GetHostStatusRequest, GrantControlRequest, InspectAuthorityRequest,
-        IssueCredentialRequest, RevokeCredentialRequest, WorkControlRequest,
-    },
-    protocol::value::{canonical_dag_cbor, decode_dag_cbor},
+    pb::host::{BindProviderRequest, GetHostStatusRequest, RevokeCredentialRequest},
+    protocol::value::decode_dag_cbor,
     services::host_control::HostControlClientImpl,
 };
 use hellas_sdk::identity::LocalIdentity;
-use hellas_sdk::node_control::{self, profile};
+use hellas_sdk::node_control::{
+    self,
+    admin::{grant, inspect, issue, work},
+    profile,
+};
 mod share;
 use hellas_wire::{ServiceMarker, StreamTransport};
-use share::ShareRequest;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(
@@ -113,26 +113,14 @@ pub async fn share(
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
 ) -> Result<()> {
-    let contact = hellas_sdk::contact::Contact::decode(&args.to)?;
-    let request = ShareRequest {
-        knowingly_unsafe: args.knowingly_unsafe,
-        contact: contact.card,
-        holder: contact.holder,
-        resource: args.resource,
-        limits: args.limits,
-        max_job: args.max_job,
-        expires: args.expires,
-        label: args.label,
-        out: args.out,
-    };
     connected(
         Connection {
-            profile: args.profile,
-            control_socket: args.control_socket,
+            profile: args.profile.clone(),
+            control_socket: args.control_socket.clone(),
             node_enrollment: None,
             addresses: vec![],
         },
-        Operation::Share(request),
+        Operation::Share(args),
         identity,
         passkey,
         home,
@@ -176,7 +164,7 @@ enum Operation {
         super::super::daemon::ModelContext,
     ),
     Admin(AdminCommand),
-    Share(ShareRequest),
+    Share(super::ShareArgs),
 }
 
 async fn connected(
@@ -341,18 +329,7 @@ where
         }
         AdminCommand::Inspect { command } => {
             let query: hellas_auth::authority::InspectionQuery = read(&command)?;
-            let response = client
-                .inspect_authority(InspectAuthorityRequest {
-                    authorization: authorization.0.to_vec(),
-                    query: canonical_dag_cbor(&query)?,
-                })
-                .await?;
-            ensure!(
-                response.reply.len() <= MAX_ADMIN_BYTES,
-                "authority reply exceeds limit"
-            );
-            let inspection: hellas_auth::authority::AuthorityInspection =
-                decode_dag_cbor(&response.reply)?;
+            let inspection = inspect(&client, authorization, query).await?;
             println!("{}", serde_json::to_string(&inspection)?);
         }
         AdminCommand::BindProvider { enrollment } => {
@@ -372,12 +349,7 @@ where
         }
         AdminCommand::Grant { command } => {
             let value: GrantCommand = read(&command)?;
-            let response = client
-                .grant_control(GrantControlRequest {
-                    command: canonical_dag_cbor(&value)?,
-                })
-                .await?;
-            let record: AdministrationRecord = decode_dag_cbor(&response.reply)?;
+            let record = grant(&client, value).await?;
             println!("{}", serde_json::to_string(&record)?);
         }
         AdminCommand::IssueCredential {
@@ -433,6 +405,32 @@ where
             action,
         } => {
             let value: WorkControlCommand = match (action, command) {
+                (
+                    Some(super::WorkAction::Publish {
+                        resource,
+                        terms,
+                        expected_revision,
+                    }),
+                    _,
+                ) => {
+                    ensure!(
+                        offer_out.is_none(),
+                        "--offer-out requires Offers with one explicit allowance ID"
+                    );
+                    let revision = hellas_share::publish_paid(
+                        &client,
+                        authorization,
+                        &resource,
+                        read(&terms)?,
+                        Revision(expected_revision),
+                    )
+                    .await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&WorkControlReply::PaidPolicyChanged { revision })?
+                    );
+                    return Ok(());
+                }
                 (Some(super::WorkAction::CloseChannel { channel }), _) => {
                     WorkControlCommand::CloseChannel { channel }
                 }
@@ -462,62 +460,6 @@ where
 }
 
 /// Submit only the retained credential's verifier and confirm the exact durable record.
-async fn issue<T>(
-    client: &HostControlClientImpl<T>,
-    authorization: GrantId,
-    prepared: &Credential,
-) -> Result<()>
-where
-    T: StreamTransport + Send + Sync,
-    T::Stream: Send + 'static,
-{
-    let response = client
-        .issue_credential(IssueCredentialRequest {
-            authorization: authorization.0.to_vec(),
-            credential: canonical_dag_cbor(prepared)?,
-        })
-        .await?;
-    ensure!(
-        response.record.len() <= MAX_ADMIN_BYTES,
-        "credential reply exceeds limit"
-    );
-    let record: AdministrationRecord = decode_dag_cbor(&response.record)?;
-    let AdministrationCommand::Credential(CredentialCommand::Issue {
-        authorization: returned_authorization,
-        credential,
-    }) = record.command()
-    else {
-        anyhow::bail!("invalid credential issuance reply");
-    };
-    ensure!(
-        *returned_authorization == authorization && credential.as_ref() == prepared,
-        "credential issuance reply differs from request"
-    );
-    Ok(())
-}
-
-async fn work<T>(
-    client: &HostControlClientImpl<T>,
-    authorization: GrantId,
-    command: &WorkControlCommand,
-) -> Result<WorkControlReply>
-where
-    T: StreamTransport + Send + Sync,
-    T::Stream: Send + 'static,
-{
-    let response = client
-        .work_control(WorkControlRequest {
-            authorization: authorization.0.to_vec(),
-            command: canonical_dag_cbor(command)?,
-        })
-        .await?;
-    ensure!(
-        response.reply.len() <= MAX_ADMIN_BYTES,
-        "Work reply exceeds limit"
-    );
-    Ok(decode_dag_cbor(&response.reply)?)
-}
-
 async fn offline(
     command: AdminCommand,
     identity: &LocalIdentity,

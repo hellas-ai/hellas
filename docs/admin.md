@@ -378,9 +378,10 @@ hellas share --to hellas-contact:… --resource compute \
 
 `--resource` names a configured resource and defaults to the node's only one;
 its account comes from the node's configuration. `--profile` selects the node
-when more than one is paired. The command derives one pool, allowance and Auth
-grant per (authority, principal, resource). It creates the pool under the
-resource's configured account, then a subject budget with the supplied limits
+when more than one is paired. Each recipient gets one pool per upstream account,
+so sharing another resource on that account uses the same quota. The allowance
+and Auth grant identify the recipient and resource within the authority. The
+command creates the pool under the account, then a subject budget with the supplied limits
 and one job in flight. The allowance admits only that resource, including its
 configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
@@ -532,13 +533,16 @@ as Released and cancels running work and delivery. Grant revocation, expiry
 and resource quarantine stop work under either option. There is no separate
 resource history or document file.
 
-Embedders can build OpenAI Responses resources with
-`hellas_share::openai_document`, then open the same `hellas_sdk::daemon::Core`
-used by the CLI. The iroh listener uses the host's supplied enrollment and root
+Embedders use `hellas_share::ResponsesUpstream::configure` to add a Responses
+resource to a daemon document, then open `hellas_sdk::daemon::Core`.
+`hellas_share::prepare_grant` configures the recipient’s budgets and allowances
+and returns a device-bound bundle to store before issuing its credential.
+`hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
+approves a standing paid offer for the same catalogue policy. The terms file
+supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
-OpenAI grant resources require a `responses` block, also supplied by the `hellas-share` host
-options. For example, this resource fragment permits text requests for one exact model:
+OpenAI resources require a `responses` block. For example, this resource fragment permits text requests for one exact model:
 
 ```json
 {"responses":{"model":"configured-model","max_output_tokens":1024,"settings":{}}}

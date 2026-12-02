@@ -4,7 +4,9 @@
 // The SDK host's nested transport futures exceed rustc's default query depth.
 #![recursion_limit = "256"]
 
+mod grant;
 mod host;
-mod policy;
-pub use host::{OpenAiShareOptions, openai_document};
-pub use policy::{ResponsesPolicyOptions, responses_policy};
+pub use host::ResponsesUpstream;
+mod paid;
+pub use grant::{FriendGrant, PreparedGrant, ResourceGrant, prepare_grant};
+pub use paid::{PaidTerms, publish_paid};

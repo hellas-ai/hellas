@@ -8,6 +8,10 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+serde.workspace = true
+hellas-channel.workspace = true
+hellas-wire.workspace = true
 hellas-adaptors.workspace = true
 hellas-auth.workspace = true
 hellas-authority.workspace = true

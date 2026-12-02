@@ -3231,6 +3231,7 @@ dependencies = [
  "hellas-providers",
  "hellas-rpc",
  "hellas-sdk",
+ "hellas-share",
  "hellas-store",
  "hellas-wire",
  "hellas-xet",
@@ -3617,6 +3618,7 @@ dependencies = [
 name = "hellas-share"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "futures",
  "hellas-adaptors",
@@ -3632,10 +3634,12 @@ dependencies = [
  "hellas-rpc",
  "hellas-sdk",
  "hellas-store",
+ "hellas-wire",
  "iroh",
  "rcgen",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

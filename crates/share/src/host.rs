@@ -1,70 +1,98 @@
-//! A vendor account contributes ordinary daemon entries and authority terms.
+//! Add a shared Fetch resource to a daemon document.
+use anyhow::{Context, Result, ensure};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Document, Listener, Resource, ResourceKind, Upstream,
 };
+use std::num::NonZeroUsize;
 
-pub struct OpenAiShareOptions {
-    pub port: u16,
+pub struct ResponsesUpstream {
     pub service: String,
     pub method: String,
-    pub bearer_token: String,
-    pub resource: hellas_auth::authority::ResourceId,
-    pub account: hellas_auth::authority::ResourceId,
-    pub machine: hellas_authority::model::grant::configuration::ConfiguredBudget,
-    pub account_budget: hellas_authority::model::grant::configuration::ConfiguredBudget,
-    pub responses: hellas_authority::model::grant::responses::ResponsesResource,
-    pub pricing: hellas_authority::model::grant::pricing::Pricing,
-    pub max_job_millis: std::num::NonZeroU64,
-    pub max_in_flight: std::num::NonZeroUsize,
+    pub upstream: Upstream,
+    pub max_in_flight: NonZeroUsize,
 }
 
-/// The embedder supplies its enrollment and App Attest prover to the daemon's iroh listener.
-pub fn openai_document(options: OpenAiShareOptions) -> Result<Document, hellas_sdk::daemon::Error> {
-    // Reject an empty or malformed key before constructing a configuration candidate.
-    hellas_providers::OpenAiResponsesFetchProvider::with_bearer(options.bearer_token.clone())?;
-    let id = options.service.clone();
-    let document = Document {
-        listeners: [(
-            "work".into(),
-            Listener::Iroh {
-                chain: None,
-                port: options.port,
-                backends: vec![id.clone()],
-            },
-        )]
-        .into(),
-        backends: [(
-            id.clone(),
+impl ResponsesUpstream {
+    /// Attach the resource to the provider's Work listener. Keep the caller's
+    /// existing listeners, budgets and unrelated resources.
+    pub fn configure(self, document: &mut Document, resource: Resource) -> Result<()> {
+        ensure!(
+            matches!(resource.kind, ResourceKind::Responses { .. }),
+            "expected a Responses resource"
+        );
+        ensure!(
+            !matches!(self.upstream, Upstream::Http { .. }),
+            "expected a Responses upstream"
+        );
+        if let Some(existing) = document.backends.get(&resource.backend) {
+            ensure!(
+                matches!(&existing.kind, BackendKind::Fetch { service, method, .. } if service == &self.service && method == &self.method),
+                "resource backend belongs to another route"
+            );
+        }
+        if let Upstream::OpenaiResponses { secret: Some(key) } = &self.upstream {
+            hellas_providers::OpenAiResponsesFetchProvider::with_bearer(key.clone())?;
+        }
+        let mut candidate = document.clone();
+        let id = resource.backend.clone();
+        let listener = if let Some((_, work)) = candidate
+            .listeners
+            .iter_mut()
+            .find(|(_, listener)| matches!(listener, Listener::Iroh { .. }))
+        {
+            work
+        } else {
+            ensure!(
+                !candidate.listeners.contains_key("work"),
+                "work listener name is in use"
+            );
+            candidate
+                .listeners
+                .entry("work".into())
+                .or_insert_with(|| Listener::Iroh {
+                    chain: None,
+                    port: 0,
+                    backends: Vec::new(),
+                })
+        };
+        if let Listener::Iroh { backends, .. } = listener
+            && !backends.contains(&id)
+        {
+            backends.push(id.clone());
+        }
+        candidate.backends.insert(
+            id,
             Backend {
-                max_in_flight: options.max_in_flight,
+                max_in_flight: self.max_in_flight,
                 kind: BackendKind::Fetch {
-                    service: options.service,
-                    method: options.method,
-                    upstream: Upstream::OpenaiResponses {
-                        secret: Some(options.bearer_token),
-                    },
+                    service: self.service,
+                    method: self.method,
+                    upstream: self.upstream,
                 },
             },
-        )]
-        .into(),
-        machine: Some(options.machine),
-        budgets: vec![(options.account, options.account_budget)],
-        resources: vec![Resource {
-            resource: options.resource,
-            account: options.account,
-            name: "responses".into(),
-            backend: id,
-            kind: ResourceKind::Responses {
-                responses: options.responses,
-            },
-            config_change: Default::default(),
-            rates: options.pricing.rates,
-            max_job_millis: options.max_job_millis,
-        }],
-        ..Default::default()
-    };
-    document.validate()?;
-    Ok(document)
+        );
+        if let Some(old) = candidate
+            .resources
+            .iter_mut()
+            .find(|old| old.name == resource.name)
+        {
+            ensure!(
+                old.resource == resource.resource
+                    && old.account == resource.account
+                    && old.backend == resource.backend,
+                "resource ID, upstream account and backend are fixed for an existing share"
+            );
+            *old = resource;
+        } else {
+            candidate.resources.push(resource);
+        }
+        candidate
+            .validate()
+            .map_err(anyhow::Error::msg)
+            .context("invalid shared resource")?;
+        *document = candidate;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

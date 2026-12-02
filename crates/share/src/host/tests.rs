@@ -201,7 +201,7 @@ impl ShareFixtureBuilder {
         let upstream = tls_fixture(self.upstream).await;
         let content = hellas_channel::test_support::channel::content_store(root.path()).await;
         content.finish_recovery().await.unwrap();
-        let document = openai_document(share_options()).unwrap();
+        let document = share_document("fixture").unwrap();
         let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
         let mut routes = FetchRouteRegistry::new();
         routes.register(FetchRoute::new("openai", "responses"), FetchRouteEntry::new(
@@ -461,29 +461,44 @@ fn software_enrollment(identity: &NodeIdentity) -> ProviderEnrollmentBundle {
     )
 }
 
-fn share_options() -> OpenAiShareOptions {
+fn share_document(key: &str) -> anyhow::Result<Document> {
     use hellas_auth::authority::ResourceId;
-    OpenAiShareOptions {
-        port: 0,
+    use hellas_sdk::daemon_config::ResourceKind;
+    let account = ResourceId(hellas_auth::Digest::hash(b"test account"));
+    let mut document = Document {
+        machine: Some(unlimited()),
+        budgets: vec![(account, unlimited())],
+        ..Default::default()
+    };
+    ResponsesUpstream {
         service: "openai".into(),
         method: "responses".into(),
-        bearer_token: "fixture".into(),
-        resource: ResourceId(hellas_auth::Digest::hash(b"test resource")),
-        account: ResourceId(hellas_auth::Digest::hash(b"test account")),
-        machine: unlimited(),
-        account_budget: unlimited(),
-        responses: responses_resource(),
-        pricing: pricing(),
-        max_job_millis: NonZeroU64::new(60_000).unwrap(),
-        max_in_flight: std::num::NonZeroUsize::new(2).unwrap(),
+        upstream: Upstream::OpenaiResponses {
+            secret: Some(key.into()),
+        },
+        max_in_flight: 2.try_into()?,
     }
+    .configure(
+        &mut document,
+        Resource {
+            name: "responses".into(),
+            backend: "openai".into(),
+            resource: ResourceId(hellas_auth::Digest::hash(b"test resource")),
+            account,
+            kind: ResourceKind::Responses {
+                responses: responses_resource(),
+            },
+            config_change: Default::default(),
+            rates: pricing().rates,
+            max_job_millis: NonZeroU64::new(60_000).unwrap(),
+        },
+    )?;
+    Ok(document)
 }
 #[test]
-fn openai_document_requires_a_key_and_redacts_it_from_the_echo() {
-    let mut options = share_options();
-    options.bearer_token.clear();
-    assert!(openai_document(options).is_err());
-    let document = openai_document(share_options()).unwrap();
+fn shared_document_requires_a_valid_key_and_redacts_it_from_the_echo() {
+    assert!(share_document("").is_err());
+    let document = share_document("fixture").unwrap();
     let (echo, secrets) = document.redacted();
     assert_eq!(secrets.0["openai"]["bearer"], "fixture");
     assert_eq!(document.resources.len(), 1);
