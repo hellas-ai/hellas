@@ -334,6 +334,15 @@ async fn unowned_refusals_preserve_the_original_stage() {
         GrantRefusalCode::Malformed
     );
     assert!(f.staged());
+    // A durable failure leaves the journal unable to answer authority checks.
+    f.service.node().close().await;
+    f.service.inner.lock().unwrap().status =
+        crate::grant_service::ServiceStatus::Failed(Arc::new(NodeStoreError::WriterPoisoned));
+    assert_eq!(
+        refusal(f.work.accept(&f.request).await),
+        GrantRefusalCode::StorageUnavailable
+    );
+    assert!(f.staged(), "uncertain acceptance remains recoverable");
 }
 
 async fn pending_snapshot(f: &Fixture) -> (u64, bytes::Bytes, u64) {

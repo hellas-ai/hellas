@@ -584,6 +584,42 @@ mod tests {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
 
+        // A provider that stops answering ends at its execution timeout.
+        let mut stalled = policy.clone();
+        stalled.limits.execution_timeout_ms = 1;
+        let input = prepare(&stalled);
+        let events = executor
+            .execute(Admitted::new(
+                input.clone(),
+                stalled.limits,
+                CapacityDomain::Fetch,
+                (
+                    hellas_store::content::LocalStore::Memory(
+                        hellas_store::content::MemoryStore::new(
+                            hellas_store::content::Reservations::ram(
+                                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+                            ),
+                        ),
+                    ),
+                    hellas_store::content::Scope::Owner,
+                ),
+                WorkAdmission::payment(
+                    hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
+                        .unwrap()
+                        .public_key(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let output = input
+            .verify_output(&stalled, &caller.public_key(), &key.public_key(), &events)
+            .unwrap()
+            .output;
+        assert_eq!(
+            output.outcome,
+            Outcome::Failed(FailureReason::ExecutionTimeout)
+        );
+
         // Retained content lost after admission still yields an authenticated failure.
         let compute_policy = InvocationPolicy {
             admissions: vec![Admission::evaluator(

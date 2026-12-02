@@ -48,8 +48,14 @@ struct FixtureBuilder {
     max_job_millis: Option<u64>,
     transport_key: u8,
     max_in_flight: usize,
+    hold_first: bool,
 }
 impl FixtureBuilder {
+    /// The backend holds its first output until `backend.first` is released.
+    fn hold_first(mut self) -> Self {
+        self.hold_first = true;
+        self
+    }
     fn max_in_flight(mut self, limit: usize) -> Self {
         self.max_in_flight = limit;
         self
@@ -112,6 +118,9 @@ impl FixtureBuilder {
         let backend = Backend {
             slots: Arc::new(Semaphore::new(2)),
             finish: self.completion,
+            first: self
+                .hold_first
+                .then(|| Completion::Permits(Arc::new(Semaphore::new(0)))),
             reply: Reply::events(events),
             inspect: self.inspect,
             ..Backend::default()
@@ -206,6 +215,7 @@ impl Fixture {
             max_job_millis: None,
             transport_key: 5,
             max_in_flight: 32,
+            hold_first: false,
         }
     }
     async fn command(&self, command: WorkControlCommand) -> WorkControlReply {
@@ -691,6 +701,43 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     assert_eq!(http.status().await, reqwest::StatusCode::OK);
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst) - calls, 1);
     http.server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+}
+
+/// No control timeout bounds a result stream: delivery waits only for its
+/// signed job terms, here a first result held past the control timeout.
+#[tokio::test]
+async fn a_silent_result_outlasts_the_control_timeout() {
+    let fixture = Fixture::builder()
+        .hold_first()
+        .with_max_job_millis(60_000)
+        .build()
+        .await;
+    let control_timeout = fixture.options().control_timeout;
+    let mut stream = fixture
+        .gateway
+        .fetch(
+            "test",
+            crate::test_support::request_job(&fixture.gateway.jobs),
+            fixture.request(None),
+        )
+        .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        WorkEvent::Accepted(_)
+    ));
+    commonware_runtime::Clock::sleep(
+        &hellas_channel::test_support::context(),
+        control_timeout + Duration::from_secs(1),
+    )
+    .await;
+    fixture.host.backend.first.as_ref().unwrap().release();
+    let mut terminal = false;
+    while let Some(event) = stream.next().await {
+        terminal |=
+            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
+    }
+    assert!(terminal);
     fixture.shutdown().await;
 }
 
