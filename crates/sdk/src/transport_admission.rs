@@ -178,12 +178,12 @@ mod tests {
         }
         for _ in 0..2 {
             let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
-            let refused = tokio::time::timeout(
-                Duration::from_secs(3),
-                client.connect(target.clone(), b"admission-test"),
-            )
-            .await
-            .expect("full admission returns a refusal rather than leaving TLS pending");
+            let refused = tokio::select! {
+                refused = client.connect(target.clone(), b"admission-test") => refused,
+                () = hellas_channel::test_support::context().sleep(Duration::from_secs(3)) => {
+                    panic!("full admission returns a refusal rather than leaving TLS pending")
+                }
+            };
             assert!(refused.is_err());
             client.close().await;
         }

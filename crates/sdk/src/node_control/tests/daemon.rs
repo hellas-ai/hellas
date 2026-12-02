@@ -132,6 +132,7 @@ async fn connect(
     let (client, server, cc, sc) = pair().await;
     let task = serve(&f.service.clone().with_core(core).unwrap(), sc);
     let (rpc, _) = connect_iroh(
+        &context(),
         cc.clone(),
         authority(),
         &f.secret,

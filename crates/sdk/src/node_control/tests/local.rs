@@ -47,6 +47,7 @@ async fn local_tls_requires_pinned_application_authentication() {
             ROOT.passkey()
         };
         hellas_channel::test_support::assert_err!(connect_local(
+                &context(),
                 &socket,
                 client_config.clone(),
                 "localhost".try_into().unwrap(),
@@ -69,6 +70,7 @@ async fn local_control_matches_remote_authority_decisions() {
     let socket = f.directory.path().join("control.sock");
     let listener = f.service.bind_local(&socket, server_config).unwrap();
     let (local, _) = connect_local(
+        &context(),
         &socket,
         client_config,
         "localhost".try_into().unwrap(),
@@ -82,6 +84,7 @@ async fn local_control_matches_remote_authority_decisions() {
     let closer = cc.clone();
     let remote_task = serve(&f.service, sc);
     let (remote, _) = connect_iroh(
+        &context(),
         cc,
         authority(),
         &f.secret,
@@ -240,6 +243,7 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     let remote_task = serve(&f.service, sc);
     let closer = cc.clone();
     let (remote, _) = connect_iroh(
+        &context(),
         cc,
         authority(),
         &f.secret,
@@ -261,6 +265,7 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     drop(pending.pop());
     wait_slots(1).await;
     let (local, _) = connect_local(
+        &context(),
         &socket,
         client_config,
         "localhost".try_into().unwrap(),

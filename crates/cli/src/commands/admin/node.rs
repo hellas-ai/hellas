@@ -244,7 +244,8 @@ async fn connected(
         result
     } else {
         let authorization = profile.authorization;
-        let (client, challenge) = connect_local(profile, args.control_socket, home, key).await?;
+        let (client, challenge) =
+            connect_local(profile, args.control_socket, home, key, context).await?;
         command(operation, client, authorization, challenge.generation).await
     }
 }
@@ -280,8 +281,14 @@ pub(in crate::commands) async fn connect_remote(
             ),
         };
         Ok::<_, anyhow::Error>(
-            node_control::connect_iroh(connection, profile.authority, &profile.credential, key)
-                .await?,
+            node_control::connect_iroh(
+                context,
+                connection,
+                profile.authority,
+                &profile.credential,
+                key,
+            )
+            .await?,
         )
     })
     .await?;
@@ -305,6 +312,7 @@ pub(in crate::commands) async fn connect_local(
     socket: Option<std::path::PathBuf>,
     home: &StoreLocation,
     key: SessionKey<'_>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     HostControlClientImpl<hellas_wire::mux::MuxTransport>,
     hellas_auth::authority::SessionChallenge,
@@ -317,6 +325,7 @@ pub(in crate::commands) async fn connect_local(
         None => home.child("provider").join("control.sock"),
     };
     Ok(node_control::connect_local(
+        context,
         socket,
         tls,
         server,
@@ -730,8 +739,9 @@ pub async fn pair(
     identity: &LocalIdentity,
     passkey: &dyn Authenticator,
     home: &Path,
-    now: UnixMillis,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     super::super::daemon::validate_name(name)?;
     if !invite.starts_with("hellas-invite:") {
         let principal = hellas_auth::authority::PrincipalId::from_public_key(
@@ -784,7 +794,7 @@ pub async fn pair(
     profile::pin_remote(&profile, invitation.node, &invitation.addresses)?;
     let endpoint = control_endpoint(identity, invitation.node).await?;
     let result =
-        node_control::bootstrap::connect(&endpoint, &invitation, root, approval, now).await;
+        node_control::bootstrap::connect(context, &endpoint, &invitation, root, approval).await;
     endpoint.close().await;
     result.with_context(|| format!("credential {} retained in {}; authenticate and inspect its exact ID after a lost reply", secret.id(), profile.display()))?;
     println!(

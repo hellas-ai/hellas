@@ -200,7 +200,8 @@ pub async fn run(
             "--address requires a profile paired with a remote node"
         );
         let (client, _) =
-            crate::commands::admin::connect_local(profile, args.control_socket, home, key).await?;
+            crate::commands::admin::connect_local(profile, args.control_socket, home, key, context)
+                .await?;
         // A failed connection or authentication never falls back to local Owner.
         remote(client.transport().clone(), args.command).await
     }

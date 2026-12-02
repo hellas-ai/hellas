@@ -39,6 +39,7 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
             let task = serve(&f.service, accepted.unwrap());
             // Endpoint admission alone never grants application authority.
             hellas_channel::test_support::assert_err!(connect_iroh(
+                    &context(),
                     client_connection.unwrap(),
                     authority(),
                     &f.secret,
@@ -121,6 +122,7 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
     );
     let owner_task = serve(&service, accepted);
     let (owner, _) = connect_iroh(
+        &context(),
         owner.unwrap(),
         authority(),
         &f.secret,

@@ -252,7 +252,9 @@ impl NodeControl {
 
 /// Connect to a native socket/pipe with explicit server trust and an application
 /// credential. Same-UID admission is never substituted for either proof.
+/// Connecting and authenticating share one handshake deadline on `context`.
 pub async fn connect_local(
+    context: &commonware_runtime::tokio::Context,
     path: impl AsRef<std::path::Path>,
     config: Arc<hellas_wire::tls::ClientConfig>,
     server: hellas_wire::tls::ServerName<'static>,
@@ -266,21 +268,25 @@ pub async fn connect_local(
     ),
     WireStatus,
 > {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let connecting = async {
         let stream = hellas_wire::local::connect_stream(path)
             .await
             .map_err(|_| unavailable())?;
-        connect_tls(stream, config, server, authority, credential, key).await
-    })
-    .await
-    .map_err(|_| denied())?
+        authenticate_tls(stream, config, server, authority, credential, key).await
+    };
+    tokio::select! {
+        connected = connecting => connected,
+        () = context.sleep(HANDSHAKE_TIMEOUT) => Err(denied()),
+    }
 }
 
 /// Authenticate a connection dialed to the caller's independently trusted server
 /// identity. Neither authority nor transport binding is learned from the challenge.
 /// Reconnect after expiry or any handshake failure; this function never retries.
 /// Keep the returned transport with its client; no credential is retained in it.
+/// The handshake ends at its deadline on `context`.
 pub async fn connect_iroh(
+    context: &commonware_runtime::tokio::Context,
     connection: Connection,
     authority: AuthorityId,
     credential: &CredentialSecret,
@@ -289,7 +295,7 @@ pub async fn connect_iroh(
     let mut close = CloseConnection(Some(connection.clone()));
     let transport = checked_transport(connection)?;
     let binding = binding(&transport)?;
-    let (_, challenge) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let authenticating = async {
         let (mut send, mut recv) = transport
             .connection()
             .open_bi()
@@ -305,16 +311,20 @@ pub async fn connect_iroh(
             handshake::Framing::Substream,
         )
         .await
-    })
-    .await
-    .map_err(|_| denied())??;
+    };
+    let (_, challenge) = tokio::select! {
+        authenticated = authenticating => authenticated?,
+        () = context.sleep(HANDSHAKE_TIMEOUT) => return Err(denied()),
+    };
     close.0 = None;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
 
 /// Connect local TLS before sending any application credential. The supplied trust
 /// store, server name and authority must be independently configured by the caller.
+/// The handshake ends at its deadline on `context`.
 pub async fn connect_tls<S>(
+    context: &commonware_runtime::tokio::Context,
     stream: S,
     config: Arc<hellas_wire::tls::ClientConfig>,
     server: hellas_wire::tls::ServerName<'static>,
@@ -331,30 +341,49 @@ pub async fn connect_tls<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (stream, context, challenge) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let (stream, context) =
-            hellas_wire::tls::connect(stream, config, server, HostControl::ALPN.as_bytes())
-                .await
-                .map_err(|_| denied())?;
-        let binding =
-            session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
-        let (mut recv, mut send) = tokio::io::split(stream);
-        let (_, challenge) = handshake::connect(
-            authority,
-            binding,
-            credential,
-            key,
-            &mut recv,
-            &mut send,
-            handshake::Framing::ByteStream,
-        )
-        .await?;
-        Ok::<_, WireStatus>((recv.unsplit(send), context, challenge))
-    })
-    .await
-    .map_err(|_| denied())??;
-    let transport = hellas_wire::local::transport(stream, hellas_wire::mux::Role::Client, context)
-        .map_err(|_| unavailable())?;
+    tokio::select! {
+        connected = authenticate_tls(stream, config, server, authority, credential, key) => connected,
+        () = context.sleep(HANDSHAKE_TIMEOUT) => Err(denied()),
+    }
+}
+
+/// The unbounded TLS and application handshake; callers bound it once.
+async fn authenticate_tls<S>(
+    stream: S,
+    config: Arc<hellas_wire::tls::ClientConfig>,
+    server: hellas_wire::tls::ServerName<'static>,
+    authority: AuthorityId,
+    credential: &CredentialSecret,
+    key: SessionKey<'_>,
+) -> Result<
+    (
+        HostControlClientImpl<hellas_wire::mux::MuxTransport>,
+        SessionChallenge,
+    ),
+    WireStatus,
+>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (stream, context) =
+        hellas_wire::tls::connect(stream, config, server, HostControl::ALPN.as_bytes())
+            .await
+            .map_err(|_| denied())?;
+    let binding = session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
+    let (mut recv, mut send) = tokio::io::split(stream);
+    let (_, challenge) = handshake::connect(
+        authority,
+        binding,
+        credential,
+        key,
+        &mut recv,
+        &mut send,
+        handshake::Framing::ByteStream,
+    )
+    .await?;
+    let transport =
+        hellas_wire::local::transport(recv.unsplit(send), hellas_wire::mux::Role::Client, context)
+            .map_err(|_| unavailable())?;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
 

@@ -15,6 +15,7 @@ impl Remote {
         let closer = outgoing.clone();
         let task = serve(&fixture.service, incoming);
         let (client, challenge) = connect_iroh(
+            &context(),
             outgoing,
             authority(),
             &fixture.secret,

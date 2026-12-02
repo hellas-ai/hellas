@@ -3,8 +3,7 @@
 use hellas_private::StoreLocation;
 
 use clap::{Parser, Subcommand};
-use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, tokio::Context};
-use hellas_auth::authority::UnixMillis;
+use commonware_runtime::{Runner as _, Supervisor as _, tokio::Context};
 use iroh::EndpointId;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -423,8 +422,7 @@ async fn dispatch(
         }
         Commands::Pair { invite, name } => {
             let passkey = passkey.expect("pairing acts for the principal");
-            let now = UnixMillis::from(context.current());
-            commands::admin::pair(&invite, &name, &local_identity, passkey, &home, now).await
+            commands::admin::pair(&invite, &name, &local_identity, passkey, &home, context).await
         }
         Commands::Store(args) => {
             commands::store::run(args, &home, Some(&local_identity), passkey, context).await

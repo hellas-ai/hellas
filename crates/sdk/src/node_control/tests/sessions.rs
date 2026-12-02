@@ -43,6 +43,7 @@ impl Reader {
         let closer = outgoing.clone();
         let task = serve(&fixture.service, incoming);
         let (client, _) = connect_iroh(
+            &context(),
             outgoing,
             authority(),
             &credential,
@@ -113,6 +114,7 @@ async fn a_live_connection_rechecks_its_credential_before_decoding_rpc() {
     let admin_task = serve(&reader.fixture.service, incoming);
     let closer = outgoing.clone();
     let (admin, _) = connect_iroh(
+        &context(),
         outgoing,
         authority(),
         &reader.fixture.secret,

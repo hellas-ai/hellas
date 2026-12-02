@@ -49,7 +49,9 @@ async fn local_and_iroh_sessions_await_the_same_external_authenticator() {
     let (server_config, client_config) = tls_configs();
     let socket = f.directory.path().join("prompt.sock");
     let listener = f.service.bind_local(&socket, server_config).unwrap();
+    let context = context();
     let local = connect_local(
+        &context,
         &socket,
         client_config,
         "localhost".try_into().unwrap(),
@@ -74,6 +76,7 @@ async fn local_and_iroh_sessions_await_the_same_external_authenticator() {
     let closer = outgoing.clone();
     let task = serve(&f.service, incoming);
     let remote = connect_iroh(
+        &context,
         outgoing,
         authority(),
         &f.secret,

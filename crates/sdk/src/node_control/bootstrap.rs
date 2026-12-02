@@ -209,15 +209,16 @@ pub async fn accept(
 /// Only verifiers cross the wire. Save the corresponding credential before this
 /// call; after a lost reply authenticate normally and inspect its exact ID.
 /// Connecting and admission are bounded; durable completion inherits the caller's deadline.
-/// An invitation expired at `now` is refused before dialing.
+/// An invitation already expired on `context`'s clock is refused before dialing.
 pub async fn connect(
+    context: &commonware_runtime::tokio::Context,
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
     root: GrantId,
     approval: PreparedBootstrap,
-    now: UnixMillis,
 ) -> Result<(), WireStatus> {
-    let (_close, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let now = UnixMillis::from(context.current());
+    let admitted = async {
         if now.0 >= invitation.expires.0 || invitation.addresses.len() > 16 {
             return Err(denied());
         }
@@ -250,9 +251,11 @@ pub async fn connect(
             return Err(denied());
         }
         Ok((close, recv))
-    })
-    .await
-    .map_err(|_| unavailable())??;
+    };
+    let (_close, mut recv) = tokio::select! {
+        admitted = admitted => admitted?,
+        () = context.sleep(HANDSHAKE_TIMEOUT) => return Err(unavailable()),
+    };
     // Admission is not success: only the second reply confirms publication.
     if recv.read_u8().await.map_err(|_| unavailable())? != VERSION {
         return Err(denied());
@@ -458,7 +461,7 @@ mod tests {
                 None,
                 &context,
             ),
-            connect(&client, &invitation, root, approval, now()),
+            connect(&context, &client, &invitation, root, approval),
         );
         accepted.unwrap();
         connected.unwrap();
@@ -525,13 +528,14 @@ mod tests {
                     .fold(iroh::EndpointAddr::new(server.id()), |address, socket| {
                         address.with_ip_addr(*socket)
                     });
-                let connection = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    client.connect(address, HostControl::ALPN.as_bytes()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let connection = tokio::select! {
+                    connection = client.connect(address, HostControl::ALPN.as_bytes()) => {
+                        connection.unwrap()
+                    }
+                    () = context.sleep(Duration::from_secs(3)) => {
+                        panic!("a stalled reader holds transport admission")
+                    }
+                };
                 assert!(stalled.close_reason().is_none());
                 let (mut send, mut recv) = connection.open_bi().await.unwrap();
                 let bytes = canonical_dag_cbor(&Request {
@@ -577,7 +581,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            connect(&client, &invitation, root, approval, now())
+            connect(&context, &client, &invitation, root, approval)
                 .await
                 .is_err()
         );
@@ -602,7 +606,7 @@ mod tests {
                 None,
                 &context,
             ),
-            connect(&client, &invitation, root, approval.clone(), now()),
+            connect(&context, &client, &invitation, root, approval.clone()),
         );
         server_result.unwrap();
         client_result.unwrap();
@@ -659,7 +663,7 @@ mod tests {
             async {
                 for _ in 0..MAX_PAIRING_ATTEMPTS {
                     assert!(
-                        connect(&client, &wrong, root, approval.clone(), now())
+                        connect(&context, &client, &wrong, root, approval.clone())
                             .await
                             .is_err()
                     );
@@ -709,7 +713,7 @@ mod tests {
                 let mut offline = approval.clone();
                 offline.target = None;
                 assert!(
-                    connect(&client, &current, root, offline, now())
+                    connect(&context, &client, &current, root, offline)
                         .await
                         .is_err()
                 );
@@ -732,6 +736,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     super::super::connect_iroh(
+                        &context,
                         connection,
                         approval.credential.scope().authority,
                         &secret,
@@ -741,11 +746,11 @@ mod tests {
                     .is_err()
                 );
                 assert!(
-                    connect(&client, &old, root, approval.clone(), now())
+                    connect(&context, &client, &old, root, approval.clone())
                         .await
                         .is_err()
                 );
-                connect(&client, &current, root, approval, now())
+                connect(&context, &client, &current, root, approval)
                     .await
                     .unwrap();
             },

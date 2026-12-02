@@ -10,6 +10,7 @@ use hellas_authority::{
     node::{HOST_STATUS, host_resource},
     work_store::grant::NodeStore,
 };
+use hellas_channel::test_support::context;
 use hellas_rpc::authentication::{decode_challenge, encode_response};
 use hellas_rpc::protocol::value::decode_dag_cbor;
 use iroh::{
@@ -137,11 +138,10 @@ fn read_request(grant: GrantId) -> GetHostStatusRequest {
 /// The host refuses actively: a denial produced by its own handshake deadline
 /// cannot satisfy this wait.
 async fn rejected(task: tokio::task::JoinHandle<Result<(), WireStatus>>) {
-    let error = tokio::time::timeout(HANDSHAKE_TIMEOUT / 2, task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    let error = tokio::select! {
+        result = task => result.unwrap().unwrap_err(),
+        () = context().sleep(HANDSHAKE_TIMEOUT / 2) => panic!("the host waited for its deadline"),
+    };
     assert_eq!(error.code, WireCode::PermissionDenied);
 }
 
