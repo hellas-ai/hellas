@@ -663,7 +663,7 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
 }
 
 #[tokio::test]
-async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
+async fn gateway_keeps_each_requests_quote_until_session_open() {
     use hellas_gateway::{WorkExecutionBackend, WorkFetchRequest, WorkGatewayError};
     use hellas_rpc::pb::work::{Quote, RequestOfferResponse, request_offer_response};
     use hellas_rpc::services::work_setup::{Open, RequestOffer, WorkSetup};
@@ -693,8 +693,12 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
                 serve_open::<Open>(&transport, bundle.clone(), producer.clone()).await;
                 let inbound = transport.accept().await.unwrap().unwrap();
                 assert_eq!(inbound.method_id, RequestOffer::METHOD_ID);
-                quotes.fetch_add(1, Ordering::SeqCst);
-                let policy = policy.clone();
+                let mut policy = policy.clone();
+                if quotes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    policy.fixed_price -= 1;
+                } else {
+                    policy.invocation_policy.limits.max_steps += 1;
+                }
                 hellas_rpc::call::dispatch_unary::<IrohTransport, RequestOffer, _, _, _>(
                     inbound,
                     move |request| async move {
@@ -796,31 +800,31 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
         .into(),
         Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
     );
-    assert_eq!(
-        gateway.max_steps("paid").await.unwrap(),
-        Some(policy.invocation_policy.limits.step_bound())
-    );
-    let mut output = gateway
-        .fetch(
-            "paid",
-            crate::test_support::job(),
-            WorkFetchRequest {
-                service: "unquoted".into(),
-                method: "unquoted".into(),
-                body: vec![],
-            },
-        )
-        .unwrap();
-    assert!(
-        matches!(output.next().await, Some(Err(WorkGatewayError::PreProposal(error))) if matches!(*error, WorkGatewayError::Rejected(_)))
-    );
-    assert_eq!(
-        quotes.load(Ordering::SeqCst),
-        1,
-        "rendering and admission use the same quote"
-    );
+    let jobs = [crate::test_support::job(), crate::test_support::job()];
+    let first_bound = policy.invocation_policy.limits.step_bound();
+    for (job, bound) in jobs.iter().zip([first_bound, first_bound + 1]) {
+        assert_eq!(gateway.max_steps("paid", job).await.unwrap(), Some(bound));
+    }
+    for job in jobs {
+        let mut output = gateway
+            .fetch(
+                "paid",
+                job,
+                WorkFetchRequest {
+                    service: "unquoted".into(),
+                    method: "unquoted".into(),
+                    body: vec![],
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(output.next().await, Some(Err(WorkGatewayError::PreProposal(error))) if matches!(*error, WorkGatewayError::Rejected(_)))
+        );
+    }
+    assert_eq!(quotes.load(Ordering::SeqCst), 2);
     // Receiving the quote can precede QUIC acknowledging the server's End.
     // Wait for successful dispatch before closing its endpoint.
+    completions.recv().await.unwrap();
     completions.recv().await.unwrap();
     gateway.drain().await.unwrap();
     server.close().await;

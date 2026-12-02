@@ -467,8 +467,6 @@ pub enum BackendState {
 pub struct PaidBackend {
     /// Absent until quoted; saved jobs already carry their policy.
     pub(crate) policy: Option<InvocationPolicy>,
-    /// The last quote, replaced by each quote a session open funds under.
-    quote: Arc<std::sync::Mutex<Option<crate::paid_client::PaidQuote>>>,
     pub options: crate::paid_client::PaidWorkOptions,
     pub endpoint: iroh::Endpoint,
     pub settlement_key: hellas_kernel::Secp256k1Signer,
@@ -476,39 +474,24 @@ pub struct PaidBackend {
     pub(crate) session: Arc<tokio::sync::Mutex<Option<crate::paid_client::PaidWorkSession>>>,
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
+#[derive(Clone)]
+struct RenderedQuote {
+    backend: String,
+    instance: u64,
+    price: u64,
+    quote: Option<crate::paid_client::PaidQuote>,
+}
 impl PaidBackend {
     async fn quote(
         &self,
     ) -> Result<crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
-        if let Some(quote) = self.cached_quote() {
-            return Ok(quote);
-        }
-        let quote = crate::paid_client::request_paid_quote(
+        crate::paid_client::request_paid_quote(
             &self.options,
             &self.endpoint,
             &self.settlement_key,
             self.owner.principal(),
         )
-        .await?;
-        *self.quote.lock().unwrap() = Some(quote.clone());
-        Ok(quote)
-    }
-
-    fn cached_quote(&self) -> Option<crate::paid_client::PaidQuote> {
-        self.quote.lock().unwrap().clone()
-    }
-
-    async fn terms(&self) -> Result<(InvocationPolicy, u64), crate::paid_client::PaidClientError> {
-        match &self.policy {
-            Some(policy) => Ok((policy.clone(), self.options.expected_price)),
-            None => {
-                let quote = self.quote().await?;
-                Ok((
-                    quote.policy.invocation_policy.clone(),
-                    quote.policy.fixed_price,
-                ))
-            }
-        }
+        .await
     }
 }
 #[derive(Clone)]
@@ -597,7 +580,6 @@ impl Backend {
     ) -> Self {
         Self::new(BackendState::Paid(Box::new(PaidBackend {
             policy,
-            quote: Default::default(),
             options,
             endpoint,
             settlement_key,
@@ -1206,6 +1188,14 @@ impl Backend {
             ..
         } = target;
         let mut guard = before_proposal(None, stop, None, target.session.lock()).await?;
+        let rendered = requester
+            .job
+            .backend_data
+            .lock()
+            .unwrap()
+            .remove::<RenderedQuote>()
+            .filter(|terms| terms.backend == self.id && terms.instance == self.instance);
+        let rendered_price = rendered.as_ref().map(|terms| terms.price);
         if self.down.load(Ordering::Acquire) && guard.is_some() {
             return Err(pre(ExecutionError::RecoveryRequired));
         }
@@ -1215,25 +1205,29 @@ impl Backend {
                 stop,
                 None,
                 Box::pin(async {
-                    let (policy, price) = target.terms().await?;
-                    let input = request.admitted(&policy, None, options.assurance, true)?;
-                    let job = Job::from_input(price, input)?;
-                    let mut options = options.clone();
-                    options.expected_price = price;
-                    let cached = target.cached_quote();
-                    let replace = target.quote.clone();
+                    let quote;
+                    let (policy, price, funding_quote) = if let Some(policy) = &target.policy {
+                        (policy, options.expected_price, None)
+                    } else {
+                        quote = match rendered.and_then(|terms| terms.quote) {
+                            Some(quote) => quote,
+                            None => target.quote().await?,
+                        };
+                        (
+                            &quote.policy.invocation_policy,
+                            quote.policy.fixed_price,
+                            Some(&quote),
+                        )
+                    };
+                    let input = request.admitted(policy, None, options.assurance, true)?;
+                    let job = Job::from_input(rendered_price.unwrap_or(price), input)?;
                     let mut session = open_paid_session(
-                        options,
+                        options.clone(),
                         endpoint.clone(),
                         settlement_key.clone(),
                         owner.clone(),
-                        crate::paid_client::SessionFundingOptions {
-                            approval: None,
-                            on_quote: Some(Arc::new(move |quote| {
-                                *replace.lock().unwrap() = Some(quote.clone());
-                            })),
-                        },
-                        PaidOpen::Job(&job, cached.as_ref()),
+                        crate::paid_client::SessionFundingOptions::default(),
+                        PaidOpen::Job(&job, funding_quote),
                         None,
                     )
                     .await?;
@@ -1251,7 +1245,7 @@ impl Backend {
         let session = guard
             .as_mut()
             .ok_or_else(|| pre(ExecutionError::Identity))?;
-        let price = session.descriptor().fixed_price();
+        let price = rendered_price.unwrap_or_else(|| session.descriptor().fixed_price());
         drop(guard);
         let proposed = requester.job.proposal();
         let completed = crate::execution::run_paid(
@@ -1415,27 +1409,52 @@ impl WorkExecutionBackend for ExecutorGateway {
     fn max_steps<'a>(
         &'a self,
         id: &'a str,
+        request_job: &'a hellas_gateway::jobs::Job,
     ) -> futures::future::BoxFuture<'a, Result<Option<u64>, WorkGatewayError>> {
         Box::pin(async move {
             let backend = self.backends.get(id).ok_or(WorkGatewayError::Unsupported)?;
             if let BackendState::Paid(paid) = &backend.state {
-                if let Some(session) = paid.session.lock().await.as_ref() {
-                    return Ok(Some(
-                        session.descriptor().invocation_policy().limits.step_bound(),
-                    ));
-                }
-                return match paid.terms().await {
-                    Ok((policy, _)) => Ok(Some(policy.limits.step_bound())),
-                    Err(error) => {
+                // Released before quoting: a slow provider must not hold up this backend.
+                let session_terms = paid.session.lock().await.as_ref().map(|session| {
+                    let terms = session.descriptor();
+                    (
+                        terms.invocation_policy().limits.step_bound(),
+                        terms.fixed_price(),
+                    )
+                });
+                let (steps, price, quote) = if let Some((steps, price)) = session_terms {
+                    (steps, price, None)
+                } else if let Some(policy) = &paid.policy {
+                    (
+                        policy.limits.step_bound(),
+                        paid.options.expected_price,
+                        None,
+                    )
+                } else {
+                    let quote = paid.quote().await.map_err(|error| {
                         let error = ExecutionError::Paid(error);
                         if backend_failed(&error, true) {
                             backend.health(Some(error.to_string()));
                         }
-                        Err(WorkGatewayError::PreProposal(Box::new(gateway_error(
-                            error,
-                        ))))
-                    }
+                        WorkGatewayError::PreProposal(Box::new(gateway_error(error)))
+                    })?;
+                    (
+                        quote.policy.invocation_policy.limits.step_bound(),
+                        quote.policy.fixed_price,
+                        Some(quote),
+                    )
                 };
+                request_job
+                    .backend_data
+                    .lock()
+                    .unwrap()
+                    .insert(RenderedQuote {
+                        backend: id.into(),
+                        instance: backend.instance,
+                        price,
+                        quote,
+                    });
+                return Ok(Some(steps));
             }
             backend
                 .render_policy()

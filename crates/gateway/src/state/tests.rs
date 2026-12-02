@@ -759,6 +759,7 @@ async fn output_budgets_are_cut_to_the_terms() {
         fn max_steps<'a>(
             &'a self,
             _: &'a str,
+            _: &'a crate::jobs::Job,
         ) -> futures::future::BoxFuture<'a, Result<Option<u64>, crate::WorkGatewayError>> {
             Box::pin(async { Ok(Some(3)) })
         }
@@ -1010,6 +1011,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
         fn max_steps<'a>(
             &'a self,
             id: &'a str,
+            _: &'a crate::jobs::Job,
         ) -> futures::future::BoxFuture<'a, Result<Option<u64>, crate::WorkGatewayError>> {
             Box::pin(async move { Ok(Some(if id == "first" { 5 } else { 2 })) })
         }

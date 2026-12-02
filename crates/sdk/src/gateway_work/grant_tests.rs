@@ -501,14 +501,22 @@ async fn grant_step_bound_tracks_the_provider_resource_revision() {
     let mut policy = fixture.host.allowance.policies[0].clone();
     let initial = policy.invocation_policy.limits.step_bound();
     assert_eq!(
-        fixture.gateway.max_steps("test").await.unwrap(),
+        fixture
+            .gateway
+            .max_steps("test", &crate::test_support::job())
+            .await
+            .unwrap(),
         Some(initial)
     );
     policy.revision.0 += 1;
     policy.invocation_policy.limits.max_steps = initial - 1;
     fixture.host.revise_policy(policy).await;
     assert_eq!(
-        fixture.gateway.max_steps("test").await.unwrap(),
+        fixture
+            .gateway
+            .max_steps("test", &crate::test_support::job())
+            .await
+            .unwrap(),
         Some(initial - 1)
     );
     fixture.shutdown().await;
