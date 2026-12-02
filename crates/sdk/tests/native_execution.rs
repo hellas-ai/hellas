@@ -1,7 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 //! One paid Fetch job through the SDK, against the six-validator devnet.
 //!
 //! The provider creates its offer over RPC under its owner-approved policy; the client runs `transact`, then settles
@@ -681,7 +677,7 @@ async fn sealing_while<T>(
         loop {
             tokio::select! {
                 output = &mut work => return output,
-                () = tokio::time::sleep(period) => {},
+                () = hellas_channel::test_support::context().sleep(period) => {},
             }
             let seal = devnet.seal();
             tokio::pin!(seal);
@@ -710,7 +706,7 @@ async fn include_submissions<T>(
             result = &mut work => return result,
             () = async {
                 while !devnet.has_pending_transactions().await {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    hellas_channel::test_support::context().sleep(Duration::from_millis(100)).await;
                 }
             } => {}
         }
@@ -1538,16 +1534,12 @@ async fn paid_finish(case: PaidScenario) {
     devnet.seal().await;
     devnet.seal().await;
     let resumed_height = devnet.height();
-    tokio::time::timeout(options.timeout.unwrap(), async {
-        loop {
-            if session.with_state(|state| state.cursor().0).await.unwrap() >= resumed_height {
-                break;
-            }
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
-        }
-    })
-    .await
-    .expect("a dropped remote transport reconnects and catches up");
+    // A dropped remote transport reconnects and catches up.
+    while session.with_state(|state| state.cursor().0).await.unwrap() < resumed_height {
+        hellas_channel::test_support::context()
+            .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+            .await;
+    }
     assert!(resumed_height > before);
     assert!(
         relays

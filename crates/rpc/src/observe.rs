@@ -20,12 +20,20 @@ impl Timing {
     /// Starts timing one piece of work, if a sample of it could reach
     /// anyone.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tracing latency only; rpc is wasm-portable and holds no runtime clock"
+    )]
     pub fn start() -> Self {
         Self(tracing::enabled!(target: TARGET, LEVEL).then(Instant::now))
     }
 
     /// Elapsed milliseconds, or `None` if timing was disabled.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tracing latency only; rpc is wasm-portable and holds no runtime clock"
+    )]
     pub fn ms(self) -> Option<f64> {
         self.0
             .map(|started| started.elapsed().as_secs_f64() * 1_000.0)

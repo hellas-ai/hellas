@@ -277,6 +277,10 @@ async fn read_open_stream(
         Ok::<_, IrohTransportError>((parsed, read_buf))
     };
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one budget for the Open frame; wire is wasm-portable and holds no runtime clock"
+    )]
     let ((method_id, headers, consumed), mut read_buf) =
         match n0_future::time::timeout(timeouts.open_frame, read_open).await {
             Ok(Ok(result)) => result,

@@ -109,9 +109,11 @@ fn apply_minute_offset(minute: u64, offset: i64) -> u64 {
     }
 }
 
-/// Wall seconds since the Unix epoch. Shard keys and advert lifetimes are
-/// wall-clock minutes shared with every other node, and no caller of the
-/// swarm holds a clock, so each publish or query round reads it here once.
+/// Wall seconds since the Unix epoch, read once per publish or query round.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "shard keys are wall-clock minutes shared with every node, and no caller of the swarm holds a clock"
+)]
 fn unix_timestamp_secs() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -501,7 +503,7 @@ impl DhtPublisher {
 
         #[expect(
             clippy::disallowed_methods,
-            reason = "inventory class C: expiring DHT advert refresh"
+            reason = "the advert republish period; native-only, but wire takes no runtime context"
         )]
         let mut interval = tokio::time::interval(config.publish_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -699,7 +701,7 @@ fn dht_feed(
     let required_poll = required_tags.to_vec();
     #[expect(
         clippy::disallowed_methods,
-        reason = "inventory class B: DHT discovery; no push"
+        reason = "the discovery poll period, since the DHT has no push; native-only, but wire takes no runtime context"
     )]
     let mut interval = IntervalStream::new(tokio::time::interval(poll_interval));
     let dht_stream = async_stream::try_stream! {

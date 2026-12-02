@@ -1650,10 +1650,6 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
     }
 }
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 mod grant_tests;
 
 #[cfg(test)]

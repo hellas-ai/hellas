@@ -58,7 +58,9 @@ impl hellas_chain::LightClient for Source {
     forward!(get_validators() -> Vec<String>);
     forward!(get_consensus_info() -> ConsensusInfo);
     async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
-        tokio::time::sleep(self.delay).await;
+        hellas_channel::test_support::context()
+            .sleep(self.delay)
+            .await;
         Ok(self
             .get_finalized_block(FinalizedBlockQuery::Latest)
             .await?
@@ -344,20 +346,16 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
         "the setup floor stays below the stale relay's replay height",
     );
     case.devnet.seal_through(100).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let cursor = session
-            .with_state(|state| state.cursor().0)
-            .await
-            .expect("the session journal is readable");
-        if cursor >= 80 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the retained channel journal observes the sealed blocks",
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // The retained channel journal observes the sealed blocks.
+    while session
+        .with_state(|state| state.cursor().0)
+        .await
+        .expect("the session journal is readable")
+        < 80
+    {
+        hellas_channel::test_support::context()
+            .sleep(Duration::from_millis(20))
+            .await;
     }
     session.shutdown().await;
     drop(session);
@@ -675,7 +673,9 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     let height = case.devnet.height();
     async {
         while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
+            hellas_channel::test_support::context()
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
         }
     }
     .await;

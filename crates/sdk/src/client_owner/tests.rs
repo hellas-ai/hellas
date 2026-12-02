@@ -138,7 +138,7 @@ fn owner_state_uses_the_consensus_digest() {
 async fn sealing<T>(devnet: &mut Devnet, work: impl Future<Output = T>) -> T {
     tokio::pin!(work);
     loop {
-        tokio::select! { output = &mut work => return output, () = tokio::time::sleep(Duration::from_millis(500)) => {} }
+        tokio::select! { output = &mut work => return output, () = commonware_runtime::Clock::sleep(&hellas_channel::test_support::context(), Duration::from_millis(500)) => {} }
         let seal = devnet.seal();
         tokio::pin!(seal);
         tokio::select! { output = &mut work => { seal.await; return output }, _ = &mut seal => {} }

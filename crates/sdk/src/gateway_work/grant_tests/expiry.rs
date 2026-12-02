@@ -95,7 +95,8 @@ fn delay_transition(
                 .is_ok();
         Box::pin(async move {
             if selected {
-                tokio::time::sleep(delay).await;
+                commonware_runtime::Clock::sleep(&hellas_channel::test_support::context(), delay)
+                    .await;
             }
         })
     });

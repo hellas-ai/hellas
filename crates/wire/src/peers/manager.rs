@@ -43,6 +43,10 @@ impl PeerManager {
         Self::with_config(PeerRegistryConfig::default())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the origin of peer RTTs and bookkeeping timestamps; wire is wasm-portable and holds no runtime clock"
+    )]
     pub fn with_config(config: PeerRegistryConfig) -> Self {
         Self {
             registry: Arc::new(Mutex::new(PeerRegistry::with_config(config))),
@@ -63,6 +67,10 @@ impl PeerManager {
 
     /// Time since this manager was constructed: the one clock reading every
     /// timestamp and RPC duration it records derives from.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the origin of peer RTTs and bookkeeping timestamps; wire is wasm-portable and holds no runtime clock"
+    )]
     fn elapsed(&self) -> Duration {
         Instant::now().duration_since(self.base)
     }
@@ -270,7 +278,7 @@ impl PeerManager {
                 })) => {
                     #[expect(
                         clippy::disallowed_methods,
-                        reason = "admission backpressure: wait for token refill before sending an RPC"
+                        reason = "waits for the peer's admission tokens to refill; native-only, but wire takes no runtime context"
                     )]
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }

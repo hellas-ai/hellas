@@ -657,8 +657,4 @@ fn one_coin(coin: CoinId) -> Funding {
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 mod tests;

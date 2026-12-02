@@ -500,6 +500,10 @@ impl Stored {
         Ok(self.data.available())
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pin expiry is checked inside every store read; the store holds no clock and a `Scope` carries no time"
+)]
 fn live(pin: &PinValue) -> bool {
     pin.expires
         .is_none_or(|expires| SystemTime::now() < SystemTime::from(expires))

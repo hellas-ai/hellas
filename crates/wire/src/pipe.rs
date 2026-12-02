@@ -102,7 +102,7 @@ pub async fn connect_stream(path: impl AsRef<Path>) -> io::Result<NamedPipeClien
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     #[expect(
                         clippy::disallowed_methods,
-                        reason = "inventory class B: Windows busy-pipe retry"
+                        reason = "Windows signals no freed pipe, so a busy pipe is polled; native-only, but wire takes no runtime context"
                     )]
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -110,6 +110,10 @@ pub async fn connect_stream(path: impl AsRef<Path>) -> io::Result<NamedPipeClien
             }
         }
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one budget for finding a free pipe; native-only, but wire takes no runtime context"
+    )]
     let client = tokio::time::timeout(CONNECT_TIMEOUT, open)
         .await
         .map_err(|_| {

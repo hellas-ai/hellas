@@ -14,6 +14,10 @@ pub(super) struct ClockBound {
 }
 impl ClockBound {
     /// A host clock set before the epoch bounds nothing, so it is a jump.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clock-jump guard compares the host's wall clock with its monotonic clock; a wall clock cannot detect its own jumps"
+    )]
     pub(super) fn new() -> Result<Self, NodeStoreError> {
         let utc = SystemTime::now();
         if utc < SystemTime::UNIX_EPOCH {
@@ -24,6 +28,10 @@ impl ClockBound {
             monotonic: Instant::now(),
         })
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clock-jump guard compares the host's wall clock with its monotonic clock; a wall clock cannot detect its own jumps"
+    )]
     pub(super) fn check(&self, now: UnixMillis) -> Result<(), NodeStoreError> {
         check(self.utc, self.monotonic.elapsed(), now)
     }

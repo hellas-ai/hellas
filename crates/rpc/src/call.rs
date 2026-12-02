@@ -1205,7 +1205,7 @@ const UNARY_RECEIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// is armed once per exchange; every stage of that exchange waits on it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "inventory class C: unary request receive deadline"
+    reason = "the one timer of a unary exchange; rpc is wasm-portable and holds no runtime clock"
 )]
 fn unary_receive_expiry() -> impl std::future::Future<Output = ()> {
     n0_future::time::sleep(UNARY_RECEIVE_TIMEOUT)

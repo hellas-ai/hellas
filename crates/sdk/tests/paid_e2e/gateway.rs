@@ -38,7 +38,8 @@ fn gateway_waits_for_slow_funding_finality() {
                 Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
                 hellas_channel::test_support::context(),
             );
-            let started = tokio::time::Instant::now();
+            let context = hellas_channel::test_support::context();
+            let started = context.current();
             let request = gateway
                 .fetch(
                     "test",
@@ -65,21 +66,23 @@ fn gateway_waits_for_slow_funding_finality() {
                 result = &mut request => panic!("request ended before funding: {result:?}"),
                 () = case.approvals.1.notified() => {},
             }
-            let held = tokio::time::timeout(Duration::from_secs(11), &mut request).await;
-            let stayed_pending = held.is_err();
-            let result = if stayed_pending {
+            let held = tokio::select! {
+                result = &mut request => Some(result),
+                () = context.sleep(Duration::from_secs(11)) => None,
+            };
+            let stayed_pending = held.is_none();
+            let result = match held {
+                Some(result) => result,
                 // Keep simulated block time realistic: sealing ten blocks per second
                 // can expire the 16-block acceptance window before the provider
                 // processes an otherwise timely request.
-                sealing_while(&mut case.devnet, Duration::from_secs(1), &mut request).await
-            } else {
-                held.unwrap()
+                None => sealing_while(&mut case.devnet, Duration::from_secs(1), &mut request).await,
             };
             // Clean up even on the pre-fix failure so the real assertion survives
             // the embedded node runtime's shutdown.
             gateway.drain().await.unwrap();
             drop(gateway);
-            let elapsed = started.elapsed();
+            let elapsed = context.current().duration_since(started).unwrap();
             if stayed_pending && result.is_ok() {
                 check_client_funding(&case.devnet, &case.approvals, 1).await;
                 let endpoint = bind_paid_endpoint(case.client_transport.clone())

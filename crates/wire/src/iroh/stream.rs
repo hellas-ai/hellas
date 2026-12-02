@@ -44,7 +44,7 @@ pub struct IrohStream {
 fn expiry(budget: Duration) -> Pin<Box<n0_future::time::Sleep>> {
     #[expect(
         clippy::disallowed_methods,
-        reason = "inventory class C: iroh frame and write deadlines"
+        reason = "the one timer behind each frame and write deadline; wire is wasm-portable and holds no runtime clock"
     )]
     let expiry = n0_future::time::sleep(budget);
     Box::pin(expiry)

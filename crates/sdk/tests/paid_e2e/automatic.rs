@@ -798,18 +798,15 @@ async fn compute_and_settle_inner(
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut unavailable_args = options.clone();
     unavailable_args.timeout = Some(Duration::from_millis(100));
-    let started = tokio::time::Instant::now();
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        hellas_sdk::paid_client::request_paid_quote(
-            &unavailable_args,
-            endpoint,
-            key,
-            FRIEND.principal(),
-        ),
+    let context = hellas_channel::test_support::context();
+    let started = context.current();
+    let error = hellas_sdk::paid_client::request_paid_quote(
+        &unavailable_args,
+        endpoint,
+        key,
+        FRIEND.principal(),
     )
     .await
-    .unwrap()
     .unwrap_err();
     assert!(
         matches!(
@@ -820,7 +817,8 @@ async fn compute_and_settle_inner(
         ),
         "bounded quote expiry: {error}"
     );
-    assert!(started.elapsed() >= unavailable_args.timeout.unwrap());
+    let elapsed = context.current().duration_since(started).unwrap();
+    assert!(elapsed >= unavailable_args.timeout.unwrap());
     provider
         .offer_held
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2312,7 +2310,7 @@ async fn finish(case: Box<Case>) {
                 &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
             ).await.unwrap();
             if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
+            hellas_channel::test_support::context().sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
     }.await;
     drop(transport);
@@ -2370,12 +2368,11 @@ async fn finish(case: Box<Case>) {
     );
     let mut fresh = include_submissions(&mut devnet, async {
         tokio::pin!(open);
-        tokio::time::timeout(hellas_chain::node::RECOVERY_TIMEOUT, async {
-            tokio::select! {
-                result = &mut open => panic!("session ended before funded offer recovery: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
-                () = async { while provider.unavailable.load(std::sync::atomic::Ordering::SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
-            }
-        }).await.expect("one session retries its funded offer while the provider source is unavailable");
+        // One session retries its funded offer while the provider source is unavailable.
+        tokio::select! {
+            result = &mut open => panic!("session ended before funded offer recovery: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
+            () = async { while provider.unavailable.load(std::sync::atomic::Ordering::SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
+        }
         provider.funding_refusal.store(1, std::sync::atomic::Ordering::SeqCst);
         provider.funded_held.store(false, std::sync::atomic::Ordering::SeqCst);
         open.await

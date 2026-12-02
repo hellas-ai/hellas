@@ -61,5 +61,4 @@ ctor = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

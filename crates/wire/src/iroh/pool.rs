@@ -177,7 +177,7 @@ impl Pool {
                 drop(inner);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "inventory class C: idle connection sweep"
+                    reason = "the idle sweep period; wire is wasm-portable and holds no runtime clock"
                 )]
                 n0_future::time::sleep(idle_timeout).await;
                 let Some(inner) = weak.upgrade() else {
@@ -252,6 +252,10 @@ impl Pool {
             .endpoint
             .connect(target, self.inner.alpn.as_slice())
             .instrument(span);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one connect budget per dial; wire is wasm-portable and holds no runtime clock"
+        )]
         let conn = n0_future::time::timeout(self.inner.options.connect_timeout, connect)
             .await
             .map_err(|_| PoolError::Timeout)?
