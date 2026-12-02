@@ -3691,9 +3691,10 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
     );
     let stuck = Chain::single();
     let payer = tokio::spawn(crate::paid_client::run_observer(
-        service.observer(),
+        crate::paid_client::ObserverJournal::Channel(service.observer()),
         desc,
-        stuck,
+        Some(stuck),
+        None,
         None,
         None,
         move |floor| {

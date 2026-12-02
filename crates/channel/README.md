@@ -118,9 +118,10 @@ rejects a weaker output scheme.
 
 `hellas-sdk` is the application boundary for both CLI and signed hosts:
 
-- `paid_client::PaidWorkSession` owns one funded channel. It authenticates the
-  provider, resumes journaled jobs, verifies results, pays, and closes. The CLI
-  and paid gateway use this same session. `hellas_sdk::transact` executes folders and helper-built jobs.
+- `paid_client::PaidWorkSession` authenticates the provider, resumes journaled
+  jobs, verifies results and pays. A standalone session owns its payer observer.
+  The daemon observes each funded channel across requests and configuration changes,
+  and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
 - `grant_client::GrantSession` owns a private grant channel and its proposal
   journal. Both session types use `WorkLink` for authenticated transport and the
   common Work policy and transcript verification code.

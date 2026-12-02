@@ -417,6 +417,22 @@ impl SetupDriver<'_> {
 }
 
 impl SetupService {
+    /// Take the outgoing revision before waiting for the provider.
+    pub async fn outgoing(&self) -> Result<ExchangeSetupRequest, SetupDriveError> {
+        Ok(prepare_setup_exchange(&self.store().await?.0))
+    }
+
+    /// Import the peer's response through the same writer as chain observation.
+    pub async fn accept_exchange(
+        &self,
+        response: ExchangeSetupResponse,
+    ) -> Result<(), SetupExchangeError> {
+        let mut endpoint = self.endpoint.lock().await.map_err(|_| {
+            SetupExchangeError::Store(crate::work_store::journal::JournalError::Poisoned.into())
+        })?;
+        apply_setup_exchange(&mut endpoint, response).await
+    }
+
     /// Stop using this setup before handing its journal to another owner.
     pub async fn close(&self) {
         self.endpoint.lock_for_shutdown().await.store.close().await;

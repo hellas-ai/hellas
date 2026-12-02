@@ -4,6 +4,134 @@ use hellas_private::Durability::Crash;
 use hellas_private::StoreLocation;
 use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
+#[test]
+fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() {
+    use futures::TryStreamExt as _;
+    use hellas_gateway::WorkExecutionBackend as _;
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            let options = payer_daemon_options(&case).await;
+            let mut session = include_submissions(
+                &mut case.devnet,
+                PaidWorkSession::open(
+                    case.options.clone(),
+                    case.endpoint.clone(),
+                    client_settlement(),
+                    case.owner.clone(),
+                    SessionOpenMode::Any,
+                    SessionFundingOptions::default(),
+                ),
+            )
+            .await
+            .unwrap();
+            let old = session.setup_id();
+            let channel = session.descriptor().channel().clone();
+            session.shutdown().await;
+            drop(session);
+            drop(case.owner);
+            case.provider.shutdown().await.unwrap();
+            case.devnet
+                .seal_through(channel.payment_terms().horizon.get())
+                .await;
+            // Reserve the returning provider's real transport without serving its RPCs.
+            let transport = bind_paid_endpoint(case.identity.transport_key())
+                .await
+                .unwrap();
+            let socket = transport
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4())
+                .unwrap();
+            let address =
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socket.port()));
+            let document = serde_json::from_value(serde_json::json!({
+                "backends": {"buyer": {"kind": "paid", "max_in_flight": 1,
+                    "max_price": PRICE, "provider": case.options.provider.to_string(),
+                    "addresses": [address],
+                    "acceptance": {"max_deposit": CLIENT_DEPOSIT, "min_response_wait_ms": 1}}}
+            }))
+            .unwrap();
+            let core = hellas_sdk::daemon::Core::open(options, document)
+                .await
+                .unwrap();
+            let gateway = core.execution();
+            let (mut closing, mut events) = gateway.jobs.watch(|_| gateway.backends()[0].down);
+            sealing_while(&mut case.devnet, Duration::from_millis(100), async {
+                loop {
+                    if let hellas_gateway::jobs::Event::Backend { id, down, .. } =
+                        events.recv().await.unwrap()
+                        && id == "buyer"
+                    {
+                        if closing && !down {
+                            break;
+                        }
+                        closing |= down;
+                    }
+                }
+            })
+            .await;
+            assert!(!gateway.backends()[0].down);
+            let chain = hellas_chain::WorkBlocks::new(case.devnet.validator_light_client(0));
+            let read = chain
+                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
+                    edge: channel.edge(),
+                    funding: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                read.edge().is_none(),
+                "the observer released the route after certified consumption"
+            );
+
+            let (provider, _, _) = start_provider_for(
+                case.root.path(),
+                case.provider_config,
+                &case.identity,
+                None,
+                Some(transport),
+            )
+            .await;
+            let job = gateway
+                .jobs
+                .admit(&hellas_gateway::jobs::Request {
+                    origin: hellas_gateway::jobs::Origin::Local,
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                })
+                .unwrap();
+            let result = gateway
+                .fetch(
+                    "buyer",
+                    job,
+                    hellas_gateway::WorkFetchRequest {
+                        service: "openai".into(),
+                        method: "responses".into(),
+                        body: BODY.to_vec(),
+                    },
+                )
+                .unwrap();
+            let _response = include_submissions(&mut case.devnet, result.try_collect::<Vec<_>>())
+                .await
+                .unwrap();
+            let found = hellas_channel::work_store::discover_setups(
+                &case.options.journal_root(),
+                case.options.config.network(),
+            )
+            .await
+            .unwrap();
+            assert!(found.setups.iter().any(|entry| entry.setup_id != old));
+            core.shutdown().await.unwrap();
+            provider.shutdown().await.unwrap();
+            case.endpoint.close().await;
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}
+
 /// An operator closes a channel from the provider side. The provider signs
 /// the Start and, once both windows pass, the contested Close; the payer only
 /// observes, and the close pays the provider for its job.

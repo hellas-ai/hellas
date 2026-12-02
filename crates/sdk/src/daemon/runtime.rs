@@ -36,12 +36,8 @@ pub(super) struct Runtime {
     pub options: Options,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
     pub endpoint: tokio::sync::Mutex<Option<iroh::Endpoint>>,
-    clients: tokio::sync::Mutex<
-        std::collections::BTreeMap<
-            std::path::PathBuf,
-            (Arc<crate::client_owner::ClientOwner>, DiskStore),
-        >,
-    >,
+    clients: tokio::sync::Mutex<BTreeMap<PathBuf, ClientResources>>,
+    observers: crate::paid_client::PayerChannels,
     consumer: tokio::sync::OnceCell<iroh::Endpoint>,
     #[cfg(feature = "compute")]
     executors:
@@ -49,6 +45,11 @@ pub(super) struct Runtime {
     #[cfg(feature = "compute")]
     indexed: tokio::sync::Mutex<Files>,
     models: tokio::sync::Mutex<BTreeMap<hellas_client::model::ModelSpec, models::Cached>>,
+}
+
+struct ClientResources {
+    content: DiskStore,
+    owner: Option<Arc<crate::client_owner::ClientOwner>>,
 }
 
 pub(super) enum PreparedBackend {
@@ -112,7 +113,12 @@ impl PreparedBackend {
                 let (owner, content) = runtime.client_resources(&options.config.chain).await?;
                 options.content = content;
                 Ok(BackendEntry {
-                    backend: Backend::paid(
+                    backend: Backend::observed_paid(
+                        Some(
+                            runtime
+                                .observers
+                                .provider(&options.config, options.provider.node),
+                        ),
                         None,
                         *options,
                         endpoint,
@@ -134,6 +140,7 @@ impl Runtime {
             options,
             paid: Default::default(),
             clients: Default::default(),
+            observers: Default::default(),
             consumer: Default::default(),
             #[cfg(feature = "compute")]
             executors: Default::default(),
@@ -169,8 +176,9 @@ impl Runtime {
                 failure.get_or_insert(error);
             }
         }
-        for (_, content) in self.clients.lock().await.values() {
-            content.close().await;
+        self.observers.shutdown().await;
+        for resources in self.clients.lock().await.values() {
+            resources.content.close().await;
         }
         if let Some(endpoint) = self.consumer.get() {
             endpoint.close().await;
@@ -178,13 +186,55 @@ impl Runtime {
         failure.map_or(Ok(()), Err)
     }
 
+    pub async fn restore_payer_channels(&self) -> Result<()> {
+        let mut clients = self.clients.lock().await;
+        for chain in hellas_chain::chain_dir::ChainDir::discover(&self.options.home)? {
+            let roots = chain.client_journal_roots()?;
+            if roots.is_empty() {
+                continue;
+            }
+            let principal = match self.options.owner {
+                Some(_) => self.principal()?,
+                None => self.options.node.owner().await?,
+            };
+            let content = crate::chain_home::open_client_content(&chain).await?;
+            let config = crate::work_config::WorkConfig::from_chain_dir(chain.clone())?;
+            for root in roots {
+                self.observers
+                    .restore(
+                        &root,
+                        &config,
+                        &content,
+                        principal,
+                        &self.options.settlement,
+                    )
+                    .await?;
+            }
+            clients.insert(
+                chain.as_path().to_owned(),
+                ClientResources {
+                    content,
+                    owner: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub async fn client_resources(
         &self,
         chain: &hellas_chain::chain_dir::ChainDir,
     ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
         let mut clients = self.clients.lock().await;
-        if let Some(existing) = clients.get(chain.as_path()) {
-            return Ok(existing.clone());
+        let resources = match clients.entry(chain.as_path().to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(ClientResources {
+                content: crate::chain_home::open_client_content(chain).await?,
+                owner: None,
+            }),
+        };
+        if let Some(owner) = &resources.owner {
+            return Ok((owner.clone(), resources.content.clone()));
         }
         let principal = self
             .options
@@ -196,9 +246,8 @@ impl Runtime {
             self.options.settlement.party_key(),
             chain,
         )?);
-        let content = crate::chain_home::open_client_content(chain).await?;
-        clients.insert(chain.as_path().to_owned(), (owner.clone(), content.clone()));
-        Ok((owner, content))
+        resources.owner = Some(owner.clone());
+        Ok((owner, resources.content.clone()))
     }
 
     pub(super) fn chain(

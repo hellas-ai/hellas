@@ -1614,7 +1614,7 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
             .gateway
             .backend("test")
             .unwrap()
-            .health(down.then(|| "session failed".into()));
+            .health(down.then(|| "session failed".into()), 0);
         let mut ids = std::collections::BTreeSet::new();
         while let Ok(hellas_gateway::jobs::Event::Backend {
             id, down: observed, ..
