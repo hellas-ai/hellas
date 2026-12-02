@@ -175,6 +175,11 @@ At most four eligible owner coins fund one delegated output; change returns
 undelegated to the same owner. The wallet records the signed reshape before
 submission and shares reservations across jobs and gateways. Later jobs reuse
 the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
+The daemon also closes it unaided: once no further job fits before the horizon and
+every job it bought is paid or past its payment deadline, it submits the buyer's
+one-sided close. It funds a new channel to that provider only after the chain shows
+the old one consumed, and it keeps watching every funded channel across restarts,
+whether or not the provider still answers or is still configured.
 
 A request without funding coins returns a quote and writes no paid journal.
 The quote previews both lane policies, the horizon, all timing windows and exact buyer funding. The provider signs the funded offer, and the buyer checks that its terms match the quote. A funded request proves live coins owned by the client's

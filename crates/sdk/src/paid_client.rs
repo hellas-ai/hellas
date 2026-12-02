@@ -298,7 +298,13 @@ async fn next_wake(
     }
 }
 
-async fn observe_client(
+#[derive(Clone, Copy)]
+pub(crate) enum CloseAt {
+    Horizon,
+    AdmissionCutoff,
+}
+
+pub(crate) async fn observe_client(
     client: &ChannelObserver,
     descriptor: &WorkChannelDescriptor,
     chain: &(
@@ -312,6 +318,7 @@ async fn observe_client(
         &mut Option<RemoteLightClient>,
     ),
     validators: Option<&WorkConfig>,
+    close_at: CloseAt,
 ) -> Result<()> {
     observer_read(async {
         let mut snapshot = settlement::channel_read(chain, descriptor.channel()).await?;
@@ -333,7 +340,11 @@ async fn observe_client(
         };
         if complete {
             let observed = snapshot.observed_channel();
-            client.drive()?.advance_close(&observed, chain).await?;
+            let mut driver = client.drive()?;
+            driver.advance_close(&observed, chain).await?;
+            if matches!(close_at, CloseAt::AdmissionCutoff) {
+                driver.close_after_last_job(chain).await?;
+            }
             match descriptor.check_ready(&observed) {
                 Ok(ready) => match client.observe_ready(ready).await {
                     Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
@@ -414,6 +425,11 @@ pub(crate) async fn run_observer<S, D, F>(
         >,
     >,
 {
+    let close_at = if daemon.is_some() {
+        CloseAt::AdmissionCutoff
+    } else {
+        CloseAt::Horizon
+    };
     let mut health = SourceHealth::default();
     let mut history = None;
     let mut history_source = None;
@@ -469,6 +485,7 @@ pub(crate) async fn run_observer<S, D, F>(
                     &mut health,
                     (&mut history, &mut history_source),
                     validators.as_ref(),
+                    close_at,
                 )
                 .await;
                 if let Ok((admission, floor)) = client
@@ -2015,7 +2032,7 @@ fn observe_standalone<'a>(
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config)).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), CloseAt::Horizon).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
                         next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
                     }

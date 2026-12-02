@@ -3625,11 +3625,109 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     );
 }
 
+async fn open_fixture_payer(root: &Path) -> hellas_channel::work::ClientService {
+    use hellas_channel::work::{ClientService, PaidEndpoint};
+
+    let content = hellas_channel::test_support::channel::content_store(root).await;
+    let desc = descriptor();
+    let store = ChannelStore::open(
+        &StoreLocation::for_test(root),
+        desc.channel().clone(),
+        Side::A,
+        origin(),
+        content.clone(),
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap();
+    content.finish_recovery().await.unwrap();
+    let first = ready_channel_snapshot(ORIGIN, None);
+    let ready = desc.check_ready(&first.observed_channel()).unwrap();
+    ClientService::new(PaidEndpoint::new(ready, store, OfferFixture::first().client()).unwrap())
+}
+
+#[tokio::test]
+async fn payer_starts_the_close_after_its_last_job_drains() {
+    use crate::paid_client::{CloseAt, observe_client};
+    use hellas_channel::test_support::channel::program_content;
+    use hellas_channel::work::{JobProposal, SourceHealth};
+
+    let root = temp();
+    let mut payer = open_fixture_payer(root.path()).await;
+    let observer = payer.observer();
+    let desc = descriptor();
+    let chain = Chain::routed([]);
+    let mut health = SourceHealth::default();
+    let mut read = async |height, close_at| {
+        chain.set_snapshot(ready_channel_snapshot(height, None));
+        observe_client(
+            &observer,
+            &desc,
+            &chain,
+            &mut health,
+            (&mut None, &mut None),
+            None,
+            close_at,
+        )
+        .await
+        .unwrap();
+    };
+    let terms = desc.channel().payment_terms();
+    let timing = terms.timing;
+    let cutoff =
+        terms.horizon.get() - timing.admission - timing.dispatch - timing.delivery - timing.grace;
+    let anchor = cutoff - 2;
+    let payment = timing
+        .deadlines(BlockHeight::new(anchor), terms.horizon)
+        .unwrap()
+        .payment
+        .get();
+
+    read(anchor, CloseAt::AdmissionCutoff).await;
+    payer
+        .propose(
+            &JobProposal {
+                prepared_input: bundle(),
+            },
+            &program_content().await,
+            None,
+        )
+        .await
+        .unwrap();
+    for (height, jobs) in [(cutoff, 1), (payment, 0)] {
+        read(height, CloseAt::AdmissionCutoff).await;
+        assert_eq!(
+            payer
+                .with_state(|s| (s.jobs().count(), s.is_closing()))
+                .await
+                .unwrap(),
+            (jobs, false)
+        );
+        assert!(chain.submitted().is_empty());
+    }
+
+    // The unpaid job no longer binds the payer, even though the edge is still live.
+    let drained = payment + 1;
+    assert!(drained < terms.horizon.get());
+    read(drained, CloseAt::Horizon).await;
+    assert!(chain.submitted().is_empty());
+    read(drained, CloseAt::AdmissionCutoff).await;
+    let start = payer
+        .with_state(|s| s.close_prepared().cloned())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(start.action, ChannelAction::Start { opener: Side::A, validity, .. } if validity.from == drained)
+    );
+    assert_eq!(chain.submitted(), [Tx::move_action(start)]);
+}
+
 /// Both observers query a responsive tip repeatedly. Only a source at the
 /// next height qualifies for reconnect, including while admission is closed.
 #[tokio::test]
 async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
-    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE, PaidEndpoint};
+    use hellas_channel::work::OBSERVATION_MAX_AGE;
 
     let root = temp();
     write_setup_journal(root.path()).await;
@@ -3671,24 +3769,8 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
         }))
     };
     let payer_root = temp();
-    let location = StoreLocation::for_test(payer_root.path());
-    let content = hellas_channel::test_support::channel::content_store(payer_root.path()).await;
+    let service = open_fixture_payer(payer_root.path()).await;
     let desc = descriptor();
-    let store = ChannelStore::open(
-        &location,
-        desc.channel().clone(),
-        Side::A,
-        origin(),
-        content,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    let first = ready_channel_snapshot(ORIGIN, None);
-    let ready = desc.check_ready(&first.observed_channel()).unwrap();
-    let service = ClientService::new(
-        PaidEndpoint::new(ready, store, OfferFixture::first().client()).unwrap(),
-    );
     let stuck = Chain::single();
     let payer = tokio::spawn(crate::paid_client::run_observer(
         crate::paid_client::ObserverJournal::Channel(service.observer()),

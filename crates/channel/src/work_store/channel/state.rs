@@ -666,6 +666,14 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
+    /// Whether a new job anchored at the certified cursor can finish before the horizon.
+    #[must_use]
+    pub fn has_job_window(&self) -> bool {
+        let terms = self.channel().payment_terms();
+        let height = hellas_kernel::BlockHeight::new(self.cursor().0);
+        terms.timing.deadlines(height, terms.horizon).is_some()
+    }
+
     pub(crate) fn check_drained(&self) -> Result<(), ChannelStateError> {
         if self.funding.unpaid_through != 0 && self.cursor().0 <= self.funding.unpaid_through {
             return Err(ChannelStateError::WrongPhase {

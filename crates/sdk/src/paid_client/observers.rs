@@ -142,11 +142,9 @@ impl PayerChannels {
 
 impl PaidChannelAdmission {
     pub(super) fn of(state: &Channel) -> Self {
-        let terms = state.channel().payment_terms();
-        let height = hellas_kernel::BlockHeight::new(state.cursor().0);
         if state.is_settled() {
             Self::Settled
-        } else if state.is_closing() || terms.timing.deadlines(height, terms.horizon).is_none() {
+        } else if state.is_closing() || !state.has_job_window() {
             Self::AwaitingSettlement
         } else {
             Self::Open

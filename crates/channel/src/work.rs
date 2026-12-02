@@ -2103,6 +2103,36 @@ impl ChannelDriver<'_> {
         self.service.changed.notify_waiters();
         progress
     }
+
+    /// Submit a unilateral Start once no further job fits and payer obligations have drained.
+    /// The certified read must already have been applied by this driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatchUpError`] if the journal cannot prepare the Start or the sink fails.
+    pub async fn close_after_last_job<T: TxSink + ?Sized>(
+        &mut self,
+        sink: &T,
+    ) -> Result<(), CatchUpError> {
+        let start = {
+            let mut endpoint = self
+                .service
+                .endpoint()
+                .await
+                .map_err(|_| CatchUpError::Busy)?;
+            let state = endpoint.state();
+            if state.cursor().0 >= state.channel().payment_terms().horizon.get()
+                || state.has_job_window()
+                || state.signatures_frozen()
+                || state.check_drained().is_err()
+            {
+                return Ok(());
+            }
+            endpoint.prepare_close().await?
+        };
+        sink.submit(Tx::move_action(start)).await?;
+        Ok(())
+    }
 }
 
 /// A journal projection that retains endpoint ownership and panic handling.
