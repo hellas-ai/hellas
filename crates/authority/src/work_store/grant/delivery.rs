@@ -3,11 +3,11 @@ use super::{NodeStore, NodeStoreError};
 use crate::content::ContentBinding;
 use crate::grant_service::Delivery;
 use crate::model::grant::records::GrantError;
-use hellas_auth::authority::UnixMillis;
+use hellas_auth::authority::{PrincipalId, UnixMillis};
 use hellas_channel::work::admission::Cancellation;
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
-pub(super) enum DeliveryEntry {
+pub(crate) enum DeliveryEntry {
     Work(Weak<Delivery>),
     Content(Weak<ContentBinding>),
 }
@@ -35,41 +35,34 @@ impl DeliveryEntry {
 }
 
 const MAX_DELIVERIES: usize = 1024;
+/// One subject's share of the live deliveries, so a single caller cannot hold
+/// the whole table. Filling it takes 16 subjects holding grants.
+pub(crate) const MAX_DELIVERIES_PER_SUBJECT: usize = 64;
 
 impl NodeStore {
     pub(crate) fn register_delivery(
         &mut self,
-        delivery: Delivery,
+        subject: PrincipalId,
+        entry: DeliveryEntry,
         now: UnixMillis,
-    ) -> Result<Arc<Delivery>, NodeStoreError> {
-        // Expired, unpolled responses must not occupy capacity indefinitely.
+    ) -> Result<(), NodeStoreError> {
         self.refresh_deliveries(now);
-        if self.deliveries.len() >= MAX_DELIVERIES {
+        if self.deliveries.len() >= MAX_DELIVERIES
+            || self
+                .deliveries
+                .iter()
+                .filter(|(owner, _)| *owner == subject)
+                .count()
+                >= MAX_DELIVERIES_PER_SUBJECT
+        {
             return Err(GrantError::StateCapacity.into());
         }
-        let delivery = Arc::new(delivery);
-        self.deliveries
-            .push(DeliveryEntry::Work(Arc::downgrade(&delivery)));
-        Ok(delivery)
-    }
-
-    pub(crate) fn register_content(
-        &mut self,
-        binding: ContentBinding,
-        now: UnixMillis,
-    ) -> Result<Arc<ContentBinding>, NodeStoreError> {
-        self.refresh_deliveries(now);
-        if self.deliveries.len() >= MAX_DELIVERIES {
-            return Err(GrantError::StateCapacity.into());
-        }
-        let binding = Arc::new(binding);
-        self.deliveries
-            .push(DeliveryEntry::Content(Arc::downgrade(&binding)));
-        Ok(binding)
+        self.deliveries.push((subject, entry));
+        Ok(())
     }
 
     pub(super) fn refresh_deliveries(&mut self, now: UnixMillis) {
-        for delivery in &self.deliveries {
+        for (_, delivery) in &self.deliveries {
             delivery.refresh(self, now);
         }
         self.prune_deliveries();
@@ -77,6 +70,6 @@ impl NodeStore {
 
     fn prune_deliveries(&mut self) {
         self.deliveries
-            .retain(|weak| weak.cancellation().is_some_and(|c| !c.is_cancelled()));
+            .retain(|(_, weak)| weak.cancellation().is_some_and(|c| !c.is_cancelled()));
     }
 }

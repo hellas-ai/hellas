@@ -141,9 +141,14 @@ impl GrantService {
                 .get(&delivery.id)
                 .filter(|live| live.cache.retained_at(now))
                 .map(|live| Arc::downgrade(&live.cache));
-            store
-                .register_delivery(delivery, now)
-                .map_err(WorkRefused::from)
+            let subject = access.caller(&store, now)?.subject();
+            let delivery = Arc::new(delivery);
+            store.register_delivery(
+                subject,
+                crate::work_store::grant::delivery::DeliveryEntry::Work(Arc::downgrade(&delivery)),
+                now,
+            )?;
+            Ok(delivery)
         }
         .await;
         decision.finish_work(result)

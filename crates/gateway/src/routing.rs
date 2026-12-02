@@ -3,7 +3,7 @@ use crate::{
     affinity::{Hints, family},
 };
 use axum::http::{HeaderMap, StatusCode};
-use hellas_auth::authority::UnixMillis;
+use hellas_auth::authority::{PrincipalId, UnixMillis};
 use hellas_rpc::ContentId;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -15,6 +15,11 @@ use std::{
 };
 
 const MAX_BINDINGS: usize = 16_384;
+/// One caller's share of the bindings. A caller at its share gives up its
+/// least recently used binding, so it can never refuse itself or crowd out
+/// others; filling the whole table takes 64 credentials the operator issued.
+const MAX_BINDINGS_PER_CALLER: usize = 256;
+type BindingKey = (Option<PrincipalId>, ContentId);
 const SESSION_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
@@ -29,9 +34,41 @@ struct Binding {
 }
 #[derive(Default)]
 struct State {
-    bindings: HashMap<ContentId, Binding>,
+    bindings: BTreeMap<BindingKey, Binding>,
     cooldown: HashMap<String, (Instant, u16)>,
     next: usize,
+}
+
+impl State {
+    /// Makes room for one more binding of `caller`.
+    fn make_room(&mut self, caller: Option<PrincipalId>) -> Result<(), Unavailable> {
+        let own = (caller, ContentId::from_bytes([0; 32]))
+            ..=(caller, ContentId::from_bytes([u8::MAX; 32]));
+        if self
+            .bindings
+            .range(own.clone())
+            .nth(MAX_BINDINGS_PER_CALLER - 1)
+            .is_some()
+        {
+            let oldest = self
+                .bindings
+                .range(own)
+                .filter(|(_, binding)| binding.pending.is_none())
+                .min_by_key(|(_, binding)| binding.touched)
+                .map(|(key, _)| *key)
+                .ok_or_else(|| {
+                    Unavailable::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "every session binding of this caller is in flight",
+                    )
+                })?;
+            self.bindings.remove(&oldest);
+        }
+        if self.bindings.len() >= MAX_BINDINGS {
+            return Err(Unavailable::busy(503, Duration::ZERO));
+        }
+        Ok(())
+    }
 }
 
 /// Session and continuation bindings shared by successive daemon snapshots.
@@ -62,14 +99,15 @@ pub(crate) struct Selection {
     routing: Arc<Routing>,
     candidates: Vec<String>,
     cursor: usize,
-    session: Option<ContentId>,
+    caller: Option<PrincipalId>,
+    session: Option<BindingKey>,
     pub backend: Option<String>,
     pub affinity: &'static str,
     pub model: Option<String>,
 }
 pub(crate) struct Pending {
     routing: Arc<Routing>,
-    key: ContentId,
+    key: BindingKey,
     proposed: Arc<AtomicBool>,
 }
 impl Drop for Pending {
@@ -139,6 +177,7 @@ impl Selection {
             return None;
         }
         Some(ResponseBinding {
+            caller: self.caller,
             routing: self.routing.clone(),
             backend: (
                 self.backend.clone()?,
@@ -257,6 +296,7 @@ impl Routing {
         path: &str,
         method: &str,
         hints: Hints,
+        caller: Option<PrincipalId>,
         connection: Option<&crate::ConnectionId>,
         job: Arc<crate::jobs::Job>,
     ) -> Result<(usize, Selection), Unavailable> {
@@ -284,19 +324,18 @@ impl Routing {
         let connection = connection.filter(|_| route.backends.len() > 1 && hints.session.is_none());
         let family = family(path);
         let model = hints.model.as_deref().unwrap_or("");
+        let key = |domain: &str, parts: &[&str]| (caller, self.key(domain, parts));
         let session = hints
             .session
             .as_ref()
-            .map(|(kind, id)| self.key("session", &[family, model, kind, id]))
-            .or_else(|| {
-                connection.map(|c| self.key("connection", &[family, model, &c.id.to_string()]))
-            });
+            .map(|(kind, id)| key("session", &[family, model, kind, id]))
+            .or_else(|| connection.map(|c| key("connection", &[family, model, &c.id.to_string()])));
         let continuations: Vec<_> = [
             ("response", &hints.previous),
             ("conversation", &hints.conversation),
         ]
         .into_iter()
-        .filter_map(|(kind, id)| id.as_ref().map(|id| self.key(kind, &[family, id])))
+        .filter_map(|(kind, id)| id.as_ref().map(|id| key(kind, &[family, id])))
         .collect();
         let mut state = self.memory.state.lock().unwrap();
         let now = Instant::now();
@@ -381,9 +420,7 @@ impl Routing {
             return Err(Unavailable::busy(unavailable.0, unavailable.1));
         }
         let pending = if let Some(key) = session.filter(|key| !state.bindings.contains_key(key)) {
-            if state.bindings.len() >= MAX_BINDINGS {
-                return Err(Unavailable::busy(503, Duration::ZERO));
-            }
+            state.make_room(caller)?;
             state.bindings.insert(
                 key,
                 Binding {
@@ -406,6 +443,7 @@ impl Routing {
             row,
             Selection {
                 job,
+                caller,
                 routing: self.clone(),
                 candidates: candidates.into_iter().map(|(_, b)| b.id.clone()).collect(),
                 cursor: 0,
@@ -444,6 +482,7 @@ fn order(
 
 #[derive(Clone)]
 pub(crate) struct ResponseBinding {
+    caller: Option<PrincipalId>,
     routing: Arc<Routing>,
     backend: (String, u64),
     family: String,
@@ -473,14 +512,14 @@ impl ResponseBinding {
             let Some(id) = id.filter(|id| !id.is_empty() && id.len() <= 1024) else {
                 continue;
             };
-            let key = self.routing.key(kind, &[&self.family, id]);
+            let key = (self.caller, self.routing.key(kind, &[&self.family, id]));
             let mut state = self.routing.memory.state.lock().unwrap();
             if let Some(binding) = state.bindings.get_mut(&key) {
                 if binding.backend.as_ref() != Some(&self.backend) {
                     binding.backend = None;
                 }
                 binding.touched = Instant::now();
-            } else if state.bindings.len() < MAX_BINDINGS {
+            } else if state.make_room(self.caller).is_ok() {
                 state.bindings.insert(
                     key,
                     Binding {

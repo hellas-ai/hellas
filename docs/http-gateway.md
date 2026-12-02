@@ -248,6 +248,11 @@ Setting `zdr = false` enables archives under `<home>/gateway-archive`, excluding
 authentication headers. A request can further restrict persistence with
 `x-hellas-zdr: true`.
 
+The archive keeps at most 1,024 exchanges and 4 GiB, removing the least
+recently written first. Each exchange captures at most 64 MiB of request and
+response bytes; a longer response is still delivered, and its archive is left
+incomplete.
+
 Before proposal, disconnect or `CancelJob` prevents execution. After a remote
 proposal, cancellation stops delivery while collection and settlement remain
 owned by the daemon. Shutdown drains these obligations. Fetch payloads held

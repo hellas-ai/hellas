@@ -40,6 +40,7 @@ pub fn selection(work: Arc<dyn WorkExecutionBackend>) -> Selection {
             "POST",
             Default::default(),
             None,
+            None,
             crate::test_support::job(),
         )
         .unwrap()

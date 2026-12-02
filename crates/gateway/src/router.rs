@@ -264,19 +264,28 @@ async fn dispatch(
         .extensions
         .get::<axum::extract::ConnectInfo<crate::ConnectionId>>()
         .map(|c| &c.0);
-    let (row, selection) =
-        match routing.select(&path, parts.method.as_str(), hints, connection, job) {
-            Ok(selected) => selected,
-            Err(failure) => {
-                let mut response = path_error(&path, failure.status, failure.message);
-                if let Some(retry) = failure.retry {
-                    response
-                        .headers_mut()
-                        .insert("retry-after", retry.to_string().parse().unwrap());
-                }
-                return response;
+    let (row, selection) = match routing.select(
+        &path,
+        parts.method.as_str(),
+        hints,
+        parts
+            .extensions
+            .get::<hellas_auth::authority::PrincipalId>()
+            .copied(),
+        connection,
+        job,
+    ) {
+        Ok(selected) => selected,
+        Err(failure) => {
+            let mut response = path_error(&path, failure.status, failure.message);
+            if let Some(retry) = failure.retry {
+                response
+                    .headers_mut()
+                    .insert("retry-after", retry.to_string().parse().unwrap());
             }
-        };
+            return response;
+        }
+    };
     parts.extensions.insert(selection);
     match presentations[row]
         .clone()

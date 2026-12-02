@@ -6,7 +6,7 @@ mod catalogue;
 mod checkpoint;
 mod client;
 mod codec;
-mod delivery;
+pub(crate) mod delivery;
 mod execution;
 pub mod refusal;
 pub(crate) use administration::{BindRecord, WorkMutation, WorkRecord};

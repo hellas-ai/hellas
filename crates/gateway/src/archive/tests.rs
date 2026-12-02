@@ -453,3 +453,21 @@ async fn archive_failures_are_counted_without_changing_http_outcomes_or_counting
     stages.sort();
     assert_eq!(stages, ["prepare", "request"]);
 }
+
+#[test]
+fn making_room_removes_the_least_recently_written_exchanges() {
+    let root = tempfile::tempdir().unwrap();
+    let written = |name: &str, seconds: u64| {
+        let directory = root.path().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("response.bin"), b"response").unwrap();
+        std::fs::File::open(&directory)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+        directory
+    };
+    let (old, middle, new) = (written("old", 1), written("middle", 2), written("new", 3));
+    make_room(root.path(), 2, u64::MAX).unwrap();
+    assert!(!old.exists() && !middle.exists() && new.exists());
+}

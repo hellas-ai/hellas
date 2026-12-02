@@ -189,7 +189,7 @@ async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() 
     );
     let request = delivery_request(&a, id);
     let mut responses = Vec::new();
-    for _ in 0..1024 {
+    for _ in 0..crate::work_store::grant::delivery::MAX_DELIVERIES_PER_SUBJECT {
         responses.push(
             service
                 .bind_delivery(&expiring.access, &request)
