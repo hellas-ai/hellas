@@ -1,4 +1,5 @@
 use crate::{ArchiveOptions, GatewayResult, Route, WorkExecutionBackend, jobs::Jobs};
+use commonware_runtime::Supervisor as _;
 use std::{net::SocketAddr, sync::Arc};
 pub struct Server {
     address: SocketAddr,
@@ -44,7 +45,7 @@ pub async fn serve(
         listener,
         router,
         stopped,
-        jobs,
+        Arc::new(jobs.context().child("listener")),
         Default::default(),
     ));
     Ok(Server {

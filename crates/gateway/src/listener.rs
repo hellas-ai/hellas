@@ -1,6 +1,6 @@
 //! The gateway's HTTP listener. Each request has one deadline for its
 //! headers and one for its body, both on the gateway's clock.
-use crate::{ConnectionId, GatewayResult, jobs::Jobs};
+use crate::{ConnectionId, GatewayResult};
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use commonware_runtime::Clock as _;
@@ -15,7 +15,8 @@ use std::{
 use tokio::sync::watch;
 use tower::ServiceExt as _;
 
-/// How long a client may take over each stage of a request.
+/// How long a client may take over each stage of a request. The daemon's
+/// `--header-timeout` and `--body-timeout` flags override these defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestTimeouts {
     /// From accept, or from the end of the connection's previous response,
@@ -28,7 +29,11 @@ pub struct RequestTimeouts {
 impl Default for RequestTimeouts {
     fn default() -> Self {
         Self {
+            // Far beyond what a client that is sending needs, and short
+            // enough to free idle and stalled sockets within half a minute.
             headers: Duration::from_secs(30),
+            // Carries the largest upload, a 32 MiB audio file, at about
+            // 2.2 Mbit/s.
             body: Duration::from_secs(120),
         }
     }
@@ -57,12 +62,12 @@ pub(crate) fn unread_body(error: &axum::Error) -> StatusCode {
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 /// Listener tasks belong to the daemon; accepted jobs belong to its job table.
-/// `jobs` holds the clock both request deadlines are timed on.
+/// Both request deadlines are timed on `context`.
 pub async fn serve_listener(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     shutdown: watch::Receiver<bool>,
-    jobs: Arc<Jobs>,
+    context: Arc<commonware_runtime::tokio::Context>,
     timeouts: RequestTimeouts,
 ) -> GatewayResult<()> {
     let mut connections = tokio::task::JoinSet::new();
@@ -79,7 +84,7 @@ pub async fn serve_listener(
                     connections.spawn(connection(
                         stream,
                         app.clone(),
-                        jobs.clone(),
+                        context.clone(),
                         timeouts,
                         shutdown.clone(),
                     ));
@@ -93,7 +98,7 @@ pub async fn serve_listener(
                     ) => {}
                 Err(error) => {
                     error!("gateway accept failed: {error}");
-                    jobs.context().sleep(ACCEPT_RETRY).await;
+                    context.sleep(ACCEPT_RETRY).await;
                 }
             },
         }
@@ -104,12 +109,17 @@ pub async fn serve_listener(
     Ok(())
 }
 
-/// Serves one connection. It is closed when a request's headers have not
-/// arrived by their deadline; a body's deadline fails only its request.
+/// Serves one connection. When a request's headers have not arrived by their
+/// deadline the connection is shut down gracefully: hyper closes an HTTP/1
+/// connection at once when no request has been fully read (including one
+/// whose headers are still arriving), and HTTP/2 gets a GOAWAY, so a request
+/// already sent is answered rather than lost. A connection still open one
+/// more header deadline after that is dropped. A body's deadline fails only
+/// its request.
 async fn connection(
     stream: tokio::net::TcpStream,
     app: axum::Router,
-    jobs: Arc<Jobs>,
+    context: Arc<commonware_runtime::tokio::Context>,
     timeouts: RequestTimeouts,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -118,10 +128,10 @@ async fn connection(
     let (active, mut activity) = watch::channel(0_usize);
     let active = Arc::new(active);
     let service = {
-        let jobs = jobs.clone();
+        let context = context.clone();
         hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             let started = Started::new(active.clone());
-            let expiry = jobs.context().sleep_until(jobs.now() + timeouts.body);
+            let expiry = context.sleep(timeouts.body);
             let mut request = request.map(|body| {
                 Body::new(Bounded {
                     body: Body::new(body),
@@ -153,27 +163,34 @@ async fn connection(
         builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service);
     tokio::pin!(connection);
     // Armed while the connection waits for a request's headers.
-    let mut deadline = Some(jobs.now() + timeouts.headers);
-    let mut stopping = false;
+    let mut deadline = Some(context.current() + timeouts.headers);
+    let mut closing = false;
     loop {
         let expiry = async {
             match deadline {
-                Some(deadline) => jobs.context().sleep_until(deadline).await,
+                Some(deadline) => context.sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
         };
         tokio::select! {
             biased;
             _ = connection.as_mut() => break,
-            // Dropping the connection closes its socket.
-            () = expiry => break,
-            _ = shutdown.wait_for(|stop| *stop), if !stopping => {
-                stopping = true;
+            () = expiry => {
+                // Dropping the connection closes its socket.
+                if closing {
+                    break;
+                }
+                closing = true;
+                connection.as_mut().graceful_shutdown();
+                deadline = Some(context.current() + timeouts.headers);
+            }
+            _ = shutdown.wait_for(|stop| *stop), if !closing => {
+                closing = true;
                 connection.as_mut().graceful_shutdown();
             }
             Ok(()) = activity.changed() => {
                 deadline = (*activity.borrow_and_update() == 0)
-                    .then(|| jobs.now() + timeouts.headers);
+                    .then(|| context.current() + timeouts.headers);
             }
         }
     }

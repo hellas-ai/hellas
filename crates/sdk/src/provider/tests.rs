@@ -248,6 +248,7 @@ async fn daemon(
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
+            request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
             prover,
             chain: chain.unwrap_or_else(|| {

@@ -33,6 +33,8 @@ pub struct Options {
     pub context: commonware_runtime::tokio::Context,
     /// Provider content; the core restores all retained chains before cleanup.
     pub content: DiskStore,
+    /// Bounds on how long an HTTP client may take to send a request.
+    pub request_timeouts: hellas_gateway::RequestTimeouts,
 }
 
 pub(super) struct Runtime {

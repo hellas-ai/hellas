@@ -739,8 +739,8 @@ impl Core {
                         socket,
                         router,
                         listener.stop.subscribe(),
-                        self.jobs.clone(),
-                        Default::default(),
+                        Arc::new(self.runtime.options.context.child("listener")),
+                        self.runtime.options.request_timeouts,
                     )
                     .map(|result| result.map_err(Error::from))
                     .boxed()
@@ -848,6 +848,7 @@ mod tests {
                 discovery: false,
                 endpoint: None,
                 remote_control: Default::default(),
+                request_timeouts: Default::default(),
                 context: hellas_channel::test_support::context(),
                 prover: None,
                 chain: crate::test_support::chain_dir(

@@ -417,6 +417,7 @@ async fn content_daemon(
             discovery: false,
             endpoint,
             remote_control: Default::default(),
+            request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
             prover: None,
             home,

@@ -1,17 +1,15 @@
 use super::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const SHORT: Duration = Duration::from_millis(50);
-
 async fn serve(
     app: axum::Router,
-    jobs: Arc<Jobs>,
     timeouts: RequestTimeouts,
 ) -> (tokio::net::TcpStream, watch::Sender<bool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = watch::channel(false);
-    tokio::spawn(serve_listener(listener, app, stopped, jobs, timeouts));
+    let context = Arc::new(hellas_channel::test_support::context());
+    tokio::spawn(serve_listener(listener, app, stopped, context, timeouts));
     (tokio::net::TcpStream::connect(address).await.unwrap(), stop)
 }
 
@@ -19,19 +17,19 @@ async fn serve(
 async fn a_client_stalled_before_its_headers_end_is_disconnected() {
     let (mut client, _stop) = serve(
         axum::Router::new(),
-        crate::test_support::jobs(),
         RequestTimeouts {
-            headers: SHORT,
+            headers: Duration::ZERO,
             ..Default::default()
         },
     )
     .await;
-    client
+    // The deadline has passed before or after these bytes arrive; either way
+    // the connection ends, by an end of stream or a reset, with no answer.
+    let _ = client
         .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: gateway\r\n")
-        .await
-        .unwrap();
+        .await;
     let mut answer = Vec::new();
-    client.read_to_end(&mut answer).await.unwrap();
+    let _ = client.read_to_end(&mut answer).await;
     assert!(answer.is_empty());
 }
 
@@ -54,9 +52,8 @@ async fn a_client_stalled_inside_its_body_is_refused_with_408() {
     .unwrap();
     let (mut client, _stop) = serve(
         app,
-        jobs,
         RequestTimeouts {
-            body: SHORT,
+            body: Duration::ZERO,
             ..Default::default()
         },
     )

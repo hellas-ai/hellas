@@ -612,6 +612,7 @@ fn runtime(
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
+        request_timeouts: Default::default(),
         context: context(),
         prover,
         chain: hellas_chain::chain_dir::ChainDir::open(

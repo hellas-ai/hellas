@@ -25,6 +25,35 @@ pub struct ServeArgs {
     config_file: Option<PathBuf>,
     #[arg(long)]
     port: Option<u16>,
+    #[command(flatten)]
+    request_timeouts: RequestTimeoutArgs,
+}
+
+/// How long an HTTP client may take to send each part of a request.
+#[derive(clap::Args)]
+pub struct RequestTimeoutArgs {
+    /// How long a connection may wait for the next request's headers, from
+    /// accept or from the end of its previous response; an idle keep-alive
+    /// connection is then closed. Default 30s: far beyond what a client that
+    /// is sending needs, and short enough to free idle and stalled sockets
+    /// within half a minute.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    header_timeout: Option<std::time::Duration>,
+    /// How long a request's body may take to arrive once its headers have.
+    /// Default 120s: carries the largest upload, a 32 MiB audio file, at
+    /// about 2.2 Mbit/s. Raise it for slower uplinks.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    body_timeout: Option<std::time::Duration>,
+}
+
+impl RequestTimeoutArgs {
+    fn timeouts(&self) -> hellas_gateway::RequestTimeouts {
+        let default = hellas_gateway::RequestTimeouts::default();
+        hellas_gateway::RequestTimeouts {
+            headers: self.header_timeout.unwrap_or(default.headers),
+            body: self.body_timeout.unwrap_or(default.body),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -54,6 +83,8 @@ pub struct GatewayArgs {
     pub require_auth: bool,
     #[arg(last = true, allow_hyphen_values = true, requires = "wrap")]
     pub wrap_args: Vec<String>,
+    #[command(flatten)]
+    pub request_timeouts: RequestTimeoutArgs,
 }
 
 #[derive(clap::Args)]
@@ -677,6 +708,7 @@ async fn options(
         content,
         endpoint: None,
         remote_control: Default::default(),
+        request_timeouts: Default::default(),
     })
 }
 
@@ -742,7 +774,7 @@ pub async fn gateway(
         runtime,
     )
     .await?;
-    let options = options(
+    let mut options = options(
         home.clone(),
         home.child("content"),
         identity,
@@ -752,6 +784,7 @@ pub async fn gateway(
         runtime.child("daemon"),
     )
     .await?;
+    options.request_timeouts = args.request_timeouts.timeouts();
     context.content = Some(options.content.clone());
     run_daemon(
         options,
@@ -823,7 +856,10 @@ pub async fn serve(
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let ServeArgs {
-        port, config_file, ..
+        port,
+        config_file,
+        request_timeouts,
+        ..
     } = args;
     let declarative = config_file.is_some();
     let desired = if let Some(path) = config_file {
@@ -872,6 +908,7 @@ pub async fn serve(
     )
     .await?;
     options.endpoint = endpoint;
+    options.request_timeouts = request_timeouts.timeouts();
     options.remote_control = hellas_sdk::node_control::RemoteControlAdmission::credential_gated();
     run_daemon(
         options,
