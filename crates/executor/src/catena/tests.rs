@@ -462,7 +462,8 @@ const SPIN: &str = r#"(theory type nat {
 #[ignore = "needs a HIP device; run manually on Strix"]
 fn hip_unseen_program_and_kill_respawn() {
     use super::{Cancellation, pool::Pool};
-    use std::time::{Duration, Instant};
+    use commonware_runtime::{Clock as _, Spawner as _};
+    use std::time::Duration;
 
     let dialect = GpuDialect::Hip;
     let exe = std::env::current_exe().unwrap();
@@ -535,18 +536,18 @@ fn hip_unseen_program_and_kill_respawn() {
 
     let mut lease = pool.lease(&spin).unwrap();
     let cancel = lease.cancellation();
-    let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+    let (killed, cancelled) = std::sync::mpsc::channel();
+    hellas_channel::test_support::context().spawn(move |context| async move {
+        context.sleep(Duration::from_millis(500)).await;
         cancel.cancel();
+        killed.send(()).unwrap();
     });
-    let start = Instant::now();
     let spun = run(
         &spin,
         &single("spin", vec![Arg::U64(FACTOR), Arg::U32(u32::MAX)]),
         &mut lease,
     );
-    let elapsed = start.elapsed();
-    killer.join().unwrap();
+    cancelled.recv().unwrap();
     assert_eq!(lease.pid(), Some(first), "spin ran on the warm worker");
     let error = spun.unwrap_err();
     drop(lease);
@@ -554,7 +555,7 @@ fn hip_unseen_program_and_kill_respawn() {
         !std::path::Path::new(&format!("/proc/{first}")).exists(),
         "cancelled worker {first} survived"
     );
-    println!("spin cancelled after {elapsed:?}: {error}; worker {first} gone");
+    println!("spin cancelled: {error}; worker {first} gone");
 
     let mut lease = pool.lease(&increment).unwrap();
     let done = run(&increment, &add_one, &mut lease).unwrap();
