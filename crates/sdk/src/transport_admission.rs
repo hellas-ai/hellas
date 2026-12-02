@@ -1,6 +1,5 @@
 //! One admission path for standalone providers and host-owned iroh endpoints.
 use commonware_runtime::Clock as _;
-use hellas_auth::authority::UnixMillis;
 use hellas_wire::admission::{ConnectionPermit, ConnectionSlots, Handshakes, KeyedSlots};
 use iroh::endpoint::{Connection, Incoming, IncomingAddr};
 use std::{
@@ -52,9 +51,7 @@ impl Admission {
         let permits = (|| {
             let slot = self.slots.try_acquire(ip)?;
             let handshake = self.handshakes.try_acquire(ip)?;
-            self.rates
-                .admit(ip, UnixMillis::from(now).0)
-                .then_some((slot, handshake))
+            self.rates.admit(ip, now).then_some((slot, handshake))
         })();
         let Some((slot, handshake)) = permits else {
             incoming.refuse();

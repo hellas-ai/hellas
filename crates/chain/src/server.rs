@@ -209,7 +209,7 @@ async fn serve_listener<T: LightClientApi>(
         let Some(slot) = slots.try_acquire(Some(peer.ip())) else {
             continue;
         };
-        if !handshakes.admit(Some(peer.ip()), state.now().0) {
+        if !handshakes.admit(Some(peer.ip()), state.context.current()) {
             continue;
         }
         let service =

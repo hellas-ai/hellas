@@ -9,7 +9,7 @@ documentation.workspace = true
 
 [features]
 default = []
-otel = ["hellas-rpc/otel", "dep:hellas-wire"]
+otel = ["hellas-rpc/otel"]
 test-support = ["dep:rcgen", "dep:tempfile", "dep:tokio-rustls"]
 
 [dependencies]
@@ -22,7 +22,7 @@ hellas-auth.workspace = true
 hellas-executor = { workspace = true, default-features = false }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch"] }
-hellas-wire = { workspace = true, optional = true }
+hellas-wire.workspace = true
 rcgen = { version = "0.14", optional = true }
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = [

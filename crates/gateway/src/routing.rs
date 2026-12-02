@@ -4,6 +4,7 @@ use crate::{
 };
 use axum::http::{HeaderMap, StatusCode};
 use hellas_rpc::ContentId;
+use hellas_wire::admission::elapsed_since;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -29,7 +30,9 @@ struct Binding {
 #[derive(Default)]
 struct State {
     bindings: HashMap<ContentId, Binding>,
-    cooldown: HashMap<String, (SystemTime, u16)>,
+    /// A backend's last throttling answer: when it came, how long it asked
+    /// for, and its status.
+    cooldown: HashMap<String, (SystemTime, Duration, u16)>,
     next: usize,
 }
 
@@ -123,14 +126,18 @@ impl Selection {
         if let (Some(backend), Some(delay)) = (&self.backend, retry_delay(headers, now))
             && (status == 429 || status >= 500)
         {
-            let until = now + delay.min(Duration::from_secs(u32::MAX as u64));
+            let delay = delay.min(Duration::from_secs(u32::MAX as u64));
             let mut state = self.routing.memory.state.lock().unwrap();
             let previous = state
                 .cooldown
                 .entry(backend.clone())
-                .or_insert((until, status));
-            if until > previous.0 {
-                *previous = (until, status);
+                .or_insert((now, delay, status));
+            if delay
+                > previous
+                    .1
+                    .saturating_sub(elapsed_since(&mut previous.0, now))
+            {
+                *previous = (now, delay, status);
             }
         }
     }
@@ -302,8 +309,7 @@ impl Routing {
         let mut state = self.memory.state.lock().unwrap();
         let now = job.now();
         state.bindings.retain(|_, b| {
-            // A wall clock stepped backwards keeps the binding.
-            now.duration_since(b.touched).unwrap_or_default() < SESSION_IDLE
+            elapsed_since(&mut b.touched, now) < SESSION_IDLE
                 && b.connection.as_ref().is_none_or(|c| c.strong_count() > 0)
         });
         let mut pinned = None;
@@ -370,10 +376,16 @@ impl Routing {
         candidates.sort_by_cached_key(|(position, b)| order(b, *position, count, state.next));
         let mut unavailable = (503, Duration::ZERO);
         candidates.retain(|(_, backend)| {
-            if let Some((until, status)) = state.cooldown.get(&backend.id)
-                && *until > now
+            let remaining = state
+                .cooldown
+                .get_mut(&backend.id)
+                .map(|(since, delay, status)| {
+                    (*status, delay.saturating_sub(elapsed_since(since, now)))
+                });
+            if let Some((status, remaining)) = remaining
+                && !remaining.is_zero()
             {
-                unavailable = (*status, until.duration_since(now).unwrap_or_default());
+                unavailable = (status, remaining);
                 false
             } else {
                 backend.in_flight < backend.max_in_flight

@@ -1,6 +1,6 @@
 //! Bounded admission for endpoints that have not proved an application credential.
 //! Transport keys identify buckets; they never establish service authority.
-use hellas_wire::{WireCode, WireStatus};
+use hellas_wire::{WireCode, WireStatus, admission::Bucket};
 use iroh::EndpointId;
 use std::{
     collections::HashMap,
@@ -12,32 +12,13 @@ const BURST: u32 = 8;
 const REFILL: Duration = Duration::from_secs(2);
 const MAX_PEERS: usize = 512;
 
-struct Bucket {
-    tokens: u32,
+struct Peer {
+    bucket: Bucket,
     active: u32,
-    refilled: SystemTime,
-}
-impl Bucket {
-    /// A clock set back refills nothing.
-    fn refill(&mut self, now: SystemTime) {
-        let count = now
-            .duration_since(self.refilled)
-            .unwrap_or(Duration::ZERO)
-            .as_nanos()
-            / REFILL.as_nanos();
-        if count >= u128::from(BURST) {
-            self.tokens = BURST;
-            self.refilled = now;
-        } else {
-            let count = count as u32; // Strictly below BURST.
-            self.tokens = (self.tokens + count).min(BURST);
-            self.refilled += REFILL * count;
-        }
-    }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct UnverifiedAdmission(Arc<Mutex<HashMap<EndpointId, Bucket>>>);
+pub(super) struct UnverifiedAdmission(Arc<Mutex<HashMap<EndpointId, Peer>>>);
 
 impl UnverifiedAdmission {
     pub(super) fn admit(
@@ -50,25 +31,24 @@ impl UnverifiedAdmission {
             .lock()
             .map_err(|_| WireStatus::new(WireCode::Unavailable, "Work admission is unavailable"))?;
         if !buckets.contains_key(&peer) && buckets.len() >= MAX_PEERS {
-            buckets.retain(|_, bucket| {
-                bucket.refill(now);
-                bucket.active != 0 || bucket.tokens < BURST
+            buckets.retain(|_, peer| {
+                peer.bucket.refill(now, BURST, REFILL);
+                peer.active != 0 || peer.bucket.tokens < BURST
             });
             if buckets.len() >= MAX_PEERS {
                 return Err(capacity());
             }
         }
-        let bucket = buckets.entry(peer).or_insert(Bucket {
-            tokens: BURST,
+        let entry = buckets.entry(peer).or_insert(Peer {
+            bucket: Bucket::full(BURST, now),
             active: 0,
-            refilled: now,
         });
-        bucket.refill(now);
-        if bucket.tokens == 0 || bucket.active >= BURST {
+        entry.bucket.refill(now, BURST, REFILL);
+        if entry.bucket.tokens == 0 || entry.active >= BURST {
             return Err(capacity());
         }
-        bucket.tokens -= 1;
-        bucket.active += 1;
+        entry.bucket.tokens -= 1;
+        entry.active += 1;
         Ok(UnverifiedConnection {
             admission: self.clone(),
             peer,
@@ -92,11 +72,11 @@ impl UnverifiedConnection {
 impl Drop for UnverifiedConnection {
     fn drop(&mut self) {
         if let Ok(mut buckets) = self.admission.0.lock()
-            && let Some(bucket) = buckets.get_mut(&self.peer)
+            && let Some(peer) = buckets.get_mut(&self.peer)
         {
-            bucket.active = bucket.active.saturating_sub(1);
+            peer.active = peer.active.saturating_sub(1);
             if self.authenticated {
-                bucket.tokens = (bucket.tokens + 1).min(BURST);
+                peer.bucket.tokens = (peer.bucket.tokens + 1).min(BURST);
             }
         }
     }

@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex, Weak},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -88,32 +89,76 @@ impl ConnectionSlots {
     }
 }
 
+/// Wall time since `*since`, for limits that refill, cool down or forget.
+/// A clock stepped back moves `since` to `now`, so the step costs at most one
+/// interval, never its own length.
+pub fn elapsed_since(since: &mut SystemTime, now: SystemTime) -> Duration {
+    now.duration_since(*since).unwrap_or_else(|_| {
+        *since = now;
+        Duration::ZERO
+    })
+}
+
+/// A token bucket on the wall clock: one token per `every`, up to `burst`.
+/// A partial interval carries over to the next refill.
+#[derive(Clone, Copy, Debug)]
+pub struct Bucket {
+    pub tokens: u32,
+    refilled: SystemTime,
+}
+impl Bucket {
+    pub fn full(burst: u32, now: SystemTime) -> Self {
+        Self {
+            tokens: burst,
+            refilled: now,
+        }
+    }
+
+    pub fn refill(&mut self, now: SystemTime, burst: u32, every: Duration) {
+        let count = elapsed_since(&mut self.refilled, now).as_nanos() / every.as_nanos();
+        if count >= u128::from(burst) {
+            self.tokens = burst;
+            self.refilled = now;
+        } else {
+            let count = count as u32; // Strictly below `burst`.
+            self.tokens = (self.tokens + count).min(burst);
+            self.refilled += every * count;
+        }
+    }
+}
+
+/// How long a handshake source is remembered after its last attempt.
+const HANDSHAKE_SOURCE_IDLE: Duration = Duration::from_secs(60);
+
 /// Per-IP and per-/24 (IPv6 /64) handshake token buckets.
 #[derive(Default)]
-pub struct Handshakes(
-    std::collections::BTreeMap<(std::net::IpAddr, bool), (u64, crate::peers::TokenBucket)>,
-);
+pub struct Handshakes(BTreeMap<(IpAddr, bool), (SystemTime, Bucket)>);
 impl Handshakes {
-    pub fn admit(&mut self, address: Option<std::net::IpAddr>, now: u64) -> bool {
+    pub fn admit(&mut self, address: Option<IpAddr>, now: SystemTime) -> bool {
         let Some(ip) = remote_source(address) else {
             // Relays expose an authenticated endpoint identity, not its IP.
             return true;
         };
         self.0
-            .retain(|_, (seen, _)| now.saturating_sub(*seen) < 60_000);
+            .retain(|_, (seen, _)| elapsed_since(seen, now) < HANDSHAKE_SOURCE_IDLE);
         let subnet = subnet(ip);
-        for (key, capacity, rate) in [((ip, false), 8.0, 2.0), ((subnet, true), 32.0, 8.0)] {
+        for (key, burst, every) in [
+            ((ip, false), 8, Duration::from_millis(500)),
+            ((subnet, true), 32, Duration::from_millis(125)),
+        ] {
             if self.0.len() >= 1024 && !self.0.contains_key(&key) {
                 return false;
             }
             let (seen, bucket) = self
                 .0
                 .entry(key)
-                .or_insert_with(|| (now, crate::peers::TokenBucket::new(now, capacity)));
+                .or_insert_with(|| (now, Bucket::full(burst, now)));
             *seen = now;
-            if bucket.try_take(now, capacity, rate).is_err() {
+            bucket.refill(now, burst, every);
+            if bucket.tokens == 0 {
                 return false;
             }
+            bucket.tokens -= 1;
         }
         true
     }
@@ -167,36 +212,79 @@ mod tests {
         drop(held);
         let mut gate = Handshakes::default();
         for _ in 0..100 {
-            assert!(gate.admit(loopback, 0));
+            assert!(gate.admit(loopback, SystemTime::UNIX_EPOCH));
         }
         assert!(gate.0.is_empty());
+    }
+
+    fn at(millis: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(millis)
     }
 
     #[test]
     fn handshakes_bound_each_ip_subnet_and_idle_lifetime() {
         let mut gate = Handshakes::default();
-        let ip = |last| Some(std::net::IpAddr::from([192, 0, 2, last]));
+        let ip = |last| Some(IpAddr::from([192, 0, 2, last]));
         for _ in 0..8 {
-            assert!(gate.admit(ip(1), 0));
+            assert!(gate.admit(ip(1), at(0)));
         }
-        assert!(!gate.admit(ip(1), 0));
+        assert!(!gate.admit(ip(1), at(0)));
         for host in 2..5 {
             for _ in 0..8 {
-                assert!(gate.admit(ip(host), 0));
+                assert!(gate.admit(ip(host), at(0)));
             }
         }
-        assert!(!gate.admit(ip(5), 0));
-        assert!(gate.admit(ip(1), 1_000));
-        assert!(gate.admit(ip(1), 61_000));
+        assert!(!gate.admit(ip(5), at(0)));
+        assert!(gate.admit(ip(1), at(1_000)));
+        assert!(gate.admit(ip(1), at(61_000)));
         assert_eq!(gate.0.len(), 2);
     }
 
+    /// Every limit timed from an earlier wall-clock reading goes through
+    /// `elapsed_since`. After the clock is set back an hour, each waits at
+    /// most one of its intervals from the new reading, not the hour.
     #[test]
-    fn a_clock_stepped_back_does_not_stop_refills() {
-        let ip = Some(std::net::IpAddr::from([192, 0, 2, 1]));
-        let mut gate = Handshakes::default();
-        while gate.admit(ip, 100_000) {}
-        assert!(!gate.admit(ip, 50_000));
-        assert!(gate.admit(ip, 51_000));
+    fn limits_recover_within_one_interval_of_a_clock_stepped_back() {
+        const HOUR: u64 = 3_600_000;
+        fn ip(last: u8) -> Option<IpAddr> {
+            Some(IpAddr::from([192, 0, 2, last]))
+        }
+        type Case = (&'static str, fn() -> bool);
+        let cases: [Case; 4] = [
+            ("elapsed restarts at the new reading", || {
+                let mut since = at(HOUR);
+                elapsed_since(&mut since, at(0)) == Duration::ZERO
+                    && since == at(0)
+                    && elapsed_since(&mut since, at(500)) == Duration::from_millis(500)
+            }),
+            (
+                "a drained bucket refills one interval after the step",
+                || {
+                    let mut bucket = Bucket::full(1, at(HOUR));
+                    bucket.tokens = 0;
+                    bucket.refill(at(0), 1, Duration::from_secs(1));
+                    let drained = bucket.tokens == 0;
+                    bucket.refill(at(1_000), 1, Duration::from_secs(1));
+                    drained && bucket.tokens == 1
+                },
+            ),
+            ("a refused handshake source refills", || {
+                let mut gate = Handshakes::default();
+                while gate.admit(ip(1), at(HOUR)) {}
+                !gate.admit(ip(1), at(0)) && gate.admit(ip(1), at(1_000))
+            }),
+            ("a full source table forgets idle sources", || {
+                let mut gate = Handshakes::default();
+                for a in 0..=255 {
+                    for b in 0..2 {
+                        gate.admit(Some(IpAddr::from([10, b, a, 1])), at(HOUR));
+                    }
+                }
+                gate.0.len() >= 1024 && !gate.admit(ip(1), at(0)) && gate.admit(ip(1), at(60_000))
+            }),
+        ];
+        for (case, recovers) in cases {
+            assert!(recovers(), "{case}");
+        }
     }
 }

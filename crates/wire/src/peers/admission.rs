@@ -201,9 +201,6 @@ impl TokenBucket {
 
     fn refill(&mut self, now_ms: u64, capacity: f64, refill_per_sec: f64) {
         if now_ms <= self.last_refill_ms {
-            // A wall clock stepped back: refill from the new reading on,
-            // instead of refusing until the clock catches up with the old one.
-            self.last_refill_ms = now_ms;
             return;
         }
 

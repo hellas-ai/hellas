@@ -103,7 +103,7 @@ impl HttpSecretStore {
 pub struct CredentialRefresh {
     pub command: Vec<String>,
     pub expires_field: String,
-    /// Requests fail fast until this time after a failed refresh.
+    /// When the last refresh started, while it has not renewed the token.
     #[serde(skip)]
     lock: Arc<tokio::sync::Mutex<Option<SystemTime>>>,
 }
@@ -212,19 +212,21 @@ impl HttpSecret {
                 if let Some(refresh) = refresh
                     && refresh.due(&object, now)?
                 {
-                    let Some(retry_at) = guard.as_mut() else {
+                    let Some(failed) = guard.as_mut() else {
                         return Err(super::fault("credential refresh lock unavailable"));
                     };
-                    if retry_at.is_some_and(|deadline| deadline > now) {
+                    if failed.as_mut().is_some_and(|started| {
+                        hellas_wire::admission::elapsed_since(started, now) < REFRESH_COOLDOWN
+                    }) {
                         return Err(super::fault("credential refresh is cooling down"));
                     }
-                    **retry_at = Some(now + REFRESH_COOLDOWN);
+                    **failed = Some(now);
                     refresh.run(context, now + REFRESH_COMMAND_TIMEOUT).await?;
                     object = read_credential(path.clone()).await?;
                     if refresh.due(&object, now)? {
                         return Err(super::fault("credential refresh did not renew the token"));
                     }
-                    **retry_at = None;
+                    **failed = None;
                 }
                 let secret = credential_field(&object, field)
                     .and_then(serde_json::Value::as_str)

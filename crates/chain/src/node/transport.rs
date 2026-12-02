@@ -446,7 +446,7 @@ async fn serve(service: SyncService, network: Network) {
             _ = connections.join_next(), if !connections.is_empty() => {},
             incoming = network.endpoint.accept(), if connections.len() < 64 => {
                 let Some(incoming) = incoming else { return; };
-                if !handshakes.admit(match incoming.remote_addr() { iroh::endpoint::IncomingAddr::Ip(addr) => Some(addr.ip()), _ => None }, hellas_auth::authority::UnixMillis::from(network.runtime.context().current()).0) { incoming.refuse(); continue; }
+                if !handshakes.admit(match incoming.remote_addr() { iroh::endpoint::IncomingAddr::Ip(addr) => Some(addr.ip()), _ => None }, network.runtime.context().current()) { incoming.refuse(); continue; }
                 let (service, network) = (service.clone(), network.clone());
                 connections.spawn(async move {
                     let context = network.runtime.context();
