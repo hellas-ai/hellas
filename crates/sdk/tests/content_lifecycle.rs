@@ -1,4 +1,5 @@
 //! Abrupt process loss through actual paid journals and SDK mounted delivery.
+use commonware_runtime::Clock as _;
 use hellas_channel::{
     model::work::{PrivateRecord as _, work_id},
     test_support::channel as fixture,
@@ -203,11 +204,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             while !root.path().join("ready").exists() {
                 assert!(child.try_wait().unwrap().is_none(), "child failed: {}",
                     std::fs::read_to_string(root.path().join("child.log")).unwrap());
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "inventory class A: a separate child process publishes readiness only as a file"
-                )]
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                hellas_channel::test_support::context().sleep(Duration::from_millis(10)).await;
             }
             let expected: Expected = serde_json::from_slice(&std::fs::read(root.path().join("ready")).unwrap()).unwrap();
             child.kill().await.unwrap();

@@ -1,4 +1,5 @@
 //! Paid and SDK Grant payloads across abrupt process loss and canonical replay.
+use commonware_runtime::Clock as _;
 use hellas_authority::{grant_service::GrantService, test_support as common};
 use hellas_channel::{
     model::work::encode_transcript,
@@ -536,11 +537,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                     .stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).kill_on_drop(true).spawn().unwrap();
                 while !root.path().join("ready").exists() {
                     assert!(child.try_wait().unwrap().is_none(), "{funding}/{phase}: {}", std::fs::read_to_string(root.path().join("child.log")).unwrap());
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "inventory class A: a separate child process publishes readiness only as a file"
-                    )]
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    hellas_channel::test_support::context().sleep(Duration::from_millis(10)).await;
                 }
                 scan(root.path(), &canaries).await.unwrap();
                 let grant: Option<PathBuf> = serde_json::from_slice(&std::fs::read(root.path().join("ready")).unwrap()).unwrap();
