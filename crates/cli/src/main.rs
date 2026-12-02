@@ -352,7 +352,7 @@ async fn dispatch(
         }
         #[cfg(unix)]
         Commands::Machines(args) => {
-            return machines::run(args, context.current()).await;
+            return machines::run(args, context).await;
         }
         Commands::Program {
             model_id,

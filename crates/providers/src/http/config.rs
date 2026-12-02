@@ -1,6 +1,7 @@
 //! Operator-owned credential scopes reference environment variables, private
 //! credential files or secret stores; route configuration contains no secret values.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
+use commonware_runtime::Clock as _;
 use hellas_auth::authority::UnixMillis;
 use hellas_executor::{FetchProviderError, FetchRouteEntry, FetchRoutePolicy};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,14 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+
+/// A credential this close to its expiry is refreshed before use.
+const REFRESH_MARGIN: Duration = Duration::from_secs(30);
+/// How long the operator's refresh command may run.
+const REFRESH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// After a failed refresh, requests fail fast until the command could have
+/// run once more.
+const REFRESH_COOLDOWN: Duration = REFRESH_COMMAND_TIMEOUT;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +103,7 @@ impl HttpSecretStore {
 pub struct CredentialRefresh {
     pub command: Vec<String>,
     pub expires_field: String,
+    /// Requests fail fast until this time after a failed refresh.
     #[serde(skip)]
     lock: Arc<tokio::sync::Mutex<Option<SystemTime>>>,
 }
@@ -104,9 +114,14 @@ impl CredentialRefresh {
             .and_then(serde_json::Value::as_f64)
             .filter(|value| value.is_finite())
             .ok_or_else(|| super::fault("credential expiry unavailable"))?;
-        Ok(expiry <= (UnixMillis::from(now).0 as f64 / 1_000.) + 30.)
+        Ok(expiry <= UnixMillis::from(now + REFRESH_MARGIN).0 as f64 / 1_000.)
     }
-    async fn run(&self) -> Result<(), FetchProviderError> {
+    /// Run the operator's command; it is killed at `deadline`.
+    async fn run(
+        &self,
+        context: &commonware_runtime::tokio::Context,
+        deadline: SystemTime,
+    ) -> Result<(), FetchProviderError> {
         use tracing::Instrument;
         let span = hellas_rpc::request_span!(target: "hellas_request", "credential.refresh",
             otel.kind = "internal", otel.status_code = tracing::field::Empty, error.type = tracing::field::Empty);
@@ -120,10 +135,11 @@ impl CredentialRefresh {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let result = tokio::time::timeout(Duration::from_secs(30), command.status())
-            .instrument(span.clone())
-            .await;
-        if !matches!(result, Ok(Ok(status)) if status.success()) {
+        let status = tokio::select! {
+            status = command.status().instrument(span.clone()) => status.ok(),
+            () = context.sleep_until(deadline) => None,
+        };
+        if !status.is_some_and(|status| status.success()) {
             span.record("otel.status_code", "ERROR");
             span.record("error.type", "refresh_failed");
             return Err(super::fault("credential refresh failed"));
@@ -160,8 +176,12 @@ impl From<&str> for HttpSecret {
 }
 
 impl HttpSecret {
-    /// The header value at `now`, refreshing a credential that expires soon.
-    pub async fn resolve(&self, now: SystemTime) -> Result<String, FetchProviderError> {
+    /// The header value now, refreshing a credential that expires soon.
+    pub async fn resolve(
+        &self,
+        context: &commonware_runtime::tokio::Context,
+    ) -> Result<String, FetchProviderError> {
+        let now = context.current();
         match self {
             Self::Value(value) => Ok(value.clone()),
             Self::Store { store, key, prefix } => {
@@ -198,8 +218,8 @@ impl HttpSecret {
                     if retry_at.is_some_and(|deadline| deadline > now) {
                         return Err(super::fault("credential refresh is cooling down"));
                     }
-                    **retry_at = Some(now + Duration::from_secs(30));
-                    refresh.run().await?;
+                    **retry_at = Some(now + REFRESH_COOLDOWN);
+                    refresh.run(context, now + REFRESH_COMMAND_TIMEOUT).await?;
                     object = read_credential(path.clone()).await?;
                     if refresh.due(&object, now)? {
                         return Err(super::fault("credential refresh did not renew the token"));
@@ -356,25 +376,22 @@ mod tests {
             .unwrap()
             .into_secret()
             .unwrap();
-        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
+        let context = hellas_channel::test_support::context();
+        assert!(source.resolve(&context).await.is_err());
         for token in ["first", "rotated"] {
             store.set("token", token.as_bytes()).unwrap();
             assert_eq!(
-                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                source.resolve(&context).await.unwrap(),
                 format!("Bearer {token}")
             );
         }
         for invalid in [b"".as_slice(), b"\xffPRIVATE-PAYLOAD".as_slice()] {
             store.set("token", invalid).unwrap();
-            let error = source
-                .resolve(SystemTime::UNIX_EPOCH)
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = source.resolve(&context).await.unwrap_err().to_string();
             assert!(!error.contains("PRIVATE-PAYLOAD"));
         }
         store.delete("token").unwrap();
-        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
+        assert!(source.resolve(&context).await.is_err());
         for (name, extra) in [
             ("secret_env", serde_json::json!("IGNORED")),
             ("secret_file", serde_json::json!("ignored")),
@@ -410,7 +427,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let source = serde_json::from_value::<HttpSecretConfig>(serde_json::json!({"secret_store":{"backend":"native","service":service,"key":"http-token"},"prefix":"Bearer "})).unwrap().into_secret().unwrap();
-        let result = source.resolve(SystemTime::UNIX_EPOCH).await;
+        let result = source
+            .resolve(&hellas_channel::test_support::context())
+            .await;
         tokio::task::spawn_blocking(move || store.delete("http-token"))
             .await
             .unwrap()
@@ -452,6 +471,7 @@ mod tests {
             prefix: "Bearer ".into(),
             refresh: None,
         };
+        let context = hellas_channel::test_support::context();
         for token in ["first", "rotated"] {
             hellas_private::write_atomically(
                 &path,
@@ -460,7 +480,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                source.resolve(&context).await.unwrap(),
                 format!("Bearer {token}")
             );
         }
@@ -470,33 +490,27 @@ mod tests {
             b"{\"tokens\":{\"refresh_token\":\"private\"}}",
         )
         .unwrap();
-        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
+        assert!(source.resolve(&context).await.is_err());
         let refresh = CredentialRefresh {
             command: vec!["unused".into()],
             expires_field: "/tokens/expires_at".into(),
             lock: Default::default(),
         };
+        let now = SystemTime::UNIX_EPOCH;
         assert!(
             refresh
-                .due(
-                    &serde_json::json!({"tokens":{"expires_at":0}}),
-                    SystemTime::UNIX_EPOCH
-                )
+                .due(&serde_json::json!({"tokens":{"expires_at":0}}), now)
                 .unwrap()
         );
         assert!(
             !refresh
                 .due(
                     &serde_json::json!({"tokens":{"expires_at":4102444800_u64}}),
-                    SystemTime::UNIX_EPOCH
+                    now
                 )
                 .unwrap()
         );
-        assert!(
-            refresh
-                .due(&serde_json::json!({"tokens":{}}), SystemTime::UNIX_EPOCH)
-                .is_err()
-        );
+        assert!(refresh.due(&serde_json::json!({"tokens":{}}), now).is_err());
     }
 
     #[cfg(unix)]
@@ -527,10 +541,8 @@ mod tests {
                 lock: Default::default(),
             }),
         };
-        let (a, b) = tokio::join!(
-            source.resolve(SystemTime::UNIX_EPOCH),
-            source.resolve(SystemTime::UNIX_EPOCH)
-        );
+        let context = hellas_channel::test_support::context();
+        let (a, b) = tokio::join!(source.resolve(&context), source.resolve(&context));
         assert!(a.is_err() && b.is_err());
         assert_eq!(std::fs::read_to_string(counter).unwrap(), "attempt\n");
     }
@@ -559,10 +571,8 @@ mod tests {
             prefix: "Bearer ".into(),
             refresh: Some(refresh),
         };
-        let (a, b) = tokio::join!(
-            source.resolve(SystemTime::UNIX_EPOCH),
-            source.resolve(SystemTime::UNIX_EPOCH)
-        );
+        let context = hellas_channel::test_support::context();
+        let (a, b) = tokio::join!(source.resolve(&context), source.resolve(&context));
         assert_eq!(a.unwrap(), "Bearer new");
         assert_eq!(b.unwrap(), "Bearer new");
         assert_eq!(std::fs::read_to_string(counter).unwrap(), "one\n");
@@ -577,7 +587,8 @@ mod tests {
             prefix: "Bearer ".into(),
             refresh: None,
         };
-        assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
+        let context = hellas_channel::test_support::context();
+        assert!(source.resolve(&context).await.is_err());
         for value in ["first", "rotated"] {
             hellas_private::write_atomically(
                 &path,
@@ -586,23 +597,19 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                source.resolve(SystemTime::UNIX_EPOCH).await.unwrap(),
+                source.resolve(&context).await.unwrap(),
                 format!("Bearer {value}")
             );
         }
         hellas_private::write_atomically(&path, ".tmp", b"{\"refresh_token\":\"DO-NOT-LEAK\"}")
             .unwrap();
-        let error = source
-            .resolve(SystemTime::UNIX_EPOCH)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = source.resolve(&context).await.unwrap_err().to_string();
         assert!(!error.contains("DO-NOT-LEAK"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(source.resolve(SystemTime::UNIX_EPOCH).await.is_err());
+            assert!(source.resolve(&context).await.is_err());
         }
     }
 }

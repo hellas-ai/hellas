@@ -1,5 +1,6 @@
 //! Client-side allocation. A provisioned machine is administered as a normal node.
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
+use commonware_runtime::Supervisor as _;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -23,7 +24,7 @@ enum MachineCommand {
         id: String,
     },
 }
-pub async fn run(args: MachinesArgs, now: std::time::SystemTime) -> Result<()> {
+pub async fn run(args: MachinesArgs, context: &commonware_runtime::tokio::Context) -> Result<()> {
     let source = args
         .credential_source
         .context("--credential-source is required")?;
@@ -39,20 +40,17 @@ pub async fn run(args: MachinesArgs, now: std::time::SystemTime) -> Result<()> {
         &hellas_private::read_bounded_regular_file(&config_path, 64 * 1024)?,
     )
     .context("invalid provider configuration")?;
-    let provider = hellas_cloud::open(credential, config)?;
+    let provider = hellas_cloud::open(credential, config, context.child("cloud"))?;
     match args.command {
         MachineCommand::Create { spec } => {
             let spec = serde_json::from_slice(&hellas_private::read_bounded_regular_file(
                 &spec,
                 64 * 1024,
             )?)?;
-            println!(
-                "{}",
-                serde_json::to_string(&provider.create(&spec, now).await?)?
-            );
+            println!("{}", serde_json::to_string(&provider.create(&spec).await?)?);
         }
-        MachineCommand::List => println!("{}", serde_json::to_string(&provider.list(now).await?)?),
-        MachineCommand::Destroy { id } => provider.destroy(&id, now).await?,
+        MachineCommand::List => println!("{}", serde_json::to_string(&provider.list().await?)?),
+        MachineCommand::Destroy { id } => provider.destroy(&id).await?,
     }
     Ok(())
 }
