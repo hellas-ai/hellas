@@ -1,6 +1,7 @@
 //! Devnet coins for this principal from a public faucet account.
 use super::CliResult;
 use anyhow::{Context as _, anyhow, ensure};
+use commonware_runtime::Clock as _;
 use hellas_authority::authenticator::{Authenticator as _, kernel_auth};
 use hellas_chain::LightClient as _;
 use hellas_chain::domain::{ObjectKey, SettlementKey, Transaction};
@@ -15,7 +16,12 @@ pub const DEFAULT_AMOUNT: u64 = 1000;
 /// Sends `amount` from a random public faucet account of the selected chain
 /// to `principal`, waits until the payment is final, and prints the
 /// principal's balance.
-pub async fn faucet(amount: u64, principal: &SoftPasskey, profile: &ChainProfile) -> CliResult {
+pub async fn faucet(
+    amount: u64,
+    principal: &SoftPasskey,
+    profile: &ChainProfile,
+    context: &commonware_runtime::tokio::Context,
+) -> CliResult {
     ensure!(amount > 0, "amount must be positive");
     let faucet_json = profile
         .faucet_json()
@@ -27,9 +33,15 @@ pub async fn faucet(amount: u64, principal: &SoftPasskey, profile: &ChainProfile
         "devnet faucet account {}: {}",
         account.index, account.address
     );
-    let balance = pay(amount, &faucet_passkey(account)?, principal, profile)
-        .await
-        .with_context(|| format!("devnet faucet account {}", account.index))?;
+    let balance = pay(
+        amount,
+        &faucet_passkey(account)?,
+        principal,
+        profile,
+        context,
+    )
+    .await
+    .with_context(|| format!("devnet faucet account {}", account.index))?;
     println!(
         "received {amount}; {} now holds {balance}",
         SettlementKey::from(principal.party_key())
@@ -44,6 +56,7 @@ async fn pay(
     faucet: &SoftPasskey,
     principal: &SoftPasskey,
     profile: &ChainProfile,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult<u64> {
     let network = NetworkId::new(profile.network_id()).expect("validated profile");
     let client = super::chain::connect_with_verified_snapshots(None, profile).await?;
@@ -110,11 +123,7 @@ async fn pay(
                 "another request spent the faucet account's coins first; run `hellas faucet` again"
             );
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "polls finalized state until the payment lands"
-        )]
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        context.sleep(Duration::from_millis(500)).await;
     }
     Ok(owned_coins(&client, recipient)
         .await?
@@ -185,6 +194,8 @@ mod tests {
     fn the_faucet_pays_the_principal_and_waits_until_the_payment_is_final() {
         use hellas_chain::test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, run};
         run(|runtime| async move {
+            use commonware_runtime::Supervisor as _;
+            let payer = runtime.child("payer");
             let faucet = GenesisOwner::passkey(7);
             let mut devnet = Devnet::start(
                 runtime,
@@ -201,7 +212,8 @@ mod tests {
             let principal = SoftPasskey::from_secret_scalar([0x52; 32]).unwrap();
             let payment = tokio::spawn({
                 let profile = profile.clone();
-                async move { pay(1000, &source, &principal, &profile).await }
+                let payer = payer.child("first");
+                async move { pay(1000, &source, &principal, &profile, &payer).await }
             });
             while !payment.is_finished() {
                 devnet.seal().await;
@@ -210,7 +222,11 @@ mod tests {
             // Everything the faucet holds is too much for one payment.
             let source = SoftPasskey::from_secret_scalar(faucet.secret_scalar).unwrap();
             let principal = SoftPasskey::from_secret_scalar([0x52; 32]).unwrap();
-            assert!(pay(10_000, &source, &principal, &profile).await.is_err());
+            assert!(
+                pay(10_000, &source, &principal, &profile, &payer)
+                    .await
+                    .is_err()
+            );
         });
     }
 }

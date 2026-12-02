@@ -105,19 +105,21 @@ pub async fn run(
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
 
 /// Share with the contact on the paired node: one access file, bound to the
-/// contact's device, valid from `now`.
+/// contact's device, valid from the time read from `context`.
 pub async fn share(
     args: super::ShareArgs,
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
-    now: UnixMillis,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     let contact = hellas_sdk::contact::Contact::decode(&args.to)?;
     let request = ShareRequest {
         knowingly_unsafe: args.knowingly_unsafe,
@@ -141,6 +143,7 @@ pub async fn share(
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
@@ -151,8 +154,9 @@ pub async fn daemon(
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
-    let context = super::super::daemon::ModelContext::new(home, identity, passkey)?;
+    let models = super::super::daemon::ModelContext::new(home, identity, passkey)?;
     connected(
         Connection {
             profile: args.profile,
@@ -160,10 +164,11 @@ pub async fn daemon(
             node_enrollment: None,
             addresses: vec![],
         },
-        Operation::Daemon(edit, context),
+        Operation::Daemon(edit, models),
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
@@ -190,6 +195,7 @@ async fn connected(
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let key = passkey.map_or(SessionKey::Node(&identity.node_key), SessionKey::Passkey);
     let profile_path = match args.profile {
@@ -226,7 +232,7 @@ async fn connected(
     );
     if let Some(node) = remote {
         let (endpoint, client, challenge) =
-            connect_remote(identity, node, addresses, &profile, key).await?;
+            connect_remote(identity, node, addresses, &profile, key, context).await?;
         let result = command(
             operation,
             client,
@@ -249,25 +255,30 @@ pub(in crate::commands) async fn connect_remote(
     addresses: Vec<std::net::SocketAddr>,
     profile: &profile::ClientProfile,
     key: SessionKey<'_>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     iroh::Endpoint,
     HostControlClientImpl<hellas_wire::iroh::IrohTransport>,
     hellas_auth::authority::SessionChallenge,
 )> {
     let endpoint = control_endpoint(identity, node).await?;
+    let deadline = context.current() + super::CONTROL_CONNECT_TIMEOUT;
     let (client, challenge) = hellas_wire::iroh::close_on_error(&endpoint, async {
         let address = iroh::EndpointAddr::from_parts(
             node,
             addresses.into_iter().map(iroh::TransportAddr::Ip),
         );
-        let connection = tokio::time::timeout(
-            super::CONTROL_CONNECT_TIMEOUT,
-            endpoint.connect(
-                address,
-                hellas_rpc::services::host_control::HostControl::ALPN.as_bytes(),
+        let connect = endpoint.connect(
+            address,
+            hellas_rpc::services::host_control::HostControl::ALPN.as_bytes(),
+        );
+        let connection = tokio::select! {
+            connection = connect => connection?,
+            () = context.sleep_until(deadline) => anyhow::bail!(
+                "the node did not answer within {:?}",
+                super::CONTROL_CONNECT_TIMEOUT
             ),
-        )
-        .await??;
+        };
         Ok::<_, anyhow::Error>(
             node_control::connect_iroh(connection, profile.authority, &profile.credential, key)
                 .await?,

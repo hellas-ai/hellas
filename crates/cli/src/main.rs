@@ -380,18 +380,20 @@ async fn dispatch(
             return Ok(());
         }
         Commands::Store(args) if args.profile.is_none() => {
-            return commands::store::run(args, &home, None, passkey).await;
+            return commands::store::run(args, &home, None, passkey, context).await;
         }
         Commands::Faucet { amount } => {
             return commands::faucet::faucet(
                 amount,
                 owner.as_ref().expect("the faucet pays the principal"),
                 &selected_chain,
+                context,
             )
             .await;
         }
         Commands::Chain { command } => {
-            return commands::chain::run(command, owner.as_ref(), &selected_chain, &home).await;
+            return commands::chain::run(command, owner.as_ref(), &selected_chain, &home, context)
+                .await;
         }
         command => command,
     };
@@ -414,8 +416,7 @@ async fn dispatch(
             Ok(())
         }
         Commands::Share(args) => {
-            let now = UnixMillis::from(context.current());
-            commands::admin::share(args, &local_identity, passkey, &home, now).await
+            commands::admin::share(args, &local_identity, passkey, &home, context).await
         }
         Commands::Admin(args) => {
             commands::admin::run(args, &local_identity, passkey, &home, context).await
@@ -426,7 +427,7 @@ async fn dispatch(
             commands::admin::pair(&invite, &name, &local_identity, passkey, &home, now).await
         }
         Commands::Store(args) => {
-            commands::store::run(args, &home, Some(&local_identity), passkey).await
+            commands::store::run(args, &home, Some(&local_identity), passkey, context).await
         }
 
         Commands::Serve { args, .. } => {
@@ -463,6 +464,7 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
@@ -473,6 +475,7 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
@@ -483,11 +486,12 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
         Commands::Routes { control } => {
-            commands::admin::daemon(control, None, &local_identity, passkey, &home).await
+            commands::admin::daemon(control, None, &local_identity, passkey, &home, context).await
         }
         Commands::Rpc {
             node_id,
@@ -526,7 +530,7 @@ async fn dispatch(
         Commands::Monitor {
             timeout_secs,
             no_interrogate,
-        } => commands::monitor::run(timeout_secs, !no_interrogate, secret_key).await,
+        } => commands::monitor::run(timeout_secs, !no_interrogate, secret_key, context).await,
     }
 }
 
