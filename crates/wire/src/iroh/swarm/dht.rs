@@ -101,14 +101,6 @@ fn replica_shards_with_limits(
         .collect()
 }
 
-/// Get current unix minute with optional offset.
-///
-/// Times before the Unix epoch use its first minute.
-fn unix_minute(offset: i64) -> u64 {
-    let now = unix_timestamp_secs().unwrap_or_default();
-    apply_minute_offset(now / 60, offset)
-}
-
 fn apply_minute_offset(minute: u64, offset: i64) -> u64 {
     if offset >= 0 {
         minute.saturating_add(offset.unsigned_abs())
@@ -117,6 +109,9 @@ fn apply_minute_offset(minute: u64, offset: i64) -> u64 {
     }
 }
 
+/// Wall seconds since the Unix epoch. Shard keys and advert lifetimes are
+/// wall-clock minutes shared with every other node, and no caller of the
+/// swarm holds a clock, so each publish or query round reads it here once.
 fn unix_timestamp_secs() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -382,12 +377,14 @@ impl DhtResolver {
         Self { dht }
     }
 
-    /// Query a specific shard bucket for a service ALPN and minute.
+    /// Query a specific shard bucket for a service ALPN and minute, keeping
+    /// the adverts still valid at `now` (Unix seconds).
     async fn query_shard(
         &self,
         alpn: &[u8],
         minute: u64,
         shard: u8,
+        now: u64,
     ) -> Result<Vec<SignedServiceAd>, FeedError> {
         let signing_key = derive_signing_key(alpn, minute, shard);
         let public_key = signing_key.verifying_key();
@@ -411,8 +408,6 @@ impl DhtResolver {
         while let Some(item) = stream.next().await {
             result.push(item);
         }
-
-        let now = unix_timestamp_secs().unwrap_or_default();
 
         let buckets = result
             .into_iter()
@@ -666,8 +661,9 @@ fn dht_feed(
     let peer_trust = trust;
 
     let burst = async_stream::try_stream! {
+        let now = unix_timestamp_secs().map_err(FeedError::Backend)?;
         for offset in [0i64, -1] {
-            let minute = unix_minute(offset);
+            let minute = apply_minute_offset(now / 60, offset);
             let queries = futures::stream::iter(0..DHT_SHARD_COUNT)
                 .map({
                     let resolver = burst_resolver.clone();
@@ -675,7 +671,7 @@ fn dht_feed(
                     move |shard| {
                         let resolver = resolver.clone();
                         let alpn = alpn.clone();
-                        async move { resolver.query_shard(&alpn, minute, shard).await }
+                        async move { resolver.query_shard(&alpn, minute, shard, now).await }
                     }
                 })
                 .buffer_unordered(DHT_QUERY_CONCURRENCY);
@@ -710,7 +706,8 @@ fn dht_feed(
         // skip first tick, burst already queried
         let _ = interval.next().await;
         while interval.next().await.is_some() {
-            let minute = unix_minute(0);
+            let now = unix_timestamp_secs().map_err(FeedError::Backend)?;
+            let minute = now / 60;
             let queries = futures::stream::iter(0..DHT_SHARD_COUNT)
                 .map({
                     let resolver = poll_resolver.clone();
@@ -718,7 +715,7 @@ fn dht_feed(
                     move |shard| {
                         let resolver = resolver.clone();
                         let alpn = alpn.clone();
-                        async move { resolver.query_shard(&alpn, minute, shard).await }
+                        async move { resolver.query_shard(&alpn, minute, shard, now).await }
                     }
                 })
                 .buffer_unordered(DHT_QUERY_CONCURRENCY);
@@ -912,12 +909,9 @@ mod tests {
     }
 
     #[test]
-    fn unix_minute_applies_offset() {
-        let current = unix_minute(0);
-        let previous = unix_minute(-1);
-        let next = unix_minute(1);
-        assert_eq!(previous + 1, current);
-        assert_eq!(current + 1, next);
+    fn minute_offset_moves_by_whole_minutes() {
+        assert_eq!(apply_minute_offset(10, -1), 9);
+        assert_eq!(apply_minute_offset(10, 1), 11);
     }
 
     #[test]

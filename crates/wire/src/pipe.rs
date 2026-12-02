@@ -95,23 +95,29 @@ pub async fn connect(path: impl AsRef<Path>) -> io::Result<MuxTransport> {
 /// Open an OS-admitted stream; the caller still authenticates the application.
 pub async fn connect_stream(path: impl AsRef<Path>) -> io::Result<NamedPipeClient> {
     let name = pipe_name(path.as_ref())?;
-    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-    let client = loop {
-        match ClientOptions::new().open(&name) {
-            Ok(client) => break client,
-            Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "inventory class B: Windows busy-pipe retry"
-                )]
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    // Windows signals a freed instance to nobody async, so poll for one.
+    let open = async {
+        loop {
+            match ClientOptions::new().open(&name) {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inventory class B: Windows busy-pipe retry"
+                    )]
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                opened => return opened,
             }
-            Err(error) => return Err(error),
         }
     };
+    let client = tokio::time::timeout(CONNECT_TIMEOUT, open)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no local-control pipe instance became free",
+            )
+        })??;
     same_user(
         process_id(
             client.as_raw_handle() as HANDLE,

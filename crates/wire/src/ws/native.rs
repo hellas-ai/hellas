@@ -297,9 +297,8 @@ mod tests {
         let mut header = vec![0x82, 0x7f];
         header.extend_from_slice(&((crate::mux::MAX_KEYED_FRAME_BYTES + 1) as u64).to_be_bytes());
         remote.write_all(&header).await.unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), pipe.recv_message())
-            .await
-            .expect("the frame length is refused without waiting for any payload");
+        // The payload never arrives: the header alone must be refused.
+        let result = pipe.recv_message().await;
         assert!(matches!(result, Err(WsError::Ws(Error::Capacity(_)))));
     }
 

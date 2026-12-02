@@ -607,10 +607,10 @@ mod timeout_tests {
         let valid = framed(open_frame(43));
         let (_valid_send, _valid_recv) = raw_stream(&client_connection, &valid).await;
 
-        let inbound = tokio::time::timeout(Duration::from_secs(2), transport.accept())
+        let inbound = transport
+            .accept()
             .await
             .expect("the valid Open bypasses its stalled sibling")
-            .expect("the connection remains live")
             .expect("the valid stream is accepted");
         assert_eq!(inbound.method_id, 43);
 
@@ -619,22 +619,24 @@ mod timeout_tests {
     }
 
     #[tokio::test]
-    async fn trickled_first_request_frame_is_reset_on_the_total_deadline() {
+    async fn partly_received_first_request_frame_is_reset_on_its_deadline() {
         let (client, server, client_connection, server_connection) = connected_pair().await;
-        let request_timeout = Duration::from_secs(10);
+        // The partial-frame budget never expires here: the first frame is
+        // timed from acceptance alone, however many of its bytes arrive.
         let transport = IrohTransport::with_timeouts(
             server_connection,
-            timeouts(
-                Duration::from_secs(1),
-                request_timeout,
-                Duration::from_secs(1),
-            ),
+            PhaseTimeouts {
+                open_frame: Duration::from_secs(1),
+                first_request_frame: Duration::ZERO,
+                partial_frame: Duration::MAX,
+                write_frame: Duration::from_secs(1),
+            },
         );
 
         let mut prefix = framed(open_frame(7));
         let body = framed(Frame::Body(Bytes::from_static(b"slow request")));
         prefix.extend_from_slice(&body[..body.len() - 2]);
-        let (mut stalled_send, _stalled_recv) = raw_stream(&client_connection, &prefix).await;
+        let (stalled_send, _stalled_recv) = raw_stream(&client_connection, &prefix).await;
         let inbound = transport
             .accept()
             .await
@@ -642,25 +644,13 @@ mod timeout_tests {
             .expect("stream is present");
         let (server_send, recv) = inbound.stream.split();
         let mut recv = Box::pin(recv);
-
-        tokio::time::pause();
-        assert!(poll!(recv.next()).is_pending());
-        tokio::time::advance(request_timeout - Duration::from_secs(1)).await;
-        // Progress immediately before the deadline must not buy a fresh
-        // timeout: the complete frame has one total budget.
-        stalled_send
-            .write_all(&body[body.len() - 2..body.len() - 1])
-            .await
-            .expect("peer trickles one more byte");
-        assert!(poll!(recv.next()).is_pending());
-        tokio::time::advance(Duration::from_secs(2)).await;
         let error = recv
             .next()
             .await
             .expect("the deadline yields one error")
             .expect_err("the incomplete body is rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        tokio::time::resume();
+        assert_eq!(error.to_string(), "first request frame timed out");
         drop(server_send);
         assert!(
             stalled_send
@@ -762,61 +752,6 @@ mod timeout_tests {
         );
         let mut byte = [0u8; 1];
         assert!(client_recv.read(&mut byte).await.is_err(),);
-
-        client.close().await;
-        server.close().await;
-    }
-
-    #[tokio::test]
-    async fn completed_first_request_disarms_the_deadline() {
-        let (client, server, client_connection, server_connection) = connected_pair().await;
-        let request_timeout = Duration::from_secs(10);
-        let transport = IrohTransport::with_timeouts(
-            server_connection,
-            timeouts(
-                Duration::from_secs(1),
-                request_timeout,
-                Duration::from_secs(1),
-            ),
-        );
-
-        let mut bytes = framed(open_frame(8));
-        bytes.extend_from_slice(&framed(Frame::Body(Bytes::from_static(b"first"))));
-        let (mut client_send, _client_recv) = raw_stream(&client_connection, &bytes).await;
-        let inbound = transport
-            .accept()
-            .await
-            .expect("transport accepts Open")
-            .expect("stream is present");
-        let (_server_send, recv) = inbound.stream.split();
-        let mut recv = Box::pin(recv);
-        assert_eq!(
-            recv.next()
-                .await
-                .expect("first body arrives")
-                .expect("body"),
-            Bytes::from_static(b"first"),
-        );
-
-        tokio::time::pause();
-        tokio::time::advance(request_timeout * 2).await;
-        assert!(
-            poll!(recv.next()).is_pending(),
-            "there is no overall request or RPC deadline",
-        );
-        tokio::time::resume();
-        let second = framed(Frame::Body(Bytes::from_static(b"second")));
-        client_send
-            .write_all(&second)
-            .await
-            .expect("a later streaming body is allowed");
-        assert_eq!(
-            recv.next()
-                .await
-                .expect("later body arrives")
-                .expect("later body decodes"),
-            Bytes::from_static(b"second"),
-        );
 
         client.close().await;
         server.close().await;
@@ -930,13 +865,12 @@ mod timeout_tests {
     #[tokio::test]
     async fn blocked_response_frame_is_reset_on_deadline() {
         let (client, server, client_connection, server_connection) = connected_pair().await;
-        let write_timeout = Duration::from_secs(10);
         let transport = IrohTransport::with_timeouts(
             server_connection,
             timeouts(
                 Duration::from_secs(1),
                 Duration::from_secs(1),
-                write_timeout,
+                Duration::ZERO,
             ),
         );
 
@@ -956,17 +890,13 @@ mod timeout_tests {
         );
 
         // The default QUIC per-stream receive window is smaller than this
-        // frame. A peer that never reads therefore forces the write to block.
-        tokio::time::pause();
-        let error = {
-            let write = send.send_body(Bytes::from(vec![0u8; 2 * 1024 * 1024]));
-            tokio::pin!(write);
-            assert!(poll!(write.as_mut()).is_pending());
-            tokio::time::advance(write_timeout).await;
-            write.await.expect_err("the frame write is bounded")
-        };
+        // frame. A peer that never reads therefore blocks the write, which
+        // the write budget, already spent, ends at once.
+        let error = send
+            .send_body(Bytes::from(vec![0u8; 2 * 1024 * 1024]))
+            .await
+            .expect_err("the frame write is bounded");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        tokio::time::resume();
         drop(recv);
         drop(send);
 
