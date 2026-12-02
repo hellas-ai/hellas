@@ -523,8 +523,7 @@ pub enum PaidOpen<'a> {
 }
 
 /// The one paid channel opener, for commands and gateway pools alike. Any
-/// error is before this request's proposal. `connection_timeout` bounds
-/// reaching the provider, not owner funding or chain finality.
+/// error is before this request's proposal.
 pub async fn open_paid_session(
     options: PaidWorkOptions,
     endpoint: iroh::Endpoint,
@@ -532,7 +531,6 @@ pub async fn open_paid_session(
     owner: std::sync::Arc<crate::client_owner::ClientOwner>,
     funding: crate::paid_client::SessionFundingOptions,
     open: PaidOpen<'_>,
-    connection_timeout: Option<std::time::Duration>,
 ) -> Result<PaidWorkSession> {
     let PaidOpen::Attempt(job, attempt) = open else {
         let (job, quote, allow_funding) = match open {
@@ -550,7 +548,6 @@ pub async fn open_paid_session(
                 quote,
                 before_open: None,
             },
-            connection_timeout,
             funding,
         ))
         .await?);
@@ -591,7 +588,6 @@ pub async fn open_paid_session(
                 Ok(())
             })),
         },
-        connection_timeout,
         funding,
     ))
     .await?;

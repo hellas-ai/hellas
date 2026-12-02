@@ -186,7 +186,6 @@ async fn open_attempt(
         owner,
         funding,
         hellas_sdk::execution::PaidOpen::Attempt(&job, attempt),
-        None,
     )
     .await
 }
@@ -1413,20 +1412,17 @@ async fn paid_setup(
         SessionFundingOptions::default(),
     );
     tokio::pin!(open);
-    // A completed typed timeout is the expected result in the outage case;
-    // it need not lose a scheduling race to the proof-attempt observer.
+    // Certified tips need no object proof, so the payer is quoted; funding
+    // then cannot read its owner's coins, and the open ends at its one
+    // deadline with the same typed error whichever stage it reached.
     if never_catches_up {
         let error = (&mut open).await.err().expect("proof reads remain bounded");
-        // A payer posting collateral scopes it from a certified height,
-        // so it asks for no quote while no proof can be read.
         assert!(
             matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::MissingState(
-                    "a certified height to bound the deposit scope"
-                )
+                hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
             ),
-            "typed proof read refusal: {error}"
+            "the open's deadline: {error}"
         );
         assert!(
             approvals.0.lock().unwrap().is_empty(),
@@ -1604,8 +1600,9 @@ async fn paid_finish(case: PaidScenario) {
     // polling its original source without contaminating the proof-read count.
     let mut stale_relays = remote::Relays::start_at(&devnet, 2, Duration::ZERO).await;
     // Selection refuses a source below the retained floor before requesting
-    // object proofs. With every relay stale, recovery must return its typed
-    // bounded error rather than wait for a proof read that cannot occur.
+    // object proofs. With every relay stale, the open ends at its one
+    // deadline rather than waiting for a proof read that cannot occur; the
+    // refusal's reason is `stale_source_selection`'s to prove.
     let source_timeout = Duration::from_secs(1);
     let mut stale_options = options.clone();
     stale_options.config.chain = stale_options
@@ -1628,12 +1625,9 @@ async fn paid_finish(case: PaidScenario) {
     assert!(
         matches!(
             &error,
-            hellas_sdk::paid_client::PaidClientError::Query(
-                hellas_chain::QueryError::ReadUnavailableTimeout { timeout, reason }
-            ) if *timeout == source_timeout
-                && reason.contains("chain is at height 2 but the journal requires ")
+            hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
         ),
-        "expected a below-floor source timeout: {error}",
+        "expected the open's deadline: {error}",
     );
     assert_eq!(
         stale_relays
@@ -1935,7 +1929,6 @@ async fn paid_finish(case: PaidScenario) {
         owner.clone(),
         SessionFundingOptions::default(),
         hellas_sdk::execution::PaidOpen::Job(&job, Some(&retained_quote)),
-        None,
     )
     .await
     .err()
@@ -1962,7 +1955,6 @@ async fn paid_finish(case: PaidScenario) {
             owner.clone(),
             SessionFundingOptions::default(),
             hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
-            None,
         ),
     )
     .await

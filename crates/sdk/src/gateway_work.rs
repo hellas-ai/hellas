@@ -1223,7 +1223,6 @@ impl Backend {
                             })),
                         },
                         PaidOpen::Job(&job, cached.as_ref()),
-                        None,
                     )
                     .await?;
                     session

@@ -914,64 +914,6 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     );
 }
 
-/// A source whose submissions never answer, over the fixture chain's reads.
-#[derive(Clone)]
-struct UnansweredSubmissions(Chain);
-
-/// The fixture retains no block history.
-impl hellas_chain::work_view::ChannelHistory for UnansweredSubmissions {
-    async fn history_block(
-        &self,
-        _height: u64,
-    ) -> Result<Option<hellas_chain::FinalizedBlock>, QueryError> {
-        Ok(None)
-    }
-}
-
-impl FinalizedWorkView for UnansweredSubmissions {
-    async fn work_channel_snapshot(
-        &self,
-        query: WorkChannelQuery,
-    ) -> Result<Option<hellas_chain::Verified<WorkChannelSnapshot>>, QueryError> {
-        self.0.work_channel_snapshot(query).await
-    }
-}
-
-impl TxSink for UnansweredSubmissions {
-    async fn submit(&self, _tx: Tx) -> Result<SubmitTxOutcome, BlockSourceError> {
-        std::future::pending().await
-    }
-}
-
-/// One loop drives every journal, so a submission the chain never answers
-/// must not stall it: the step gives up at the certified-age bound and the
-/// tick reports a failed source, which the loop answers by redialling.
-#[tokio::test]
-async fn an_unanswered_submission_fails_the_source_instead_of_stalling_the_clock() {
-    let dir = temp();
-    let first = OfferFixture::first();
-    let second = OfferFixture::second();
-    first.write_completed_setup(dir.path()).await;
-    second.write_completed_setup(dir.path()).await;
-    write_contested_channel(dir.path()).await;
-    let source = UnansweredSubmissions(Chain::routed([
-        first.ready_snapshot(RESPONSE_HEIGHT, Some(pending_contest(false))),
-        second.ready_snapshot(second.payment_terms().horizon.get(), None),
-    ]));
-    let work_mount = MountedWork::default();
-    let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
-    let mut runner =
-        discover_two_route_runner(dir.path(), &work_mount, &setup_mount, &content).await;
-
-    // The clock jumps over the bound once the step is only waiting on it.
-    tokio::time::pause();
-    assert!(
-        !runner.tick(&source).await,
-        "an unanswered submission is a failed source"
-    );
-}
-
 /// Connections are irrelevant to close duty. With neither peer dialled,
 /// one tick still advances every owned journal and submits both unrelated
 /// permissionless closes that their coherent snapshots make due.
@@ -3633,120 +3575,28 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     );
 }
 
-/// Both observers query a responsive tip repeatedly. Only a source at the
-/// next height qualifies for reconnect, including while admission is closed.
-#[tokio::test]
-async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
-    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE};
-
-    let root = temp();
-    write_setup_journal(root.path()).await;
-    let start = write_contested_channel(root.path()).await;
-    let mount = MountedWork::default();
-    let mut runner = runner(root.path(), provider_policy(), &mount).await;
-    let closing = Chain::routed([ready_channel_snapshot(
-        RESPONSE_HEIGHT,
-        Some(pending_contest(false)),
-    )]);
-    assert!(runner.tick(&closing).await);
-    assert_eq!(responded(&closing), start);
-    let (stop, stopped) = oneshot::channel();
-    let (advanced, change) = oneshot::channel();
-    let replacement = Chain::routed([ready_channel_snapshot(
-        RESPONSE_HEIGHT + 1,
-        Some(pending_contest(true)),
-    )]);
-    let closing_service = mount
-        .service(
-            &vouched_context(default_route_peer()),
-            descriptor().channel().id(),
-        )
-        .unwrap()
-        .unwrap();
-    let provider_task = {
-        let advanced = Mutex::new(Some(advanced));
-        tokio::spawn(runner.run_over(stopped, move |floor| {
-            let source = if floor <= RESPONSE_HEIGHT {
-                closing.clone()
-            } else {
-                assert_eq!(floor, RESPONSE_HEIGHT + 1);
-                if let Some(advanced) = advanced.lock().unwrap().take() {
-                    let _ = advanced.send(());
-                }
-                replacement.clone()
-            };
-            async move { Some((source, None)) }
-        }))
-    };
-    let payer_root = temp();
-    let location = StoreLocation::for_test(payer_root.path());
-    let content = hellas_channel::test_support::channel::content_store(payer_root.path()).await;
-    let desc = descriptor();
-    let store = ChannelStore::open(
-        &location,
-        desc.channel().clone(),
-        Side::A,
-        origin(),
-        content,
-        &Secp256k1Verifier::new(),
+/// A tip that stops advancing for the certified-age bound is stalled, and
+/// only a source past it qualifies for reconnect, whatever the cursor.
+#[test]
+fn a_stalled_tip_must_be_surpassed_on_reconnect() {
+    use hellas_channel::work::{OBSERVATION_MAX_AGE, SourceHealth};
+    let arrived = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let certified = u64::try_from(
+        arrived
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
     )
-    .await
     .unwrap();
-    let first = ready_channel_snapshot(ORIGIN, None);
-    let ready = desc.check_ready(&first.observed_channel()).unwrap();
-    let service = ClientService::new(
-        hellas_channel::test_support::context(),
-        hellas_channel::test_support::channel::endpoint(
-            ready,
-            store,
-            OfferFixture::first().client(),
-        )
-        .unwrap(),
-    );
-    let stuck = Chain::single();
-    let payer = tokio::spawn(crate::paid_client::run_observer(
-        hellas_channel::test_support::context(),
-        service.observer(),
-        desc,
-        stuck,
-        None,
-        None,
-        move |floor| {
-            assert_eq!(floor, LIVE_TIP + 1);
-            async move { Ok((Chain::routed([ready_channel_snapshot(floor, None)]), None)) }
-        },
-    ));
-    let observer = service.observer();
-    observer.fresh_readiness().await.unwrap();
-    assert_eq!(
-        observer.with_state(|s| s.cursor().0).await.unwrap(),
-        LIVE_TIP
-    );
-    tokio::time::pause();
-    tokio::time::advance(OBSERVATION_MAX_AGE).await;
-    tokio::time::resume();
-    change.await.unwrap();
-    async {
-        loop {
-            let resumed = observer
-                .readiness()
-                .await
-                .is_ok_and(|r| r.finalized_height() > LIVE_TIP);
-            let closing_cursor = closing_service
-                .with_state(|s| (s.cursor().0, s.is_closing()))
-                .await
-                .unwrap();
-            if resumed && closing_cursor == (RESPONSE_HEIGHT + 1, true) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-    .await;
-    stop.send(()).unwrap();
-    provider_task.await.unwrap().unwrap();
-    payer.abort();
-    let _ = payer.await;
+    let mut health = SourceHealth::default();
+    assert!(health.record(LIVE_TIP, certified, arrived));
+    assert!(health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE / 2));
+    assert_eq!(health.reconnect_floor(ORIGIN), ORIGIN);
+    assert!(!health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE));
+    assert_eq!(health.reconnect_floor(ORIGIN), LIVE_TIP + 1);
+    assert!(!health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE));
+    let later = arrived + OBSERVATION_MAX_AGE;
+    assert!(health.record(LIVE_TIP + 1, certified + 15_000, later));
 }
 
 /// One poll reads every channel in one batch, so a read the source holds

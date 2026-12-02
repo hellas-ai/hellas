@@ -117,7 +117,6 @@ pub(super) async fn settle_close<C>(
     client: &mut C,
     config: &WorkConfig,
     context: &commonware_runtime::tokio::Context,
-    timeout: std::time::Duration,
 ) -> Result<()>
 where
     C: ClientChannel + Send,
@@ -130,13 +129,13 @@ where
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
             let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
-            let connected =
-                match crate::client_chain::connect_at(&source_config, timeout, floor).await {
-                    // Every validator answered for another chain: no rotation helps.
-                    Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
-                    Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
-                    Err(error) => Err(error),
-                };
+            let connected = match crate::client_chain::source(&source_config, context, floor).await
+            {
+                // Every validator answered for another chain: no rotation helps.
+                Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
+                Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
+                Err(error) => Err(error),
+            };
             match connected {
                 Ok((remote, blocks)) => {
                     source = Some((WorkBlocks::new(remote).with_min_height(floor), blocks));
@@ -165,7 +164,7 @@ where
                 } else {
                     OBSERVATION_POLL
                 };
-                super::next_wake(Some(blocks), poll, std::future::pending()).await;
+                super::next_wake(context, Some(blocks), poll, std::future::pending()).await;
             }
             Err(
                 PaidClientError::Query(_)
@@ -355,8 +354,9 @@ pub fn channel_is_settled(
     delegate: Key,
 ) -> impl Future<Output = Result<bool>> {
     Box::pin(async move {
+        let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
         let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
-        let result = observe_settlement(args, &mut recovery).await;
+        let result = observe_settlement(args, &mut recovery, deadline).await;
         let closed = recovery.journal.close().await;
         result?;
         closed?;
@@ -385,9 +385,10 @@ async fn finalized_channel_settlement_inner(
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Option<FinalizedChannelSettlement>> {
+    let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
     let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
     let result = async {
-        observe_settlement(args, &mut recovery).await?;
+        observe_settlement(args, &mut recovery, deadline).await?;
         settlement_receipt(&recovery)
     }
     .await;
@@ -422,8 +423,7 @@ async fn settle_channel_inner(
     let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
     let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
-        let timeout = super::read_timeout(args.timeout);
-        settle_close(&mut endpoint, &args.config, &args.context, timeout).await?;
+        settle_close(&mut endpoint, &args.config, &args.context).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let state = endpoint.state();
@@ -463,8 +463,7 @@ pub(crate) async fn settle_attempt(
         // Persist the signed acceptance before closing can archive its active job.
         purchase.reconcile(endpoint.state())?;
         if purchase.outcome().is_none() {
-            let timeout = super::read_timeout(args.timeout);
-            settle_close(&mut endpoint, &args.config, &args.context, timeout).await?;
+            settle_close(&mut endpoint, &args.config, &args.context).await?;
             purchase.reconcile(endpoint.state())?;
         }
         Ok(())
@@ -573,11 +572,9 @@ async fn open_settlement(
     )
     .await?;
     let chain = async {
-        let timeout = super::read_timeout(args.timeout);
-        let remote =
-            crate::client_chain::connect_at(&args.config, timeout, journal.state().cursor().0)
-                .await?;
-        Ok(WorkBlocks::new(remote).with_min_height(journal.state().cursor().0))
+        let floor = journal.state().cursor().0;
+        let remote = crate::client_chain::source(&args.config, &args.context, floor).await?;
+        Ok(WorkBlocks::new(remote).with_min_height(floor))
     }
     .await;
     let chain = match chain {
@@ -600,16 +597,17 @@ async fn open_settlement(
 /// A consumed edge's Close is recovered one wake at a time, as every watcher
 /// does: a walk step takes at most the busy poll, and a source that fails or
 /// no longer retains the history is replaced by the next validator. The
-/// caller's timeout bounds the whole recovery.
+/// operation's `deadline` bounds the whole recovery.
 async fn observe_settlement(
     args: &PaidWorkOptions,
     recovery: &mut SettlementRecovery,
+    deadline: Option<std::time::SystemTime>,
 ) -> Result<()> {
     let verifier = Secp256k1Verifier::new();
     let mut config = args.config.clone();
     let mut history = None;
     let mut history_source = None;
-    within(args.timeout, "settlement recovery", async {
+    within(&args.context, deadline, "settlement recovery", async {
         while !recovery.journal.state().is_settled() {
             let step = async {
                 let mut snapshot =
@@ -654,12 +652,7 @@ async fn observe_settlement(
                     tracing::debug!(%error, "settlement recovery is asking another source");
                     config.chain.rotate_validators();
                     let floor = recovery.journal.state().cursor().0;
-                    let remote = crate::client_chain::connect_at(
-                        &config,
-                        super::read_timeout(args.timeout),
-                        floor,
-                    )
-                    .await?;
+                    let remote = crate::client_chain::source(&config, &args.context, floor).await?;
                     recovery.chain = WorkBlocks::new(remote).with_min_height(floor);
                 }
                 Err(error) => return Err(error),

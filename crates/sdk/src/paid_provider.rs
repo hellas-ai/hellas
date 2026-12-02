@@ -1382,20 +1382,24 @@ impl WorkRunner {
             return true;
         }
         let queries = asked.iter().map(|(_, question)| question.query()).collect();
-        let snapshots =
-            match tokio::time::timeout(OBSERVATION_MAX_AGE, source.work_channel_snapshots(queries))
-                .await
-            {
-                Ok(Ok(snapshots)) => snapshots,
-                Ok(Err(error)) => {
+        // One deadline for the poll's read and every submission its steps
+        // make: a source that answers neither in time has failed.
+        let context = &*self.config.context;
+        let polled = context.current();
+        let answered_by = polled + OBSERVATION_MAX_AGE;
+        let snapshots = tokio::select! {
+            snapshots = source.work_channel_snapshots(queries) => match snapshots {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
                     warn!(%error, "the channels' certified read failed");
                     return false;
                 }
-                Err(_) => {
-                    warn!("the channels' certified read outlived its age bound");
-                    return false;
-                }
-            };
+            },
+            () = context.sleep_until(answered_by) => {
+                warn!("the channels' certified read outlived its age bound");
+                return false;
+            }
+        };
         let mut complete = snapshots.len() == asked.len();
         let tip = snapshots
             .iter()
@@ -1405,8 +1409,7 @@ impl WorkRunner {
         let mut reads = asked.into_iter().zip(snapshots).peekable();
         let mut scheduled = Vec::new();
         // The poll's walks share one deadline: a busy channel resumes next poll.
-        let context = &*self.config.context;
-        let walked_by = context.current() + OBSERVATION_SETUP_POLL;
+        let walked_by = polled + OBSERVATION_SETUP_POLL;
         for (index, clock) in self.clocks.iter_mut().enumerate() {
             if !reads.peek().is_some_and(|((asked, _), _)| *asked == index) {
                 continue;
@@ -1415,7 +1418,7 @@ impl WorkRunner {
                 complete = false;
                 continue;
             };
-            let sink = BoundedSink(source, OBSERVATION_MAX_AGE);
+            let sink = BoundedSink(source, context, answered_by);
             let config = &self.config;
             let work_mount = &self.work_mount;
             let setup_mount = &self.setup_mount;
@@ -1591,11 +1594,7 @@ impl WorkRunner {
             } else {
                 OBSERVATION_POLL
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class B/C: the certified-read poll the response window is sized for"
-            )]
-            let wait = tokio::time::sleep(poll);
+            let wait = self.config.context.sleep(poll);
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
@@ -1647,7 +1646,10 @@ impl WorkRunner {
         self.validators = Some(chain.clone());
         self.authority = Some(authority.clone());
         let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
-        let chain = Arc::new(offers::OfferChain::new(current.clone()));
+        let chain = Arc::new(offers::OfferChain::new(
+            current.clone(),
+            self.config.context.child("offer_chain"),
+        ));
         if self.work_mount.anchors.set(chain.clone()).is_err() {
             panic!("paid anchor source already installed");
         }
@@ -1676,26 +1678,29 @@ impl WorkRunner {
     }
 }
 
-/// The chain a journal step submits to, with the same bound as a read.
+/// The chain a journal step submits to, until the deadline of the poll's read.
 ///
 /// One loop drives every journal, so a submission the source never answers
 /// would stall every channel's watcher behind it. A source that does not
-/// answer within the certified-age bound is a failed source: the step reports
-/// it and the loop redials.
-struct BoundedSink<'a, S>(&'a S, std::time::Duration);
+/// answer before the poll's deadline is a failed source: the step reports it
+/// and the loop redials.
+struct BoundedSink<'a, S>(
+    &'a S,
+    &'a commonware_runtime::tokio::Context,
+    std::time::SystemTime,
+);
 
 impl<S: TxSink + Sync> TxSink for BoundedSink<'_, S> {
     async fn submit(
         &self,
         tx: hellas_kernel::Tx,
     ) -> Result<hellas_rpc::SubmitTxOutcome, hellas_channel::work_close::BlockSourceError> {
-        tokio::time::timeout(self.1, self.0.submit(tx))
-            .await
-            .unwrap_or_else(|_| {
-                Err(hellas_channel::work_close::BlockSourceError::new(
-                    "the chain did not take the transaction within the certified-age bound",
-                ))
-            })
+        tokio::select! {
+            outcome = self.0.submit(tx) => outcome,
+            () = self.1.sleep_until(self.2) => Err(hellas_channel::work_close::BlockSourceError::new(
+                "the chain did not take the transaction within the certified-age bound",
+            )),
+        }
     }
 }
 
@@ -1716,6 +1721,8 @@ impl ChainWorkRunner {
     pub async fn run(self, stop: oneshot::Receiver<()>) -> Result<(), MountError> {
         let config = Mutex::new(self.settings.borrow().chain.clone());
         let current = Mutex::new(self.settings.subscribe());
+        let context = self.runner.config.context.clone();
+        let context = &*context;
         self.runner
             .run_over(stop, |floor| {
                 let config = match config.lock() {
@@ -1730,8 +1737,7 @@ impl ChainWorkRunner {
                     Err(error) => error.into_inner().clone(),
                 };
                 async move {
-                    match crate::client_chain::connect_at(&config, OBSERVATION_MAX_AGE, floor).await
-                    {
+                    match crate::client_chain::source(&config, context, floor).await {
                         Ok(remote) => {
                             let blocks = remote.watch_finalized();
                             Some((WorkBlocks::new(remote), Some(blocks)))
@@ -2147,10 +2153,10 @@ mod tests {
         let mut reached = Vec::new();
         while reached.len() < accepted.len() {
             reached.push(
-                tokio::time::timeout(std::time::Duration::from_secs(5), dispatched.recv())
+                dispatched
+                    .recv()
                     .await
-                    .expect("every accepted job is dispatched")
-                    .unwrap(),
+                    .expect("every accepted job is dispatched"),
             );
         }
         reached.sort();

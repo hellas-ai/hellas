@@ -68,7 +68,6 @@ impl Executor {
                             owner.clone(),
                             self.funding,
                             open,
-                            None,
                         )
                     };
                     let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());

@@ -147,6 +147,18 @@ impl hellas_chain::LightClient for Source {
     }
 }
 
+/// Source selection that gives up `budget` from now.
+pub(super) async fn connect_within(
+    config: &WorkConfig,
+    budget: std::time::Duration,
+    min_height: u64,
+) -> Result<hellas_chain::client::RemoteLightClient, QueryError> {
+    use commonware_runtime::Clock as _;
+    let context = hellas_channel::test_support::context();
+    hellas_sdk::client_chain::connect_at(config, &context, context.current() + budget, min_height)
+        .await
+}
+
 pub(super) struct Relays {
     pub source: Source,
     pub urls: Vec<String>,
@@ -269,12 +281,12 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     relays.source.replay.store(behind, Ordering::SeqCst);
     assert!(
         matches!(
-            hellas_sdk::client_chain::connect_at(&config, Duration::from_millis(300), tip).await,
+            connect_within(&config, Duration::from_millis(300), tip).await,
             Err(QueryError::ReadUnavailableTimeout { .. })
         ),
         "a responsive source below the journal height is not selected"
     );
-    let selected = hellas_sdk::client_chain::connect_at(&config, Duration::from_secs(5), behind)
+    let selected = connect_within(&config, Duration::from_secs(5), behind)
         .await
         .expect("a source that serves the journal height is selected");
     assert_eq!(
@@ -282,7 +294,7 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
         behind
     );
     relays.source.replay.store(0, Ordering::SeqCst);
-    let current = hellas_sdk::client_chain::connect_at(&config, Duration::from_secs(5), tip)
+    let current = connect_within(&config, Duration::from_secs(5), tip)
         .await
         .expect("the same sources serve the current tip");
     assert_eq!(
@@ -416,7 +428,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     let mut relays = Relays::start(&devnet).await;
     let mut config = work_config(&devnet, root.path().join("journal"));
     config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
-    let client = hellas_sdk::client_chain::connect(&config, Duration::from_secs(5))
+    let client = connect_within(&config, Duration::from_secs(5), 0)
         .await
         .unwrap();
     let genesis =
@@ -561,7 +573,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     routes[0] = format!("ws://{}", hanging.local_addr().unwrap());
     config.chain = config.chain.with_validators(routes).unwrap();
     assert!(
-        hellas_sdk::client_chain::connect(&config, Duration::from_millis(500))
+        connect_within(&config, Duration::from_millis(500), 0)
             .await
             .is_ok()
     );
@@ -575,7 +587,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     // Retrying is observed through the refusals below, so this deadline only
     // guards a hang; expiry is asserted separately with a 100 ms deadline.
     relays.source.tips_unavailable.store(true, Ordering::SeqCst);
-    let connecting = hellas_sdk::client_chain::connect(&config, HANG_GUARD);
+    let connecting = connect_within(&config, HANG_GUARD, 0);
     tokio::pin!(connecting);
     tokio::select! {
         result = &mut connecting => panic!("source selection ended before retrying unavailable tips: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
@@ -588,7 +600,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     connecting.await.unwrap();
     relays.source.tips_unavailable.store(true, Ordering::SeqCst);
     assert!(matches!(
-        hellas_sdk::client_chain::connect(&config, Duration::from_millis(100)).await,
+        connect_within(&config, Duration::from_millis(100), 0).await,
         Err(QueryError::ReadUnavailableTimeout { .. })
     ));
     relays

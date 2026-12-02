@@ -28,12 +28,18 @@ pub(super) struct OfferChain {
         tokio::sync::watch::Receiver<WorkSettings>,
         Option<RemoteLightClient>,
     )>,
+    /// Bounds dialling and each anchor read.
+    context: commonware_runtime::tokio::Context,
 }
 
 impl OfferChain {
-    pub(super) fn new(settings: tokio::sync::watch::Receiver<WorkSettings>) -> Self {
+    pub(super) fn new(
+        settings: tokio::sync::watch::Receiver<WorkSettings>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
         Self {
             client: tokio::sync::Mutex::new((settings, None)),
+            context,
         }
     }
 
@@ -46,9 +52,7 @@ impl OfferChain {
         if let Some(client) = held.1.as_ref() {
             return Ok(client.clone());
         }
-        let client =
-            crate::client_chain::connect_at(&config, hellas_channel::work::OBSERVATION_MAX_AGE, 0)
-                .await?;
+        let client = crate::client_chain::source(&config, &self.context, 0).await?;
         held.1 = Some(client.clone());
         Ok(client)
     }
@@ -71,10 +75,10 @@ impl OfferChain {
                 .ok()
                 .flatten()
         };
-        let block = tokio::time::timeout(hellas_channel::work::OBSERVATION_MAX_AGE, read)
-            .await
-            .ok()
-            .flatten();
+        let block = tokio::select! {
+            block = read => block,
+            () = self.context.sleep(hellas_channel::work::OBSERVATION_MAX_AGE) => None,
+        };
         match block {
             Some(block) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => {
                 AnchorCertification::Certified
