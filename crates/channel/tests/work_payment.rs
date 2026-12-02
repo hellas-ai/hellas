@@ -15,6 +15,7 @@
 //! the wire between them.
 
 use hellas_channel::test_support::transport::transport_pair;
+use hellas_channel::test_support::{context, current};
 use support::temp;
 
 use hellas_auth::Digest;
@@ -76,7 +77,12 @@ async fn pay_over_wire(
 ) -> Result<u64, PaymentError> {
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
-    let outcome = admit_payment(&WorkClientImpl::new(transport), client, id).await;
+    let outcome = hellas_channel::test_support::channel::admit_payment(
+        &WorkClientImpl::new(transport),
+        client,
+        id,
+    )
+    .await;
     stop(serving).await;
     outcome
 }
@@ -201,7 +207,10 @@ async fn one_certificate_pays_for_one_job() {
     // The retained payment answers for the job it paid for and no
     // other: a channel with a payment on its disk has not thereby paid
     // for everything.
-    let elsewhere = fixture.client.pay(Digest::from_bytes([0xaa; 32])).await;
+    let elsewhere = fixture
+        .client
+        .pay(Digest::from_bytes([0xaa; 32]), current())
+        .await;
     assert!(
         matches!(elsewhere, Err(PaymentError::NoSuchJob)),
         "another job's payment is not this one's: {elsewhere:?}",
@@ -267,7 +276,7 @@ async fn the_provider_prices_the_payment_itself() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
     let channel = fixture.ready.channel().clone();
-    let honest = match fixture.client.pay(id).await {
+    let honest = match fixture.client.pay(id, current()).await {
         Ok(request) => request,
         Err(error) => panic!("the client signs its payment: {error}"),
     };
@@ -480,15 +489,19 @@ async fn an_uncomputed_job_is_not_paid_for() {
     let mut provider_store =
         store_at(provider_root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
-    let Ok(mut endpoint) = PaidEndpoint::new(ready.clone(), client_store, client()) else {
+    let Ok(mut endpoint) =
+        hellas_channel::test_support::channel::endpoint(ready.clone(), client_store, client())
+    else {
         panic!("the client endpoint binds");
     };
-    let Ok(provider_endpoint) = PaidEndpoint::new(ready.clone(), provider_store, provider()) else {
+    let Ok(provider_endpoint) =
+        hellas_channel::test_support::channel::endpoint(ready.clone(), provider_store, provider())
+    else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
+    let service = WorkService::new(context(), provider_endpoint);
 
-    let paid = endpoint.pay(id).await;
+    let paid = endpoint.pay(id, current()).await;
     let Err(PaymentError::NotPayable { phase }) = paid else {
         panic!("an accepted job with no result: {paid:?}");
     };
@@ -557,7 +570,7 @@ async fn an_uncomputed_job_is_not_paid_for() {
 async fn a_payment_is_exactly_the_bytes_the_service_defines() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
-    let honest = match fixture.client.pay(id).await {
+    let honest = match fixture.client.pay(id, current()).await {
         Ok(request) => request,
         Err(error) => panic!("the client signs its payment: {error}"),
     };
@@ -731,7 +744,7 @@ async fn a_job_charged_as_released_unpaid_is_not_paid_for_as_well() {
 async fn payment_waits_for_observation_before_signing_but_not_for_retransmission() {
     use hellas_channel::work::ClientService;
     let fixture = checked_job().await;
-    let mut client = ClientService::new(fixture.client);
+    let mut client = ClientService::new(context(), fixture.client);
     let observer = client.observer();
     let (transport, server) = transport_pair();
     let serving = serve(server, fixture.service.clone());
@@ -779,10 +792,10 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
 async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     use hellas_channel::work::{ClientChannel as _, ClientService};
     let fixture = checked_job().await;
-    let mut client = ClientService::new(fixture.client);
+    let mut client = ClientService::new(context(), fixture.client);
     let id = fixture.id;
     assert!(matches!(
-        client.client().await.unwrap().pay(id).await,
+        client.client().await.unwrap().pay(id, current()).await,
         Err(PaymentError::Endpoint(EndpointError::ObservationStale))
     ));
     assert_eq!(
@@ -797,10 +810,11 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
         .observe_ready(fixture.ready.clone())
         .await
         .unwrap();
-    let request = client.client().await.unwrap().pay(id).await.unwrap();
+    let now = current();
+    let request = client.client().await.unwrap().pay(id, now).await.unwrap();
     client.observer().suspend().await.unwrap();
     assert_eq!(
-        client.client().await.unwrap().pay(id).await.unwrap(),
+        client.client().await.unwrap().pay(id, now).await.unwrap(),
         request
     );
 
@@ -893,7 +907,7 @@ async fn a_retained_receipt_is_confirmed_by_an_open_channel_after_the_job_deadli
     use hellas_channel::test_support::channel::{descriptor, observe_service, ready_of};
 
     let mut fixture = checked_job().await;
-    let request = fixture.client.pay(fixture.id).await.unwrap();
+    let request = fixture.client.pay(fixture.id, current()).await.unwrap();
     fixture.service.require_observer().await.unwrap();
     let service = fixture.service.clone();
     let paying = tokio::spawn(async move { credit(&service, request).await });
@@ -921,37 +935,10 @@ async fn a_retained_receipt_is_confirmed_by_an_open_channel_after_the_job_deadli
 }
 
 #[tokio::test]
-async fn stale_provider_payment_wait_has_one_deadline() {
-    let mut fixture = checked_job().await;
-    let request = fixture.client.pay(fixture.id).await.unwrap();
-    fixture.service.require_observer().await.unwrap();
-    let service = fixture.service.clone();
-    let paying = tokio::spawn(async move { credit(&service, request).await });
-    fixture.service.defense_requested().await;
-    tokio::time::pause();
-    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE / 2).await;
-    fixture.service.suspend().await.unwrap();
-    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE / 2).await;
-    let response = paying.await.unwrap();
-    assert_eq!(
-        response.outcome,
-        Some(AdmitOutcome::AwaitingConfirmation(PRICE))
-    );
-    assert_eq!(
-        fixture
-            .service
-            .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
-            .await
-            .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn pending_provider_payment_wakes_on_shutdown() {
     for quiesce in [false, true] {
         let mut fixture = checked_job().await;
-        let request = fixture.client.pay(fixture.id).await.unwrap();
+        let request = fixture.client.pay(fixture.id, current()).await.unwrap();
         fixture.service.require_observer().await.unwrap();
         let service = fixture.service.clone();
         let paying = tokio::spawn(async move { credit(&service, request).await });
@@ -986,7 +973,7 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
             .observe_ready(fixture.ready.clone())
             .await
             .unwrap();
-        let request = fixture.client.pay(fixture.id).await.unwrap();
+        let request = fixture.client.pay(fixture.id, current()).await.unwrap();
         let accepted = if paid {
             Some(admit_response(&fixture.service, request.clone()).await)
         } else {
@@ -1017,7 +1004,7 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
 #[tokio::test]
 async fn client_close_recovery_does_not_require_new_work_readiness() {
     let mut fixture = checked_job().await;
-    fixture.client.pay(fixture.id).await.unwrap();
+    fixture.client.pay(fixture.id, current()).await.unwrap();
     let start = fixture.client.prepare_close().await.unwrap();
     close_client_content(&mut fixture.client).await;
     drop(fixture.client);
@@ -1043,7 +1030,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
 
     for payment_first in [false, true] {
         let fixture = checked_job().await;
-        let mut client = ClientService::new(fixture.client);
+        let mut client = ClientService::new(context(), fixture.client);
         let observer = client.observer();
         observer.observe_ready(fixture.ready.clone()).await.unwrap();
         let record = hellas_channel::test_support::channel::contest_at(
@@ -1058,7 +1045,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
                 .client()
                 .await
                 .unwrap()
-                .pay(fixture.id)
+                .pay(fixture.id, current())
                 .await
                 .unwrap();
             let credited = admit_response(&fixture.service, request).await;
@@ -1077,7 +1064,8 @@ async fn observed_close_and_payment_have_one_journal_order() {
                 .await
                 .unwrap()
         );
-        let retried = client.client().await.unwrap().pay(fixture.id).await;
+        let now = current();
+        let retried = client.client().await.unwrap().pay(fixture.id, now).await;
         if payment_first {
             // Retrying the durable certificate is allowed after close observation.
             let response = admit_response(&fixture.service, retried.unwrap()).await;

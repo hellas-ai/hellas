@@ -20,6 +20,7 @@ use hellas_channel::test_support::channel::{
     descriptor, descriptor_with, fixed_price, invocation_request, manifest, origin, provider,
     provider_producer, work_policy,
 };
+use hellas_channel::test_support::current;
 use hellas_channel::work::{
     BackendFault, PaidEndpoint, RunAdmission, RunError, RunOutcome, WorkBackend, WorkService,
     run_accepted_work,
@@ -89,14 +90,14 @@ async fn store_at(root: &std::path::Path, height: u64) -> ChannelStore {
 
 fn endpoint(store: ChannelStore) -> PaidEndpoint {
     let ready = ready_at(store.state().cursor().0);
-    match PaidEndpoint::new(ready, store, provider()) {
+    match hellas_channel::test_support::channel::endpoint(ready, store, provider()) {
         Ok(endpoint) => endpoint,
         Err(error) => panic!("the fixture provider endpoint binds: {error}"),
     }
 }
 
 fn serving(store: ChannelStore) -> WorkService {
-    WorkService::new(endpoint(store))
+    WorkService::new(hellas_channel::test_support::context(), endpoint(store))
 }
 
 // ── The prepared inputs a job executes from ───────────────────────────
@@ -519,7 +520,8 @@ async fn a_job_this_process_is_running_is_not_started_again() {
     let id = accept(&mut store, 1).await;
     let mut endpoint = endpoint(store);
 
-    let RunAdmission::Invoke(input) = expect_admission(endpoint.begin_run(id, &ready()).await)
+    let RunAdmission::Invoke(input) =
+        expect_admission(endpoint.begin_run(id, &ready(), current()).await)
     else {
         panic!("the first call may invoke");
     };
@@ -533,7 +535,7 @@ async fn a_job_this_process_is_running_is_not_started_again() {
 
     assert!(
         matches!(
-            expect_admission(endpoint.begin_run(id, &ready()).await),
+            expect_admission(endpoint.begin_run(id, &ready(), current()).await),
             RunAdmission::Running
         ),
         "the second call finds the marker the first wrote"
@@ -712,7 +714,7 @@ async fn a_dispatch_is_decided_against_this_endpoints_own_channel() {
     // MUTATION: a readiness decided under another execution policy —
     // other measured margins, and therefore another dispatch gate.
     let other = ready_of(descriptor_with(other_work_policy()), CURSOR);
-    let refused = endpoint.begin_run(id, &other).await;
+    let refused = endpoint.begin_run(id, &other, current()).await;
     assert!(
         matches!(refused, Err(RunError::Policy)),
         "unexpected answer: {refused:?}",
@@ -721,7 +723,7 @@ async fn a_dispatch_is_decided_against_this_endpoints_own_channel() {
     // The control: the endpoint's own readiness admits it.
     assert!(
         matches!(
-            expect_admission(endpoint.begin_run(id, &ready()).await),
+            expect_admission(endpoint.begin_run(id, &ready(), current()).await),
             RunAdmission::Invoke(_)
         ),
         "this endpoint's own readiness admits the dispatch",

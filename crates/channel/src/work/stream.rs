@@ -119,7 +119,11 @@ fn prefix_batches(
     })
 }
 impl PaidEndpoint {
-    pub(super) fn job_facts(&self, work_id: Digest) -> Result<AdmissionFacts, DeliverError> {
+    pub(super) fn job_facts(
+        &self,
+        work_id: Digest,
+        now: SystemTime,
+    ) -> Result<AdmissionFacts, DeliverError> {
         let job = self
             .state()
             .job_by_id(work_id)
@@ -132,7 +136,7 @@ impl PaidEndpoint {
         Ok(crate::job::check_paid_input(
             self.state().channel(),
             job.authorization(),
-            self.admitting()?.invocation_policy(),
+            self.admitting(now)?.invocation_policy(),
             &input,
         )?)
     }
@@ -141,9 +145,13 @@ impl PaidEndpoint {
         request: &StreamResultRequest,
         exporter: &[u8; 32],
         frame: StreamFrame,
+        now: SystemTime,
     ) -> Result<(), DeliverError> {
         // This authenticates route, caller and connection before any phase is disclosed.
-        match self.reserve_ready_release(request, exporter, frame).await {
+        match self
+            .reserve_ready_release(request, exporter, frame, now)
+            .await
+        {
             Ok(_) => return Ok(()),
             Err(DeliverError::NoResult {
                 phase: JobPhase::Running | JobPhase::Streaming,
@@ -173,7 +181,7 @@ impl PaidEndpoint {
             }
             Err(error) => return Err(error),
         }
-        let ready = self.admitting()?.clone();
+        let ready = self.admitting(now)?.clone();
         let work_id = work_id_bytes(&request.work_id).ok_or(DeliverError::Malformed("work id"))?;
         let job = self
             .state()
@@ -190,7 +198,7 @@ impl PaidEndpoint {
             .get();
         ready.check_releasable(self.state().cursor().0, terminal_deadline, frame)?;
         self.store.load_retained_input(work_id).await?;
-        self.job_facts(work_id)?;
+        self.job_facts(work_id, now)?;
         self.store
             .commit(
                 ChannelRecord::PlaintextReleased { work_id },
@@ -217,9 +225,12 @@ impl WorkService {
                 .await
                 .map_err(|_| EndpointError::Poisoned)?;
             let (request, exporter) = (request.clone(), *exporter);
+            let now = self.context.current();
             // A started SQLite append outlives its RPC. Acquire first to bound detached tasks.
             let reserved = tokio::spawn(async move {
-                endpoint.reserve_stream(&request, &exporter, frame).await?;
+                endpoint
+                    .reserve_stream(&request, &exporter, frame, now)
+                    .await?;
                 Ok(endpoint)
             })
             .await
@@ -289,7 +300,7 @@ impl WorkService {
                 let reserved = async {
                     let mut endpoint = service.reserve_stream_durably(&request, &exporter, StreamFrame::after(position != 0)).await?;
                     endpoint.store.load_retained_input(work_id).await?;
-                    endpoint.job_facts(work_id)
+                    endpoint.job_facts(work_id, service.context.current())
                 }.await;
                 let facts = match reserved {
                     Ok(facts) => facts,
@@ -534,9 +545,10 @@ mod tests {
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
         let node = journal.content_store();
         let service = WorkService::new(
-            PaidEndpoint::new(ready.clone(), journal, fixture::provider()).unwrap(),
+            crate::test_support::context(),
+            fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
         );
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -725,7 +737,7 @@ mod tests {
         )
         .unwrap();
         let input_len = input.canonical_bytes().unwrap().len() as u64;
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -737,7 +749,7 @@ mod tests {
             fixture::client(),
         )
         .unwrap();
-        let mut provider = PaidEndpoint::new(
+        let mut provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
@@ -765,11 +777,12 @@ mod tests {
             input.canonical_bytes().unwrap().into(),
         )
         .await;
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         let reply = service.accept(&request, None).await;
         let work = client.accepted(&reply).await.unwrap();
         let mut provider = service.endpoint().await.unwrap();
-        provider.begin_run(work, &ready).await.unwrap();
+        let now = crate::test_support::current();
+        provider.begin_run(work, &ready, now).await.unwrap();
         let transcript = output::InvocationOutput {
             outcome: output::Outcome::Succeeded,
             artifacts: vec![Artifact::new(
@@ -810,7 +823,8 @@ mod tests {
         .await;
         let node = provider.content_store();
         let service = WorkService::new(
-            PaidEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
+            crate::test_support::context(),
+            fixture::endpoint(ready.clone(), provider, fixture::provider()).unwrap(),
         );
         let client_store = reopen(
             client_root.path(),
@@ -820,7 +834,7 @@ mod tests {
         )
         .await;
         let client_node = client_store.content_store();
-        let mut client = PaidEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
+        let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
         let (transport, server) = crate::test_support::transport::transport_pair();
         let serving = fixture::serve_work(server, service.clone());
         let delivery =
@@ -844,7 +858,7 @@ mod tests {
         )
         .await;
         let client_node = client_store.content_store();
-        let mut client = PaidEndpoint::new(ready.clone(), client_store, fixture::client()).unwrap();
+        let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
         client.load_retained_transcript(work, &input).await.unwrap();
         let retained = client.state().job_by_id(work).unwrap().transcript.clone();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
@@ -872,7 +886,8 @@ mod tests {
                 .0
                 .transcript_content
         );
-        let payment = client.pay(work).await.unwrap();
+        let now = crate::test_support::current();
+        let payment = client.pay(work, now).await.unwrap();
         let credited = service.credit(&payment).await;
         assert_eq!(
             client.acknowledged(work, &credited).unwrap(),
@@ -891,7 +906,7 @@ mod tests {
         let mut policy = fixture::work_policy();
         policy.admissions.extend(fixture::fetch_policy().admissions);
         let ready = fixture::ready_of(&fixture::descriptor_with(policy.clone()), fixture::CURSOR);
-        let provider = PaidEndpoint::new(
+        let provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
@@ -903,7 +918,7 @@ mod tests {
             fixture::provider(),
         )
         .unwrap();
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -920,7 +935,7 @@ mod tests {
         let mut ephemeral = fixture::fetch_bundle(2);
         ephemeral.application_policy = retained.application_policy.clone();
         let content = fixture::program_content().await;
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         let mut ids = Vec::new();
         for input in [&retained, &ephemeral] {
             let proposal = client
@@ -943,7 +958,8 @@ mod tests {
             ids.push(client.accepted(&reply).await.unwrap());
         }
         let mut provider = service.endpoint().await.unwrap();
-        provider.begin_run(ids[0], &ready).await.unwrap();
+        let now = crate::test_support::current();
+        provider.begin_run(ids[0], &ready, now).await.unwrap();
         provider
             .record_result(
                 ids[0],
@@ -952,7 +968,7 @@ mod tests {
             .await
             .unwrap();
         provider.store.load_retained_input(ids[0]).await.unwrap();
-        let facts = provider.job_facts(ids[0]).unwrap();
+        let facts = provider.job_facts(ids[0], now).unwrap();
         provider
             .store
             .load_retained_transcript(ids[0], facts.max_spool_bytes, false)
@@ -962,7 +978,7 @@ mod tests {
             provider.state().job_by_id(ids[1]).unwrap().prepared_input(),
             ephemeral.canonical_bytes().unwrap()
         );
-        provider.begin_run(ids[1], &ready).await.unwrap();
+        provider.begin_run(ids[1], &ready, now).await.unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                 status: 200,
@@ -1013,13 +1029,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = PaidEndpoint::new(
+        let provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -1032,7 +1048,7 @@ mod tests {
         )
         .unwrap();
         let content = fixture::program_content().await;
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         let mut jobs = Vec::new();
         for nonce in 1..=2 {
             let input = fixture::bundle(nonce);
@@ -1054,7 +1070,8 @@ mod tests {
             let response = service.accept(&proposal, None).await;
             let work = client.accepted(&response).await.unwrap();
             let mut provider = service.endpoint().await.unwrap();
-            provider.begin_run(work, &ready).await.unwrap();
+            let now = crate::test_support::current();
+            provider.begin_run(work, &ready, now).await.unwrap();
             let events = fixture::transcript_for(&input.request, &[9, 10]);
             provider.record_result(work, &events).await.unwrap();
             jobs.push(work);
@@ -1107,13 +1124,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = PaidEndpoint::new(
+        let provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -1126,7 +1143,7 @@ mod tests {
         )
         .unwrap();
         let content = fixture::program_content().await;
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         let mut jobs = Vec::new();
         for nonce in 1..=2 {
             let input = fixture::bundle(nonce);
@@ -1149,7 +1166,8 @@ mod tests {
             jobs.push(client.accepted(&response).await.unwrap());
         }
         let mut provider = service.endpoint().await.unwrap();
-        provider.begin_run(jobs[0], &ready).await.unwrap();
+        let now = crate::test_support::current();
+        provider.begin_run(jobs[0], &ready, now).await.unwrap();
         provider.store.load_retained_content(jobs[1]).await.unwrap();
         assert!(
             provider
@@ -1166,7 +1184,7 @@ mod tests {
             .await
             .unwrap();
         reserved.store.load_retained_input(jobs[0]).await.unwrap();
-        assert!(reserved.job_facts(jobs[0]).unwrap().max_spool_bytes > 0);
+        assert!(reserved.job_facts(jobs[0], now).unwrap().max_spool_bytes > 0);
         drop(reserved);
         let endpoint = service.endpoint().await.unwrap();
         assert_eq!(
@@ -1203,7 +1221,7 @@ mod tests {
                 None,
             ))
             .unwrap();
-        let provider = PaidEndpoint::new(
+        let provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
@@ -1215,7 +1233,7 @@ mod tests {
             fixture::provider(),
         )
         .unwrap();
-        let mut client = PaidEndpoint::new(
+        let mut client = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 client_root.path(),
@@ -1236,7 +1254,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         fixture::seed_content(
             &mut service.endpoint().await.unwrap().store,
             WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
@@ -1340,7 +1358,7 @@ mod tests {
         let ready = fixture::ready_of(&descriptor, fixture::CURSOR);
         let mut input = fixture::fetch_bundle(1);
         input.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
-        let provider = PaidEndpoint::new(
+        let provider = fixture::endpoint(
             ready.clone(),
             fixture::store_at(
                 provider_root.path(),
@@ -1353,7 +1371,7 @@ mod tests {
         )
         .unwrap();
         let mut client = fixture::client_service(
-            PaidEndpoint::new(
+            fixture::endpoint(
                 ready.clone(),
                 fixture::store_at(
                     client_root.path(),
@@ -1378,7 +1396,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let service = WorkService::new(provider);
+        let service = WorkService::new(crate::test_support::context(), provider);
         let response = fixture::accept_uploaded_client(&service, &client, &proposal).await;
         let work = client
             .client()
@@ -1388,7 +1406,12 @@ mod tests {
             .await
             .unwrap();
         service.begin_run(work, &ready).await.unwrap();
-        let facts = service.endpoint().await.unwrap().job_facts(work).unwrap();
+        let facts = service
+            .endpoint()
+            .await
+            .unwrap()
+            .job_facts(work, crate::test_support::current())
+            .unwrap();
         service.observe_ready(ready.clone()).await.unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
@@ -1574,7 +1597,8 @@ mod tests {
             .verified(work, &input)
             .await
             .unwrap();
-        let payment = client.client().await.unwrap().pay(work).await.unwrap();
+        let now = crate::test_support::current();
+        let payment = client.client().await.unwrap().pay(work, now).await.unwrap();
         let credited = service.credit(&payment).await;
         assert_eq!(
             client

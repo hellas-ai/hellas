@@ -146,6 +146,7 @@ async fn paid_concurrency(cancel: bool) {
                 expected_price: PRICE,
                 acceptance: Default::default(),
                 timeout: None,
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             descriptor: fixture.descriptor.clone(),
             policy: fixture.policy.clone(),
@@ -503,6 +504,7 @@ pub(crate) async fn cached_paid_backend() -> (
         expected_price: PRICE,
         acceptance: Default::default(),
         timeout: None,
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let owner = Arc::new(
         crate::client_owner::ClientOwner::new(

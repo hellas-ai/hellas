@@ -1,5 +1,6 @@
 //! Reusable paid-work sessions: provider authentication, admission, verified delivery,
 //! journal recovery, payment, and finalized settlement. Journals are client-owned.
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_private::StoreLocation;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -75,6 +76,8 @@ pub struct PaidWorkOptions {
     /// Bounds retries while a provider is not ready; `None` waits until done.
     /// A session's overall lifetime is controlled by its caller.
     pub timeout: Option<Duration>,
+    /// The runtime the session's channel, setup and settlement are timed on.
+    pub context: std::sync::Arc<commonware_runtime::tokio::Context>,
 }
 
 /// Application approval of the actual channel funding. Implementations must
@@ -330,7 +333,11 @@ async fn observe_client(
                     Err(_) => client.observe_unavailable(observed.height).await?,
                 }
             }
-            if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
+            if !health.record(
+                snapshot.block().height,
+                snapshot.certified_at_ms(),
+                client.current(),
+            ) {
                 return Err(hellas_chain::QueryError::StateUnavailable(
                     "the finalized source has not advanced to a recent block".into(),
                 )
@@ -595,7 +602,7 @@ impl PaidWorkSession {
                 // is used only if it can still fund a channel here; one of
                 // a setup that has since ended, or one past its horizon,
                 // gives way to a fresh quote.
-                let tip = crate::client_chain::certified_tip(&remote)
+                let tip = crate::client_chain::certified_tip(&remote, &args.context)
                     .await
                     .ok_or(PaidClientError::MissingState("certified funding height"))?;
                 let fundable = |quote: PaidQuote| {
@@ -729,7 +736,7 @@ impl PaidWorkSession {
         }
 
         let setup_service = SetupService::new(setup);
-        let result = drive_setup(&setup_service, &policy, &chain).await;
+        let result = drive_setup(&setup_service, &policy, &chain, &args.context).await;
         setup_service.close().await;
         let (mounted, descriptor) = result?;
         // A completed setup journal stops at the height that finished the
@@ -756,7 +763,10 @@ impl PaidWorkSession {
         let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
         let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
         let initially_ready = ready.is_some();
-        let client = ClientService::new(PaidEndpoint::recover(mounted, settlement_key)?);
+        let client = ClientService::new(
+            args.context.child("paid_channel"),
+            PaidEndpoint::recover(mounted, settlement_key)?,
+        );
         if snapshot.edge().is_some() {
             client
                 .observer()
@@ -867,7 +877,9 @@ impl PaidWorkSession {
         let read = settlement::channel_read(&chain, &channel).await?;
         let local = {
             let mut endpoint = self.client.client().await?;
-            endpoint.observe(&read.observed_channel()).await?;
+            endpoint
+                .observe(&read.observed_channel(), self.args.context.current())
+                .await?;
             endpoint.agree_close(None).await?
         };
         let request = hellas_rpc::pb::work::AgreeCloseRequest {
@@ -1781,6 +1793,7 @@ async fn drive_setup(
     setup: &SetupService,
     policy: &ProviderChannelPolicy,
     chain: &WorkBlocks<RemoteLightClient>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     hellas_channel::work_store::ChannelStore,
     WorkChannelDescriptor,
@@ -1805,7 +1818,8 @@ async fn drive_setup(
             .ok_or(PaidClientError::MissingState(
                 "setup read answers another query",
             ))?;
-        let SetupAdvance { progress, mounted } = setup.advance_setup(&read, chain).await?;
+        let SetupAdvance { progress, mounted } =
+            setup.advance_setup(&read, chain, context.current()).await?;
         if let Some(store) = mounted {
             let channel = store.state().channel();
             let descriptor = policy.admit(channel.edge(), *channel.payment_terms())?;

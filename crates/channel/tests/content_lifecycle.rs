@@ -201,8 +201,8 @@ async fn pending_upload_fixture() -> (
         fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::PaidEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
@@ -558,8 +558,8 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         (0, 0)
     );
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::PaidEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     use hellas_channel::model::work::PrivateRecord;
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
@@ -642,8 +642,8 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .unwrap();
     assert_eq!(node.ram_pool().held(), authorization.input_content.bytes);
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::PaidEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     use hellas_channel::model::work::PrivateRecord;
     let wire = hellas_rpc::pb::work::AcceptWorkRequest {
@@ -1163,12 +1163,11 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         (after.used, after.outstanding),
         (before.used, before.outstanding)
     );
-    let mut endpoint =
-        hellas_channel::work::PaidEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap();
     for (work, input) in &jobs {
+        let now = hellas_channel::test_support::current();
         assert!(matches!(
-            endpoint.begin_run(*work, &ready).await.unwrap(),
+            endpoint.begin_run(*work, &ready, now).await.unwrap(),
             hellas_channel::work::RunAdmission::Invoke(_)
         ));
         assert_eq!(node.ram_pool().held(), input.len() as u64);

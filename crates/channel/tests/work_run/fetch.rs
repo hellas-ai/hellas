@@ -1,8 +1,9 @@
 use super::*;
 use hellas_channel::model::work::PrivateRecord as _;
 use hellas_channel::test_support::channel::accept_uploaded_client;
+use hellas_channel::test_support::current;
 use hellas_channel::work::{
-    Admitted, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, fetch_result_stream,
+    Admitted, ClientChannel as _, ClientService, JobProposal, fetch_result_stream,
 };
 use hellas_private::StoreLocation;
 use hellas_rpc::fetch::{
@@ -374,14 +375,20 @@ async fn store_for(
 
 async fn service(root: &std::path::Path) -> WorkService {
     WorkService::new(
-        PaidEndpoint::new(fetch_ready(), metadata_store(root).await, provider()).unwrap(),
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(
+            fetch_ready(),
+            metadata_store(root).await,
+            provider(),
+        )
+        .unwrap(),
     )
 }
 
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
     let store = store_for(root, &fetch_ready(), hellas_kernel::Side::A).await;
     hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(fetch_ready(), store, client()).unwrap(),
+        hellas_channel::test_support::channel::endpoint(fetch_ready(), store, client()).unwrap(),
         fetch_ready(),
     )
     .await
@@ -435,7 +442,7 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     let client_dir = temp();
     let provider_dir = temp();
     let mut client = hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(
+        hellas_channel::test_support::channel::endpoint(
             ready.clone(),
             store_for(client_dir.path(), &ready, hellas_kernel::Side::A).await,
             super::client(),
@@ -445,7 +452,8 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     )
     .await;
     let service = WorkService::new(
-        PaidEndpoint::new(
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(
             ready.clone(),
             store_for(provider_dir.path(), &ready, hellas_kernel::Side::B).await,
             provider(),
@@ -650,11 +658,25 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
                 .verified(id, &proposal.prepared_input)
                 .await
                 .unwrap();
-            assert!(client.client().await.unwrap().pay(id).await.is_ok());
+            assert!(
+                client
+                    .client()
+                    .await
+                    .unwrap()
+                    .pay(id, current())
+                    .await
+                    .is_ok()
+            );
         } else {
             assert!(result.is_err(), "{fault}");
             assert!(
-                client.client().await.unwrap().pay(id).await.is_err(),
+                client
+                    .client()
+                    .await
+                    .unwrap()
+                    .pay(id, current())
+                    .await
+                    .is_err(),
                 "{fault} must not create payable evidence"
             );
             assert_eq!(
@@ -770,7 +792,13 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     .await;
     assert_no_bodies(provider_dir.path());
     assert_no_bodies(client_dir.path());
-    let payment = client.client().await.unwrap().pay(id).await.unwrap();
+    let payment = client
+        .client()
+        .await
+        .unwrap()
+        .pay(id, current())
+        .await
+        .unwrap();
     {
         use hellas_channel::work_close::CloseChannel as _;
         client
@@ -787,7 +815,13 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     drop(client);
     let mut client = client_endpoint(client_dir.path()).await;
     assert_eq!(
-        client.client().await.unwrap().pay(id).await.unwrap(),
+        client
+            .client()
+            .await
+            .unwrap()
+            .pay(id, current())
+            .await
+            .unwrap(),
         payment
     );
     assert_no_bodies(client_dir.path());
@@ -805,7 +839,10 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
             .is_empty()
     );
     assert!(store.state().job_by_id(id).unwrap().transcript().is_empty());
-    let recovered = WorkService::new(PaidEndpoint::new(fetch_ready(), store, provider()).unwrap());
+    let recovered = WorkService::new(
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(fetch_ready(), store, provider()).unwrap(),
+    );
     use futures::StreamExt as _;
     use hellas_rpc::services::work::WorkHandler as _;
     let mut frames = recovered
@@ -826,14 +863,14 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     drop(frames);
     close_content(&recovered).await;
     drop(recovered);
-    let mut recovered = PaidEndpoint::new(
+    let mut recovered = hellas_channel::test_support::channel::endpoint(
         fetch_ready(),
         metadata_store(provider_dir.path()).await,
         provider(),
     )
     .unwrap();
-    assert_eq!(recovered.admit(&payment).await.unwrap(), PRICE);
-    assert_eq!(recovered.admit(&payment).await.unwrap(), PRICE);
+    assert_eq!(recovered.admit(&payment, current()).await.unwrap(), PRICE);
+    assert_eq!(recovered.admit(&payment, current()).await.unwrap(), PRICE);
     assert_eq!(backend.0.load(Ordering::SeqCst), 1);
     assert_no_bodies(provider_dir.path());
 }
@@ -1022,7 +1059,15 @@ async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable(
             .await
             .is_err()
     );
-    assert!(client.client().await.unwrap().pay(id).await.is_err());
+    assert!(
+        client
+            .client()
+            .await
+            .unwrap()
+            .pay(id, current())
+            .await
+            .is_err()
+    );
     assert_no_bodies(provider_dir.path());
 }
 
@@ -1063,7 +1108,13 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
         &proposal.prepared_input,
     )
     .await;
-    let payment = client.client().await.unwrap().pay(id).await.unwrap();
+    let payment = client
+        .client()
+        .await
+        .unwrap()
+        .pay(id, current())
+        .await
+        .unwrap();
     use hellas_rpc::services::work::WorkHandler;
     let response: hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AdmitCertificateResponse> =
         service

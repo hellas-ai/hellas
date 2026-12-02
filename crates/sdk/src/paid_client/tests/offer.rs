@@ -211,7 +211,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         });
         let client_store = fixture.store(hellas_channel::work_store::Role::Client).await;
         let content = client_store.content_store();
-        let client = ClientService::new(hellas_channel::work::PaidEndpoint::new(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
+        let client = ClientService::new(hellas_channel::test_support::context(), hellas_channel::test_support::channel::endpoint(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
         client
             .observer()
             .observe_ready(fixture.ready.clone())
@@ -230,6 +230,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 expected_price: crate::test_support::PRICE,
                 acceptance: Default::default(),
                 timeout: Some(Duration::from_secs(5)),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             descriptor: fixture.descriptor.clone(),
             policy: fixture.policy.clone(),
@@ -260,7 +261,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         drop(session);
         let store = fixture.store(Role::Client).await;
         args.content = store.content_store();
-        let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
+        let client = ClientService::new(hellas_channel::test_support::context(), PaidEndpoint::recover(store, signer(1)).unwrap());
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
         let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };

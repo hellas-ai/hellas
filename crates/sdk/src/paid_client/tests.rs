@@ -60,8 +60,11 @@ async fn immediate_filing_offers_retained_proof_and_keeps_it_on_submission_error
         )
         .await
         .unwrap();
-    let client =
-        ClientService::new(PaidEndpoint::new(ready.clone(), store, fixture::client()).unwrap());
+    let client = ClientService::new(
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(ready.clone(), store, fixture::client())
+            .unwrap(),
+    );
 
     #[derive(Default)]
     struct FullMempool(std::sync::Mutex<Option<Tx>>);
@@ -297,6 +300,7 @@ async fn a_quote_above_the_accepted_price_is_refused_before_funding() {
         expected_price: policy.fixed_price,
         acceptance: Default::default(),
         timeout: Some(Duration::from_secs(30)),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let terms = policy.payment_terms(
         fixture.proposal.parties(),
@@ -774,6 +778,7 @@ async fn gateway_keeps_the_quote_used_for_rendering_until_session_open() {
             ..Default::default()
         },
         timeout: None,
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let settlement = crate::test_support::signer(1);
     let owner = Arc::new(

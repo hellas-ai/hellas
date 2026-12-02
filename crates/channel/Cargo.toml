@@ -9,7 +9,6 @@ documentation.workspace = true
 
 [features]
 test-support = [
-    "dep:commonware-runtime",
     "hellas-auth/test-support",
     "hellas-private/test-support",
     "hellas-store/test-support",
@@ -21,7 +20,7 @@ async-stream.workspace = true
 async-trait = "0.1"
 base64.workspace = true
 bytes.workspace = true
-commonware-runtime = { workspace = true, optional = true }
+commonware-runtime.workspace = true
 futures.workspace = true
 getrandom = "0.4"
 hellas-auth.workspace = true

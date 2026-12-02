@@ -1,4 +1,5 @@
 //! Shared provider routing and certified-read clock for paid work.
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::Refusable;
 
@@ -88,6 +89,8 @@ pub struct WorkRunnerConfig {
     pub chain: hellas_chain::chain_dir::ChainDir,
     /// The key every settlement this node signs is signed with.
     pub settlement_key: Secp256k1Signer,
+    /// The runtime the journals' channels, setups and offers are timed on.
+    pub context: Arc<commonware_runtime::tokio::Context>,
 }
 
 impl WorkRunnerConfig {
@@ -1030,7 +1033,7 @@ impl SetupClock {
         asked: &Asked,
         snapshot: &WorkChannelSnapshot,
         sink: &T,
-        signer: &Secp256k1Signer,
+        config: &WorkRunnerConfig,
         work_mount: &MountedWork,
         setup_mount: &MountedSetup,
     ) -> bool
@@ -1044,7 +1047,10 @@ impl SetupClock {
                     return false;
                 };
                 let policy = policy.clone();
-                match service.advance_setup(&read, sink).await {
+                match service
+                    .advance_setup(&read, sink, config.context.current())
+                    .await
+                {
                     Ok(SetupAdvance {
                         progress,
                         mounted: Some(store),
@@ -1057,7 +1063,7 @@ impl SetupClock {
                             }
                         };
                         if let Err(error) = self
-                            .take_mount(store, signer, &policy, work_mount, origin)
+                            .take_mount(store, config, &policy, work_mount, origin)
                             .await
                         {
                             warn!(setup, %error, "the mounted channel could not be bound");
@@ -1121,7 +1127,7 @@ impl SetupClock {
     async fn take_mount(
         &mut self,
         store: ChannelStore,
-        signer: &Secp256k1Signer,
+        config: &WorkRunnerConfig,
         policy: &ProviderChannelPolicy,
         mount: &MountedWork,
         origin: hellas_channel::work_store::SetupOrigin,
@@ -1143,7 +1149,10 @@ impl SetupClock {
             height = origin.height,
             "the channel journal starts at its first sighting"
         );
-        let service = WorkService::close_only(CloseEndpoint::new(store, signer.clone())?);
+        let service = WorkService::close_only(
+            config.context.child("paid_channel"),
+            CloseEndpoint::new(store, config.settlement_key.clone())?,
+        );
         service.require_observer().await?;
         self.driven = Driven::Channel(Box::new(DrivenChannel {
             service: service.clone(),
@@ -1173,7 +1182,6 @@ pub struct WorkRunner {
     sender: tokio::sync::mpsc::Sender<SetupClock>,
     registry: BTreeMap<SetupId, SetupService>,
     clocks: Vec<SetupClock>,
-    signer: Secp256k1Signer,
     work_mount: MountedWork,
     setup_mount: MountedSetup,
 }
@@ -1272,7 +1280,7 @@ impl WorkRunner {
             if let Some((store, origin)) = recovered {
                 unmatched.remove(&ChannelStore::journal_key(store.state().channel()));
                 clock
-                    .take_mount(store, &config.settlement_key, &policy, &work_mount, origin)
+                    .take_mount(store, &config, &policy, &work_mount, origin)
                     .await?;
                 if let Some(peer) = clock.route_peer {
                     setup_mount.clear(peer, clock.setup_id).await?;
@@ -1293,7 +1301,6 @@ impl WorkRunner {
             validators: None,
             authority: None,
             close_requests: work_mount.close.attach(),
-            signer: config.settlement_key.clone(),
             clocks,
             work_mount,
             setup_mount,
@@ -1406,7 +1413,7 @@ impl WorkRunner {
                 continue;
             };
             let sink = BoundedSink(source, OBSERVATION_MAX_AGE);
-            let signer = &self.signer;
+            let config = &self.config;
             let work_mount = &self.work_mount;
             let setup_mount = &self.setup_mount;
             let validators = self.validators.as_ref();
@@ -1457,7 +1464,7 @@ impl WorkRunner {
                     }
                 }
                 let answered = clock
-                    .tick(&question, &snapshot, &sink, signer, work_mount, setup_mount)
+                    .tick(&question, &snapshot, &sink, config, work_mount, setup_mount)
                     .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
                     .await;
                 work_mount.mounted_changed.send_modify(|_| {});
@@ -1468,7 +1475,8 @@ impl WorkRunner {
             .await
             .into_iter()
             .all(|ok| ok);
-        let advancing = tip.is_some_and(|(height, stamp)| self.health.record(height, stamp));
+        let now = self.config.context.current();
+        let advancing = tip.is_some_and(|(height, stamp)| self.health.record(height, stamp, now));
         complete && answered && advancing
     }
 

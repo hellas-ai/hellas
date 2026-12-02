@@ -320,6 +320,7 @@ impl Runtime {
                     expected_price: *max_price,
                     acceptance: (**acceptance).into(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
+                    context: std::sync::Arc::new(self.options.context.child("paid_work")),
                 };
                 return Ok(PreparedBackend::Paid {
                     options: Box::new(options),

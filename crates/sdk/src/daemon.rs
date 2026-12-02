@@ -180,6 +180,7 @@ impl Core {
             after_commit: Mutex::new(None),
         });
         crate::chain_home::recover_provider_chains(
+            &core.runtime.options.context,
             &core.runtime.options.home,
             &core.runtime.options.settlement,
             &core.runtime.options.content,

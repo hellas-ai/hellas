@@ -6,9 +6,9 @@ use hellas_channel::{
         setup::ReadyChannel,
         work::{PrivateRecord as _, WorkAuthorization, signing_hash, work_id},
     },
-    test_support::{channel::*, drive_upload, upload_frames},
+    test_support::{channel::*, context, drive_upload, upload_frames},
     work::{
-        ClientChannel as _, ClientService, JobProposal, PaidEndpoint, RunAdmission, WorkService,
+        ClientChannel as _, ClientService, JobProposal, RunAdmission, WorkService,
         admission::Cancellation,
     },
     work_store::{ChannelRecord, ChannelStore},
@@ -29,7 +29,10 @@ async fn service(root: &std::path::Path, ready: &ReadyChannel) -> (WorkService, 
     let journal = store_at(root, ready, hellas_kernel::Side::B, CURSOR).await;
     let node = journal.content_store();
     (
-        WorkService::new(PaidEndpoint::new(ready.clone(), journal, provider()).unwrap()),
+        WorkService::new(
+            context(),
+            endpoint(ready.clone(), journal, provider()).unwrap(),
+        ),
         node,
     )
 }
@@ -39,7 +42,7 @@ async fn proposal(
     mut input: PreparedInvocation,
     source: &(LocalStore, Scope),
 ) -> (ClientService, AcceptWorkRequest, Vec<u8>) {
-    let endpoint = PaidEndpoint::new(
+    let endpoint = hellas_channel::test_support::channel::endpoint(
         ready.clone(),
         store_at(root, ready, hellas_kernel::Side::A, CURSOR).await,
         client(),

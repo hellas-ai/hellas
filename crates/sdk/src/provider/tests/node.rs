@@ -472,6 +472,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             chain: crate::test_support::chain_dir(dir.path(), network()),
 
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         setup_mount.clone(),
@@ -600,6 +601,7 @@ async fn discover_two_route_runner(
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root, network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         work_mount.clone(),
         setup_mount.clone(),
@@ -1933,6 +1935,7 @@ async fn runner(root: &Path, _policy: ProviderChannelPolicy, mount: &MountedWork
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root, network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         mount.clone(),
         MountedSetup::with_content_store(content.clone()),
@@ -2356,6 +2359,7 @@ impl RunningPaidNode {
                 chain: crate::test_support::chain_dir(root, network()),
 
                 settlement_key: provider(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             work_mount.clone(),
             setup_mount.clone(),
@@ -3629,7 +3633,7 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
 /// next height qualifies for reconnect, including while admission is closed.
 #[tokio::test]
 async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
-    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE, PaidEndpoint};
+    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE};
 
     let root = temp();
     write_setup_journal(root.path()).await;
@@ -3687,7 +3691,13 @@ async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
     let first = ready_channel_snapshot(ORIGIN, None);
     let ready = desc.check_ready(&first.observed_channel()).unwrap();
     let service = ClientService::new(
-        PaidEndpoint::new(ready, store, OfferFixture::first().client()).unwrap(),
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(
+            ready,
+            store,
+            OfferFixture::first().client(),
+        )
+        .unwrap(),
     );
     let stuck = Chain::single();
     let payer = tokio::spawn(crate::paid_client::run_observer(
@@ -4387,6 +4397,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         mounted.clone(),
         setups,
@@ -4453,6 +4464,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         MountedSetup::with_content_store(node.clone()),
@@ -4479,6 +4491,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         MountedSetup::with_content_store(node.clone()),

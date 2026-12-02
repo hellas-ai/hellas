@@ -456,7 +456,7 @@ async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotat
 
 #[tokio::test]
 async fn a_settled_short_acknowledgement_accounts_for_one_receipt() {
-    use hellas_channel::work::{PaidEndpoint, PaymentError};
+    use hellas_channel::work::PaymentError;
     use hellas_rpc::pb::work::{
         AdmitCertificateResponse, WorkSettledShort, admit_certificate_response::Outcome,
     };
@@ -470,7 +470,7 @@ async fn a_settled_short_acknowledgement_accounts_for_one_receipt() {
     for job in [&first, &second] {
         commit_all(&mut store, &client_sequence(channel, job).await).await;
     }
-    let endpoint = PaidEndpoint::new(ready, store, client()).unwrap();
+    let endpoint = fixture::endpoint(ready, store, client()).unwrap();
     let acknowledge = |paid| {
         endpoint.acknowledged(
             second.work_id,
@@ -1688,7 +1688,8 @@ async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
         payment: Some(&payment),
         record: None,
     };
-    hellas_channel::work_close::observe(&mut store, &observed, &verifier)
+    let now = hellas_channel::test_support::current();
+    hellas_channel::work_close::observe(&mut store, &observed, &verifier, now)
         .await
         .unwrap();
     assert_eq!(store.state().jobs().len(), 0);
@@ -2753,6 +2754,7 @@ async fn inputs_swapped_on_the_disk_are_not_a_job_to_execute() {
             assert_eq!(content.stats().unwrap().outstanding, 0);
         }
         let service = hellas_channel::work::WorkService::close_only(
+            hellas_channel::test_support::context(),
             hellas_channel::work::CloseEndpoint::new(opened, provider()).unwrap(),
         );
         assert_eq!(

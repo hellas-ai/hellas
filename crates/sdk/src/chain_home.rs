@@ -1,5 +1,6 @@
 //! Chain-owned content recovery shared by native hosts and the CLI.
 use crate::paid_provider::{MountedSetup, MountedWork, WorkRunner, WorkRunnerConfig};
+use commonware_runtime::Supervisor as _;
 use hellas_chain::chain_dir::ChainDir;
 use hellas_private::StoreLocation;
 use hellas_store::content::{DiskStore, IndexMode, Reservations};
@@ -19,6 +20,7 @@ pub enum ChainHomeError {
 /// Restore the provider chains bound to this store, including unconfigured chains,
 /// then finish recovery. This does not drive or close their channels.
 pub async fn recover_provider_chains(
+    context: &commonware_runtime::tokio::Context,
     home: &StoreLocation,
     settlement_key: &hellas_kernel::Secp256k1Signer,
     content: &DiskStore,
@@ -32,6 +34,7 @@ pub async fn recover_provider_chains(
             WorkRunnerConfig {
                 chain,
                 settlement_key: settlement_key.clone(),
+                context: std::sync::Arc::new(context.child("provider_recovery")),
             },
             MountedWork::default(),
             MountedSetup::with_content_store(content.clone()),
@@ -132,6 +135,7 @@ mod tests {
         write_accepted_channel(directory.path()).await;
         let content = content_store(directory.path()).await;
         let home = StoreLocation::for_test(directory.path());
+        let context = hellas_channel::test_support::context();
         let chain = ChainDir::discover(&home).unwrap().pop().unwrap();
         bind_provider_content(&chain, &content).unwrap();
         let identity = content.identity();
@@ -154,19 +158,21 @@ mod tests {
             WorkRunnerConfig {
                 chain: other_chain,
                 settlement_key: provider(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             MountedWork::default(),
             MountedSetup::with_content_store(other.clone()),
         )
         .await
         .unwrap();
-        recover_provider_chains(&home, &provider(), &other)
+        recover_provider_chains(&context, &home, &provider(), &other)
             .await
             .unwrap();
         let error = WorkRunner::discover(
             WorkRunnerConfig {
                 chain,
                 settlement_key: provider(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             MountedWork::default(),
             MountedSetup::with_content_store(other.clone()),
@@ -181,6 +187,7 @@ mod tests {
         let content = content_store(directory.path()).await;
         assert_eq!(identity, content.identity());
         recover_provider_chains(
+            &context,
             &StoreLocation::for_test(directory.path()),
             &provider(),
             &content,

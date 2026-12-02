@@ -1,6 +1,7 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
+use commonware_runtime::Supervisor as _;
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
@@ -322,6 +323,7 @@ impl ClientArgs {
         assurance: Assurance,
         config: hellas_sdk::work_config::WorkConfig,
         content: hellas_store::content::DiskStore,
+        runtime: &commonware_runtime::tokio::Context,
     ) -> super::CliResult<PaidWorkOptions> {
         let provider = self.paid_provider()?;
         Ok(PaidWorkOptions {
@@ -353,6 +355,7 @@ impl ClientArgs {
             }
             .into(),
             timeout: self.timeout,
+            context: std::sync::Arc::new(runtime.child("paid_work")),
         })
     }
 
@@ -631,6 +634,7 @@ impl TargetArgs {
                 assurance,
                 client::config(client, context).await?,
                 hellas_sdk::chain_home::open_client_content(&context.chain).await?,
+                &context.context,
             )?)),
         };
         Ok(ResolvedBackend {

@@ -113,6 +113,7 @@ pub(crate) async fn recover_close(
 pub(super) async fn settle_close<C>(
     client: &mut C,
     config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
     timeout: std::time::Duration,
 ) -> Result<()>
 where
@@ -150,6 +151,7 @@ where
             &mut health,
             (&mut history, &mut history_source),
             config,
+            context,
         )
         .await
         {
@@ -187,6 +189,7 @@ async fn close_step<C>(
         &mut Option<RemoteLightClient>,
     ),
     config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<bool>
 where
     C: ClientChannel + Send,
@@ -215,7 +218,7 @@ where
     if complete {
         let mut endpoint = client.client().await?;
         endpoint
-            .advance_close(&snapshot.observed_channel(), chain)
+            .advance_close(&snapshot.observed_channel(), chain, context.current())
             .await?;
         if endpoint.state().is_settled() {
             return Ok(true);
@@ -237,7 +240,11 @@ where
             }
         }
     }
-    if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
+    if !health.record(
+        snapshot.block().height,
+        snapshot.certified_at_ms(),
+        context.current(),
+    ) {
         return Err(hellas_chain::QueryError::StateUnavailable(
             "the finalized source has not advanced to a recent block".into(),
         )
@@ -411,7 +418,7 @@ async fn settle_channel_inner(
     let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
         let timeout = super::read_timeout(args.timeout);
-        settle_close(&mut endpoint, &args.config, timeout).await?;
+        settle_close(&mut endpoint, &args.config, &args.context, timeout).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let state = endpoint.state();
@@ -452,7 +459,7 @@ pub(crate) async fn settle_attempt(
         purchase.reconcile(endpoint.state())?;
         if purchase.outcome().is_none() {
             let timeout = super::read_timeout(args.timeout);
-            settle_close(&mut endpoint, &args.config, timeout).await?;
+            settle_close(&mut endpoint, &args.config, &args.context, timeout).await?;
             purchase.reconcile(endpoint.state())?;
         }
         Ok(())
@@ -627,6 +634,7 @@ async fn observe_settlement(
                     &mut recovery.journal,
                     &snapshot.observed_channel(),
                     &verifier,
+                    args.context.current(),
                 )
                 .await?;
                 Ok::<_, PaidClientError>(true)

@@ -534,7 +534,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     use hellas_channel::{
         model::work::{PrivateRecord as _, work_id},
         test_support::channel as paid,
-        work::{PaidEndpoint, WorkService},
+        work::WorkService,
         work_store::ChannelStore,
     };
     let descriptor = paid::descriptor_with(paid::fetch_policy());
@@ -584,7 +584,10 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     .await
     .unwrap();
     paid::advance(&mut store, paid::CURSOR).await;
-    let paid = WorkService::new(PaidEndpoint::new(ready, store, paid::provider()).unwrap());
+    let paid = WorkService::new(
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(ready, store, paid::provider()).unwrap(),
+    );
     let (send, receive) = futures::channel::mpsc::unbounded();
     send.unbounded_send(Ok(frames[0].clone())).unwrap();
     let mut pending = paid

@@ -7,8 +7,8 @@ use hellas_channel::{
         channel as fixture, principal,
     },
     work::{
-        Admitted, BackendFault, ClientChannel as _, JobProposal, PaidEndpoint, RunOutcome,
-        WorkBackend, WorkService, fetch_result_stream, propose_work,
+        Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
+        WorkService, fetch_result_stream, propose_work,
     },
     work_close::CloseChannel as _,
     work_store::ChannelStore,
@@ -397,7 +397,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
             fixture::provider_producer().public_key(),
         );
-        let provider = PaidEndpoint::new(
+        let provider = hellas_channel::test_support::channel::endpoint(
             channel.clone(),
             fixture::store_at(
                 &root.join("provider"),
@@ -409,7 +409,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             fixture::provider(),
         )
         .unwrap();
-        let service = WorkService::new(provider);
+        let service = WorkService::new(hellas_channel::test_support::context(), provider);
         let client_store = fixture::store_at(
             &root.join("client"),
             &channel,
@@ -418,7 +418,12 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         )
         .await;
         let mut client = fixture::client_service(
-            PaidEndpoint::new(channel.clone(), client_store, fixture::client()).unwrap(),
+            hellas_channel::test_support::channel::endpoint(
+                channel.clone(),
+                client_store,
+                fixture::client(),
+            )
+            .unwrap(),
             channel.clone(),
         )
         .await;
@@ -470,7 +475,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             fixture::CURSOR + 1,
         );
         fixture::refresh(&client, &service, &fresh, fixture::CURSOR + 1).await;
-        let payment = client.client().await.unwrap().pay(work).await.unwrap();
+        let payment = client.payment(work).await.unwrap();
         use hellas_rpc::services::work::WorkHandler as _;
         service
             .admit_certificate(payment, Default::default())

@@ -2,7 +2,7 @@
 use hellas_channel::{
     model::work::{PrivateRecord as _, work_id},
     test_support::channel as fixture,
-    work::{CloseEndpoint, PaidEndpoint, WorkService, fetch_result_stream},
+    work::{CloseEndpoint, WorkService, fetch_result_stream},
     work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::Secp256k1Verifier;
@@ -82,7 +82,8 @@ async fn child(root: &Path, phase: &str) -> ! {
     let roots = |store: &ChannelStore| store.state().retained_roots().values().copied().collect();
     let provider_roots = if phase == "result" {
         let service = WorkService::new(
-            PaidEndpoint::new(ready.clone(), provider, fixture::provider()).unwrap(),
+            hellas_channel::test_support::context(),
+            fixture::endpoint(ready.clone(), provider, fixture::provider()).unwrap(),
         );
         fixture::run_to_result(&service, &ready, work).await;
         let roots = service
@@ -229,7 +230,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 if phase == "proposal" { 0 } else { expected.provider_allowance });
             let ready = fixture::ready();
             let work = work_id(ready.channel(), &fixture::authorization());
-            let mut client = PaidEndpoint::new(ready.clone(), client, fixture::client()).unwrap();
+            let mut client = fixture::endpoint(ready.clone(), client, fixture::client()).unwrap();
             if phase == "proposal" {
                 assert_eq!(node.stats().unwrap().used, 0);
                 let resumed = client.resume_proposal(work).await.unwrap();
@@ -243,7 +244,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 assert!(!provider.state().retained_roots().is_empty());
                 return;
             }
-            let service = WorkService::close_only(CloseEndpoint::new(provider, fixture::provider()).unwrap());
+            let service = WorkService::close_only(hellas_channel::test_support::context(), CloseEndpoint::new(provider, fixture::provider()).unwrap());
             let mounts = MountedWork::default();
             let peer = PeerId::from_bytes([1; 32]);
             mounts.mount(peer, &service).await.unwrap();
@@ -280,7 +281,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             let delivery = fetch_result_stream(transport, &mut client, &ready, work, |_| Ok(())).await.unwrap();
             assert_eq!(ContentRef::for_bytes(&delivery.transcript), hellas_channel::model::work::rpc_content(delivery.result.transcript_content));
             client.verified(work, &fixture::bundle(fixture::NONCE)).await.unwrap();
-            let paid = client.pay(work).await.unwrap();
+            let paid = client.pay(work, hellas_channel::test_support::current()).await.unwrap();
             let credited: hellas_rpc::call::WithTrailer<_> = handler.admit_certificate(paid.clone(), TransportContext::default()).await.unwrap().into();
             assert_eq!(client.acknowledged(work, &credited.response).unwrap(), fixture::PRICE);
             serving.abort();

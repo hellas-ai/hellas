@@ -330,7 +330,7 @@ impl OfferAllocator {
             return Err(unavailable("offer lifetime exceeds chain maximum"));
         }
         let chain = self.chain.client().await.map_err(unavailable)?;
-        let tip = crate::client_chain::certified_tip(&chain)
+        let tip = crate::client_chain::certified_tip(&chain, &self.config.context)
             .await
             .ok_or_else(|| unavailable("no finalized state"))?;
         let mut held = Vec::with_capacity(registry.len());

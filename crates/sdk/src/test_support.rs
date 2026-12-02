@@ -60,7 +60,7 @@ use hellas_channel::model::setup::{
     ObservedChannel, ReadyChannel, WorkChannelDescriptor, payment_terms_hash,
 };
 use hellas_channel::model::work::{PaidChannelPolicy, private_policy_commitment};
-use hellas_channel::work::{ClientService, JobProposal, PaidEndpoint, WorkService};
+use hellas_channel::work::{ClientService, JobProposal, WorkService};
 use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
 use hellas_kernel::{
     BlockHeight, Decode as _, Edge, Key, List, NetworkId, Parties, PartyKeys, Secp256k1Signer,
@@ -244,7 +244,7 @@ impl PaidFixture {
 
     pub async fn client(&self) -> ClientService {
         hellas_channel::test_support::channel::client_service(
-            PaidEndpoint::new(
+            hellas_channel::test_support::channel::endpoint(
                 self.ready.clone(),
                 self.store(Role::Client).await,
                 signer(1),
@@ -257,7 +257,8 @@ impl PaidFixture {
 
     pub async fn provider(&self) -> WorkService {
         WorkService::new(
-            PaidEndpoint::new(
+            hellas_channel::test_support::context(),
+            hellas_channel::test_support::channel::endpoint(
                 self.ready.clone(),
                 self.store(Role::Provider).await,
                 signer(2),

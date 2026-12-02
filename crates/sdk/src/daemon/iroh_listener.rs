@@ -7,6 +7,7 @@ use crate::{
     },
     work_router::WorkRouter,
 };
+use commonware_runtime::Supervisor as _;
 use hellas_authority::grant_service::{GrantService, WorkAdministration};
 use hellas_wire::peers::{PeerDirectory, PeerId};
 use std::sync::{Arc, Mutex};
@@ -157,6 +158,9 @@ impl Bound {
                 WorkRunnerConfig {
                     chain: self.chain.chain.clone(),
                     settlement_key: core.runtime.options.settlement.clone(),
+                    context: std::sync::Arc::new(
+                        core.runtime.options.context.child("paid_provider"),
+                    ),
                 },
                 self.paid.work.clone(),
                 self.paid.setup.clone(),

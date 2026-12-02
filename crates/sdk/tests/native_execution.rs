@@ -1296,6 +1296,7 @@ async fn paid_fixture_for(
             ..Default::default()
         },
         timeout: Some(Duration::from_secs(120)),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let approvals = Arc::new(Approvals::default());
     let owner = Arc::new(

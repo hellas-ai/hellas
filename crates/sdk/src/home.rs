@@ -33,9 +33,8 @@ pub struct Home {
     grant_endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
     #[cfg(feature = "compute")]
     pub local_content: tokio::sync::OnceCell<hellas_store::content::DiskStore>,
-    /// The parent of a local target's executor.
-    #[cfg(feature = "compute")]
-    context: commonware_runtime::tokio::Context,
+    /// The command's runtime; paid work takes children of it.
+    pub context: commonware_runtime::tokio::Context,
 }
 
 impl Home {
@@ -46,8 +45,6 @@ impl Home {
         chain: &hellas_chain::genesis::ChainProfile,
         context: commonware_runtime::tokio::Context,
     ) -> anyhow::Result<Self> {
-        #[cfg(not(feature = "compute"))]
-        let _ = context;
         Ok(Self {
             transport: identity.transport_key.clone(),
             settlement: crate::identity::settlement_signer(identity)?,
@@ -61,7 +58,6 @@ impl Home {
             grant_endpoint: tokio::sync::OnceCell::new(),
             #[cfg(feature = "compute")]
             local_content: tokio::sync::OnceCell::new(),
-            #[cfg(feature = "compute")]
             context,
         })
     }

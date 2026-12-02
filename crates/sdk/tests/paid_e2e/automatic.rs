@@ -454,6 +454,7 @@ impl Provider {
             WorkRunnerConfig {
                 chain: config.chain.clone(),
                 settlement_key: provider_settlement(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             work.clone(),
             setup.clone(),
@@ -2268,6 +2269,7 @@ async fn finish(case: Box<Case>) {
             ..Default::default()
         },
         timeout: Some(Duration::from_secs(120)),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     compute_and_settle(
         &mut devnet,

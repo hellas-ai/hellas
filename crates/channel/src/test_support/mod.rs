@@ -34,10 +34,16 @@ pub fn context() -> commonware_runtime::tokio::Context {
     .child("test")
 }
 
+/// The current time of [`context`]'s clock, for fixtures whose certified
+/// reads are stamped with the real clock.
+pub fn current() -> std::time::SystemTime {
+    use commonware_runtime::Clock as _;
+    context().current()
+}
+
 /// Wall time from [`context`], for fixtures that meet a real-clock check.
 pub fn now() -> hellas_auth::authority::UnixMillis {
-    use commonware_runtime::Clock as _;
-    hellas_auth::authority::UnixMillis::from(context().current())
+    hellas_auth::authority::UnixMillis::from(current())
 }
 
 pub fn network() -> NetworkId {

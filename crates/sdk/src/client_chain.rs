@@ -192,9 +192,13 @@ pub(crate) struct CertifiedTip {
     pub(crate) rate: Option<BlockRate>,
 }
 
-pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(chain: &C) -> Option<CertifiedTip> {
+pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
+    chain: &C,
+    context: &commonware_runtime::tokio::Context,
+) -> Option<CertifiedTip> {
+    use commonware_runtime::Clock as _;
     let (height, stamp) = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
-    let rate = if hellas_channel::work::certified_recent(stamp) {
+    let rate = if hellas_channel::work::certified_recent(stamp, context.current()) {
         rate_below(chain, height, stamp).await
     } else {
         None

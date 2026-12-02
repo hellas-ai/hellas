@@ -323,9 +323,13 @@ where
 }
 
 impl PaidEndpoint {
-    fn check_content_authority(&self, authorization: &WorkAuthorization) -> Result<(), Error> {
+    fn check_content_authority(
+        &self,
+        authorization: &WorkAuthorization,
+        now: SystemTime,
+    ) -> Result<(), Error> {
         self.check_upload_authority(authorization)?;
-        self.observation.check().map_err(|_| Error::Denied)
+        self.observation.check(now).map_err(|_| Error::Denied)
     }
 
     // Staging signed input grants no execution or result access. Its only wire
@@ -340,7 +344,7 @@ impl PaidEndpoint {
         if self.state().terminal_by_id(work).is_some() || self.state().edge_consumed().is_some() {
             return Err(Error::Denied);
         }
-        if matches!(self.observation.check(), Err(EndpointError::NotAdmitting)) {
+        if self.observation.unavailable() {
             return Err(Error::Denied);
         }
         if let Some(job) = self
@@ -421,9 +425,11 @@ impl WorkService {
         };
         let endpoint = self.endpoint.clone();
         let service = self.clone();
+        let check_context = self.context.clone();
         let check_connection = connection.clone();
         scope.bind(move || {
             let endpoint = endpoint.clone();
+            let context = check_context.clone();
             let connection = check_connection.clone();
             async move {
                 let held = endpoint.lock_owned().await.map_err(|_| Error::Denied)?;
@@ -433,7 +439,7 @@ impl WorkService {
                     if connection.is_some() {
                         held.check_upload_authority(&authorization)
                     } else {
-                        held.check_content_authority(&authorization)
+                        held.check_content_authority(&authorization, context.current())
                     }
                 })
             }
@@ -447,17 +453,17 @@ impl WorkService {
                 let changed = service.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let remaining = {
+                let expires = {
                     let Ok(endpoint) = service.endpoint().await else { return; };
                     let work = work_id(endpoint.state().channel(), &authorization);
                     if !endpoint.store.has_content_scope(work, reservation) || endpoint.check_upload_authority(&authorization).is_err() { return; }
                     if connection.is_some() { None } else {
-                        if endpoint.check_content_authority(&authorization).is_err() { return; }
-                        Some(endpoint.observation.remaining())
+                        let now = service.context.current();
+                        if endpoint.check_content_authority(&authorization, now).is_err() { return; }
+                        Some(now + endpoint.observation.remaining(now))
                     }
                 };
-                #[expect(clippy::disallowed_methods, reason = "inventory class C: observation expiry")]
-                let expiry = async { match remaining { Some(remaining) => tokio::time::sleep(remaining).await, None => std::future::pending().await } };
+                let expiry = async { match expires { Some(deadline) => service.context.sleep_until(deadline).await, None => std::future::pending().await } };
                 tokio::select! { biased; _ = &mut cancelled => return, _ = changed => {}, _ = expiry => {} }
             }
             }
@@ -727,13 +733,13 @@ mod carrier_tests {
     async fn a_successful_carrier_write_leaves_no_dormant_authority_waiter() {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let endpoint = PaidEndpoint::new(
+        let endpoint = fixture::endpoint(
             ready.clone(),
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let service = WorkService::new(endpoint);
+        let service = WorkService::new(crate::test_support::context(), endpoint);
         let authorization = fixture::authorization();
         let work = work_id(ready.channel(), &authorization);
         let scope = service

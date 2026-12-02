@@ -38,6 +38,7 @@ pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()
             args.assurance.unwrap_or_default().max(channel.assurance),
             config.clone(),
             content.clone(),
+            &context.context,
         )?;
         if channel_is_settled(
             &options,

@@ -1,4 +1,5 @@
 //! The payer's drain survives journal rotation, including jobs retired without payment.
+use hellas_channel::test_support::current;
 use hellas_channel::{
     test_support::channel as fixture,
     work_close::{CloseError, agreed_close, prepare_agreed, prepare_start},
@@ -75,8 +76,8 @@ async fn both_sides_sign_the_same_body_after_the_payers_last_deadline() {
 
 #[tokio::test]
 async fn an_incoming_payment_after_signature_leaves_the_retained_start_unchanged() {
+    use hellas_channel::test_support::channel::admit_payment;
     use hellas_channel::test_support::transport::transport_pair;
-    use hellas_channel::work::admit_payment;
     use hellas_rpc::services::work::WorkClientImpl;
     let mut paid = fixture::checked_job().await;
     let held = paid.service.prepare_close().await.unwrap();
@@ -127,7 +128,7 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
             .sign(signing_hash(result_digest(held.ready.channel(), &result))),
     };
     let mut store = held.client.store().await.unwrap();
-    observe(&mut store, &read, &Secp256k1Verifier::new())
+    observe(&mut store, &read, &Secp256k1Verifier::new(), current())
         .await
         .unwrap();
     store.rotate().await.unwrap();
@@ -143,8 +144,8 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
 #[tokio::test]
 async fn an_old_agreement_prevents_a_new_receipt_being_acknowledged_as_banked() {
     use hellas_channel::test_support::transport::transport_pair;
-    use hellas_channel::work::{PaymentError, admit_payment};
     use hellas_channel::work_close::CloseChannel as _;
+    use hellas_channel::{test_support::channel::admit_payment, work::PaymentError};
     use hellas_rpc::services::work::WorkClientImpl;
     let mut job = fixture::checked_job().await;
     let old = {
@@ -183,11 +184,11 @@ async fn an_old_agreement_prevents_a_new_receipt_being_acknowledged_as_banked() 
 #[tokio::test]
 async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_by_agreement() {
     use hellas_channel::test_support::transport::transport_pair;
-    use hellas_channel::work::{PaymentError, admit_payment};
     use hellas_channel::work_close::CloseChannel as _;
+    use hellas_channel::{test_support::channel::admit_payment, work::PaymentError};
     use hellas_rpc::services::work::WorkClientImpl;
     let mut job = fixture::checked_job().await;
-    job.client.pay(job.id).await.unwrap();
+    job.client.pay(job.id, current()).await.unwrap();
     let start = fixture::CURSOR + 1;
     let record = fixture::contest_at(fixture::edge(), start);
     let edge = fixture::payment_object();
@@ -218,7 +219,7 @@ async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_
         .unwrap();
     assert_eq!(offer.lanes, [fixture::PRICE, 0]);
     let read = fixture::observed_at(height, &edge, Some(&record));
-    job.client.observe(&read).await.unwrap();
+    job.client.observe(&read, current()).await.unwrap();
     let assent = job.client.agree_close(Some(&offer)).await.unwrap();
     let Tx::Close { outputs, .. } =
         agreed_close(job.ready.channel(), &read, [assent, offer]).unwrap()

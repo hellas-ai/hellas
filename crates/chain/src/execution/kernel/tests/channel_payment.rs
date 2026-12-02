@@ -2,8 +2,8 @@
 use crate::execution::working_set::BlockWorkingSet;
 use hellas_channel::{
     model::setup::{ObservedChannel, SettlementEvidence},
-    test_support::{channel as f, transport::transport_pair},
-    work::{PaymentError, admit_payment},
+    test_support::{channel as f, current, transport::transport_pair},
+    work::PaymentError,
     work_close::{
         BlockSourceError, CloseChannel as _, TxSink, agreed_close, contested_close, prepare_agreed,
     },
@@ -58,7 +58,7 @@ fn record(store: &BlockWorkingSet) -> ChannelRecord {
 async fn pay(job: &mut f::Checked) -> Result<u64, PaymentError> {
     let (transport, server) = transport_pair();
     let serving = f::serve_work(server, job.service.clone());
-    let result = admit_payment(&WorkClientImpl::new(transport), &mut job.client, job.id).await;
+    let result = f::admit_payment(&WorkClientImpl::new(transport), &mut job.client, job.id).await;
     f::stop(serving).await;
     result
 }
@@ -87,7 +87,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             f::delivered_job().await
         } else {
             let mut job = f::checked_job().await;
-            job.client.pay(job.id).await.unwrap();
+            job.client.pay(job.id, current()).await.unwrap();
             job
         };
         let held = if opener == Side::B {
@@ -163,10 +163,10 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
                     .verified(job.id, &f::bundle(f::NONCE))
                     .await
                     .unwrap();
-                job.client.pay(job.id).await.unwrap();
+                job.client.pay(job.id, current()).await.unwrap();
             }
             let read = f::observed_at(height, &edge, Some(&contest));
-            let concession = job.client.respond_to_close(&read).await.unwrap();
+            let concession = job.client.respond_to_close(&read, current()).await.unwrap();
             height += 1;
             store = apply(store, height, &concession);
             contest = record(&store);
@@ -244,7 +244,7 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         let (close_height, close) = match path {
             Agreed => {
                 let read = f::observed_at(height, &edge, Some(&contest));
-                job.client.observe(&read).await.unwrap();
+                job.client.observe(&read, current()).await.unwrap();
                 let worker = {
                     let mut driver = job.service.drive().unwrap();
                     let mut journal = driver.store().await.unwrap();

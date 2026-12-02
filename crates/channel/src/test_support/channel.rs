@@ -201,8 +201,13 @@ pub async fn advance(store: &mut crate::work_store::ChannelStore, height: u64) {
     }
     let payment = payment_object();
     let observed = observed_at(height, &payment, None);
-    if let Err(error) =
-        crate::work_close::observe(store, &observed, &hellas_kernel::Secp256k1Verifier::new()).await
+    if let Err(error) = crate::work_close::observe(
+        store,
+        &observed,
+        &hellas_kernel::Secp256k1Verifier::new(),
+        super::current(),
+    )
+    .await
     {
         panic!("the fixture read applies: {error}");
     }
@@ -618,13 +623,39 @@ pub fn transcript_for(request: &InvocationRequest, answer: &[u32]) -> Vec<Output
     )
 }
 
+/// An endpoint whose readiness arrived now, as a fixture's certified reads do.
+pub fn endpoint(
+    ready: ReadyChannel,
+    store: ChannelStore,
+    signer: Secp256k1Signer,
+) -> Result<PaidEndpoint, crate::work::EndpointError> {
+    PaidEndpoint::new(ready, store, signer, super::current())
+}
+
+/// Pays from a standalone client endpoint at the fixture's wall time: the
+/// certificate is committed, sent, and its answer recorded.
+pub async fn admit_payment<T>(
+    wire: &hellas_rpc::services::work::WorkClientImpl<T>,
+    client: &mut PaidEndpoint,
+    work_id: Digest,
+) -> Result<u64, crate::work::PaymentError>
+where
+    T: hellas_wire::StreamTransport + Clone + Send + Sync,
+    T::Error: std::error::Error + Send + Sync + 'static,
+    T::Stream: 'static,
+{
+    let request = client.pay(work_id, super::current()).await?;
+    let response = wire.admit_certificate(request).await?;
+    client.acknowledged(work_id, &response)
+}
+
 /// Observe the fixture's fixed finalized snapshot through the real shared client.
 /// Expiry tests supply their own bounded observation instead.
 pub async fn client_service(
     endpoint: crate::work::PaidEndpoint,
     ready: ReadyChannel,
 ) -> crate::work::ClientService {
-    let service = crate::work::ClientService::new(endpoint);
+    let service = crate::work::ClientService::new(super::context(), endpoint);
     service.observer().observe_ready(ready).await.unwrap();
     service
 }
@@ -937,11 +968,11 @@ pub async fn delivered_job() -> Checked {
     let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
 
-    let Ok(provider_endpoint) = PaidEndpoint::new(ready.clone(), provider_store, provider()) else {
+    let Ok(provider_endpoint) = endpoint(ready.clone(), provider_store, provider()) else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
-    let Ok(mut client) = PaidEndpoint::new(ready.clone(), client_store, client()) else {
+    let service = WorkService::new(super::context(), provider_endpoint);
+    let Ok(mut client) = endpoint(ready.clone(), client_store, client()) else {
         panic!("the client endpoint binds");
     };
     run_to_result(&service, &ready, id).await;

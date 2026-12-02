@@ -257,7 +257,10 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 );
             }
             let content = store.content_store();
-            let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
+            let client = ClientService::new(
+                hellas_channel::test_support::context(),
+                PaidEndpoint::recover(store, signer(1)).unwrap(),
+            );
             fixture
                 .advance_observer(&client.observer(), 2 + restart)
                 .await;
@@ -278,6 +281,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     expected_price: PRICE,
                     acceptance: Default::default(),
                     timeout: Some(Duration::from_secs(5)),
+                    context: std::sync::Arc::new(hellas_channel::test_support::context()),
                 },
                 descriptor: fixture.descriptor.clone(),
                 policy: fixture.policy.clone(),

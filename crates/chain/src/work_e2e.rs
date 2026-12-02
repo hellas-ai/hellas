@@ -14,10 +14,13 @@ use hellas_channel::{
         bundle::ChannelSetup,
         setup::{ReadyChannel, Settlement, WorkChannelDescriptor},
     },
-    test_support::channel::{AnsweringBackend, serve_work as serve},
+    test_support::{
+        channel::{AnsweringBackend, endpoint, serve_work as serve},
+        current,
+    },
     work::{
-        ClientChannel as _, JobProposal, PaidEndpoint, PaymentError, RunOutcome, WorkService,
-        propose_work, run_accepted_work,
+        ClientChannel as _, JobProposal, PaymentError, RunOutcome, WorkService, propose_work,
+        run_accepted_work,
     },
     work_close::{CloseProgress, TxSink},
     work_open::{SetupProgress, advance_setup, setup_query},
@@ -79,7 +82,7 @@ async fn open_channel(
         .unwrap();
     assert_eq!(before.live_funding, query.funding);
     assert_eq!(
-        advance_setup(&before, &blocks, &mut b, &verifier)
+        advance_setup(&before, &blocks, &mut b, &verifier, current())
             .await
             .unwrap()
             .progress,
@@ -104,20 +107,21 @@ async fn open_channel(
         .finalized_setup(&query)
         .unwrap();
     assert_eq!(other, opened);
-    let a = advance_setup(&other, &blocks, &mut a, &verifier)
+    let a = advance_setup(&other, &blocks, &mut a, &verifier, current())
         .await
         .unwrap();
-    let b = advance_setup(&opened, &blocks, &mut b, &verifier)
+    let b = advance_setup(&opened, &blocks, &mut b, &verifier, current())
         .await
         .unwrap();
     assert_eq!(a.progress, b.progress);
     assert!(matches!(b.progress, SetupProgress::Complete(_)));
     let ready = descriptor.check_ready(&opened.observed_channel()).unwrap();
     let service = WorkService::new(
-        PaidEndpoint::new(ready.clone(), b.mounted.unwrap(), signer(Side::B)).unwrap(),
+        hellas_channel::test_support::context(),
+        endpoint(ready.clone(), b.mounted.unwrap(), signer(Side::B)).unwrap(),
     );
     service.observe_ready(ready.clone()).await.unwrap();
-    let endpoint = PaidEndpoint::new(ready.clone(), a.mounted.unwrap(), signer(Side::A)).unwrap();
+    let endpoint = endpoint(ready.clone(), a.mounted.unwrap(), signer(Side::A)).unwrap();
     let client =
         hellas_channel::test_support::channel::client_service(endpoint, ready.clone()).await;
     Opened {
@@ -183,7 +187,13 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
 
     // Nothing is payable yet: the client has not collected the
     // authenticated answer.
-    let too_early = opened.client.client().await.unwrap().pay(work_id).await;
+    let too_early = opened
+        .client
+        .client()
+        .await
+        .unwrap()
+        .pay(work_id, current())
+        .await;
     assert!(
         matches!(too_early, Err(PaymentError::NotPayable { .. })),
         "a job the client has not collected is not payable: {too_early:?}",

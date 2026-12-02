@@ -419,7 +419,7 @@ pub async fn request_paid_quote(
         let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
             .await
             .ok()?;
-        crate::client_chain::certified_tip(&chain).await
+        crate::client_chain::certified_tip(&chain, &args.context).await
     })
     .await
     .ok()
