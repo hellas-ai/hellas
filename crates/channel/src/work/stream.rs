@@ -1478,22 +1478,22 @@ mod tests {
         let mut frames = vec![first];
         let next = stream.next();
         tokio::pin!(next);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut next)
-                .await
-                .is_err(),
-            "stale observation must expose neither plaintext nor a terminal refusal"
-        );
+        tokio::select! {
+            frame = &mut next => {
+                panic!("stale observation must expose neither plaintext nor a terminal refusal: {frame:?}")
+            }
+            () = crate::test_support::context().sleep(Duration::from_millis(100)) => {}
+        }
         assert!(
             service.observe_ready(ready.clone()).await.is_err(),
             "rereading the old certified height must not restore freshness"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut next)
-                .await
-                .is_err(),
-            "rereading the old certified height must not restore freshness"
-        );
+        tokio::select! {
+            frame = &mut next => {
+                panic!("rereading the old certified height must not restore freshness: {frame:?}")
+            }
+            () = crate::test_support::context().sleep(Duration::from_millis(100)) => {}
+        }
 
         let height = if matches!(after, AfterPause::Expire) {
             fixture::deadlines().terminal.get() + 1

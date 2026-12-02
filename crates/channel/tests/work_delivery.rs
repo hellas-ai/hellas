@@ -1,4 +1,5 @@
 //! Streaming delivery authenticates the caller and the full terminal before payment.
+use commonware_runtime::Clock as _;
 use fixture::serve_work as serve;
 use futures::StreamExt as _;
 use hellas_auth::Digest;
@@ -346,11 +347,10 @@ async fn a_job_with_no_result_releases_nothing_yet() {
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), stream.next())
-            .await
-            .is_err()
-    );
+    tokio::select! {
+        frame = stream.next() => panic!("a job with no result released {frame:?}"),
+        () = context().sleep(Duration::from_millis(100)) => {}
+    }
     assert_eq!(
         service
             .with_state(|s| s.job_by_id(id).unwrap().phase())
