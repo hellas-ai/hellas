@@ -300,6 +300,7 @@ async fn observe_client(
         &mut Option<RemoteLightClient>,
     ),
     validators: Option<&WorkConfig>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
     tokio::time::timeout(
@@ -317,6 +318,8 @@ async fn observe_client(
                     chain,
                     history_source,
                     validators,
+                    context,
+                    context.current() + OBSERVATION_SETUP_POLL,
                 )
                 .await?
             } else {
@@ -354,6 +357,7 @@ async fn observe_client(
 }
 
 fn spawn_observer(
+    context: commonware_runtime::tokio::Context,
     client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
     config: WorkConfig,
@@ -363,6 +367,7 @@ fn spawn_observer(
     let validators = config.clone();
     let mut sources = config;
     tokio::spawn(run_observer(
+        context,
         client,
         descriptor,
         WorkBlocks::new(remote),
@@ -383,6 +388,7 @@ fn spawn_observer(
 
 /// Runs the payer observer over certified channel sources selected by minimum height.
 pub(crate) async fn run_observer<S, D, F>(
+    context: commonware_runtime::tokio::Context,
     client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
     mut chain: S,
@@ -420,6 +426,7 @@ pub(crate) async fn run_observer<S, D, F>(
             &mut health,
             (&mut history, &mut history_source),
             validators.as_ref(),
+            &context,
         )
         .await
         {
@@ -804,7 +811,7 @@ impl PaidWorkSession {
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config)).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), &args.context).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
                         next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
                     }
@@ -827,6 +834,7 @@ impl PaidWorkSession {
             }).await?;
         }
         let observer = spawn_observer(
+            args.context.child("paid_observer"),
             client.observer(),
             descriptor.clone(),
             config.clone(),

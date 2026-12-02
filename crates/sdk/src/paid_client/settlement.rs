@@ -29,8 +29,8 @@ pub(super) fn channel_read<'a>(
 }
 
 /// One wake of a consumed edge's close recovery, as every watcher takes it.
-/// The walk gets the busy poll's time, over `history_source` once one is
-/// chosen and the watcher's own source until then. When the source in use
+/// The walk runs until the watcher's `deadline`, over `history_source` once
+/// one is chosen and the watcher's own source until then. When the source in use
 /// lacks the next block or fails, every configured validator is asked for
 /// it in turn: the first that has it carries the walk on, and if all of
 /// them answer that they no longer retain it, the read carries an
@@ -39,6 +39,7 @@ pub(super) fn channel_read<'a>(
 ///
 /// Errors: [`CloseHistoryError::Inconsistent`] only for the watcher's own
 /// source, and [`CloseHistoryError::Source`] when no validator could be asked.
+#[expect(clippy::too_many_arguments, reason = "every watcher's one wake")]
 pub(crate) async fn recover_close(
     snapshot: &mut hellas_chain::WorkChannelSnapshot,
     consumed: &hellas_channel::work_store::EdgeConsumed,
@@ -46,17 +47,19 @@ pub(crate) async fn recover_close(
     chain: &impl hellas_chain::work_view::ChannelHistory,
     history_source: &mut Option<RemoteLightClient>,
     validators: Option<&WorkConfig>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
 ) -> std::result::Result<bool, hellas_chain::work_view::CloseHistoryError> {
     use hellas_chain::work_view::{CloseHistoryError, CloseRecovery};
     let step = match history_source.as_ref() {
         Some(source) => {
             snapshot
-                .recover_close(consumed, history, source, OBSERVATION_SETUP_POLL)
+                .recover_close(consumed, history, source, context, deadline)
                 .await
         }
         None => {
             snapshot
-                .recover_close(consumed, history, chain, OBSERVATION_SETUP_POLL)
+                .recover_close(consumed, history, chain, context, deadline)
                 .await
         }
     };
@@ -76,7 +79,7 @@ pub(crate) async fn recover_close(
         .map(hellas_chain::work_view::CloseHistory::height)
         .unwrap_or(consumed.height);
     let retained = match validators {
-        Some(config) => crate::client_chain::history_source(config, height).await,
+        Some(config) => crate::client_chain::history_source(config, context, height).await,
         None => Ok(None),
     };
     match retained {
@@ -210,6 +213,8 @@ where
             chain,
             history_source,
             Some(config),
+            context,
+            context.current() + OBSERVATION_SETUP_POLL,
         )
         .await?
     } else {
@@ -624,6 +629,8 @@ async fn observe_settlement(
                         &recovery.chain,
                         &mut history_source,
                         Some(&args.config),
+                        &args.context,
+                        args.context.current() + OBSERVATION_SETUP_POLL,
                     )
                     .await?
                     {

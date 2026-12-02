@@ -156,26 +156,28 @@ pub(crate) async fn connect_until(
 /// it does not: one that fails to answer proves nothing.
 pub(crate) async fn history_source(
     config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
     height: u64,
 ) -> Result<Option<RemoteLightClient>, QueryError> {
+    use commonware_runtime::Clock as _;
     let verifier = Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&config.chain).map_err(invalid)?,
     );
     let mut failed = None;
     for url in config.chain.validators().iter().cloned() {
-        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        let ask = async {
             let client = RemoteLightClient::connect(url, Arc::clone(&verifier)).await?;
             let block = client
                 .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(height))
                 .await?;
             Ok::<_, QueryError>(block.map(|_| client))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(QueryError::StateUnavailable(
+        };
+        let answer = tokio::select! {
+            answer = ask => answer,
+            () = context.sleep(Duration::from_secs(5)) => Err(QueryError::StateUnavailable(
                 "a validator did not answer for channel history".into(),
-            ))
-        });
+            )),
+        };
         match answer {
             Ok(Some(client)) => return Ok(Some(client)),
             Ok(None) => {}

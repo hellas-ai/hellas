@@ -1404,6 +1404,9 @@ impl WorkRunner {
             .map(|s| (s.block().height, s.certified_at_ms()));
         let mut reads = asked.into_iter().zip(snapshots).peekable();
         let mut scheduled = Vec::new();
+        // The poll's walks share one deadline: a busy channel resumes next poll.
+        let context = &*self.config.context;
+        let walked_by = context.current() + OBSERVATION_SETUP_POLL;
         for (index, clock) in self.clocks.iter_mut().enumerate() {
             if !reads.peek().is_some_and(|((asked, _), _)| *asked == index) {
                 continue;
@@ -1443,6 +1446,8 @@ impl WorkRunner {
                         source,
                         &mut clock.history_source,
                         validators,
+                        context,
+                        walked_by,
                     )
                     .await
                     {

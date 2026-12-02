@@ -161,7 +161,12 @@ wasm-client = ["client-core", "hellas-wire/ws-wasm"]
 # own feature because a paid endpoint needs both the block codec and the
 # durable work driver, while a chain client that only serves coins has no
 # use for either.
-work-watcher = ["block-view", "dep:hellas-channel", "dep:tokio"]
+work-watcher = [
+    "block-view",
+    "dep:commonware-runtime",
+    "dep:hellas-channel",
+    "dep:tokio",
+]
 
 [dependencies]
 axum = { workspace = true, optional = true }

@@ -428,7 +428,8 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                         &consumed,
                         &mut history,
                         &source,
-                        hellas_channel::work::OBSERVATION_SETUP_POLL,
+                        &context,
+                        context.current() + hellas_channel::work::OBSERVATION_SETUP_POLL,
                     )
                     .await
                     .unwrap();
