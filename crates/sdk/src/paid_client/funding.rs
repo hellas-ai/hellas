@@ -20,8 +20,9 @@ pub(super) async fn connect(
     config: &crate::work_config::WorkConfig,
     deadline: crate::client_chain::Deadline,
     floor: u64,
+    purpose: crate::client_chain::TipUse,
 ) -> Result<(RemoteLightClient, crate::client_chain::CertifiedTip)> {
-    crate::client_chain::connect_recent(config, deadline, floor)
+    crate::client_chain::connect_recent(config, deadline, floor, purpose)
         .await
         .map_err(|error| match error {
             hellas_chain::QueryError::ReadUnavailableTimeout { .. } => {
@@ -41,7 +42,13 @@ pub async fn recover_funding_intent(
 ) -> Result<Funding> {
     args.validate()?;
     let deadline = crate::client_chain::Deadline::after(super::funding_timeout(args.timeout));
-    let (chain, _) = connect(&args.config, deadline, 0).await?;
+    let (chain, _) = connect(
+        &args.config,
+        deadline,
+        0,
+        crate::client_chain::TipUse::Proofs,
+    )
+    .await?;
     owner
         .recover_funding_intent(
             &chain,

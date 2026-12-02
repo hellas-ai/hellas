@@ -79,11 +79,28 @@ impl Deadline {
     }
 }
 
-/// Select a source using the same certified tip that will decide funding.
+#[derive(Clone, Copy)]
+pub(crate) enum TipUse {
+    Proofs,
+    Measured,
+}
+
+impl TipUse {
+    pub(crate) fn for_response_window(wait: Duration) -> Self {
+        if wait.is_zero() {
+            Self::Proofs
+        } else {
+            Self::Measured
+        }
+    }
+}
+
+/// Select a source whose certified tip supplies the evidence this operation uses.
 pub(crate) async fn connect_recent(
     config: &WorkConfig,
     deadline: Deadline,
     floor: u64,
+    purpose: TipUse,
 ) -> Result<(RemoteLightClient, CertifiedTip), QueryError> {
     connect_until(config, deadline, move |client| async move {
         let tip = certified_tip(&client)
@@ -94,6 +111,11 @@ pub(crate) async fn connect_recent(
                 "chain is at height {} but funding requires {floor}",
                 tip.height
             )));
+        }
+        if matches!(purpose, TipUse::Measured) && tip.rate.is_none() {
+            return Err(QueryError::StateUnavailable(
+                "no certified block interval for the requested response window".into(),
+            ));
         }
         Ok((client, tip))
     })
@@ -207,8 +229,8 @@ pub(crate) async fn history_source(
     failed.map_or(Ok(None), Err)
 }
 
-/// The latest certified tip, and the block interval below it when the tip
-/// itself is recent enough to judge offered terms by.
+/// The latest applied certified tip and the interval measured below it.
+/// The source can serve object proofs at this height.
 pub(crate) struct CertifiedTip {
     pub(crate) height: u64,
     pub(crate) certified_at_ms: u64,
@@ -287,7 +309,13 @@ fn certified_stamp<C: hellas_chain::LightClient>(
     query: hellas_chain::FinalizedBlockQuery,
 ) -> futures::future::BoxFuture<'_, Option<(u64, u64)>> {
     Box::pin(async move {
-        let block = chain.get_finalized_block(query).await.ok()??;
+        let block = match query {
+            hellas_chain::FinalizedBlockQuery::Latest => {
+                chain.get_applied_finalized_block(query).await
+            }
+            _ => chain.get_finalized_block(query).await,
+        }
+        .ok()??;
         let view = hellas_chain::FinalizedBlockView::decode(&block).ok()?;
         if let hellas_chain::FinalizedBlockQuery::Height(height) = query
             && view.height() != height

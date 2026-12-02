@@ -12,6 +12,7 @@ use hellas_kernel::{
 };
 
 use super::*;
+use crate::client_chain::{Deadline, TipUse};
 use hellas_chain::LightClient as _;
 use hellas_channel::model::acceptance::{Offered, TermsRefusal, TermsRefused, check_scope};
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
@@ -21,36 +22,70 @@ use hellas_rpc::pb::work::{
 };
 use std::collections::BTreeSet;
 
-/// The chain an offer allocator reads: dialled when first needed and kept
-/// while it answers.
-pub(super) struct OfferChain {
-    client: tokio::sync::Mutex<(
-        tokio::sync::watch::Receiver<WorkSettings>,
-        Option<RemoteLightClient>,
-    )>,
+/// The provider's proof source. It is kept while its certified tip stays
+/// recent and advancing; a replacement must serve the last height used.
+pub(super) struct OfferChain(tokio::sync::Mutex<OfferSource>);
+
+struct OfferSource {
+    settings: tokio::sync::watch::Receiver<WorkSettings>,
+    config: crate::work_config::WorkConfig,
+    client: Option<RemoteLightClient>,
+    health: hellas_channel::work::SourceHealth,
+    height: u64,
+}
+
+impl OfferSource {
+    async fn client(&mut self) -> Result<RemoteLightClient, hellas_chain::QueryError> {
+        if self.settings.has_changed().unwrap_or(false) {
+            self.config = self.settings.borrow_and_update().chain.clone();
+            self.client = None;
+        }
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        self.config.chain.rotate_validators();
+        let (client, _) = crate::client_chain::connect_recent(
+            &self.config,
+            Deadline::after(OBSERVATION_MAX_AGE),
+            self.health.reconnect_floor(self.height),
+            TipUse::Proofs,
+        )
+        .await?;
+        self.client = Some(client.clone());
+        Ok(client)
+    }
 }
 
 impl OfferChain {
     pub(super) fn new(settings: tokio::sync::watch::Receiver<WorkSettings>) -> Self {
-        Self {
-            client: tokio::sync::Mutex::new((settings, None)),
-        }
+        let config = settings.borrow().chain.clone();
+        Self(tokio::sync::Mutex::new(OfferSource {
+            settings,
+            config,
+            client: None,
+            health: Default::default(),
+            height: 0,
+        }))
     }
 
-    async fn client(&self) -> Result<RemoteLightClient, hellas_chain::QueryError> {
-        let mut held = self.client.lock().await;
-        if held.0.has_changed().unwrap_or(false) {
-            held.1 = None;
+    /// The source and its certified tip. A source whose tip is old or has
+    /// stopped advancing is dropped.
+    async fn recent(
+        &self,
+    ) -> Result<(RemoteLightClient, crate::client_chain::CertifiedTip), hellas_chain::QueryError>
+    {
+        let mut source = self.0.lock().await;
+        let client = source.client().await?;
+        if let Some(tip) = crate::client_chain::certified_tip(&client).await
+            && source.health.record(tip.height, tip.certified_at_ms)
+        {
+            source.height = tip.height;
+            return Ok((client, tip));
         }
-        let config = held.0.borrow_and_update().chain.clone();
-        if let Some(client) = held.1.as_ref() {
-            return Ok(client.clone());
-        }
-        let client =
-            crate::client_chain::connect_at(&config, hellas_channel::work::OBSERVATION_MAX_AGE, 0)
-                .await?;
-        held.1 = Some(client.clone());
-        Ok(client)
+        source.client = None;
+        Err(hellas_chain::QueryError::StateUnavailable(
+            "offer source has no recent certified tip".into(),
+        ))
     }
 
     /// A failed, empty or late read says nothing about the anchor: the source
@@ -62,7 +97,7 @@ impl OfferChain {
     ) -> hellas_channel::work::AnchorCertification {
         use hellas_channel::work::AnchorCertification;
         let read = async {
-            let chain = self.client().await.ok()?;
+            let chain = self.0.lock().await.client().await.ok()?;
             chain
                 .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(
                     anchor.height.get(),
@@ -89,7 +124,7 @@ impl OfferChain {
 
     /// Drops a client whose read failed, so the next offer dials afresh.
     async fn forget(&self) {
-        self.client.lock().await.1.take();
+        self.0.lock().await.client = None;
     }
 }
 
@@ -159,7 +194,9 @@ impl AutomaticOffers {
                                     }
                                 }
                                 Err(status) => {
-                                    allocator.chain.forget().await;
+                                    if status.code() == hellas_wire::WireCode::Unavailable {
+                                        allocator.chain.forget().await;
+                                    }
                                     Err(status)
                                 }
                             };
@@ -352,10 +389,7 @@ impl OfferAllocator {
         {
             return Err(unavailable("offer lifetime exceeds chain maximum"));
         }
-        let chain = self.chain.client().await.map_err(unavailable)?;
-        let tip = crate::client_chain::certified_tip(&chain)
-            .await
-            .ok_or_else(|| unavailable("no finalized state"))?;
+        let (chain, tip) = self.chain.recent().await.map_err(unavailable)?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
         let mut peer_has_unopened_offer = false;
@@ -502,7 +536,7 @@ impl OfferAllocator {
                 .chain(coins.iter().copied())
                 .collect();
             let mut after = None;
-            loop {
+            for _ in 0..crate::coin_owner::MAX_FUNDING_PAGES {
                 let page = chain
                     .get_holdings(provider_node.into(), after)
                     .await
@@ -533,10 +567,13 @@ impl OfferAllocator {
                 }
                 after = page.next_holdings();
                 if after.is_none() {
-                    return refused(OfferRefusal::NoFundingAvailable {
-                        required: b_required,
-                    });
+                    break;
                 }
+            }
+            if provider_coins.is_empty() {
+                return refused(OfferRefusal::NoFundingAvailable {
+                    required: b_required,
+                });
             }
         }
         let input_count = a_count + provider_coins.len();

@@ -357,6 +357,7 @@ pub async fn request_paid_quote(
             &args.config,
             crate::client_chain::Deadline::after(timeout),
             0,
+            crate::client_chain::TipUse::for_response_window(args.acceptance.min_response_wait),
         )
         .await
         .ok()
@@ -403,7 +404,13 @@ pub(super) async fn fund_offer(
     };
     check_offer(args, &quote.policy, &quote.terms)?;
     let floor = journal_floor.max(quote.observed_height);
-    let (chain, tip) = funding::connect(&args.config, controls.deadline, floor).await?;
+    let (chain, tip) = funding::connect(
+        &args.config,
+        controls.deadline,
+        floor,
+        crate::client_chain::TipUse::for_response_window(args.acceptance.min_response_wait),
+    )
+    .await?;
     let height = hellas_kernel::BlockHeight::new(tip.height);
     quote
         .terms

@@ -133,7 +133,7 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
     });
 }
 
-fn job() -> hellas_sdk::job::Job {
+pub(super) fn job() -> hellas_sdk::job::Job {
     hellas_sdk::job::Job::fetch(
         PRICE,
         test_responses_contract(),

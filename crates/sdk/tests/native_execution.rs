@@ -1381,8 +1381,35 @@ async fn paid_setup(
         session: (),
     } = paid_fixture(runtime).await;
     let mut options = options;
+    let outage_budget = Duration::from_millis(250);
     if never_catches_up {
-        options.timeout = Some(Duration::from_millis(250));
+        options.timeout = Some(outage_budget);
+        // Collateral needs a certified height before the buyer can request a quote.
+        relays
+            .source
+            .tips_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = Box::pin(hellas_sdk::paid_client::request_paid_quote(
+            &options,
+            &endpoint,
+            &client_settlement(),
+            owner.principal(),
+        ))
+        .await
+        .expect_err("the deposit scope needs a certified tip");
+        assert!(
+            matches!(
+                error,
+                hellas_sdk::paid_client::PaidClientError::MissingState(
+                    "a certified height to bound the deposit scope"
+                )
+            ),
+            "typed certificate refusal: {error}"
+        );
+        relays
+            .source
+            .tips_unavailable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
     relays
         .source
@@ -1392,27 +1419,30 @@ async fn paid_setup(
         .source
         .attempts
         .load(std::sync::atomic::Ordering::SeqCst);
-    let open = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        client_settlement(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    );
-    tokio::pin!(open);
-    // A completed typed timeout is the expected result in the outage case;
-    // it need not lose a scheduling race to the proof-attempt observer.
     if never_catches_up {
-        let error = (&mut open).await.err().expect("proof reads remain bounded");
-        // A payer posting collateral scopes it from a certified height,
-        // so it asks for no quote while no proof can be read.
+        // Start from the fixture's accepted quote. With certificates available
+        // but holdings proofs unavailable, the deadline belongs to owner funding.
+        let job = tracked::job();
+        let error = Box::pin(hellas_sdk::execution::open_paid_session(
+            options,
+            endpoint.clone(),
+            client_settlement(),
+            owner,
+            SessionFundingOptions::default(),
+            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
+            None,
+        ))
+        .await
+        .err()
+        .expect("owner funding cannot establish its inputs");
         assert!(
             matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::MissingState(
-                    "a certified height to bound the deposit scope"
-                )
+                hellas_sdk::execution::ExecutionError::Paid(
+                    hellas_sdk::paid_client::PaidClientError::Owner(
+                        hellas_sdk::client_owner::ClientOwnerError::Timeout(duration)
+                    )
+                ) if duration == outage_budget
             ),
             "typed proof read refusal: {error}"
         );
@@ -1427,6 +1457,15 @@ async fn paid_setup(
         devnet.shutdown().await;
         return None;
     }
+    let open = PaidWorkSession::open(
+        options.clone(),
+        endpoint.clone(),
+        client_settlement(),
+        owner.clone(),
+        SessionOpenMode::Any,
+        SessionFundingOptions::default(),
+    );
+    tokio::pin!(open);
     // An unavailable source is read again at each new block, so the chain
     // keeps finalizing meanwhile, as a live one does.
     let retried = async {
