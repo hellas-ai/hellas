@@ -890,52 +890,6 @@ impl PaidWorkSession {
         }
     }
 
-    /// Sign and submit a cooperative close after both journals have drained their payer jobs.
-    pub async fn agree_close(&mut self) -> Result<hellas_rpc::SubmitTxOutcome> {
-        use hellas_channel::work_close::{AgreedConsent, TxSink};
-        let timeout = read_timeout(self.args.timeout);
-        let channel = self.descriptor.channel().clone();
-        let floor = self.client.with_state(|s| s.cursor().0).await?;
-        let remote = crate::client_chain::connect_at(&self.args.config, timeout, floor).await?;
-        let chain = WorkBlocks::new(remote).with_min_height(floor);
-        let read = settlement::channel_read(&chain, &channel).await?;
-        let local = {
-            let mut endpoint = self.client.client().await?;
-            endpoint.observe(&read.observed_channel()).await?;
-            endpoint.agree_close(None).await?
-        };
-        let request = hellas_rpc::pb::work::AgreeCloseRequest {
-            route: Some(hellas_rpc::pb::work::WorkRoute::payment(channel.id())),
-            consent: local.encode(),
-        };
-        let transport = self.dialer.work().await?;
-        let response = hellas_rpc::call::unary::<_, hellas_rpc::services::work::AgreeClose>(
-            &transport,
-            request,
-            hellas_wire::Metadata::new(),
-        )
-        .await
-        .map_err(|s| hellas_client::ClientError::wire("cooperative close", s))?;
-        let other = AgreedConsent::decode(&response.consent)
-            .ok_or(PaidClientError::InputMismatch("peer close consent"))?;
-        let read = settlement::channel_read(&chain, &channel).await?;
-        let signatures = if local.side == hellas_kernel::Side::A {
-            [local, other]
-        } else {
-            [other, local]
-        };
-        let tx = hellas_channel::work_close::agreed_close(
-            &channel,
-            &read.observed_channel(),
-            signatures,
-        )?;
-        chain
-            .submit(tx)
-            .await
-            .map_err(hellas_channel::work_close::CatchUpError::from)
-            .map_err(Into::into)
-    }
-
     pub fn worker(&self) -> hellas_channel::work::WorkService {
         self.client.worker()
     }
