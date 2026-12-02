@@ -12,7 +12,6 @@ use hellas_rpc::authentication::{
 use hellas_wire::{WireCode, WireStatus};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
@@ -31,16 +30,14 @@ pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     send: &mut W,
     framing: Framing,
-) -> Result<(AuthenticatedSession, Instant), WireStatus> {
+) -> Result<AuthenticatedSession, WireStatus> {
     if recv.read_u8().await.map_err(|_| denied())? != VERSION {
         return Err(denied());
     }
-    let started = Instant::now();
     let pending = node
         .begin_authentication(binding)
         .await
         .map_err(node_error)?;
-    let issued_at = pending.challenge().issued_at;
     send_message(
         send,
         &encode_challenge(pending.challenge()).map_err(|_| unavailable())?,
@@ -53,19 +50,9 @@ pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         eof(recv).await?;
     }
     let (secret, proof) = decode_response(&bytes).map_err(|_| denied())?;
-    let session = node
-        .complete_authentication(pending, binding, &secret, &proof)
+    node.complete_authentication(pending, binding, &secret, &proof)
         .await
-        .map_err(node_error)?;
-    let lifetime = session
-        .expires()
-        .0
-        .checked_sub(issued_at.0)
-        .ok_or_else(denied)?;
-    let deadline = started
-        .checked_add(Duration::from_millis(lifetime))
-        .ok_or_else(denied)?;
-    Ok((session, deadline))
+        .map_err(node_error)
 }
 
 /// Confirm only after the host has reserved the authenticated session's capacity.
@@ -90,10 +77,7 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     send: &mut W,
     framing: Framing,
-) -> Result<(Instant, SessionChallenge), WireStatus> {
-    // The host starts its session clock after this byte arrives, so the
-    // returned instant never outlasts the session the host enforces.
-    let started = Instant::now();
+) -> Result<(Duration, SessionChallenge), WireStatus> {
     // QUIC does not expose an opened stream until its first byte is sent.
     send.write_all(&[VERSION]).await.map_err(|_| denied())?;
     send.flush().await.map_err(|_| denied())?;
@@ -103,10 +87,12 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .prove(&challenge, authority, binding, credential.id())
         .await
         .map_err(|_| denied())?;
+    // The session's length on the host's clock; the caller places it on its own.
     let lifetime = challenge
         .session_expires
         .0
         .checked_sub(challenge.issued_at.0)
+        .map(Duration::from_millis)
         .ok_or_else(denied)?;
     let response = encode_response(credential, &proof).map_err(|_| denied())?;
     send_message(send, &response).await?;
@@ -121,10 +107,7 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if matches!(framing, Framing::Substream) {
         eof(recv).await?;
     }
-    let deadline = started
-        .checked_add(Duration::from_millis(lifetime))
-        .ok_or_else(denied)?;
-    Ok((deadline, challenge))
+    Ok((lifetime, challenge))
 }
 
 async fn send_message<W: AsyncWrite + Unpin>(send: &mut W, bytes: &[u8]) -> Result<(), WireStatus> {

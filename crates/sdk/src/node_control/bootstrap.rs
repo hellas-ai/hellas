@@ -1,7 +1,6 @@
 //! One-shot owner bootstrap on the normal, independently pinned node transport.
 //! The pairing secret is delivered through the authenticated machine console.
 use super::*;
-use commonware_runtime::Clock as _;
 use hellas_authority::work_store::grant::{NodeStore, PreparedBootstrap};
 use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 4;

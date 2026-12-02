@@ -149,14 +149,16 @@ impl WorkLink {
             if alpn != hellas_rpc::services::work::Work::ALPN.as_bytes() {
                 return Ok(None);
             }
-            crate::work_router::connect_work(
+            let started = tokio::time::Instant::now();
+            let lifetime = crate::work_router::connect_work(
                 &transport,
                 self.application
                     .as_ref()
                     .map(|(profile, signer)| (profile.as_ref(), signer.as_ref())),
             )
             .await
-            .map_err(|error| ClientError::wire("Work authentication failed", error))
+            .map_err(|error| ClientError::wire("Work authentication failed", error))?;
+            Ok(lifetime.map(|lifetime| started + lifetime))
         }
         .await;
         let expires = authenticated?;

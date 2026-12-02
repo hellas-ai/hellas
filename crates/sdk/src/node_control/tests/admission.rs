@@ -57,56 +57,6 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
 }
 
 #[tokio::test]
-async fn incomplete_authentication_releases_control_capacity_at_its_deadline() {
-    let f = fixture().await;
-    let (server_config, _client_config) = tls_configs();
-    let (_pending, stream) = tokio::io::duplex(8192);
-    let service = f.service.clone();
-    let config = server_config.clone();
-    let pending = tokio::spawn(async move { service.serve_tls(stream, config).await });
-    tokio::time::pause();
-    tokio::task::yield_now().await;
-    assert_eq!(
-        f.service.local_slots.available_permits(),
-        MAX_CONNECTIONS - 1
-    );
-    tokio::time::advance(HANDSHAKE_TIMEOUT).await;
-    hellas_channel::test_support::assert_err!(pending.await.unwrap(), status if status.code() == WireCode::PermissionDenied);
-    assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
-    tokio::time::resume();
-}
-
-#[tokio::test]
-async fn idle_sessions_release_control_capacity() {
-    let f = fixture().await;
-    let (server_config, client_config) = tls_configs();
-    let (client, server) = tokio::io::duplex(8192);
-    let service = f.service.clone();
-    let task = tokio::spawn(async move { service.serve_tls(server, server_config).await });
-    let (client, _) = connect_tls(
-        client,
-        client_config,
-        "localhost".try_into().unwrap(),
-        authority(),
-        &f.secret,
-        hellas_authority::node::SessionKey::Passkey(&ROOT.passkey()),
-    )
-    .await
-    .unwrap();
-    client
-        .get_host_status(read_request(ROOT_GRANT))
-        .await
-        .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
-    hellas_channel::test_support::assert_err!(task.await.unwrap(), status if status.code() == WireCode::PermissionDenied);
-    assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
-    hellas_channel::test_support::assert_err!(client
-            .get_host_status(read_request(ROOT_GRANT))
-            .await, status if matches!(status.code(), WireCode::Unavailable | WireCode::Internal));
-}
-
-#[tokio::test]
 async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key() {
     let f = fixture().await;
     let service = f

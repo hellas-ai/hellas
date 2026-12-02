@@ -1,6 +1,7 @@
 //! Provider proof precedes application secrets. One connection then has one funding.
 use super::*;
 use crate::{application_handshake as handshake, node_control::profile::ClientProfile};
+use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::GrantId};
 use hellas_rpc::{
     open::OpenHandler,
@@ -11,7 +12,10 @@ use hellas_wire::{
     iroh::IrohTransport,
 };
 use iroh::endpoint::Connection;
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::OwnedSemaphorePermit,
@@ -83,7 +87,7 @@ impl WorkRouter {
             .pending
             .try_acquire()
             .map_err(|_| admission::capacity())?;
-        let (funding, deadline) = tokio::time::timeout(TIMEOUT, async {
+        let (funding, expiry) = tokio::time::timeout(TIMEOUT, async {
             let inbound = transport
                 .accept()
                 .await
@@ -131,7 +135,7 @@ impl WorkRouter {
                         .map_err(|_| denied())?;
                     let authorization = GrantId(authorization);
                     let binding = binding(&transport.context(), authorization)?;
-                    let (session, deadline) = handshake::accept(
+                    let session = handshake::accept(
                         &grants.node(),
                         binding,
                         &mut recv,
@@ -149,9 +153,11 @@ impl WorkRouter {
                             .map_err(|_| admission::capacity())?,
                     );
                     handshake::acknowledge(&mut send, handshake::Framing::Substream).await?;
+                    // The session ends at its expiry on the node's clock.
+                    let expiry = (grants.node().context(), SystemTime::from(session.expires()));
                     Ok((
                         Funding::Grants(grants.for_session(session, binding, authorization)),
-                        Some(deadline),
+                        Some(expiry),
                     ))
                 }
                 _ => Err(denied()),
@@ -164,8 +170,8 @@ impl WorkRouter {
         let cancellation = lease.cancellation.clone();
         lease.expiry = Some(tokio::spawn(async move {
             let expiry = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                match expiry {
+                    Some((context, deadline)) => context.sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
             };
@@ -276,11 +282,12 @@ impl ConnectionWork {
 }
 
 /// Called only after independently pinned confidential_open succeeded.
-/// Returns when a grant session expires; payment connections have none.
+/// Returns a grant session's lifetime on the host's clock; payment connections
+/// have none. The caller places it on its own clock, from before this call.
 pub(crate) async fn connect_work(
     transport: &IrohTransport,
     application: Option<(&ClientProfile, &ProducerSigningKey)>,
-) -> Result<Option<tokio::time::Instant>, WireStatus> {
+) -> Result<Option<Duration>, WireStatus> {
     tokio::time::timeout(TIMEOUT, async {
         let (mut send, mut recv) = transport
             .connection()
@@ -302,7 +309,7 @@ pub(crate) async fn connect_work(
                 handshake::Framing::Substream,
             )
             .await
-            .map(|(deadline, _)| Some(deadline))
+            .map(|(lifetime, _)| Some(lifetime))
         } else {
             send.write_all(&[PAYMENT]).await.map_err(|_| denied())?;
             send.shutdown().await.map_err(|_| denied())?;
