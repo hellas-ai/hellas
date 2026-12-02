@@ -109,7 +109,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         )
         .await;
         let payment = mount.clone();
-        let mount = crate::work_router::WorkRouter::both(mount, grants.clone());
+        let mount = crate::work_router::WorkRouter::both(mount, grants.clone(), hellas_channel::test_support::context());
         let offer = SignedOffer::sign(
             Offer {
                 network: network(),
@@ -239,6 +239,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 server.bound_sockets(),
                 client_endpoint.clone(),
                 trust.clone(),
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )),
             client,
             observer: None,
@@ -257,7 +258,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let mut args = session.args.clone();
         let descriptor = session.descriptor.clone();
         let policy = session.policy.clone();
-        let dialer = std::mem::replace(&mut session.dialer, Arc::new(ProviderDialer::new(server.id(), server.bound_sockets(), client_endpoint.clone(), trust.clone())));
+        let dialer = std::mem::replace(&mut session.dialer, Arc::new(ProviderDialer::new(server.id(), server.bound_sockets(), client_endpoint.clone(), trust.clone(), std::sync::Arc::new(hellas_channel::test_support::context()))));
         drop(session);
         let store = fixture.store(Role::Client).await;
         args.content = store.content_store();
@@ -317,6 +318,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 application,
                 journal_root: location,
                 control_timeout: Duration::from_secs(5),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             GrantTransport::Remote(client_endpoint.clone()),
         )
@@ -375,6 +377,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             server.bound_sockets(),
             client_endpoint.clone(),
             wrong,
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         ));
         assert!(dialer.work().await.is_err());
         let dialer = Arc::new(ProviderDialer::new(
@@ -382,6 +385,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             server.bound_sockets(),
             client_endpoint.clone(),
             trust,
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         ));
         assert!(dialer.work().await.is_err());
         assert_eq!(

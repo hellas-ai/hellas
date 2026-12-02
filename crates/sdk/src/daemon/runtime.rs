@@ -275,6 +275,7 @@ impl Runtime {
                     self.options.signer.clone(),
                     &self.options.home,
                     self.consumer_endpoint().await?,
+                    self.options.context.child("grant_work"),
                 )?;
                 let advertised = match &backend.state {
                     BackendState::Grant(grant) => grant.policy.backend_evaluator.as_ref(),

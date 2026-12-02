@@ -184,6 +184,7 @@ impl Fixture {
             application: self.application.clone(),
             journal_root: hellas_private::StoreLocation::for_test(&self.root.path().join("client")),
             control_timeout: Duration::from_secs(10),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         }
     }
 

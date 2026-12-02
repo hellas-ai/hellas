@@ -49,7 +49,7 @@ impl FetchProvider for TlsResponses {
                 request.body.as_bytes().to_vec(),
                 &request.idempotency_key(),
                 "TLS fixture",
-                std::sync::Arc::new(hellas_channel::test_support::context()),
+                std::sync::Arc::new(context()),
             )
             .await
         })
@@ -167,7 +167,7 @@ use {
     hellas_authority::test_support::Node, hellas_authority::test_support::authority,
     hellas_authority::test_support::ids, hellas_channel::test_support::Rights,
     hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::PROVIDER,
-    hellas_channel::test_support::actors::ROOT,
+    hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::context,
 };
 const ROOT_GRANT: GrantId = ids::ROOT_GRANT;
 const ALLOWANCE: GrantId = GrantId([7; 16]);
@@ -241,10 +241,7 @@ impl ShareFixtureBuilder {
             credential: CredentialSecret::from_parts(app_secret.id(), *app_secret.expose_secret()),
             local: None,
         });
-        let node = hellas_authority::node::NodeCoordinator::new(
-            world.store,
-            hellas_channel::test_support::context(),
-        );
+        let node = hellas_authority::node::NodeCoordinator::new(world.store, context());
         hellas_authority::test_support::common_node::apply_configuration(&node, &configuration)
             .await;
         let mut executor = hellas_executor::ExecutorSpawnConfig::new(
@@ -255,12 +252,9 @@ impl ShareFixtureBuilder {
         executor.fetch_queue_capacity = 0;
         let backend = hellas_sdk::BackendEntry {
             backend: hellas_sdk::Backend::fetch(
-                hellas_executor::Executor::spawn_configured(
-                    executor,
-                    hellas_channel::test_support::context(),
-                )
-                .await
-                .unwrap(),
+                hellas_executor::Executor::spawn_configured(executor, context())
+                    .await
+                    .unwrap(),
                 configuration.resources()[0].invocation_policy.clone(),
             ),
             evaluator: None,
@@ -360,6 +354,7 @@ impl ShareFixtureBuilder {
                 control_timeout: std::time::Duration::from_millis(
                     pinned.offer().grant.max_job_millis.get(),
                 ),
+                context: std::sync::Arc::new(context()),
                 target: pinned,
                 principal: hellas_channel::test_support::subject_of(client_identity.node_key()),
                 signer: Arc::new(client_identity.node_key().clone()),
@@ -617,7 +612,7 @@ fn runtime(
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
-        context: hellas_channel::test_support::context(),
+        context: context(),
         prover,
         chain: hellas_chain::chain_dir::ChainDir::open(
             &home,

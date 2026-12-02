@@ -9,7 +9,7 @@ fn peer(n: u32) -> EndpointId {
 #[test]
 fn attempts_refill_independently_and_authenticated_sessions_return_their_tokens() {
     let admission = UnverifiedAdmission::default();
-    let now = Instant::now();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     for _ in 0..64 {
         admission.admit(peer(0), now).unwrap().authenticated();
     }
@@ -40,7 +40,7 @@ fn attempts_refill_independently_and_authenticated_sessions_return_their_tokens(
 #[test]
 fn a_full_map_refuses_new_endpoints_and_prunes_only_idle_unheld_buckets() {
     let admission = UnverifiedAdmission::default();
-    let now = Instant::now();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     let held = admission.admit(peer(0), now).unwrap();
     for n in 1..MAX_PEERS as u32 {
         drop(admission.admit(peer(n), now).unwrap());

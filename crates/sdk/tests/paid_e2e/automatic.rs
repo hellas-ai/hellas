@@ -486,7 +486,11 @@ impl Provider {
             funding_refusal: funding_refusal.clone(),
             funding_requests: funding_requests.clone(),
         };
-        let router = WorkRouter::both(work, grants.clone());
+        let router = WorkRouter::both(
+            work,
+            grants.clone(),
+            hellas_channel::test_support::context(),
+        );
         let open = Arc::new(hellas_sdk::ProviderOpen::new(key, enrollment.clone(), None).unwrap());
         let server = endpoint.clone();
         let serving = tokio::spawn(async move {
@@ -2193,6 +2197,7 @@ fn grant_composition<'a>(
             }),
             journal_root: location.clone(),
             control_timeout: Duration::from_secs(10),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         };
         let transport = bind_paid_endpoint(iroh::SecretKey::generate())
             .await

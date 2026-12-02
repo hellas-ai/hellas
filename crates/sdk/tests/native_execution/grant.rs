@@ -103,6 +103,7 @@ async fn granted_compute_executes_through_the_native_facade() {
         }),
         journal_root: location,
         control_timeout: Duration::from_secs(5),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let environment = hellas_channel::test_support::channel::environment();
     let content = super::source_content([environment.canonical_bytes().unwrap()]).await;
@@ -253,6 +254,7 @@ async fn local_grant_session_executes_without_http() {
         application: profile,
         journal_root: location,
         control_timeout: Duration::from_secs(5),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let mut session = attempt
         .open_grant_session(

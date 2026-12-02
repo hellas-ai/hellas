@@ -292,6 +292,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     server.bound_sockets(),
                     endpoint.clone(),
                     trust.clone(),
+                    std::sync::Arc::new(hellas_channel::test_support::context()),
                 )),
                 client,
                 observer: None,

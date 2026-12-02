@@ -96,8 +96,12 @@ impl Pair {
         let identity = principal(1).1;
         let (server, client) = tokio::join!(router.accept_iroh(&self.incoming, proof()), async {
             self.open().await;
-            crate::work_router::connect_work(&self.outgoing, application.map(|a| (a, &identity)))
-                .await
+            crate::work_router::connect_work(
+                &self.outgoing,
+                application.map(|a| (a, &identity)),
+                &hellas_channel::test_support::context(),
+            )
+            .await
         },);
         client.unwrap();
         server.unwrap()
@@ -124,6 +128,7 @@ async fn funding_is_fixed_for_the_authenticated_connection() {
                 f.calls.clone(),
             )),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         for grant in [false, true] {
             let pair = Pair::new().await;
@@ -177,7 +182,7 @@ async fn funding_is_fixed_for_the_authenticated_connection() {
 async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
     async {
         let f = Fixture::new().await;
-        let router = WorkRouter::grants(f.service.clone());
+        let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
         for attack in [
             ApplicationAttack::Identity,
             ApplicationAttack::Audience,
@@ -280,6 +285,7 @@ async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
                 f.calls.clone(),
             )),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         for attack in [
             FundingAttack::BeforeOpen,
@@ -326,7 +332,7 @@ async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
 #[tokio::test]
 async fn revoked_credentials_are_rejected_before_work_body_decoding() {
     let f = Fixture::new().await;
-    let router = WorkRouter::grants(f.service.clone());
+    let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
     let pair = Pair::new().await;
     let server = pair.admit(&router, Some(&f.application)).await;
     let node = f.service.node();
@@ -366,6 +372,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::default(),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         // Share endpoint runtimes while keeping all 128 QUIC connections live.
         let provider = Pair::endpoint(2, true).await;
@@ -389,6 +396,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
                     crate::work_router::connect_work(
                         &pair.outgoing,
                         application.map(|a| (a, &identity)),
+                        &hellas_channel::test_support::context(),
                     )
                     .await
                 });
@@ -436,7 +444,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
 async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
     async {
         let f = Fixture::new().await;
-        let router = WorkRouter::grants(f.service.clone());
+        let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
         let provider = Pair::endpoint(2, true).await;
         let first = Pair::endpoint(20, false).await;
         let second = Pair::endpoint(21, false).await;
@@ -509,6 +517,7 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
                 Default::default(),
                 std::sync::Arc::new(crate::test_support::SoftwareOnly),
             ),
+            Arc::new(hellas_channel::test_support::context()),
         )
         .with_application(f.application.clone(), Arc::new(principal(1).1));
         let dialing = tokio::spawn(async move { link.work().await });
@@ -618,7 +627,10 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
         };
         let pair = Pair::new().await;
         let server = pair
-            .admit(&WorkRouter::grants(f.service.clone()), Some(&profile))
+            .admit(
+                &WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context()),
+                Some(&profile),
+            )
             .await;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let transport = Arc::new(IrohTransport::new(pair.incoming.connection().clone()));

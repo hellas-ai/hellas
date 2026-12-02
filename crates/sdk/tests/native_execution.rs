@@ -42,6 +42,7 @@ mod speech;
 #[path = "paid_e2e/tracked.rs"]
 mod tracked;
 
+use commonware_runtime::Clock as _;
 use std::sync::Arc;
 use std::time::Duration;
 

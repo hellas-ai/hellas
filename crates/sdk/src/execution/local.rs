@@ -89,7 +89,8 @@ pub(crate) async fn run(
     input: &JobInput,
     policy: &InvocationPolicy,
     signer: &ProducerSigningKey,
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<std::time::SystemTime>,
     stop: &Stop,
     observers: ExecutionObservers,
 ) -> Result<Completed> {
@@ -122,6 +123,7 @@ pub(crate) async fn run(
         });
     }
     let events = before_proposal(
+        context,
         deadline,
         stop,
         None,

@@ -859,6 +859,7 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
             requester,
             &fixture.gateway.signer,
             fixture.gateway.backends["test"].use_session(),
+            fixture.gateway.jobs.context(),
         );
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
@@ -935,6 +936,7 @@ async fn disconnect_during_control_does_not_propose() {
             requester,
             &fixture.gateway.signer,
             fixture.gateway.backends["test"].use_session(),
+            fixture.gateway.jobs.context(),
         );
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
@@ -1076,6 +1078,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     };
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let signer = ProducerSigningKey::generate();
+    let context = hellas_channel::test_support::context();
     let run = |attempt| {
         let delivered = delivered.clone();
         Executor {
@@ -1089,6 +1092,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
             settle: false,
         }
         .run(
+            &context,
             &job,
             &signer,
             None,

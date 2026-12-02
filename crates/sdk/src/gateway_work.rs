@@ -997,11 +997,18 @@ impl ExecutorGateway {
         let session_use = inner.use_session();
         let (requester, stream) = Requester::<E, WorkGatewayError>::new(request_job.clone());
         let signer = self.signer.clone();
+        let jobs = self.jobs.clone();
         request_job
             .spawn(id, async move {
                 let _permit = permit;
                 if let Err(error) = inner
-                    .run(request, requester.clone(), &signer, session_use)
+                    .run(
+                        request,
+                        requester.clone(),
+                        &signer,
+                        session_use,
+                        jobs.context(),
+                    )
                     .await
                 {
                     requester.emit(Err(error));
@@ -1093,12 +1100,14 @@ impl Backend {
         });
     }
 
+    /// Runs one request on the gateway's `context`.
     async fn run<E: GatewayEvent>(
         &self,
         request: WorkRequest,
         requester: Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
         session_use: Option<SessionUse>,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<(), WorkGatewayError> {
         use crate::execution::AttemptError;
         let stop = requester.stop();
@@ -1107,14 +1116,15 @@ impl Backend {
                 ExecutionError::Local(error.clone()),
             ))),
             BackendState::Paid(target) => {
-                self.run_paid(target, &request, &stop, &requester, signer)
+                self.run_paid(target, &request, &stop, &requester, signer, context)
                     .await
             }
             BackendState::Grant(target) => {
-                self.run_grant(target, &request, &stop, &requester).await
+                self.run_grant(target, &request, &stop, &requester, context)
+                    .await
             }
             BackendState::Fetch { .. } | BackendState::Local { .. } => match self.job(&request) {
-                Ok(job) => self.run_here(&job, stop, &requester, signer).await,
+                Ok(job) => self.run_here(&job, stop, &requester, signer, context).await,
                 Err(error) => Err(AttemptError::PreProposal(Box::new(error))),
             },
         };
@@ -1157,10 +1167,12 @@ impl Backend {
         stop: crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
         use crate::execution::AttemptError;
         let result = Executor::new(self.clone())
             .run(
+                context,
                 job,
                 signer,
                 None,
@@ -1182,8 +1194,9 @@ impl Backend {
         stop: &crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
-        use crate::execution::{AttemptError, PaidOpen, before_proposal, open_paid_session};
+        use crate::execution::{AttemptError, PaidOpen, open_paid_session, unless_stopped};
         use std::sync::atomic::Ordering;
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
         let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
@@ -1194,13 +1207,12 @@ impl Backend {
             owner,
             ..
         } = target;
-        let mut guard = before_proposal(None, stop, None, target.session.lock()).await?;
+        let mut guard = unless_stopped(stop, None, target.session.lock()).await?;
         if self.down.load(Ordering::Acquire) && guard.is_some() {
             return Err(pre(ExecutionError::RecoveryRequired));
         }
         if guard.is_none() {
-            let opened = before_proposal(
-                None,
+            let opened = unless_stopped(
                 stop,
                 None,
                 Box::pin(async {
@@ -1247,7 +1259,7 @@ impl Backend {
             request,
             price,
             signer,
-            (None, stop, requester.observers(), &proposed),
+            (context, None, stop, requester.observers(), &proposed),
             None,
         )
         .await?;
@@ -1262,8 +1274,9 @@ impl Backend {
         request: &WorkRequest,
         stop: &crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
-        use crate::execution::{AttemptError, before_proposal};
+        use crate::execution::{AttemptError, unless_stopped};
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
         let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
         let GrantBackend {
@@ -1272,7 +1285,7 @@ impl Backend {
             policy,
             ..
         } = target;
-        let mut guard = before_proposal(None, stop, None, target.channel.session.lock()).await?;
+        let mut guard = unless_stopped(stop, None, target.channel.session.lock()).await?;
         if guard
             .as_ref()
             .is_some_and(|session| !session.reusable_with(options))
@@ -1296,7 +1309,7 @@ impl Backend {
             return Err(pre(ExecutionError::RecoveryRequired));
         }
         if guard.is_none() {
-            let opened = before_proposal(None, stop, None, async {
+            let opened = unless_stopped(stop, None, async {
                 let mut session =
                     crate::grant_client::GrantSession::open(options.clone(), transport.clone())
                         .await?;
@@ -1314,7 +1327,7 @@ impl Backend {
             crate::execution::SessionSource::Shared(&target.channel.session),
             request,
             policy.resource,
-            (None, stop, requester.observers(), &proposed),
+            (context, None, stop, requester.observers(), &proposed),
             None,
         )
         .await?;

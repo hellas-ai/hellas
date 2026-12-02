@@ -145,6 +145,7 @@ impl Fixture {
             journal_root: location,
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         }
     }
     async fn session(&self) -> crate::grant_client::GrantSession {
@@ -387,13 +388,16 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
         let transport = IrohTransport::new(connection);
         let signer = principal(2).1;
         let provider = provider_enrollment(2);
-        let server = crate::work_router::WorkRouter::grants(service)
-            .accept_iroh(
-                &transport,
-                crate::test_identity::OpenProof(provider.clone(), signer),
-            )
-            .await
-            .unwrap();
+        let server = crate::work_router::WorkRouter::grants(
+            service,
+            hellas_channel::test_support::context(),
+        )
+        .accept_iroh(
+            &transport,
+            crate::test_identity::OpenProof(provider.clone(), signer),
+        )
+        .await
+        .unwrap();
         while let Some(inbound) = transport.accept().await.unwrap() {
             Dispatcher::<IrohTransport>::dispatch(&server, inbound)
                 .await

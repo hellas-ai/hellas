@@ -151,7 +151,8 @@ impl Jobs {
         self.now().duration_since(started).unwrap_or_default()
     }
 
-    pub(crate) fn context(&self) -> &commonware_runtime::tokio::Context {
+    /// The gateway's runtime, which times the work it runs.
+    pub fn context(&self) -> &commonware_runtime::tokio::Context {
         &self.context
     }
 

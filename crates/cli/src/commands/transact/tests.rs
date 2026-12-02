@@ -53,9 +53,11 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
     .unwrap();
     let endpoint = context.paid_endpoint().await.unwrap();
     let result: crate::commands::CliResult<()> = context
-        .command(bounded(Some(Duration::from_millis(1)), async |deadline| {
-            within(deadline, std::future::pending()).await
-        }))
+        .command(bounded(
+            &context.context,
+            Some(Duration::ZERO),
+            async |deadline| within(&context.context, deadline, std::future::pending()).await,
+        ))
         .await;
     assert!(
         result

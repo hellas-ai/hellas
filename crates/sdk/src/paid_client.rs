@@ -711,6 +711,7 @@ impl PaidWorkSession {
             args.provider_addrs.clone(),
             endpoint,
             trust,
+            args.context.clone(),
         ));
         let mut setup = SetupEndpoint::new(
             store,

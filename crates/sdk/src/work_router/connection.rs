@@ -81,13 +81,13 @@ impl WorkRouter {
         let exporter = transport.open_exporter().map_err(|_| denied())?;
         let mut unverified = Some(
             self.unverified
-                .admit(lease.connection.remote_id(), tokio::time::Instant::now())?,
+                .admit(lease.connection.remote_id(), self.context.current())?,
         );
         let pending = self
             .pending
             .try_acquire()
             .map_err(|_| admission::capacity())?;
-        let (funding, expiry) = tokio::time::timeout(TIMEOUT, async {
+        let handshake = async {
             let inbound = transport
                 .accept()
                 .await
@@ -162,9 +162,11 @@ impl WorkRouter {
                 }
                 _ => Err(denied()),
             }
-        })
-        .await
-        .map_err(|_| denied())??;
+        };
+        let (funding, expiry) = tokio::select! {
+            handshake = handshake => handshake?,
+            () = self.context.sleep(TIMEOUT) => return Err(denied()),
+        };
         drop(pending);
         let connection = lease.connection.clone();
         let cancellation = lease.cancellation.clone();
@@ -287,8 +289,9 @@ impl ConnectionWork {
 pub(crate) async fn connect_work(
     transport: &IrohTransport,
     application: Option<(&ClientProfile, &ProducerSigningKey)>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<Option<Duration>, WireStatus> {
-    tokio::time::timeout(TIMEOUT, async {
+    let handshake = async {
         let (mut send, mut recv) = transport
             .connection()
             .open_bi()
@@ -318,9 +321,11 @@ pub(crate) async fn connect_work(
             }
             eof(&mut recv).await.map(|()| None)
         }
-    })
-    .await
-    .map_err(|_| denied())?
+    };
+    tokio::select! {
+        result = handshake => result,
+        () = context.sleep(TIMEOUT) => Err(denied()),
+    }
 }
 
 fn binding(context: &TransportContext, authorization: GrantId) -> Result<Digest, WireStatus> {

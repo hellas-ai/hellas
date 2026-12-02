@@ -1,7 +1,7 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
-use commonware_runtime::Supervisor as _;
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
@@ -20,7 +20,7 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 mod client;
@@ -372,13 +372,14 @@ use hellas_sdk::home::select_attempt;
 #[cfg(test)]
 use hellas_sdk::{home::select_policy, transact::PaidAttemptPath};
 
-/// One deadline for the whole command, from `--timeout`; without one, wait
-/// until it is done.
+/// One deadline for the whole command, from `--timeout` on the command's
+/// clock; without one, wait until it is done.
 async fn bounded<T>(
+    context: &commonware_runtime::tokio::Context,
     timeout: Option<Duration>,
-    work: impl AsyncFnOnce(Option<tokio::time::Instant>) -> super::CliResult<T>,
+    work: impl AsyncFnOnce(Option<SystemTime>) -> super::CliResult<T>,
 ) -> super::CliResult<T> {
-    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = timeout.map(|timeout| context.current() + timeout);
     work(deadline).await.map_err(|error| {
         match (timeout, error.downcast_ref::<ExecutionError>()) {
             (Some(timeout), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => {
@@ -393,14 +394,18 @@ async fn bounded<T>(
 
 /// Preparation under the command's deadline.
 async fn within<T>(
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     work: impl std::future::Future<Output = super::CliResult<T>>,
 ) -> super::CliResult<T> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, work)
-            .await
-            .map_err(|_| ExecutionError::Stopped(RequestStopped::Deadline))?,
-        None => work.await,
+    let Some(deadline) = deadline else {
+        return work.await;
+    };
+    tokio::select! {
+        result = work => result,
+        () = context.sleep_until(deadline) => {
+            Err(ExecutionError::Stopped(RequestStopped::Deadline).into())
+        }
     }
 }
 
@@ -803,8 +808,9 @@ async fn run_quoted(
     evidence: impl FnOnce(&Path) -> Option<PathBuf>,
     present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<()> + Send,
 ) -> super::CliResult<()> {
-    bounded(client.timeout, async |deadline| {
+    bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(
                 client,
@@ -815,7 +821,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.quote_price()).await?;
+            let price = within(&context.context, deadline, target.quote_price()).await?;
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -866,8 +872,9 @@ async fn run_job(
         .clone()
         .or_else(|| job.require_apple_cdhash.clone());
     let assurance = effective.assurance.unwrap_or_default().max(job.assurance());
-    bounded(client.timeout, async |deadline| {
+    bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(&effective, context, job.price(), assurance),
         )
@@ -893,7 +900,7 @@ async fn execute(
     context: &Context,
     target: &mut ResolvedBackend,
     job: &Job,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<SystemTime>,
     evidence: Option<&Path>,
     present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
 ) -> super::CliResult<()> {
@@ -907,7 +914,9 @@ async fn execute(
     let job = &job
         .clone()
         .with_source_hints(hellas_store::content::SourceHints::new(sources)?);
-    let (executor, provider) = within(deadline, target.executor(client, context, job)).await?;
+    let runtime = &context.context;
+    let (executor, provider) =
+        within(runtime, deadline, target.executor(client, context, job)).await?;
     let stop = hellas_sdk::execution::stop_on(async {
         let _ = tokio::signal::ctrl_c().await;
     });
@@ -924,6 +933,7 @@ async fn execute(
     };
     let completed = executor
         .run(
+            runtime,
             job,
             &context.producer,
             deadline,
@@ -946,8 +956,9 @@ async fn execute(
 pub async fn run(args: TransactArgs, context: &Context) -> super::CliResult<()> {
     // Load every input before network activity or an owner approval.
     let Some(job) = args.job.as_deref() else {
-        return bounded(args.client.timeout, async |deadline| {
-            within(deadline, client::settle(&args.client, context)).await
+        let runtime = &context.context;
+        return bounded(runtime, args.client.timeout, async |deadline| {
+            within(runtime, deadline, client::settle(&args.client, context)).await
         })
         .await;
     };
@@ -993,14 +1004,15 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
     let contract = args.contract()?;
     let assurance = args.client.assurance.unwrap_or_default();
     let target = args.target;
-    bounded(args.client.timeout, async |deadline| {
+    bounded(&context.context, args.client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(&args.client, context, args.pay.unwrap_or(0), assurance),
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.quote_price()).await?;
+            let price = within(&context.context, deadline, target.quote_price()).await?;
             let policy = target.backend.policy().cloned();
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;

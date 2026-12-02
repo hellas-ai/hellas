@@ -5,9 +5,8 @@ use iroh::EndpointId;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
-use tokio::time::Instant;
 
 const BURST: u32 = 8;
 const REFILL: Duration = Duration::from_secs(2);
@@ -16,11 +15,16 @@ const MAX_PEERS: usize = 512;
 struct Bucket {
     tokens: u32,
     active: u32,
-    refilled: Instant,
+    refilled: SystemTime,
 }
 impl Bucket {
-    fn refill(&mut self, now: Instant) {
-        let count = now.saturating_duration_since(self.refilled).as_nanos() / REFILL.as_nanos();
+    /// A clock set back refills nothing.
+    fn refill(&mut self, now: SystemTime) {
+        let count = now
+            .duration_since(self.refilled)
+            .unwrap_or(Duration::ZERO)
+            .as_nanos()
+            / REFILL.as_nanos();
         if count >= u128::from(BURST) {
             self.tokens = BURST;
             self.refilled = now;
@@ -39,7 +43,7 @@ impl UnverifiedAdmission {
     pub(super) fn admit(
         &self,
         peer: EndpointId,
-        now: Instant,
+        now: SystemTime,
     ) -> Result<UnverifiedConnection, WireStatus> {
         let mut buckets = self
             .0

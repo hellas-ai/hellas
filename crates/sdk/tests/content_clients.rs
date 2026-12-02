@@ -82,7 +82,10 @@ async fn serve_work(
         .iter()
         .map(ToString::to_string)
         .collect();
-    let router = hellas_sdk::work_router::WorkRouter::grants(f.service.clone());
+    let router = hellas_sdk::work_router::WorkRouter::grants(
+        f.service.clone(),
+        hellas_channel::test_support::context(),
+    );
     let proof = hellas_sdk::ProviderOpen::new(Arc::new(principal(2).1), f.enrollment.clone(), None)
         .unwrap();
     let endpoint = server.clone();

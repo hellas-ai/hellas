@@ -239,7 +239,11 @@ impl Bound {
             open_identity: self.open.clone(),
             node,
             setup: self.paid.setup.clone(),
-            work: WorkRouter::both(self.paid.work.clone(), self.grants.clone()),
+            work: WorkRouter::both(
+                self.paid.work.clone(),
+                self.grants.clone(),
+                context.child("work"),
+            ),
             control,
             content,
         };

@@ -4,7 +4,7 @@ use super::*;
 async fn refused_and_malformed_paid_requests_do_not_return_admission_tokens() {
     let admission = admission::UnverifiedAdmission::default();
     let peer = iroh::SecretKey::generate().public();
-    let now = tokio::time::Instant::now();
+    let now = std::time::SystemTime::UNIX_EPOCH;
     for n in 0..8 {
         let connection = ConnectionWork {
             funding: Funding::Payment(MountedWork::default()),

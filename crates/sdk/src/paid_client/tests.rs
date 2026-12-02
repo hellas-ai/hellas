@@ -424,6 +424,7 @@ async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance
                 .await
                 .unwrap(),
             trust,
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         );
         let setup = dialer.setup().await.expect("setup authenticates");
         let work = dialer.work().await.expect("work authenticates");

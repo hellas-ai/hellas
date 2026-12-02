@@ -3,6 +3,7 @@ use crate::gateway_work::WorkRequest;
 use crate::job::{Job, JobInput};
 use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
 use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
+use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
 use hellas_channel::model::grant::ChannelId;
 use hellas_channel::model::work::PrivateRecord;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 mod executor;
 pub use executor::Executor;
@@ -21,8 +23,6 @@ pub mod local;
 const GRANT_ATTEMPT_FORMAT: &str = "hellas.grant-attempt.v1";
 /// Format tag of a persisted completion receipt.
 const WORK_COMPLETION_FORMAT: &str = "hellas.work-completion.v1";
-/// Retained paid work must not monopolize a channel a new request needs.
-const PAID_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionTerms {
@@ -468,38 +468,56 @@ pub type Delivery<'a> = Box<
 
 #[derive(Default)]
 pub struct Controls<'a> {
-    /// One absolute deadline over queueing, execution, delivery and report.
-    pub deadline: Option<tokio::time::Instant>,
+    /// One deadline over queueing, execution, delivery and report, on the
+    /// clock of the session that runs it.
+    pub deadline: Option<SystemTime>,
     pub stop: Option<Stop>,
     pub observers: ExecutionObservers,
     pub deliver: Option<Delivery<'a>>,
 }
 
-/// `operation` under `deadline`.
+/// `operation` until `deadline`, waited on `context`.
 pub(crate) async fn within<T>(
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, operation)
-            .await
-            .map_err(|_| RequestStopped::Deadline),
-        None => Ok(operation.await),
+    let Some(deadline) = deadline else {
+        return Ok(operation.await);
+    };
+    tokio::select! {
+        biased;
+        output = operation => Ok(output),
+        () = context.sleep_until(deadline) => Err(RequestStopped::Deadline),
     }
 }
 
-/// Run `operation` under `deadline`, abandoning it on `stop` unless
-/// `proposed` says its proposal may already have left this process.
+/// Run `operation` until `deadline`, abandoning it on `stop` unless
+/// `proposed` says its proposal may already have left this process. An
+/// operation is not started once its deadline has passed.
 pub(crate) async fn before_proposal<T>(
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     stop: &Stop,
     proposed: Option<&AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+    if deadline.is_some_and(|deadline| context.current() >= deadline) {
         return Err(RequestStopped::Deadline);
     }
-    let operation = within(deadline, operation);
+    // Boxed: the operation is a whole open or run, which must not be copied
+    // through both frames.
+    let operation = Box::pin(within(context, deadline, operation));
+    unless_stopped(stop, proposed, operation).await?
+}
+
+/// Run `operation`, abandoning it on `stop` unless `proposed` says its
+/// proposal may already have left this process.
+pub(crate) async fn unless_stopped<T>(
+    stop: &Stop,
+    proposed: Option<&AtomicBool>,
+    operation: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, RequestStopped> {
     tokio::pin!(operation);
     tokio::select! {
         biased;
@@ -507,9 +525,9 @@ pub(crate) async fn before_proposal<T>(
             if !proposed.is_some_and(|proposed| proposed.load(Ordering::Acquire)) {
                 return Err(RequestStopped::Disconnected);
             }
-            operation.await
+            Ok(operation.await)
         }
-        result = &mut operation => result,
+        result = &mut operation => Ok(result),
     }
 }
 
@@ -730,22 +748,24 @@ impl ExecutionSession<'_> {
         let proposed = Arc::new(AtomicBool::new(false));
         let completed = match (self, terms) {
             (Self::Paid(session), ExecutionTerms::Paid { price }) => {
+                let context = session.context().clone();
                 run_paid(
                     SessionSource::Direct(session),
                     request,
                     price,
                     signer,
-                    (deadline, &stop, observers, &proposed),
+                    (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
                 )
                 .await?
             }
             (Self::Grant(session), ExecutionTerms::Grant { resource }) => {
+                let context = session.context().clone();
                 run_grant(
                     SessionSource::Direct(session),
                     request,
                     resource,
-                    (deadline, &stop, observers, &proposed),
+                    (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
                 )
                 .await?
@@ -789,8 +809,11 @@ impl<S> SessionBorrow<'_, S> {
     }
 }
 
+/// The request's deadline and the clock it is waited on, its stop, its
+/// observers, and whether its proposal may have left.
 type RunControls<'a> = (
-    Option<tokio::time::Instant>,
+    &'a commonware_runtime::tokio::Context,
+    Option<SystemTime>,
     &'a Stop,
     ExecutionObservers,
     &'a Arc<AtomicBool>,
@@ -801,11 +824,11 @@ pub(crate) async fn run_paid(
     request: &WorkRequest,
     price: u64,
     signer: &ProducerSigningKey,
-    (deadline, stop, observers, proposed): RunControls<'_>,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
     let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(deadline, stop, None, source.borrow()).await?;
+    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let input = request
         .admitted(
@@ -833,9 +856,8 @@ pub(crate) async fn run_paid(
     // never proposes this request, so its failure leaves fallback open. A
     // tracked attempt recovers only itself.
     if recover && !tracked && session.needs_recovery() {
-        let bound = tokio::time::Instant::now() + PAID_RECOVERY_TIMEOUT;
-        let deadline = Some(deadline.map_or(bound, |deadline| deadline.min(bound)));
         before_proposal(
+            context,
             deadline,
             stop,
             None,
@@ -850,6 +872,7 @@ pub(crate) async fn run_paid(
         .await
         .map_err(pre)?;
     let result = before_proposal(
+        context,
         deadline,
         stop,
         Some(proposed),
@@ -884,6 +907,7 @@ pub(crate) async fn run_paid(
     };
     drop(held);
     let collected = within(
+        context,
         deadline,
         result.collect(
             observers.progress.as_ref(),
@@ -893,8 +917,9 @@ pub(crate) async fn run_paid(
     )
     .await?
     .map_err(committed)?;
-    let mut held = within(deadline, source.borrow()).await?;
-    let result = within(deadline, held.get().map_err(committed)?.pay(collected))
+    let mut held = within(context, deadline, source.borrow()).await?;
+    let session = held.get().map_err(committed)?;
+    let result = within(context, deadline, session.pay(collected))
         .await?
         .map_err(committed)?;
     if let Some(purchase) = purchase {
@@ -940,11 +965,11 @@ pub(crate) async fn run_grant(
     mut source: SessionSource<'_, crate::grant_client::GrantSession>,
     request: &WorkRequest,
     resource: ResourceId,
-    (deadline, stop, observers, proposed): RunControls<'_>,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
     let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(deadline, stop, None, source.borrow()).await?;
+    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let tracker = match attempt.as_deref_mut() {
         Some(attempt) => {
@@ -957,7 +982,7 @@ pub(crate) async fn run_grant(
         None => None,
     };
     let assurance = session.assurance();
-    before_proposal(deadline, stop, None, async {
+    before_proposal(context, deadline, stop, None, async {
         if recover {
             session.recover().await?;
         }
@@ -992,6 +1017,7 @@ pub(crate) async fn run_grant(
     .map_err(pre)?;
     let content = input.content();
     let result = before_proposal(
+        context,
         deadline,
         stop,
         Some(proposed),
@@ -1015,13 +1041,15 @@ pub(crate) async fn run_grant(
     })?;
     drop(held);
     let collected = within(
+        context,
         deadline,
         result.collect(observers.progress, observers.accepted),
     )
     .await?
     .map_err(committed)?;
-    let mut held = within(deadline, source.borrow()).await?;
-    let result = within(deadline, held.get().map_err(committed)?.complete(collected))
+    let mut held = within(context, deadline, source.borrow()).await?;
+    let session = held.get().map_err(committed)?;
+    let result = within(context, deadline, session.complete(collected))
         .await?
         .map_err(committed)?;
     drop(held);

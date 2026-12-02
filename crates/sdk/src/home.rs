@@ -258,6 +258,7 @@ impl Home {
                     Arc::new(self.producer.clone()),
                     &self.home,
                     self.grant_endpoint().await?,
+                    commonware_runtime::Supervisor::child(&self.context, "grant_work"),
                 )
             }
             TargetSpec::Paid(options) => {
@@ -317,6 +318,7 @@ pub(crate) fn access_target(
     signer: Arc<ProducerSigningKey>,
     home: &StoreLocation,
     endpoint: iroh::Endpoint,
+    context: commonware_runtime::tokio::Context,
 ) -> anyhow::Result<Target> {
     let principal = bundle.subject;
     let (offers, application) = bundle.into_parts();
@@ -357,6 +359,7 @@ pub(crate) fn access_target(
             application: Arc::new(application),
             journal_root: home.child(data_root(home, &principal)?).child("channels"),
             control_timeout: Duration::from_secs(90),
+            context: Arc::new(context),
         },
         crate::grant_client::GrantTransport::Remote(endpoint),
     ))

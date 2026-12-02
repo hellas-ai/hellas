@@ -390,7 +390,11 @@ async fn exchange_routed_setup(
             open_identity: test_remote_execution(),
             node: handler,
             setup,
-            work: WorkRouter::both(MountedWork::default(), host.world.service.clone()),
+            work: WorkRouter::both(
+                MountedWork::default(),
+                host.world.service.clone(),
+                hellas_channel::test_support::context(),
+            ),
             control: crate::node_control::NodeControl::new(host.world.service.node()),
             content,
         }
@@ -2401,7 +2405,7 @@ impl RunningPaidNode {
                         open_identity: execution,
                         node: node_handler,
                         setup,
-                        work: WorkRouter::payment(work),
+                        work: WorkRouter::payment(work, hellas_channel::test_support::context()),
                         control,
                         content,
                     })

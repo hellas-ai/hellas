@@ -93,7 +93,8 @@ async fn paid_concurrency(cancel: bool) {
             )
             .await
             .unwrap();
-        let mount = crate::work_router::WorkRouter::payment(mount);
+        let mount =
+            crate::work_router::WorkRouter::payment(mount, hellas_channel::test_support::context());
         let (bundle, producer) = enrollment(server.id());
         let trust = hellas_client::ProviderTrustAnchor::new(
             bundle.content_id(),
@@ -157,6 +158,7 @@ async fn paid_concurrency(cancel: bool) {
                 server.bound_sockets(),
                 endpoint.clone(),
                 trust,
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )),
             client,
             observer: None,
@@ -535,6 +537,7 @@ pub(crate) async fn cached_paid_backend() -> (
             vec![],
             endpoint.clone(),
             options.trust(),
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         )),
         args: options,
         descriptor: fixture.descriptor.clone(),
