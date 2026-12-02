@@ -3029,6 +3029,42 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
     );
 }
 
+#[tokio::test]
+async fn recovery_answers_a_contest_when_its_peer_route_is_already_mounted() {
+    let existing = temp();
+    write_setup_journal(existing.path()).await;
+    write_contested_channel(existing.path()).await;
+    let routes = MountedWork::default();
+    let _existing_runner = runner(existing.path(), provider_policy(), &routes).await;
+    let occupied = routes
+        .service(
+            &vouched_context(default_route_peer()),
+            descriptor().channel().id(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let recovered = temp();
+    write_setup_journal(recovered.path()).await;
+    let start = write_contested_channel(recovered.path()).await;
+    let mount = MountedWork::default();
+    mount.mount(first_route_peer(), &occupied).await.unwrap();
+    let mut runner = runner(recovered.path(), provider_policy(), &mount).await;
+    let chain = Chain::single();
+    chain.set_snapshot(ready_channel_snapshot(
+        RESPONSE_HEIGHT,
+        Some(pending_contest(false)),
+    ));
+    assert!(runner.tick(&chain).await);
+    assert_eq!(responded(&chain), start);
+    assert!(
+        occupied
+            .with_state(|state| state.close_responded().is_none())
+            .await
+            .unwrap()
+    );
+}
+
 /// No source retains the blocks that hold the channel's Close. The clock
 /// records the close as unverifiable, settles its receipt so, and stops
 /// driving the channel instead of suspending it forever.

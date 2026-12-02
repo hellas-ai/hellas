@@ -821,8 +821,7 @@ enum Driven {
     /// The channel this setup mounted, including the recovery authority
     /// needed to finish a job accepted before a process restart.
     Channel(Box<DrivenChannel>),
-    /// The setup ended, or its mount was refused. Nothing left to
-    /// drive.
+    /// The setup ended without a funded channel.
     Done,
 }
 
@@ -1061,9 +1060,6 @@ impl SetupClock {
                             .await
                         {
                             warn!(setup, %error, "the mounted channel could not be bound");
-                            if !matches!(self.driven, Driven::Channel(_)) {
-                                self.driven = Driven::Done;
-                            }
                             return true;
                         }
                         // Service close duties at the mounted cursor. New work
@@ -1151,9 +1147,10 @@ impl SetupClock {
             driver: mount.driver.clone(),
             close_requested: false,
         }));
-        match self.route_peer {
-            Some(peer) => mount.mount(peer, &service).await?,
-            None => warn!(setup, "channel is driven without a peer route"),
+        if let Some(peer) = self.route_peer
+            && let Err(error) = mount.mount(peer, &service).await
+        {
+            warn!(setup, %error, "driving channel without its peer route");
         }
         Ok(())
     }
