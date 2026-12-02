@@ -31,7 +31,7 @@ use commonware_glue::stateful::{
 };
 use commonware_p2p::{AddressableManager, authenticated::lookup};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
+use commonware_runtime::{Clock, Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
 use commonware_storage::mmr;
 use commonware_utils::{N3f1, NZU64, ordered::Set};
 use futures::FutureExt;
@@ -56,6 +56,14 @@ const PROBE_WAIT: Duration = Duration::from_secs(30);
 /// How long the floor probe waits for f + 1 replies before asking again.
 const PROBE_RETRY: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first wait before redialling a relay that failed or disconnected.
+const RELAY_RETRY_MIN: Duration = Duration::from_secs(1);
+/// Redials back off to the chain's shared reconnect cap.
+const RELAY_RETRY_MAX: Duration =
+    Duration::from_millis(crate::node::replication::MAX_RETRY_DELAY_MS);
+/// A relay connection that lasted this long was healthy: losing it restarts
+/// the backoff at its minimum.
+const RELAY_HEALTHY: Duration = Duration::from_secs(60);
 
 fn random_private_key() -> ed25519::PrivateKey {
     let mut raw = [0u8; 32];
@@ -1299,10 +1307,10 @@ fn run(
                 let light_client = light_client.clone();
                 let activity_tx = activity_tx.clone();
                 let rpc_state = light_client_rpc_state.clone();
-                ::tokio::spawn(async move {
-                    let mut retry = Duration::from_secs(1);
+                context.child("relay").spawn(move |context| async move {
+                    let mut retry = RELAY_RETRY_MIN;
                     loop {
-                        let connected_at = Instant::now();
+                        let connected_at = context.current();
                         info!(%relay_url, "connecting light client relay");
                         match serve_light_client_relay(
                             &relay_url,
@@ -1319,14 +1327,11 @@ fn run(
                                 warn!(%relay_url, %error, "light client relay connection failed");
                             }
                         }
-                        let next_retry = if connected_at.elapsed() >= Duration::from_secs(60) {
-                            Duration::from_secs(1)
-                        } else {
-                            retry.saturating_mul(2).min(Duration::from_secs(30))
-                        };
-                        #[expect(clippy::disallowed_methods, reason = "inventory class C: exponential backoff after relay disconnect or failure")]
-                        ::tokio::time::sleep(retry).await;
-                        retry = next_retry;
+                        if context.current() >= connected_at + RELAY_HEALTHY {
+                            retry = RELAY_RETRY_MIN;
+                        }
+                        context.sleep(retry).await;
+                        retry = retry.saturating_mul(2).min(RELAY_RETRY_MAX);
                     }
                 })
             })
