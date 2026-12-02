@@ -94,7 +94,6 @@ impl OfferChain {
 }
 
 pub(super) struct OfferAllocator {
-    pub needs_restart: std::sync::atomic::AtomicBool,
     pub config: WorkRunnerConfig,
     pub chain: Arc<OfferChain>,
     pub authority: hellas_authority::node::NodeCoordinator,
@@ -111,9 +110,19 @@ type OfferCall = (
     oneshot::Sender<Result<RequestOfferResponse, WireStatus>>,
 );
 
+enum Allocation {
+    Reply(RequestOfferResponse),
+    Write(Box<Offer>, tokio::sync::mpsc::OwnedPermit<SetupClock>),
+}
+
+type Worker = (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), MountError>>,
+);
+
 pub(super) struct AutomaticOffers {
     calls: tokio::sync::mpsc::Sender<OfferCall>,
-    worker: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    worker: Mutex<Option<Worker>>,
     registry: OfferRegistry,
 }
 
@@ -137,16 +146,30 @@ impl AutomaticOffers {
                         Some((request, context, reply)) => {
                             // Once accepted, finish durable allocation even if the
                             // RPC caller disconnects. Only this worker allocates.
-                            let result = Box::pin(allocator.request(request, context, &allocator.mount)).await;
-                            if result.is_err() {
-                                allocator.chain.forget().await;
-                            }
+                            let result = match Box::pin(allocator.request(request, context)).await {
+                                Ok(Allocation::Reply(response)) => Ok(response),
+                                Ok(Allocation::Write(offer, adoption)) => {
+                                    match Box::pin(allocator.write(*offer, adoption)).await {
+                                        Ok(_) if allocator.adopt.is_closed() => Err(unavailable("paid observer stopped")),
+                                        Ok(offer) => granted(&offer),
+                                        Err(error) => {
+                                            let _ = reply.send(Err(unavailable(&error)));
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                Err(status) => {
+                                    allocator.chain.forget().await;
+                                    Err(status)
+                                }
+                            };
                             let _ = reply.send(result);
                         }
                         None => break,
                     },
                 }
             }
+            Ok(())
         });
         Self {
             calls,
@@ -167,14 +190,21 @@ impl AutomaticOffers {
         answer.await.map_err(unavailable)?
     }
 
+    pub async fn stopped(&self) {
+        self.calls.closed().await;
+    }
+
     pub async fn shutdown(&self) -> Result<(), MountError> {
         let worker = self.worker.lock().map_err(|_| MountError::Poisoned)?.take();
-        if let Some((stop, task)) = worker {
-            let _ = stop.send(());
-            task.await.map_err(MountError::OfferWorker)?;
-        }
+        let result = match worker {
+            Some((stop, task)) => {
+                let _ = stop.send(());
+                task.await.map_err(MountError::OfferWorker)?
+            }
+            None => Ok(()),
+        };
         self.registry.lock().await.clear();
-        Ok(())
+        result
     }
 }
 
@@ -187,13 +217,13 @@ fn invalid() -> WireStatus {
 fn unavailable(error: impl std::fmt::Display) -> WireStatus {
     WireStatus::new(hellas_wire::WireCode::Unavailable, error.to_string())
 }
-fn refused(refusal: OfferRefusal) -> Result<RequestOfferResponse, WireStatus> {
-    Ok(RequestOfferResponse {
+fn refused(refusal: OfferRefusal) -> Result<Allocation, WireStatus> {
+    Ok(Allocation::Reply(RequestOfferResponse {
         outcome: Some(Outcome::Refused(refusal.to_wire().map_err(unavailable)?)),
-    })
+    }))
 }
 /// The terms refused by `by`'s limits, logged as this provider reads it.
-fn refused_terms(by: Side, refusal: TermsRefusal) -> Result<RequestOfferResponse, WireStatus> {
+fn refused_terms(by: Side, refusal: TermsRefusal) -> Result<Allocation, WireStatus> {
     let terms = TermsRefused { by, refusal };
     debug!(refusal = %terms.read_by(Side::B), "offer terms refused");
     refused(OfferRefusal::Terms(terms))
@@ -211,7 +241,7 @@ fn quote(
     terms: &ChannelTerms,
     observed_height: BlockHeight,
     input_count: usize,
-) -> Result<RequestOfferResponse, WireStatus> {
+) -> Result<Allocation, WireStatus> {
     let required = terms
         .funding_value(
             Side::A,
@@ -225,7 +255,7 @@ fn quote(
         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
     )
     .map_err(unavailable)?;
-    Ok(RequestOfferResponse {
+    Ok(Allocation::Reply(RequestOfferResponse {
         outcome: Some(Outcome::Quote(Quote {
             provider_channel_policy: bytes,
             channel_terms: hellas_channel::model::work::encode_kernel(terms),
@@ -233,7 +263,7 @@ fn quote(
             input_count: u32::try_from(input_count).map_err(|_| invalid())?,
             funding_value: required,
         })),
-    })
+    }))
 }
 
 fn offer_is_live(
@@ -255,18 +285,11 @@ fn offer_is_live(
 }
 
 impl OfferAllocator {
-    pub async fn request(
+    async fn request(
         &self,
         request: RequestOfferRequest,
         context: TransportContext,
-        mount: &MountedSetup,
-    ) -> Result<RequestOfferResponse, WireStatus> {
-        if self
-            .needs_restart
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(unavailable("offer allocation requires journal recovery"));
-        }
+    ) -> Result<Allocation, WireStatus> {
         let peer = context.vouched_peer().ok_or_else(invalid)?.0;
         let exporter = context.open_exporter.ok_or_else(invalid)?;
         let principal: [u8; 33] = request
@@ -380,7 +403,7 @@ impl OfferAllocator {
                     {
                         return Err(invalid());
                     }
-                    return granted(offer);
+                    return granted(offer).map(Allocation::Reply);
                 }
                 held.push(state);
             }
@@ -594,54 +617,53 @@ impl OfferAllocator {
         );
         let proposal =
             ChannelSetup::offer(self.config.network(), allocation, terms).map_err(unavailable)?;
-        let adoption = self.adopt.try_reserve().map_err(unavailable)?;
-        let addresses = self.settings.borrow().addresses.clone();
-        let provisioned = provision_offer(
+        let adoption = self
+            .adopt
+            .clone()
+            .try_reserve_owned()
+            .map_err(unavailable)?;
+        self.authority
+            .check_provider(&self.provider)
+            .await
+            .map_err(unavailable)?;
+        let offer = Offer::plan(
             ProvisionOptions {
-                network: self.config.network(),
                 proposal,
                 journal_root: self.config.journal_root(),
                 policy,
                 peer,
                 settlement_key: self.config.settlement_key.clone(),
                 provider: self.provider.clone(),
-                addresses,
+                addresses: self.settings.borrow().addresses.clone(),
             },
-            &self.authority,
             &held,
-            &self.needs_restart,
         )
-        .await
         .map_err(unavailable)?;
-        let store = SetupStore::open(
-            &self.config.journal_root(),
-            self.config.network(),
-            provisioned.setup_id,
-            Side::B,
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .map_err(unavailable)?;
-        let (clock, service, _) =
-            WorkRunner::adopt_setup(&self.config, store, mount).map_err(unavailable)?;
-        self.registry
-            .lock()
+        Ok(Allocation::Write(Box::new(offer), adoption))
+    }
+
+    // Once the journal write begins, recovery must account for this reservation
+    // before any other request can be served.
+    async fn write(
+        &self,
+        offer: Offer,
+        adoption: tokio::sync::mpsc::OwnedPermit<SetupClock>,
+    ) -> Result<SignedPaidOffer, MountError> {
+        let (store, signed) = offer
+            .journal()
             .await
-            .insert(provisioned.setup_id, service);
+            .map_err(|error| MountError::OfferAllocation(Box::new(error)))?;
+        let (clock, service, _) = WorkRunner::adopt_setup(&self.config, store, &self.mount)
+            .map_err(|error| MountError::OfferAllocation(Box::new(error)))?;
+        self.registry.lock().await.insert(clock.setup_id, service);
         adoption.send(clock);
-        if self.adopt.is_closed() {
-            return Err(unavailable("paid observer stopped"));
-        }
-        self.needs_restart
-            .store(false, std::sync::atomic::Ordering::Release);
-        granted(&provisioned.offer)
+        Ok(signed)
     }
 }
 
 #[derive(Clone)]
 struct ProvisionOptions {
     proposal: ChannelSetup,
-    network: NetworkId,
     journal_root: StoreLocation,
     policy: ProviderChannelPolicy,
     peer: [u8; 32],
@@ -650,32 +672,16 @@ struct ProvisionOptions {
     addresses: Vec<String>,
 }
 
-async fn provision_offer(
-    options: ProvisionOptions,
-    authority: &hellas_authority::node::NodeCoordinator,
-    held: &[SetupState],
-    write_started: &std::sync::atomic::AtomicBool,
-) -> Result<Provisioned> {
-    authority.check_provider(&options.provider).await?;
-    let offer = Offer::plan(options, held)?;
-    offer.journal(write_started).await
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Provisioned {
-    setup_id: SetupId,
-    offer: SignedPaidOffer,
-}
-
 /// A planned offer held until its setup journal records it.
 struct Offer {
-    options: ProvisionOptions,
-    proposal: ChannelSetup,
+    journal_root: StoreLocation,
+    peer: [u8; 32],
+    signed: SignedPaidOffer,
 }
 
 impl Offer {
     fn plan(options: ProvisionOptions, held: &[SetupState]) -> Result<Self> {
-        let proposal = options.proposal.clone();
+        let proposal = options.proposal;
         for state in held {
             if state.setup_id() == proposal.setup_id() {
                 return Err(ProvisionError::SetupCollision(proposal.setup_id()));
@@ -694,15 +700,6 @@ impl Offer {
                 });
             }
         }
-        Ok(Self { options, proposal })
-    }
-
-    async fn journal(self, write_started: &std::sync::atomic::AtomicBool) -> Result<Provisioned> {
-        let Self { options, proposal } = self;
-        let setup_id = proposal.setup_id();
-        let network = options.network;
-        let journal_root = options.journal_root;
-        let peer = options.peer;
         let offer = SignedPaidOffer::sign(
             hellas_channel::model::offer::PaidOffer {
                 provider: options.provider,
@@ -712,9 +709,21 @@ impl Offer {
             },
             &options.settlement_key,
         )?;
-        // A failed open, append or replay can leave a committed reservation.
-        // Preflight reads and signatures above this boundary cannot do so.
-        write_started.store(true, std::sync::atomic::Ordering::Release);
+        Ok(Self {
+            journal_root: options.journal_root,
+            peer: options.peer,
+            signed: offer,
+        })
+    }
+
+    async fn journal(self) -> Result<(SetupStore, SignedPaidOffer)> {
+        let Self {
+            journal_root,
+            peer,
+            signed: offer,
+        } = self;
+        let setup_id = offer.offer().proposal.setup_id();
+        let network = offer.offer().proposal.network();
         {
             let mut store = open_provider_journal(&journal_root, network, setup_id).await?;
             let written = store
@@ -733,7 +742,7 @@ impl Offer {
 
         // Reopen with the same replay and signature checks used at startup.
         let reopened = open_provider_journal(&journal_root, network, setup_id).await?;
-        let state = reopened.into_state().await;
+        let state = reopened.state();
         if state.revision() != Some(1) {
             return Err(ProvisionError::JournalReplay {
                 root: journal_root.into_path_buf(),
@@ -744,7 +753,7 @@ impl Offer {
             .offer()
             .map(|(_, offer)| offer.clone())
             .ok_or(ProvisionError::MissingProposal(setup_id))?;
-        Ok(Provisioned { setup_id, offer })
+        Ok((reopened, offer))
     }
 }
 
@@ -766,8 +775,6 @@ enum ProvisionError {
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error(transparent)]
-    Authority(#[from] hellas_authority::work_store::grant::NodeStoreError),
-    #[error(transparent)]
     Offer(#[from] hellas_channel::model::offer::PaidOfferError),
     #[error("provider setup {} has no retained revision", hex::encode(.0.to_bytes()))]
     MissingProposal(SetupId),
@@ -782,14 +789,6 @@ enum ProvisionError {
         root: PathBuf,
         source: hellas_channel::work_store::WorkStoreError,
     },
-    #[error(transparent)]
-    Setup(#[from] hellas_channel::work_handshake::SetupExchangeError),
-    #[error(transparent)]
-    Query(#[from] hellas_chain::QueryError),
-    #[error(transparent)]
-    Config(#[from] crate::work_config::WorkConfigError),
-    #[error(transparent)]
-    BlockSource(#[from] hellas_channel::work_close::BlockSourceError),
 }
 
 #[cfg(test)]

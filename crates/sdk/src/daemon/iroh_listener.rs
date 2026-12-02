@@ -239,15 +239,16 @@ impl Bound {
         let (quiesce, quiesced) = watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
         let mut admission = crate::transport_admission::Admission::new();
-        loop {
+        let offers_stopped = loop {
             let incoming = tokio::select! {
                 biased;
-                _ = stop.wait_for(|stop| *stop) => break,
+                _ = stop.wait_for(|stop| *stop) => break false,
+                _ = self.paid.setup.offers_stopped() => break true,
                 completed = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(error)) = completed { tracing::warn!(%error, "iroh connection failed"); }
                     continue;
                 }
-                incoming = self.endpoint.accept() => match incoming { Some(incoming) => incoming, None => break },
+                incoming = self.endpoint.accept() => match incoming { Some(incoming) => incoming, None => break false },
             };
             if tasks.len() >= 128 {
                 incoming.refuse();
@@ -268,7 +269,7 @@ impl Bound {
                     tracing::warn!(%error, "iroh request failed");
                 }
             });
-        }
+        };
         if let Some(discovery) = discovery {
             discovery.shutdown().await;
         }
@@ -281,6 +282,10 @@ impl Bound {
         let grants = self.grants.shutdown().await;
         self.endpoint.close().await;
         grants?;
+        if offers_stopped {
+            self.paid.shutdown().await?;
+            return Err("paid offer allocator stopped".into());
+        }
         Ok(())
     }
 }

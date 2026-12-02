@@ -140,6 +140,8 @@ impl Drop for WorkWatcher {
 pub enum MountError {
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
+    #[error("offer allocation requires journal recovery: {0}")]
+    OfferAllocation(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("offer worker failed")]
     OfferWorker(#[source] tokio::task::JoinError),
     #[error("payment mount lock is poisoned")]
@@ -697,6 +699,13 @@ impl MountedSetup {
         }
         Ok(())
     }
+    pub(crate) async fn offers_stopped(&self) {
+        match self.1.get() {
+            Some(offers) => offers.stopped().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Releases every setup, including after a poisoned mount lock.
     pub async fn clear_all(&self) -> Result<(), MountError> {
         let (setups, result) = match self.0.lock() {
@@ -1698,7 +1707,6 @@ impl WorkRunner {
         self.setup_mount
             .1
             .set(AutomaticOffers::spawn(OfferAllocator {
-                needs_restart: Default::default(),
                 config: self.config.clone(),
                 chain,
                 authority,

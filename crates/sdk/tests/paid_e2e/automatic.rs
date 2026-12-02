@@ -577,14 +577,18 @@ impl Provider {
                 .map(TransportAddr::Ip),
         )
     }
-    async fn shutdown(mut self) {
+    async fn stop(mut self) -> Result<(), hellas_sdk::paid_provider::PaidProviderError> {
         self.endpoint.close().await;
-        tokio::time::timeout(Duration::from_secs(30), self.clock.shutdown())
+        let result = tokio::time::timeout(Duration::from_secs(30), self.clock.shutdown())
             .await
-            .unwrap()
             .unwrap();
         self.serving.await.unwrap();
         self.content.close().await;
+        result
+    }
+
+    async fn shutdown(self) {
+        self.stop().await.unwrap();
     }
 }
 
@@ -1840,7 +1844,12 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         "an ambiguous durable failure cannot be followed by another allocation"
     );
     let port = provider.port();
-    provider.shutdown().await;
+    assert!(matches!(
+        provider.stop().await,
+        Err(hellas_sdk::paid_provider::PaidProviderError::Mount(
+            hellas_sdk::paid_provider::MountError::OfferAllocation(_)
+        ))
+    ));
     provider = Provider::start(
         root.path(),
         config.clone(),
