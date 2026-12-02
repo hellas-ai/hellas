@@ -370,6 +370,20 @@ fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig 
 }
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
+    use hellas_channel::model::paid_policy::{OneWayTerms, Stake};
+    let [a, b] = OneWayTerms {
+        price: PRICE,
+        jobs: (CLIENT_FUNDING - CLIENT_DEPOSIT) / PRICE,
+        buyer: Stake {
+            deposit: CLIENT_DEPOSIT,
+            understate: CLIENT_DEPOSIT,
+            miss: 0,
+        },
+        provider: Stake::default(),
+        violation: 0,
+    }
+    .sides()
+    .unwrap();
     hellas_channel::model::paid_policy::PaidPolicy {
         timing: hellas_kernel::ChannelTiming {
             admission: 16,
@@ -385,35 +399,9 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
         invocation_policy: work_policy(),
         fixed_price: PRICE,
         offers: hellas_channel::model::paid_policy::OfferPolicy {
-            fee_payer: hellas_kernel::Side::A,
-            a: hellas_kernel::SideTerms {
-                cap: CLIENT_FUNDING - CLIENT_DEPOSIT,
-                deposit: CLIENT_DEPOSIT,
-                penalty: hellas_kernel::Penalty {
-                    understate: CLIENT_DEPOSIT,
-                    miss: 0,
-                    violation: 0,
-                },
-                route: hellas_kernel::PenaltyRoute {
-                    award: CLIENT_DEPOSIT,
-                    remainder: None,
-                },
-                job_price_max: 0,
-            },
-            b: hellas_kernel::SideTerms {
-                cap: 0,
-                deposit: 0,
-                penalty: hellas_kernel::Penalty {
-                    understate: 0,
-                    miss: 0,
-                    violation: 0,
-                },
-                route: hellas_kernel::PenaltyRoute {
-                    award: 0,
-                    remainder: None,
-                },
-                job_price_max: PRICE,
-            },
+            fee_payer: OneWayTerms::FEE_PAYER,
+            a,
+            b,
             channel_lifetime_blocks: CHANNEL_LIFETIME,
             max_open_offers: 2,
             // The fixture chain seals far faster than a watcher polls.

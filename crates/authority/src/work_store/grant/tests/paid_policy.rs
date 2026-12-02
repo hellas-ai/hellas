@@ -10,21 +10,21 @@ use {
 };
 
 fn paid() -> PaidPolicy {
-    use hellas_kernel::{ChannelTiming, Penalty, PenaltyRoute, Side, SideTerms};
-    let side = |cap, deposit, understate, job_price_max| SideTerms {
-        cap,
-        deposit,
-        penalty: Penalty {
-            understate,
+    use hellas_channel::model::paid_policy::{OneWayTerms, Stake};
+    use hellas_kernel::ChannelTiming;
+    let [a, b] = OneWayTerms {
+        price: 10,
+        jobs: 10,
+        buyer: Stake {
+            deposit: 101,
+            understate: 101,
             miss: 0,
-            violation: 0,
         },
-        route: PenaltyRoute {
-            award: deposit,
-            remainder: None,
-        },
-        job_price_max,
-    };
+        provider: Stake::default(),
+        violation: 0,
+    }
+    .sides()
+    .unwrap();
     PaidPolicy {
         timing: ChannelTiming {
             admission: 1,
@@ -40,9 +40,9 @@ fn paid() -> PaidPolicy {
         invocation_policy: policy().invocation_policy,
         fixed_price: 10,
         offers: OfferPolicy {
-            fee_payer: Side::A,
-            a: side(100, 101, 101, 0),
-            b: side(0, 0, 0, 10),
+            fee_payer: OneWayTerms::FEE_PAYER,
+            a,
+            b,
             channel_lifetime_blocks: 200,
             max_open_offers: 2,
             min_response_wait_ms: 7_500,

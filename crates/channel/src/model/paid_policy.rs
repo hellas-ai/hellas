@@ -122,6 +122,53 @@ pub struct OfferPolicy {
     pub redelegate_payout: bool,
 }
 
+/// What one side of a one-way channel posts: a deposit, all of which its
+/// proven fault awards the other side, and the penalties it backs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stake {
+    pub deposit: u64,
+    pub understate: u64,
+    pub miss: u64,
+}
+
+/// A one-way paid channel: A pays the fees and buys up to `jobs` jobs at
+/// `price`; B does those jobs, buys none, and alone can forfeit
+/// `violation` for a proven violation. No forfeit names a remainder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneWayTerms {
+    pub price: u64,
+    pub jobs: u64,
+    pub buyer: Stake,
+    pub provider: Stake,
+    pub violation: u64,
+}
+
+impl OneWayTerms {
+    pub const FEE_PAYER: Side = Side::A;
+
+    /// Side A's terms, then B's. `None` when `price × jobs` overflows.
+    pub fn sides(self) -> Option<[SideTerms; 2]> {
+        let side = |stake: Stake, cap, violation, job_price_max| SideTerms {
+            cap,
+            deposit: stake.deposit,
+            penalty: Penalty {
+                understate: stake.understate,
+                miss: stake.miss,
+                violation,
+            },
+            route: PenaltyRoute {
+                award: stake.deposit,
+                remainder: None,
+            },
+            job_price_max,
+        };
+        Some([
+            side(self.buyer, self.price.checked_mul(self.jobs)?, 0, 0),
+            side(self.provider, 0, self.violation, self.price),
+        ])
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Side")]
 pub(super) enum SideName {
