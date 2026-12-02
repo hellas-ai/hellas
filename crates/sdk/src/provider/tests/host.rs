@@ -63,13 +63,20 @@ impl Host {
         transport_enrollment(&self.transport_key)
     }
     pub fn options(&self, addresses: Vec<String>) -> GrantSessionOptions {
+        self.options_for_generation(addresses, 0)
+    }
+    pub fn options_for_generation(
+        &self,
+        addresses: Vec<String>,
+        generation: u64,
+    ) -> GrantSessionOptions {
         let provider = self.enrollment();
         let signed = SignedOffer::sign(
             Offer {
                 network: network(),
                 provider: provider.clone(),
                 grant: self.allowance.clone(),
-                generation: 0,
+                generation,
                 sequence: 1,
                 valid_until: UnixMillis(u64::MAX),
                 addresses,

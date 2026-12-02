@@ -693,7 +693,9 @@ impl GrantSession {
         let old = self.options.target.trust();
         let next = options.target.trust();
         let application = &self.options.application;
-        old.expected_genesis == next.expected_genesis
+        self.store.channel().generation >= options.target.offer().generation
+            && self.options.journal_root == options.journal_root
+            && old.expected_genesis == next.expected_genesis
             && old.required_assurance == next.required_assurance
             && old.policy() == next.policy()
             && application.authority == options.application.authority

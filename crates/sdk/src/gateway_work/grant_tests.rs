@@ -1490,6 +1490,51 @@ async fn resources_from_one_grant(concurrent: bool) {
 }
 
 #[tokio::test]
+async fn resources_with_different_offer_generations_share_the_current_journal() {
+    let mut fixture = FixtureBuilder {
+        two_resources: true,
+        ..Fixture::builder().with_budget(100)
+    }
+    .build()
+    .await;
+    fixture
+        .command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+    fixture.result(None).await.unwrap();
+
+    let backend = crate::Backend::grant(
+        fixture.backend().policy.clone(),
+        fixture
+            .host
+            .options_for_generation(fixture.remote.addresses(), 1),
+        fixture.backend().transport.clone(),
+    );
+    let next = ExecutorGateway::prepare(
+        [(
+            "test".into(),
+            BackendEntry {
+                backend,
+                evaluator: None,
+                max_in_flight: std::num::NonZeroUsize::MIN,
+            },
+        )]
+        .into(),
+        fixture.gateway.signer.clone(),
+        fixture.gateway.jobs.clone(),
+        Some(&fixture.gateway),
+        &["second".into()].into(),
+    );
+    fixture.gateway.retire(&next).await.unwrap();
+    fixture.gateway = next;
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 3);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn sharing_a_channel_does_not_reuse_replaced_credentials() {
     let fixture = Fixture::builder().with_budget(100).build().await;
     fixture.result(None).await.unwrap();

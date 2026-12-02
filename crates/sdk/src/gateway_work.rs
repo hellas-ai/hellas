@@ -528,7 +528,16 @@ pub(crate) struct GrantChannel {
     down: Arc<std::sync::atomic::AtomicBool>,
     error: Arc<std::sync::Mutex<Option<String>>>,
 }
-type GrantChannels = std::collections::BTreeMap<hellas_auth::Digest, std::sync::Weak<GrantChannel>>;
+// Standing resolves every offer generation for this client to the current channel.
+#[derive(PartialEq, Eq, Hash)]
+struct GrantChannelKey {
+    journal_root: std::path::PathBuf,
+    network: hellas_kernel::NetworkId,
+    provider: hellas_rpc::ContentId,
+    grant: hellas_auth::authority::GrantId,
+    client: hellas_authority::model::grant::ChannelClient,
+}
+type GrantChannels = std::collections::HashMap<GrantChannelKey, std::sync::Weak<GrantChannel>>;
 struct SessionUse(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for SessionUse {
     fn drop(&mut self) {
@@ -536,19 +545,21 @@ impl Drop for SessionUse {
     }
 }
 impl GrantBackend {
-    fn channel_id(&self) -> Option<hellas_authority::model::grant::ChannelId> {
-        Some(
-            self.options
-                .target
-                .offer()
-                .channel(hellas_authority::model::grant::ChannelClient {
-                    principal: self.options.principal,
-                    node: hellas_auth::authority::NodeKey::from_public_key(
-                        self.options.signer.public_key(),
-                    )
-                    .ok()?,
-                }),
-        )
+    fn channel_key(&self) -> Option<GrantChannelKey> {
+        let offer = self.options.target.offer();
+        Some(GrantChannelKey {
+            journal_root: self.options.journal_root.as_path().to_owned(),
+            network: offer.network,
+            provider: offer.provider.content_id(),
+            grant: offer.grant.id,
+            client: hellas_authority::model::grant::ChannelClient {
+                principal: self.options.principal,
+                node: hellas_auth::authority::NodeKey::from_public_key(
+                    self.options.signer.public_key(),
+                )
+                .ok()?,
+            },
+        })
     }
 }
 
@@ -914,8 +925,8 @@ impl ExecutorGateway {
                 None => Arc::new(Semaphore::new(backend.capacity)),
             };
             if let BackendState::Grant(grant) = &mut backend.state {
-                if let Some(id) = grant.channel_id() {
-                    let retained = channels.entry(id.0).or_default();
+                if let Some(key) = grant.channel_key() {
+                    let retained = channels.entry(key).or_default();
                     if let Some(channel) = retained.upgrade() {
                         grant.channel = channel;
                     } else {
