@@ -9,7 +9,6 @@ pub mod configuration;
 pub mod pricing;
 pub mod records;
 pub mod resource;
-pub mod responses;
 pub mod standing;
 pub use hellas_channel::model::grant::{
     ChannelClient, ChannelId, GrantJobAuthorizationV1, grant_channel_id, grant_network,

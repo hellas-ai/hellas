@@ -14,6 +14,7 @@ fn http_policy(max_encoded_prepared_input: u32, max_upload_bytes: u64) -> Invoca
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::open_fetch(false, vec![]),
                 limits: FetchLimits {

@@ -2,10 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
-use hellas_authority::model::grant::responses::ResponsesResource;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
+use hellas_rpc::protocol::invocation::responses::ResponsesResource;
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -470,6 +470,11 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             max_output_events,
         }) => {
             validate_name(&name)?;
+            ensure!(
+                !document.backends.contains_key(&name)
+                    && !document.resources.iter().any(|r| r.name == name),
+                "backend or resource already exists"
+            );
             let resource = Resource::new(
                 name.clone(),
                 name.clone(),
@@ -1389,7 +1394,7 @@ mod tests {
             let policy = doc.resources[0]
                 .fetch_policy(&doc.backends["account"])
                 .unwrap()
-                .invocation_policy;
+                .paid_invocation_policy();
             let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
                 &policy.admissions[..]
             else {

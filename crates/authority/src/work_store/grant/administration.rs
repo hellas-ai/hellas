@@ -70,6 +70,22 @@ impl NodeStore {
         policy: Option<hellas_channel::model::paid_policy::PaidPolicy>,
         now: UnixMillis,
     ) -> Result<Revision, NodeStoreError> {
+        let (change, revision) = self.paid_change(caller, authorization, expected, policy, now)?;
+        if let Some(change) = change {
+            self.commit(now, change, true).await?;
+        } else {
+            self.state().check_shared_paid_policy()?;
+        }
+        Ok(revision)
+    }
+    fn paid_change(
+        &self,
+        caller: &AuthenticatedCaller,
+        authorization: Authorization,
+        expected: Option<Revision>,
+        policy: Option<hellas_channel::model::paid_policy::PaidPolicy>,
+        now: UnixMillis,
+    ) -> Result<(Option<Change>, Revision), NodeStoreError> {
         let authority = self.state().authority();
         authority.authorize_caller(
             caller,
@@ -100,7 +116,7 @@ impl NodeStore {
             (None, current) => current.is_none_or(|current| !current.enabled),
             _ => false,
         } {
-            return Ok(revision);
+            return Ok((None, revision));
         }
         let mutation = match policy {
             Some(policy) => {
@@ -115,9 +131,15 @@ impl NodeStore {
             }
             None => WorkMutation::DisablePaidPolicy { expected: revision },
         };
-        self.commit_work(caller, authorization, mutation, now)
-            .await?;
-        revision.next().ok_or(NodeStoreError::Malformed)
+        let change = Change::Work(WorkRecord {
+            caller: authority.record_caller(caller, now)?,
+            authorization,
+            mutation,
+        });
+        Ok((
+            Some(change),
+            revision.next().ok_or(NodeStoreError::Malformed)?,
+        ))
     }
 
     /// Callers verify the root proof first. Rebinding the bound enrollment is a
@@ -152,6 +174,37 @@ impl NodeStore {
         configuration: &crate::model::grant::configuration::NodeConfiguration,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
+        let changes = self.configuration_changes(expected, document, secrets, configuration)?;
+        self.commit_changes(now, changes, true).await
+    }
+
+    /// Reconcile the resource catalogue and owner-authorized paid terms in one frame.
+    pub(crate) async fn configure_with_paid(
+        &mut self,
+        document: crate::model::grant::configuration::ConfigurationDocument,
+        configuration: &crate::model::grant::configuration::NodeConfiguration,
+        caller: &AuthenticatedCaller,
+        authorization: Authorization,
+        paid: Option<hellas_channel::model::paid_policy::PaidPolicy>,
+        now: UnixMillis,
+    ) -> Result<(), NodeStoreError> {
+        let (paid, _) = self.paid_change(caller, authorization, None, paid, now)?;
+        let mut changes = self.configuration_changes(
+            document.revision,
+            document.document,
+            document.secrets,
+            configuration,
+        )?;
+        changes.extend(paid);
+        self.commit_changes(now, changes, true).await
+    }
+    fn configuration_changes(
+        &self,
+        expected: Revision,
+        document: String,
+        secrets: crate::model::grant::configuration::ConfigurationSecrets,
+        configuration: &crate::model::grant::configuration::NodeConfiguration,
+    ) -> Result<Vec<Change>, NodeStoreError> {
         self.check_authority()?;
         configuration.validate()?;
         let state = self.state();
@@ -198,7 +251,7 @@ impl NodeStore {
                     available: false,
                 }),
         );
-        self.commit_changes(now, changes, true).await
+        Ok(changes)
     }
 
     // The entry point checks before inspecting command data; commit rechecks the

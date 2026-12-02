@@ -356,6 +356,7 @@ assurance = "producer-signed"
     let policy = hellas_rpc::protocol::invocation::InvocationPolicy {
         admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
             admission: hellas_rpc::protocol::invocation::fetch::FetchAdmission {
+                responses: None,
                 contract: contract.clone(),
                 route: hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::open_fetch(
                     false,

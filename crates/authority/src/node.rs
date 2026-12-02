@@ -12,6 +12,22 @@ pub use host::{
     MachineCapacity, NodeStatus, host_resource, machine_resource,
 };
 
+/// Holds resource and paid-policy updates until a provider finishes authorizing a setup.
+pub struct PaidResourceApproval<'a>(EndpointGuard<'a, NodeStore>);
+
+impl PaidResourceApproval<'_> {
+    pub fn check(
+        &self,
+        policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+    ) -> Result<(), NodeStoreError> {
+        let state = self.0.state();
+        if !state.paid_policy().is_some_and(|p| p.enabled) {
+            return Err(crate::model::grant::records::GrantError::OutOfScope.into());
+        }
+        state.check_paid_resource(policy)
+    }
+}
+
 /// The key a client proves an authority session with.
 #[derive(Clone, Copy)]
 pub enum SessionKey<'a> {
@@ -112,12 +128,24 @@ impl NodeCoordinator {
         Ok(store.state().provider().ok().cloned())
     }
 
+    pub async fn paid_resource_approval(&self) -> Result<PaidResourceApproval<'_>, NodeStoreError> {
+        let store = self.writer().await?;
+        store.check_authority()?;
+        Ok(PaidResourceApproval(store))
+    }
+
     /// Current owner-approved paid terms; callers retain a snapshot per offer.
     pub async fn paid_policy(
         &self,
     ) -> Result<Option<hellas_channel::model::paid_policy::StoredPaidPolicy>, NodeStoreError> {
         let (store, _) = self.lock().await?;
-        Ok(store.state().paid_policy().cloned())
+        let state = store.state();
+        let mut policy = state.paid_policy().cloned();
+        // A journal may contain an earlier generic offer predating shared route bounds.
+        if let Some(policy) = &mut policy {
+            policy.enabled &= state.check_shared_paid_policy().is_ok();
+        }
+        Ok(policy)
     }
 
     /// Validate a host's configured enrollment before attaching a service.

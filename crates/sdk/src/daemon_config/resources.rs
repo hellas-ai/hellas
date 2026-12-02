@@ -1,6 +1,5 @@
 use super::*;
 use hellas_auth::{Digest, authority::Revision};
-use hellas_authority::model::grant::responses::ResponsesResource;
 use hellas_authority::model::grant::{
     configuration::{ConfiguredBudget, NodeConfiguration},
     pricing::{Pricing, UnitPrice},
@@ -9,6 +8,7 @@ use hellas_authority::model::grant::{
 };
 use hellas_client::model::ModelSpec;
 use hellas_gateway::Presentation;
+use hellas_rpc::protocol::invocation::responses::ResponsesResource;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits, Match};
 
 /// Operator terms for a named resource. Core derives the executable policy and

@@ -514,8 +514,8 @@ fn shared_document_requires_a_valid_key_and_redacts_it_from_the_echo() {
     echo.validate().unwrap();
 }
 
-fn responses_resource() -> hellas_authority::model::grant::responses::ResponsesResource {
-    hellas_authority::model::grant::responses::ResponsesResource {
+fn responses_resource() -> hellas_rpc::protocol::invocation::responses::ResponsesResource {
+    hellas_rpc::protocol::invocation::responses::ResponsesResource {
         model: "fixture".into(),
         max_output_tokens: 8,
         settings: Default::default(),

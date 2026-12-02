@@ -289,8 +289,8 @@ fn flattened_backend_and_route_reject_unknown_fields() {
 
 #[tokio::test]
 async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
-    use hellas_authority::model::grant::responses::ResponsesResource;
     use hellas_rpc::protocol::invocation::Admission;
+    use hellas_rpc::protocol::invocation::responses::ResponsesResource;
     let mut document = Document::default();
     document
         .add_upstream("models", "https://example.com/api", Some("key".into()))

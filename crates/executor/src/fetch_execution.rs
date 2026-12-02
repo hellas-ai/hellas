@@ -423,6 +423,7 @@ mod tests {
         let mut policy = InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
+                    responses: None,
                     contract: contract.clone(),
                     route: FetchRoutePolicy::sealed_route("http", "fetch").unwrap(),
                     limits: FetchLimits {

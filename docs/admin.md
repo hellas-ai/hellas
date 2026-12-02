@@ -533,12 +533,26 @@ as Released and cancels running work and delivery. Grant revocation, expiry
 and resource quarantine stop work under either option. There is no separate
 resource history or document file.
 
+Provision an OpenAI Platform Responses resource on the running provider with a private API key file.
+
+```sh
+hellas backend add-responses team --key-file ./platform.key --model configured-model \
+  --max-output-tokens 1024 --max-request-body-bytes 65536 --max-output-events 4096
+```
+
+The last two flags default to 65,536 body bytes and 4,096 streamed events. The
+protocol supports up to 2 MiB and 32,768 events, including the terminal event.
+The same fields are available as `limits.max_request_body_bytes` and
+`limits.max_output_events` on a Responses resource kind.
+
 Embedders use `hellas_share::ResponsesUpstream::configure` to add a Responses
 resource to a daemon document, then open `hellas_sdk::daemon::Core`.
 `hellas_share::prepare_grant` configures the recipient’s budgets and allowances
 and returns a device-bound bundle to store before issuing its credential.
 `hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
-approves a standing paid offer for the same catalogue policy. The terms file
+approves a fixed-price job offer for that named Responses resource. The signed
+offer binds its resource ID, exact route, model, settings, output-token ceiling
+and invocation limits. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
@@ -557,6 +571,11 @@ explicit fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` a
 Nonempty `reasoning_efforts` and `reasoning_summaries` sets require an explicit supported
 choice in every request; empty sets forbid explicit values. Configure revised limits
 through `Configure` with the next resource revision, then revise the allowance's selection.
+To change or remove a resource with an enabled paid offer, disable the standing
+policy first or provide matching resource and paid terms together at declarative
+startup. Before the provider countersigns funding, it verifies the retained
+offer against the current shared resource. Setups the provider has already
+countersigned can fund on chain and retain their signed terms.
 Work reserves each signed `max_output_tokens` against the output-token meter at every
 shared budget ancestor. After complete transcript verification, it charges the final
 output count and releases the unused reservation. Missing or invalid usage keeps the

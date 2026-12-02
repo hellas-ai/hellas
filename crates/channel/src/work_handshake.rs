@@ -218,7 +218,13 @@ impl SetupEndpoint {
     /// An empty offer is a caller that holds nothing and wants this
     /// endpoint's proposal. A replayed offer writes nothing and is
     /// answered with the same bytes.
-    async fn advance(&mut self, offered: &[u8]) -> Result<Vec<u8>, Refusal> {
+    async fn advance<G>(
+        &mut self,
+        offered: &[u8],
+        approve: impl AsyncFnOnce(
+            &hellas_rpc::protocol::invocation::InvocationPolicy,
+        ) -> Result<G, String>,
+    ) -> Result<Vec<u8>, Refusal> {
         if self
             .state()
             .end()
@@ -240,6 +246,11 @@ impl SetupEndpoint {
 
         if let Some(bundle) = self.state().bundle().filter(|b| b.revision() == 2).cloned() {
             let descriptor = self.admit(bundle.edge(), *bundle.terms())?;
+            // The caller holds its current policy through the irreversible
+            // countersignature and its durable close descriptor.
+            let _approval = approve(descriptor.invocation_policy())
+                .await
+                .map_err(|reason| Refusal::new(WorkRefusal::Declined, reason))?;
             let auth = self
                 .authorize(&bundle, Side::B)
                 .map_err(|e| Refusal::new(WorkRefusal::Invalid, e.to_string()))?;
@@ -485,7 +496,13 @@ impl SetupService {
     }
 
     /// Answers one exchange, or says why not.
-    async fn exchange(&self, request: &ExchangeSetupRequest) -> ExchangeSetupResponse {
+    pub async fn exchange_authorized<G>(
+        &self,
+        request: &ExchangeSetupRequest,
+        approve: impl AsyncFnOnce(
+            &hellas_rpc::protocol::invocation::InvocationPolicy,
+        ) -> Result<G, String>,
+    ) -> ExchangeSetupResponse {
         let outcome = match self.store().await {
             Ok(mut held) => {
                 let endpoint = &mut held.0;
@@ -495,7 +512,7 @@ impl SetupService {
                         "setup route names another channel",
                     ))
                 } else {
-                    endpoint.advance(&request.bundle).await
+                    endpoint.advance(&request.bundle, approve).await
                 }
             }
             // A handler panicked mid-commit while holding this. The
@@ -539,7 +556,7 @@ impl WorkSetupHandler for SetupService {
         _context: TransportContext,
     ) -> Result<impl Into<hellas_rpc::call::WithTrailer<ExchangeSetupResponse>> + Send, WireStatus>
     {
-        Ok(self.exchange(&request).await)
+        Ok(self.exchange_authorized(&request, async |_| Ok(())).await)
     }
 }
 

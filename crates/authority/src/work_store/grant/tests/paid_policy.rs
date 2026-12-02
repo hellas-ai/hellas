@@ -37,7 +37,7 @@ fn paid() -> PaidPolicy {
         }
         .into(),
         channel_policy: PaidChannelPolicy::one_way(40, 40),
-        invocation_policy: policy().invocation_policy,
+        invocation_policy: policy().paid_invocation_policy(),
         fixed_price: 10,
         offers: OfferPolicy {
             fee_payer: Side::A,
@@ -140,11 +140,30 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
             hellas_auth::authority::AuthorityError::StepUp
         ))
     ));
+    let mut unbounded = paid();
+    unbounded.invocation_policy = policy().invocation_policy;
+    assert!(
+        node.reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(unbounded))
+            .await
+            .is_err()
+    );
     assert!(node.paid_policy().await.unwrap().is_none());
     admin.command(command(0)).await.unwrap();
     let first = node.paid_policy().await.unwrap().unwrap();
     assert_eq!(first.policy, paid());
     assert_eq!(first.revision, Revision(1));
+    let before = node.configuration().await.unwrap().unwrap();
+    let mut sibling = policy();
+    sibling.name = "sibling".into();
+    sibling.resource = ResourceId(Digest::hash(b"sibling"));
+    let replacement = crate::test_support::common_node::configuration(vec![sibling]);
+    assert!(
+        node.configure_startup(before.clone(), &replacement)
+            .await
+            .is_err()
+    );
+    assert!(node.configuration().await.unwrap() == Some(before));
+
     assert!(matches!(
         node.reconcile_paid_policy(&daily, GrantId([0; 16]), Some(paid()))
             .await,
@@ -207,6 +226,13 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
         .unwrap();
     let disabled = node.paid_policy().await.unwrap().unwrap();
     assert!(!disabled.enabled);
+    assert!(
+        node.paid_resource_approval()
+            .await
+            .unwrap()
+            .check(&first.policy.invocation_policy)
+            .is_err()
+    );
     assert_eq!(disabled.revision, Revision(3));
     assert_eq!(disabled.policy_salt, current.policy_salt);
     admin

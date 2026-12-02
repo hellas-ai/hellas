@@ -534,6 +534,7 @@ fn http_invocation_policy() -> hellas_rpc::protocol::invocation::InvocationPolic
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::sealed_route("http", "request").unwrap(),
                 limits: FetchLimits {

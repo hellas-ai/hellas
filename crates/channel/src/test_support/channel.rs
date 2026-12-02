@@ -1093,6 +1093,7 @@ pub fn fetch_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::open_fetch(false, vec!["example.com".into()]),
                 limits: FetchLimits {
