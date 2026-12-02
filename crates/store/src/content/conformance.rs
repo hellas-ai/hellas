@@ -11,7 +11,6 @@ use hellas_rpc::{
 };
 use hellas_wire::{
     Dispatcher, ServiceMarker, StreamTransport, TransportContext,
-    clock::DefaultClock,
     mux::{MessagePipe, MuxConfig, MuxTransport, Role},
 };
 use prost::Message;
@@ -35,16 +34,14 @@ impl MessagePipe for Pipe {
 fn mux(store: Arc<DiskStore>, scope: Scope) -> MuxTransport {
     let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
     let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<8, _, _>(
+    let client = MuxTransport::spawn::<8, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(a_tx, b_rx),
         TransportContext::default(),
     );
-    let server = MuxTransport::spawn::<8, _, _>(
+    let server = MuxTransport::spawn::<8, _>(
         Role::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(b_tx, a_rx),
         TransportContext::default(),

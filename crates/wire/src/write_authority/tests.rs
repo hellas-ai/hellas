@@ -116,9 +116,8 @@ async fn mux_rechecks_below_its_queues_when_the_byte_carrier_is_blocked() {
     use crate::{SendHalf, Stream, StreamTransport};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (local, mut remote) = tokio::io::duplex(64);
-    let transport = MuxTransport::spawn::<8, _, _>(
+    let transport = MuxTransport::spawn::<8, _>(
         Role::Client,
-        crate::DefaultClock,
         MuxConfig {
             stream_window: 1024,
         },
@@ -175,9 +174,8 @@ async fn mux_revocation_wakes_credit_waiters_and_drops_their_queued_body() {
     use crate::{SendHalf, Stream, StreamTransport};
     use futures::StreamExt;
     let (local, remote) = tokio::io::duplex(512);
-    let transport = MuxTransport::spawn::<8, _, _>(
+    let transport = MuxTransport::spawn::<8, _>(
         Role::Client,
-        crate::DefaultClock,
         MuxConfig { stream_window: 8 },
         LengthDelimitedMessagePipe::new(local, 512).unwrap(),
         Default::default(),
@@ -231,9 +229,8 @@ async fn mux_delivers_a_public_terminal_refusal_after_authority_ends() {
     use crate::mux::{MessagePipe, MuxConfig, MuxTransport, Role, decode_keyed_frame};
     use crate::{SendHalf, Stream, StreamTransport};
     let (local, remote) = tokio::io::duplex(512);
-    let transport = MuxTransport::spawn::<8, _, _>(
+    let transport = MuxTransport::spawn::<8, _>(
         Role::Client,
-        crate::DefaultClock,
         MuxConfig {
             stream_window: 1024,
         },

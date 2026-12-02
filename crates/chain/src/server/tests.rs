@@ -4,7 +4,6 @@ use bytes::Bytes;
 use hellas_kernel::Encode as _;
 use hellas_kernel::test_support::valid_open_tx;
 use hellas_rpc::pb::services::light_client::LightClientClientImpl;
-use hellas_wire::DefaultClock;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role as MuxRole};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -156,9 +155,8 @@ fn transport_pair() -> (MuxTransport, MuxTransport) {
 fn transport_pair_with_context(context: TransportContext) -> (MuxTransport, MuxTransport) {
     let (to_server, server_inbox) = mpsc::unbounded_channel();
     let (to_client, client_inbox) = mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<64, _, _>(
+    let client = MuxTransport::spawn::<64, _>(
         MuxRole::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe {
             out: to_server,
@@ -166,9 +164,8 @@ fn transport_pair_with_context(context: TransportContext) -> (MuxTransport, MuxT
         },
         TransportContext::default(),
     );
-    let server = MuxTransport::spawn::<64, _, _>(
+    let server = MuxTransport::spawn::<64, _>(
         MuxRole::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe {
             out: to_client,

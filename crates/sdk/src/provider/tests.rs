@@ -10,8 +10,8 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use hellas_rpc::pb::work::{StreamResultRequest, WorkStreamEvent};
 use hellas_rpc::services::work::StreamResult;
+use hellas_wire::Metadata;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role};
-use hellas_wire::{DefaultClock, Metadata};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 
@@ -140,16 +140,14 @@ impl Dispatcher<MuxTransport> for SlowStream {
 fn mux_pair() -> (MuxTransport, MuxTransport) {
     let (to_server, server_inbox) = mpsc::unbounded_channel();
     let (to_client, client_inbox) = mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<8, _, _>(
+    let client = MuxTransport::spawn::<8, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(to_server, client_inbox),
         TransportContext::default(),
     );
-    let server = MuxTransport::spawn::<8, _, _>(
+    let server = MuxTransport::spawn::<8, _>(
         Role::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(to_client, server_inbox),
         TransportContext::default(),

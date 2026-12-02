@@ -82,9 +82,8 @@ impl hellas_wire::mux::MessagePipe for Pipe {
 const MAX_IN_FLIGHT: usize = 16;
 
 pub(crate) async fn serve_socket(socket: axum::extract::ws::WebSocket, index: EdgeIndex) {
-    let transport = hellas_wire::mux::MuxTransport::spawn::<32, hellas_wire::clock::DefaultClock, _>(
+    let transport = hellas_wire::mux::MuxTransport::spawn::<32, _>(
         hellas_wire::mux::Role::Server,
-        hellas_wire::clock::DefaultClock,
         hellas_wire::mux::MuxConfig::default(),
         Pipe(socket),
         hellas_wire::TransportContext::default(),

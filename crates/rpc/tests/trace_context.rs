@@ -4,7 +4,6 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use hellas_rpc::{call, telemetry};
-use hellas_wire::clock::DefaultClock;
 use hellas_wire::metadata::Metadata;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role};
 use hellas_wire::{MethodMarker, ServiceMarker, StreamTransport};
@@ -64,16 +63,14 @@ async fn remote_context_and_detached_job_share_trace_and_stream_lifetime() {
     );
     let (a_tx, a_rx) = mpsc::unbounded_channel();
     let (b_tx, b_rx) = mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<8, _, _>(
+    let client = MuxTransport::spawn::<8, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(a_tx, b_rx),
         Default::default(),
     );
-    let server = MuxTransport::spawn::<8, _, _>(
+    let server = MuxTransport::spawn::<8, _>(
         Role::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(b_tx, a_rx),
         Default::default(),
