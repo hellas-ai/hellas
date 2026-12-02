@@ -226,13 +226,6 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
         .unwrap();
     let disabled = node.paid_policy().await.unwrap().unwrap();
     assert!(!disabled.enabled);
-    assert!(
-        node.paid_resource_approval()
-            .await
-            .unwrap()
-            .check(&first.policy.invocation_policy)
-            .is_err()
-    );
     assert_eq!(disabled.revision, Revision(3));
     assert_eq!(disabled.policy_salt, current.policy_salt);
     admin

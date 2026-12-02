@@ -363,7 +363,7 @@ impl State {
                 )
             })
         {
-            self.check_shared_paid_policy()?;
+            self.check_paid_resource()?;
         }
         Ok(applied)
     }

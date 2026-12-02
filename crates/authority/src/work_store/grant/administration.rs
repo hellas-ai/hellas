@@ -73,8 +73,6 @@ impl NodeStore {
         let (change, revision) = self.paid_change(caller, authorization, expected, policy, now)?;
         if let Some(change) = change {
             self.commit(now, change, true).await?;
-        } else {
-            self.state().check_shared_paid_policy()?;
         }
         Ok(revision)
     }

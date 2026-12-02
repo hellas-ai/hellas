@@ -112,7 +112,6 @@ type OfferCall = (
 );
 
 pub(super) struct AutomaticOffers {
-    pub(super) authority: hellas_authority::node::NodeCoordinator,
     calls: tokio::sync::mpsc::Sender<OfferCall>,
     worker: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     registry: Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>,
@@ -129,7 +128,6 @@ impl AutomaticOffers {
         let (calls, mut pending) = tokio::sync::mpsc::channel::<OfferCall>(16);
         let (stop, mut stopped) = oneshot::channel();
         let registry = allocator.registry.clone();
-        let authority = allocator.authority.clone();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -152,7 +150,6 @@ impl AutomaticOffers {
         });
         Self {
             calls,
-            authority,
             worker: Mutex::new(Some((stop, task))),
             registry,
         }
@@ -359,22 +356,13 @@ impl OfferAllocator {
                     if payer.owner().to_bytes() != principal || payer.signer().to_bytes() != key {
                         return Err(invalid());
                     }
+                    // A disabled policy closes every channel, so it opens none.
+                    if !current.enabled && snapshot.edge().is_none() {
+                        return refused(OfferRefusal::NoPolicy);
+                    }
                     let (_, offer) = state
                         .offer()
                         .ok_or_else(|| unavailable("missing retained offer"))?;
-                    let approval = self
-                        .authority
-                        .paid_resource_approval()
-                        .await
-                        .map_err(unavailable)?;
-                    if state.close_descriptor().is_none()
-                        && (!current.enabled
-                            || approval
-                                .check(&offer.offer().policy.invocation_policy)
-                                .is_err())
-                    {
-                        return refused(OfferRefusal::NoPolicy);
-                    }
                     if request.quoted_terms.is_empty() {
                         return quote(
                             &offer.offer().policy,
@@ -566,14 +554,6 @@ impl OfferAllocator {
                 return Err(invalid());
             }
         } else {
-            let approval = self
-                .authority
-                .paid_resource_approval()
-                .await
-                .map_err(unavailable)?;
-            if approval.check(&policy.invocation_policy).is_err() {
-                return refused(OfferRefusal::NoPolicy);
-            }
             return quote(&policy, &terms, now, input_count);
         }
         if !coins.is_empty() {
@@ -670,8 +650,6 @@ async fn provision_offer(
     write_started: &std::sync::atomic::AtomicBool,
 ) -> Result<Provisioned> {
     authority.check_provider(&options.provider).await?;
-    let approval = authority.paid_resource_approval().await?;
-    approval.check(&options.policy.invocation_policy)?;
     let offer = Offer::plan(options, held)?;
     offer.journal(write_started).await
 }

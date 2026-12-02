@@ -29,29 +29,9 @@ async fn the_exchanged_open_and_each_sides_close_descriptor_survive_restart() {
     let task = fixture::serve_setup(server, service.clone());
     for revision in [1, 3] {
         let request = prepare_setup_exchange(&a);
-        if revision == 3 {
-            let refused = service
-                .exchange_authorized(&request, async |_| {
-                    Err::<(), _>("shared resource changed".into())
-                })
-                .await;
-            assert!(matches!(
-                refused.outcome,
-                Some(hellas_rpc::pb::work::exchange_setup_response::Outcome::Refused(_))
-            ));
-            assert!(service.state().await.unwrap().close_descriptor().is_none());
-        }
         let response = send_setup_exchange(transport.clone(), request.clone())
             .await
             .unwrap();
-        if revision == 3 {
-            let armed = service
-                .exchange_authorized(&request, async |_| {
-                    Err::<(), _>("shared resource changed".into())
-                })
-                .await;
-            assert_eq!(armed, response);
-        }
         let repeated = send_setup_exchange(transport.clone(), request)
             .await
             .unwrap();

@@ -573,9 +573,8 @@ choice in every request; empty sets forbid explicit values. Configure revised li
 through `Configure` with the next resource revision, then revise the allowance's selection.
 To change or remove a resource with an enabled paid offer, disable the standing
 policy first or provide matching resource and paid terms together at declarative
-startup. Before the provider countersigns funding, it verifies the retained
-offer against the current shared resource. Setups the provider has already
-countersigned can fund on chain and retain their signed terms.
+startup. Offers already made keep the terms they were signed with, as they do
+after a price change; disabling the standing policy stops them.
 Work reserves each signed `max_output_tokens` against the output-token meter at every
 shared budget ancestor. After complete transcript verification, it charges the final
 output count and releases the unused reservation. Missing or invalid usage keeps the

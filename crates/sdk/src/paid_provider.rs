@@ -742,21 +742,7 @@ impl WorkSetupHandler for MountedSetup {
                 )
             })?;
         match self.service(&context, setup_id)? {
-            Some(service) => Ok(service
-                .exchange_authorized(&request, async |policy| {
-                    let Some(offers) = self.1.get() else {
-                        return Ok(None);
-                    };
-                    let approval = offers
-                        .authority
-                        .paid_resource_approval()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    approval.check(policy).map_err(|e| e.to_string())?;
-                    Ok(Some(approval))
-                })
-                .await
-                .into()),
+            Some(service) => wt(service.exchange_setup(request, context)).await,
             None => wt(UnmountedWork.exchange_setup(request, context)).await,
         }
     }

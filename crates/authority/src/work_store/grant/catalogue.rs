@@ -16,20 +16,15 @@ impl State {
         })
     }
 
-    /// Bound paid admissions must still name a configured Responses route with
-    /// the same signed terms. A generic admission cannot open a shared route.
-    pub(crate) fn check_shared_paid_policy(&self) -> Result<(), NodeStoreError> {
+    /// An enabled paid offer for a Responses route carries the exact terms of
+    /// the configured resource it names. An offer without resource terms may
+    /// not use a shared resource's route.
+    pub(crate) fn check_paid_resource(&self) -> Result<(), NodeStoreError> {
+        use hellas_rpc::protocol::invocation::Admission;
         let Some(stored) = self.paid_policy().filter(|p| p.enabled) else {
             return Ok(());
         };
-        self.check_paid_resource(&stored.policy.invocation_policy)
-    }
-
-    pub(crate) fn check_paid_resource(
-        &self,
-        paid: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    ) -> Result<(), NodeStoreError> {
-        use hellas_rpc::protocol::invocation::Admission;
+        let paid = &stored.policy.invocation_policy;
         for entry in &paid.admissions {
             let Admission::Fetch { admission } = entry else {
                 continue;
@@ -37,20 +32,17 @@ impl State {
             if admission.contract.schema() != hellas_rpc::FetchSchema::StatelessResponsesV1 {
                 continue;
             }
-            let allowed = if let Some(binding) = &admission.responses {
-                self.paid_policy()
-                    .is_some_and(|p| p.enabled && p.policy.invocation_policy == *paid)
-                    && self
-                        .catalogue()
-                        .find(|resource| resource.resource == binding.resource)
-                        .is_some_and(|resource| resource.paid_invocation_policy() == *paid)
-            } else {
-                !self.catalogue().filter(|p| p.responses.is_some()).any(|resource| {
+            let allowed = match &admission.responses {
+                Some(binding) => self
+                    .catalogue()
+                    .find(|resource| resource.resource == binding.resource)
+                    .is_some_and(|resource| resource.paid_invocation_policy() == *paid),
+                None => !self.catalogue().filter(|p| p.responses.is_some()).any(|resource| {
                     resource.invocation_policy.admissions.iter().any(|candidate| {
                         matches!(candidate, Admission::Fetch { admission: configured }
                             if admission.contract == configured.contract && admission.route == configured.route)
                     })
-                })
+                }),
             };
             if !allowed {
                 return Err(hellas_channel::model::work::PaidWorkError::Mismatch {
