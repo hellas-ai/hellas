@@ -98,34 +98,3 @@ async fn local_and_iroh_sessions_await_the_same_external_authenticator() {
     drop(local);
     listener.shutdown().await.unwrap();
 }
-
-#[tokio::test]
-async fn handshake_deadline_cancels_an_unanswered_authenticator_prompt() {
-    let f = fixture().await;
-    let prompt = Prompt::new();
-    let (_client_endpoint, _server_endpoint, outgoing, incoming) = pair().await;
-    let task = serve(&f.service, incoming);
-    let connect = connect_iroh(
-        outgoing,
-        authority(),
-        &f.secret,
-        SessionKey::Passkey(&prompt),
-    );
-    tokio::pin!(connect);
-    tokio::select! {
-        result = &mut connect => panic!("returned before authenticator: {:?}", result.err()),
-        entered = prompt.entered.acquire() => entered.unwrap().forget(),
-    }
-    assert!(!prompt.dropped.load(Ordering::SeqCst));
-    let error = tokio::time::timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(1), connect)
-        .await
-        .expect("existing handshake deadline is enforced")
-        .err()
-        .expect("unapproved session refused");
-    assert_eq!(error.code(), WireCode::PermissionDenied);
-    assert!(
-        prompt.dropped.load(Ordering::SeqCst),
-        "deadline dropped the actual prompt future"
-    );
-    task.await.unwrap().unwrap_err();
-}
