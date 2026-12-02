@@ -103,7 +103,7 @@ impl NodeCoordinator {
         document: crate::model::grant::configuration::ConfigurationDocument,
         configuration: &crate::model::grant::configuration::NodeConfiguration,
     ) -> Result<(), NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         let (mut store, now) = self.lock().await?;
         store
             .configure(
@@ -126,7 +126,7 @@ impl NodeCoordinator {
         policy: Option<hellas_channel::model::paid_policy::PaidPolicy>,
     ) -> Result<(), NodeStoreError> {
         use crate::work_store::grant::WORK_PAID_POLICY_CONFIGURE;
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         self.checked(
             caller,
             authorization,
@@ -168,7 +168,7 @@ impl NodeCoordinator {
         document: crate::model::grant::configuration::ConfigurationDocument,
         configuration: &crate::model::grant::configuration::NodeConfiguration,
     ) -> Result<(), NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         self.checked(caller, authorization, HOST_CONFIGURE, async |store, now| {
             let authority = store.state().authority();
             authority.authorize_caller(
@@ -249,7 +249,7 @@ impl NodeCoordinator {
         authorization: GrantId,
         provider: hellas_rpc::ProviderEnrollmentBundle,
     ) -> Result<hellas_rpc::ContentId, NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         self.checked(
             caller,
             authorization,

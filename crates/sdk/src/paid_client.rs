@@ -341,7 +341,7 @@ async fn observe_client(
             if !health.record(
                 snapshot.block().height,
                 snapshot.certified_at_ms(),
-                client.current(),
+                context.current(),
             ) {
                 return Err(hellas_chain::QueryError::StateUnavailable(
                     "the finalized source has not advanced to a recent block".into(),

@@ -2556,15 +2556,25 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         Err(EndpointError::ObservationStale)
     ));
     let request = signed_request(1, 1);
-    let mut acceptance =
-        Box::pin(
-            provider.accept_with_anchor(&request, None, |anchor| async move {
-                hellas_channel::test_support::channel::certified(
-                    anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get()),
-                )
-            }),
-        );
-    assert!(futures::poll!(&mut acceptance).is_pending());
+    // A task, so a lock the endpoint hands it is always taken up; a future
+    // polled once by hand would hold its place in the lock's queue.
+    let acceptance = tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            provider
+                .accept_with_anchor(&request, None, |anchor| async move {
+                    hellas_channel::test_support::channel::certified(
+                        anchor
+                            == hellas_channel::test_support::channel::anchor_at(
+                                anchor.height.get(),
+                            ),
+                    )
+                })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(!acceptance.is_finished());
     // Once the source is suspended, another read at the same height cannot renew admission.
     let payment = hellas_channel::test_support::channel::payment_object();
     let mut observed = hellas_channel::test_support::channel::observed_at(CURSOR, &payment, None);
@@ -2613,7 +2623,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
             .await,
         Err(ProposeError::Endpoint(EndpointError::ObservationStale))
     ));
-    assert!(futures::poll!(&mut acceptance).is_pending());
+    assert!(!acceptance.is_finished());
     // A fresh read restores admission.
     observed.height = CURSOR + 1;
     observed.payload = payload_at(CURSOR + 1);

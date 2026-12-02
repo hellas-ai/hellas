@@ -49,15 +49,6 @@ pub struct NodeCoordinator {
     pub(crate) store: Arc<EndpointLock<NodeStore>>,
     configuration_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) context: Arc<commonware_runtime::tokio::Context>,
-    pub(crate) changed: Arc<tokio::sync::Notify>,
-}
-
-/// Wake readers after a mutation attempt, including a cancelled/poisoned append.
-pub(crate) struct ChangeNotification(pub(crate) Arc<tokio::sync::Notify>);
-impl Drop for ChangeNotification {
-    fn drop(&mut self) {
-        self.0.notify_waiters();
-    }
 }
 
 impl NodeCoordinator {
@@ -67,7 +58,6 @@ impl NodeCoordinator {
             store: Arc::new(EndpointLock::new(store)),
             configuration_gate: Arc::new(tokio::sync::RwLock::new(())),
             context: Arc::new(context),
-            changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -84,8 +74,8 @@ impl NodeCoordinator {
 
     /// Close a standalone writer after its services have drained.
     pub async fn close(&self) {
+        let _changed = self.store.announce();
         self.store.lock_for_shutdown().await.close().await;
-        self.changed.notify_waiters();
     }
 
     /// Composition identity: two services must retain the same writer, not
@@ -303,7 +293,7 @@ impl NodeCoordinator {
         caller: &AuthenticatedCaller,
         command: GrantCommand,
     ) -> Result<AdministrationRecord, NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         let (authorization, action) = match &command {
             GrantCommand::Issue { authorization, .. } => (*authorization, GRANT_ISSUE),
             GrantCommand::Delegate { parent, .. } => (*parent, "grant.delegate"),
@@ -331,7 +321,7 @@ impl NodeCoordinator {
         authorization: GrantId,
         credential: Credential,
     ) -> Result<AdministrationRecord, NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         self.checked(
             caller,
             authorization,
@@ -360,7 +350,7 @@ impl NodeCoordinator {
         id: CredentialId,
         expected: Revision,
     ) -> Result<AdministrationRecord, NodeStoreError> {
-        let _changed = ChangeNotification(self.changed.clone());
+        let _changed = self.store.announce();
         self.checked(
             caller,
             authorization,

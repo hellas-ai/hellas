@@ -1813,7 +1813,9 @@ impl From<DeliverError> for Refusal {
             DeliverError::Endpoint(EndpointError::CatchingUp | EndpointError::ObservationStale) => {
                 WorkRefusal::NotReady
             }
-            DeliverError::Endpoint(EndpointError::NotAdmitting) => WorkRefusal::Unavailable,
+            DeliverError::Endpoint(EndpointError::NotAdmitting | EndpointError::Poisoned) => {
+                WorkRefusal::Unavailable
+            }
             DeliverError::Unbound => WorkRefusal::Invalid,
             DeliverError::Setup(setup) => return Refusal::from(setup),
             DeliverError::Store(store) => return Refusal::from(store),
@@ -1986,9 +1988,6 @@ impl Deref for WorkService {
 pub struct ChannelObserver {
     pub(super) endpoint: Arc<EndpointLock<PaidEndpoint>>,
     pub(super) driving: Arc<AtomicBool>,
-    /// Marks every change to readiness: a confirmation, a suspension, or a
-    /// certified read applied by the driver.
-    pub(super) changed: Arc<tokio::sync::Notify>,
     defense: Arc<tokio::sync::Notify>,
     /// Ages reads and bounds this channel's waits.
     pub(super) context: Arc<commonware_runtime::tokio::Context>,
@@ -2005,13 +2004,6 @@ impl ChannelObserver {
             .lock()
             .await
             .map_err(|_| EndpointError::Poisoned)
-    }
-
-    /// The time on this channel's clock, for its owner's decisions about
-    /// the same reads.
-    #[must_use]
-    pub fn current(&self) -> SystemTime {
-        self.context.current()
     }
 
     /// Reads local state without holding it across an await.
@@ -2038,7 +2030,7 @@ impl ChannelObserver {
     /// [`EndpointError::ObservationStale`].
     pub async fn fresh_readiness(&self) -> Result<ReadyChannel, EndpointError> {
         loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             match self.readiness().await {
@@ -2092,15 +2084,13 @@ impl ChannelDriver<'_> {
 
     /// Applies one certified read under the same lock used by payments.
     pub async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
+        let _changed = self.service.endpoint.announce();
         self.note_height(observed).await?;
         let service = self.service;
         let mut store = self.store().await?;
-        let now = service.current();
+        let now = service.context.current();
         observe(&mut store, observed, &Secp256k1Verifier::new(), now).await?;
-        let cursor = store.state().cursor().0;
-        drop(store);
-        self.service.changed.notify_waiters();
-        Ok(cursor)
+        Ok(store.state().cursor().0)
     }
 
     /// Applies one certified read, resubmits this channel's retained
@@ -2125,11 +2115,10 @@ impl ChannelDriver<'_> {
     where
         T: TxSink + ?Sized,
     {
+        let _changed = self.service.endpoint.announce();
         self.note_height(observed).await?;
         let now = self.service.context.current();
-        let progress = advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await;
-        self.service.changed.notify_waiters();
-        progress
+        advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 }
 
@@ -2172,6 +2161,7 @@ impl CloseChannel for ChannelDriver<'_> {
 impl ChannelObserver {
     /// Requires a live background observer before accepting or releasing work.
     pub async fn require_observer(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         endpoint.require_observer();
         Ok(())
@@ -2186,6 +2176,7 @@ impl ChannelObserver {
     /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
     /// is older than the channel's freshness bound, and the binding errors.
     pub async fn observe_ready(&self, ready: ReadyChannel) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         if ready.finalized_height() != endpoint.state().cursor().0 {
             return Err(EndpointError::CatchingUp);
@@ -2199,20 +2190,18 @@ impl ChannelObserver {
         if matches!(confirmed, Ok(()) | Err(EndpointError::ObservationStale)) {
             endpoint.ready = Some(ready);
         }
-        drop(endpoint);
-        self.changed.notify_waiters();
         confirmed
     }
 
     /// Withdraws release permission after a coherent finalized readiness denial.
     /// The last policy remains available for recording completed upstream work.
     pub async fn observe_unavailable(&self, height: u64) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         if height < endpoint.state().cursor().0 {
             return Ok(());
         }
         endpoint.observation.reject(height);
-        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -2227,10 +2216,10 @@ impl ChannelObserver {
 
     /// Revokes observer freshness without discarding results or close duties.
     pub async fn suspend(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         let cursor = endpoint.state().cursor().0;
         endpoint.observation.suspend(cursor);
-        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -2260,6 +2249,7 @@ impl ChannelObserver {
         edge: hellas_kernel::EdgeId,
         read: &ObservedChannel<'_>,
     ) -> Result<crate::work_store::EdgeConsumed, CatchUpError> {
+        let _changed = self.endpoint.announce();
         let mut driver = self.drive().map_err(|_| CatchUpError::Busy)?;
         let mut store = driver.store().await?;
         let consumed =
@@ -2305,7 +2295,6 @@ impl WorkService {
             observer: ChannelObserver {
                 endpoint: Arc::new(EndpointLock::new(endpoint)),
                 driving: Arc::new(AtomicBool::new(false)),
-                changed: Arc::new(tokio::sync::Notify::new()),
                 defense: Arc::new(tokio::sync::Notify::new()),
                 context: Arc::new(context),
             },
@@ -2340,25 +2329,21 @@ impl WorkService {
     /// Finish provider unaccepted content cleanup and release the journal
     /// after request execution and observation have drained.
     pub async fn close(&self) -> Result<(), WorkStoreError> {
-        let mut endpoint = self.endpoint.lock_for_shutdown().await;
-        let result = endpoint.close().await;
-        self.changed.notify_waiters();
-        result
+        let _changed = self.endpoint.announce();
+        self.endpoint.lock_for_shutdown().await.close().await
     }
 
     /// Stop new acceptances while admitted execution and delivery retain their policy.
     pub async fn quiesce(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         self.endpoint().await?.accepting = false;
-        self.changed.notify_waiters();
         Ok(())
     }
 
     /// Ends admission and delivery while retaining the journal and close duties.
     pub async fn stop(&self) -> Result<(), EndpointError> {
-        let mut endpoint = self.endpoint().await?;
-        endpoint.stop_work();
-        drop(endpoint);
-        self.changed.notify_waiters();
+        let _changed = self.endpoint.announce();
+        self.endpoint().await?.stop_work();
         Ok(())
     }
 
@@ -2385,9 +2370,8 @@ impl WorkService {
     /// [`CloseError::Endpoint`] when the endpoint is unreachable, and
     /// whatever [`PaidEndpoint::prepare_close`] raises otherwise.
     pub async fn prepare_close(&self) -> Result<Move, CloseError> {
-        let result = self.endpoint().await?.prepare_close().await;
-        self.changed.notify_waiters();
-        result
+        let _changed = self.endpoint.announce();
+        self.endpoint().await?.prepare_close().await
     }
 
     /// Builds the close that ends this endpoint's contest, from one
@@ -2421,7 +2405,7 @@ impl WorkService {
     async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<(), EndpointError> {
         let deadline = self.context.current() + OBSERVATION_MAX_AGE;
         loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let endpoint = self.endpoint().await?;
@@ -2474,7 +2458,7 @@ impl WorkService {
         };
         let mut verified = false;
         let (endpoint, ready) = loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let endpoint = self.endpoint.lock_owned().await;
@@ -2533,17 +2517,14 @@ impl WorkService {
         };
         let result = match endpoint {
             Ok(mut endpoint) => {
-                let (request, changed) = (request.clone(), self.changed.clone());
+                let (request, changed) = (request.clone(), self.endpoint.announce());
                 // Acceptance, publication and RAM transfer retain the writer even
                 // when the RPC drops its response after a journal append started.
                 tokio::spawn(async move {
+                    let _changed = changed;
                     // Use the readiness captured under this same writer; neither
                     // observer suspension nor task scheduling can split admission.
-                    let response = acceptance_response(
-                        endpoint.decide(&request, execution, ready, proposal).await,
-                    );
-                    changed.notify_waiters();
-                    response
+                    acceptance_response(endpoint.decide(&request, execution, ready, proposal).await)
                 })
                 .await
                 .map_err(|_| EndpointError::Poisoned)
@@ -2572,8 +2553,11 @@ impl WorkService {
         work_id: Digest,
         ready: &ReadyChannel,
     ) -> Result<RunAdmission, RunError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
-        let mut result = endpoint.begin_run(work_id, ready, self.current()).await;
+        let mut result = endpoint
+            .begin_run(work_id, ready, self.context.current())
+            .await;
         if let Ok(RunAdmission::Invoke(input)) = &mut result {
             let authorization = *endpoint
                 .state()
@@ -2582,7 +2566,6 @@ impl WorkService {
                 .authorization();
             input.bind_scope(self.content_scope(input.content().1.clone(), authorization));
         }
-        self.changed.notify_waiters();
         result
     }
 
@@ -2597,20 +2580,17 @@ impl WorkService {
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
     ) -> Result<(WorkResult, Sig), RunError> {
-        let result = self
+        let _changed = self.endpoint.announce();
+        let completed = self
             .endpoint()
             .await?
             .record_result(work_id, transcript)
-            .await;
-        let result = result.and_then(|completed| {
-            self.progress
-                .lock()
-                .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)))?
-                .remove(&work_id);
-            Ok(completed)
-        });
-        self.changed.notify_waiters();
-        result
+            .await?;
+        self.progress
+            .lock()
+            .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)))?
+            .remove(&work_id);
+        Ok(completed)
     }
 
     /// Ends the open job as this provider's own failure.
@@ -2620,6 +2600,7 @@ impl WorkService {
     /// [`RunError::Endpoint`] when the endpoint is unreachable, and
     /// whatever [`PaidEndpoint::end_run`] raises otherwise.
     pub async fn end_run(&self, work_id: Digest) -> Result<(), RunError> {
+        let _changed = self.endpoint.announce();
         let result = self.endpoint().await?.end_run(work_id).await;
         let cleanup = self
             .progress
@@ -2628,15 +2609,17 @@ impl WorkService {
                 progress.remove(&work_id);
             })
             .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)));
-        self.changed.notify_waiters();
         result.and(cleanup)
     }
 
     /// Ends a job once its released result is a signed failure.
     pub(super) async fn end_failed_delivery(&self, work_id: Digest) -> Result<(), RunError> {
-        let result = self.endpoint().await?.end_failed_delivery(work_id).await;
-        self.changed.notify_waiters();
-        result.map_err(RunError::Store)
+        let _changed = self.endpoint.announce();
+        self.endpoint()
+            .await?
+            .end_failed_delivery(work_id)
+            .await
+            .map_err(RunError::Store)
     }
 
     /// Releases one job's answer, or says why not.
@@ -2702,11 +2685,13 @@ impl WorkService {
     /// which is after its record is committed. Nothing on this path can
     /// acknowledge a payment the disk does not hold.
     async fn credit(&self, request: &AdmitCertificateRequest) -> AdmitCertificateResponse {
+        // Announced when the call ends, so its own wait never wakes it.
+        let _changed = self.endpoint.announce();
         // One bound across every notification. A journal append that has
         // already started is outside it.
         let deadline = self.context.current() + OBSERVATION_MAX_AGE;
         let outcome = loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = match self.endpoint().await {
@@ -2741,8 +2726,6 @@ impl WorkService {
                 () = &mut changed => {}
             }
         };
-        // Announced once the wait is over, so this call never wakes itself.
-        self.changed.notify_waiters();
         AdmitCertificateResponse {
             outcome: Some(match outcome {
                 Err(PaymentError::AwaitingConfirmation { cumulative }) => {
@@ -2818,6 +2801,7 @@ impl WorkHandler for WorkService {
         };
         let other =
             crate::work_close::AgreedConsent::decode(&request.consent).ok_or_else(denied)?;
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await.map_err(|_| denied())?;
         if !request
             .route
@@ -2825,10 +2809,10 @@ impl WorkHandler for WorkService {
         {
             return Err(denied());
         }
-        let consent = endpoint.agree_close(Some(&other)).await;
-        drop(endpoint);
-        self.changed.notify_waiters();
-        let consent = consent.map_err(|_| denied())?;
+        let consent = endpoint
+            .agree_close(Some(&other))
+            .await
+            .map_err(|_| denied())?;
         Ok(hellas_rpc::pb::work::AgreeCloseResponse {
             consent: consent.encode(),
         })

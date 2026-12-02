@@ -55,8 +55,8 @@ impl ContentWrite {
             denied: false,
             work: job.id,
             reservation,
-            changes: host.changed.clone(),
-            changed: Box::pin(host.changed.clone().notified_owned()),
+            changes: host.endpoint.changed().clone(),
+            changed: Box::pin(host.endpoint.changed().clone().notified_owned()),
             cancelled: Box::pin(async move { cancellation.cancelled().await }),
             waiting: None,
         }
@@ -450,7 +450,7 @@ impl WorkService {
             let cancelled = async { match &connection { Some(connection) => connection.cancelled().await, None => std::future::pending().await } };
             tokio::pin!(cancelled);
             loop {
-                let changed = service.changed.notified();
+                let changed = service.endpoint.changed().notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 let expires = {
@@ -486,6 +486,7 @@ impl WorkService {
         })])
     }
     async fn discard_pending_content(&self, work: Digest, reservation: u64) {
+        let _changed = self.endpoint.announce();
         match self.endpoint().await {
             Err(error) => tracing::warn!(%error, "unaccepted content could not be discarded"),
             Ok(mut endpoint) => {
@@ -499,7 +500,6 @@ impl WorkService {
                 }
             }
         }
-        self.changed.notify_waiters();
     }
 
     pub async fn upload_stream(
@@ -700,6 +700,7 @@ impl WorkService {
                 let reply = reply?;
                 if !widened && reply.complete {
                     let closure = crate::content::stage_work(&service, &policy, &manifest, crate::model::work::rpc_content(authorization.input_content), &hints, hellas_store::content::HintCaller::Paid).await?;
+                    let _changed = host.endpoint.announce();
                     let mut endpoint = host.endpoint().await.map_err(status)?;
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
                     if !endpoint.store.has_content_scope(id,reservation) {Err(status(Error::Denied))?;}
@@ -711,6 +712,7 @@ impl WorkService {
                 yield reply;
             }
             {
+                let _changed = host.endpoint.announce();
                 let mut endpoint = host.endpoint().await.map_err(status)?;
                 let (local, scope) = endpoint.store.invocation_content(id).map_err(status)?;
                 local.require_complete(&scope, None).await.map_err(status)?;
@@ -771,7 +773,7 @@ mod carrier_tests {
                 .poll_write(&mut cx, &mut |_| panic!("writer held"))
                 .is_pending()
         );
-        service.changed.notify_waiters();
+        service.endpoint.changed().notify_waiters();
         assert!(
             writer
                 .poll_write(&mut cx, &mut |_| panic!("writer still held"))

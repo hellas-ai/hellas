@@ -325,7 +325,7 @@ impl GrantService {
         &self,
         op: impl AsyncFnOnce(&mut NodeStore, UnixMillis) -> Result<T, NodeStoreError>,
     ) -> Result<T, NodeStoreError> {
-        let _changed = crate::node::ChangeNotification(self.node.changed.clone());
+        let _changed = self.node.store.announce();
         let (mut store, now) = self.node.lock().await?;
         self.inner
             .lock()
@@ -577,7 +577,8 @@ impl GrantService {
                         a.terminal_deadline_ms.0.saturating_sub(now.0),
                     ))
                     .ok_or_else(|| refused(GrantRefusalCode::Malformed))?;
-                let cache = ResultCache::new(a.terminal_deadline_ms, self.node.changed.clone());
+                let cache =
+                    ResultCache::new(a.terminal_deadline_ms, self.node.store.changed().clone());
                 let work = GrantWork {
                     service: self.clone(),
                     access: access.clone(),
@@ -670,6 +671,7 @@ impl GrantService {
                 let progress_service = self.clone();
                 let progress = Arc::new(move |event| progress_service.progress(id, event));
                 let task = tokio::spawn(async move {
+                    let _changed = service.node.store.announce();
                     let execution = async {
                         (service.run)(input.clone(), policy, content, admission, progress).await
                     };
@@ -692,7 +694,6 @@ impl GrantService {
                             live.phase = LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
                         }
                     }
-                    service.node.changed.notify_waiters();
                 });
                 held.tasks.insert(id, task);
                 drop(held);
@@ -731,7 +732,7 @@ impl GrantService {
         cancellation: hellas_channel::work::admission::Cancellation,
     ) {
         loop {
-            let changed = self.node.changed.notified();
+            let changed = self.node.store.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let expires = match self.node.store.lock().await {
@@ -749,6 +750,7 @@ impl GrantService {
         }
     }
     fn progress(&self, id: Digest, event: OutputEventEnvelope) -> Result<(), BackendFault> {
+        let _changed = self.node.store.announce();
         let mut held = self
             .inner
             .lock()
@@ -782,9 +784,6 @@ impl GrantService {
         live.prefix.push(&event).map_err(BackendFault::caused_by)?;
         body.bytes = next;
         body.events.push(event);
-        drop(body);
-        drop(held);
-        self.node.changed.notify_waiters();
         Ok(())
     }
     async fn finish(
@@ -965,7 +964,7 @@ impl GrantService {
             };
             let mut position = 0;
             loop {
-                let changed = service.node.changed.notified();
+                let changed = service.node.store.changed().notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 let wake_at = match service.stream_update(&delivery, position).await {
@@ -1085,6 +1084,7 @@ impl GrantService {
     pub async fn drain(&self) -> Result<(), NodeStoreError> {
         let _draining = self.draining.lock().await;
         {
+            let _changed = self.node.store.announce();
             // Wait for an acceptance already holding the writer before closing admission.
             let store = self.node.store.lock().await;
             let mut held = self.lock_for_shutdown();
@@ -1096,7 +1096,6 @@ impl GrantService {
                 held.contents.clear();
             }
         }
-        self.node.changed.notify_waiters();
         // Keep handles in the service while joining so cancelling drain never
         // detaches an execution from a later shutdown attempt.
         futures::future::poll_fn(|cx| {

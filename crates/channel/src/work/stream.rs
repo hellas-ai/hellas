@@ -216,7 +216,7 @@ impl WorkService {
         frame: StreamFrame,
     ) -> Result<crate::endpoint_lock::OwnedEndpointGuard<PaidEndpoint>, DeliverError> {
         loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = self
@@ -261,6 +261,7 @@ impl WorkService {
         facts: &AdmissionFacts,
         event: OutputEventEnvelope,
     ) -> Result<(), BackendFault> {
+        let _changed = self.endpoint.announce();
         let mut jobs = self
             .progress
             .lock()
@@ -277,8 +278,6 @@ impl WorkService {
         }
         progress.size = size;
         progress.events.push(event);
-        drop(jobs);
-        self.changed.notify_waiters();
         Ok(())
     }
     pub(super) fn result_stream(
@@ -296,7 +295,7 @@ impl WorkService {
             };
             let mut position = 0;
             loop {
-                let changed = service.changed.notified(); tokio::pin!(changed); changed.as_mut().enable();
+                let changed = service.endpoint.changed().notified(); tokio::pin!(changed); changed.as_mut().enable();
                 let reserved = async {
                     let mut endpoint = service.reserve_stream_durably(&request, &exporter, StreamFrame::after(position != 0)).await?;
                     endpoint.store.load_retained_input(work_id).await?;
@@ -1338,6 +1337,7 @@ mod tests {
         Resume,
         Expire,
         Close,
+        Poison,
     }
 
     async fn paused_stream(pause_at: PauseAt, after: AfterPause) {
@@ -1493,6 +1493,24 @@ mod tests {
                 panic!("rereading the old certified height must not restore freshness: {frame:?}")
             }
             () = crate::test_support::context().sleep(Duration::from_millis(100)) => {}
+        }
+        if matches!(after, AfterPause::Poison) {
+            let endpoint = service.endpoint.clone();
+            let panicked = tokio::spawn(async move {
+                let _held = endpoint.lock().await;
+                panic!("a panic under the endpoint lock");
+            });
+            assert!(panicked.await.is_err());
+            // Without a wake from the poisoning, the parked stream never returns.
+            match (&mut next).await.unwrap() {
+                Ok(WorkStreamEvent {
+                    outcome: Some(work_stream_event::Outcome::Refused(refusal)),
+                }) => assert_eq!(refusal.code, WorkRefusalCode::Unavailable as i32),
+                Err(error) => assert_eq!(error.code, hellas_wire::WireCode::Unavailable),
+                other => panic!("a poisoned endpoint must end the stream: {other:?}"),
+            }
+            assert!(stream.next().await.is_none());
+            return;
         }
 
         let height = if matches!(after, AfterPause::Expire) {
@@ -1660,6 +1678,13 @@ mod tests {
     async fn stale_stream_still_expires_at_its_signed_delivery_deadline() {
         for pause_at in [PauseAt::Loop, PauseAt::LiveBatch, PauseAt::Retained] {
             paused_stream(pause_at, AfterPause::Expire).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_endpoint_ends_parked_streams() {
+        for pause_at in [PauseAt::Loop, PauseAt::LiveBatch, PauseAt::Retained] {
+            paused_stream(pause_at, AfterPause::Poison).await;
         }
     }
 

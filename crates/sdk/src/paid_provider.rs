@@ -1786,23 +1786,30 @@ mod tests {
             service: service.clone(),
             driver: None,
         };
-        let mut acceptance =
-            Box::pin(
-                service.accept_with_anchor(&wire, None, |candidate| async move {
-                    hellas_channel::test_support::channel::certified(
-                        candidate == hellas_channel::test_support::channel::anchor_at(1),
-                    )
-                }),
-            );
+        // A task, so a lock the endpoint hands it is always taken up; a future
+        // polled once by hand would hold its place in the lock's queue.
+        let acceptance = tokio::spawn({
+            let (service, wire) = (service.clone(), wire.clone());
+            async move {
+                service
+                    .accept_with_anchor(&wire, None, |candidate| async move {
+                        hellas_channel::test_support::channel::certified(
+                            candidate == hellas_channel::test_support::channel::anchor_at(1),
+                        )
+                    })
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
         assert!(
-            futures::poll!(&mut acceptance).is_pending(),
+            !acceptance.is_finished(),
             "stale observation must not abandon the signed proposal"
         );
         assert!(matches!(
             service.observe_ready(fixture.ready.clone()).await,
             Err(hellas_channel::work::EndpointError::ObservationStale)
         ));
-        assert!(futures::poll!(&mut acceptance).is_pending());
+        assert!(!acceptance.is_finished());
         assert_eq!(
             client
                 .with_state(|state| state.job_by_id(id).unwrap().phase())
@@ -1819,7 +1826,7 @@ mod tests {
             .observe_ready(fixture.descriptor.check_ready(&observed).unwrap())
             .await
             .unwrap();
-        let response = acceptance.await;
+        let response = acceptance.await.unwrap();
         assert_eq!(
             client
                 .client()

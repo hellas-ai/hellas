@@ -130,8 +130,10 @@ impl ClientService {
         &mut self,
         work_id: Digest,
     ) -> Result<AdmitCertificateRequest, PaymentError> {
+        // Announced when the call ends, so its own wait never wakes it.
+        let _changed = self.worker.endpoint.announce();
         loop {
-            let changed = self.worker.changed.notified();
+            let changed = self.worker.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = self.worker.endpoint().await?;
@@ -166,7 +168,31 @@ impl ClientChannel for ClientService {
     async fn client(
         &mut self,
     ) -> Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError> {
-        self.worker.endpoint().await
+        let changed = self.worker.endpoint.announce();
+        Ok(Announced {
+            endpoint: self.worker.endpoint().await?,
+            _changed: changed,
+        })
+    }
+}
+
+/// Raw journal access that wakes the channel's waiters when released.
+/// Fields drop in order: the lock is released before the wake.
+struct Announced<'a> {
+    endpoint: crate::endpoint_lock::EndpointGuard<'a, PaidEndpoint>,
+    _changed: crate::endpoint_lock::ChangeNotification,
+}
+
+impl Deref for Announced<'_> {
+    type Target = PaidEndpoint;
+    fn deref(&self) -> &PaidEndpoint {
+        &self.endpoint
+    }
+}
+
+impl DerefMut for Announced<'_> {
+    fn deref_mut(&mut self) -> &mut PaidEndpoint {
+        &mut self.endpoint
     }
 }
 

@@ -208,7 +208,7 @@ fn writer(source: DeliverySource) -> hellas_wire::WriteAuthority {
     hellas_wire::WriteAuthority::new(DeliveryWriter {
         cancelled,
         pending: None,
-        changed: Box::pin(source.node().changed.clone().notified_owned()),
+        changed: Box::pin(source.node().store.changed().clone().notified_owned()),
         source,
         timer: None,
         denied: false,
@@ -239,7 +239,7 @@ impl hellas_wire::WriteAuthorization for DeliveryWriter {
             return Poll::Ready(Err(denied()));
         }
         while self.changed.as_mut().poll(cx).is_ready() {
-            self.changed = Box::pin(self.source.node().changed.clone().notified_owned());
+            self.changed = Box::pin(self.source.node().store.changed().clone().notified_owned());
         }
         let pending = self.pending.get_or_insert_with(|| {
             let store = self.source.node().store.clone();
