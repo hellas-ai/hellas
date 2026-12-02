@@ -708,7 +708,19 @@ async fn include_submissions<T>(
                 }
             } => {}
         }
-        devnet.seal().await;
+        // Keep driving `work` while the block seals. A call it has already
+        // opened must still send its request: a validator ends a request
+        // whose body has not arrived within its receive budget.
+        let seal = devnet.seal();
+        tokio::pin!(seal);
+        tokio::select! {
+            result = &mut work => {
+                // Finish the commit before handing back a stable tip.
+                seal.await;
+                return result;
+            },
+            _ = &mut seal => {},
+        }
     }
 }
 
