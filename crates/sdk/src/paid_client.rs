@@ -578,14 +578,18 @@ impl PaidWorkSession {
         let floor = setups.floor();
         // Source selection for new funding is the first stage of that funding.
         let funding_deadline = crate::client_chain::Deadline::after(funding_timeout(args.timeout));
-        let remote = match floor {
-            None if intent.allow_funding => funding::connect(config, funding_deadline).await?,
-            _ => crate::client_chain::connect_at(config, read_timeout, floor.unwrap_or(0)).await?,
+        let retained = if let Some(floor) = floor {
+            let remote = crate::client_chain::connect_at(config, read_timeout, floor).await?;
+            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
+            setups
+                .select(&chain)
+                .await?
+                .map(|(store, offer)| (remote, store, offer))
+        } else {
+            None
         };
-        let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
-        let retained = setups.select(&chain).await?;
         let reconnect = retained.is_some();
-        let (mut store, signed) = match retained {
+        let (remote, mut store, signed) = match retained {
             Some(retained) => retained,
             None if !intent.allow_funding => {
                 return Err(PaidClientError::NoRetainedChannel);
@@ -619,12 +623,12 @@ impl PaidWorkSession {
                 if let Some(observe) = &funding.on_quote {
                     observe(&quote);
                 }
-                let signed = offer::fund_offer(
+                let (remote, signed) = offer::fund_offer(
                     &args,
                     &endpoint,
                     &settlement_key,
                     &owner,
-                    &remote,
+                    floor.unwrap_or(0),
                     quote,
                     crate::client_owner::FundingControls {
                         deadline: funding_deadline,
@@ -642,9 +646,10 @@ impl PaidWorkSession {
                     &Secp256k1Verifier::new(),
                 )
                 .await?;
-                (store, signed)
+                (remote, store, signed)
             }
         };
+        let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
         store.set_content_store(args.content.clone());
         signed.check()?;
         let policy = signed.offer().policy.clone();

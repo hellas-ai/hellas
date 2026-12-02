@@ -37,7 +37,21 @@ pub async fn connect_at(
     timeout: Duration,
     min_height: u64,
 ) -> Result<RemoteLightClient, QueryError> {
-    connect_until(config, Deadline::after(timeout), min_height).await
+    let (client, ()) = connect_until(config, Deadline::after(timeout), move |client| async move {
+        let block = client
+            .get_latest_block()
+            .await?
+            .ok_or_else(|| QueryError::StateUnavailable("chain is catching up".into()))?;
+        if block.height < min_height {
+            return Err(QueryError::StateUnavailable(format!(
+                "chain is at height {} but the journal requires {min_height}",
+                block.height
+            )));
+        }
+        Ok((client, ()))
+    })
+    .await?;
+    Ok(client)
 }
 
 /// A bound shared by consecutive stages. Each stage gets what the earlier ones
@@ -65,13 +79,32 @@ impl Deadline {
     }
 }
 
-/// [`connect_at`] within a deadline that earlier stages may have partly spent.
-/// It returns `ReadUnavailableTimeout` only when that deadline expires.
-pub(crate) async fn connect_until(
+/// Select a source using the same certified tip that will decide funding.
+pub(crate) async fn connect_recent(
     config: &WorkConfig,
     deadline: Deadline,
-    min_height: u64,
-) -> Result<RemoteLightClient, QueryError> {
+    floor: u64,
+) -> Result<(RemoteLightClient, CertifiedTip), QueryError> {
+    connect_until(config, deadline, move |client| async move {
+        let tip = certified_tip(&client)
+            .await
+            .ok_or_else(|| QueryError::StateUnavailable("no recent certified tip".into()))?;
+        if tip.height < floor {
+            return Err(QueryError::StateUnavailable(format!(
+                "chain is at height {} but funding requires {floor}",
+                tip.height
+            )));
+        }
+        Ok((client, tip))
+    })
+    .await
+}
+
+async fn connect_until<T, F: Future<Output = Result<(RemoteLightClient, T), QueryError>>>(
+    config: &WorkConfig,
+    deadline: Deadline,
+    check: impl Fn(RemoteLightClient) -> F + Sync,
+) -> Result<(RemoteLightClient, T), QueryError> {
     let (deadline, timeout) = (deadline.at, deadline.budget);
     let verifier = Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&config.chain).map_err(invalid)?,
@@ -84,6 +117,7 @@ pub(crate) async fn connect_until(
         let attempts = futures::stream::iter(config.chain.validators().iter().cloned())
             .map(|url| {
                 let verifier = Arc::clone(&verifier);
+                let check = &check;
                 async move {
                     tokio::time::timeout(timeout.min(Duration::from_secs(5)), async {
                         let client = RemoteLightClient::connect(url, verifier).await?;
@@ -94,16 +128,7 @@ pub(crate) async fn connect_until(
                         {
                             return Err(invalid(stale_reason(config)));
                         }
-                        let latest = client.get_latest_block().await?.ok_or_else(|| {
-                            QueryError::StateUnavailable("chain is catching up".into())
-                        })?;
-                        if latest.height < min_height {
-                            return Err(QueryError::StateUnavailable(format!(
-                                "chain is at height {} but the journal requires {min_height}",
-                                latest.height
-                            )));
-                        }
-                        Ok(client)
+                        check(client).await
                     })
                     .await
                 }
@@ -122,9 +147,6 @@ pub(crate) async fn connect_until(
                 }
             };
             match attempt {
-                // A later reply can report a higher tip simply because it took
-                // longer. Use the first authenticated source; channel reads
-                // enforce their own advancing-height and freshness bounds.
                 Ok(Ok(client)) => return Ok(client),
                 Ok(Err(QueryError::Remote(error))) => {
                     reason = error.clone();
@@ -189,17 +211,24 @@ pub(crate) async fn history_source(
 /// itself is recent enough to judge offered terms by.
 pub(crate) struct CertifiedTip {
     pub(crate) height: u64,
+    pub(crate) certified_at_ms: u64,
     pub(crate) rate: Option<BlockRate>,
+}
+
+impl CertifiedTip {
+    fn recent(self) -> Option<Self> {
+        hellas_channel::work::certified_recent(self.certified_at_ms).then_some(self)
+    }
 }
 
 pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(chain: &C) -> Option<CertifiedTip> {
     let (height, stamp) = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
-    let rate = if hellas_channel::work::certified_recent(stamp) {
-        rate_below(chain, height, stamp).await
-    } else {
-        None
-    };
-    Some(CertifiedTip { height, rate })
+    CertifiedTip {
+        height,
+        certified_at_ms: stamp,
+        rate: rate_below(chain, height, stamp).await,
+    }
+    .recent()
 }
 
 /// The faster of two adjoining certified intervals sizes the offer. A single
@@ -272,6 +301,16 @@ fn certified_stamp<C: hellas_chain::LightClient>(
 #[cfg(test)]
 mod tests {
     use super::BlockRate;
+
+    #[test]
+    fn an_old_certificate_cannot_authorize_funding_at_the_quoted_height() {
+        let tip = super::CertifiedTip {
+            height: 100,
+            certified_at_ms: 1,
+            rate: None,
+        };
+        assert!(tip.recent().is_none());
+    }
 
     #[test]
     fn a_leading_tip_does_not_shorten_the_automatic_response_window() {

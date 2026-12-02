@@ -356,10 +356,14 @@ pub async fn request_paid_quote(
     args.validate()?;
     let timeout = super::read_timeout(args.timeout);
     let tip = tokio::time::timeout(timeout, async {
-        let chain = crate::client_chain::connect_at(&args.config, timeout, 0)
-            .await
-            .ok()?;
-        crate::client_chain::certified_tip(&chain).await
+        crate::client_chain::connect_recent(
+            &args.config,
+            crate::client_chain::Deadline::after(timeout),
+            0,
+        )
+        .await
+        .ok()
+        .map(|(_, tip)| tip)
     })
     .await
     .ok()
@@ -393,17 +397,16 @@ pub(super) async fn fund_offer(
     endpoint: &Endpoint,
     signer: &Secp256k1Signer,
     owner: &crate::client_owner::ClientOwner,
-    chain: &RemoteLightClient,
+    journal_floor: u64,
     quote: PaidQuote,
     controls: crate::client_owner::FundingControls<'_>,
-) -> Result<SignedPaidOffer> {
+) -> Result<(RemoteLightClient, SignedPaidOffer)> {
     let QuoteFunding::New(delegation) = quote.funding else {
         return Err(PaidClientError::InputMismatch("quote of a retained setup"));
     };
     check_offer(args, &quote.policy, &quote.terms)?;
-    let tip = crate::client_chain::certified_tip(chain)
-        .await
-        .ok_or(PaidClientError::MissingState("certified funding height"))?;
+    let floor = journal_floor.max(quote.observed_height);
+    let (chain, tip) = funding::connect(&args.config, controls.deadline, floor).await?;
     let height = hellas_kernel::BlockHeight::new(tip.height);
     quote
         .terms
@@ -446,7 +449,7 @@ pub(super) async fn fund_offer(
     let principal = owner.principal();
     let funding = owner
         .fund_scoped(
-            chain,
+            &chain,
             args.provider.node,
             quote.funding_value,
             quote.terms.parties.get(Side::A).payout_delegation(),
@@ -501,7 +504,7 @@ pub(super) async fn fund_offer(
     if offer.offer().proposal.terms() != &quote.terms {
         return Err(PaidClientError::InputMismatch("quoted channel terms"));
     }
-    Ok(offer)
+    Ok((chain, offer))
 }
 
 /// The certified height one retained setup journal already relies on.
