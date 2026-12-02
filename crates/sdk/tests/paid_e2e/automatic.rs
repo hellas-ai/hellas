@@ -1744,14 +1744,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         OfferRefusalCode::NeedsFunding,
     );
     let delegate = keys[0].party_key().into();
-    let stake = devnet
-        .light_client(0)
-        .get_holdings(delegate, None)
-        .await
-        .unwrap()
-        .unwrap()
-        .delegated_coins(delegate)[0]
-        .0;
+    let stake = devnet.holdings(0, delegate).await.delegated_coins(delegate)[0].0;
     // The provider's own settlement key cannot buy from it, so its stake
     // never funds a client side.
     refused(

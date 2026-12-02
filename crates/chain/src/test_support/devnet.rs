@@ -619,6 +619,35 @@ impl Devnet {
             .client()
     }
 
+    /// `owner`'s holdings at the finalized tip, read through full node
+    /// `node`. No heartbeat seal lands during the read.
+    pub async fn holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        let _tip = self.sealer.tip.lock().await;
+        self.settled_holdings(node, owner).await
+    }
+
+    /// Holdings once full node `node` has executed the tip; a heartbeat seal
+    /// that landed just before the caller took the tip may still be executing.
+    async fn settled_holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        self.full_nodes[node]
+            .wait_ready()
+            .await
+            .expect("the full node is running")
+            .client()
+            .get_holdings(owner, None)
+            .await
+            .expect("the owner index answers")
+            .expect("the owner index has a finalized cursor")
+    }
+
     /// The last sealed block.
     pub fn head(&self) -> HellasBlock {
         self.sealer.head.lock().unwrap().clone()
@@ -734,14 +763,7 @@ impl Devnet {
         // The projection and the executed reads must name one block, so no
         // heartbeat seal may land between them.
         let _tip = self.sealer.tip.lock().await;
-        let Some(held) = self
-            .light_client(node)
-            .get_holdings(owner, None)
-            .await
-            .expect("the owner index answers")
-        else {
-            panic!("the owner index has a finalized cursor");
-        };
+        let held = self.settled_holdings(node, owner).await;
         assert!(
             held.holdings().is_some_and(|page| page.next.is_none()),
             "a devnet owner fits one holdings page"
