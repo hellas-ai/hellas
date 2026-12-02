@@ -46,7 +46,9 @@ impl WorkBackend for Backend {
             .reserve(async { self.try_admit(&backend, caller) })
             .await?
             .into_parts_and_admission();
-        let _running = admission.dispatch().await?;
+        let _running = admission
+            .dispatch(hellas_channel::test_support::current())
+            .await?;
         let key = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
         Ok(hellas_rpc::protocol::invocation::fetch::output(
             &[encode_fetch_event_payload(&OutputEvent::TextDelta {

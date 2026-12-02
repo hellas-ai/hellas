@@ -19,7 +19,7 @@ use hellas_rpc::{
 };
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::Semaphore;
 
@@ -229,22 +229,15 @@ impl ExecutorHandle {
             CapacityDomain::Fetch => self.inner.fetch_active.clone(),
         };
         let context = &self.inner.context;
-        let expired = sleep_until(
-            context,
-            admission
-                .deadline()
-                .map(|grant| on_runtime_clock(context, grant)),
-        );
+        let expired = sleep_until(context, admission.deadline());
         let active = tokio::select! {
             permit = active.acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
             () = admission.cancelled() => return Err(AdmissionError::Cancelled.into()),
             () = expired => return Err(AdmissionError::Deadline.into()),
         };
-        let running = Arc::new(admission.dispatch().await?);
-        running.check_active()?;
-        let grant = running
-            .deadline()
-            .map(|grant| on_runtime_clock(context, grant));
+        let running = Arc::new(admission.dispatch(context.current()).await?);
+        running.check_active(context.current())?;
+        let grant = running.deadline();
         let timeout = Duration::from_millis(limits.execution_timeout_ms);
         match domain {
             #[cfg(not(feature = "compute"))]
@@ -632,13 +625,6 @@ fn sleep_until(
             None => std::future::pending().await,
         }
     }
-}
-
-/// Channel admission still carries grant deadlines as monotonic `Instant`s;
-/// this places one on the runtime clock, and goes once admission carries
-/// `SystemTime`.
-fn on_runtime_clock(context: &commonware_runtime::tokio::Context, grant: Instant) -> SystemTime {
-    context.current() + grant.saturating_duration_since(Instant::now())
 }
 
 impl WorkBackend for ExecutorHandle {

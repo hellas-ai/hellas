@@ -35,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::Poll,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::Notify;
 use {
@@ -570,7 +570,7 @@ impl GrantService {
                 if permit.domain() != domain {
                     return Err(refused(GrantRefusalCode::QueueCapacity));
                 }
-                let observed_at = Instant::now();
+                let observed_at = self.node.context.current();
                 let now = self.node.observed_time(&store);
                 let deadline = observed_at
                     .checked_add(Duration::from_millis(

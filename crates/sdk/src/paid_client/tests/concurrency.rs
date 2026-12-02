@@ -35,7 +35,9 @@ impl WorkBackend for Controlled {
                 .reserve(async { self.try_admit(&backend, caller) })
                 .await?
                 .into_parts_and_admission();
-            let _running = admission.dispatch().await?;
+            let _running = admission
+                .dispatch(hellas_channel::test_support::current())
+                .await?;
             return Ok(
                 OutputStream::new(&prepared.request, &self.backend.signer, 65536)
                     .unwrap()

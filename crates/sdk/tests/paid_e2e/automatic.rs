@@ -106,7 +106,7 @@ impl WorkBackend for HostCompute {
                 )
             })
             .await?
-            .dispatch()
+            .dispatch(hellas_channel::test_support::current())
             .await?;
         self.0
             .calls

@@ -550,7 +550,7 @@ mod tests {
                         prepare(&policy).request.runner_public_key,
                     )
                     .unwrap(),
-                std::time::Instant::now()
+                hellas_channel::test_support::current()
                     + if revoked {
                         std::time::Duration::from_secs(30)
                     } else {
