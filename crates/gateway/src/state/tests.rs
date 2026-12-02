@@ -39,6 +39,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
         payment_ack: Arc<tokio::sync::Notify>,
     }
     impl WorkExecutionBackend for Paid {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             crate::test_support::backend({
                 Some(hellas_client::model::evaluator(
@@ -134,6 +135,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
 async fn paid_capacity_is_a_retryable_error() {
     struct Busy;
     impl crate::WorkExecutionBackend for Busy {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             crate::test_support::backend({
                 Some(hellas_client::model::evaluator(
@@ -184,6 +186,7 @@ struct Accepting {
 }
 
 impl WorkExecutionBackend for Accepting {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(
@@ -371,6 +374,7 @@ struct Capturing {
 }
 
 impl WorkExecutionBackend for Capturing {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(
@@ -748,6 +752,7 @@ async fn output_budgets_are_cut_to_the_terms() {
 
     struct Bounded(Capturing);
     impl WorkExecutionBackend for Bounded {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             self.0.backends()
         }
@@ -991,6 +996,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
     use hellas_adaptors::{RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor};
     struct Work(Capturing);
     impl WorkExecutionBackend for Work {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             ["first", "second"]
                 .into_iter()

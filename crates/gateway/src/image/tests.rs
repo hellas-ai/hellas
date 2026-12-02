@@ -23,6 +23,7 @@ struct Fake {
     started: tokio::sync::Notify,
 }
 impl WorkExecutionBackend for Fake {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(

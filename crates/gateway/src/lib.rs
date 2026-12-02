@@ -187,24 +187,20 @@ pub trait WorkExecutionBackend: Send + Sync {
     /// collection and funding obligations across disconnects.
     fn fetch(
         &self,
-        _backend: &str,
-        _request_job: Arc<jobs::Job>,
-        _request: WorkFetchRequest,
-    ) -> Result<WorkFetchStream, WorkGatewayError> {
-        Err(WorkGatewayError::Unsupported)
-    }
+        backend: &str,
+        request_job: Arc<jobs::Job>,
+        request: WorkFetchRequest,
+    ) -> Result<WorkFetchStream, WorkGatewayError>;
 
     /// Run a rendered Compute job: acceptance, authenticated artifact chunks,
     /// the signed transcript, then durable completion. The backend owns
     /// proposed work across requester disconnects.
     fn run(
         &self,
-        _backend: &str,
-        _request_job: Arc<jobs::Job>,
-        _job: hellas_client::model::ComputeJob,
-    ) -> Result<WorkOutputStream<ComputeEvent>, WorkGatewayError> {
-        Err(WorkGatewayError::Unsupported)
-    }
+        backend: &str,
+        request_job: Arc<jobs::Job>,
+        job: hellas_client::model::ComputeJob,
+    ) -> Result<WorkOutputStream<ComputeEvent>, WorkGatewayError>;
 
     /// The selected backend's Compute step bound, resolved before rendering.
     fn max_steps<'a>(

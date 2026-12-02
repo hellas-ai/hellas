@@ -68,6 +68,8 @@ async fn watch_observes_admission_backend_acceptance_cancel_and_settlement_in_or
 async fn exhausted_quota_prevents_routing() {
     struct Unreachable;
     impl crate::WorkExecutionBackend for Unreachable {
+        crate::test_support::no_fetch!();
+        crate::test_support::no_run!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             vec![]
         }

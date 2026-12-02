@@ -29,6 +29,7 @@ impl Fake {
     }
 }
 impl WorkExecutionBackend for Fake {
+    crate::test_support::no_run!();
     fn backends(&self) -> Vec<BackendInfo> {
         self.backends.lock().unwrap().clone()
     }
@@ -373,6 +374,7 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
         calls: Mutex<Vec<(String, ComputeJob)>>,
     }
     impl WorkExecutionBackend for Renderers {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<BackendInfo> {
             [("hip", RENDERED[0]), ("cuda", RENDERED[1])]
                 .map(|(id, (dialect, arch))| BackendInfo {

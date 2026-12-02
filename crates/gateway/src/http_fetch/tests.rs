@@ -271,6 +271,7 @@ struct Proxied {
 }
 
 impl WorkExecutionBackend for Proxied {
+    crate::test_support::no_run!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend(None)
     }
@@ -542,6 +543,7 @@ struct ContinuationBackend {
     calls: std::sync::atomic::AtomicUsize,
 }
 impl WorkExecutionBackend for ContinuationBackend {
+    crate::test_support::no_run!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend(None)
     }
@@ -760,6 +762,7 @@ async fn failover_uses_each_backends_own_destination_without_caller_credentials(
         allow_second: bool,
     }
     impl crate::WorkExecutionBackend for Targets {
+        crate::test_support::no_run!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             ["first", "second"]
                 .map(|id| crate::BackendInfo {

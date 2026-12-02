@@ -75,3 +75,33 @@ pub fn job() -> Arc<crate::jobs::Job> {
 }
 
 pub(crate) use crate::test_server as server;
+
+/// Test backends that serve only Compute answer Fetch as unsupported.
+macro_rules! no_fetch {
+    () => {
+        fn fetch(
+            &self,
+            _: &str,
+            _: std::sync::Arc<crate::jobs::Job>,
+            _: crate::WorkFetchRequest,
+        ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+            Err(crate::WorkGatewayError::Unsupported)
+        }
+    };
+}
+pub(crate) use no_fetch;
+
+/// Test backends that serve only Fetch answer Compute as unsupported.
+macro_rules! no_run {
+    () => {
+        fn run(
+            &self,
+            _: &str,
+            _: std::sync::Arc<crate::jobs::Job>,
+            _: hellas_client::model::ComputeJob,
+        ) -> Result<crate::WorkOutputStream<crate::ComputeEvent>, crate::WorkGatewayError> {
+            Err(crate::WorkGatewayError::Unsupported)
+        }
+    };
+}
+pub(crate) use no_run;
