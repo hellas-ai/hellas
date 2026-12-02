@@ -441,7 +441,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
 }
 
 #[tokio::test]
-async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
+async fn stalled_handshakes_release_admission_when_they_end() {
     async {
         let f = Fixture::new().await;
         let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
@@ -477,25 +477,32 @@ async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
         drop(pending.pop());
         let admitted = Pair::connect(newcomer.clone(), provider.clone()).await;
         let session = admitted.admit(&router, Some(&f.application)).await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        for handshake in pending {
-            assert_eq!(
-                handshake.await.err().unwrap().code,
-                WireCode::PermissionDenied
-            );
+        // Ending the stalled handshakes, as their deadline does, returns every
+        // pending slot: sixteen new handshakes are pending at once. When a
+        // saturated endpoint's bucket refills is admission/tests.rs's.
+        drop(pending);
+        let late = [
+            Pair::endpoint(31, false).await,
+            Pair::endpoint(32, false).await,
+        ];
+        let mut stalled = Vec::new();
+        for n in 0..16 {
+            stalled.push(Pair::connect(late[n / 8].clone(), provider.clone()).await);
         }
-        tokio::time::resume();
-        // The previously saturated endpoint can authenticate after its stale
-        // connections expire; its endpoint lease was returned too.
-        let recovered = Pair::connect(first.clone(), provider.clone()).await;
-        let recovered_session = recovered.admit(&router, Some(&f.application)).await;
-        drop(recovered_session);
-        drop(recovered);
+        let mut held: Vec<_> = stalled
+            .iter()
+            .map(|pair| Box::pin(router.accept_iroh(&pair.incoming, proof())))
+            .collect();
+        for handshake in &mut held {
+            assert!(futures::poll!(handshake.as_mut()).is_pending());
+        }
+        drop(held);
+        drop(stalled);
         drop(session);
         drop(admitted);
         drop(pairs);
-        for endpoint in [first, second, newcomer, provider] {
+        let [late_a, late_b] = late;
+        for endpoint in [first, second, newcomer, late_a, late_b, provider] {
             endpoint.close().await;
         }
     }

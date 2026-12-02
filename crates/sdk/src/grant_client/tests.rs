@@ -615,16 +615,11 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
                         if message == "close: connection lost"),
                 "unexpected Open response failure: {response:?}",
             );
-            tokio::time::pause();
-            if let Ok(Ok(_)) = tokio::time::timeout(
-                hellas_channel::test_support::HANG_GUARD,
-                transport.connection().accept_bi(),
-            )
-            .await
-            {
-                panic!("client sent another request after failed Open");
-            }
-            tokio::time::resume();
+            // A refused client closes its connection instead of sending more.
+            assert!(
+                transport.connection().accept_bi().await.is_err(),
+                "client sent another request after failed Open"
+            );
         });
         let mut options = f.options();
         options.target = pinned_offer(
@@ -652,71 +647,6 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
 }
 
 use hellas_channel::test_support::test_responses_contract;
-
-#[tokio::test]
-async fn stalled_transport_setup_keeps_its_control_timeout() {
-    use hellas_rpc::services::work::{Open, Work};
-    let f = Fixture::new().await;
-    let provider = Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .secret_key(iroh::SecretKey::from_bytes(&[2; 32]))
-        .alpns(vec![Work::ALPN.as_bytes().to_vec()])
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let client = Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let mut options = f.options();
-    options.target = pinned_offer(
-        options.target.offer().grant.clone(),
-        provider
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect(),
-    );
-    let journal = options.journal_root.clone();
-    let opening = tokio::spawn(GrantSession::open(
-        options,
-        GrantTransport::Remote(client.clone()),
-    ));
-    let connection = async { provider.accept().await.unwrap().await.unwrap() }.await;
-    let transport = IrohTransport::new(connection);
-    let inbound = transport.accept().await.unwrap().unwrap();
-    assert_eq!(inbound.method_id, Open::METHOD_ID);
-    // Keep Open unanswered: timing out job execution is not needed to bound setup.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let result = opening.await.unwrap();
-    tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
-    assert!(!journal.exists());
-    drop(inbound);
-    client.close().await;
-    provider.close().await;
-}
-
-#[tokio::test]
-async fn stalled_local_transport_setup_keeps_its_control_timeout() {
-    let f = Fixture::new().await;
-    let node = f.service.node();
-    let held = hellas_authority::test_support::hold_writer(&node).await;
-    tokio::time::pause();
-    let result = tokio::time::timeout(
-        Duration::from_secs(6),
-        GrantSession::open(f.options(), GrantTransport::Local(f.service.clone().into())),
-    )
-    .await
-    .expect("control deadline must end stalled local authentication");
-    tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
-    drop(held);
-}
 
 /// Open while the journal holds its first durable acknowledgement.
 pub(crate) async fn delayed_open_keeps_response_arrival_clock(

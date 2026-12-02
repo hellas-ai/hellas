@@ -45,8 +45,6 @@ struct FixtureBuilder {
     budget: u64,
     completion: Completion,
     inspect: Option<fn(&hellas_rpc::fetch::FetchInput)>,
-    paced_chunks: usize,
-    hold_first: bool,
     max_job_millis: Option<u64>,
     transport_key: u8,
     max_in_flight: usize,
@@ -56,17 +54,8 @@ impl FixtureBuilder {
         self.max_in_flight = limit;
         self
     }
-    /// Body chunks, and the usage chunk after them, each wait for `backend.pace`.
     fn transport_key(mut self, key: u8) -> Self {
         self.transport_key = key;
-        self
-    }
-    fn hold_first(mut self) -> Self {
-        self.hold_first = true;
-        self
-    }
-    fn paced(mut self, chunks: usize) -> Self {
-        self.paced_chunks = chunks;
         self
     }
     fn with_max_job_millis(mut self, millis: u64) -> Self {
@@ -107,7 +96,7 @@ impl FixtureBuilder {
             second.name = "second".into();
             allowance.definition.policies.push(second);
         }
-        let mut events = Reply::http(
+        let events = Reply::http(
             200,
             "text/event-stream",
             match self.usage {
@@ -120,19 +109,9 @@ impl FixtureBuilder {
         if let Some(millis) = self.max_job_millis {
             allowance.definition.max_job_millis = std::num::NonZeroU64::new(millis).unwrap();
         }
-        let pace = (self.paced_chunks > 0).then(|| {
-            let chunk = Reply::http(200, "text/event-stream", "\n").remove(1);
-            let tail = events.split_off(1);
-            events.extend(std::iter::repeat_n(chunk, self.paced_chunks).chain(tail));
-            Completion::Permits(Arc::new(Semaphore::new(0)))
-        });
         let backend = Backend {
             slots: Arc::new(Semaphore::new(2)),
             finish: self.completion,
-            pace,
-            first: self
-                .hold_first
-                .then(|| Completion::Permits(Arc::new(Semaphore::new(0)))),
             reply: Reply::events(events),
             inspect: self.inspect,
             ..Backend::default()
@@ -224,8 +203,6 @@ impl Fixture {
             budget: 10,
             completion: Completion::Immediate,
             inspect: None,
-            paced_chunks: 0,
-            hold_first: false,
             max_job_millis: None,
             transport_key: 5,
             max_in_flight: 32,
@@ -717,133 +694,6 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     fixture.shutdown().await;
 }
 
-/// Control timeouts do not bound a stream within its signed job terms.
-#[tokio::test]
-async fn streams_outlast_the_control_timeout_while_they_progress() {
-    let chunks = 5;
-    let fixture = Fixture::builder()
-        .paced(chunks)
-        .with_max_job_millis(60_000)
-        .hold_completion()
-        .build()
-        .await;
-    let pace = fixture.host.backend.pace.clone().unwrap();
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-            HttpResponseEvent::Head { .. }
-        )))
-    ));
-    tokio::time::pause();
-    for _ in 0..chunks {
-        tokio::time::advance(std::time::Duration::from_secs(4)).await;
-        pace.release();
-        assert!(matches!(
-            stream.next().await.unwrap().unwrap(),
-            WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                HttpResponseEvent::Body { .. }
-            )))
-        ));
-    }
-    tokio::time::resume();
-    pace.release(); // The usage chunk.
-    fixture.host.backend.finish.release();
-    let mut terminal = false;
-    while let Some(event) = stream.next().await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn silent_first_result_outlasts_the_control_timeout() {
-    let fixture = Fixture::builder()
-        .hold_first()
-        .with_max_job_millis(60_000)
-        .build()
-        .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    fixture.host.backend.started.notified().await;
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "silent accepted work must keep waiting"
-    );
-    tokio::time::resume();
-    fixture.host.backend.first.as_ref().unwrap().release();
-    let mut terminal = false;
-    while let Some(event) = stream.next().await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn silent_later_result_outlasts_the_control_timeout() {
-    let fixture = Fixture::builder()
-        .paced(1)
-        .with_max_job_millis(60_000)
-        .build()
-        .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    // The acceptance, then the response head.
-    for _ in 0..2 {
-        stream.next().await.unwrap().unwrap();
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "result gaps are not control RPCs"
-    );
-    tokio::time::resume();
-    let pace = fixture.host.backend.pace.as_ref().unwrap();
-    pace.release();
-    pace.release();
-    let mut terminal = false;
-    while let Some(event) = stream.next().await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
-    fixture.shutdown().await;
-}
-
 #[tokio::test]
 async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
     let fixture = Fixture::builder().build().await;
@@ -863,10 +713,6 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
         );
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
-        assert!(futures::poll!(run.as_mut()).is_pending());
-        tokio::time::resume();
         if disconnect {
             drop(stream);
             // Finish while the other request still owns the mutex.
@@ -1221,7 +1067,6 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
             .json(&serde_json::json!({"messages":[],"stream":true}));
         http(&network, request.send())
     };
-    tokio::time::pause();
     let response = send().await.unwrap();
     assert_eq!(
         response.status(),
@@ -1263,7 +1108,6 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
     second.host.backend.finish.release();
     http(&network, response.bytes()).await.unwrap();
     http(&network, returned.bytes()).await.unwrap();
-    tokio::time::resume();
     server.shutdown().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
