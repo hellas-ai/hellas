@@ -322,10 +322,6 @@ where
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 pub(crate) mod tests;
 
 /// The shared confidential-open proof handler. Software enrollment roots are

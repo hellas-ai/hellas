@@ -285,6 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_tip_must_be_surpassed_by_its_replacement() {
+        let mut health = SourceHealth::default();
+        assert!(health.record(5, SEEN, at(SEEN)));
+        let later = at(SEEN) + OBSERVATION_MAX_AGE;
+        assert!(!health.record(5, SEEN, later), "a repeated tip ages out");
+        assert_eq!(health.reconnect_floor(0), 6);
+        assert_eq!(health.reconnect_floor(9), 9);
+        assert!(
+            !health.record(5, SEEN + 15_000, later),
+            "a replacement still at the stalled tip does not qualify"
+        );
+        assert!(health.record(6, SEEN + 15_000, later));
+    }
+
+    #[test]
     fn age_counts_the_certified_stamp_and_bounds_its_lead() {
         let now = at(SEEN);
         let old = SEEN - 5_000;

@@ -3367,12 +3367,10 @@ async fn open_result_stream_stops(shutdown: bool) {
             .suspend()
             .await
             .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut next)
-                .await
-                .is_err(),
-            "transient suspension pauses the open stream"
-        );
+        tokio::select! {
+            frame = &mut next => panic!("transient suspension pauses the open stream: {frame:?}"),
+            () = hellas_channel::test_support::context().sleep(Duration::from_millis(100)) => {}
+        }
         let mut clearing = Box::pin(mount.clear_all());
         assert!(
             futures::poll!(clearing.as_mut()).is_pending(),
@@ -3528,7 +3526,9 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
         if !chain.submitted().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        hellas_channel::test_support::context()
+            .sleep(Duration::from_millis(1))
+            .await;
     }
     assert_eq!(responded(&chain), start_id, "the loop answered the contest");
 
@@ -3577,30 +3577,6 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
         Some(start_id),
         "the answer the clock fixed replays",
     );
-}
-
-/// A tip that stops advancing for the certified-age bound is stalled, and
-/// only a source past it qualifies for reconnect, whatever the cursor.
-#[test]
-fn a_stalled_tip_must_be_surpassed_on_reconnect() {
-    use hellas_channel::work::{OBSERVATION_MAX_AGE, SourceHealth};
-    let arrived = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-    let certified = u64::try_from(
-        arrived
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
-    let mut health = SourceHealth::default();
-    assert!(health.record(LIVE_TIP, certified, arrived));
-    assert!(health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE / 2));
-    assert_eq!(health.reconnect_floor(ORIGIN), ORIGIN);
-    assert!(!health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE));
-    assert_eq!(health.reconnect_floor(ORIGIN), LIVE_TIP + 1);
-    assert!(!health.record(LIVE_TIP, certified, arrived + OBSERVATION_MAX_AGE));
-    let later = arrived + OBSERVATION_MAX_AGE;
-    assert!(health.record(LIVE_TIP + 1, certified + 15_000, later));
 }
 
 /// One poll reads every channel in one batch, so a read the source holds
@@ -4652,18 +4628,15 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     started.await.unwrap();
     stop.send(()).unwrap();
     let mut stopping = running;
-    let result = tokio::time::timeout(Duration::from_millis(250), &mut stopping).await;
-    let waited = result.is_err();
+    tokio::select! {
+        _ = &mut stopping => {
+            panic!("provider shutdown must finish local content cleanup before returning")
+        }
+        () = hellas_channel::test_support::context().sleep(Duration::from_millis(250)) => {}
+    }
     release.send(()).unwrap();
     blocker.await.unwrap().unwrap();
-    match result {
-        Ok(result) => result.unwrap().unwrap(),
-        Err(_) => stopping.await.unwrap().unwrap(),
-    }
-    assert!(
-        waited,
-        "provider shutdown must finish local content cleanup before returning"
-    );
+    stopping.await.unwrap().unwrap();
     assert_eq!(content.stats().unwrap().outstanding, 0);
     assert_eq!(content.ram_pool().held(), 0);
 
