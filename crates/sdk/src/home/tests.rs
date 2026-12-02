@@ -48,7 +48,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
             ),
         }]
         .into(),
-        not_before: host.world.clock.now(),
+        not_before: hellas_channel::test_support::now(),
         expires: UnixMillis(u64::MAX),
         delegation_depth: 0,
         issuance: None,

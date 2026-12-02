@@ -16,17 +16,16 @@ use hellas_store::content::*;
 #[tokio::test]
 async fn owner_content_uses_the_authenticated_providerless_control_connection() {
     let root = tempfile::tempdir().unwrap();
-    let clock = common::TestClock::default();
     let (journal, secret) = common::common_node::bootstrap_node_with_credential(
         root.path(),
         common::network(),
         None,
-        clock.now(),
+        hellas_auth::authority::UnixMillis(1000),
     )
     .await
     .unwrap();
     let authority = journal.state().authority().authority();
-    let node = NodeCoordinator::new(journal, clock.source());
+    let node = NodeCoordinator::new(journal, hellas_channel::test_support::context());
     let store = common::content_store(root.path()).await;
     let control = NodeControl::new(node.clone()).with_content_store(store.clone());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -406,7 +405,7 @@ async fn content_daemon(
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(store, Arc::new(hellas_channel::test_support::now));
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let chain = hellas_chain::chain_dir::ChainDir::open(
         &home,
         &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),

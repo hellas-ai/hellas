@@ -113,15 +113,11 @@ fn proof() -> OpenProof {
         principal(2).1,
     )
 }
-fn current(f: &Fixture) {
-    f.clock.set(hellas_channel::test_support::now());
-}
 
 #[tokio::test]
 async fn funding_is_fixed_for_the_authenticated_connection() {
     async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::with_backend(backend(
                 Arc::new(Semaphore::new(1)),
@@ -181,7 +177,6 @@ async fn funding_is_fixed_for_the_authenticated_connection() {
 async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
     async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::grants(f.service.clone());
         for attack in [
             ApplicationAttack::Identity,
@@ -279,7 +274,6 @@ async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
 async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
     async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::with_backend(backend(
                 Arc::new(Semaphore::new(1)),
@@ -332,7 +326,6 @@ async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
 #[tokio::test]
 async fn revoked_credentials_are_rejected_before_work_body_decoding() {
     let f = Fixture::new().await;
-    current(&f);
     let router = WorkRouter::grants(f.service.clone());
     let pair = Pair::new().await;
     let server = pair.admit(&router, Some(&f.application)).await;
@@ -370,7 +363,6 @@ async fn revoked_credentials_are_rejected_before_work_body_decoding() {
 async fn public_connections_leave_grant_capacity_and_sessions_recover_after_close() {
     async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::default(),
             f.service.clone(),
@@ -444,7 +436,6 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
 async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
     async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::grants(f.service.clone());
         let provider = Pair::endpoint(2, true).await;
         let first = Pair::endpoint(20, false).await;
@@ -561,7 +552,6 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             PinValue, RemoteStore, Reservations, Scope, Target,
         };
         let f = Fixture::new().await;
-        current(&f);
         let bytes = b"private content";
         let selected = PinName::object(hellas_rpc::ContentRef::for_bytes(bytes).id());
         let neighbor = PinName::new("granted/selected-neighbor".into()).unwrap();
@@ -596,7 +586,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
                 resource: content_resource(object.id()),
             }]
             .into(),
-            not_before: f.clock.now(),
+            not_before: hellas_channel::test_support::now(),
             expires: administrator.expires(),
             delegation_depth: 0,
             issuance: None,

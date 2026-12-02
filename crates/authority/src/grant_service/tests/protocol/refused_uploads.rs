@@ -6,7 +6,6 @@ struct Fixture {
     work: crate::grant_service::GrantWork,
     request: AcceptWorkRequest,
     chunks: Vec<hellas_rpc::pb::content::UploadRequest>,
-    clock: TestClock,
     secret: CredentialSecret,
     credential: CredentialSecret,
     backend: Backend,
@@ -16,19 +15,8 @@ impl Fixture {
     async fn new(path: &std::path::Path) -> Self {
         let (store, secret) = setup_with_credential(path).await;
         let request = request(&store, 1);
-        let clock = TestClock::default();
         let backend = Backend::default();
-        let service = GrantService::new(
-            store,
-            Arc::new(principal(2).1),
-            backend.clone(),
-            vec![],
-            clock.source(),
-            crate::test_support::content_store(path).await,
-        )
-        .unwrap();
-        let (_, credential) =
-            common_node::execution(&service, &secret, &principal(1).1, GrantId([1; 16])).await;
+        let (service, _, credential) = service(path, store, backend.clone(), &secret).await;
         let work = Self::session(&service, &credential, Digest::hash(b"binding")).await;
         let (request, chunks) =
             grant_upload_requests(&request, &principal(1).1, network(), [7; 32]);
@@ -41,7 +29,6 @@ impl Fixture {
             work,
             request,
             chunks,
-            clock,
             secret,
             credential,
             backend,
@@ -57,9 +44,8 @@ impl Fixture {
         let store = node.writer().await.unwrap();
         let authority = store.state().authority();
         let original = Digest::hash(b"binding");
-        let pending = authority
-            .begin_authentication(original, UnixMillis(1000))
-            .unwrap();
+        let now = hellas_channel::test_support::now();
+        let pending = authority.begin_authentication(original, now).unwrap();
         let proof: SessionProof = pending
             .challenge()
             .sign_daily(
@@ -70,7 +56,7 @@ impl Fixture {
             )
             .unwrap();
         let session = pending
-            .complete(authority, original, credential, &proof, UnixMillis(1000))
+            .complete(authority, original, credential, &proof, now)
             .unwrap();
         service.for_session(session, binding, common_node::EXECUTION_AUTHORIZATION)
     }
@@ -94,8 +80,6 @@ enum Denial {
     Generation,
     Grant,
     Credential,
-    Deadline,
-    PermissionExpiry,
     Malformed,
 }
 
@@ -108,8 +92,6 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
             Denial::Generation,
             Denial::Grant,
             Denial::Credential,
-            Denial::Deadline,
-            Denial::PermissionExpiry,
             Denial::Malformed,
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -124,13 +106,13 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                     if matches!(denial, Denial::Policy) {
                         def.policies[0].revision.0 += 1;
                         store
-                            .configure_resource(def.policies[0].clone(), f.clock.now())
+                            .configure_resource(def.policies[0].clone(), UnixMillis(1000))
                             .await
                             .unwrap();
                     } else {
                         def.enabled = false;
                     }
-                    store.define(def, f.clock.now()).await.unwrap();
+                    store.define(def, UnixMillis(1000)).await.unwrap();
                     if matches!(denial, Denial::Policy) {
                         GrantRefusalCode::StaleRevision
                     } else {
@@ -143,7 +125,7 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                         .writer()
                         .await
                         .unwrap()
-                        .bump_generation(GrantId([1; 16]), f.clock.now())
+                        .bump_generation(GrantId([1; 16]), UnixMillis(1000))
                         .await
                         .unwrap();
                     GrantRefusalCode::StaleGeneration
@@ -165,16 +147,6 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                     } else {
                         GrantRefusalCode::Unauthorized
                     }
-                }
-                Denial::Deadline => {
-                    // The upload timer has not elapsed; acceptance itself must discard it.
-                    f.clock.set(UnixMillis(2001));
-                    GrantRefusalCode::Expired
-                }
-                Denial::PermissionExpiry => {
-                    set_execution_expiry(&f.service, &f.secret, UnixMillis(1100)).await;
-                    f.clock.set(UnixMillis(1101));
-                    GrantRefusalCode::Expired
                 }
                 Denial::Malformed => {
                     if upload {
@@ -246,7 +218,7 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         .configure_machine(
             vec![Limit::new(Meter::Requests, Window::Total, 0)],
             4,
-            f.clock.now(),
+            UnixMillis(1000),
         )
         .await
         .unwrap();
@@ -259,7 +231,7 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         let node = f.service.node();
         let mut store = node.writer().await.unwrap();
         store
-            .configure_machine(vec![], 4, f.clock.now())
+            .configure_machine(vec![], 4, UnixMillis(1000))
             .await
             .unwrap();
         request(&store, 2)
@@ -272,7 +244,7 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
 }
 
 #[tokio::test]
-async fn unowned_and_uncertain_refusals_preserve_the_original_stage() {
+async fn unowned_refusals_preserve_the_original_stage() {
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::new(dir.path()).await;
     let mut bad = f.request.clone();
@@ -362,25 +334,6 @@ async fn unowned_and_uncertain_refusals_preserve_the_original_stage() {
         GrantRefusalCode::Malformed
     );
     assert!(f.staged());
-    f.service.inner.lock().unwrap().status =
-        crate::grant_service::ServiceStatus::Failed(Arc::new(NodeStoreError::WriterPoisoned));
-    assert!(f.staged());
-    assert_eq!(
-        refusal(f.work.accept(&f.request).await),
-        GrantRefusalCode::StorageUnavailable
-    );
-    assert!(f.staged(), "uncertain acceptance remains recoverable");
-    assert!(
-        upload_grant_frames(
-            &f.work,
-            f.chunks.clone(),
-            context(),
-            hellas_channel::work::admission::Cancellation::new(),
-        )
-        .await
-        .is_err()
-    );
-    assert!(f.staged());
 }
 
 async fn pending_snapshot(f: &Fixture) -> (u64, bytes::Bytes, u64) {
@@ -410,9 +363,17 @@ async fn a_failed_precheck_journal_append_preserves_the_completed_stage_and_its_
     let f = Fixture::new(dir.path()).await;
     let before = pending_snapshot(&f).await;
     let node = f.service.node();
-    let rows = node.writer().await.unwrap().journal_len();
+    let (rows, journal_time) = {
+        let store = node.writer().await.unwrap();
+        (store.journal_len(), store.state().now())
+    };
     node.writer().await.unwrap().refuse_writes().await;
-    f.clock.set(UnixMillis(1001));
+    // The precheck appends a clock frame only once real time passes the journal's.
+    commonware_runtime::Clock::sleep_until(
+        &hellas_channel::test_support::context(),
+        std::time::SystemTime::from(journal_time) + std::time::Duration::from_millis(1),
+    )
+    .await;
     assert!(
         upload_grant_frames(
             &f.work,

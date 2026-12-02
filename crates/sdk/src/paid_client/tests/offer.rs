@@ -85,7 +85,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             Arc::new(producer.clone()),
             super::recovery::Backend::default(),
             vec![],
-            Arc::new(hellas_channel::test_support::now),
+            hellas_channel::test_support::context(),
             hellas_authority::test_support::content_store(&fixture.root.path().join("grants")).await,
         )
         .unwrap();

@@ -68,7 +68,7 @@ impl NodeStore {
         Ok(binding)
     }
 
-    pub(super) fn refresh_deliveries(&mut self, now: UnixMillis) {
+    pub(crate) fn refresh_deliveries(&mut self, now: UnixMillis) {
         for delivery in &self.deliveries {
             delivery.refresh(self, now);
         }

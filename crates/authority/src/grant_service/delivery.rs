@@ -220,7 +220,8 @@ struct DeliveryWriter {
     pending: Option<BoxFuture<'static, Result<OwnedEndpointGuard<NodeStore>, ()>>>,
     changed: BoxFuture<'static, ()>,
     cancelled: BoxFuture<'static, ()>,
-    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// The expiry the armed timer wakes at, re-armed only when it changes.
+    timer: Option<(UnixMillis, BoxFuture<'static, ()>)>,
     denied: bool,
 }
 fn denied() -> io::Error {
@@ -256,15 +257,21 @@ impl hellas_wire::WriteAuthorization for DeliveryWriter {
             self.denied = true;
             return Poll::Ready(Err(denied()));
         };
-        let remaining = Duration::from_millis(expires.0.saturating_sub(now.0).max(1));
-        #[expect(clippy::disallowed_methods, reason = "inventory class C: grant expiry")]
-        let timer = self
+        if self
             .timer
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(remaining)));
-        timer
-            .as_mut()
-            .reset(tokio::time::Instant::now() + remaining);
-        let _ = timer.as_mut().poll(cx);
+            .as_ref()
+            .is_none_or(|(armed, _)| *armed != expires)
+        {
+            let expiry = self
+                .source
+                .node()
+                .context
+                .sleep_until(SystemTime::from(expires));
+            self.timer = Some((expires, Box::pin(expiry)));
+        }
+        if let Some((_, timer)) = &mut self.timer {
+            let _ = timer.as_mut().poll(cx);
+        }
         // The store guard stays local through this one nonblocking handoff.
         // Pending releases it and the next carrier attempt checks current state.
         let result = write(cx);

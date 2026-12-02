@@ -69,14 +69,12 @@ impl Fixture {
             admission.limits.max_output_events =
                 (admission.limits.max_spool_bytes / 1024 + 1) as u32;
         }
-        let store = common::common_node::provision(
-            &provider_root,
-            store,
+        let mut store = store;
+        common::common_node::provision(
+            &mut store,
             &secret,
-            principal(2).1,
             (4, vec![]),
-            grant.clone(),
-            (vec![], 2),
+            vec![(grant.clone(), vec![], 2)],
         )
         .await;
         let now = hellas_channel::test_support::now();
@@ -93,7 +91,7 @@ impl Fixture {
             Arc::new(principal(2).1),
             backend,
             vec![],
-            Arc::new(move || now),
+            hellas_channel::test_support::context(),
             node_content.clone(),
         )
         .unwrap();

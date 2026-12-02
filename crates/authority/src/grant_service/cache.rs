@@ -92,8 +92,7 @@ impl ResultCache {
 
     /// A weak timer never owns the node writer, service, body or execution across
     /// a wait. Cache drop wakes it; deadline changes are installed by the writer.
-    #[expect(clippy::disallowed_methods, reason = "inventory class C: cache expiry")]
-    pub(super) fn monitor(self: &Arc<Self>, clock: GrantClock) {
+    pub(super) fn monitor(self: &Arc<Self>, context: Arc<commonware_runtime::tokio::Context>) {
         let weak = Arc::downgrade(self);
         let changed = self.changed.clone();
         let cancellation = self.cancellation.clone();
@@ -102,7 +101,7 @@ impl ResultCache {
                 let notified = changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let now = clock();
+                let now = UnixMillis::from(context.current());
                 let expires = {
                     let Some(cache) = weak.upgrade() else {
                         return;
@@ -120,11 +119,11 @@ impl ResultCache {
                     cancellation.cancel();
                     return;
                 };
-                let remaining = Duration::from_millis(expires.0.saturating_sub(now.0).max(1));
+                let expiry = context.sleep_until(SystemTime::from(expires));
                 tokio::select! {
                     () = cancellation.cancelled() => return,
                     () = notified => {},
-                    () = tokio::time::sleep(remaining) => {},
+                    () = expiry => {},
                 }
             }
         });

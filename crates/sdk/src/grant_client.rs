@@ -1007,29 +1007,6 @@ impl GrantSession {
         .await
     }
 
-    /// Run a prepared resource with fresh admission standing.
-    #[cfg(test)]
-    pub(crate) async fn run_resource(
-        &mut self,
-        resource: hellas_auth::authority::ResourceId,
-        input: PreparedInvocation,
-        content: &(LocalStore, Scope),
-        observers: crate::execution::ExecutionObservers,
-        proposed: Option<&std::sync::atomic::AtomicBool>,
-        tracker: Option<&mut crate::execution::GrantAttempt>,
-    ) -> Result<GrantWorkResult> {
-        self.run_selected(
-            GrantSelection::Resource(resource),
-            input,
-            content,
-            observers.progress,
-            observers.accepted,
-            proposed,
-            tracker,
-        )
-        .await
-    }
-
     pub(crate) fn assurance(&self) -> hellas_rpc::Assurance {
         self.options
             .target

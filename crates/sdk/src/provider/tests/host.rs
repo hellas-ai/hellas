@@ -77,15 +77,18 @@ impl Host {
             &PROVIDER.node_key(),
         )
         .unwrap();
-        let target = UnpinnedOffer::decode(&signed.encode().unwrap(), self.world.clock.now())
-            .unwrap()
-            .pin(&hellas_client::ProviderTrustAnchor::new(
-                provider.content_id(),
-                Assurance::ProducerSigned,
-                Default::default(),
-                crate::identity::assertion_counters(self.root.path()),
-            ))
-            .unwrap();
+        let target = UnpinnedOffer::decode(
+            &signed.encode().unwrap(),
+            hellas_channel::test_support::now(),
+        )
+        .unwrap()
+        .pin(&hellas_client::ProviderTrustAnchor::new(
+            provider.content_id(),
+            Assurance::ProducerSigned,
+            Default::default(),
+            crate::identity::assertion_counters(self.root.path()),
+        ))
+        .unwrap();
         let location = StoreLocation::for_test(&self.root.path().join("client"));
         GrantSessionOptions {
             target,
@@ -105,7 +108,7 @@ impl Host {
                 hellas_authority::node::GATEWAY_INVOKE,
                 hellas_authority::node::host_resource(authority()),
             )
-            .valid_from(self.world.clock.now())
+            .valid_from(hellas_channel::test_support::now())
             .valid_until(UnixMillis(u64::MAX))
             .build();
         let [] = credentials::issue(
@@ -199,9 +202,7 @@ impl HostBuilder {
         let root = tempfile::tempdir().unwrap();
         hellas_private::restrict_directory(root.path()).unwrap();
         let allowance = self.allowance.definition.clone();
-        let clock = TestClock::default();
         let world = Node::bootstrap(&root.path().join("provider"))
-            .with_clock(clock.clone())
             .with_provider(transport_enrollment(&self.transport_key))
             .with_capacity(self.capacity)
             .with_allowance(self.allowance)
@@ -215,7 +216,7 @@ impl HostBuilder {
                             allowance.id,
                         ),
                     )
-                    .valid_from(clock.now())
+                    .valid_from(UnixMillis(1000))
                     .valid_until(UnixMillis(u64::MAX))
                     .build(),
             )

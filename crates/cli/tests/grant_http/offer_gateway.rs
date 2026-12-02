@@ -97,7 +97,7 @@ impl OfferHost {
         let reader_grant = GrantId([4; 16]);
         let coordinator = hellas_authority::node::NodeCoordinator::new(
             store,
-            Arc::new(hellas_channel::test_support::now),
+            hellas_channel::test_support::context(),
         );
         let caller = hellas_authority::test_support::session(&coordinator, &app_secret).await;
         let (_, client_secret) = hellas_authority::test_support::credentials::issue_one(

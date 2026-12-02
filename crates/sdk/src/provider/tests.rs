@@ -307,7 +307,7 @@ async fn daemon(
     };
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(hellas_channel::test_support::now),
+        hellas_channel::test_support::context(),
     );
     let signer = Arc::new(signer);
     Daemon::open(

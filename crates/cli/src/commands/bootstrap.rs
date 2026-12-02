@@ -348,7 +348,9 @@ mod tests {
         let identity = hellas_sdk::identity::load_or_create(&home.join("identity")).unwrap();
         let owner = hellas_kernel::SoftPasskey::from_secret_scalar([17; 32]).unwrap();
         let lock = StartupLock::acquire(&home.child("provider/authority")).unwrap();
-        let now = NOW;
+        let context = hellas_channel::test_support::context();
+        // The renewed root is checked against the authority's real clock.
+        let now = hellas_channel::test_support::now();
         let mut scope =
             super::super::owner::administrator(owner.public_key().unwrap(), now).unwrap();
         scope.not_before = UnixMillis(now.0 - 3 * 86400000);
@@ -411,7 +413,7 @@ mod tests {
             let crate::Commands::Admin(args) = cli.command else {
                 unreachable!()
             };
-            let error = super::super::admin::run(args, &identity, Some(&owner), &home, now)
+            let error = super::super::admin::run(args, &identity, Some(&owner), &home, &context)
                 .await
                 .unwrap_err();
             assert!(
@@ -466,8 +468,7 @@ mod tests {
             .unwrap();
         assert_ne!(credential.id(), secret.id());
         assert_eq!(store.state().authority().authority(), scope.authority);
-        let node =
-            hellas_authority::node::NodeCoordinator::new(store, std::sync::Arc::new(move || now));
+        let node = hellas_authority::node::NodeCoordinator::new(store, context);
         let retained_profile =
             profile::ClientProfile::load(&home.join("provider/startup-profile/profile.json"))
                 .unwrap();

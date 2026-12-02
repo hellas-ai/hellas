@@ -192,7 +192,7 @@ pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
             pool: common_node::POOL,
             subject: client,
         },
-        max_job_millis: NonZeroU64::new(10000).unwrap(),
+        max_job_millis: NonZeroU64::new(60_000).unwrap(),
         enabled: true,
         allow_account_backed: true,
     }
@@ -279,7 +279,7 @@ pub async fn execution_credential(
 pub async fn setup_with_credential(
     path: &std::path::Path,
 ) -> (NodeStore, hellas_auth::authority::CredentialSecret) {
-    let (store, secret) = common_node::bootstrap_node_with_credential(
+    let (mut store, secret) = common_node::bootstrap_node_with_credential(
         path,
         network(),
         Some(hellas_channel::test_support::software_enrollment(
@@ -290,14 +290,11 @@ pub async fn setup_with_credential(
     .await
     .unwrap();
     let requests = |amount| vec![Limit::new(Meter::Requests, Window::Total, amount)];
-    let store = common_node::provision(
-        path,
-        store,
+    common_node::provision(
+        &mut store,
         &secret,
-        principal(2).1,
         (4, requests(4)),
-        definition(GrantId([1; 16]), principal(1).0),
-        (requests(3), 2),
+        vec![(definition(GrantId([1; 16]), principal(1).0), requests(3), 2)],
     )
     .await;
     (store, secret)
@@ -390,6 +387,17 @@ pub fn proposal_for(
         key.sign_digest(grant_work_id(network(), &a)).unwrap(),
         input,
     )
+}
+
+/// Rebase `authorization` for a service on the real clock, far enough ahead
+/// that no test run passes a deadline by accident, and sign it again.
+pub fn live(authorization: &mut GrantJobAuthorizationV1, key: &ProducerSigningKey) -> Signature {
+    let now = hellas_channel::test_support::now().0;
+    authorization.acceptance_deadline_ms = UnixMillis(now + 20_000);
+    authorization.terminal_deadline_ms = UnixMillis(now + 40_000);
+    authorization.delivery_deadline_ms = UnixMillis(now + 45_000);
+    key.sign_digest(grant_work_id(network(), authorization))
+        .unwrap()
 }
 
 pub mod common_node;
@@ -558,8 +566,7 @@ pub mod ids {
 }
 mod node;
 pub use node::{
-    Allowance, Capacity, Node, Proposal, TestClock, TestNode, TestService, authority,
-    provider_enrollment,
+    Allowance, Capacity, Node, Proposal, TestNode, TestService, authority, provider_enrollment,
 };
 
 pub mod compute;

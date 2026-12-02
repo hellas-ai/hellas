@@ -104,9 +104,7 @@ async fn prices_require_a_bounded_source_meter() {
         };
         let before = node.snapshot();
         assert_err!(
-            node.store
-                .configure_resource(changed, node.clock.now())
-                .await,
+            node.store.configure_resource(changed, node.now).await,
             NodeStoreError::Grant(GrantError::Limits)
         );
         assert_eq!(node.snapshot(), before);
@@ -247,7 +245,7 @@ async fn price_changes_require_the_next_revision() {
             rates,
         };
         let before = node.snapshot();
-        assert_err!(node.store.configure_resource(altered, node.clock.now()).await,
+        assert_err!(node.store.configure_resource(altered, node.now).await,
             NodeStoreError::Grant(GrantError::Revision(old)) if old == configured.pricing.revision);
         assert_eq!(node.snapshot(), before);
     }

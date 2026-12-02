@@ -2,6 +2,7 @@
 use crate::authenticator::Authenticator;
 use crate::operations::validate_scope;
 use crate::work_store::grant::{NodeStore, NodeStoreError};
+use commonware_runtime::Clock as _;
 use hellas_auth::authority::*;
 use hellas_auth::{Digest, ProducerSigningKey};
 use hellas_channel::endpoint_lock::{EndpointGuard, EndpointLock};
@@ -47,7 +48,7 @@ impl SessionKey<'_> {
 pub struct NodeCoordinator {
     pub(crate) store: Arc<EndpointLock<NodeStore>>,
     configuration_gate: Arc<tokio::sync::RwLock<()>>,
-    pub(crate) clock: Arc<dyn Fn() -> UnixMillis + Send + Sync>,
+    pub(crate) context: Arc<commonware_runtime::tokio::Context>,
     pub(crate) changed: Arc<tokio::sync::Notify>,
 }
 
@@ -61,11 +62,11 @@ impl Drop for ChangeNotification {
 
 impl NodeCoordinator {
     /// Assemble after explicit bootstrap/open, before starting listeners.
-    pub fn new(store: NodeStore, clock: Arc<dyn Fn() -> UnixMillis + Send + Sync>) -> Self {
+    pub fn new(store: NodeStore, context: commonware_runtime::tokio::Context) -> Self {
         Self {
             store: Arc::new(EndpointLock::new(store)),
             configuration_gate: Arc::new(tokio::sync::RwLock::new(())),
-            clock,
+            context: Arc::new(context),
             changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -144,13 +145,18 @@ impl NodeCoordinator {
     ) -> Result<(EndpointGuard<'_, NodeStore>, UnixMillis), NodeStoreError> {
         let store = self.writer().await?;
         store.check_authority()?;
-        let now = store.time((self.clock)())?;
+        let now = store.time(self.now())?;
         Ok((store, now))
+    }
+
+    /// Wall time from the runtime clock.
+    pub(crate) fn now(&self) -> UnixMillis {
+        UnixMillis::from(self.context.current())
     }
 
     /// Observe fresh time after a wait, including settlement of already-dispatched work.
     pub(crate) fn observed_time(&self, store: &NodeStore) -> UnixMillis {
-        (self.clock)().max(store.state().now())
+        self.now().max(store.state().now())
     }
 
     async fn checked<T>(

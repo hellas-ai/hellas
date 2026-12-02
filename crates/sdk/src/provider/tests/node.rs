@@ -4056,18 +4056,16 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
             pool: common_node::POOL,
             subject: grantee,
         },
-        max_job_millis: std::num::NonZeroU64::new(10_000).unwrap(),
+        max_job_millis: std::num::NonZeroU64::new(60_000).unwrap(),
         enabled: true,
         allow_account_backed: false,
     };
-    let store = common_node::provision(
-        &root.path().join("grants"),
-        store,
+    let mut store = store;
+    common_node::provision(
+        &mut store,
         &secret,
-        provider_key.clone(),
         (2, vec![Limit::new(Meter::Requests, Window::Total, 3)]),
-        definition,
-        (vec![], 1),
+        vec![(definition, vec![], 1)],
     )
     .await;
     let channel = store
@@ -4077,6 +4075,8 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     // Grant work is memory-only.
     let mut input = bundle();
     input.request.retain = false;
+    // The grant service runs on the real clock; its journal starts at `now`.
+    let live = hellas_channel::test_support::now().0;
     let auth = grant::GrantJobAuthorizationV1 {
         channel_id: channel,
         generation: store.state().generation(id).unwrap(),
@@ -4099,9 +4099,9 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         )
         .unwrap(),
         proposal_nonce: 1,
-        acceptance_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 1000),
-        terminal_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 5000),
-        delivery_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 10000),
+        acceptance_deadline_ms: hellas_auth::authority::UnixMillis(live + 20_000),
+        terminal_deadline_ms: hellas_auth::authority::UnixMillis(live + 40_000),
+        delivery_deadline_ms: hellas_auth::authority::UnixMillis(live + 45_000),
         request_commitment: input.request.commitment().unwrap(),
         environment_commitment: input.request.execution_environment,
     };
@@ -4121,7 +4121,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         Arc::new(provider_key),
         backend,
         vec![],
-        Arc::new(move || now),
+        hellas_channel::test_support::context(),
         hellas_authority::test_support::content_store(&root.path().join("grants")).await,
     )
     .unwrap();

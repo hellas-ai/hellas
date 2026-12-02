@@ -10,18 +10,14 @@ use hellas_channel::test_support::backend::{Backend, Reply};
 async fn start(directory: &std::path::Path, backend: Backend) -> (GrantService, ChannelId, Digest) {
     let (store, secret) = common::setup_with_credential(directory).await;
     let (mut authorization, _, input) = common::proposal(&store, 1);
-    // These tests coordinate shutdown explicitly; allow journal I/O and other
-    // parallel fixtures to run without accidentally testing deadline expiry.
-    authorization.terminal_deadline_ms = UnixMillis(11_000);
-    authorization.delivery_deadline_ms = UnixMillis(12_000);
+    let signature = common::live(&mut authorization, &common::principal(1).1);
     let id = grant_work_id(common::network(), &authorization);
-    let signature = common::principal(1).1.sign_digest(id).unwrap();
     let service = GrantService::new(
         store,
         Arc::new(common::principal(2).1),
         backend,
         vec![],
-        Arc::new(|| UnixMillis(1000)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(directory).await,
     )
     .unwrap();

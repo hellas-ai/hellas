@@ -450,7 +450,7 @@ async fn start_provider_for(
     .unwrap();
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(hellas_channel::test_support::now),
+        hellas_channel::test_support::context(),
     );
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), routes);
     executor.fetch_max_in_flight = 1;
@@ -1041,7 +1041,10 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
             )
             .await
             .unwrap();
-            let node = hellas_authority::node::NodeCoordinator::new(store, Arc::new(move || now));
+            let node = hellas_authority::node::NodeCoordinator::new(
+                store,
+                hellas_channel::test_support::context(),
+            );
             let core = Core::open(
                 Options {
                     discovery: false,

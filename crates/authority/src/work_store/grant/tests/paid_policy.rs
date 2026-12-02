@@ -116,7 +116,7 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
         Arc::new(principal(2).1),
         NoBackend,
         vec![],
-        Arc::new(|| UnixMillis(1000)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(dir.path()).await,
     )
     .unwrap();

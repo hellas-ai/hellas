@@ -85,7 +85,7 @@ pub(crate) async fn authority(
     )
     .await
     .unwrap();
-    hellas_authority::node::NodeCoordinator::new(store, std::sync::Arc::new(move || now))
+    hellas_authority::node::NodeCoordinator::new(store, hellas_channel::test_support::context())
 }
 
 pub(crate) const PRICE: u64 = 10;

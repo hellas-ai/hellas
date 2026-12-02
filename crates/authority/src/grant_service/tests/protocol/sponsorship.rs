@@ -8,7 +8,9 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
     let root = GrantId([0; 16]);
     let terms = GrantId([1; 16]);
     let other_grant = GrantId([239; 16]);
-    let now = UnixMillis(1000);
+    // The service below reads the real clock, so record the jobs on it.
+    let now = hellas_channel::test_support::now();
+    store.tick(now).await.unwrap();
     let first = execution_caller(&mut store, &secret, root).await;
     let admin = crate::test_support::passkey_caller(store.state().authority(), &secret, now);
     let mut scope = store
@@ -33,8 +35,10 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         &principal(3).1,
         now,
     );
-    let (a, sig, input) = proposal(&store, 1);
-    let (b, other_sig, other_input) = proposal_for(&store, terms, 1, principal(3).1);
+    let (mut a, _, input) = proposal(&store, 1);
+    let sig = live(&mut a, &principal(1).1);
+    let (mut b, _, other_input) = proposal_for(&store, terms, 1, principal(3).1);
+    let other_sig = live(&mut b, &principal(3).1);
     assert_ne!(a.channel_id, b.channel_id);
     assert!(store.state().channel(a.channel_id).is_none());
     assert_err!(
@@ -106,7 +110,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         .unwrap();
     store.rotate().await.unwrap();
     drop(store);
-    let store = reopen(dir.path(), 1001).await.unwrap();
+    let store = reopen(dir.path(), now.0 + 1).await.unwrap();
     assert_eq!(used(&store, budget(), Meter::Requests), 2);
     assert_eq!(
         store.state().channel_binding(a.channel_id).unwrap().client,
@@ -121,11 +125,19 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         Arc::new(principal(2).1),
         Backend::default(),
         vec![],
-        Arc::new(|| UnixMillis(1001)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(dir.path()).await,
     )
     .unwrap();
     // This grant now names actor 3; it still cannot expose actor 1's channel.
+    let other = service
+        .node()
+        .authenticate_session(
+            &other_secret,
+            crate::node::SessionKey::Node(&principal(3).1),
+        )
+        .await
+        .unwrap();
     let rebound = service.for_caller(other, JOURNAL_AUTHORIZATION);
     let locator = StandingLocator {
         provider: hellas_channel::test_support::software_enrollment(2, [2; 32]).content_id(),

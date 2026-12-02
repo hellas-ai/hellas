@@ -46,7 +46,7 @@ impl Compute {
         );
         input.request.retain = false;
         input.request.nonce[..8].copy_from_slice(&nonce.to_be_bytes());
-        let now = node.clock.now().0;
+        let now = node.now.0;
         let authorization = GrantJobAuthorizationV1 {
             channel_id: channel,
             generation: store.state().generation(allowance).unwrap(),

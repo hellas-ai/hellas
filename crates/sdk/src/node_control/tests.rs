@@ -46,7 +46,7 @@ fn scope(actor: Actor) -> GrantSpec {
                 host_resource(authority),
             ),
         ],
-        (UnixMillis(1000), UnixMillis(1_000_000)),
+        (UnixMillis(1000), UnixMillis(u64::MAX)),
         (1_000_000, 8),
         &[],
     )
@@ -67,7 +67,7 @@ async fn fixture() -> Fixture {
     let secret = world.secret(ROOT);
     let secret = CredentialSecret::from_parts(secret.id(), *secret.expose_secret());
     let content = world.content;
-    let node = NodeCoordinator::new(world.store, world.clock.source());
+    let node = NodeCoordinator::new(world.store, hellas_channel::test_support::context());
     Fixture {
         service: NodeControl::new(node.clone())
             .with_content_store(content.clone())

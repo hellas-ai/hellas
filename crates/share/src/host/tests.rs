@@ -163,10 +163,10 @@ use hellas_auth::authority::{CredentialSecret, GrantId, Revision};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
-    hellas_authority::test_support::Node, hellas_authority::test_support::TestClock,
-    hellas_authority::test_support::authority, hellas_authority::test_support::ids,
-    hellas_channel::test_support::Rights, hellas_channel::test_support::actors::FRIEND,
-    hellas_channel::test_support::actors::PROVIDER, hellas_channel::test_support::actors::ROOT,
+    hellas_authority::test_support::Node, hellas_authority::test_support::authority,
+    hellas_authority::test_support::ids, hellas_channel::test_support::Rights,
+    hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::PROVIDER,
+    hellas_channel::test_support::actors::ROOT,
 };
 const ROOT_GRANT: GrantId = ids::ROOT_GRANT;
 const ALLOWANCE: GrantId = GrantId([7; 16]);
@@ -207,7 +207,7 @@ impl ShareFixtureBuilder {
             Arc::new(hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new().unwrap()),
             FetchRoutePolicy::default(),
         ).unwrap()).unwrap();
-        let clock = TestClock::new(hellas_channel::test_support::now());
+        let now = hellas_channel::test_support::now();
         let mut allowance = Allowance::responses(ALLOWANCE, FRIEND);
         allowance.definition.policies = configuration.resources().to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
@@ -215,7 +215,7 @@ impl ShareFixtureBuilder {
         let world = Node::bootstrap(&location.child("provider").child("authority"))
             .with_network(hellas_authority::model::grant::grant_network())
             .with_provider(provider_bundle.clone())
-            .with_clock(clock.clone())
+            .with_now(now)
             .with_capacity(Capacity::new(1))
             .with_allowance(allowance)
             .with_grant(
@@ -225,7 +225,7 @@ impl ShareFixtureBuilder {
                         hellas_authority::grant_service::WORK_EXECUTE,
                         hellas_authority::grant_service::allowance_resource(authority(), ALLOWANCE),
                     )
-                    .valid_from(clock.now())
+                    .valid_from(now)
                     .valid_until(hellas_auth::authority::UnixMillis(u64::MAX))
                     .build(),
             )
@@ -242,7 +242,7 @@ impl ShareFixtureBuilder {
         });
         let node = hellas_authority::node::NodeCoordinator::new(
             world.store,
-            Arc::new(hellas_channel::test_support::now),
+            hellas_channel::test_support::context(),
         );
         hellas_authority::test_support::common_node::apply_configuration(&node, &configuration)
             .await;

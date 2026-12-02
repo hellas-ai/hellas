@@ -860,11 +860,7 @@ pub async fn serve(
         };
         (endpoint, store, None)
     };
-    let clock = runtime.child("authority");
-    let node = hellas_authority::node::NodeCoordinator::new(
-        store,
-        Arc::new(move || hellas_auth::authority::UnixMillis::from(clock.current())),
-    );
+    let node = hellas_authority::node::NodeCoordinator::new(store, runtime.child("authority"));
     let mut options = options(
         home.clone(),
         content_dir,

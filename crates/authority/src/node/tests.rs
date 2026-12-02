@@ -11,8 +11,8 @@ fn scope(actor: Actor) -> GrantSpec {
         AuthorityId(Digest::hash(b"checked-node-fixture")),
         actor.principal(),
         &[],
-        (UnixMillis(1), UnixMillis(1_000_000)),
-        (1_000_000, 8),
+        (UnixMillis(1), UnixMillis(u64::MAX)),
+        (u64::MAX, 8),
         &[],
     )
 }
@@ -38,7 +38,7 @@ async fn fixture(path: &std::path::Path, admin: GrantSpec) -> (NodeCoordinator, 
     .await
     .unwrap();
     (
-        NodeCoordinator::new(store, Arc::new(|| UnixMillis(10))),
+        NodeCoordinator::new(store, hellas_channel::test_support::context()),
         secret,
     )
 }
@@ -124,7 +124,11 @@ async fn checked_administration_persists_caller_audit_and_rechecks_sessions_afte
     assert!(store.state().authority().grant(ids::FRIEND_GRANT).is_some());
     assert!(store.state().authority().grant(ids::AGENT_GRANT).is_none());
     assert_err!(
-        crate::test_support::try_passkey_caller(store.state().authority(), &secret, UnixMillis(11)),
+        crate::test_support::try_passkey_caller(
+            store.state().authority(),
+            &secret,
+            store.state().now()
+        ),
         AuthorityError::Credential
     );
 }
@@ -159,7 +163,7 @@ async fn unmounted_operations_cannot_be_issued() {
         .record_administration(
             &caller,
             AdministrationCommand::Grant(command.clone()),
-            UnixMillis(10),
+            hellas_channel::test_support::now(),
         )
         .unwrap();
     assert_err!(
@@ -229,11 +233,8 @@ fn cancelled_native_append_refuses_authentication_and_administration_until_reope
                 let reopened = NodeStore::open(&location, network(), None, UnixMillis(11))
                     .await
                     .unwrap();
-                crate::test_support::passkey_caller(
-                    reopened.state().authority(),
-                    &secret,
-                    UnixMillis(11),
-                );
+                let now = reopened.state().now();
+                crate::test_support::passkey_caller(reopened.state().authority(), &secret, now);
                 // The caller retains its exact ID and secret even if cancellation
                 // races the append. Reconcile that record, never guess by scope.
                 if let Some(installed) = reopened.state().authority().credential(retained.id()) {
@@ -241,7 +242,7 @@ fn cancelled_native_append_refuses_authentication_and_administration_until_reope
                     crate::test_support::passkey_caller(
                         reopened.state().authority(),
                         &retained,
-                        UnixMillis(11),
+                        now,
                     );
                 }
             }
@@ -380,7 +381,7 @@ async fn an_execution_credential_cannot_bind_a_provider() {
                     crate::grant_service::WORK_EXECUTE,
                     crate::grant_service::allowance_resource(authority, ids::ALLOWANCE),
                 )
-                .valid_until(UnixMillis(100_000))
+                .valid_until(UnixMillis(u64::MAX))
                 .build(),
         )
         .build()
@@ -576,7 +577,7 @@ async fn configured_machine_changes_reach_work_admission() {
                     crate::grant_service::WORK_EXECUTE,
                     crate::grant_service::allowance_resource(common::authority(), ids::ALLOWANCE),
                 )
-                .valid_until(UnixMillis(100_000))
+                .valid_until(UnixMillis(u64::MAX))
                 .build(),
         )
         .build()

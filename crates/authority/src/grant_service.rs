@@ -9,6 +9,7 @@ use crate::model::grant::{
     records::{GrantError, GrantPolicy},
     standing::StandingLocator,
 };
+use commonware_runtime::Clock as _;
 use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
@@ -34,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Notify;
 use {
@@ -76,7 +77,6 @@ type Run = dyn Fn(
     ) -> BoxFuture<'static, Result<Vec<OutputEventEnvelope>, BackendFault>>
     + Send
     + Sync;
-pub type GrantClock = Arc<dyn Fn() -> UnixMillis + Send + Sync>;
 
 #[derive(Clone)]
 pub struct GrantService {
@@ -239,7 +239,7 @@ impl GrantService {
         signer: Arc<ProducerSigningKey>,
         backend: B,
         addresses: Vec<String>,
-        clock: GrantClock,
+        context: commonware_runtime::tokio::Context,
         content: hellas_store::content::DiskStore,
     ) -> Result<Self, NodeStoreError> {
         if signer.public_key()
@@ -248,7 +248,7 @@ impl GrantService {
             return Err(GrantError::Signature.into());
         }
         let mut service = Self::build(
-            crate::node::NodeCoordinator::new(store, clock),
+            crate::node::NodeCoordinator::new(store, context),
             signer,
             backend,
             addresses,
@@ -387,7 +387,7 @@ impl GrantService {
                 locator,
                 &self.signer,
                 self.addresses.as_ref().clone(),
-                (self.node.clock)(),
+                self.node.now(),
             )?;
             access.authorize(&store, locator.grant, self.node.observed_time(&store))?;
             standing
@@ -604,7 +604,7 @@ impl GrantService {
                 let registered_at = self.node.observed_time(&store);
                 let cancellation =
                     store.register_execution(id, a, access.clone(), &cache, registered_at);
-                cache.monitor(self.node.clock.clone());
+                cache.monitor(self.node.context.clone());
                 let mut held = self
                     .inner
                     .lock()
@@ -725,7 +725,6 @@ impl GrantService {
         result
     }
 
-    #[expect(clippy::disallowed_methods, reason = "inventory class C: grant expiry")]
     async fn monitor_execution(
         &self,
         id: Digest,
@@ -745,9 +744,8 @@ impl GrantService {
             let Some(expires) = expires else {
                 return;
             };
-            let remaining =
-                Duration::from_millis(expires.0.saturating_sub((self.node.clock)().0).max(1));
-            tokio::select! { _ = changed => {}, _ = tokio::time::sleep(remaining) => {} }
+            let expiry = self.node.context.sleep_until(SystemTime::from(expires));
+            tokio::select! { _ = changed => {}, () = expiry => {} }
         }
     }
     fn progress(&self, id: Digest, event: OutputEventEnvelope) -> Result<(), BackendFault> {
@@ -762,11 +760,12 @@ impl GrantService {
         if !matches!(live.phase, LivePhase::Running) {
             return Err(BackendFault::caused_by(ExecutionError::NotDispatched));
         }
-        if (self.node.clock)() > live.authorization.terminal_deadline_ms {
+        let now = self.node.now();
+        if now > live.authorization.terminal_deadline_ms {
             live.cache.cancel();
             return Err(BackendFault::caused_by(ExecutionError::Deadline));
         }
-        if !live.cache.retained_at((self.node.clock)()) {
+        if !live.cache.retained_at(now) {
             return Err(hellas_channel::work::admission::AdmissionError::Cancelled.into());
         }
         let mut body = live.cache.lock().map_err(BackendFault::caused_by)?;
@@ -954,10 +953,6 @@ impl GrantService {
         let service = self.clone();
         self.stream_binding(async move { service.bind_delivery(&access, &request).await })
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inventory class C: delivery expiry"
-    )]
     fn stream_binding(
         &self,
         binding: impl Future<Output = Result<Arc<Delivery>, WorkRefused>> + Send + 'static,
@@ -986,11 +981,11 @@ impl GrantService {
                     Ok((None, wake_at)) => wake_at,
                     Err(refusal) => { yield Ok(WorkStreamEvent { outcome: Some(work_stream_event::Outcome::Refused(refusal)) }); return; }
                 };
-                let remaining = Duration::from_millis(wake_at.0.saturating_sub((service.node.clock)().0).max(1));
+                let expiry = service.node.context.sleep_until(SystemTime::from(wake_at));
                 tokio::select! {
                     _ = changed => {},
                     _ = delivery.cancellation().cancelled() => {},
-                    _ = tokio::time::sleep(remaining) => {},
+                    () = expiry => {},
                 }
             }
         })

@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicUsize;
 #[tokio::test]
 async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
     let fixture = Fixture::builder().with_max_job_millis(10_000).build().await;
-    let ticking = follow_clock(&fixture);
     let (hook, delayed) = delay_transition(
         &fixture.host.root.path().join("client"),
         "Proposed",
@@ -25,13 +24,11 @@ async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
     drop(session);
     drop(hook);
     fixture.shutdown().await;
-    ticking.abort();
 }
 
 #[tokio::test]
 async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     let fixture = Fixture::builder().with_max_job_millis(30_000).build().await;
-    let ticking = follow_clock(&fixture);
     // The actual Accepted INSERT commits, but its acknowledgement misses the
     // control timeout. The provider continues independently of the client RPC.
     let (hook, delayed) = delay_transition(
@@ -49,16 +46,8 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     // Actual demand reopens and recovers it before signing the next request.
     drop(hook);
     assert!(fixture.gateway.backends()[0].down);
-    ticking.abort();
     let session = fixture.session().await;
-    let pending = session.store().book().pending_proposal().unwrap();
-    let deadline = session
-        .store()
-        .book()
-        .job_by_id(pending)
-        .unwrap()
-        .authorization()
-        .acceptance_deadline_ms;
+    assert!(session.store().book().pending_proposal().is_some());
     drop(session);
     fixture
         .backend()
@@ -71,11 +60,6 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
         .shutdown()
         .await
         .unwrap();
-    fixture
-        .host
-        .world
-        .clock
-        .set(hellas_auth::authority::UnixMillis(deadline.0 + 1));
     fixture.result(None).await.unwrap();
     assert!(!fixture.gateway.backends()[0].down);
     let session = fixture.session().await;
@@ -84,7 +68,6 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     drop(session);
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
-    ticking.abort();
 }
 
 #[tokio::test]
@@ -147,18 +130,4 @@ fn has_change(payload: &[u8], kind: &str) -> bool {
         .iter()
         .chain(&frame.changes)
         .any(|change| change.is(kind))
-}
-
-fn follow_clock(fixture: &Fixture) -> tokio::task::JoinHandle<()> {
-    let clock = fixture.host.world.clock.clone();
-    let start = std::time::Instant::now();
-    let base = clock.now().0;
-    tokio::spawn(async move {
-        loop {
-            clock.set(hellas_auth::authority::UnixMillis(
-                base + start.elapsed().as_millis() as u64,
-            ));
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
 }

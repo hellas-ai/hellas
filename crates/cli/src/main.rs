@@ -418,8 +418,7 @@ async fn dispatch(
             commands::admin::share(args, &local_identity, passkey, &home, now).await
         }
         Commands::Admin(args) => {
-            let now = UnixMillis::from(context.current());
-            commands::admin::run(args, &local_identity, passkey, &home, now).await
+            commands::admin::run(args, &local_identity, passkey, &home, context).await
         }
         Commands::Pair { invite, name } => {
             let passkey = passkey.expect("pairing acts for the principal");

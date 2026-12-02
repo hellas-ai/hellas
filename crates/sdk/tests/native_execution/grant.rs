@@ -3,7 +3,7 @@ use hellas_auth::authority::{GrantId, UnixMillis};
 use hellas_authority::grant_service::GrantService;
 use hellas_authority::model::grant::budget::{Limit, Meter, Window};
 use hellas_authority::model::grant::records::{Offer, SignedOffer};
-use hellas_authority::test_support::{TestClock, common_node, definition};
+use hellas_authority::test_support::{common_node, definition};
 use hellas_channel::test_support::backend::{Backend, Completion, Reply};
 use hellas_channel::test_support::{
     network, principal, software_enrollment, test_responses_contract,
@@ -23,7 +23,8 @@ use tokio::sync::Semaphore;
 #[tokio::test]
 async fn granted_compute_executes_through_the_native_facade() {
     let root = tempfile::tempdir().unwrap();
-    let now = UnixMillis(1000);
+    // The provider serves on the real clock; its journal starts earlier.
+    let now = hellas_channel::test_support::now();
     let provider = software_enrollment(
         2,
         *iroh::SecretKey::from_bytes(&[2; 32]).public().as_bytes(),
@@ -34,18 +35,20 @@ async fn granted_compute_executes_through_the_native_facade() {
         &root.path().join("provider"),
         network(),
         Some(provider.clone()),
-        now,
+        UnixMillis(1000),
     )
     .await
     .unwrap();
-    let store = common_node::provision(
-        &root.path().join("provider"),
-        store,
+    let mut store = store;
+    common_node::provision(
+        &mut store,
         &secret,
-        principal(2).1,
         (4, vec![Limit::new(Meter::Requests, Window::Total, 4)]),
-        grant.clone(),
-        (vec![Limit::new(Meter::Requests, Window::Total, 3)], 2),
+        vec![(
+            grant.clone(),
+            vec![Limit::new(Meter::Requests, Window::Total, 3)],
+            2,
+        )],
     )
     .await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -58,7 +61,7 @@ async fn granted_compute_executes_through_the_native_facade() {
             ..Backend::default()
         },
         vec![],
-        TestClock::default().source(),
+        hellas_channel::test_support::context(),
         hellas_authority::test_support::content_store(root.path()).await,
     )
     .unwrap();
@@ -72,7 +75,7 @@ async fn granted_compute_executes_through_the_native_facade() {
             grant: grant.clone(),
             generation: 0,
             sequence: 1,
-            valid_until: UnixMillis(1_000_000),
+            valid_until: UnixMillis(now.0 + 1_000_000),
             addresses: vec![],
         },
         &principal(2).1,
@@ -149,7 +152,8 @@ async fn granted_compute_executes_through_the_native_facade() {
 #[tokio::test]
 async fn local_grant_session_executes_without_http() {
     let root = tempfile::tempdir().unwrap();
-    let now = UnixMillis(1000);
+    // The provider serves on the real clock; its journal starts earlier.
+    let now = hellas_channel::test_support::now();
     let identity = |seed| {
         software_enrollment(
             seed,
@@ -162,18 +166,20 @@ async fn local_grant_session_executes_without_http() {
         &root.path().join("provider"),
         network(),
         Some(provider.clone()),
-        now,
+        UnixMillis(1000),
     )
     .await
     .unwrap();
-    let store = common_node::provision(
-        &root.path().join("provider"),
-        store,
+    let mut store = store;
+    common_node::provision(
+        &mut store,
         &secret,
-        principal(2).1,
         (4, vec![Limit::new(Meter::Requests, Window::Total, 4)]),
-        grant.clone(),
-        (vec![Limit::new(Meter::Requests, Window::Total, 3)], 2),
+        vec![(
+            grant.clone(),
+            vec![Limit::new(Meter::Requests, Window::Total, 3)],
+            2,
+        )],
     )
     .await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -186,13 +192,12 @@ async fn local_grant_session_executes_without_http() {
         ..Backend::default()
     };
     let started = backend.started.clone();
-    let clock = TestClock::default();
     let service = GrantService::new(
         store,
         Arc::new(principal(2).1),
         backend,
         vec![],
-        clock.source(),
+        hellas_channel::test_support::context(),
         hellas_authority::test_support::content_store(root.path()).await,
     )
     .unwrap();
@@ -212,7 +217,7 @@ async fn local_grant_session_executes_without_http() {
             grant: grant.clone(),
             generation: 0,
             sequence: 1,
-            valid_until: UnixMillis(1_000_000),
+            valid_until: UnixMillis(now.0 + 1_000_000),
             addresses: vec![],
         },
         &principal(2).1,

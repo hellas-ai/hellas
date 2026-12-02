@@ -11,34 +11,8 @@ use hellas_channel::model::work::PrivateRecord;
 use hellas_private::StoreLocation;
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
-
-#[derive(Clone)]
-pub struct TestClock(Arc<AtomicU64>);
-impl TestClock {
-    pub fn new(now: UnixMillis) -> Self {
-        Self(Arc::new(AtomicU64::new(now.0)))
-    }
-    pub fn now(&self) -> UnixMillis {
-        UnixMillis(self.0.load(Ordering::SeqCst))
-    }
-    pub fn set(&self, now: UnixMillis) {
-        self.0.store(now.0, Ordering::SeqCst);
-    }
-    pub fn source(&self) -> Arc<dyn Fn() -> UnixMillis + Send + Sync> {
-        let clock = self.clone();
-        Arc::new(move || clock.now())
-    }
-}
-impl Default for TestClock {
-    fn default() -> Self {
-        Self::new(UnixMillis(1000))
-    }
-}
 
 pub fn provider_enrollment() -> hellas_rpc::ProviderEnrollmentBundle {
     enrollment(&PROVIDER.node_key(), &PROVIDER.node_key(), [5; 32], [5; 32])
@@ -91,7 +65,7 @@ impl Allowance {
 pub struct Node {
     network: hellas_kernel::NetworkId,
     path: PathBuf,
-    clock: TestClock,
+    now: UnixMillis,
     grants: Vec<(GrantId, GrantSpec)>,
     capacity: Capacity,
     allowances: Vec<Allowance>,
@@ -102,7 +76,7 @@ impl Node {
         Self {
             network: network(),
             path: path.into(),
-            clock: TestClock::default(),
+            now: UnixMillis(1000),
             grants: vec![],
             capacity: Capacity::new(4),
             allowances: vec![],
@@ -117,8 +91,9 @@ impl Node {
         self.provider = provider;
         self
     }
-    pub fn with_clock(mut self, clock: TestClock) -> Self {
-        self.clock = clock;
+    /// The journal time the world is provisioned at.
+    pub fn with_now(mut self, now: UnixMillis) -> Self {
+        self.now = now;
         self
     }
     pub fn with_capacity(mut self, capacity: Capacity) -> Self {
@@ -143,13 +118,13 @@ impl Node {
             authority(),
             ROOT.principal(),
             &extra,
-            (self.clock.now(), UnixMillis(u64::MAX)),
+            (self.now, UnixMillis(u64::MAX)),
             (u64::MAX, MAX_DELEGATION_DEPTH),
             &[crate::grant_service::WORK_EXECUTE],
         );
         let provider = self.provider;
         let location = StoreLocation::for_test(&self.path);
-        let (store, secret) = NodeStore::bootstrap(
+        let (mut store, secret) = NodeStore::bootstrap(
             &location,
             self.network,
             ids::ROOT_GRANT,
@@ -160,50 +135,28 @@ impl Node {
                 },
                 root,
             ),
-            Some(provider.clone()),
-            self.clock.now(),
+            Some(provider),
+            self.now,
         )
         .await
         .unwrap();
-        let policies = self
-            .allowances
-            .iter()
-            .flat_map(|a| a.definition.policies.iter().cloned())
-            .fold(Vec::new(), |mut policies, p| {
-                if !policies.contains(&p) {
-                    policies.push(p);
-                }
-                policies
-            });
-        let content = super::content_store(&self.path).await;
-        let service = crate::grant_service::GrantService::new(
-            store,
-            Arc::new(PROVIDER.node_key()),
-            common_node::NoBackend,
-            vec![],
-            self.clock.source(),
-            content.clone(),
+        common_node::provision(
+            &mut store,
+            &secret,
+            (self.capacity.concurrent, self.capacity.limits),
+            self.allowances
+                .into_iter()
+                .map(|a| (a.definition, a.limits, a.concurrent))
+                .collect(),
         )
-        .unwrap();
-        let mut admin = common_node::WorkAdmin::new(service.clone(), &secret, policies).await;
-        admin
-            .capacity(self.capacity.concurrent, self.capacity.limits)
-            .await;
-        for allowance in self.allowances {
-            let BudgetNode::Subject { pool, subject } = allowance.definition.budget else {
-                panic!("subject budget")
-            };
-            admin
-                .budgets(pool, subject, allowance.limits, allowance.concurrent)
-                .await;
-            admin.create(allowance.definition).await;
-        }
+        .await;
+        let administrator = super::passkey_caller(store.state().authority(), &secret, self.now);
         let mut secrets = vec![(ROOT.principal(), secret)];
         for (id, scope) in self.grants {
             let subject = scope.subject;
             let [credential] = credentials::issue(
-                credentials::Issuer::Node(&service.node()),
-                &admin.caller,
+                credentials::Issuer::Store(&mut store, self.now),
+                &administrator,
                 ids::ROOT_GRANT,
                 Some(id),
                 scope,
@@ -215,17 +168,12 @@ impl Node {
             );
             secrets.push((subject, credential));
         }
-        service.drain().await.unwrap();
-        drop(admin);
-        drop(service);
-        let store = NodeStore::open(&location, self.network, Some(provider), self.clock.now())
-            .await
-            .unwrap();
+        let content = super::content_store(&self.path).await;
         TestNode {
             store,
             content,
             path: self.path,
-            clock: self.clock,
+            now: self.now,
             secrets,
         }
     }
@@ -234,7 +182,8 @@ impl Node {
 pub struct TestNode {
     pub store: NodeStore,
     pub content: hellas_store::content::DiskStore,
-    pub clock: TestClock,
+    /// The literal time store-level steps run at.
+    pub now: UnixMillis,
     path: PathBuf,
     secrets: Vec<(PrincipalId, CredentialSecret)>,
 }
@@ -284,8 +233,15 @@ impl Proposal {
     pub fn work(&self) -> Digest {
         crate::model::grant::grant_work_id(network(), &self.authorization)
     }
+
+    /// The same proposal for a service on the real clock; see [`super::live`].
+    pub fn live(mut self, actor: Actor) -> Self {
+        self.signature = super::live(&mut self.authorization, &actor.node_key());
+        self
+    }
 }
 impl TestNode {
+    /// Serve on the real clock; propose with [`TestService::proposal`].
     pub fn serve<B: hellas_channel::work::WorkBackend + Send + Sync + 'static>(
         self,
         backend: B,
@@ -295,13 +251,12 @@ impl TestNode {
             Arc::new(PROVIDER.node_key()),
             backend,
             vec![],
-            self.clock.source(),
+            hellas_channel::test_support::context(),
             self.content,
         )
         .unwrap();
         TestService {
             service,
-            clock: self.clock,
             secrets: self.secrets,
         }
     }
@@ -318,11 +273,7 @@ impl TestNode {
             .1
     }
     pub fn caller(&self, actor: Actor) -> AuthenticatedCaller {
-        super::passkey_caller(
-            self.store.state().authority(),
-            self.secret(actor),
-            self.clock.now(),
-        )
+        super::passkey_caller(self.store.state().authority(), self.secret(actor), self.now)
     }
     pub fn snapshot(&self) -> State {
         self.store.state().clone()
@@ -331,7 +282,7 @@ impl TestNode {
         super::used(&self.store, node, meter)
     }
     pub fn proposal(&self, actor: Actor, allowance: GrantId, nonce: u64) -> Proposal {
-        Proposal::new(&self.store, actor, allowance, nonce, self.clock.now())
+        Proposal::new(&self.store, actor, allowance, nonce, self.now)
     }
 
     pub async fn accept(
@@ -348,7 +299,7 @@ impl TestNode {
                 request.signature,
                 &request.input,
                 &PROVIDER.node_key(),
-                self.clock.now(),
+                self.now,
             )
             .await
     }
@@ -364,7 +315,7 @@ impl TestNode {
                 (&caller, grant),
                 request.authorization.channel_id,
                 request.work(),
-                self.clock.now(),
+                self.now,
             )
             .await
     }
@@ -376,7 +327,7 @@ impl TestNode {
                 crate::work_store::grant::GrantOutcome::Failed,
                 None,
                 crate::model::grant::budget::UsageObservation::for_test(usage, fault),
-                self.clock.now(),
+                self.now,
             )
             .await
             .unwrap();
@@ -386,21 +337,21 @@ impl TestNode {
             store,
             content,
             path,
-            clock,
+            now,
             secrets,
         } = self;
         let provider = store.state().provider().unwrap().clone();
         let network = store.state().network();
         drop(store);
         let location = StoreLocation::for_test(&path);
-        let store = NodeStore::open(&location, network, Some(provider), clock.now())
+        let store = NodeStore::open(&location, network, Some(provider), now)
             .await
             .unwrap();
         Self {
             store,
             content,
             path,
-            clock,
+            now,
             secrets,
         }
     }
@@ -409,7 +360,6 @@ impl TestNode {
 /// The same provisioned world running through the checked service interface.
 pub struct TestService {
     pub service: crate::grant_service::GrantService,
-    pub clock: TestClock,
     secrets: Vec<(PrincipalId, CredentialSecret)>,
 }
 impl TestService {
@@ -443,13 +393,9 @@ impl TestService {
         super::used(&self.service.node().writer().await.unwrap(), node, meter)
     }
     pub async fn proposal(&self, actor: Actor, allowance: GrantId, nonce: u64) -> Proposal {
-        Proposal::new(
-            &self.service.node().writer().await.unwrap(),
-            actor,
-            allowance,
-            nonce,
-            self.clock.now(),
-        )
+        let node = self.service.node();
+        let store = node.writer().await.unwrap();
+        Proposal::new(&store, actor, allowance, nonce, store.state().now()).live(actor)
     }
     pub async fn work(&self, actor: Actor, grant: GrantId) -> crate::grant_service::GrantWork {
         self.service.for_caller(self.caller(actor).await, grant)

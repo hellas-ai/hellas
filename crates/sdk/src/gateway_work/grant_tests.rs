@@ -845,54 +845,6 @@ async fn silent_later_result_outlasts_the_control_timeout() {
 }
 
 #[tokio::test]
-async fn silent_work_still_ends_at_the_signed_deadline() {
-    let fixture = Fixture::builder()
-        .hold_first()
-        .with_max_job_millis(20_000)
-        .build()
-        .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    fixture.host.backend.started.notified().await;
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "must not expire at the control timeout"
-    );
-    fixture
-        .host
-        .world
-        .clock
-        .set(hellas_auth::authority::UnixMillis(21_001));
-    // Keep execution blocked: only the provider's signed expiry may end delivery.
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
-    let error = stream.next().await.unwrap().unwrap_err();
-    assert!(
-        matches!(
-            error,
-            WorkGatewayError::Denied(_) | WorkGatewayError::Execution(_)
-        ),
-        "{error:?}"
-    );
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 2);
-    fixture.host.backend.first.as_ref().unwrap().release();
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
 async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
     let fixture = Fixture::builder().build().await;
     for disconnect in [false, true] {

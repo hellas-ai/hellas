@@ -31,7 +31,7 @@ async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
 }
 async fn settle(node: &mut TestNode, nonce: u64, usage: Usage, fault: bool) {
     let mut request = node.proposal(FRIEND, ids::ALLOWANCE, nonce);
-    let now = node.clock.now().0;
+    let now = node.now.0;
     request.authorization.acceptance_deadline_ms = UnixMillis(now + 1000);
     request.authorization.terminal_deadline_ms = UnixMillis(now + 4000);
     request.authorization.delivery_deadline_ms = UnixMillis(now + 5000);
@@ -162,24 +162,21 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     let mut budget = ledger::definition(node.store.state().ledger(), terms.budget).unwrap();
     budget.revision.0 += 1;
     budget.limits = vec![Limit::new(Meter::Requests, Window::Total, 100)];
-    node.store
-        .configure_budget(budget, node.clock.now())
-        .await
-        .unwrap();
+    node.store.configure_budget(budget, node.now).await.unwrap();
     let mut changed = policy();
     changed.revision.0 += 1;
     changed.name = "renamed".into();
     node.store
-        .configure_resource(changed.clone(), node.clock.now())
+        .configure_resource(changed.clone(), node.now)
         .await
         .unwrap();
     assert!(quarantined(&node));
     terms.revision.0 += 1;
     terms.policies = vec![changed.clone()];
-    node.store.define(terms, node.clock.now()).await.unwrap();
+    node.store.define(terms, node.now).await.unwrap();
     assert!(quarantined(&node));
-    node.clock.set(UnixMillis(86_400_000));
-    node.store.tick(node.clock.now()).await.unwrap();
+    node.now = UnixMillis(86_400_000);
+    node.store.tick(node.now).await.unwrap();
     assert!(quarantined(&node));
     node.store.rotate().await.unwrap();
     let mut node = node.reopen().await;
@@ -196,7 +193,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     );
     assert_eq!(node.snapshot(), before);
     node.store
-        .repair_resource(policy().resource, node.clock.now())
+        .repair_resource(policy().resource, node.now)
         .await
         .unwrap();
     assert!(!quarantined(&node));
@@ -229,7 +226,7 @@ async fn accepted_policy_history_survives_current_policy_changes() {
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
     terms.max_job_millis = std::num::NonZeroU64::new(9000).unwrap();
-    node.store.define(terms, node.clock.now()).await.unwrap();
+    node.store.define(terms, node.now).await.unwrap();
     assert_eq!(
         node.store
             .state()
@@ -244,7 +241,7 @@ async fn accepted_policy_history_survives_current_policy_changes() {
     changed.revision.0 += 1;
     changed.name = "renamed".into();
     node.store
-        .configure_resource(changed, node.clock.now())
+        .configure_resource(changed, node.now)
         .await
         .unwrap();
     node.store

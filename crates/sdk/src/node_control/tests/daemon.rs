@@ -38,7 +38,7 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(store, Arc::new(move || now));
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let content = hellas_authority::test_support::content_store(directory.path()).await;
     let service = NodeControl::new(node.clone())
         .with_content_store(content.clone())

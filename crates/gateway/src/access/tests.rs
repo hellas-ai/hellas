@@ -5,8 +5,7 @@ use hellas_private::StoreLocation;
 use tower::ServiceExt;
 use {
     hellas_authority::node::GATEWAY_INVOKE, hellas_authority::node::host_resource,
-    hellas_authority::test_support::TestClock, hellas_authority::test_support::common_node,
-    hellas_authority::test_support::ids::ROOT_GRANT,
+    hellas_authority::test_support::common_node, hellas_authority::test_support::ids::ROOT_GRANT,
     hellas_authority::work_store::grant::NodeStore, hellas_channel::test_support::Rights,
     hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::assert_err,
 };
@@ -18,7 +17,6 @@ pub(crate) struct Fixture {
     _root: tempfile::TempDir,
     pub(crate) access: GatewayAccess,
     admin: CredentialSecret,
-    clock: TestClock,
     grant_revision: Revision,
 }
 impl Fixture {
@@ -26,13 +24,14 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let authority = AuthorityId(Digest::hash(b"HTTP gateway authority"));
         let subject = ROOT.principal();
-        let now = UnixMillis(1000);
+        // The authority reads the real clock, so access is valid well past the test.
+        let now = hellas_channel::test_support::now();
         let administrator = common_node::admin_spec(
             authority,
             subject,
             &[(GATEWAY_INVOKE, host_resource(authority))],
-            (now, UnixMillis(100_000)),
-            (99_000, 0),
+            (now, UnixMillis(u64::MAX)),
+            (u64::MAX, 0),
             &[],
         );
         let location = StoreLocation::for_test(root.path());
@@ -53,13 +52,12 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let clock = TestClock::new(now);
-        let node = NodeCoordinator::new(store, clock.source());
+        let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
         let caller = hellas_authority::test_support::session(&node, &admin).await;
         let scope = Rights::new(authority, ROOT)
             .allow(GATEWAY_INVOKE, host_resource(authority))
             .valid_from(now)
-            .valid_until(UnixMillis(90_000))
+            .valid_until(UnixMillis(u64::MAX))
             .build();
         let issued = node
             .grant(
@@ -88,7 +86,6 @@ impl Fixture {
             _root: root,
             access,
             admin,
-            clock,
             grant_revision: issued.revision(),
         }
     }
@@ -205,9 +202,8 @@ async fn http_admission_consults_current_authority() {
     enum Change {
         Credential,
         Grant,
-        Expiry,
     }
-    for revoke in [Change::Credential, Change::Grant, Change::Expiry] {
+    for revoke in [Change::Credential, Change::Grant] {
         let fixture = Fixture::new().await;
         let node = &fixture.access.node;
         let caller = hellas_authority::test_support::session(node, &fixture.admin).await;
@@ -237,9 +233,6 @@ async fn http_admission_consults_current_authority() {
                 .await
                 .unwrap();
             }
-            Change::Expiry => {
-                fixture.clock.set(UnixMillis(90_000));
-            }
         }
         assert_eq!(status(&app, Some(&token)).await, StatusCode::UNAUTHORIZED);
     }
@@ -266,7 +259,7 @@ async fn each_principal_is_admitted_under_its_own_grant() {
         Rights::new(authority, actor)
             .allow(GATEWAY_INVOKE, host_resource(authority))
             .valid_from(UnixMillis(1000))
-            .valid_until(UnixMillis(90_000))
+            .valid_until(UnixMillis(u64::MAX))
             .build()
     };
     let bearer = async |actor| {

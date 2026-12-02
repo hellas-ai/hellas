@@ -358,7 +358,7 @@ async fn rename_resource(node: &mut TestNode, config_change: ConfigChange) -> Gr
     changed.name = "renamed".into();
     changed.config_change = config_change;
     node.store
-        .configure_resource(changed.clone(), node.clock.now())
+        .configure_resource(changed.clone(), node.now)
         .await
         .unwrap();
     changed
@@ -416,7 +416,7 @@ async fn a_resource_revision_cannot_be_reused() {
     let changed = rename_resource(&mut node, ConfigChange::Release).await;
     let expected = changed.revision;
     let before = node.snapshot();
-    assert_err!(node.store.configure_resource(changed, node.clock.now()).await,
+    assert_err!(node.store.configure_resource(changed, node.now).await,
         NodeStoreError::Grant(GrantError::Revision(actual)) if actual == expected);
     assert_eq!(node.snapshot(), before);
 }
@@ -430,7 +430,7 @@ async fn a_resource_cannot_move_to_another_account() {
     moved.account = ResourceId(Digest::hash(b"unrelated account"));
     let before = node.snapshot();
     assert_err!(
-        node.store.configure_resource(moved, node.clock.now()).await,
+        node.store.configure_resource(moved, node.now).await,
         NodeStoreError::Grant(GrantError::OutOfScope)
     );
     assert_eq!(node.snapshot(), before);
@@ -452,7 +452,7 @@ async fn checkpoints_bind_every_policy_copy_to_its_account() {
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
     terms.policies = vec![changed];
-    node.store.define(terms, node.clock.now()).await.unwrap();
+    node.store.define(terms, node.now).await.unwrap();
     node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
         .await;
     let checkpoint = serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap();

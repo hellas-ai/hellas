@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::grant::budget::*;
+use crate::model::grant::standing::NodeAllowance;
 use crate::work_store::grant::{State, *};
 use crate::{grant_service::GrantService, test_support::*};
 use hellas_auth::authority as auth;
@@ -14,7 +15,7 @@ async fn service(store: NodeStore, root: &std::path::Path) -> GrantService {
         Arc::new(principal(2).1),
         NoBackend,
         vec![],
-        Arc::new(|| UnixMillis(1000)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(root).await,
     )
     .unwrap()
@@ -33,6 +34,23 @@ async fn snapshot(service: &GrantService) -> State {
         .administer(async |store, _| Ok(store.state().clone()))
         .await
         .unwrap()
+}
+
+fn hourly(allowance: &NodeAllowance) -> (u64, u64) {
+    let counter = allowance
+        .counters
+        .iter()
+        .find(|c| c.meter == Meter::Requests && c.window == Window::Hour)
+        .unwrap();
+    (counter.window_id, counter.used)
+}
+fn total(allowance: &NodeAllowance) -> u64 {
+    allowance
+        .counters
+        .iter()
+        .find(|c| c.meter == Meter::Requests && c.window == Window::Total)
+        .unwrap()
+        .used
 }
 
 #[tokio::test]
@@ -58,17 +76,35 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
     )
     .await
     .unwrap();
-    let clock = TestClock::new(UnixMillis(1001));
-    let service = GrantService::new(
-        store,
-        Arc::new(principal(2).1),
-        NoBackend,
-        vec![],
-        clock.source(),
-        crate::test_support::content_store(root.path()).await,
-    )
-    .unwrap();
-    let mut admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
+    let pool = BudgetNode::Pool(common_node::POOL);
+    assert_eq!(
+        hourly(&store.allowance(pool, UnixMillis(1001)).unwrap()),
+        (0, 1)
+    );
+    // An hour later the window has rolled over; the total has not.
+    let later = UnixMillis(3_600_000);
+    let projected = store.allowance(pool, later).unwrap();
+    assert_eq!(hourly(&projected), (1, 0));
+    assert_eq!(total(&projected), 1);
+    let locator = crate::model::grant::standing::StandingLocator {
+        provider: store.state().provider().unwrap().content_id(),
+        grant: ALLOWANCE,
+        client: hellas_channel::test_support::channel_client(principal(1).0),
+        generation: 0,
+    };
+    let standing = store
+        .standing(locator, &principal(2).1, vec![], later)
+        .unwrap();
+    assert_eq!(standing.now, later);
+    assert_eq!(
+        standing.offer.offer().valid_until,
+        UnixMillis(later.0 + 300_000)
+    );
+    assert_eq!(hourly(&standing.nodes[0]).1, 0);
+
+    // The service projects at its own time and persists neither time nor usage.
+    let service = service(store, root.path()).await;
+    let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
     let before = snapshot(&service).await;
     let journal_files = || {
         let mut files: Vec<_> =
@@ -80,28 +116,6 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
         files
     };
     let journal = journal_files();
-    let WorkControlReply::Budget { allowance, .. } = admin
-        .command(WorkControlCommand::InspectBudget {
-            node: BudgetNode::Pool(common_node::POOL),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("budget reply")
-    };
-    assert_eq!(
-        allowance
-            .counters
-            .iter()
-            .find(|c| c.meter == Meter::Requests && c.window == Window::Hour)
-            .unwrap()
-            .used,
-        1
-    );
-    let now = UnixMillis(3_600_000);
-    clock.set(now);
-    // An hour outlives the administrator's passkey session.
-    admin.caller = crate::test_support::session(&service.node(), &secret).await;
     for command in [
         WorkControlCommand::List,
         WorkControlCommand::Catalogue,
@@ -117,30 +131,13 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
         allowance,
         ..
     } = admin
-        .command(WorkControlCommand::InspectBudget {
-            node: BudgetNode::Pool(common_node::POOL),
-        })
+        .command(WorkControlCommand::InspectBudget { node: pool })
         .await
         .unwrap()
     else {
         panic!("budget reply")
     };
-    assert_eq!(observed, now);
-    let hourly = allowance
-        .counters
-        .iter()
-        .find(|c| c.meter == Meter::Requests && c.window == Window::Hour)
-        .unwrap();
-    assert_eq!((hourly.window_id, hourly.used), (1, 0));
-    assert_eq!(
-        allowance
-            .counters
-            .iter()
-            .find(|c| c.meter == Meter::Requests && c.window == Window::Total)
-            .unwrap()
-            .used,
-        1
-    );
+    assert_eq!(total(&allowance), 1);
     let WorkControlReply::Offers(offers) = admin
         .command(WorkControlCommand::Offers {
             id: Some(ALLOWANCE),
@@ -150,34 +147,7 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
     else {
         panic!("offers reply")
     };
-    assert_eq!(offers[0].offer().valid_until, UnixMillis(now.0 + 300_000));
-    let standing = service
-        .administer(async |store, _| {
-            use crate::model::grant::standing::StandingLocator;
-            let locator = StandingLocator {
-                provider: store.state().provider()?.content_id(),
-                grant: ALLOWANCE,
-                client: hellas_channel::test_support::channel_client(principal(1).0),
-                generation: 0,
-            };
-            store.standing(locator, &principal(2).1, vec![], now)
-        })
-        .await
-        .unwrap();
-    assert_eq!(standing.now, now);
-    assert_eq!(
-        standing.offer.offer().valid_until,
-        UnixMillis(now.0 + 300_000)
-    );
-    assert_eq!(
-        standing.nodes[0]
-            .counters
-            .iter()
-            .find(|c| c.meter == Meter::Requests && c.window == Window::Hour)
-            .unwrap()
-            .used,
-        0
-    );
+    assert!(offers[0].offer().valid_until >= UnixMillis(observed.0 + 300_000));
     assert_eq!(snapshot(&service).await, before);
     assert_eq!(journal_files(), journal);
 }
@@ -185,57 +155,24 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
 #[tokio::test]
 async fn correcting_a_forward_clock_jump_restores_writes() {
     let root = tempfile::tempdir().unwrap();
-    let (store, secret) = setup_with_credential(root.path()).await;
-    let clock = TestClock::default();
-    let service = GrantService::new(
-        store,
-        Arc::new(principal(2).1),
-        NoBackend,
-        vec![],
-        clock.source(),
-        crate::test_support::content_store(root.path()).await,
-    )
-    .unwrap();
-    let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
-    let before = snapshot(&service).await;
-    clock.set(UnixMillis(u64::MAX));
+    let (mut store, _) = setup_with_credential(root.path()).await;
+    let mut disabled = store.state().grant(ALLOWANCE).unwrap().clone();
+    disabled.revision.0 += 1;
+    disabled.enabled = false;
+    let before = store.state().clone();
     for _ in 0..3 {
         assert_err!(
-            service.node().status(&admin.caller, ROOT).await,
+            store.define(disabled.clone(), UnixMillis(u64::MAX)).await,
             NodeStoreError::ClockJump
         );
         assert_err!(
-            admin
-                .command(WorkControlCommand::Revise {
-                    id: ALLOWANCE,
-                    expected_revision: auth::Revision(1),
-                    terms: AllowanceTerms {
-                        enabled: false,
-                        ..terms()
-                    },
-                })
-                .await,
+            store.tick(UnixMillis(u64::MAX)).await,
             NodeStoreError::ClockJump
         );
-        let node = service.node();
-        let mut store = node.store.lock().await.unwrap();
-        assert_err!(store.tick(clock.now()).await, NodeStoreError::ClockJump);
         assert_eq!(store.state(), &before);
     }
-    clock.set(UnixMillis(1001));
-    assert_eq!(snapshot(&service).await, before);
-    admin
-        .command(WorkControlCommand::Revise {
-            id: ALLOWANCE,
-            expected_revision: auth::Revision(1),
-            terms: AllowanceTerms {
-                enabled: false,
-                ..terms()
-            },
-        })
-        .await
-        .unwrap();
-    assert!(!snapshot(&service).await.grant(ALLOWANCE).unwrap().enabled);
+    store.define(disabled, UnixMillis(1001)).await.unwrap();
+    assert!(!store.state().grant(ALLOWANCE).unwrap().enabled);
 }
 
 #[tokio::test]
@@ -255,7 +192,7 @@ async fn work_administration_requires_the_mounted_operation() {
                         .unwrap()
                         .resource,
                 )
-                .valid_until(UnixMillis(100_000))
+                .valid_until(UnixMillis(u64::MAX))
                 .build(),
         )
         .build()

@@ -550,7 +550,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                     let backend = Backend { finish:Completion::Immediate, ..Default::default() };
                     let calls = backend.calls.clone();
                     let content = common::content_store(&grant.join("provider")).await;
-                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], Arc::new(hellas_channel::test_support::now), content.clone()).unwrap();
+                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], hellas_channel::test_support::context(), content.clone()).unwrap();
                     service.drain().await.unwrap(); assert_eq!(calls.load(Ordering::SeqCst),0);
                     assert_eq!(content.ram_pool().held(),0);
                     assert!(content.pins(&Scope::Owner,"",Cursor::default()).await.unwrap().pins.is_empty());

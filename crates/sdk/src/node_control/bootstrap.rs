@@ -470,7 +470,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            Arc::new(now),
+            hellas_channel::test_support::context(),
         );
         node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
             .await
@@ -729,7 +729,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            Arc::new(now),
+            hellas_channel::test_support::context(),
         );
         node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
             .await

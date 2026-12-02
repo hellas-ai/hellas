@@ -5,7 +5,6 @@ use hellas_auth::authority::{GrantId, Revision, UnixMillis};
 mod cache;
 mod configuration;
 mod delivery;
-mod expiry;
 mod recovery;
 mod refusals;
 mod refused_uploads;
@@ -41,8 +40,10 @@ fn context() -> TransportContext {
         ..Default::default()
     }
 }
+/// A proposal for a service on the real clock.
 fn request(store: &NodeStore, nonce: u64) -> AcceptWorkRequest {
-    let (a, signature, input) = proposal(store, nonce);
+    let (mut a, _, input) = proposal(store, nonce);
+    let signature = live(&mut a, &principal(1).1);
     AcceptWorkRequest {
         route: Some(WorkRoute::grant(a.channel_id.0)),
         authorization: a.encode(),
@@ -79,7 +80,7 @@ async fn service(
         Arc::new(principal(2).1),
         backend,
         vec![],
-        Arc::new(|| UnixMillis(1_000)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(root).await,
     )
     .unwrap();
@@ -101,39 +102,6 @@ async fn execution_revision(service: &GrantService) -> Revision {
         .grant(common_node::EXECUTION_AUTHORIZATION)
         .unwrap()
         .revision()
-}
-
-async fn set_execution_expiry(
-    service: &GrantService,
-    secret: &hellas_auth::authority::CredentialSecret,
-    expires: UnixMillis,
-) {
-    let node = service.node();
-    let admin = crate::test_support::session(&node, secret).await;
-    service
-        .administer(async |store, now| {
-            let id = common_node::EXECUTION_AUTHORIZATION;
-            let grant = store.state().authority().grant(id).unwrap();
-            let expected = grant.revision();
-            let mut spec = grant.spec().clone();
-            spec.expires = expires;
-            store
-                .administer_authority(
-                    &admin,
-                    hellas_auth::authority::AdministrationCommand::Grant(
-                        hellas_auth::authority::GrantCommand::Revise {
-                            authorization: GrantId([0; 16]),
-                            id,
-                            expected,
-                            spec,
-                        },
-                    ),
-                    now,
-                )
-                .await
-        })
-        .await
-        .unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

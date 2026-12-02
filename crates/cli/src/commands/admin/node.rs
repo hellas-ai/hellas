@@ -58,14 +58,14 @@ pub async fn inspect_offline(args: AdminArgs, home: &StoreLocation) -> Result<()
 /// With the principal's `passkey` the session is a passkey session, which
 /// step-up operations require; without it this node's key proves a daily
 /// session. Offline initialization and recovery require the passkey.
-/// Offline initialization and recovery commit at `now`.
 pub async fn run(
     args: AdminArgs,
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
-    now: UnixMillis,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     match &args.command {
         AdminCommand::Bootstrap { .. }
         | AdminCommand::Recover { .. }
@@ -89,7 +89,7 @@ pub async fn run(
                     )
                     .await
                 }
-                command => offline(command, identity, passkey, home, now).await,
+                command => offline(command, identity, passkey, home, now, context).await,
             };
         }
         _ => {}
@@ -529,6 +529,7 @@ async fn offline(
     passkey: &dyn Authenticator,
     home: &StoreLocation,
     now: UnixMillis,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let (state, root, revision, bearer) = match command {
         AdminCommand::Bootstrap {
@@ -588,10 +589,8 @@ async fn offline(
             .await?;
             let mut revision = store.state().authority().revision();
             if let Some((scope, output, out)) = bearer {
-                let node = hellas_authority::node::NodeCoordinator::new(
-                    store,
-                    std::sync::Arc::new(move || now),
-                );
+                let node =
+                    hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
                 let caller = node
                     .authenticate_session(&secret, SessionKey::Passkey(passkey))
                     .await?;
@@ -679,11 +678,7 @@ pub async fn gateway_authority(
         now,
     )
     .await?;
-    let clock = context.child("authority");
-    let node = hellas_authority::node::NodeCoordinator::new(
-        store,
-        std::sync::Arc::new(move || UnixMillis::from(clock.current())),
-    );
+    let node = hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
     let caller = node
         .authenticate_session(&secret, SessionKey::Passkey(passkey))
         .await?;

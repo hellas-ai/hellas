@@ -405,7 +405,7 @@ impl Provider {
         )
         .await
         .unwrap();
-        let authority = NodeCoordinator::new(store, Arc::new(hellas_channel::test_support::now));
+        let authority = NodeCoordinator::new(store, hellas_channel::test_support::context());
         let key = Arc::new(ProducerSigningKey::from_secret_bytes([2; 32]).unwrap());
         let content = hellas_channel::test_support::channel::content_store(root).await;
         let grants = hellas_authority::grant_service::GrantService::from_node(

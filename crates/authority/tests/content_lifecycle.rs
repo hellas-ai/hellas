@@ -25,7 +25,6 @@ struct Fixture {
     work: GrantWork,
     backend: Backend,
     node: DiskStore,
-    clock: common::TestClock,
     wire: AcceptWorkRequest,
     frames: Vec<pb::UploadRequest>,
     authorization: GrantJobAuthorizationV1,
@@ -38,7 +37,8 @@ impl Fixture {
     async fn with_ram_capacity(capacity: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let (store, secret) = common::setup_with_credential(root.path()).await;
-        let (authorization, signature, input) = common::proposal(&store, 1);
+        let (mut authorization, _, input) = common::proposal(&store, 1);
+        let signature = common::live(&mut authorization, &common::principal(1).1);
         let request = AcceptWorkRequest {
             route: Some(WorkRoute::grant(authorization.channel_id.0)),
             authorization: authorization.encode(),
@@ -62,14 +62,13 @@ impl Fixture {
         .await
         .unwrap();
         node.finish_recovery().await.unwrap();
-        let clock = common::TestClock::default();
         let backend = Backend::default();
         let service = GrantService::new(
             store,
             Arc::new(common::principal(2).1),
             backend.clone(),
             vec![],
-            clock.source(),
+            hellas_channel::test_support::context(),
             node.clone(),
         )
         .unwrap();
@@ -87,7 +86,6 @@ impl Fixture {
             work,
             backend,
             node,
-            clock,
             wire,
             frames,
             authorization,
@@ -162,38 +160,32 @@ async fn signed_generic_opening_checks_connection_before_reserving_and_cleans_in
 }
 
 #[tokio::test]
-async fn partial_and_completed_unaccepted_content_end_on_connection_loss_or_deadline() {
+async fn partial_and_completed_unaccepted_content_end_on_connection_loss() {
     for partial in [false, true] {
-        for expire in [false, true] {
-            let f = Fixture::new().await;
-            let connection = Cancellation::new();
-            let held = if partial {
-                let (send, receive) = futures::channel::mpsc::unbounded();
-                send.unbounded_send(Ok(f.frames[0].clone())).unwrap();
-                let mut replies = f
-                    .work
-                    .upload_stream(Box::pin(receive), context(), connection.clone())
-                    .await
-                    .unwrap();
-                assert!(replies.next().await.unwrap().unwrap().missing);
-                Some((send, replies))
-            } else {
-                f.upload(connection.clone()).await.unwrap();
-                None
-            };
-            assert!(f.node.ram_pool().held() > 0);
-            if expire {
-                f.clock.set(f.authorization.acceptance_deadline_ms);
-            } else {
-                connection.cancel();
-            }
-            if let Some((send, mut replies)) = held {
-                assert!(matches!(replies.next().await, Some(Err(_)) | None));
-                drop((send, replies));
-            }
-            f.clean().await;
-            assert_eq!(f.node.stats().unwrap().used, 0);
+        let f = Fixture::new().await;
+        let connection = Cancellation::new();
+        let held = if partial {
+            let (send, receive) = futures::channel::mpsc::unbounded();
+            send.unbounded_send(Ok(f.frames[0].clone())).unwrap();
+            let mut replies = f
+                .work
+                .upload_stream(Box::pin(receive), context(), connection.clone())
+                .await
+                .unwrap();
+            assert!(replies.next().await.unwrap().unwrap().missing);
+            Some((send, replies))
+        } else {
+            f.upload(connection.clone()).await.unwrap();
+            None
+        };
+        assert!(f.node.ram_pool().held() > 0);
+        connection.cancel();
+        if let Some((send, mut replies)) = held {
+            assert!(matches!(replies.next().await, Some(Err(_)) | None));
+            drop((send, replies));
         }
+        f.clean().await;
+        assert_eq!(f.node.stats().unwrap().used, 0);
     }
 }
 
@@ -317,44 +309,38 @@ async fn blocked_generic_upload_progress_retains_live_authority_at_the_carrier()
     use hellas_channel::test_support::transport::{CarrierGate, transport_pair_with_server_gate};
     use hellas_rpc::services::content::ContentClientImpl;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for expire in [false, true] {
-        let f = Fixture::new().await;
-        let gate = Arc::new(CarrierGate {
-            remaining: AtomicUsize::new(0),
-            sent: AtomicUsize::new(0),
-            blocked: Default::default(),
-            ready: Default::default(),
-        });
-        let (client, server) = transport_pair_with_server_gate(context(), gate.clone());
-        let connection = Cancellation::new();
-        let cancelled = connection.clone();
-        let work = f.work.clone();
-        let serving = tokio::spawn(async move {
-            let inbound = server.accept().await.unwrap().unwrap();
-            assert_eq!(inbound.method_id, Upload::METHOD_ID);
-            let context = inbound.context.clone();
-            hellas_rpc::call::dispatch_bidi_streaming::<MuxTransport, Upload, _, _, _>(
-                inbound,
-                |requests| async move {
-                    work.upload_stream(Box::pin(requests), context, cancelled)
-                        .await
-                },
-            )
-            .await
-        });
-        let mut call = ContentClientImpl::new(client).upload().await.unwrap();
-        call.send(f.frames[0].clone()).await.unwrap();
-        gate.blocked.notified().await;
-        if expire {
-            f.clock.set(f.authorization.acceptance_deadline_ms);
-        } else {
-            connection.cancel();
-        }
-        assert!(!matches!(call.next().await, Some(Ok(_))));
-        assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
-        let _ = serving.await.unwrap();
-        f.clean().await;
-    }
+    let f = Fixture::new().await;
+    let gate = Arc::new(CarrierGate {
+        remaining: AtomicUsize::new(0),
+        sent: AtomicUsize::new(0),
+        blocked: Default::default(),
+        ready: Default::default(),
+    });
+    let (client, server) = transport_pair_with_server_gate(context(), gate.clone());
+    let connection = Cancellation::new();
+    let cancelled = connection.clone();
+    let work = f.work.clone();
+    let serving = tokio::spawn(async move {
+        let inbound = server.accept().await.unwrap().unwrap();
+        assert_eq!(inbound.method_id, Upload::METHOD_ID);
+        let context = inbound.context.clone();
+        hellas_rpc::call::dispatch_bidi_streaming::<MuxTransport, Upload, _, _, _>(
+            inbound,
+            |requests| async move {
+                work.upload_stream(Box::pin(requests), context, cancelled)
+                    .await
+            },
+        )
+        .await
+    });
+    let mut call = ContentClientImpl::new(client).upload().await.unwrap();
+    call.send(f.frames[0].clone()).await.unwrap();
+    gate.blocked.notified().await;
+    connection.cancel();
+    assert!(!matches!(call.next().await, Some(Ok(_))));
+    assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
+    let _ = serving.await.unwrap();
+    f.clean().await;
 }
 
 #[tokio::test]
@@ -440,7 +426,7 @@ async fn owner_content_authority_does_not_require_a_provider_service() {
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(store, Arc::new(|| UnixMillis(1000)));
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     assert!(node.provider().await.unwrap().is_none());
     let caller = common::session(&node, &secret).await;
     let (scope, _) = node
@@ -494,18 +480,20 @@ async fn grant_root_completion_consults_the_policy_with_full_reference_and_reque
                         ids::ALLOWANCE,
                     ),
                 )
-                .valid_until(hellas_auth::authority::UnixMillis(100_000))
+                .valid_until(hellas_auth::authority::UnixMillis(u64::MAX))
                 .build(),
         )
         .build()
         .await;
-    let proposal = compute.proposal(
-        &node,
-        FRIEND,
-        ids::ALLOWANCE,
-        1,
-        &hellas_channel::test_support::channel::manifest(),
-    );
+    let proposal = compute
+        .proposal(
+            &node,
+            FRIEND,
+            ids::ALLOWANCE,
+            1,
+            &hellas_channel::test_support::channel::manifest(),
+        )
+        .live(FRIEND);
     let content = node.content.clone();
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     content

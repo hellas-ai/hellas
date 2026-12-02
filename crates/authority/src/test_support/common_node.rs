@@ -371,44 +371,69 @@ impl hellas_channel::work::WorkBackend for NoBackend {
     }
 }
 
-/// Provision through the native service, then reopen for a fixture that needs raw read access.
+/// Provision as the owner straight on the writer at the store's own time: the
+/// host configuration with this machine capacity, then each allowance with its
+/// budgets, as Work administration would commit them.
 pub async fn provision(
-    path: &std::path::Path,
-    store: NodeStore,
+    store: &mut NodeStore,
     secret: &auth::CredentialSecret,
-    signer: hellas_auth::ProducerSigningKey,
-    capacity: (u16, Vec<crate::model::grant::budget::Limit>),
-    definition: crate::model::grant::records::GrantDef,
-    budget: (Vec<Limit>, u16),
-) -> NodeStore {
+    capacity: (u16, Vec<Limit>),
+    allowances: Vec<(crate::model::grant::records::GrantDef, Vec<Limit>, u16)>,
+) {
+    use crate::work_store::grant::WorkMutation;
     let now = store.state().now();
-    let network = store.state().network();
-    let provider = store.state().provider().unwrap().clone();
-    let content = super::content_store(path).await;
-    let service = crate::grant_service::GrantService::new(
-        store,
-        std::sync::Arc::new(signer),
-        NoBackend,
-        vec![],
-        std::sync::Arc::new(move || now),
-        content.clone(),
-    )
-    .unwrap();
-    let mut admin = WorkAdmin::new(service.clone(), secret, definition.policies.clone()).await;
-    admin.capacity(capacity.0, capacity.1).await;
-    let BudgetNode::Subject { pool, subject } = definition.budget else {
-        panic!("subject budget")
+    let policies = allowances
+        .iter()
+        .flat_map(|(definition, ..)| definition.policies.iter().cloned())
+        .fold(Vec::new(), |mut policies, policy| {
+            if !policies.contains(&policy) {
+                policies.push(policy);
+            }
+            policies
+        });
+    let machine = crate::model::grant::configuration::ConfiguredBudget {
+        max_in_flight: std::num::NonZeroU16::new(capacity.0).unwrap(),
+        limits: capacity.1,
     };
-    admin.budgets(pool, subject, budget.0, budget.1).await;
-    admin.create(definition).await;
-    service.drain().await.unwrap();
-    content.close().await;
-    drop(admin);
-    drop(service);
-    let location = StoreLocation::for_test(path);
-    NodeStore::open(&location, network, Some(provider), now)
-        .await
-        .unwrap()
+    configure(store, &configuration_with(machine, policies), now).await;
+    let caller = super::passkey_caller(store.state().authority(), secret, now);
+    let root = store.state().authority().root_grant();
+    for (mut definition, limits, concurrent) in allowances {
+        let BudgetNode::Subject { pool, subject } = definition.budget else {
+            panic!("subject budget")
+        };
+        // The account belongs to the host configuration; pools may be shared.
+        for budget in budgets(pool, subject, limits, concurrent) {
+            let configured =
+                crate::work_store::grant::ledger::definition(store.state().ledger(), budget.node)
+                    .is_some_and(|d| d.parent.is_some());
+            if matches!(budget.node, BudgetNode::Account(_)) || configured {
+                continue;
+            }
+            store
+                .commit_work(&caller, root, WorkMutation::Budget(budget), now)
+                .await
+                .unwrap();
+        }
+        // Allowances name the catalogue's policies, as Work administration resolves them.
+        for policy in &mut definition.policies {
+            *policy = store
+                .state()
+                .catalogue()
+                .find(|configured| configured.name == policy.name)
+                .unwrap()
+                .clone();
+        }
+        store
+            .commit_work(
+                &caller,
+                root,
+                WorkMutation::Define(Box::new(definition)),
+                now,
+            )
+            .await
+            .unwrap();
+    }
 }
 
 /// Exercise the single configuration journal frame without a transport fixture.
@@ -416,7 +441,13 @@ pub async fn apply_configuration(
     node: &crate::node::NodeCoordinator,
     configuration: &crate::model::grant::configuration::NodeConfiguration,
 ) {
-    let mut store = node.writer().await.unwrap();
+    configure(&mut node.writer().await.unwrap(), configuration, node.now()).await;
+}
+async fn configure(
+    store: &mut NodeStore,
+    configuration: &crate::model::grant::configuration::NodeConfiguration,
+    now: auth::UnixMillis,
+) {
     let revision = store
         .state()
         .configuration()
@@ -427,7 +458,7 @@ pub async fn apply_configuration(
             "{}".into(),
             Default::default(),
             configuration,
-            (node.clock)(),
+            now,
         )
         .await
         .unwrap();

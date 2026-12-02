@@ -46,7 +46,7 @@ impl Case {
                         crate::grant_service::WORK_EXECUTE,
                         crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
                     )
-                    .valid_until(UnixMillis(100_000))
+                    .valid_until(UnixMillis(u64::MAX))
                     .build(),
             )
             .build()
@@ -57,16 +57,13 @@ impl Case {
             definition.revision.0 += 1;
             definition.policies[0].revision.0 += 1;
             node.store
-                .configure_resource(definition.policies[0].clone(), node.clock.now())
+                .configure_resource(definition.policies[0].clone(), node.now)
                 .await
                 .unwrap();
-            node.store
-                .define(definition, node.clock.now())
-                .await
-                .unwrap();
+            node.store.define(definition, node.now).await.unwrap();
         } else if self == Self::StaleGeneration {
             node.store
-                .bump_generation(ids::ALLOWANCE, node.clock.now())
+                .bump_generation(ids::ALLOWANCE, node.now)
                 .await
                 .unwrap();
         }
@@ -142,7 +139,7 @@ impl Case {
             }
             _ => {}
         }
-        request.signature = signer.node_key().sign_digest(request.work()).unwrap();
+        request.signature = live(&mut request.authorization, &signer.node_key());
         let revision = node.store.state().grant(ids::ALLOWANCE).unwrap().revision;
         let backend = Backend {
             signer: Arc::new(PROVIDER.node_key()),

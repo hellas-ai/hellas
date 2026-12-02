@@ -131,7 +131,7 @@ async fn generation_resets_retire_obsolete_idle_channels() {
     // More resets than MAX_CHANNELS: a permanent per-generation identity cap
     // would fail even though every settled terminal has expired.
     for nonce in 1..=257 {
-        let now = node.clock.now().0;
+        let now = node.now.0;
         // This commit also prunes the previous generation after its terminal
         // expired, so only one channel may remain at each step.
         node.store
@@ -155,10 +155,10 @@ async fn generation_resets_retire_obsolete_idle_channels() {
             .await
             .unwrap();
         last = request.authorization.channel_id;
-        node.clock.set(UnixMillis(now + 3));
+        node.now = UnixMillis(now + 3);
         assert_eq!(node.store.state().channels.len(), 1, "generation {nonce}");
     }
-    node.store.tick(node.clock.now()).await.unwrap();
+    node.store.tick(node.now).await.unwrap();
     let state = node.store.state();
     assert_eq!(state.generation(ids::ALLOWANCE), Some(257));
     let channel = state.channel(last).unwrap();
@@ -457,7 +457,7 @@ async fn acceptance_appends_exactly_one_frame() {
         .unwrap();
     let after = node.store.journal_len();
     assert_eq!(after, before + 1);
-    node.clock.set(UnixMillis(1001));
+    node.now = UnixMillis(1001);
     assert_eq!(
         node.accept(FRIEND, ids::FRIEND_GRANT, &request)
             .await
@@ -486,7 +486,7 @@ async fn checkpoint_recovery_retains_the_original_cosignature() {
                 .unwrap();
         }
         node.store.rotate().await.unwrap();
-        node.clock.set(UnixMillis(1003));
+        node.now = UnixMillis(1003);
         let mut node = node.reopen().await;
         let book = node
             .store
@@ -521,7 +521,7 @@ async fn checkpoint_recovery_retains_the_original_cosignature() {
                 .occupied(Key::Machine, Meter::Requests, 4000),
             0
         );
-        node.clock.set(UnixMillis(1004));
+        node.now = UnixMillis(1004);
         assert_eq!(
             node.accept(FRIEND, ids::FRIEND_GRANT, &request)
                 .await
@@ -591,10 +591,7 @@ async fn paused_terms_release_queued_work_without_reusing_its_nonce() {
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
     terms.enabled = false;
-    node.store
-        .define(terms.clone(), node.clock.now())
-        .await
-        .unwrap();
+    node.store.define(terms.clone(), node.now).await.unwrap();
     assert_eq!(
         node.store
             .state()
@@ -622,7 +619,7 @@ async fn paused_terms_release_queued_work_without_reusing_its_nonce() {
     assert_eq!(node.snapshot(), before);
     terms.revision.0 += 1;
     terms.enabled = true;
-    node.store.define(terms, node.clock.now()).await.unwrap();
+    node.store.define(terms, node.now).await.unwrap();
     let second = node.proposal(FRIEND, ids::ALLOWANCE, 2);
     node.accept(FRIEND, ids::FRIEND_GRANT, &second)
         .await
@@ -657,14 +654,8 @@ async fn revising_terms_cannot_reset_spending() {
     let mut budget = ledger::definition(node.store.state().ledger(), terms.budget).unwrap();
     budget.revision.0 += 1;
     budget.limits = vec![Limit::new(Meter::Requests, Window::Total, 1)];
-    node.store
-        .configure_budget(budget, node.clock.now())
-        .await
-        .unwrap();
-    node.store
-        .define(terms.clone(), node.clock.now())
-        .await
-        .unwrap();
+    node.store.configure_budget(budget, node.now).await.unwrap();
+    node.store.define(terms.clone(), node.now).await.unwrap();
     assert_eq!(node.used(terms.budget, Meter::Requests), 1);
     let second = node.proposal(FRIEND, ids::ALLOWANCE, 2);
     let before = node.snapshot();
@@ -767,7 +758,7 @@ async fn new_allowances_require_the_initial_revision() {
     terms.revision = Revision(2);
     let before = node.snapshot();
     assert_err!(
-        node.store.define(terms, node.clock.now()).await,
+        node.store.define(terms, node.now).await,
         NodeStoreError::Grant(GrantError::Malformed)
     );
     assert_eq!(node.snapshot(), before);
@@ -956,6 +947,24 @@ fn ask(work: Digest, leaf: BudgetNode, charge: Charge) -> Ask {
         charge,
         wait: false,
         deadline: None,
+    }
+}
+
+impl super::State {
+    /// This state after only a clock frame at `now`, as a live service ticks it.
+    pub(crate) fn at(&self, now: UnixMillis) -> Self {
+        let mut state = self.clone();
+        state
+            .apply(
+                &super::state::Frame {
+                    namespace: super::state::JOURNAL_NAMESPACE.into(),
+                    now,
+                    changes: vec![Change::Clock],
+                },
+                false,
+            )
+            .unwrap();
+        state
     }
 }
 

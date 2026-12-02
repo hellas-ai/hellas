@@ -21,7 +21,7 @@ async fn compute_node(
                     crate::grant_service::WORK_EXECUTE,
                     crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
                 )
-                .valid_until(UnixMillis(100_000))
+                .valid_until(UnixMillis(u64::MAX))
                 .build(),
         )
         .build()
@@ -32,7 +32,9 @@ async fn compute_node(
 async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_device_time() {
     let directory = tempfile::tempdir().unwrap();
     let node = compute_node(directory.path(), work_policy()).await;
-    let proposal = Compute.proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest());
+    let proposal = Compute
+        .proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest())
+        .live(FRIEND);
     let private_input = proposal.input.canonical_bytes().unwrap();
     let backend = Backend {
         signer: Arc::new(PROVIDER.node_key()),
@@ -96,7 +98,9 @@ async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journal
     let mut policy = work_policy();
     policy.limits.max_output_bytes = 64 << 20;
     let node = compute_node(directory.path(), policy).await;
-    let proposal = Compute.proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest());
+    let proposal = Compute
+        .proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest())
+        .live(FRIEND);
     let backend = Backend {
         signer: Arc::new(PROVIDER.node_key()),
         ..Backend::default()
@@ -110,7 +114,9 @@ async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journal
         ),
         GrantRefusalCode::StateCapacity
     );
-    assert_eq!(world.snapshot().await, before);
+    // The refusal may only tick the journal's clock.
+    let after = world.snapshot().await;
+    assert_eq!(after, before.at(after.now()));
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(backend.slots.available_permits(), 1);
     assert_eq!(world.used(BudgetNode::Machine, Meter::Requests).await, 0);
@@ -160,7 +166,9 @@ async fn unseen_grant_program_closure_reaches_only_the_ram_backend_and_never_fil
     let manifest = environment
         .manifest(&hellas_channel::test_support::channel::evaluator())
         .unwrap();
-    let proposal = Compute.proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest);
+    let proposal = Compute
+        .proposal(&node, FRIEND, ids::ALLOWANCE, 1, &manifest)
+        .live(FRIEND);
     let prepared = proposal.input.canonical_bytes().unwrap();
     let objects = vec![source, asset, root.clone(), prepared];
     let expected = objects.clone();
@@ -211,7 +219,6 @@ async fn unseen_grant_program_closure_reaches_only_the_ram_backend_and_never_fil
     let world = node.serve(backend.clone());
     let work = world.work(FRIEND, ids::FRIEND_GRANT).await;
     let before = world.snapshot().await;
-    let rows = world.service.node().writer().await.unwrap().journal_len();
     let a = proposal.authorization;
     let id = proposal.work();
     let mut request = proposal.request();
@@ -256,12 +263,9 @@ async fn unseen_grant_program_closure_reaches_only_the_ram_backend_and_never_fil
     loop {
         let reply = replies.next().await.unwrap().unwrap();
         if reply.complete {
-            assert_eq!(world.snapshot().await, before);
-            assert_eq!(
-                world.service.node().writer().await.unwrap().journal_len(),
-                rows,
-                "uploading a grant closure writes no authority row"
-            );
+            // Uploading a grant closure writes nothing to the authority but its clock.
+            let after = world.snapshot().await;
+            assert_eq!(after, before.at(after.now()));
             assert_eq!(world.service.content.stats().unwrap().used, 0);
             assert!(
                 world
