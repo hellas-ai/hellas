@@ -16,7 +16,6 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct Fake {
     calls: AtomicUsize,
-    delay: Option<std::time::Duration>,
     started: tokio::sync::Notify,
     provenance: Option<(hellas_rpc::provenance::ExecutionProvenance, Vec<u8>)>,
     invalid_output: Option<Outcome>,
@@ -90,7 +89,6 @@ impl WorkExecutionBackend for Fake {
                     .public_key(),
             },
         ];
-        let delay = self.delay;
         let provenance = self.provenance.clone();
         Ok(Box::pin(async_stream::stream! {
             for source in &job.environment.sources {
@@ -100,9 +98,6 @@ impl WorkExecutionBackend for Fake {
             }
             if let Some((accepted, _)) = &provenance {
                 yield Ok(WorkEvent::Accepted(accepted.clone()));
-            }
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
             }
             for event in events {
                 if matches!(event, ComputeEvent::Done { .. }) && let Some((_, transcript)) = &provenance {

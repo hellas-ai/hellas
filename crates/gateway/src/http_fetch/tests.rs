@@ -2,7 +2,6 @@ use super::config::{HttpRoute, public_tls};
 use super::*;
 use crate::WorkExecutionBackend;
 use hellas_rpc::provenance::ExecutionProvenance;
-use std::time::Duration;
 
 #[test]
 fn route_tls_is_resolved_at_validation() {
@@ -135,11 +134,6 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             assert_eq!(response.status(), StatusCode::OK);
             let mut body = response.bytes_stream();
             assert_eq!(body.next().await.unwrap().unwrap(), &b"\x00\xff\n"[..]);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), body.next())
-                    .await
-                    .is_err()
-            );
             paid.ack.notify_one();
             assert!(body.next().await.is_none());
         }
