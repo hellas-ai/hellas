@@ -27,6 +27,7 @@ async fn execute_test_request(endpoint: Url) -> Result<FetchProviderResponse, Fe
         br#"{"model":"m","input":"hi","stream":true}"#.to_vec(),
         "idempotency",
         "test",
+        std::sync::Arc::new(hellas_channel::test_support::context()),
     )
     .await
 }

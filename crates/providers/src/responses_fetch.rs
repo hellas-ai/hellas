@@ -1,8 +1,10 @@
+use commonware_runtime::Clock as _;
 use futures::StreamExt;
 use hellas_adaptors::MAX_SSE_RESPONSE_BYTES;
 use hellas_executor::{FetchProviderError, FetchProviderResponse, FetchProviderResponseHead};
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -46,6 +48,8 @@ pub async fn execute_responses_request(
     // provider honors the header.
     idempotency_key: &str,
     label: &str,
+    // Times the response stream's idle deadline.
+    context: Arc<commonware_runtime::tokio::Context>,
 ) -> Result<FetchProviderResponse, FetchProviderError> {
     let mut telemetry = telemetry::Request::new(&endpoint);
     let request = client
@@ -101,7 +105,7 @@ pub async fn execute_responses_request(
     };
     Ok(FetchProviderResponse {
         head,
-        stream: Box::pin(telemetry.stream(stream_response(upstream, label.to_string()))),
+        stream: Box::pin(telemetry.stream(stream_response(upstream, label.to_string(), context))),
     })
 }
 
@@ -144,13 +148,15 @@ fn unique_model_header(
 fn stream_response(
     upstream: reqwest::Response,
     label: String,
+    context: Arc<commonware_runtime::tokio::Context>,
 ) -> impl futures::Stream<Item = Result<Vec<u8>, FetchProviderError>> + Send + 'static {
-    stream_response_with_idle_timeout(upstream, label, FETCH_STREAM_IDLE_TIMEOUT)
+    stream_response_with_idle_timeout(upstream, label, context, FETCH_STREAM_IDLE_TIMEOUT)
 }
 
 fn stream_response_with_idle_timeout(
     upstream: reqwest::Response,
     label: String,
+    context: Arc<commonware_runtime::tokio::Context>,
     idle_timeout: Duration,
 ) -> impl futures::Stream<Item = Result<Vec<u8>, FetchProviderError>> + Send + 'static {
     async_stream::try_stream! {
@@ -158,12 +164,15 @@ fn stream_response_with_idle_timeout(
         let mut received = 0_usize;
 
         loop {
-            let next = tokio::time::timeout(idle_timeout, chunks.next())
-                .await
-                .map_err(|_| FetchProviderError::failed(format!(
-                    "{label} stream produced no bytes for {} seconds",
-                    idle_timeout.as_secs_f64()
-                )))?;
+            let idle = context.sleep_until(context.current() + idle_timeout);
+            let next = tokio::select! {
+                next = chunks.next() => Some(next),
+                () = idle => None,
+            }
+            .ok_or_else(|| FetchProviderError::failed(format!(
+                "{label} stream produced no bytes for {} seconds",
+                idle_timeout.as_secs_f64()
+            )))?;
             let Some(chunk) = next else {
                 break;
             };

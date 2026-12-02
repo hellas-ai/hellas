@@ -131,6 +131,7 @@ impl Upstream {
             Self::OpenaiResponses { secret } => FetchRouteEntry::new(
                 Arc::new(hellas_providers::OpenAiResponsesFetchProvider::with_bearer(
                     secret.as_deref().ok_or("missing upstream credential")?,
+                    context,
                 )?),
                 Arc::new(
                     hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new(

@@ -49,6 +49,7 @@ impl FetchProvider for TlsResponses {
                 request.body.as_bytes().to_vec(),
                 &request.idempotency_key(),
                 "TLS fixture",
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )
             .await
         })

@@ -16,6 +16,7 @@ async fn responses_transport_rejects_operator_interception() {
                 b"PRIVATE_PROMPT_CANARY".to_vec(),
                 "fixture-idempotency",
                 "fixture",
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )
             .await
             .is_err()

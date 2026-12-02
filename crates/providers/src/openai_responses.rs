@@ -7,6 +7,7 @@ use hellas_executor::{
     PreparedFetchRequest,
 };
 use reqwest::Url;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenAiConfigError {
@@ -20,27 +21,39 @@ pub enum OpenAiConfigError {
     Http(#[from] FetchProviderError),
 }
 
+/// The upstream API key as sent: trimmed, and never empty.
+pub fn openai_bearer(bearer_token: impl Into<String>) -> Result<String, OpenAiConfigError> {
+    let bearer_token = bearer_token.into().trim().to_owned();
+    if bearer_token.is_empty() {
+        return Err(OpenAiConfigError::EmptyKey);
+    }
+    Ok(bearer_token)
+}
+
 #[derive(Clone)]
 pub struct OpenAiResponsesFetchProvider {
     client: reqwest::Client,
     endpoint: Url,
     bearer_token: String,
     environment: hellas_rpc::ContentId,
+    /// Times each response stream's idle deadline.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
 impl OpenAiResponsesFetchProvider {
     /// Construct from the upstream API key supplied by the embedding host.
-    pub fn with_bearer(bearer_token: impl Into<String>) -> Result<Self, OpenAiConfigError> {
-        let bearer_token = bearer_token.into().trim().to_owned();
-        if bearer_token.is_empty() {
-            return Err(OpenAiConfigError::EmptyKey);
-        }
+    pub fn with_bearer(
+        bearer_token: impl Into<String>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Result<Self, OpenAiConfigError> {
+        let bearer_token = openai_bearer(bearer_token)?;
         let endpoint =
             Url::parse(OPENAI_RESPONSES_ENDPOINT).map_err(|_| OpenAiConfigError::Endpoint)?;
         Self::with_client(
             responses_http_client(Default::default())?,
             endpoint,
             bearer_token,
+            context,
         )
     }
 
@@ -48,12 +61,14 @@ impl OpenAiResponsesFetchProvider {
         client: reqwest::Client,
         endpoint: Url,
         bearer_token: String,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<Self, OpenAiConfigError> {
         Ok(Self {
             environment: responses_contract()?.manifest_id(),
             client,
             endpoint,
             bearer_token,
+            context: Arc::new(context),
         })
     }
 
@@ -68,6 +83,7 @@ impl OpenAiResponsesFetchProvider {
             request.body.as_bytes().to_vec(),
             &request.idempotency_key(),
             "OpenAI Responses",
+            self.context.clone(),
         )
         .await
     }
@@ -96,7 +112,6 @@ mod tests {
     use hellas_auth::Digest;
     use hellas_rpc::{InputCommitment, JsonBytes};
     use reqwest::header::AUTHORIZATION;
-    use std::sync::Arc;
     use tokio::sync::oneshot;
 
     type CapturedRequest = (Option<String>, Option<String>, Bytes);
@@ -152,6 +167,7 @@ data: {"type":"response.completed","response":{"id":"resp_up","object":"response
             reqwest::Client::new(),
             Url::parse(&format!("http://{addr}/v1/responses")).unwrap(),
             "test-key".to_string(),
+            hellas_channel::test_support::context(),
         )
         .unwrap()
     }
