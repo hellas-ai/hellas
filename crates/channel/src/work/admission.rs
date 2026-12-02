@@ -246,7 +246,6 @@ impl AdmittedWork {
         {
             return Err(AdmissionError::Cancelled.into());
         }
-        let started = Instant::now();
         let (deadline, cancellation) = match self.funding {
             Funding::Payment => (None, None),
             Funding::Grant {
@@ -257,7 +256,7 @@ impl AdmittedWork {
                 if cancellation.is_cancelled() {
                     return Err(AdmissionError::Cancelled.into());
                 }
-                if started >= deadline {
+                if Instant::now() >= deadline {
                     return Err(AdmissionError::Deadline.into());
                 }
                 dispatch.await?;
@@ -272,7 +271,6 @@ impl AdmittedWork {
         };
         Ok(RunningWork {
             _permit: self.permit,
-            started,
             deadline,
             cancellation,
         })
@@ -283,20 +281,12 @@ impl AdmittedWork {
 #[derive(Debug)]
 pub struct RunningWork {
     _permit: WorkPermit,
-    started: Instant,
     deadline: Option<Instant>,
     cancellation: Option<Cancellation>,
 }
 impl RunningWork {
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
-    }
-    /// The signed grant deadline; work funded without one stops after `fallback`.
-    pub fn deadline_or(&self, fallback: std::time::Duration) -> Instant {
-        self.deadline.unwrap_or(self.started + fallback)
-    }
-    pub fn elapsed_millis(&self) -> u64 {
-        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
     /// Wait for authority cancellation without releasing physical ownership.
     /// Paid work retains its settlement duty and has no grant cancellation signal.
@@ -423,31 +413,6 @@ mod tests {
             drop(running);
             assert_eq!(capacity.available_permits(), 1);
         }
-    }
-
-    #[tokio::test]
-    async fn signed_grant_deadlines_are_not_clamped_to_the_payment_fallback() {
-        let capacity = Arc::new(Semaphore::new(2));
-        let fallback = Duration::from_secs(90);
-        let signed = Instant::now() + Duration::from_secs(20 * 60);
-        let running = WorkAdmission::grant(
-            permit(&capacity, CapacityDomain::Fetch),
-            signed,
-            Cancellation::new(),
-            async { Ok(()) },
-        )
-        .reserve(CapacityDomain::Fetch, async { panic!("reserved twice") })
-        .await
-        .unwrap()
-        .dispatch()
-        .await
-        .unwrap();
-        assert_eq!(running.deadline_or(fallback), signed);
-        let paid = AdmittedWork::payment(permit(&capacity, CapacityDomain::Fetch))
-            .dispatch()
-            .await
-            .unwrap();
-        assert!(paid.deadline_or(fallback) <= Instant::now() + fallback);
     }
 
     #[tokio::test]
