@@ -122,6 +122,51 @@ impl ChannelStore {
         }
     }
 
+    /// Replay the retained channel without taking ownership of its content store.
+    /// An uninitialized or still-open channel has no settlement.
+    pub async fn retained_settlement<V: SigVerifier>(
+        root: &StoreLocation,
+        channel: &PaidChannel,
+        side: Side,
+        verifier: &V,
+    ) -> Result<Option<Settlement>, WorkStoreError> {
+        let key = Self::journal_key(channel);
+        let stem = format!("channel-{}", hex(key));
+        let id = JournalId {
+            kind: JournalKind::Channel,
+            side,
+            key,
+        };
+        let (mut journal, replay) = match Journal::open_existing(root, &stem, id).await {
+            Ok(opened) => opened,
+            Err(JournalError::Missing { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let state = Self::replay(channel, side, &replay, verifier)?;
+        journal.close().await;
+        Ok(state.and_then(|state| state.funding.settlement.map(|settlement| *settlement)))
+    }
+
+    fn replay<V: SigVerifier>(
+        channel: &PaidChannel,
+        side: Side,
+        replay: &crate::work_store::journal::Replay,
+        verifier: &V,
+    ) -> Result<Option<Channel>, WorkStoreError> {
+        let Some(bytes) = &replay.checkpoint else {
+            return if replay.records.is_empty() {
+                Ok(None)
+            } else {
+                Err(ChannelStateError::Malformed.into())
+            };
+        };
+        let mut state = Channel::from_checkpoint(bytes, channel.clone(), side, verifier)?;
+        for bytes in &replay.records {
+            state.apply(&ChannelRecord::decode(bytes)?, verifier, true)?;
+        }
+        Ok(Some(state))
+    }
+
     pub fn journal_key(channel: &PaidChannel) -> [u8; 32] {
         channel_key(channel).into_bytes()
     }
@@ -156,23 +201,17 @@ impl ChannelStore {
         } else {
             Journal::open_latest(root, &stem, id).await?
         };
-        let mut state = match &replay.checkpoint {
-            Some(bytes) => Channel::from_checkpoint(bytes, channel, side, verifier)?,
-            None if !replay.records.is_empty() => return Err(ChannelStateError::Malformed.into()),
+        let mut state = match Self::replay(&channel, side, &replay, verifier)? {
+            Some(state) => state,
             None => {
                 let Some(origin) = origin else {
                     return Ok(None);
                 };
                 let state = Channel::new(channel, side, origin);
-                // Persist the actual funding binding before any channel effect.
                 journal.rotate(&state.checkpoint_for_storage()).await?;
                 state
             }
         };
-        for bytes in &replay.records {
-            let record = ChannelRecord::decode(bytes)?;
-            state.apply(&record, verifier, true)?;
-        }
         state.book.indeterminate = state
             .book
             .jobs

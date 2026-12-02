@@ -1,7 +1,6 @@
 use super::*;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
-use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
 use hellas_wire::{Metadata, StreamTransport};
 use iroh::{EndpointAddr, TransportAddr};
@@ -253,9 +252,7 @@ async fn retained_setup(
     policy: &ProviderChannelPolicy,
     terms: &ChannelTerms,
 ) -> Result<Option<SetupId>> {
-    let retained =
-        RetainedSetups::discover(&args.journal_root(), args.config.network(), args.provider)
-            .await?;
+    let retained = RetainedSetups::discover(args).await?;
     Ok(retained
         .setups
         .iter()
@@ -526,27 +523,29 @@ struct RetainedSetup {
 /// selected offer come from the same discovery and journal locks.
 pub(crate) struct RetainedSetups {
     setups: Vec<RetainedSetup>,
+    /// Setups whose channel close is verified in its journal.
+    settled: Vec<hellas_channel::work_store::SetupState>,
     provider: hellas_client::ProviderAddress,
 }
 
 impl RetainedSetups {
-    pub(crate) async fn discover(
-        journal_root: &StoreLocation,
-        network: hellas_kernel::NetworkId,
-        provider: hellas_client::ProviderAddress,
-    ) -> Result<Self> {
-        let found = hellas_channel::work_store::discover_setups(journal_root, network).await?;
+    pub(crate) async fn discover(args: &PaidWorkOptions) -> Result<Self> {
+        let journal_root = args.journal_root();
+        let network = args.config.network();
+        let provider = args.provider;
+        let found = hellas_channel::work_store::discover_setups(&journal_root, network).await?;
         if !found.unidentified.is_empty() {
             return Err(PaidClientError::MissingState("unidentified client journal"));
         }
         let mut retained = Vec::new();
+        let mut settled = Vec::new();
         for setup in found
             .setups
             .into_iter()
             .filter(|setup| setup.side == Side::A)
         {
-            let store = SetupStore::open(
-                journal_root,
+            let store = SetupStore::open_existing(
+                &journal_root,
                 network,
                 setup.setup_id,
                 Side::A,
@@ -571,13 +570,37 @@ impl RetainedSetups {
             ) {
                 continue;
             }
+            match funding::retained_settlement(&journal_root, store.state()).await? {
+                Some(hellas_channel::model::setup::Settlement::Verified(_)) => {
+                    settled.push(store.state().clone());
+                    continue;
+                }
+                Some(hellas_channel::model::setup::Settlement::Unverifiable) => continue,
+                None => {}
+            }
             let offer = offer.clone();
             retained.push(RetainedSetup { store, offer });
         }
         Ok(Self {
             setups: retained,
+            settled,
             provider,
         })
+    }
+
+    /// Retires the signed funding intents of the settled setups.
+    pub(crate) async fn retire_settled(
+        &self,
+        args: &PaidWorkOptions,
+        owner: &ClientOwner,
+    ) -> Result<()> {
+        let intents = owner.live_funding_intents().await?;
+        for state in &self.settled {
+            if let Some((intent, _)) = funding::association(args, owner, state, &intents)? {
+                owner.retire_funding(intent).await?;
+            }
+        }
+        Ok(())
     }
 
     /// `None` when no setup is retained.

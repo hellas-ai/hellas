@@ -522,6 +522,42 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .is_none(),
                 "open funding cannot be recycled"
             );
+            // Two reservation IDs naming the same signed funding coin must never
+            // become two budget returns. Corrupt amounts must fail signature/output
+            // validation rather than matching by a nearby quote.
+            let funding_root = case.owner.chain().client().join("owners");
+            let history = std::fs::read_dir(&funding_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path().join("funding-intents"))
+                .find(|path| path.is_dir())
+                .unwrap();
+            let archived = history.join(format!("{}.json", hex::encode([9u8; 16])));
+            let original = std::fs::read(&archived).unwrap();
+            let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            record["reservation"] = serde_json::json!([8u8; 16].to_vec());
+            let duplicate = history.join(format!("{}.json", hex::encode([8u8; 16])));
+            std::fs::write(&duplicate, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert!(
+                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&duplicate).unwrap();
+            record = serde_json::from_slice(&original).unwrap();
+            record["need"] = serde_json::json!(CLIENT_FUNDING + 1);
+            std::fs::write(&archived, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert!(
+                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
+                    .await
+                    .is_err()
+            );
+            std::fs::write(&archived, &original).unwrap();
+            assert_eq!(
+                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
+                    .await
+                    .unwrap(),
+                associations
+            );
             gate.allow.store(false, std::sync::atomic::Ordering::SeqCst);
             let mut retained = PaidWorkSession::open(
                 capped(&case.options, 0),
@@ -687,6 +723,23 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .is_err(),
                 "missing verified chain evidence cannot establish a refund"
             );
+            let reopen = PaidWorkSession::open(
+                unavailable.clone(),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionOpenMode::Retained,
+                SessionFundingOptions::default(),
+            )
+            .await;
+            assert!(matches!(
+                reopen,
+                Err(hellas_sdk::paid_client::PaidClientError::NoRetainedChannel)
+            ));
+            assert!(
+                !archived.exists(),
+                "an ordinary reopen retires verified funding offline"
+            );
             case.relays
                 .source
                 .tips_unavailable
@@ -805,41 +858,16 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .await
                 .is_err()
             );
-            // Two reservation IDs naming the same signed funding coin must never
-            // become two budget returns. Corrupt amounts must fail signature/output
-            // validation rather than matching by a nearby quote.
-            let funding_root = case.owner.chain().client().join("owners");
-            let history = std::fs::read_dir(&funding_root)
-                .unwrap()
-                .map(|entry| entry.unwrap().path().join("funding-intents"))
-                .find(|path| path.is_dir())
-                .unwrap();
-            let archived = history.join(format!("{}.json", hex::encode([9u8; 16])));
-            let original = std::fs::read(&archived).unwrap();
-            let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
-            record["reservation"] = serde_json::json!([8u8; 16].to_vec());
-            let duplicate = history.join(format!("{}.json", hex::encode([8u8; 16])));
-            std::fs::write(&duplicate, serde_json::to_vec(&record).unwrap()).unwrap();
             assert!(
-                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
-                    .await
-                    .is_err()
+                !archived.exists(),
+                "verified close retires the signed funding intent"
             );
-            std::fs::remove_file(&duplicate).unwrap();
-            record = serde_json::from_slice(&original).unwrap();
-            record["need"] = serde_json::json!(CLIENT_FUNDING + 1);
-            std::fs::write(&archived, serde_json::to_vec(&record).unwrap()).unwrap();
-            assert!(
-                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
-                    .await
-                    .is_err()
-            );
-            std::fs::write(&archived, &original).unwrap();
             assert_eq!(
                 hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
                     .await
                     .unwrap(),
-                associations
+                associations,
+                "the settled funding association survives cleanup"
             );
             assert_eq!(
                 case.approvals.0.lock().unwrap().len(),

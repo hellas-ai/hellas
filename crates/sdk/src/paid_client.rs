@@ -573,8 +573,8 @@ impl PaidWorkSession {
         // Retained journals can already depend on a height a fast validator
         // has not reached. Establish that floor before a source is chosen;
         // recovery reads below it would only be refused by the same guard.
-        let setups =
-            offer::RetainedSetups::discover(&journal_root, config.network(), args.provider).await?;
+        let setups = offer::RetainedSetups::discover(&args).await?;
+        setups.retire_settled(&args, &owner).await?;
         let floor = setups.floor();
         // Source selection for new funding is the first stage of that funding.
         let funding_deadline = crate::client_chain::Deadline::after(funding_timeout(args.timeout));
