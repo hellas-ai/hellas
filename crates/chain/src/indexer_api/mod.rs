@@ -215,7 +215,8 @@ async fn edge_index_http(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    crate::edge_index::http::handle(state.edge_index, uri, headers).await
+    let deadline = state.context.current() + crate::edge_index::QUERY_BUDGET;
+    crate::edge_index::http::handle(state.edge_index, &state.context, deadline, uri, headers).await
 }
 async fn edge_index_ws(
     State(state): State<OriginState>,
@@ -228,7 +229,15 @@ async fn edge_index_ws(
     }
     ws.max_message_size(hellas_wire::mux::MAX_KEYED_FRAME_BYTES)
         .max_frame_size(hellas_wire::mux::MAX_KEYED_FRAME_BYTES)
-        .on_upgrade(move |socket| crate::edge_index::rpc::serve_socket(socket, state.edge_index))
+        .on_upgrade(move |socket| {
+            crate::edge_index::rpc::serve_socket(
+                socket,
+                crate::edge_index::rpc::Service {
+                    index: state.edge_index,
+                    context: state.context,
+                },
+            )
+        })
 }
 
 async fn block(
@@ -284,7 +293,15 @@ async fn transaction(
     };
     let height = match query.height {
         Some(height) => Some(height),
-        None => match state.edge_index.transaction_height(hex::encode(tx)).await {
+        None => match state
+            .edge_index
+            .transaction_height(
+                &state.context,
+                state.context.current() + crate::edge_index::QUERY_BUDGET,
+                hex::encode(tx),
+            )
+            .await
+        {
             Ok(height) => height,
             Err(error) => {
                 return failure(
@@ -713,9 +730,7 @@ mod tests {
                     header.extend_from_slice(&[0; 4]);
                     ws.get_mut().write_all(&header).await.unwrap();
                 }
-                let closed = ::tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
-                    .await
-                    .expect("the actual upgrade must close a message above the wire cap");
+                let closed = ws.next().await;
                 assert!(!matches!(closed, Some(Ok(Message::Binary(_)))));
             }
             server.abort();

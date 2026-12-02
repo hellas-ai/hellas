@@ -336,11 +336,14 @@ impl Harness {
     }
     fn list(&self, limit: u32) -> ListEdgesResponse {
         self.index
-            .list_edges(ListEdgesRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                limit: Some(limit),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: crate::edge_index::SCHEMA_VERSION,
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap()
     }
     fn detail(&self, id: hellas_kernel::EdgeId, payload: Option<String>) -> GetEdgeDetailResponse {
@@ -498,10 +501,13 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         let mut h = Harness::new(runtime.child("h"), allocations, "basic").await;
         assert_eq!(
             h.index
-                .list_edges(ListEdgesRequest {
-                    schema_version: crate::edge_index::SCHEMA_VERSION,
-                    ..Default::default()
-                })
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: crate::edge_index::SCHEMA_VERSION,
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new()
+                )
                 .unwrap_err()
                 .code,
             "index_not_ready"
@@ -523,12 +529,15 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         ] {
             let page = h
                 .index
-                .list_edges(ListEdgesRequest {
-                    schema_version: SCHEMA_VERSION,
-                    role: Some(role.into()),
-                    party: Some(signer.party_key().as_bytes().to_vec()),
-                    ..Default::default()
-                })
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: SCHEMA_VERSION,
+                        role: Some(role.into()),
+                        party: Some(signer.party_key().as_bytes().to_vec()),
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new(),
+                )
                 .unwrap()
                 .data
                 .unwrap();
@@ -620,12 +629,15 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         let in_flight = h.index.store.read(Some(&opened.payload)).unwrap();
         let next = h
             .index
-            .list_edges(ListEdgesRequest {
-                schema_version: SCHEMA_VERSION,
-                cursor: Some(cursor.clone()),
-                limit: Some(2),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: SCHEMA_VERSION,
+                    cursor: Some(cursor.clone()),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         assert_eq!(next.data.as_ref().unwrap().items.len(), 2);
         assert!(next.data.as_ref().unwrap().next_cursor.is_none());
@@ -662,22 +674,28 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         h.export("closed-edge", &live);
         let stale = h
             .index
-            .list_edges(ListEdgesRequest {
-                schema_version: SCHEMA_VERSION,
-                cursor: Some(cursor.clone()),
-                limit: Some(2),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: SCHEMA_VERSION,
+                    cursor: Some(cursor.clone()),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap_err();
         assert_eq!((stale.status, stale.code), (409, "snapshot_unavailable"));
         assert!(
             h.index
-                .list_edges(ListEdgesRequest {
-                    schema_version: crate::edge_index::SCHEMA_VERSION,
-                    cursor: Some(cursor),
-                    state: Some("closed".into()),
-                    ..Default::default()
-                })
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: crate::edge_index::SCHEMA_VERSION,
+                        cursor: Some(cursor),
+                        state: Some("closed".into()),
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new()
+                )
                 .is_err()
         );
         let events = h
@@ -1115,10 +1133,13 @@ fn native_edge_index_cold_open_serves_current_owners_without_remote_history() {
         let index = &h.index;
         assert_eq!(recovered.status().executed_height(), latest.height);
         let listing = index
-            .list_edges(ListEdgesRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: crate::edge_index::SCHEMA_VERSION,
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         assert_eq!(
             listing

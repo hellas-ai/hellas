@@ -9,7 +9,13 @@ use axum::{
 };
 use prost::Message;
 use serde::Serialize;
-pub(crate) async fn handle(index: EdgeIndex, uri: Uri, headers: HeaderMap) -> Response {
+pub(crate) async fn handle(
+    index: EdgeIndex,
+    context: &commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     let protobuf = match crate::http_api::representation(&headers) {
         Some(value) => value,
         None => {
@@ -27,9 +33,9 @@ pub(crate) async fn handle(index: EdgeIndex, uri: Uri, headers: HeaderMap) -> Re
         Err(error) => return failure(400, "invalid_request", &error, None, protobuf),
     };
     match index
-        .execute(move |index| {
+        .execute(context, deadline, move |index, expired| {
             Ok(match request {
-                Request::List(request) => answer(index.list_edges(request), protobuf),
+                Request::List(request) => answer(index.list_edges(request, expired), protobuf),
                 Request::Detail(request) => answer(index.get_edge_detail(request), protobuf),
                 Request::Events(request) => answer(index.list_edge_events(request), protobuf),
                 Request::Channel(request) => {
