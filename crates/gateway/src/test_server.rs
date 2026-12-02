@@ -36,11 +36,17 @@ pub async fn serve(
 ) -> GatewayResult<Server> {
     let router =
         crate::router::router(routes, work.clone(), jobs.clone(), Default::default()).await?;
-    let router = crate::listener_router(router, node, archive, jobs, true).await?;
+    let router = crate::listener_router(router, node, archive, jobs.clone(), true).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(crate::serve_listener(listener, router, stopped));
+    let task = tokio::spawn(crate::serve_listener(
+        listener,
+        router,
+        stopped,
+        jobs,
+        Default::default(),
+    ));
     Ok(Server {
         address,
         bearer,

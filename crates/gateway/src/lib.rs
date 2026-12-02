@@ -22,6 +22,7 @@ pub use error::{GatewayConfigError, GatewayError, GatewayResult};
 pub use speech::SpeechTarget;
 mod http_fetch;
 mod image;
+mod listener;
 mod pipeline;
 mod provenance_layer;
 mod responses_fetch;
@@ -41,6 +42,7 @@ pub use archive::ArchiveOptions;
 pub use hellas_adaptors::PaymentRequired;
 pub use hellas_rpc::compute_event::ComputeEvent;
 pub use http_fetch::{HttpRoute, RoutingError};
+pub use listener::{RequestTimeouts, serve_listener};
 
 /// A Fetch run under the selected backend's policy.
 #[derive(Clone)]
@@ -221,34 +223,14 @@ struct ConnectionId {
     alive: Arc<()>,
 }
 
-impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
-    for ConnectionId
-{
-    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+impl ConnectionId {
+    fn next() -> Self {
         static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
             alive: Arc::new(()),
         }
     }
-}
-
-/// Listener tasks belong to the daemon; accepted jobs belong to its job table.
-pub async fn serve_listener(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> GatewayResult<()> {
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<ConnectionId>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = shutdown.wait_for(|stop| *stop).await;
-    })
-    .await
-    .map_err(Into::into)
 }
 
 pub async fn listener_router(

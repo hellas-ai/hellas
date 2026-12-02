@@ -735,9 +735,15 @@ impl Core {
                             core.http(&id, request).await
                         }
                     });
-                    hellas_gateway::serve_listener(socket, router, listener.stop.subscribe())
-                        .map(|result| result.map_err(Error::from))
-                        .boxed()
+                    hellas_gateway::serve_listener(
+                        socket,
+                        router,
+                        listener.stop.subscribe(),
+                        self.jobs.clone(),
+                        Default::default(),
+                    )
+                    .map(|result| result.map_err(Error::from))
+                    .boxed()
                 }
                 Bound::Iroh(bound) => {
                     bound.start();

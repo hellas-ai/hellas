@@ -95,7 +95,7 @@ pub(crate) async fn record(
     let body =
         match axum::body::to_bytes(body, super::router::request_limit(parts.uri.path())).await {
             Ok(body) => body,
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(error) => return crate::listener::unread_body(&error).into_response(),
         };
     if ephemeral {
         // Decide retention on the decoded body: a compressed store=true must

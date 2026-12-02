@@ -3392,6 +3392,8 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "libc",
  "opentelemetry",
  "opentelemetry_sdk",

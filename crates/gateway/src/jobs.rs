@@ -90,7 +90,8 @@ impl From<WorkGatewayBusy> for Refusal {
 }
 
 pub struct Jobs {
-    /// The gateway's one clock: requests, routes and archives read time here.
+    /// The gateway's one clock: requests, routes and archives read time
+    /// here, and the listener times request deadlines on it.
     context: Arc<commonware_runtime::tokio::Context>,
     limit: Arc<RequestLimit>,
     state: Mutex<Table>,
@@ -148,6 +149,10 @@ impl Jobs {
     /// A wall clock stepped backwards reads as no time at all.
     pub(crate) fn elapsed(&self, started: SystemTime) -> Duration {
         self.now().duration_since(started).unwrap_or_default()
+    }
+
+    pub(crate) fn context(&self) -> &commonware_runtime::tokio::Context {
+        &self.context
     }
 
     /// Register work whose acceptance was recovered from a journal.
