@@ -1116,7 +1116,7 @@ impl Backend {
             Ok(_) => Ok(()),
             Err(AttemptError::PreProposal(error)) => {
                 requester.job.pre_proposal_failure();
-                if backend_failed(&error) {
+                if backend_failed(&error, true) {
                     self.health(Some(error.to_string()));
                 }
                 Err(WorkGatewayError::PreProposal(Box::new(
@@ -1124,12 +1124,7 @@ impl Backend {
                 )))
             }
             Err(AttemptError::Committed(error)) => {
-                if backend_failed(&error)
-                    && !matches!(
-                        &*error,
-                        ExecutionError::Grant(GrantClientError::Refused { .. })
-                    )
-                {
+                if backend_failed(&error, false) {
                     self.health(Some(error.to_string()));
                 }
                 Err(gateway_error(*error))
@@ -1336,11 +1331,13 @@ fn finish_job(
     result
 }
 
-fn backend_failed(error: &ExecutionError) -> bool {
+fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
     use crate::grant_client::GrantClientError as G;
     use crate::paid_client::PaidClientError as P;
+    use hellas_authority::model::grant::records::GrantError;
     use hellas_channel::work::{DeliverError, ProposeError};
     use hellas_channel::work_store::WorkStoreError;
+    use hellas_rpc::pb::work::GrantRefusalCode;
     match error {
         ExecutionError::Paid(error)
         | ExecutionError::Transaction(crate::transact::TransactError::Client(error)) => matches!(
@@ -1364,9 +1361,16 @@ fn backend_failed(error: &ExecutionError) -> bool {
                 | P::Deliver(DeliverError::Transport(_))
         ),
         ExecutionError::RecoveryRequired | ExecutionError::Io(_) => true,
+        ExecutionError::Grant(G::Refused { code, .. }) => {
+            pre_proposal || *code == GrantRefusalCode::StaleGeneration
+        }
         ExecutionError::Grant(error) => matches!(
             error,
-            G::RecoveryRequired | G::Timeout { .. } | G::Wire(_) | G::Client(_) | G::Refused { .. }
+            G::Grant(GrantError::Generation)
+                | G::RecoveryRequired
+                | G::Timeout { .. }
+                | G::Wire(_)
+                | G::Client(_)
         ),
         _ => false,
     }
@@ -1402,7 +1406,7 @@ impl WorkExecutionBackend for ExecutorGateway {
                     Ok((policy, _)) => Ok(Some(policy.limits.step_bound())),
                     Err(error) => {
                         let error = ExecutionError::Paid(error);
-                        if backend_failed(&error) {
+                        if backend_failed(&error, true) {
                             backend.health(Some(error.to_string()));
                         }
                         Err(WorkGatewayError::PreProposal(Box::new(gateway_error(

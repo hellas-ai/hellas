@@ -450,6 +450,23 @@ async fn requests_above_the_resource_cap_do_not_execute() {
 }
 
 #[tokio::test]
+async fn a_reset_grant_reopens_on_the_next_request() {
+    let fixture = Fixture::builder().with_budget(100).build().await;
+    fixture.result(None).await.unwrap();
+    fixture
+        .command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+
+    assert_err!(fixture.result(None).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Denied(_)));
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn paused_terms_are_denied_at_the_gateway() {
     let fixture = Fixture::builder().build().await;
     let WorkControlReply::Status { allowance, .. } = fixture
