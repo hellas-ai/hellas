@@ -346,6 +346,7 @@ impl Runtime {
                             self.options.signer.clone(),
                             hellas_executor::GpuConfig::new(gpu),
                             execution,
+                            self.options.context.child("executor"),
                         )
                         .await?;
                         executors.insert(evaluator.clone(), backend.clone());

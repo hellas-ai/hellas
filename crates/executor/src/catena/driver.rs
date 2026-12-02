@@ -11,17 +11,25 @@ use hellas_store::content::VerifiedReader;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Instant,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Interruption {
     #[error("Catena execution cancelled")]
     Cancelled,
     #[error("Catena execution timed out")]
     TimedOut,
+}
+impl Interruption {
+    pub(crate) fn reason(self) -> hellas_rpc::protocol::invocation::output::FailureReason {
+        use hellas_rpc::protocol::invocation::output::FailureReason;
+        match self {
+            Self::Cancelled => FailureReason::Cancelled,
+            Self::TimedOut => FailureReason::ExecutionTimeout,
+        }
+    }
 }
 
 pub trait Device {
@@ -34,7 +42,6 @@ pub struct Completed {
     pub emitted: Vec<u64>,
     pub outputs: BTreeMap<String, Vec<u8>>,
     pub stop: Option<StopReason>,
-    deadline: std::time::Instant,
     cancel: super::Cancellation,
 }
 
@@ -95,7 +102,6 @@ struct SetupCache<'a> {
     manifest: Option<hellas_rpc::ContentId>,
     entries: &'a BTreeSet<String>,
     cancel: &'a super::Cancellation,
-    deadline: Instant,
 }
 
 /// `emit` publishes each step before its stop rule is evaluated.
@@ -120,18 +126,10 @@ pub fn execute(
     let entries = approval.map_or(&empty, |(_, entries)| entries);
     validate::validate_setup(module, env, &descriptors, plan, limits, entries)?;
     let cancel = device.load(module)?;
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_millis(
-            limits.execution_timeout_ms,
-        ))
-        .ok_or("execution deadline overflow")?;
     let check_time = || -> Result<()> {
-        if std::time::Instant::now() >= deadline || cancel.timed_out() {
-            Err(Interruption::TimedOut.into())
-        } else if cancel.is_cancelled() {
-            Err(Interruption::Cancelled.into())
-        } else {
-            Ok(())
+        match cancel.interruption() {
+            Some(interruption) => Err(interruption.into()),
+            None => Ok(()),
         }
     };
     let execution = (|| -> Result<Completed> {
@@ -141,10 +139,7 @@ pub fn execute(
             let reader = readers
                 .remove(&object.id())
                 .ok_or("missing verified asset reader")?;
-            objects.insert(
-                object,
-                assets.pin_for_job(reader, object, ranges, &cancel, Some(deadline))?,
-            );
+            objects.insert(object, assets.pin_for_job(reader, object, ranges, &cancel)?);
         }
         for asset in &env.model.assets {
             if let Some(owner) = objects.get(&asset.object) {
@@ -156,7 +151,6 @@ pub fn execute(
             manifest: approval.map(|(manifest, _)| manifest),
             entries,
             cancel: &cancel,
-            deadline,
         };
         let mut slots = BTreeMap::new();
         let mut uploads = BTreeMap::new();
@@ -241,7 +235,6 @@ pub fn execute(
             emitted,
             outputs,
             stop,
-            deadline,
             cancel: cancel.clone(),
         })
     })();
@@ -249,7 +242,7 @@ pub fn execute(
         Ok(completed) => Ok(completed),
         Err(error) => {
             // Watchdog cleanup may win the race with the next normal control
-            // check. Cancellation/deadline explain that transport consequence.
+            // check. The interruption explains that transport consequence.
             check_time()?;
             Err(error)
         }
@@ -368,21 +361,19 @@ fn call_once(
             entry: entry.to_owned(),
             ranges,
         };
-        let buffers = cache
-            .assets
-            .prepare(key, cache.cancel, cache.deadline, || {
-                let output = device.call(entry, values)?;
-                if output.len() != signature.outputs.len() {
-                    return Err("setup returned the wrong buffer count".into());
-                }
-                output
-                    .into_iter()
-                    .map(|value| match value {
-                        Value::MemOwn(memory) => Ok(memory),
-                        _ => Err("setup returned a non-buffer".into()),
-                    })
-                    .collect()
-            })?;
+        let buffers = cache.assets.prepare(key, cache.cancel, || {
+            let output = device.call(entry, values)?;
+            if output.len() != signature.outputs.len() {
+                return Err("setup returned the wrong buffer count".into());
+            }
+            output
+                .into_iter()
+                .map(|value| match value {
+                    Value::MemOwn(memory) => Ok(memory),
+                    _ => Err("setup returned a non-buffer".into()),
+                })
+                .collect()
+        })?;
         for (index, binding) in bind.iter().enumerate() {
             if let Bind::Name(name) = binding {
                 slots.insert(name.clone(), Slot::Prepared(buffers.clone(), index));
@@ -508,19 +499,12 @@ pub(crate) fn execute_signed_in(
                 return Err(error);
             }
             let reason = match error.downcast_ref::<Interruption>() {
-                Some(Interruption::Cancelled) => FailureReason::Cancelled,
-                Some(Interruption::TimedOut) => FailureReason::ExecutionTimeout,
+                Some(interruption) => interruption.reason(),
                 None if error
                     .downcast_ref::<OutputError>()
                     .is_some_and(|e| matches!(e, OutputError::Limit)) =>
                 {
                     FailureReason::OutputLimit
-                }
-                None if error
-                    .downcast_ref::<super::pool::SpawnError>()
-                    .is_some_and(|e| matches!(e, super::pool::SpawnError::Cancelled)) =>
-                {
-                    FailureReason::Cancelled
                 }
                 None => FailureReason::Execution,
             };
@@ -530,7 +514,6 @@ pub(crate) fn execute_signed_in(
             return Ok((output, events));
         }
     };
-    let deadline = completed.deadline;
     let cancel = completed.cancel;
     let metadata = RunMetadata {
         steps: completed.emitted.len() as u64,
@@ -567,14 +550,7 @@ pub(crate) fn execute_signed_in(
     let (output, mut events) = stream.finish_or_fail(output, 64 << 10)?;
     let mut published = offset as usize / 8;
     while published < events.len() {
-        let reason = if std::time::Instant::now() >= deadline || cancel.timed_out() {
-            Some(FailureReason::ExecutionTimeout)
-        } else if cancel.is_cancelled() {
-            Some(FailureReason::Cancelled)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
+        if let Some(reason) = cancel.interruption().map(Interruption::reason) {
             events.truncate(published);
             let (output, events) =
                 OutputStream::resume(request, key, events, maximum_payload_bytes)?.fail(reason)?;

@@ -204,6 +204,7 @@ mod tests {
     };
     use crate::{FetchAdaptorError, FetchCall, MockFetchProvider};
     use hellas_auth::Digest;
+    use hellas_channel::test_support::context;
     use hellas_rpc::{ContentId, InputCommitment, JsonBytes};
     use std::{
         pin::Pin,
@@ -504,7 +505,7 @@ mod tests {
                 arch: "gfx1151".into(),
             }));
         }
-        let executor = Executor::spawn_configured(config).await.unwrap();
+        let executor = Executor::spawn_configured(config, context()).await.unwrap();
         let (entered, started) = tokio::sync::oneshot::channel();
         let entered = std::sync::Mutex::new(Some(entered));
         let running = executor.clone();
@@ -535,12 +536,7 @@ mod tests {
                 first.await.unwrap()
             );
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            provider.started.notified(),
-        )
-        .await
-        .expect("first Fetch reached the provider");
+        provider.started.notified().await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         for revoked in [true, false] {
             let dispatched = Arc::new(AtomicBool::new(false));
@@ -695,10 +691,12 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            let executor =
-                Executor::spawn_configured(ExecutorSpawnConfig::new(key.clone(), routes))
-                    .await
-                    .unwrap();
+            let executor = Executor::spawn_configured(
+                ExecutorSpawnConfig::new(key.clone(), routes),
+                context(),
+            )
+            .await
+            .unwrap();
             let input = prepare(&policy);
             let published = Arc::new(AtomicUsize::new(0));
             let observed = published.clone();
@@ -790,10 +788,12 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                let executor =
-                    Executor::spawn_configured(ExecutorSpawnConfig::new(key.clone(), routes))
-                        .await
-                        .unwrap();
+                let executor = Executor::spawn_configured(
+                    ExecutorSpawnConfig::new(key.clone(), routes),
+                    context(),
+                )
+                .await
+                .unwrap();
                 let input = prepare(&policy);
                 let events = executor
                     .execute(ticket(

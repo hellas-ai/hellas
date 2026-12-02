@@ -254,9 +254,12 @@ impl ShareFixtureBuilder {
         executor.fetch_queue_capacity = 0;
         let backend = hellas_sdk::BackendEntry {
             backend: hellas_sdk::Backend::fetch(
-                hellas_executor::Executor::spawn_configured(executor)
-                    .await
-                    .unwrap(),
+                hellas_executor::Executor::spawn_configured(
+                    executor,
+                    hellas_channel::test_support::context(),
+                )
+                .await
+                .unwrap(),
                 configuration.resources()[0].invocation_policy.clone(),
             ),
             evaluator: None,

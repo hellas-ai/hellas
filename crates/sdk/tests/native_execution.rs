@@ -455,9 +455,12 @@ async fn start_provider_for(
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), routes);
     executor.fetch_max_in_flight = 1;
     executor.fetch_queue_capacity = 1;
-    let execution = hellas_executor::Executor::spawn_configured(executor)
-        .await
-        .unwrap();
+    let execution = hellas_executor::Executor::spawn_configured(
+        executor,
+        hellas_channel::test_support::context(),
+    )
+    .await
+    .unwrap();
     let mut document = Document {
         listeners: [(
             "work".into(),

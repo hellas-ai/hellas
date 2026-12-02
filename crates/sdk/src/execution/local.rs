@@ -157,6 +157,7 @@ pub async fn spawn(
     signer: std::sync::Arc<ProducerSigningKey>,
     mut gpu: hellas_executor::GpuConfig,
     bounds: &crate::daemon_config::Execution,
+    context: commonware_runtime::tokio::Context,
 ) -> std::result::Result<hellas_executor::ExecutorHandle, hellas_executor::ExecutorError> {
     let mut config = hellas_executor::ExecutorSpawnConfig::new(signer, Default::default());
     if let Some(value) = bounds.queue_capacity {
@@ -169,5 +170,5 @@ pub async fn spawn(
         gpu.session_asset_bytes = value.get();
     }
     config.gpu_config = Some(gpu);
-    hellas_executor::Executor::spawn_configured(config).await
+    hellas_executor::Executor::spawn_configured(config, context).await
 }

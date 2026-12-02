@@ -48,6 +48,7 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
         Some(&owner),
         &StoreLocation::for_test(root.path()),
         &chain,
+        hellas_channel::test_support::context(),
     )
     .unwrap();
     let endpoint = context.paid_endpoint().await.unwrap();

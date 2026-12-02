@@ -3,7 +3,7 @@
 use hellas_private::StoreLocation;
 
 use clap::{Parser, Subcommand};
-use commonware_runtime::{Clock as _, Runner as _, tokio::Context};
+use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, tokio::Context};
 use hellas_auth::authority::UnixMillis;
 use iroh::EndpointId;
 use std::net::SocketAddr;
@@ -500,6 +500,7 @@ async fn dispatch(
                 owner.as_ref(),
                 &home,
                 &selected_chain,
+                context.child("job"),
             )?)
             .await
         }

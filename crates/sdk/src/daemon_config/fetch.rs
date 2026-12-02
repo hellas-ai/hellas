@@ -1,5 +1,6 @@
 use super::{BackendKind, Upstream};
 use crate::{Backend, FetchRoute, FetchRouteEntry, FetchRouteRegistry};
+use commonware_runtime::Supervisor as _;
 use hellas_executor::ExecutorSpawnConfig;
 use hellas_rpc::protocol::invocation::{
     Admission, InvocationPolicy, Limits,
@@ -67,6 +68,7 @@ impl super::Backend {
         else {
             return Err("not a Fetch backend".into());
         };
+        let executor = context.child("executor");
         let entry = upstream.entry(context)?;
         let policy = self.fetch_policy()?;
         let mut routes = FetchRouteRegistry::new();
@@ -75,7 +77,7 @@ impl super::Backend {
         config.fetch_max_in_flight = self.max_in_flight.get();
         config.fetch_queue_capacity = 0;
         Ok(Backend::fetch(
-            hellas_executor::Executor::spawn_configured(config).await?,
+            hellas_executor::Executor::spawn_configured(config, executor).await?,
             policy,
         ))
     }

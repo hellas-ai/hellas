@@ -3332,6 +3332,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "catena-lang",
+ "commonware-runtime",
  "ctor",
  "futures-core",
  "futures-util",

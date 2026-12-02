@@ -144,14 +144,14 @@ fn spawn_on(
         reply,
     };
     spawner.send(request).map_err(|_| SpawnError::Unavailable)?;
-    let result = cancel.block_on(None, receive);
+    let result = cancel.block_on(receive);
     // Cleanup may produce an EOF error at the same time as cancellation.
     // Classify the caller's cancellation before that transport consequence.
     if cancel.is_cancelled() {
         return Err(SpawnError::Cancelled);
     }
     match result {
-        Some(Ok(result)) => result
+        Ok(Ok(result)) => result
             .map(Spawned::into_parts)
             .map_err(SpawnError::Initialization),
         _ => Err(SpawnError::Unavailable),
@@ -313,15 +313,10 @@ impl Pool {
     pub fn available(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.consecutive_failures < 3)
     }
-    pub fn lease(&self, module: &RuntimeModule, execution_timeout: Duration) -> Result<Lease> {
-        self.lease_cancellable(module, execution_timeout, Cancellation::default())
+    pub fn lease(&self, module: &RuntimeModule) -> Result<Lease> {
+        self.lease_cancellable(module, Cancellation::default())
     }
-    pub fn lease_cancellable(
-        &self,
-        module: &RuntimeModule,
-        execution_timeout: Duration,
-        cancel: Cancellation,
-    ) -> Result<Lease> {
+    pub fn lease_cancellable(&self, module: &RuntimeModule, cancel: Cancellation) -> Result<Lease> {
         let key = key(module)?;
         let mut state = self.state.lock().map_err(|_| "worker pool poisoned")?;
         if state.consecutive_failures >= 3 {
@@ -355,7 +350,6 @@ impl Pool {
             worker,
             index,
             key,
-            execution_timeout,
             watchdog: None,
             loaded: false,
             failed: false,
@@ -369,7 +363,6 @@ pub struct Lease {
     worker: Option<Worker>,
     index: usize,
     key: [u8; 32],
-    execution_timeout: Duration,
     watchdog: Option<Watchdog>,
     loaded: bool,
     cancel: Cancellation,
@@ -386,11 +379,8 @@ impl Lease {
 
 impl Device for Lease {
     fn load(&mut self, module: &RuntimeModule) -> Result<Cancellation> {
-        if self.cancel.timed_out() {
-            return Err(super::driver::Interruption::TimedOut.into());
-        }
-        if self.cancel.is_cancelled() {
-            return Err(super::driver::Interruption::Cancelled.into());
+        if let Some(interruption) = self.cancel.interruption() {
+            return Err(interruption.into());
         }
         if self.loaded || key(module)? != self.key {
             return Err("lease module mismatch or repeated load".into());
@@ -420,13 +410,16 @@ impl Device for Lease {
                 Err(e) => {
                     self.pool.record_initialization_error(&e);
                     self.failed = true;
-                    return Err(e.into());
+                    return Err(match self.cancel.interruption() {
+                        Some(interruption) => interruption.into(),
+                        None => e.into(),
+                    });
                 }
             }
         }
         let worker = self.worker.as_mut().unwrap();
         if !worker.artifacts.contains_key(&self.key) {
-            let watchdog = Watchdog::with_cancel(worker.pid, None, self.cancel.clone());
+            let watchdog = Watchdog::with_cancel(worker.pid, self.cancel.clone());
             let artifact = worker.runtime.load(module.clone());
             let interrupted = watchdog.finish();
             match artifact {
@@ -436,10 +429,10 @@ impl Device for Lease {
                 result => {
                     self.failed = true;
                     kill_group(worker.pid);
-                    let error: Box<dyn std::error::Error> = if self.cancel.is_cancelled() {
-                        super::driver::Interruption::Cancelled.into()
-                    } else {
-                        format!("Catena load failed (cancelled={interrupted}): {result:?}").into()
+                    let error: Box<dyn std::error::Error> = match self.cancel.interruption() {
+                        Some(interruption) => interruption.into(),
+                        None => format!("Catena load failed (cancelled={interrupted}): {result:?}")
+                            .into(),
                     };
                     // A racing successful Artifact also owns the runtime session.
                     // Release it before reaping the worker and removing build files.
@@ -449,12 +442,7 @@ impl Device for Lease {
                 }
             }
         }
-        self.cancel.set_deadline(self.execution_timeout);
-        self.watchdog = Some(Watchdog::with_cancel(
-            worker.pid,
-            Some(self.execution_timeout),
-            self.cancel.clone(),
-        ));
+        self.watchdog = Some(Watchdog::with_cancel(worker.pid, self.cancel.clone()));
         self.loaded = true;
         Ok(self.cancel.clone())
     }
