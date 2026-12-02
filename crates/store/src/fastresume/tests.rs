@@ -1,14 +1,5 @@
 use super::*;
 
-fn test_path(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("store crate lives below the workspace root")
-        .join("target/fastresume-tests")
-        .join(format!("{name}-{}.bin", std::process::id()))
-}
-
 fn one_record(marker: u8) -> Records {
     let hash = XetHash::from_bytes([marker; 32]);
     Records {
@@ -211,9 +202,8 @@ fn debris_is_recognised_and_real_files_are_not() {
 
 #[test]
 fn oversized_persisted_index_is_rejected_without_reading_its_body() {
-    let path = test_path("oversized-index");
-    std::fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
-    let file = hellas_private::private_tempfile(path.parent().unwrap(), "oversized-index", ".bin")
+    let directory = tempfile::tempdir().unwrap();
+    let file = hellas_private::private_tempfile(directory.path(), "oversized-index", ".bin")
         .expect("create private sparse oversized index");
     file.as_file()
         .set_len(
@@ -229,8 +219,8 @@ fn oversized_persisted_index_is_rejected_without_reading_its_body() {
 #[cfg(unix)]
 #[test]
 fn special_file_index_is_rejected_without_blocking() {
-    let path = test_path("fifo-index");
-    std::fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fifo-index.bin");
     let status = std::process::Command::new("mkfifo")
         .arg(&path)
         .status()
@@ -248,7 +238,6 @@ fn special_file_index_is_rejected_without_blocking() {
             .expect("fastresume load blocked while opening a FIFO"),
         0
     );
-    std::fs::remove_file(path).expect("remove FIFO fixture");
 }
 
 #[test]
@@ -271,10 +260,9 @@ fn excessive_record_count_is_rejected_before_allocation() {
 fn save_does_not_follow_the_legacy_fixed_temporary_symlink() {
     use std::os::unix::fs::symlink;
 
-    let path = test_path("legacy-temporary-symlink");
-    let parent = path.parent().expect("fixture parent");
-    std::fs::create_dir_all(parent).expect("create fixture parent");
-    let victim = parent.join(format!("fastresume-victim-{}", std::process::id()));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-temporary-symlink.bin");
+    let victim = directory.path().join("fastresume-victim");
     let legacy_temporary = path.with_extension("fastresume.tmp");
     std::fs::write(&victim, b"operator data").expect("create victim");
     symlink(&victim, &legacy_temporary).expect("plant legacy temporary symlink");
@@ -291,17 +279,13 @@ fn save_does_not_follow_the_legacy_fixed_temporary_symlink() {
             .is_symlink()
     );
     assert_eq!(Records::default().load(&path), 1);
-
-    std::fs::remove_file(path).expect("remove index");
-    std::fs::remove_file(legacy_temporary).expect("remove legacy temporary");
-    std::fs::remove_file(victim).expect("remove victim");
 }
 
 #[test]
 fn concurrent_saves_publish_only_complete_parseable_indexes() {
-    let path = test_path("concurrent-publication");
-    let parent = path.parent().expect("fixture parent");
-    std::fs::create_dir_all(parent).expect("create fixture parent");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("concurrent-publication.bin");
+    let parent = directory.path();
     one_record(1).save(&path).expect("seed complete index");
 
     let publishers = 12;
@@ -339,7 +323,6 @@ fn concurrent_saves_publish_only_complete_parseable_indexes() {
             }),
         "successful publication must clean every unique temporary"
     );
-    std::fs::remove_file(path).expect("remove index");
 }
 
 #[cfg(unix)]
@@ -347,15 +330,8 @@ fn concurrent_saves_publish_only_complete_parseable_indexes() {
 fn save_durably_creates_a_private_parent() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let existing_parent = test_path("missing-parent").with_extension(format!(
-        "{}-dir",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(existing_parent.parent().expect("fixture root"))
-        .expect("create fixture root");
+    let directory = tempfile::tempdir().unwrap();
+    let existing_parent = directory.path().join("missing-parent");
     std::fs::create_dir(&existing_parent).expect("create existing parent");
     std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755))
         .expect("make existing parent permissive");
@@ -389,23 +365,12 @@ fn save_durably_creates_a_private_parent() {
             & 0o777,
         0o755
     );
-    std::fs::remove_file(path).expect("remove index");
-    std::fs::remove_dir(missing_parent).expect("remove parent");
-    std::fs::remove_dir(existing_parent.join("new")).expect("remove intermediate parent");
-    std::fs::remove_dir(existing_parent).expect("remove existing parent");
 }
 
 #[test]
 fn save_rejects_parent_components_before_creating_directories() {
-    let existing_parent = test_path("parent-component").with_extension(format!(
-        "{}-dir",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(existing_parent.parent().expect("fixture root"))
-        .expect("create fixture root");
+    let directory = tempfile::tempdir().unwrap();
+    let existing_parent = directory.path().join("parent-component");
     std::fs::create_dir(&existing_parent).expect("create existing parent");
     let unrelated = existing_parent.join("must-not-be-created");
     let path = unrelated.join("..").join("content-index.bin");
@@ -417,7 +382,6 @@ fn save_rejects_parent_components_before_creating_directories() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!unrelated.exists());
     assert!(!existing_parent.join("content-index.bin").exists());
-    std::fs::remove_dir(existing_parent).expect("remove existing parent");
 }
 
 #[test]

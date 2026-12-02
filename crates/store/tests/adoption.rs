@@ -26,23 +26,16 @@ fn bytes(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-struct Cache(PathBuf);
+struct Cache(tempfile::TempDir);
 
 impl Cache {
     /// Builds a cache with the real hub layout, symlinks included.
-    fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "hellas-hfcache-{}-{name}-{:?}",
-            std::process::id(),
-            std::thread::current().id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("root");
-        Self(root)
+    fn new() -> Self {
+        Self(tempfile::tempdir().expect("root"))
     }
 
     fn repo(&self, repo: &str, commit: &str, files: &[(&str, &[u8])]) {
-        let base = self.0.join(repo);
+        let base = self.0.path().join(repo);
         std::fs::create_dir_all(base.join("blobs")).expect("blobs");
         std::fs::create_dir_all(base.join("refs")).expect("refs");
         std::fs::create_dir_all(base.join("snapshots").join(commit)).expect("snapshots");
@@ -79,15 +72,9 @@ impl Cache {
     }
 }
 
-impl Drop for Cache {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn an_hf_cache_is_an_ordinary_read_only_lower() {
-    let cache = Cache::new("lower");
+    let cache = Cache::new();
     let weights = bytes(300_000, 1);
     let config = br#"{"architectures":["Test"]}"#;
     cache.repo(
@@ -95,12 +82,12 @@ async fn an_hf_cache_is_an_ordinary_read_only_lower() {
         "0123456789abcdef0123456789abcdef01234567",
         &[("model.safetensors", &weights), ("config.json", config)],
     );
-    let debris = cache.0.join("download.incomplete");
+    let debris = cache.0.path().join("download.incomplete");
     std::fs::write(&debris, b"unfinished").unwrap();
     let upper = tempfile::tempdir().unwrap();
     let store = DiskStore::open(
         hellas_private::StoreLocation::for_test(upper.path()),
-        vec![cache.0.clone()],
+        vec![cache.0.path().to_owned()],
         IndexMode::Resume,
         None,
         Reservations::ram(32 << 20),
@@ -165,6 +152,7 @@ async fn an_hf_cache_is_an_ordinary_read_only_lower() {
     assert_eq!(std::fs::read(&debris).unwrap(), b"unfinished");
     let blob = cache
         .0
+        .path()
         .join("models--org--name/blobs")
         .join(format!("{:016x}", weights.len() as u64 * 2_654_435_761));
     assert_eq!(std::fs::read(blob).unwrap(), weights);

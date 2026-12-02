@@ -57,7 +57,7 @@ async fn remote_context_and_detached_job_share_trace_and_stream_lifetime() {
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
-    let dispatch = tracing::Dispatch::new(
+    let dispatch = hellas_rpc::observe::scoped_dispatch(
         tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
     );

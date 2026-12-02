@@ -291,19 +291,19 @@ async fn response_head_archive_failure_preserves_status_headers_and_body() {
     assert_eq!(metadata(&moved)["complete"], false);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn disk_full_does_not_truncate_a_stream_or_replace_an_empty_response() {
     let root = tempfile::tempdir().unwrap();
     for empty in [false, true] {
         let mut archive = exchange(root.path()).await;
         let directory = archive.directory.clone();
-        // /dev/full injects ENOSPC on writes without filling the host filesystem.
-        archive.response = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .await
-            .unwrap();
+        // A pipe nobody reads refuses every write and cannot be synced, as a
+        // full disk would, without relying on any device node.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        archive.response =
+            tokio::fs::File::from(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
         let body = if empty {
             Body::empty()
         } else {

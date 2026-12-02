@@ -114,17 +114,15 @@ async fn split_worker_pairs_again_after_losing_its_keys_and_reuses_its_content()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paired_owner_configures_routes_and_restart_preserves_them() {
-    let occupied = std::net::TcpListener::bind("127.0.0.1:8080").unwrap();
     let root = tempfile::tempdir().unwrap();
     let owner = Cli::new(root.path(), "owner", AGENT_PASSKEY);
     owner.run(&["identity", "init"]).await;
     let worker = Cli::new(root.path(), "worker", ROOT_PASSKEY);
-    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port().to_string();
-    drop(reserved);
-    let mut process = worker.spawn(&["serve", "--port", &port], "managed.log");
+    let mut process = worker.spawn(&["serve", "--port", "0"], "managed.log");
     let encoded = process.wait_for("hellas-invite:").await;
     let mut invitation = Invitation::decode(&format!("hellas-invite:{encoded}")).unwrap();
+    // The daemon chose its own port; the restart below must release that one.
+    let port = invitation.addresses[0].port();
     // Remote owner control uses the pinned transport on loopback in this process fixture.
     for address in &mut invitation.addresses {
         if address.is_ipv4() {
@@ -154,7 +152,6 @@ async fn paired_owner_configures_routes_and_restart_preserves_them() {
             string(&worker.home.join("provider/control.sock")),
         ])
         .await;
-    drop(occupied);
     let recipe =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/faucet-provider.json");
     let arguments = ["admin", "work", string(&recipe)];

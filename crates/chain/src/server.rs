@@ -140,8 +140,26 @@ pub async fn spawn_light_client_server<T>(
 where
     T: LightClientApi,
 {
-    let listener = TcpListener::bind(addr).await?;
-    Ok(tokio::spawn(serve_listener(
+    Ok(spawn_listener(
+        TcpListener::bind(addr).await?,
+        client,
+        activity_tx,
+        state,
+    ))
+}
+
+/// Serves on an already-bound listener, so a caller that needs the address
+/// first keeps the port bound instead of releasing and re-binding it.
+pub(crate) fn spawn_listener<T>(
+    listener: TcpListener,
+    client: T,
+    activity_tx: broadcast::Sender<ConsensusActivity>,
+    state: LightClientRpcState,
+) -> JoinHandle<()>
+where
+    T: LightClientApi,
+{
+    tokio::spawn(serve_listener(
         listener,
         client,
         activity_tx,
@@ -151,7 +169,7 @@ where
             MAX_CONNECTIONS_PER_IP,
             MAX_CONNECTIONS_PER_SUBNET,
         ),
-    )))
+    ))
 }
 
 async fn serve_listener<T: LightClientApi>(

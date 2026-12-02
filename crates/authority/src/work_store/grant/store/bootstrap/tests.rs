@@ -987,7 +987,10 @@ async fn bootstrap_crash_child() {
     let Ok(path) = std::env::var("HELLAS_TEST_BOOTSTRAP_PATH") else {
         return;
     };
-    drop(bootstrap(Path::new(&path)).await);
+    let phase = std::env::var("HELLAS_TEST_BOOTSTRAP_CRASH").unwrap();
+    crate::test_support::BOOTSTRAP_CRASH
+        .scope(phase, bootstrap(Path::new(&path)))
+        .await;
     panic!("configured crash point was not reached");
 }
 #[tokio::test]

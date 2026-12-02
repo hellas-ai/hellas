@@ -299,20 +299,17 @@ async fn fixture_with_allocations(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let (activity, _) = tokio::sync::broadcast::channel(8);
     let operations = Arc::new(Mutex::new(Operations::default()));
-    let server = crate::server::spawn_light_client_server(
-        address,
+    let server = crate::server::spawn_listener(
+        listener,
         ObservedClient {
             local,
             operations: operations.clone(),
         },
         activity,
         crate::server::LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+    );
     let remote = RemoteLightClient::connect(format!("ws://{address}"), proof_verifier.clone())
         .await
         .unwrap();

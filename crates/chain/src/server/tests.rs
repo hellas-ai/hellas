@@ -277,13 +277,9 @@ async fn bound_and_relay_transports_answer_from_one_node_state() {
     };
     let forced_submit_outcome = client.forced_submit_outcome.clone();
     let (activity_tx, _activity_rx) = broadcast::channel(1);
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-    let bound_server =
-        spawn_light_client_server(addr, client.clone(), activity_tx.clone(), state.clone())
-            .await
-            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bound_server = spawn_listener(listener, client.clone(), activity_tx.clone(), state.clone());
     let bound_transport = hellas_wire::ws::connect(&format!("ws://{addr}"))
         .await
         .unwrap();
@@ -502,19 +498,16 @@ async fn response_attempts_share_verified_sources_and_reset_only_at_a_new_height
 async fn activity_stream_does_not_block_unary_requests() {
     use crate::{LightClient as _, client::RemoteLightClient};
 
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
     let (activity_tx, _activity_rx) = broadcast::channel(8);
-    let server = spawn_light_client_server(
-        addr,
+    let server = spawn_listener(
+        listener,
         MempoolClient::default(),
         activity_tx,
         LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+    );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
         .unwrap();
@@ -536,16 +529,13 @@ async fn a_call_after_the_server_idle_close_succeeds_on_a_fresh_connection() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     let (activity_tx, _activity_rx) = broadcast::channel(8);
-    let server = spawn_light_client_server(
-        addr,
+    let server = spawn_listener(
+        listener,
         MempoolClient::default(),
         activity_tx,
         LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+    );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
         .unwrap();
@@ -602,16 +592,13 @@ async fn one_validator_submission_is_one_rpc_sample() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     let (activity_tx, _activity_rx) = broadcast::channel(1);
-    let server = spawn_light_client_server(
-        addr,
+    let server = spawn_listener(
+        listener,
         MempoolClient::default(),
         activity_tx,
         LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+    );
     let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
         .await
         .unwrap();

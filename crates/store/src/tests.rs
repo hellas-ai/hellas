@@ -1,16 +1,6 @@
 use super::*;
 use std::fs::OpenOptions;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hellas-store-binding-{}-{name}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
-}
-
 fn opened(path: &Path) -> (std::fs::File, fastresume::FileIdentity) {
     let file = std::fs::File::open(path).expect("open");
     let identity = fastresume::FileIdentity::of(&file.metadata().expect("fstat"));
@@ -20,7 +10,8 @@ fn opened(path: &Path) -> (std::fs::File, fastresume::FileIdentity) {
 #[cfg(unix)]
 #[test]
 fn required_records_never_hash_missing_changed_or_replaced_content() {
-    let dir = scratch("required-records");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let path = dir.join("weights");
     let records = dir.join("content.fastresume");
     std::fs::write(&path, b"weights").unwrap();
@@ -75,7 +66,6 @@ fn required_records_never_hash_missing_changed_or_replaced_content() {
         expected.id
     );
     assert_eq!(HASH_CALLS.get(), before + 1);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Hashing is bounded by the descriptor length captured before the read.
@@ -114,7 +104,8 @@ fn mid_hash_growth_and_truncation_are_bounded_and_rejected() {
         }
     }
 
-    let dir = scratch("bounded-hash");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let original = vec![0x5a; STREAM_BUFFER * 2 + 17];
 
     let grow_path = dir.join("grow");
@@ -186,8 +177,6 @@ fn mid_hash_growth_and_truncation_are_bounded_and_rejected() {
         bounded_len + 1,
         "even a source that never reaches EOF gets one bounded prefix and one sentinel byte",
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The binding, asserted where it can be made to happen rather than
@@ -197,7 +186,8 @@ fn mid_hash_growth_and_truncation_are_bounded_and_rejected() {
 fn what_was_read_is_bound_to_the_name_it_is_recorded_against() {
     use std::io::Write as _;
 
-    let dir = scratch("binding");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let path = dir.join("shard.bin");
     std::fs::write(&path, b"the bytes that were read").expect("write");
 
@@ -258,8 +248,6 @@ fn what_was_read_is_bound_to_the_name_it_is_recorded_against() {
         still_the_file_that_was_read(&link, identity, &file),
         Err(StoreError::Replaced { .. }),
     ));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The path lookup and the descriptor open are deliberately separate in
@@ -269,7 +257,8 @@ fn what_was_read_is_bound_to_the_name_it_is_recorded_against() {
 fn a_path_replacement_cannot_change_the_inode_being_lent() {
     use std::io::Read as _;
 
-    let dir = scratch("verified-open-replacement");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let blobs = dir.join("blobs");
     std::fs::create_dir_all(&blobs).expect("blobs");
     let original = b"blob a";
@@ -312,7 +301,6 @@ fn a_path_replacement_cannot_change_the_inode_being_lent() {
             .is_none(),
         "the replacement inode must not be lent under blob a's id",
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -23,6 +23,18 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
+    /// Exit this task's process, as power loss would, when bootstrap reaches
+    /// the named phase ("staged" or "published"). Only a child process may set it.
+    pub static BOOTSTRAP_CRASH: String;
+}
+
+pub(crate) fn bootstrap_crash_point(phase: &str) {
+    if BOOTSTRAP_CRASH.try_with(|crash| crash == phase) == Ok(true) {
+        std::process::exit(73);
+    }
+}
+
+tokio::task_local! {
     pub static GRANT_CONTENT_TRANSFER_PAUSE: (
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<tokio::sync::Notify>,
