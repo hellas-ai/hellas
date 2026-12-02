@@ -130,12 +130,10 @@ async fn fresh_readiness(
     .await
 }
 
-/// How long a stage that waits on blocks may wait from its start: nothing
-/// of its own under its operation's deadline, which bounds every stage;
-/// otherwise the chain's recovery bound.
-fn stage_bound(deadline: Option<std::time::SystemTime>) -> Option<Duration> {
-    deadline.is_none().then_some(OBSERVATION_MAX_AGE)
-}
+/// An open without a caller's timeout: the chain's recovery bound for each
+/// of its five block-waiting stages (source selection, quote, funding, the
+/// funded offer and the first observation).
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * OBSERVATION_MAX_AGE.as_secs());
 
 /// Runs `work` until `deadline`, the one deadline of the operation it
 /// belongs to; without one it waits until done.
@@ -151,9 +149,15 @@ pub(crate) async fn within<T>(
     // Boxed: callers bound whole stages, whose state must not be copied
     // through this frame.
     let work = Box::pin(work);
-    tokio::select! {
+    let result = tokio::select! {
         result = work => result,
-        () = context.sleep_until(deadline) => Err(PaidClientError::Timeout { stage }),
+        () = context.sleep_until(deadline) => return Err(PaidClientError::Timeout { stage }),
+    };
+    // A stage that gave up at this same deadline, such as source selection,
+    // reports the operation's expiry rather than its own.
+    match result {
+        Err(_) if context.current() >= deadline => Err(PaidClientError::Timeout { stage }),
+        result => result,
     }
 }
 
@@ -378,7 +382,9 @@ fn spawn_observer(
             let config = sources.clone();
             let context = dialer.clone();
             async move {
-                let remote = crate::client_chain::source(&config, &context, floor).await?;
+                let deadline = context.current() + OBSERVATION_MAX_AGE;
+                let remote =
+                    crate::client_chain::connect_at(&config, &context, deadline, floor).await?;
                 let blocks = remote.watch_finalized();
                 Ok((WorkBlocks::new(remote).with_min_height(floor), Some(blocks)))
             }
@@ -548,10 +554,10 @@ impl PaidWorkSession {
 
     /// `before_open` runs after selected-policy admission and application
     /// reservation, so a refusal there leaves no signature and no reservation
-    /// behind. The session's `timeout` is the one deadline of the whole open,
-    /// read once here: every stage, from source selection to the initial
-    /// observation, shares it, and its expiry is [`PaidClientError::Timeout`]
-    /// wherever it lands. Chain reads keep their own recovery bound beneath it.
+    /// behind. The session's `timeout`, or [`OPEN_TIMEOUT`] without one, is the
+    /// one deadline of the whole open, read once here: every stage, from
+    /// source selection to the initial observation, shares it, and its expiry
+    /// is [`PaidClientError::Timeout`] wherever it lands.
     pub(crate) async fn open_inner(
         args: PaidWorkOptions,
         endpoint: Endpoint,
@@ -561,10 +567,10 @@ impl PaidWorkSession {
         funding: SessionFundingOptions,
     ) -> Result<Self> {
         let context = args.context.clone();
-        let deadline = args.timeout.map(|timeout| context.current() + timeout);
+        let deadline = context.current() + args.timeout.unwrap_or(OPEN_TIMEOUT);
         within(
             &context,
-            deadline,
+            Some(deadline),
             "paid open",
             // Boxed: the stages' state is far larger than the wait around it.
             Box::pin(Self::open_stages(
@@ -587,7 +593,7 @@ impl PaidWorkSession {
         owner: Arc<ClientOwner>,
         mut intent: OpenIntent<'_>,
         funding: SessionFundingOptions,
-        deadline: Option<std::time::SystemTime>,
+        deadline: std::time::SystemTime,
     ) -> Result<Self> {
         if let Some(job) = intent.job.as_deref() {
             job.validate_content().await?;
@@ -620,7 +626,8 @@ impl PaidWorkSession {
         let setups =
             offer::RetainedSetups::discover(&journal_root, config.network(), args.provider).await?;
         let floor = setups.floor();
-        let remote = crate::client_chain::source(config, context, floor.unwrap_or(0)).await?;
+        let remote =
+            crate::client_chain::connect_at(config, context, deadline, floor.unwrap_or(0)).await?;
         let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
         let retained = setups.select(&chain).await?;
         let (mut store, signed) = match retained {
@@ -647,7 +654,7 @@ impl PaidWorkSession {
                             &endpoint,
                             &settlement_key,
                             owner.principal(),
-                            stage_bound(deadline),
+                            deadline,
                         ))
                         .await?,
                     )?,
@@ -669,7 +676,7 @@ impl PaidWorkSession {
                         approval: funding.approval.as_deref(),
                         before_sign: intent.before_open.take(),
                     },
-                    stage_bound(deadline),
+                    deadline,
                 ))
                 .await?;
                 check_client_party(&signed.offer().proposal, owner.principal(), &settlement_key)?;
@@ -773,7 +780,8 @@ impl PaidWorkSession {
         let tip = remote.get_latest_block().await;
         let (mut remote, chain) = if !matches!(&tip, Ok(Some(block)) if block.height >= channel_floor)
         {
-            let remote = crate::client_chain::source(config, context, channel_floor).await?;
+            let remote =
+                crate::client_chain::connect_at(config, context, deadline, channel_floor).await?;
             let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
             (remote, chain)
         } else {
@@ -831,8 +839,8 @@ impl PaidWorkSession {
                         observer.suspend().await?;
                         tracing::debug!(%error, "paid client observation unavailable");
                         source_config.chain.rotate_validators();
-                        match crate::client_chain::source(
-                            &source_config, context, health.reconnect_floor(cursor),
+                        match crate::client_chain::connect_at(
+                            &source_config, context, deadline, health.reconnect_floor(cursor),
                         ).await {
                             Ok(next) => {
                                 blocks = next.watch_finalized();
@@ -896,8 +904,10 @@ impl PaidWorkSession {
         use hellas_channel::work_close::{AgreedConsent, TxSink};
         let channel = self.descriptor.channel().clone();
         let floor = self.client.with_state(|s| s.cursor().0).await?;
+        let deadline = self.args.context.current() + OBSERVATION_MAX_AGE;
         let remote =
-            crate::client_chain::source(&self.args.config, &self.args.context, floor).await?;
+            crate::client_chain::connect_at(&self.args.config, &self.args.context, deadline, floor)
+                .await?;
         let chain = WorkBlocks::new(remote).with_min_height(floor);
         let read = settlement::channel_read(&chain, &channel).await?;
         let local = {
@@ -1748,7 +1758,7 @@ async fn file_retained_violation(
     };
     let deadline = context.current() + OBSERVATION_MAX_AGE;
     within(context, Some(deadline), "violation filing", async {
-        let remote = crate::client_chain::source(config, context, floor).await?;
+        let remote = crate::client_chain::connect_at(config, context, deadline, floor).await?;
         let chain = WorkBlocks::new(remote).with_min_height(floor);
         let snapshot = settlement::channel_read(&chain, channel).await?;
         submit_retained_violation(client, &snapshot.observed_channel(), &chain).await

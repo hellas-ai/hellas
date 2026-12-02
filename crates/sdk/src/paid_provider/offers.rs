@@ -52,7 +52,8 @@ impl OfferChain {
         if let Some(client) = held.1.as_ref() {
             return Ok(client.clone());
         }
-        let client = crate::client_chain::source(&config, &self.context, 0).await?;
+        let deadline = self.context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
+        let client = crate::client_chain::connect_at(&config, &self.context, deadline, 0).await?;
         held.1 = Some(client.clone());
         Ok(client)
     }

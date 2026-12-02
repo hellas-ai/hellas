@@ -137,7 +137,7 @@ impl OfferConnection {
         owner: hellas_auth::authority::PrincipalId,
         delegation: hellas_kernel::CoinDelegation,
         accepted: Option<(&Funding, &ChannelTerms)>,
-        deadline: Option<std::time::SystemTime>,
+        deadline: std::time::SystemTime,
     ) -> Result<Outcome> {
         let mut request = RequestOfferRequest {
             client_principal: owner.as_bytes().to_vec(),
@@ -190,10 +190,10 @@ impl OfferConnection {
 }
 
 /// Asks again every `poll` while the provider is unavailable. At `deadline`
-/// the last cause it gave is the error; without one it asks until answered.
+/// the last cause it gave is the error.
 async fn retry_offer<F, R>(
     context: &commonware_runtime::tokio::Context,
-    deadline: Option<std::time::SystemTime>,
+    deadline: std::time::SystemTime,
     poll: Duration,
     mut request: F,
 ) -> Result<Outcome>
@@ -221,16 +221,10 @@ where
             }
         }
     };
-    let expires = async {
-        match deadline {
-            Some(deadline) => context.sleep_until(deadline).await,
-            None => std::future::pending().await,
-        }
-    };
     let response = tokio::select! {
         biased;
         response = retries => Some(response),
-        () = expires => None,
+        () = context.sleep_until(deadline) => None,
     };
     let Some(response) = response else {
         return Err(match unavailable {
@@ -422,37 +416,45 @@ fn expected_delegation(
     }
 }
 
-/// Asks the provider for a quote. The session's `timeout` bounds how long
-/// an unavailable provider is asked again; without one it keeps the chain's
-/// recovery bound.
+/// Asks the provider for a quote. The session's `timeout`, or the chain's
+/// recovery bound without one, is the one deadline of the quote: source
+/// selection and an unavailable provider are both asked until it, and the
+/// provider's last cause is the error when it passes.
 pub async fn request_paid_quote(
     args: &PaidWorkOptions,
     endpoint: &Endpoint,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
 ) -> Result<PaidQuote> {
-    let budget = args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
-    Box::pin(quote(args, endpoint, signer, owner, Some(budget))).await
+    let deadline = args.context.current() + args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
+    Box::pin(quote(args, endpoint, signer, owner, deadline)).await
 }
 
-/// A quote whose unavailable provider is asked for `budget` from the first
-/// request; without one, until its caller's own deadline stops it.
+/// A quote whose source selection and unavailable provider are asked until
+/// its caller's `deadline`.
 pub(super) async fn quote(
     args: &PaidWorkOptions,
     endpoint: &Endpoint,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
-    budget: Option<Duration>,
+    deadline: std::time::SystemTime,
 ) -> Result<PaidQuote> {
     args.validate()?;
     let context = &*args.context;
-    // A source that cannot be reached within its read bound leaves no height.
-    let tip = match crate::client_chain::source(&args.config, context, 0).await {
-        Ok(chain) => crate::client_chain::certified_tip(&chain, context).await,
-        Err(_) => None,
+    // The chain supplies the height a deposit scope is bounded by and the
+    // block rate a minimum response wait is measured in; an acceptance that
+    // needs neither reads nothing. A source that cannot be reached by the
+    // deadline leaves no height, and the check that needed it refuses.
+    let acceptance = &args.acceptance;
+    let tip = if acceptance.max_deposit > 0 || !acceptance.min_response_wait.is_zero() {
+        match crate::client_chain::connect_at(&args.config, context, deadline, 0).await {
+            Ok(chain) => crate::client_chain::certified_tip(&chain, context).await,
+            Err(_) => None,
+        }
+    } else {
+        None
     };
-    let delegation = args
-        .acceptance
+    let delegation = acceptance
         .funding_delegation(
             signer.party_key(),
             tip.as_ref()
@@ -463,7 +465,6 @@ pub(super) async fn quote(
         ))?;
     let rate = tip.and_then(|tip| tip.rate);
     let connection = OfferConnection::open(args, endpoint).await?;
-    let deadline = budget.map(|budget| context.current() + budget);
     match connection
         .request(args, signer, owner, delegation, None, deadline)
         .await?
@@ -485,31 +486,25 @@ pub(super) async fn fund_offer(
     chain: &RemoteLightClient,
     FundableQuote { quote, delegation }: FundableQuote,
     controls: crate::client_owner::FundingControls<'_>,
-    budget: Option<Duration>,
+    deadline: std::time::SystemTime,
 ) -> Result<SignedPaidOffer> {
     let principal = owner.principal();
-    let funding = within(
-        &args.context,
-        budget.map(|budget| args.context.current() + budget),
-        "owner funding",
-        async {
-            Ok(Box::pin(owner.fund_scoped(
-                chain,
-                args.provider.node,
-                quote.funding_value,
-                quote.terms.parties.get(Side::A).payout_delegation(),
-                controls,
-            ))
-            .await?)
-        },
-    )
+    let funding = within(&args.context, Some(deadline), "owner funding", async {
+        Ok(Box::pin(owner.fund_scoped(
+            chain,
+            args.provider.node,
+            quote.funding_value,
+            quote.terms.parties.get(Side::A).payout_delegation(),
+            controls,
+        ))
+        .await?)
+    })
     .await?;
     let connection = OfferConnection::open(args, endpoint).await?;
     // A verified funding coin can be visible to this client's validators
     // before the provider's finalized view reaches it, so a funding refusal
     // asks again at each new block. The exact signed request is reused; this
     // cannot create another funding signature or a work proposal.
-    let deadline = budget.map(|budget| args.context.current() + budget);
     let mut blocks = chain.finalized_blocks().await?;
     let offer = loop {
         match connection
@@ -527,12 +522,9 @@ pub(super) async fn fund_offer(
             Outcome::Refused(refused) => match refusal(&refused) {
                 needs_funding @ PaidClientError::OfferRefused(OfferRefusal::NeedsFunding {
                     ..
-                }) => match deadline {
-                    Some(deadline) => tokio::select! {
-                        next = blocks.next() => next?,
-                        () = args.context.sleep_until(deadline) => return Err(needs_funding),
-                    },
-                    None => blocks.next().await?,
+                }) => tokio::select! {
+                    next = blocks.next() => next?,
+                    () = args.context.sleep_until(deadline) => return Err(needs_funding),
                 },
                 error => return Err(error),
             },
@@ -700,7 +692,7 @@ mod retry_tests {
         // Already past: the first refusal is followed only by the deadline.
         let error = retry_offer(
             &context,
-            Some(context.current()),
+            context.current(),
             Duration::from_secs(3600),
             || {
                 calls += 1;
@@ -724,20 +716,25 @@ mod retry_tests {
     async fn a_funding_refusal_ends_the_unavailable_retry() {
         let mut calls = 0;
         let context = hellas_channel::test_support::context();
-        let outcome = retry_offer(&context, None, Duration::ZERO, || {
-            calls += 1;
-            std::future::ready(if calls == 1 {
-                Err(WireStatus::new(WireCode::Unavailable, "initializing"))
-            } else {
-                Ok(RequestOfferResponse {
-                    outcome: Some(Outcome::Refused(
-                        OfferRefusal::NeedsFunding { required: 401 }
-                            .to_wire()
-                            .unwrap(),
-                    )),
+        let outcome = retry_offer(
+            &context,
+            context.current() + Duration::from_secs(3600),
+            Duration::ZERO,
+            || {
+                calls += 1;
+                std::future::ready(if calls == 1 {
+                    Err(WireStatus::new(WireCode::Unavailable, "initializing"))
+                } else {
+                    Ok(RequestOfferResponse {
+                        outcome: Some(Outcome::Refused(
+                            OfferRefusal::NeedsFunding { required: 401 }
+                                .to_wire()
+                                .unwrap(),
+                        )),
+                    })
                 })
-            })
-        })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(calls, 2);
@@ -750,20 +747,25 @@ mod retry_tests {
     async fn retry_returns_a_response_when_the_provider_becomes_available() {
         let mut calls = 0;
         let context = hellas_channel::test_support::context();
-        let response = retry_offer(&context, None, Duration::ZERO, || {
-            calls += 1;
-            std::future::ready(if calls == 1 {
-                Err(WireStatus::new(WireCode::Unavailable, "initializing"))
-            } else {
-                Ok(RequestOfferResponse {
-                    outcome: Some(Outcome::Refused(
-                        OfferRefusal::NoFundingAvailable { required: 0 }
-                            .to_wire()
-                            .unwrap(),
-                    )),
+        let response = retry_offer(
+            &context,
+            context.current() + Duration::from_secs(3600),
+            Duration::ZERO,
+            || {
+                calls += 1;
+                std::future::ready(if calls == 1 {
+                    Err(WireStatus::new(WireCode::Unavailable, "initializing"))
+                } else {
+                    Ok(RequestOfferResponse {
+                        outcome: Some(Outcome::Refused(
+                            OfferRefusal::NoFundingAvailable { required: 0 }
+                                .to_wire()
+                                .unwrap(),
+                        )),
+                    })
                 })
-            })
-        })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(calls, 2);

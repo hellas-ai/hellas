@@ -30,9 +30,19 @@ fn stale_reason(config: &WorkConfig) -> String {
 /// Requiring the height here makes the selection agree with that guard instead
 /// of racing against it.
 ///
-/// Sources are asked again until `deadline`, which returns
+/// Sources are asked again until `deadline`, the caller's own, which returns
 /// `ReadUnavailableTimeout` with the last reason a source gave.
 pub async fn connect_at(
+    config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
+    deadline: SystemTime,
+    min_height: u64,
+) -> Result<RemoteLightClient, QueryError> {
+    // Boxed: selection is reached from deep inside session and watcher futures.
+    Box::pin(select_source(config, context, deadline, min_height)).await
+}
+
+async fn select_source(
     config: &WorkConfig,
     context: &commonware_runtime::tokio::Context,
     deadline: SystemTime,
@@ -113,20 +123,10 @@ pub async fn connect_at(
     }
 }
 
-/// [`connect_at`] for one read, which keeps the chain's recovery bound
-/// whatever operation it serves.
-pub(crate) async fn source(
-    config: &WorkConfig,
-    context: &commonware_runtime::tokio::Context,
-    min_height: u64,
-) -> Result<RemoteLightClient, QueryError> {
-    let deadline = context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
-    // Boxed: selection is reached from deep inside session and watcher futures.
-    Box::pin(connect_at(config, context, deadline, min_height)).await
-}
-
 /// How long one validator may take to authenticate and report its tip
-/// before selection counts it as not answering.
+/// before selection counts it as not answering. A failover cutoff between
+/// validators inside the caller's deadline, not a deadline of its own: a
+/// silent validator must not hold selection while others can answer.
 const ATTEMPT_BOUND: Duration = Duration::from_secs(5);
 
 /// A configured validator that still retains the finalized block at

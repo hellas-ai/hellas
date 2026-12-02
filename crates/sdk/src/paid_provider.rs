@@ -1737,7 +1737,8 @@ impl ChainWorkRunner {
                     Err(error) => error.into_inner().clone(),
                 };
                 async move {
-                    match crate::client_chain::source(&config, context, floor).await {
+                    let deadline = context.current() + OBSERVATION_MAX_AGE;
+                    match crate::client_chain::connect_at(&config, context, deadline, floor).await {
                         Ok(remote) => {
                             let blocks = remote.watch_finalized();
                             Some((WorkBlocks::new(remote), Some(blocks)))

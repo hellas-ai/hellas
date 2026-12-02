@@ -25,7 +25,7 @@ pub async fn recover_funding_intent(
     let context = &*args.context;
     let deadline = context.current() + args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
     within(context, Some(deadline), "owner funding", async {
-        let chain = crate::client_chain::source(&args.config, context, 0).await?;
+        let chain = crate::client_chain::connect_at(&args.config, context, deadline, 0).await?;
         Ok(owner
             .recover_funding_intent(
                 &chain,

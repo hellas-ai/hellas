@@ -129,13 +129,16 @@ where
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
             let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
-            let connected = match crate::client_chain::source(&source_config, context, floor).await
-            {
-                // Every validator answered for another chain: no rotation helps.
-                Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
-                Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
-                Err(error) => Err(error),
-            };
+            let deadline = context.current() + OBSERVATION_MAX_AGE;
+            let connected =
+                match crate::client_chain::connect_at(&source_config, context, deadline, floor)
+                    .await
+                {
+                    // Every validator answered for another chain: no rotation helps.
+                    Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
+                    Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
+                    Err(error) => Err(error),
+                };
             match connected {
                 Ok((remote, blocks)) => {
                     source = Some((WorkBlocks::new(remote).with_min_height(floor), blocks));
@@ -573,7 +576,9 @@ async fn open_settlement(
     .await?;
     let chain = async {
         let floor = journal.state().cursor().0;
-        let remote = crate::client_chain::source(&args.config, &args.context, floor).await?;
+        let deadline = args.context.current() + OBSERVATION_MAX_AGE;
+        let remote =
+            crate::client_chain::connect_at(&args.config, &args.context, deadline, floor).await?;
         Ok(WorkBlocks::new(remote).with_min_height(floor))
     }
     .await;
@@ -652,7 +657,10 @@ async fn observe_settlement(
                     tracing::debug!(%error, "settlement recovery is asking another source");
                     config.chain.rotate_validators();
                     let floor = recovery.journal.state().cursor().0;
-                    let remote = crate::client_chain::source(&config, &args.context, floor).await?;
+                    let deadline = args.context.current() + OBSERVATION_MAX_AGE;
+                    let remote =
+                        crate::client_chain::connect_at(&config, &args.context, deadline, floor)
+                            .await?;
                     recovery.chain = WorkBlocks::new(remote).with_min_height(floor);
                 }
                 Err(error) => return Err(error),
