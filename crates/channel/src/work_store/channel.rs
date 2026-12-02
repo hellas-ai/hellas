@@ -40,6 +40,7 @@ pub use funding::{FinalizedHeight, Funding, PaymentFunding};
 
 mod codec;
 mod content;
+pub mod purchase;
 mod state;
 mod store;
 

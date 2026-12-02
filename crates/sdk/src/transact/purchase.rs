@@ -4,7 +4,10 @@ use hellas_auth::Digest;
 use hellas_auth::authority::PrincipalId;
 use hellas_channel::model::bundle::SetupId;
 use hellas_channel::model::work::{PrivateRecord, WorkAuthorization, work_id};
-use hellas_private::Durability;
+use hellas_channel::work_store::channel::purchase::{
+    PurchaseDisposition, PurchaseTerminal, PurchaseTracking,
+};
+use hellas_private::{Durability, StoreLocation};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -17,6 +20,7 @@ pub struct PaidAttemptPath {
     path: PathBuf,
     durability: Durability,
     state_key: String,
+    journal_root: StoreLocation,
 }
 
 impl PaidAttemptPath {
@@ -35,6 +39,7 @@ impl PaidAttemptPath {
                 .join(format!("{job}.json")),
             durability: client.durability(),
             state_key: chain.state_key(),
+            journal_root: chain.client_journals(&provider.to_string()),
         }
     }
 
@@ -49,6 +54,7 @@ impl PaidAttemptPath {
             path,
             durability: self.durability,
             state_key: self.state_key.clone(),
+            journal_root: self.journal_root.clone(),
         }
     }
 
@@ -70,6 +76,7 @@ impl PaidAttemptPath {
 impl PaidAttemptPath {
     fn test(path: PathBuf) -> Self {
         Self {
+            journal_root: StoreLocation::from_home(path.parent().unwrap(), Durability::default()),
             path,
             durability: Durability::default(),
             state_key: String::new(),
@@ -137,7 +144,7 @@ struct Accepted {
 #[serde(deny_unknown_fields)]
 struct Outcome {
     work: [u8; 32],
-    paid: bool,
+    disposition: PurchaseDisposition,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +170,7 @@ pub struct Purchase {
     path: PathBuf,
     durability: Durability,
     state_key: String,
+    journal_root: StoreLocation,
     _lock: PurchaseLock,
     record: Record,
 }
@@ -196,6 +204,7 @@ impl Purchase {
     ) -> Result<Self> {
         let state_key = path.state_key().to_owned();
         let durability = path.durability();
+        let journal_root = path.journal_root.clone();
         let path = path.as_path();
         let parent = path.parent().ok_or(PurchaseError::Identity)?;
         durability.create_dir_all(parent)?;
@@ -222,17 +231,60 @@ impl Purchase {
         if record.job != *job.as_bytes() || record.price != price {
             return Err(PurchaseError::Identity);
         }
-        let purchase = Self {
+        let mut purchase = Self {
             path: path.to_owned(),
             durability,
             state_key,
+            journal_root,
             _lock: lock,
             record,
         };
         if created {
             purchase.persist()?;
         }
+        if let Some(tracking) = purchase.tracking() {
+            if purchase.outcome().is_some() {
+                tracking.finish()?;
+            } else if let Some(terminal) = tracking.read()? {
+                purchase.record_terminal(terminal)?;
+            }
+        }
         Ok(purchase)
+    }
+
+    fn tracking(&self) -> Option<PurchaseTracking> {
+        let p = self.record.proposal.as_ref()?;
+        Some(PurchaseTracking::new(
+            &self.journal_root,
+            Digest::from_bytes(p.channel),
+            Digest::from_bytes(p.request_commitment),
+        ))
+    }
+
+    pub(crate) fn never_accepted(&self) -> bool {
+        self.record
+            .proposal
+            .as_ref()
+            .and_then(|p| p.outcome)
+            .is_some_and(|outcome| outcome.disposition == PurchaseDisposition::NotAccepted)
+    }
+
+    fn record_terminal(&mut self, terminal: PurchaseTerminal) -> Result<Digest> {
+        let proposal = self
+            .record
+            .proposal
+            .as_ref()
+            .ok_or(PurchaseError::Identity)?;
+        if terminal.channel != proposal.channel
+            || terminal.request != proposal.request_commitment
+            || terminal.nonce != proposal.nonce
+            || terminal.price != self.record.price
+        {
+            return Err(PurchaseError::Identity);
+        }
+        let work = Digest::from_bytes(terminal.work);
+        self.finish(work, terminal.disposition)?;
+        Ok(work)
     }
 
     pub(crate) fn ensure_state_key(&self, state_key: &str) -> Result<()> {
@@ -282,7 +334,12 @@ impl Purchase {
             .proposal
             .as_ref()
             .and_then(|proposal| proposal.outcome)
-            .map(|outcome| (Digest::from_bytes(outcome.work), outcome.paid))
+            .map(|outcome| {
+                (
+                    Digest::from_bytes(outcome.work),
+                    outcome.disposition == PurchaseDisposition::Paid,
+                )
+            })
     }
 
     /// Recover the accepted identity from the channel journal, which is
@@ -387,17 +444,35 @@ impl Purchase {
         if let Some((work, _)) = self.outcome() {
             return Ok(Some(work));
         }
+        if let Some(proposal) = &self.record.proposal {
+            if proposal.channel != *state.channel().id().as_bytes() {
+                return Err(PurchaseError::Identity);
+            }
+            for terminal in state.terminals() {
+                let auth = &terminal.proposal.authorization;
+                if auth.worker != state.side()
+                    && auth.proposal_nonce == proposal.nonce
+                    && auth.request_commitment.as_bytes() == &proposal.request_commitment
+                    && let Some(outcome) = PurchaseTerminal::from_terminal(terminal)
+                {
+                    return self.record_terminal(outcome).map(Some);
+                }
+            }
+            if let Some(terminal) = self.tracking().unwrap().read()? {
+                return self.record_terminal(terminal).map(Some);
+            }
+        }
         let work = self.accepted_work(state)?;
         if let Some(work) = work
             && let Some(terminal) = state.terminal_by_id(work)
         {
-            self.finish(
-                work,
-                matches!(
-                    terminal.outcome,
-                    hellas_channel::work_store::TerminalOutcome::Certified { .. }
-                ),
-            )?;
+            let disposition = match terminal.outcome {
+                hellas_channel::work_store::TerminalOutcome::Certified { .. } => {
+                    PurchaseDisposition::Paid
+                }
+                _ => PurchaseDisposition::Unpaid,
+            };
+            self.finish(work, disposition)?;
         }
         Ok(work)
     }
@@ -476,39 +551,41 @@ impl Purchase {
             }
             Some(held) if *held == proposal => Ok(()),
             Some(_) => Err(PurchaseError::Identity),
-        }
+        }?;
+        self.tracking().ok_or(PurchaseError::Identity)?.register()?;
+        Ok(())
     }
     /// Record only after the channel journal holds this work's payment.
     pub(crate) fn paid(&mut self, work: Digest) -> Result<()> {
-        self.finish(work, true)
+        self.finish(work, PurchaseDisposition::Paid)
     }
     /// Record only after the channel journal durably retires this unpaid result.
     pub(crate) fn unpaid(&mut self, work: Digest) -> Result<()> {
-        self.finish(work, false)
+        self.finish(work, PurchaseDisposition::Unpaid)
     }
-    fn finish(&mut self, work: Digest, paid: bool) -> Result<()> {
+    fn finish(&mut self, work: Digest, disposition: PurchaseDisposition) -> Result<()> {
         let proposal = self
             .record
             .proposal
             .as_mut()
             .ok_or(PurchaseError::Identity)?;
-        if proposal
-            .accepted
-            .as_ref()
-            .is_some_and(|accepted| accepted.work != *work.as_bytes())
-        {
+        if proposal.accepted.as_ref().is_some_and(|accepted| {
+            disposition == PurchaseDisposition::NotAccepted || accepted.work != *work.as_bytes()
+        }) {
             return Err(PurchaseError::Identity);
         }
         let outcome = Outcome {
             work: *work.as_bytes(),
-            paid,
+            disposition,
         };
         match proposal.outcome {
             None => proposal.outcome = Some(outcome),
             Some(held) if held == outcome => return Ok(()),
             Some(_) => return Err(PurchaseError::Identity),
         }
-        self.persist()
+        self.persist()?;
+        self.tracking().ok_or(PurchaseError::Identity)?.finish()?;
+        Ok(())
     }
 
     /// The selected store's policy, shared by this attempt's sidecars.
@@ -542,6 +619,73 @@ mod tests {
                 node: iroh::SecretKey::from_bytes(&[1; 32]).public(),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn an_unaccepted_purchase_reopens_unpaid_after_its_terminal_is_pruned() {
+        use crate::execution::{Acceptance, ExecutionAttempt, Payment};
+        use hellas_channel::test_support::channel as fixture;
+        use hellas_channel::work_store::ChannelRecord;
+        use hellas_kernel::Side;
+
+        let root = tempfile::tempdir().unwrap();
+        let ready = fixture::ready();
+        let auth = fixture::authorization();
+        let work = work_id(ready.channel(), &auth);
+        let job = Job::from_input(auth.price, job().input().clone()).unwrap();
+        let base = tracked(&root.path().join("selected.json"));
+        let selected = [1; 16];
+        let path = base.with_nonce(selected);
+        std::fs::write(
+            base.as_path().with_extension("latest"),
+            hex::encode(selected),
+        )
+        .unwrap();
+        {
+            let mut purchase = Purchase::open_tracked(&path, &job).unwrap();
+            purchase.bind_target(target()).unwrap();
+            purchase
+                .begin(
+                    ready.channel().id(),
+                    SetupId::from_bytes([2; 32]),
+                    auth.proposal_nonce,
+                    auth.request_commitment,
+                )
+                .unwrap();
+        }
+        let mut store = fixture::store_at(root.path(), &ready, Side::A, fixture::CURSOR).await;
+        fixture::commit(
+            &mut store,
+            ChannelRecord::JobProposed {
+                authorization: auth,
+                client_signature: fixture::client()
+                    .sign(ready.channel().job_consent(work, Side::A)),
+                prepared_input: fixture::bundle_bytes(fixture::NONCE).into(),
+                retained_tree: None,
+            },
+        )
+        .await;
+        let deadlines = ready.channel().deadlines(&auth).unwrap();
+        fixture::advance(
+            &mut store,
+            deadlines
+                .payment
+                .get()
+                .max(deadlines.terminal.get() + ready.channel().payment_terms().timing.evidence)
+                + 1,
+        )
+        .await;
+        assert!(store.state().terminal_by_id(work).is_none());
+        let previous =
+            ExecutionAttempt::open_existing_paid(&path, job.input(), job.price()).unwrap();
+        let facts = previous.inspect().unwrap();
+        assert_eq!(
+            (facts.work, facts.acceptance, facts.payment),
+            (Some(work), Acceptance::Rejected, Payment::Unpaid)
+        );
+        drop(previous);
+        let next = crate::home::select_attempt(&base, &job, false).unwrap();
+        assert!(next.inspect().unwrap().work.is_none());
     }
 
     #[test]

@@ -128,13 +128,12 @@ pub fn select_attempt(
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid purchase attempt pointer"))?;
         let attempt_path = path.with_nonce(nonce);
-        return Ok(ExecutionAttempt::open_existing_paid(
-            &attempt_path,
-            job.input(),
-            job.price(),
-        )?);
-    }
-    if !buy_again {
+        let previous =
+            ExecutionAttempt::open_existing_paid(&attempt_path, job.input(), job.price())?;
+        if !previous.expired_before_acceptance() {
+            return Ok(previous);
+        }
+    } else if !buy_again {
         let prefix = format!("{}.", job.digest());
         for entry in std::fs::read_dir(parent)? {
             let name = entry?.file_name();

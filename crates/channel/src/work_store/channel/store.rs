@@ -10,6 +10,7 @@ type ContentEntry = (
 /// The durable channel journal: the state above and the file it is
 /// replayed from.
 pub struct ChannelStore {
+    root: StoreLocation,
     journal: Journal,
     pub(super) state: Channel,
     pub(crate) contents: BTreeMap<Digest, ContentEntry>,
@@ -221,6 +222,7 @@ impl ChannelStore {
             .collect();
         journal.observe_replay(replayed, replay.records.len());
         let mut store = Self {
+            root: root.clone(),
             journal,
             state,
             content,
@@ -407,6 +409,15 @@ impl ChannelStore {
                         return Err(JournalError::CheckpointTooLarge { len }.into());
                     }
                 }
+                if matches!(record, ChannelRecord::Anchored { .. }) {
+                    for terminal in self
+                        .state
+                        .terminals()
+                        .filter(|t| next.terminal_by_id(t.work_id).is_none())
+                    {
+                        self.publish_purchase(terminal)?;
+                    }
+                }
                 self.rotate_if_full(record.is_new_work()).await?;
                 self.stage_record(&record, staged).await?;
                 self.journal.append(&record.encode_for_storage()).await?;
@@ -418,6 +429,22 @@ impl ChannelStore {
             }
             Ok(&self.state)
         })
+    }
+
+    fn publish_purchase(&self, terminal: &JobTerminal) -> Result<(), WorkStoreError> {
+        let authorization = &terminal.proposal.authorization;
+        if authorization.worker != self.state.side()
+            && let Some(outcome) = purchase::PurchaseTerminal::from_terminal(terminal)
+        {
+            purchase::PurchaseTracking::new(
+                &self.root,
+                self.state.channel().id(),
+                authorization.request_commitment,
+            )
+            .publish(outcome)
+            .map_err(JournalError::from)?;
+        }
+        Ok(())
     }
 
     /// Moves the journal on to its next generation, carrying this state
