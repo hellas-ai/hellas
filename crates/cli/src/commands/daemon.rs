@@ -661,6 +661,7 @@ async fn options(
     )
     .await?;
     Ok(hellas_sdk::daemon::Options {
+        open_upstream: None,
         discovery: true,
         chain: hellas_chain::chain_dir::ChainDir::open(&home, profile)?,
         home,

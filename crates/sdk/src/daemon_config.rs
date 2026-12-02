@@ -153,6 +153,10 @@ pub enum Upstream {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret: Option<String>,
     },
+    /// The host owns this bounded Responses implementation and its credentials.
+    ExternalResponses {
+        contract: hellas_rpc::FetchContract,
+    },
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

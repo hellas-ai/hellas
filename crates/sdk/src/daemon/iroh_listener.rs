@@ -303,6 +303,7 @@ mod tests {
         crate::provider::tests::node::write_accepted_channel(directory.path()).await;
         let content = hellas_channel::test_support::channel::content_store(directory.path()).await;
         let options = Options {
+            open_upstream: None,
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),

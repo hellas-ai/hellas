@@ -221,6 +221,13 @@ HTTP retries. Adapter 0.0.3 also removes input-derived error diagnostics. Its ne
 manifest requires explicit caller approval and a new resource revision; approvals of
 older adapter or driver versions do not carry forward.
 
+An embedding host can configure an `external_responses` upstream with a
+`stateless_responses_v1` contract and set `daemon::Options::open_upstream`.
+The callback receives the configured service and method as a `FetchRoute` and
+the exact `FetchContract`. It selects its own trusted implementation and
+credentials for that route and returns a `FetchRouteEntry`. The daemon checks
+the provider and adaptor binding against the contract before serving requests.
+
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
 descriptor file. It never takes the contract from the provider's quote; a quote

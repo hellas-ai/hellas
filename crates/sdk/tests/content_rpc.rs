@@ -441,6 +441,7 @@ async fn content_daemon(
     .unwrap();
     Core::open(
         Options {
+            open_upstream: None,
             discovery: false,
             endpoint,
             remote_control: Default::default(),

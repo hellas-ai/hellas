@@ -499,7 +499,7 @@ async fn start_provider_for(
     let native = if let Some(http) = http {
         document.backends.insert("fetch".into(), http.clone());
         drop(execution);
-        http.open_fetch(signer.clone()).await.unwrap()
+        http.open_fetch(signer.clone(), None).await.unwrap()
     } else {
         hellas_sdk::Backend::fetch(execution, work_policy())
     };
@@ -510,6 +510,7 @@ async fn start_provider_for(
     };
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
+            open_upstream: None,
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
@@ -1037,6 +1038,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
             let node = hellas_authority::node::NodeCoordinator::new(store, Arc::new(move || now));
             let core = Core::open(
                 Options {
+                    open_upstream: None,
                     discovery: false,
                     endpoint: None,
                     remote_control: Default::default(),

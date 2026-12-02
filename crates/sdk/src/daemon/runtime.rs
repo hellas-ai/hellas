@@ -16,7 +16,14 @@ const OPEN_GPU: hellas_executor::catena::OpenGpu = hellas_executor::catena::Gpu:
 #[cfg(all(feature = "compute", test))]
 const OPEN_GPU: hellas_executor::catena::OpenGpu = crate::test_support::open_gpu;
 
+/// Open the host's trusted provider and adaptor for a configured route and contract.
+/// Resolve credentials locally. Errors are visible in daemon status.
+pub type OpenUpstream = dyn Fn(&crate::FetchRoute, &hellas_rpc::FetchContract) -> Result<crate::FetchRouteEntry>
+    + Send
+    + Sync;
+
 pub struct Options {
+    pub open_upstream: Option<Box<OpenUpstream>>,
     pub discovery: bool,
     pub endpoint: Option<iroh::Endpoint>,
     pub remote_control: crate::node_control::RemoteControlAdmission,
@@ -234,7 +241,12 @@ impl Runtime {
         let _ = execution;
         let (backend, evaluator) = match &configured.kind {
             BackendKind::Fetch { .. } => (
-                configured.open_fetch(self.options.signer.clone()).await?,
+                configured
+                    .open_fetch(
+                        self.options.signer.clone(),
+                        self.options.open_upstream.as_deref(),
+                    )
+                    .await?,
                 None,
             ),
             BackendKind::Grant {

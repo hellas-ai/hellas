@@ -175,6 +175,53 @@ fn direct_http_fetch_is_allowed_and_iroh_fetch_keys_must_be_unique() {
     );
 }
 
+#[tokio::test]
+async fn external_upstream_binds_the_configured_route_and_contract() {
+    use hellas_adaptors::openai::responses::fetch::{
+        OpenAiResponsesAdaptorFactory, responses_contract,
+    };
+    use std::sync::Arc;
+
+    let external = |contract| {
+        backend(BackendKind::Fetch {
+            service: "account".into(),
+            method: "responses".into(),
+            upstream: Upstream::ExternalResponses { contract },
+        })
+    };
+    let open = |route: &crate::FetchRoute, _: &hellas_rpc::FetchContract| {
+        assert_eq!(route, &crate::FetchRoute::new("account", "responses"));
+        Ok(crate::FetchRouteEntry::new(
+            Arc::new(hellas_executor::MockFetchProvider::new(
+                responses_contract()?.manifest_id(),
+            )),
+            Arc::new(OpenAiResponsesAdaptorFactory::new()?),
+            Default::default(),
+        )?)
+    };
+    let signer = Arc::new(hellas_auth::ProducerSigningKey::generate());
+    let configured = external(responses_contract().unwrap());
+    let ready = configured
+        .open_fetch(signer.clone(), Some(&open))
+        .await
+        .unwrap();
+    assert_eq!(ready.policy(), Some(&configured.fetch_policy().unwrap()));
+
+    let other = external(hellas_channel::test_support::test_responses_contract());
+    let Err(error) = other.open_fetch(signer, Some(&open)).await else {
+        panic!("accepted an adaptor for a different contract")
+    };
+    assert_eq!(
+        error.to_string(),
+        "external upstream does not implement the configured contract"
+    );
+    assert!(
+        external(hellas_rpc::FetchContract::http().unwrap())
+            .fetch_policy()
+            .is_err()
+    );
+}
+
 #[test]
 fn keys_are_inputs_and_only_omitted_keys_in_existing_entries_are_retained() {
     let mut document: Document = serde_json::from_value(serde_json::json!({

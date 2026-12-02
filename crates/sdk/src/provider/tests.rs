@@ -315,6 +315,7 @@ async fn daemon(
     let signer = Arc::new(signer);
     Daemon::open(
         crate::daemon::Options {
+            open_upstream: None,
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),

@@ -315,7 +315,7 @@ impl Resource {
                         }
                         (
                             ResourceKind::Responses { responses },
-                            Upstream::OpenaiResponses { .. },
+                            Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. },
                         ) => (None, Some(responses.clone())),
                         _ => return Err("resource and backend protocols disagree".into()),
                     };

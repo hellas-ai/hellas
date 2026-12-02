@@ -623,6 +623,7 @@ fn runtime(
 ) -> hellas_sdk::daemon::Options {
     let home = StoreLocation::for_test(root);
     hellas_sdk::daemon::Options {
+        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
