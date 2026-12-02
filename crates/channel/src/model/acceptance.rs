@@ -9,7 +9,7 @@ use hellas_kernel::{
     SideTerms, WorkJobDeadlines,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, time::Duration};
+use std::{fmt, num::NonZeroU64, time::Duration};
 
 /// Jobs at the quoted price a payer funds when it sets no funding limit.
 pub const DEFAULT_FUNDED_JOBS: u64 = 100;
@@ -170,23 +170,66 @@ pub struct TermsRefused {
     pub refusal: TermsRefusal,
 }
 
-impl Default for TermsAcceptance {
-    /// A payer's defaults: no own collateral and no own work.
+/// Limits a buyer sets before requesting a paid channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaidAcceptance {
+    pub max_payment_blocks: NonZeroU64,
+    pub max_close_window: u64,
+    pub max_horizon_blocks: u64,
+    /// An explicit total, including collateral and fees. When omitted, use
+    /// the deposit limit plus a budget for jobs at the quoted price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_funding: Option<u64>,
+    pub max_deposit: u64,
+    pub max_miss_penalty: u64,
+    pub min_filing_blocks: u64,
+    pub min_response_wait_ms: NonZeroU64,
+    pub min_provider_violation_penalty: u64,
+    pub allow_uncovered_deposit: bool,
+}
+
+impl Default for PaidAcceptance {
     fn default() -> Self {
         Self {
-            min_response_wait: crate::work::OBSERVATION_POLL,
-            max_payment_blocks: 10_000,
+            max_payment_blocks: const { NonZeroU64::new(10_000).unwrap() },
             max_close_window: 10_000,
-            min_filing_blocks: 0,
             max_horizon_blocks: DEFAULT_MAX_HORIZON_BLOCKS,
-            max_funding: FundingLimit::Jobs(DEFAULT_FUNDED_JOBS),
+            max_funding: None,
             max_deposit: 0,
             max_miss_penalty: 0,
+            min_filing_blocks: 0,
+            min_response_wait_ms: const { NonZeroU64::new(crate::work::OBSERVATION_POLL_MS).unwrap() },
+            min_provider_violation_penalty: 0,
+            allow_uncovered_deposit: false,
+        }
+    }
+}
+
+impl From<PaidAcceptance> for TermsAcceptance {
+    fn from(buyer: PaidAcceptance) -> Self {
+        Self {
+            max_payment_blocks: buyer.max_payment_blocks.get(),
+            max_close_window: buyer.max_close_window,
+            max_horizon_blocks: buyer.max_horizon_blocks,
+            max_funding: buyer
+                .max_funding
+                .map_or(FundingLimit::Jobs(DEFAULT_FUNDED_JOBS), FundingLimit::Total),
+            max_deposit: buyer.max_deposit,
+            max_miss_penalty: buyer.max_miss_penalty,
+            min_filing_blocks: buyer.min_filing_blocks,
+            min_response_wait: Duration::from_millis(buyer.min_response_wait_ms.get()),
+            min_counterparty_violation: buyer.min_provider_violation_penalty,
+            allow_uncovered: buyer.allow_uncovered_deposit,
             works: false,
             own_remainder: OwnRemainder::OwnerOrNowhere,
-            allow_uncovered: false,
-            min_counterparty_violation: 0,
         }
+    }
+}
+
+impl Default for TermsAcceptance {
+    fn default() -> Self {
+        PaidAcceptance::default().into()
     }
 }
 

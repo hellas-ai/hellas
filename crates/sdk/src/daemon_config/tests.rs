@@ -95,6 +95,7 @@ fn iroh_only_accepts_local_and_fetch_backends() {
             chain: None,
             provider: "provider".into(),
             max_price: 1,
+            acceptance: Default::default(),
             evaluator: None,
             assurance: Default::default(),
             require_apple_app_id: None,

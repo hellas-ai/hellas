@@ -289,6 +289,7 @@ impl Runtime {
                 chain,
                 provider,
                 max_price,
+                acceptance,
                 evaluator,
                 assurance,
                 require_apple_app_id,
@@ -309,7 +310,7 @@ impl Runtime {
                         require_apple_cdhash.as_deref(),
                     )?,
                     expected_price: *max_price,
-                    acceptance: Default::default(),
+                    acceptance: (**acceptance).into(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
                 };
                 return Ok(PreparedBackend::Paid {

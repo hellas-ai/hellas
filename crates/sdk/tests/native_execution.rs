@@ -998,6 +998,80 @@ fn setup_reports_a_typed_error_if_remote_proofs_stay_unavailable() {
     run(|runtime| paid_scenario(runtime, true));
 }
 
+/// A paid backend's `acceptance` section survives the config round trip
+/// and refuses terms before any funding.
+#[test]
+fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
+    use hellas_channel::model::acceptance::TermsRefusal;
+    use hellas_sdk::daemon::{Core, Options};
+    use hellas_sdk::daemon_config::Document;
+    use hellas_sdk::paid_client::PaidClientError;
+
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            // The daemon takes ownership of the fixture wallet.
+            drop(case.owner);
+            let document: Document = serde_json::from_value(serde_json::json!({
+                "backends": {"buyer": {
+                    "kind": "paid", "max_in_flight": 1, "max_price": PRICE,
+                    "provider": case.options.provider.to_string(),
+                    "addresses": case.options.provider_addrs,
+                    "acceptance": {"max_payment_blocks": 1, "max_deposit": CLIENT_DEPOSIT}
+                }}
+            }))
+            .unwrap();
+            let restored: Document =
+                serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+            assert!(document == restored);
+
+            let now = UnixMillis(1);
+            let store = hellas_authority::test_support::common_node::bootstrap_node(
+                &case.client_home.join("authority"),
+                case.options.config.network(),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            let node = hellas_authority::node::NodeCoordinator::new(store, Arc::new(move || now));
+            let core = Core::open(
+                Options {
+                    discovery: false,
+                    endpoint: None,
+                    remote_control: Default::default(),
+                    prover: None,
+                    home: StoreLocation::for_test(&case.client_home),
+                    signer: Arc::new(FRIEND.node_key()),
+                    transport: case.client_transport.clone(),
+                    settlement: client_settlement(),
+                    owner: Some(case.approvals.clone()),
+                    chain: case.options.config.chain.clone(),
+                    node,
+                    content: case.options.content.clone(),
+                },
+                restored,
+            )
+            .await
+            .unwrap();
+            let mut backend = core.execution().backend("buyer").unwrap().clone();
+            let error = backend.quote().await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    PaidClientError::TermsRefused(TermsRefusal::PaymentSpan { maximum: 1, .. })
+                ),
+                "{error}"
+            );
+            core.shutdown().await.unwrap();
+            case.endpoint.close().await;
+            case.provider.shutdown().await.unwrap();
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}
+
 struct PaidScenario<S = PaidWorkSession> {
     identity: NodeIdentity,
     root: tempfile::TempDir,

@@ -3,10 +3,10 @@ use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
-use hellas_channel::model::acceptance::{FundingLimit, OwnRemainder, TermsAcceptance};
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
 use hellas_rpc::Assurance;
 use hellas_sdk::BackendState;
+use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
@@ -16,6 +16,7 @@ use hellas_sdk::{
 use std::{
     io::Write as _,
     net::SocketAddr,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -103,6 +104,10 @@ impl std::str::FromStr for Provider {
 }
 
 pub(crate) fn duration(value: &str) -> Result<Duration, String> {
+    duration_millis(value).map(|ms| Duration::from_millis(ms.get()))
+}
+
+fn duration_millis(value: &str) -> Result<NonZeroU64, String> {
     let (digits, scale) = if let Some(value) = value.strip_suffix("ms") {
         (value, 1)
     } else if let Some(value) = value.strip_suffix('s') {
@@ -116,13 +121,12 @@ pub(crate) fn duration(value: &str) -> Result<Duration, String> {
     } else {
         return Err("duration needs a unit: ms, s, m, h or d".into());
     };
-    let millis = digits
+    digits
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(scale))
-        .filter(|n| *n > 0)
-        .ok_or("duration must be positive and bounded")?;
-    Ok(Duration::from_millis(millis))
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| "duration must be positive and bounded".into())
 }
 
 #[derive(Clone, Debug)]
@@ -164,13 +168,13 @@ pub struct ClientArgs {
     timeout: Option<Duration>,
     /// Refuse a provider whose payment deadline is more than this many
     /// finalized blocks after a job's proposal.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_payment_blocks, value_parser = clap::value_parser!(u64).range(1..))]
-    max_payment_blocks: u64,
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_payment_blocks)]
+    max_payment_blocks: NonZeroU64,
     /// Maximum unilateral wait after a contest starts, in finalized blocks.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_close_window)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_close_window)]
     max_close_window: u64,
     /// Most finalized blocks from now to the channel's horizon.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_horizon_blocks)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_horizon_blocks)]
     max_horizon_blocks: u64,
     /// Most this buyer funds one channel with, collateral and fees included.
     /// Defaults to --max-deposit plus 100 jobs at the quoted price. Zero
@@ -178,20 +182,20 @@ pub struct ClientArgs {
     #[arg(long, requires = "provider", conflicts_with = "access")]
     max_funding: Option<u64>,
     /// Most collateral the buyer posts. Zero posts none.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_deposit)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_deposit)]
     max_deposit: u64,
     /// Maximum penalty the buyer accepts for missing an answer.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().max_miss_penalty)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_miss_penalty)]
     max_miss_penalty: u64,
     /// Minimum filing opportunity, in blocks, on a secured channel.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().min_filing_blocks)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().min_filing_blocks)]
     min_filing_blocks: u64,
     /// Shortest real time the provider's response window must span, judged
     /// from observed block production. Defaults to the watcher's poll interval.
-    #[arg(long, requires = "provider", conflicts_with = "access", value_parser = duration)]
-    min_response_wait: Option<Duration>,
+    #[arg(long, requires = "provider", conflicts_with = "access", value_parser = duration_millis)]
+    min_response_wait: Option<NonZeroU64>,
     /// Least the provider forfeits for a proven violation of a job.
-    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = TermsAcceptance::default().min_counterparty_violation)]
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().min_provider_violation_penalty)]
     min_provider_violation_penalty: u64,
     /// Accept counterparty terms whose deposit does not fully deter all simultaneous faults.
     #[arg(long, requires = "provider", conflicts_with = "access")]
@@ -333,24 +337,21 @@ impl ClientArgs {
             apple_policy: self.apple_policy()?,
             assurance,
             expected_price: price,
-            acceptance: TermsAcceptance {
+            acceptance: PaidAcceptance {
                 max_payment_blocks: self.max_payment_blocks,
                 max_close_window: self.max_close_window,
                 max_horizon_blocks: self.max_horizon_blocks,
-                max_funding: self
-                    .max_funding
-                    .map_or(TermsAcceptance::default().max_funding, FundingLimit::Total),
+                max_funding: self.max_funding,
                 max_deposit: self.max_deposit,
                 max_miss_penalty: self.max_miss_penalty,
                 min_filing_blocks: self.min_filing_blocks,
-                min_response_wait: self
+                min_response_wait_ms: self
                     .min_response_wait
-                    .unwrap_or(TermsAcceptance::default().min_response_wait),
-                min_counterparty_violation: self.min_provider_violation_penalty,
-                allow_uncovered: self.allow_uncovered_deposit,
-                works: false,
-                own_remainder: OwnRemainder::OwnerOrNowhere,
-            },
+                    .unwrap_or(PaidAcceptance::default().min_response_wait_ms),
+                min_provider_violation_penalty: self.min_provider_violation_penalty,
+                allow_uncovered_deposit: self.allow_uncovered_deposit,
+            }
+            .into(),
             timeout: self.timeout,
         })
     }

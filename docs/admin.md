@@ -642,6 +642,27 @@ Grant and Paid backend entries verify Apple providers using the consumer's
 `assurance = "apple-app-attest"` to require a Secure Enclave provider.
 See [paid work](paid-gateway.md).
 
+A paid backend sets the buyer's channel limits in an `acceptance` object. The
+fields mirror the paid job command flags and take their defaults when omitted.
+For example,
+`"acceptance": {"max_deposit": 20, "max_funding": 120, "min_response_wait_ms": 15000}`
+posts at most 20 units of collateral, funds a channel with at most 120 units in
+total and requires at least 15 seconds to answer. Unknown fields and zero
+values for the positive fields are rejected when the document is loaded.
+
+| Field | Limit | Default |
+| --- | --- | --- |
+| `max_payment_blocks` | Blocks from a job proposal to its payment deadline, at least 1 | 10,000 |
+| `max_close_window` | Blocks of unilateral wait after a contest starts | 10,000 |
+| `max_horizon_blocks` | Blocks from the current height to the channel horizon | 100,000 |
+| `max_deposit` | Collateral the buyer posts | 0 |
+| `max_funding` | Total funding, including collateral and fees. Zero forbids new funding. | `max_deposit` plus 100 jobs at the quoted price |
+| `max_miss_penalty` | Penalty the buyer accepts for missing an answer | 0 |
+| `min_filing_blocks` | Filing opportunity in blocks on a secured channel | 0 |
+| `min_response_wait_ms` | Minimum real time to answer, in positive milliseconds | Watcher poll interval (7,500 ms) |
+| `min_provider_violation_penalty` | Minimum the provider forfeits for a proven violation | 0 |
+| `allow_uncovered_deposit` | Accept provider collateral that cannot cover all simultaneous faults | `false` |
+
 ## HTTP gateway authority
 
 A stateless `gateway` creates an ephemeral authority and a bearer restricted to

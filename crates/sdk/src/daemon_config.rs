@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathB
 mod entries;
 mod fetch;
 mod resources;
+pub use hellas_channel::model::acceptance::PaidAcceptance;
 pub use resources::{Resource, ResourceKind};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -119,6 +120,8 @@ pub enum BackendKind {
         #[serde(default)]
         chain: Option<hellas_chain::genesis::CustomChainFile>,
         max_price: u64,
+        #[serde(default)]
+        acceptance: Box<PaidAcceptance>,
         #[serde(default)]
         evaluator: Option<String>,
         #[serde(default, with = "crate::assurance_name::AssuranceName")]
