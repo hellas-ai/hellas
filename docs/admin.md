@@ -228,9 +228,8 @@ connector held by the owner's account, or sets `metadata`, `user` or
 spends tokens and nothing else from the owner's account. An HTTP resource with
 `openai_responses` accounting applies the same rules to the body it forwards as
 signed, which must say `"store":false` and the default service tier.
-`REFUSED_BUILT_IN_TOOLS` lists built-in tools refused even when unrestricted; it is
-empty: web search, image generation and code-interpreter containers are allowed, and
-only their token usage is metered. Its diagnostics never contain request input. Its new manifest
+Built-in tools that bill the owner more than tokens are refused unless the resource
+allows them (see below). Its diagnostics never contain request input. Its new manifest
 requires explicit caller approval and a new resource revision; approvals of older
 adapter or driver versions do not carry forward, so configured resources must be
 published again.
@@ -581,15 +580,19 @@ prover, including App Attest in Gate.
 OpenAI resources require a `responses` block. For example, this resource fragment permits any request settings for one exact model:
 
 ```json
-{"responses":{"model":"configured-model","max_output_tokens":1024,"settings":"unrestricted"}}
+{"responses":{"model":"configured-model","max_output_tokens":1024,"settings":{"unrestricted":{}}}}
 ```
 
 Each signed request must include that model and a positive integer `max_output_tokens`
 no larger than the ceiling. Missing or excessive caps are rejected before reservation;
-they are never silently inserted or reduced. `"settings":"unrestricted"` admits any
-tools, built-in vendor tools included, any or no reasoning, any text format, parallel
-tool calls and earlier turns; `backend add-responses` uses it unless given
-`--settings restricted`. `{"restricted":{}}` admits text output only, with sampling
+they are never silently inserted or reduced. `{"unrestricted":{}}` admits any tools,
+any or no reasoning, any text format, parallel tool calls and earlier turns;
+`backend add-responses` uses it unless given `--settings restricted`. Built-in tools
+whose cost to the owner is not only tokens (image generation, code-interpreter
+containers, file search and any tool type not in `TOKEN_PRICED_TOOLS`) are refused
+unless the resource sets `{"unrestricted":{"fee_bearing_tools":"allowed"}}`
+(`--allow-fee-bearing-tools`); web search is always allowed, since its results return
+as metered input tokens. `{"restricted":{}}` admits text output only, with sampling
 parameters, tools, parallel calls and automatic truncation disabled. Enable explicit
 fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
 `automatic_truncation`. `output_formats` selects `text`, `json_object` or `json_schema`.

@@ -304,7 +304,9 @@ async fn a_paid_responses_offer_must_name_its_resource() {
 async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
     let mut unrestricted = policy();
     unrestricted.responses.as_mut().unwrap().settings =
-        hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted;
+        hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+            Default::default(),
+        );
     let error = publish(unrestricted, InvocationPolicyFor::Paid).await;
     assert_eq!(
         error.to_string(),

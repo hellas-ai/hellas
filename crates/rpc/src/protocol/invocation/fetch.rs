@@ -189,6 +189,10 @@ pub enum TemplateError {
     Settings,
     #[error(transparent)]
     Fixed(super::responses::Fixed),
+    #[error(
+        "request uses {0}, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
+    )]
+    FeeBearingTool(super::responses::FeeBearingTool),
     #[error("request origin (scheme, host and port) differs from the resource's")]
     Origin,
     #[error("request path, query or method is outside the resource")]

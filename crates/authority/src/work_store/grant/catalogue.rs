@@ -64,7 +64,7 @@ impl State {
                 .ok_or(PaidResourceError::Mismatch)?;
             match &binding.terms {
                 SharedTerms::Responses(terms)
-                    if terms.settings == ResponsesSettings::Unrestricted =>
+                    if matches!(terms.settings, ResponsesSettings::Unrestricted(_)) =>
                 {
                     return Err(PaidResourceError::Unrestricted.into());
                 }

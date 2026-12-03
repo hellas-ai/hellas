@@ -6,7 +6,9 @@ use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
-use hellas_rpc::protocol::invocation::responses::{ResponsesResource, ResponsesSettings};
+use hellas_rpc::protocol::invocation::responses::{
+    FeeBearingTools, ResponsesResource, ResponsesSettings, UnrestrictedSettings,
+};
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -124,6 +126,10 @@ pub enum BackendCommand {
         /// turns; `restricted` admits plain text requests only.
         #[arg(long, value_enum, default_value_t = Settings::Unrestricted)]
         settings: Settings,
+        /// Let unrestricted requests use built-in tools that bill more than
+        /// tokens (image generation, code-interpreter containers, ...).
+        #[arg(long)]
+        allow_fee_bearing_tools: bool,
     },
     Rm {
         name: String,
@@ -510,8 +516,13 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             max_request_body_bytes,
             max_output_events,
             settings,
+            allow_fee_bearing_tools,
         }) => {
             validate_name(&name)?;
+            ensure!(
+                !(allow_fee_bearing_tools && matches!(settings, Settings::Restricted)),
+                "--allow-fee-bearing-tools applies to unrestricted settings"
+            );
             ensure!(
                 !document.backends.contains_key(&name)
                     && !document.resources.iter().any(|r| r.name == name),
@@ -525,7 +536,15 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                         model,
                         max_output_tokens: max_output_tokens.get(),
                         settings: match settings {
-                            Settings::Unrestricted => ResponsesSettings::Unrestricted,
+                            Settings::Unrestricted => {
+                                ResponsesSettings::Unrestricted(UnrestrictedSettings {
+                                    fee_bearing_tools: if allow_fee_bearing_tools {
+                                        FeeBearingTools::Allowed
+                                    } else {
+                                        FeeBearingTools::Refused
+                                    },
+                                })
+                            }
                             Settings::Restricted => {
                                 ResponsesSettings::Restricted(Default::default())
                             }
@@ -1402,7 +1421,11 @@ mod tests {
         let key = root.path().join("key");
         hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
         for (flags, expected, settings) in [
-            (vec![], (65536, 4096), ResponsesSettings::Unrestricted),
+            (
+                vec![],
+                (65536, 4096),
+                ResponsesSettings::Unrestricted(Default::default()),
+            ),
             (
                 vec![
                     "--max-request-body-bytes",

@@ -23,11 +23,65 @@ pub struct ResponsesResource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponsesSettings {
-    /// Any tools, built-in vendor tools included, any or no reasoning, any
-    /// text format, parallel tool calls and earlier turns.
-    Unrestricted,
+    /// Any tools, any or no reasoning, any text format, parallel tool calls
+    /// and earlier turns. Built-in tools that bill more than tokens follow the
+    /// resource's choice.
+    Unrestricted(UnrestrictedSettings),
     /// Only the settings listed.
     Restricted(RestrictedSettings),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnrestrictedSettings {
+    pub fee_bearing_tools: FeeBearingTools,
+}
+
+/// Whether requests may use built-in tools whose cost to the owner is not
+/// only tokens (see [`TOKEN_PRICED_TOOLS`]). Refused unless the owner allows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeBearingTools {
+    #[default]
+    Refused,
+    Allowed,
+}
+
+/// Tool types whose cost to the owner is input and output tokens only: the
+/// caller's own functions, client-side tools, MCP servers the caller names and
+/// web search, whose results return as input tokens. Every other tool type,
+/// including image generation, code-interpreter containers, file search and
+/// any type the vendor adds later, is fee-bearing.
+pub const TOKEN_PRICED_TOOLS: &[&str] = &[
+    "function",
+    "custom",
+    "local_shell",
+    "shell",
+    "apply_patch",
+    "computer_use_preview",
+    "mcp",
+    "web_search",
+    "web_search_preview",
+];
+
+/// A fee-bearing built-in tool a request named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeBearingTool {
+    ImageGeneration,
+    CodeInterpreter,
+    FileSearch,
+    Unrecognised,
+}
+impl std::fmt::Display for FeeBearingTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ImageGeneration => "the image_generation tool",
+            Self::CodeInterpreter => "the code_interpreter tool",
+            Self::FileSearch => "the file_search tool",
+            Self::Unrecognised => "an unrecognised built-in tool",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,8 +187,9 @@ impl ResponsesResource {
             return Err(TemplateError::GenerationCap);
         }
         check_fixed(object, Transport::Forced).map_err(TemplateError::Fixed)?;
-        if let ResponsesSettings::Restricted(settings) = &self.settings {
-            restricted::check(settings, &body)?;
+        match &self.settings {
+            ResponsesSettings::Restricted(settings) => restricted::check(settings, &body)?,
+            ResponsesSettings::Unrestricted(settings) => settings.check(object)?,
         }
         Ok(cap)
     }
@@ -159,19 +214,11 @@ pub enum Fixed {
         "request refers to a file, vector store, container or connector held by the owner's vendor account"
     )]
     AccountState,
-    #[error("request uses a built-in tool whose cost to the owner is not metered")]
-    RefusedTool,
     #[error("request asks for a service tier other than the account's default")]
     ServiceTier,
     #[error("request tags the owner's vendor account with metadata, a user or a safety identifier")]
     AccountTag,
 }
-
-/// Built-in tool types refused even when settings are unrestricted, because
-/// they bill the owner in ways input and output tokens do not meter. Empty
-/// until the owner decides on image generation and code-interpreter
-/// containers; web search stays allowed and its input tokens are metered.
-pub const REFUSED_BUILT_IN_TOOLS: &[&str] = &[];
 
 /// Keys that name state held by the owner's vendor account, refused wherever
 /// they occur in a request: files, vector stores and connectors. A string
@@ -220,6 +267,33 @@ pub enum Transport {
     AsSigned,
 }
 
+#[cfg(feature = "fetch")]
+impl UnrestrictedSettings {
+    /// Refuses a fee-bearing built-in tool unless the resource allows them.
+    fn check(&self, request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
+        if self.fee_bearing_tools == FeeBearingTools::Allowed {
+            return Ok(());
+        }
+        let tools = request
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for tool in tools {
+            let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+            if !TOKEN_PRICED_TOOLS.contains(&kind) {
+                return Err(TemplateError::FeeBearingTool(match kind {
+                    "image_generation" => FeeBearingTool::ImageGeneration,
+                    "code_interpreter" => FeeBearingTool::CodeInterpreter,
+                    "file_search" => FeeBearingTool::FileSearch,
+                    _ => FeeBearingTool::Unrecognised,
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Refuses the fields every Responses-shaped request has fixed (see
 /// [`Fixed`]). Fields that [`force`] neutralises are refused only when the
 /// request is sent as signed.
@@ -231,14 +305,6 @@ pub fn check_fixed(
     let set = |value: Option<&Value>| {
         value.is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
     };
-    let items = |key: &str| {
-        request
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    };
-    let kind = |value: &Value| value.get("type").and_then(Value::as_str).map(str::to_owned);
     if transport == Transport::Forced
         && (request
             .get("stream")
@@ -268,11 +334,6 @@ pub fn check_fixed(
         return Err(Fixed::StoredState);
     }
     refers_to_account(&Value::Object(request.clone()))?;
-    for tool in items("tools") {
-        if kind(tool).is_some_and(|kind| REFUSED_BUILT_IN_TOOLS.contains(&kind.as_str())) {
-            return Err(Fixed::RefusedTool);
-        }
-    }
     if transport == Transport::AsSigned
         && request.get("service_tier").is_some_and(|tier| {
             !tier.is_null() && !matches!(tier.as_str(), Some("auto" | "default"))

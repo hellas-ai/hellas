@@ -150,7 +150,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
     for copy in PolicyCopy::ALL {
         for invalid in [
             serde_json::Value::Null,
-            serde_json::json!({"model":"fixture","max_output_tokens":0,"settings":"unrestricted"}),
+            serde_json::json!({"model":"fixture","max_output_tokens":0,"settings":{"unrestricted":{}}}),
         ] {
             let mut corrupt = checkpoint.clone();
             let policy = copy.get_mut(&mut corrupt);

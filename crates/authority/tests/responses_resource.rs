@@ -5,7 +5,7 @@ fn resource() -> ResponsesResource {
     ResponsesResource {
         model: "fixture".into(),
         max_output_tokens: 8,
-        settings: ResponsesSettings::Unrestricted,
+        settings: ResponsesSettings::Unrestricted(Default::default()),
     }
 }
 fn body() -> Value {
@@ -83,6 +83,7 @@ fn each_settings_value_admits_what_it_allows() {
     };
     let ok = Ok(());
     let fixed = |field| Err(TemplateError::Fixed(field));
+    let fee = |tool| Err(TemplateError::FeeBearingTool(tool));
     let no = Err(TemplateError::Settings);
     let low = json!({"effort":"low"});
     let function = json!({"type":"function","name":"f","parameters":{},"strict":true});
@@ -207,14 +208,19 @@ fn each_settings_value_admits_what_it_allows() {
             json!({"reasoning":low,"service_tier":"priority"}),
             [ok, no, no],
         ),
-        // Fee-bearing built-in tools are allowed until George decides (REFUSED_BUILT_IN_TOOLS).
+        // Built-in tools that bill more than tokens, and any unrecognised one,
+        // are refused unless the resource allows them; web search is not one.
         (
             json!({"reasoning":low,"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}),
-            [ok, no, no],
+            [fee(FeeBearingTool::CodeInterpreter), no, no],
         ),
         (
             json!({"reasoning":low,"tools":[{"type":"image_generation"}]}),
-            [ok, no, no],
+            [fee(FeeBearingTool::ImageGeneration), no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"a_future_tool"}]}),
+            [fee(FeeBearingTool::Unrecognised), no, no],
         ),
         (
             json!({"reasoning":low,"tools":[{"type":"mcp","server_label":"own","server_url":"https://mcp.example"}]}),
@@ -243,6 +249,27 @@ fn each_settings_value_admits_what_it_allows() {
             );
         }
     }
+    // The owner's opt-in admits them.
+    let allowed = ResponsesResource {
+        settings: ResponsesSettings::Unrestricted(UnrestrictedSettings {
+            fee_bearing_tools: FeeBearingTools::Allowed,
+        }),
+        ..resource()
+    };
+    for tool in [
+        json!({"type":"code_interpreter","container":{"type":"auto"}}),
+        json!({"type":"image_generation"}),
+        json!({"type":"a_future_tool"}),
+        json!({"type":"web_search"}),
+    ] {
+        let mut request = body();
+        request["tools"] = json!([tool]);
+        assert_eq!(check(&allowed, request), Ok(()), "{tool}");
+    }
+    assert_eq!(
+        TemplateError::FeeBearingTool(FeeBearingTool::ImageGeneration).to_string(),
+        "request uses the image_generation tool, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
+    );
 }
 
 #[test]
@@ -288,7 +315,7 @@ fn invalid_configuration_and_duplicate_or_oversized_json_fail_closed() {
     }
     assert_eq!(
         serde_json::from_value::<ResponsesResource>(
-            json!({"model":"fixture","max_output_tokens":8,"settings":"unrestricted"})
+            json!({"model":"fixture","max_output_tokens":8,"settings":{"unrestricted":{}}})
         )
         .unwrap(),
         policy
