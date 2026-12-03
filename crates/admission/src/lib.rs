@@ -142,6 +142,27 @@ pub struct Limit {
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
+/// For example "100000 input tokens per day".
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let meter = match self.meter {
+            Meter::Requests => "requests",
+            Meter::InputTokens => "input tokens",
+            Meter::OutputTokens => "output tokens",
+            Meter::DeviceMillis => "device milliseconds",
+            Meter::UsdMicros => "USD micros",
+        };
+        write!(f, "{} {meter} ", self.amount)?;
+        match self.window {
+            Window::Held => f.write_str("at once"),
+            Window::Bucket { every } => write!(f, "refilling one every {every} ms"),
+            Window::Hour => f.write_str("per hour"),
+            Window::Day => f.write_str("per day"),
+            Window::Week => f.write_str("per week"),
+            Window::Total => f.write_str("in total"),
+        }
+    }
+}
 impl Limit {
     pub const fn new(meter: Meter, window: Window, amount: u64) -> Self {
         Self {
@@ -224,16 +245,39 @@ pub struct Refusal {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// The meter and window of the limit that did not fit.
-    Limit(Meter, Window),
+    /// The meter, window and amount of the limit that did not fit.
+    Limit(Meter, Window, u64),
     Blocked(u16),
     QueueFull,
     Deadline,
     /// The limit can never admit this charge.
-    Impossible(Meter, Window),
+    Impossible(Meter, Window, u64),
     UnknownKey,
     /// The id already holds a reservation.
     Duplicate,
+}
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(meter, window, amount) => write!(
+                f,
+                "not enough remains of the limit of {}",
+                Limit::new(*meter, *window, *amount)
+            ),
+            Self::Impossible(meter, window, amount) => write!(
+                f,
+                "the request needs more than the limit of {}",
+                Limit::new(*meter, *window, *amount)
+            ),
+            Self::Blocked(status) => {
+                write!(f, "admission is paused after upstream status {status}")
+            }
+            Self::QueueFull => f.write_str("the admission queue is full"),
+            Self::Deadline => f.write_str("the admission deadline passed"),
+            Self::UnknownKey => f.write_str("the budget is not configured"),
+            Self::Duplicate => f.write_str("the reservation already exists"),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Discharged {
@@ -773,9 +817,9 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
                 failures.push(Failure {
                     at: *key,
                     why: if impossible {
-                        Why::Impossible(limit.meter, limit.window)
+                        Why::Impossible(limit.meter, limit.window, limit.amount)
                     } else {
-                        Why::Limit(limit.meter, limit.window)
+                        Why::Limit(limit.meter, limit.window, limit.amount)
                     },
                     recheck,
                 });

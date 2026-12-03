@@ -660,7 +660,7 @@ async fn revising_terms_cannot_reset_spending() {
     let second = node.proposal(FRIEND, ids::ALLOWANCE, 2);
     let before = node.snapshot();
     assert_err!(node.accept(FRIEND, ids::FRIEND_GRANT, &second).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total), .. }) if at == terms.budget.key());
+        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total, _), .. }) if at == terms.budget.key());
     assert_eq!(node.snapshot(), before);
 }
 

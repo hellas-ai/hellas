@@ -66,10 +66,10 @@ fn refusal(decision: Decision) -> Refusal {
     }
 }
 fn over(limit: Limit) -> Why {
-    Why::Limit(limit.meter, limit.window)
+    Why::Limit(limit.meter, limit.window, limit.amount)
 }
 fn never(limit: Limit) -> Why {
-    Why::Impossible(limit.meter, limit.window)
+    Why::Impossible(limit.meter, limit.window, limit.amount)
 }
 fn empty() -> Queue {
     Queue::default()

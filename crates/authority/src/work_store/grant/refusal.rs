@@ -1,9 +1,12 @@
 //! Structured grant refusals. Diagnostics never select client recovery policy.
 use super::{NodeStoreError, ledger::LedgerError};
 use crate::model::grant::records::GrantError;
-use hellas_admission::{Why, Window};
+use hellas_admission::{Limit, Meter, Why, Window};
 use hellas_channel::work_store::ChannelStateError;
-use hellas_rpc::pb::work::{GrantRefusal, GrantRefusalCode, WorkRefusalCode, WorkRefused};
+use hellas_rpc::pb::work::{
+    GrantLimit, GrantMeter, GrantRefusal, GrantRefusalCode, GrantWindow, WorkRefusalCode,
+    WorkRefused,
+};
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
 
 pub fn refused(code: GrantRefusalCode) -> WorkRefused {
@@ -31,8 +34,55 @@ pub fn refused(code: GrantRefusalCode) -> WorkRefused {
             code: code as i32,
             current_revision: 0,
             terminal: None,
+            limit: None,
         }),
     }
+}
+/// The budget limit a refusal names on the wire.
+fn limit_to_wire(limit: &Limit) -> GrantLimit {
+    let (window, refill_every_ms) = match limit.window {
+        Window::Held => (GrantWindow::Held, 0),
+        Window::Bucket { every } => (GrantWindow::Bucket, every),
+        Window::Hour => (GrantWindow::Hour, 0),
+        Window::Day => (GrantWindow::Day, 0),
+        Window::Week => (GrantWindow::Week, 0),
+        Window::Total => (GrantWindow::Total, 0),
+    };
+    GrantLimit {
+        meter: match limit.meter {
+            Meter::Requests => GrantMeter::Requests,
+            Meter::InputTokens => GrantMeter::InputTokens,
+            Meter::OutputTokens => GrantMeter::OutputTokens,
+            Meter::DeviceMillis => GrantMeter::DeviceMillis,
+            Meter::UsdMicros => GrantMeter::UsdMicros,
+        } as i32,
+        window: window as i32,
+        amount: limit.amount,
+        refill_every_ms,
+    }
+}
+/// The limit named by a refusal, or `None` when the wire value is not one.
+pub fn limit_from_wire(limit: &GrantLimit) -> Option<Limit> {
+    let meter = match GrantMeter::try_from(limit.meter).ok()? {
+        GrantMeter::Unspecified => return None,
+        GrantMeter::Requests => Meter::Requests,
+        GrantMeter::InputTokens => Meter::InputTokens,
+        GrantMeter::OutputTokens => Meter::OutputTokens,
+        GrantMeter::DeviceMillis => Meter::DeviceMillis,
+        GrantMeter::UsdMicros => Meter::UsdMicros,
+    };
+    let window = match GrantWindow::try_from(limit.window).ok()? {
+        GrantWindow::Unspecified => return None,
+        GrantWindow::Held => Window::Held,
+        GrantWindow::Bucket => Window::Bucket {
+            every: limit.refill_every_ms,
+        },
+        GrantWindow::Hour => Window::Hour,
+        GrantWindow::Day => Window::Day,
+        GrantWindow::Week => Window::Week,
+        GrantWindow::Total => Window::Total,
+    };
+    Some(Limit::new(meter, window, limit.amount))
 }
 impl From<NodeStoreError> for WorkRefused {
     fn from(error: NodeStoreError) -> Self {
@@ -84,7 +134,9 @@ impl From<&NodeStoreError> for WorkRefused {
                 | GrantError::Limits => C::Malformed,
             },
             NodeStoreError::Refused(refusal) => match refusal.why {
-                Why::Limit(_, Window::Held) | Why::Impossible(_, Window::Held) => C::Concurrency,
+                Why::Limit(_, Window::Held, _) | Why::Impossible(_, Window::Held, _) => {
+                    C::Concurrency
+                }
                 Why::Limit(..) | Why::Impossible(..) => C::Budget,
                 _ => C::Malformed,
             },
@@ -120,6 +172,16 @@ impl From<&NodeStoreError> for WorkRefused {
                     _ => 0,
                 },
                 terminal: None,
+                limit: match error {
+                    NodeStoreError::Refused(refusal) => match refusal.why {
+                        Why::Limit(meter, window, amount)
+                        | Why::Impossible(meter, window, amount) => {
+                            Some(limit_to_wire(&Limit::new(meter, window, amount)))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
             }),
             ..refused(code)
         }

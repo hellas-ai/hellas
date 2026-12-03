@@ -284,6 +284,31 @@ message GrantRefusal {
   // Authenticated delivery status when retained output is unavailable. Metadata
   // never substitutes for the transcript required to verify an execution.
   GrantTerminalMetadata terminal = 3;
+  // The budget limit that did not fit, for BUDGET and CONCURRENCY.
+  GrantLimit limit = 4;
+}
+message GrantLimit {
+  GrantMeter meter = 1;
+  GrantWindow window = 2;
+  uint64 amount = 3;
+  uint64 refill_every_ms = 4; // Nonzero only for GRANT_WINDOW_BUCKET.
+}
+enum GrantMeter {
+  GRANT_METER_UNSPECIFIED = 0;
+  GRANT_METER_REQUESTS = 1;
+  GRANT_METER_INPUT_TOKENS = 2;
+  GRANT_METER_OUTPUT_TOKENS = 3;
+  GRANT_METER_DEVICE_MILLIS = 4;
+  GRANT_METER_USD_MICROS = 5;
+}
+enum GrantWindow {
+  GRANT_WINDOW_UNSPECIFIED = 0;
+  GRANT_WINDOW_HELD = 1;
+  GRANT_WINDOW_BUCKET = 2;
+  GRANT_WINDOW_HOUR = 3;
+  GRANT_WINDOW_DAY = 4;
+  GRANT_WINDOW_WEEK = 5;
+  GRANT_WINDOW_TOTAL = 6;
 }
 message GrantTerminalMetadata {
   bytes work_id = 1;

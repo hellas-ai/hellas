@@ -1163,6 +1163,7 @@ fn terminal_refusal(id: Digest, terminal: &GrantTerminal) -> WorkRefused {
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.signature.bytes().to_vec()),
             })),
+            limit: None,
         }),
         ..refused(code)
     }

@@ -64,8 +64,8 @@ pub enum NodeStoreError {
     Grant(#[from] crate::model::grant::records::GrantError),
     #[error(transparent)]
     Ledger(#[from] ledger::LedgerError),
-    /// The refusing node and limit, for diagnosis; the wire carries only its code.
-    #[error("admission refused at {0:?}")]
+    /// The wire carries its code and the limit that did not fit.
+    #[error("admission refused: {}", .0.why)]
     Refused(hellas_admission::Refusal),
     #[error(transparent)]
     Resource(#[from] hellas_rpc::protocol::invocation::fetch::TemplateError),

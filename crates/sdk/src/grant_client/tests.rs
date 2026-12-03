@@ -503,6 +503,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
                 result: output.result.encode(),
                 provider_signature: signature.bytes().to_vec(),
             })),
+            limit: None,
         }),
     };
     assert!(matches!(
