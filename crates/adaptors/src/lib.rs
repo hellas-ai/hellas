@@ -29,7 +29,6 @@ pub mod anthropic;
 pub mod backend;
 pub mod error;
 pub mod execution;
-mod fetch;
 mod json;
 pub mod openai;
 pub mod request;
@@ -51,11 +50,8 @@ pub use execution::{
 // transcripts); re-exported here because it appears throughout this
 // crate's own API.
 pub use hellas_rpc::output::{
-    AdaptorEvent, CodexCompleted, CodexInputTokenDetails, CodexItemStatus, CodexMessageContent,
-    CodexMessagePhase, CodexOutputTokenDetails, CodexReasoningContent, CodexReasoningSummary,
-    CodexResponseItem, CodexResponsesEvent, CodexToolSearchArguments, CodexUsage,
-    CodexUsageMetadata, OutputEvent, StopReason, StructuredDelta, TextChannel,
-    ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart, Usage,
+    AdaptorEvent, OutputEvent, StopReason, StructuredDelta, TextChannel, ToolCallArgumentsDelta,
+    ToolCallEnd, ToolCallStart, Usage,
 };
 pub use request::RawRequest;
 pub use wire::{

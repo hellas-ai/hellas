@@ -42,7 +42,11 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
         },
     };
     let backend = configured
-        .open_fetch(signer.clone(), hellas_channel::test_support::context())
+        .open_fetch(
+            signer.clone(),
+            hellas_channel::test_support::context(),
+            None,
+        )
         .await
         .unwrap();
     let gateway = ExecutorGateway::new(

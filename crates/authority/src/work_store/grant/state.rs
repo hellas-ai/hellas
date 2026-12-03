@@ -339,7 +339,7 @@ impl State {
         if frame.namespace != JOURNAL_NAMESPACE
             || frame.now < self.now()
             || frame.changes.is_empty()
-            || frame.changes.len() > 3 * MAX_RESOURCES + 2
+            || frame.changes.len() > 3 * MAX_RESOURCES + 3
         {
             return Err(NodeStoreError::Malformed);
         }
@@ -349,6 +349,21 @@ impl State {
             if self.apply_change(change, frame.now, replay)? == Applied::Changed {
                 applied = Applied::Changed;
             }
+        }
+        if !replay
+            && frame.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    Change::Resource(_)
+                        | Change::ResourceAvailability { .. }
+                        | Change::Work(super::WorkRecord {
+                            mutation: super::WorkMutation::PaidPolicy { .. },
+                            ..
+                        })
+                )
+            })
+        {
+            self.check_paid_resource()?;
         }
         Ok(applied)
     }

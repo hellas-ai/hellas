@@ -216,6 +216,7 @@ fn fetch_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: environment(),
                 route: route(),
                 limits: FetchLimits {

@@ -137,6 +137,7 @@ pub fn policy() -> GrantPolicy {
         invocation_policy: InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
+                    responses: None,
                     contract: test_responses_contract(),
                     route,
                     limits: FetchLimits {
@@ -160,11 +161,13 @@ pub fn policy() -> GrantPolicy {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
         },
-        responses: Some(crate::model::grant::responses::ResponsesResource {
-            model: "fixture".into(),
-            max_output_tokens: 8,
-            settings: Default::default(),
-        }),
+        responses: Some(
+            hellas_rpc::protocol::invocation::responses::ResponsesResource {
+                model: "fixture".into(),
+                max_output_tokens: 8,
+                settings: Default::default(),
+            },
+        ),
     }
 }
 pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {

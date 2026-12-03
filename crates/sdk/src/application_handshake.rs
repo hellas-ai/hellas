@@ -10,7 +10,7 @@ use hellas_rpc::authentication::{
     encode_response,
 };
 use hellas_wire::{WireCode, WireStatus};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -58,13 +58,27 @@ pub(super) enum Framing {
     ByteStream,
 }
 
-pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+/// A challenge this host issued, waiting for its one response.
+pub(super) struct Issued {
+    pending: PendingAuthentication,
+}
+
+impl Issued {
+    /// The challenge's own expiry on the node's clock, which issued it. The
+    /// response may wait on a person approving a passkey, so it is bounded by
+    /// the lifetime the challenge states, not by the transport deadline.
+    pub(super) fn deadline(&self) -> SystemTime {
+        SystemTime::from(self.pending.challenge().deadline)
+    }
+}
+
+/// Read the client's opening byte and send it a fresh challenge.
+pub(super) async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     node: &NodeCoordinator,
     binding: Digest,
     recv: &mut R,
     send: &mut W,
-    framing: Framing,
-) -> Result<AuthenticatedSession, WireStatus> {
+) -> Result<Issued, WireStatus> {
     if recv.read_u8().await.map_err(|_| denied())? != VERSION {
         return Err(denied());
     }
@@ -77,6 +91,31 @@ pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         &encode_challenge(pending.challenge()).map_err(|_| unavailable())?,
     )
     .await?;
+    Ok(Issued { pending })
+}
+
+/// Issue a challenge and complete authentication with its response, as one
+/// step for a caller whose client proves with its node key.
+pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    node: &NodeCoordinator,
+    binding: Digest,
+    recv: &mut R,
+    send: &mut W,
+    framing: Framing,
+) -> Result<AuthenticatedSession, WireStatus> {
+    let issued = issue(node, binding, recv, send).await?;
+    complete(node, issued, binding, recv, framing).await
+}
+
+/// Read the one response to `issued` and complete authentication.
+pub(super) async fn complete<R: AsyncRead + Unpin>(
+    node: &NodeCoordinator,
+    issued: Issued,
+    binding: Digest,
+    recv: &mut R,
+    framing: Framing,
+) -> Result<AuthenticatedSession, WireStatus> {
+    let Issued { pending } = issued;
     let bytes = read_message(recv).await?;
     // Exactly one response. Returning or cancellation consumes the challenge;
     // a byte stream transitions directly to mux framing after the acknowledgement.
@@ -103,6 +142,39 @@ pub(super) async fn acknowledge<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// The host's challenge on an open exchange. Proving it may wait on a person
+/// approving a passkey, so it is a step of its own between the two network
+/// exchanges, which the caller bounds.
+pub(super) struct Challenged<R, W> {
+    recv: R,
+    send: W,
+    binding: Digest,
+    framing: Framing,
+    challenge: SessionChallenge,
+}
+
+/// Open the exchange and read the host's challenge.
+pub(super) async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    binding: Digest,
+    mut recv: R,
+    mut send: W,
+    framing: Framing,
+) -> Result<Challenged<R, W>, WireStatus> {
+    // QUIC does not expose an opened stream until its first byte is sent.
+    send.write_all(&[VERSION]).await.map_err(|_| denied())?;
+    send.flush().await.map_err(|_| denied())?;
+    let bytes = read_message(&mut recv).await?;
+    let challenge = decode_challenge(&bytes).map_err(|_| denied())?;
+    Ok(Challenged {
+        recv,
+        send,
+        binding,
+        framing,
+        challenge,
+    })
+}
+
+/// Authenticate in one step with a key that answers at once, such as a node key.
 pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authority: AuthorityId,
     binding: Digest,
@@ -112,36 +184,78 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     send: &mut W,
     framing: Framing,
 ) -> Result<(Duration, SessionChallenge), WireStatus> {
-    // QUIC does not expose an opened stream until its first byte is sent.
-    send.write_all(&[VERSION]).await.map_err(|_| denied())?;
-    send.flush().await.map_err(|_| denied())?;
-    let bytes = read_message(recv).await?;
-    let challenge = decode_challenge(&bytes).map_err(|_| denied())?;
-    let proof = key
-        .prove(&challenge, authority, binding, credential.id())
-        .await
-        .map_err(|_| denied())?;
-    // The session's length on the host's clock; the caller places it on its own.
-    let lifetime = challenge
-        .session_expires
-        .0
-        .checked_sub(challenge.issued_at.0)
-        .map(Duration::from_millis)
-        .ok_or_else(denied)?;
-    let response = encode_response(credential, &proof).map_err(|_| denied())?;
-    send_message(send, &response).await?;
-    if matches!(framing, Framing::Substream) {
-        send.shutdown().await.map_err(|_| denied())?;
-    } else {
-        send.flush().await.map_err(|_| denied())?;
+    let mut challenged = challenge(binding, recv, send, framing).await?;
+    let proof = challenged.prove(authority, credential.id(), key).await?;
+    let lifetime = challenged.respond(credential, &proof).await?;
+    Ok((lifetime, challenged.challenge))
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
+    pub(super) async fn prove(
+        &self,
+        authority: AuthorityId,
+        credential: CredentialId,
+        key: SessionKey<'_>,
+    ) -> Result<SessionProof, WireStatus> {
+        key.prove(&self.challenge, authority, self.binding, credential)
+            .await
+            .map_err(|_| denied())
     }
-    if recv.read_u8().await.map_err(|_| denied())? != VERSION {
-        return Err(denied());
+
+    /// The host refuses a response after the challenge's deadline. Judged on
+    /// this client's clock from `started`, read before the exchange opened: it
+    /// starts before the host's, so a live challenge never reads as expired.
+    pub(super) fn live(&self, started: SystemTime, now: SystemTime) -> Result<(), WireStatus> {
+        let lifetime = self
+            .challenge
+            .deadline
+            .0
+            .checked_sub(self.challenge.issued_at.0)
+            .ok_or_else(denied)?;
+        let deadline = started
+            .checked_add(Duration::from_millis(lifetime))
+            .ok_or_else(denied)?;
+        if now >= deadline {
+            return Err(WireStatus::deadline_exceeded(
+                "The authentication challenge expired.",
+            ));
+        }
+        Ok(())
     }
-    if matches!(framing, Framing::Substream) {
-        eof(recv).await?;
+
+    /// Send the proof and read the host's acknowledgement. Returns the
+    /// session's length on the host's clock; the caller places it on its own.
+    pub(super) async fn respond(
+        &mut self,
+        credential: &CredentialSecret,
+        proof: &SessionProof,
+    ) -> Result<Duration, WireStatus> {
+        let lifetime = self
+            .challenge
+            .session_expires
+            .0
+            .checked_sub(self.challenge.issued_at.0)
+            .map(Duration::from_millis)
+            .ok_or_else(denied)?;
+        let response = encode_response(credential, proof).map_err(|_| denied())?;
+        send_message(&mut self.send, &response).await?;
+        if matches!(self.framing, Framing::Substream) {
+            self.send.shutdown().await.map_err(|_| denied())?;
+        } else {
+            self.send.flush().await.map_err(|_| denied())?;
+        }
+        if self.recv.read_u8().await.map_err(|_| denied())? != VERSION {
+            return Err(denied());
+        }
+        if matches!(self.framing, Framing::Substream) {
+            eof(&mut self.recv).await?;
+        }
+        Ok(lifetime)
     }
-    Ok((lifetime, challenge))
+
+    pub(super) fn into_parts(self) -> (R, W, SessionChallenge) {
+        (self.recv, self.send, self.challenge)
+    }
 }
 
 async fn send_message<W: AsyncWrite + Unpin>(send: &mut W, bytes: &[u8]) -> Result<(), WireStatus> {

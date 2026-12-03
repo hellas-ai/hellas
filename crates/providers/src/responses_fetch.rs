@@ -3,7 +3,7 @@ use futures::StreamExt;
 use hellas_adaptors::MAX_SSE_RESPONSE_BYTES;
 use hellas_executor::{FetchProviderError, FetchProviderResponse, FetchProviderResponseHead};
 use reqwest::Url;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument;
@@ -55,6 +55,7 @@ pub async fn execute_responses_request(
     let request = client
         .post(endpoint)
         .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
         .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
         .header("Idempotency-Key", idempotency_key)
         .body(body);
@@ -85,64 +86,32 @@ pub async fn execute_responses_request(
         )));
     }
 
-    let content_type = upstream
+    // The request asks for an event stream, so an undeclared body is read as one
+    // and the projector decides whether it is. Only a declared other type, such
+    // as an HTML or JSON error page sent with a success status, is refused.
+    if upstream
         .headers()
         .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
-    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream")) {
+        .is_some_and(|value| !is_event_stream(value))
+    {
         telemetry.fail("invalid_content_type");
         return Err(FetchProviderError::failed(format!(
-            "{label} returned successful HTTP {status} without text/event-stream content"
+            "{label} returned successful HTTP {status} with a non-event-stream content type"
         )));
     }
 
-    let head = FetchProviderResponseHead {
-        effective_model: effective_model_from_headers(upstream.headers())
-            .inspect_err(|_| telemetry.fail("invalid_response_headers"))?,
-        http: None,
-    };
     Ok(FetchProviderResponse {
-        head,
+        head: FetchProviderResponseHead::default(),
         stream: Box::pin(telemetry.stream(stream_response(upstream, label.to_string(), context))),
     })
 }
 
-/// Codex currently reads the standard `openai-model` response header. The
-/// `x-openai-model` spelling is accepted as its compatibility fallback; the
-/// standard spelling therefore wins when both are present. Repeated values of
-/// either spelling are hostile unless they agree exactly.
-fn effective_model_from_headers(
-    headers: &reqwest::header::HeaderMap,
-) -> Result<Option<String>, FetchProviderError> {
-    let standard = unique_model_header(headers, "openai-model")?;
-    let compatibility = unique_model_header(headers, "x-openai-model")?;
-    Ok(standard.or(compatibility))
-}
-
-fn unique_model_header(
-    headers: &reqwest::header::HeaderMap,
-    name: &'static str,
-) -> Result<Option<String>, FetchProviderError> {
-    let mut value: Option<String> = None;
-    for raw in headers.get_all(name) {
-        let text = raw.to_str().map_err(|_| {
-            FetchProviderError::failed(format!("{name} response header is not valid UTF-8"))
-        })?;
-        if text.is_empty() || text.len() > 256 {
-            return Err(FetchProviderError::failed(format!(
-                "{name} response header must contain 1..=256 UTF-8 bytes"
-            )));
-        }
-        if value.as_deref().is_some_and(|existing| existing != text) {
-            return Err(FetchProviderError::failed(format!(
-                "conflicting duplicate {name} response headers"
-            )));
-        }
-        value = Some(text.to_owned());
-    }
-    Ok(value)
+fn is_event_stream(content_type: &HeaderValue) -> bool {
+    content_type
+        .to_str()
+        .ok()
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 fn stream_response(

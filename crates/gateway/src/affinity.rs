@@ -65,7 +65,7 @@ impl Hints {
         let value = if bytes.is_empty() {
             Value::Null
         } else {
-            match hellas_authority::model::http_usage::unique_json(&bytes) {
+            match hellas_rpc::json::unique_json(&bytes) {
                 Ok(value) => value,
                 Err(_) if !json_content && !looks_json => Value::Null,
                 Err(_) => return Err("model routing requires a JSON request"),

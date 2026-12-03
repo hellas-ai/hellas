@@ -201,6 +201,16 @@ pub enum AdminCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WorkAction {
+    /// Publish fixed-price offers using the named resource's execution limits.
+    Publish {
+        #[arg(long)]
+        resource: String,
+        /// JSON channel policy, price per job, timing and offer bounds.
+        #[arg(long)]
+        terms: PathBuf,
+        #[arg(long)]
+        expected_revision: u64,
+    },
     /// Start a unilateral close of one of this provider's paid channels. The
     /// payer keeps its full response window; the close settles once both
     /// windows have passed.

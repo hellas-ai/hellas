@@ -212,8 +212,8 @@ schema and commits the adapter, driver and egress terms. For example, the curren
 ```
 
 Its manifest ID is `9f9737112657bdad2a126ed2926f01f1c59ab36399750fde43a8ae4c1ab2cc65`.
-The supported schema names are `http_v1`, `stateless_responses_v1` and
-`responses_items_v1`; unsupported schemas deny. The HTTP contract uses
+The supported schema names are `http_v1` and `stateless_responses_v1`;
+unsupported schemas deny. The HTTP contract uses
 `"egress":"request_https"` for the signed request's URL/TLS terms. A contract hash
 never substitutes for independently configured provider/build trust. This Responses
 driver uses bundled public roots and disables proxy inheritance, redirects and automatic
@@ -221,13 +221,12 @@ HTTP retries. Adapter 0.0.3 also removes input-derived error diagnostics. Its ne
 manifest requires explicit caller approval and a new resource revision; approvals of
 older adapter or driver versions do not carry forward.
 
-The current Codex contract uses adapter `codex-responses-0.0.2`, schema
-`responses_items_v1`, driver `codex-responses-driver-0.0.2` and fixed HTTPS egress
-`https://chatgpt.com/backend-api/codex/responses`. Its manifest ID is
-`a4e12aa2a03d6649a5f3864272c203baaa902c386327336a15c7058ba1f2dfa6`.
-Its request and authentication clients share the same proxy/CA/redirect policy;
-refresh errors discard upstream descriptions before logging or persistence. These
-path protections do not establish signed-platform privacy or vendor retention policy.
+An embedding host can configure an `external_responses` upstream with a
+`stateless_responses_v1` contract and set `daemon::Options::open_upstream`.
+The callback receives the configured service and method as a `FetchRoute` and
+the exact `FetchContract`. It selects its own trusted implementation and
+credentials for that route and returns a `FetchRouteEntry`. The daemon checks
+the provider and adaptor binding against the contract before serving requests.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
@@ -379,9 +378,10 @@ hellas share --to hellas-contact:… --resource compute \
 
 `--resource` names a configured resource and defaults to the node's only one;
 its account comes from the node's configuration. `--profile` selects the node
-when more than one is paired. The command derives one pool, allowance and Auth
-grant per (authority, principal, resource). It creates the pool under the
-resource's configured account, then a subject budget with the supplied limits
+when more than one is paired. Each recipient gets one pool per upstream account,
+so sharing another resource on that account uses the same quota. The allowance
+and Auth grant identify the recipient and resource within the authority. The
+command creates the pool under the account, then a subject budget with the supplied limits
 and one job in flight. The allowance admits only that resource, including its
 configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
@@ -533,13 +533,30 @@ as Released and cancels running work and delivery. Grant revocation, expiry
 and resource quarantine stop work under either option. There is no separate
 resource history or document file.
 
-Embedders can build OpenAI Responses resources with
-`hellas_share::openai_document`, then open the same `hellas_sdk::daemon::Core`
-used by the CLI. The iroh listener uses the host's supplied enrollment and root
+Provision an OpenAI Platform Responses resource on the running provider with a private API key file.
+
+```sh
+hellas backend add-responses team --key-file ./platform.key --model configured-model \
+  --max-output-tokens 1024 --max-request-body-bytes 65536 --max-output-events 4096
+```
+
+The last two flags default to 65,536 body bytes and 4,096 streamed events. The
+protocol supports up to 2 MiB and 32,768 events, including the terminal event.
+The same fields are available as `limits.max_request_body_bytes` and
+`limits.max_output_events` on a Responses resource kind.
+
+Embedders use `hellas_share::ResponsesUpstream::configure` to add a Responses
+resource to a daemon document, then open `hellas_sdk::daemon::Core`.
+`hellas_share::prepare_grant` configures the recipient’s budgets and allowances
+and returns a device-bound bundle to store before issuing its credential.
+`hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
+approves a fixed-price job offer for that named Responses resource. The signed
+offer binds its resource ID, exact route, model, settings, output-token ceiling
+and invocation limits. The terms file
+supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
-OpenAI grant resources require a `responses` block, also supplied by the `hellas-share` host
-options. For example, this resource fragment permits text requests for one exact model:
+OpenAI resources require a `responses` block. For example, this resource fragment permits text requests for one exact model:
 
 ```json
 {"responses":{"model":"configured-model","max_output_tokens":1024,"settings":{}}}
@@ -554,6 +571,10 @@ explicit fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` a
 Nonempty `reasoning_efforts` and `reasoning_summaries` sets require an explicit supported
 choice in every request; empty sets forbid explicit values. Configure revised limits
 through `Configure` with the next resource revision, then revise the allowance's selection.
+To change or remove a resource with an enabled paid offer, disable the standing
+policy first or provide matching resource and paid terms together at declarative
+startup. Offers already made keep the terms they were signed with, as they do
+after a price change; disabling the standing policy stops them.
 Work reserves each signed `max_output_tokens` against the output-token meter at every
 shared budget ancestor. After complete transcript verification, it charges the final
 output count and releases the unused reservation. Missing or invalid usage keeps the

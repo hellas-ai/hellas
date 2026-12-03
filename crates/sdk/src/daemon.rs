@@ -22,7 +22,7 @@ mod prepared;
 mod runtime;
 #[cfg(any(test, feature = "integration-tests"))]
 pub mod testing;
-pub use runtime::Options;
+pub use runtime::{OpenUpstream, Options};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
@@ -274,22 +274,31 @@ impl Core {
         } else {
             core.node().resource_configuration().await?
         };
-        if let Some((caller, authorization, policy)) = approval {
-            core.node()
-                .reconcile_paid_policy(&caller, authorization, policy)
-                .await?;
-        }
         if changed {
             let (redacted, secrets) = candidate.document.redacted();
+            let document = ConfigurationDocument {
+                revision,
+                document: serde_json::to_string(&redacted)?,
+                secrets,
+            };
+            if let Some((caller, authorization, policy)) = approval {
+                core.node()
+                    .configure_startup_with_paid(
+                        document,
+                        &configuration,
+                        &caller,
+                        authorization,
+                        policy,
+                    )
+                    .await?;
+            } else {
+                core.node()
+                    .configure_startup(document, &configuration)
+                    .await?;
+            }
+        } else if let Some((caller, authorization, policy)) = approval {
             core.node()
-                .configure_startup(
-                    ConfigurationDocument {
-                        revision,
-                        document: serde_json::to_string(&redacted)?,
-                        secrets,
-                    },
-                    &configuration,
-                )
+                .reconcile_paid_policy(&caller, authorization, policy)
                 .await?;
         }
         core.publish(candidate.activate(&core).await);
@@ -846,6 +855,7 @@ mod tests {
         let home = hellas_private::StoreLocation::for_test(root.path());
         let core = Core::open(
             Options {
+                open_upstream: None,
                 discovery: false,
                 endpoint: None,
                 remote_control: Default::default(),

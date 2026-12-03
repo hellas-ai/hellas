@@ -343,6 +343,7 @@ fn work_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: test_responses_contract(),
                 route: PaidRoute::sealed_route("openai", "responses").unwrap(),
                 limits: FetchLimits {
@@ -489,9 +490,13 @@ async fn start_provider_for(
     let native = if let Some(http) = http {
         document.backends.insert("fetch".into(), http.clone());
         drop(execution);
-        http.open_fetch(signer.clone(), hellas_channel::test_support::context())
-            .await
-            .unwrap()
+        http.open_fetch(
+            signer.clone(),
+            hellas_channel::test_support::context(),
+            None,
+        )
+        .await
+        .unwrap()
     } else {
         hellas_sdk::Backend::fetch(execution, work_policy())
     };
@@ -502,6 +507,7 @@ async fn start_provider_for(
     };
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
+            open_upstream: None,
             discovery: false,
             endpoint,
             remote_control: Default::default(),
@@ -1021,6 +1027,7 @@ async fn payer_daemon_options(case: &PaidScenario<()>) -> hellas_sdk::daemon::Op
         hellas_channel::test_support::context(),
     );
     hellas_sdk::daemon::Options {
+        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),

@@ -57,6 +57,7 @@ async fn fixture() -> Fixture {
 fn options(f: &Fixture) -> Options {
     let home = StoreLocation::for_test(&f.directory.path().join("runtime"));
     Options {
+        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),

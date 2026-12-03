@@ -116,6 +116,36 @@ impl NodeCoordinator {
             .await
     }
 
+    /// A declarative startup may replace both shared resources and their offer.
+    pub async fn configure_startup_with_paid(
+        &self,
+        document: crate::model::grant::configuration::ConfigurationDocument,
+        configuration: &crate::model::grant::configuration::NodeConfiguration,
+        caller: &AuthenticatedCaller,
+        authorization: GrantId,
+        policy: Option<hellas_channel::model::paid_policy::PaidPolicy>,
+    ) -> Result<(), NodeStoreError> {
+        let _changed = self.store.announce();
+        self.checked(
+            caller,
+            authorization,
+            crate::work_store::grant::WORK_PAID_POLICY_CONFIGURE,
+            async |store, now| {
+                store
+                    .configure_with_paid(
+                        document,
+                        configuration,
+                        caller,
+                        authorization,
+                        policy,
+                        now,
+                    )
+                    .await
+            },
+        )
+        .await
+    }
+
     /// Reconcile owner-approved automatic offer terms before starting transports.
     /// Equality is checked under the same writer lock as the commit: a restart
     /// retains the policy revision and salt, including after a lost reply.

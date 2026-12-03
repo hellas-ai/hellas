@@ -48,6 +48,8 @@ pub mod edge_index;
 pub mod fetch;
 #[cfg(feature = "fetch")]
 pub mod http_fetch;
+#[cfg(feature = "fetch")]
+pub mod json;
 pub mod observe;
 #[cfg(feature = "execute")]
 pub mod open;

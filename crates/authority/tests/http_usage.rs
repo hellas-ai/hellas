@@ -88,7 +88,7 @@ fn strict_refuses_missing_duplicate_regressing_and_ambiguous_usage() {
         &b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":8}}\n\n"[..],
         b"data: [DONE]\n\n",
         b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":8}}\n\ndata: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n",
-        b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":8}}\n\ndata: [DONE]\n\ndata: [DONE]\n\n",
+        b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":8}}\n\ndata: [DONE]\n\ndata: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":8}}\n\n",
         br#"{"usage":{"prompt_tokens":1,"completion_tokens":8,"completion_tokens":1}}"#,
         br#"{"usage":{"prompt_tokens":1,"completion_tokens":-1}}"#,
         br#"{"usage":{"prompt_tokens":1,"completion_tokens":3.5}}"#,
@@ -99,29 +99,29 @@ fn strict_refuses_missing_duplicate_regressing_and_ambiguous_usage() {
         for chunk in body.chunks(3){usage.push(chunk);}
         usage.finish();assert!(usage.strict_usage().is_err(),"body {body:?}");
     }
-    let mut unknown = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiChat),
-        Some("text/event-stream"),
-        None,
-    );
-    unknown
-        .push(b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\nfoo: bar\n\n");
-    unknown.finish();
-    assert!(
-        unknown.strict_usage().is_err(),
-        "unknown SSE field accepted"
-    );
     let mut telemetry = UsageDecoder::default();
     telemetry.push(b"data: {\"usage\":{\"input_tokens\":1,\"output_tokens\":8}}\n\ndata: {\"usage\":{\"output_tokens\":7}}\n\n");
     telemetry.finish();
     assert_eq!((telemetry.input, telemetry.output), (Some(1), Some(8)));
 }
 #[test]
-fn responses_requires_its_own_terminal_event() {
-    for ending in ["response.completed", "response.incomplete"] {
-        let body = format!(
+fn responses_meters_only_its_terminal_event() {
+    let terminal = |ending: &str| {
+        format!(
             "event: {ending}\ndata: {{\"type\":\"{ending}\",\"response\":{{\"usage\":{{\"input_tokens\":2,\"output_tokens\":4}}}}}}\n\n"
-        );
+        )
+    };
+    // Unknown events, SSE fields and usage outside the terminal, and frames
+    // after it, cannot change what is metered.
+    let other = "event: response.in_progress\nid: 1\nfuture: x\ndata: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\ndata: {\"type\":\"response.metadata\"}\n\n";
+    for body in [
+        terminal("response.completed"),
+        terminal("response.incomplete"),
+        format!(
+            "{other}{}{other}data: [DONE]\n\n",
+            terminal("response.completed")
+        ),
+    ] {
         let mut u = UsageDecoder::new(
             Mode::Strict(AccountingProfile::OpenaiResponses),
             Some("text/event-stream"),
@@ -129,16 +129,21 @@ fn responses_requires_its_own_terminal_event() {
         );
         u.push(body.as_bytes());
         u.finish();
-        assert_eq!(u.strict_usage(), Ok((2, 4)));
+        assert_eq!(u.strict_usage(), Ok((2, 4)), "{body}");
     }
-    let mut u = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiResponses),
-        Some("text/event-stream"),
-        None,
-    );
-    u.push(b"data: {\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}}\n\ndata: [DONE]\n\n");
-    u.finish();
-    assert!(u.strict_usage().is_err());
+    for body in [
+        "data: {\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}}\n\ndata: [DONE]\n\n".to_string(),
+        terminal("response.completed").repeat(2),
+    ] {
+        let mut u = UsageDecoder::new(
+            Mode::Strict(AccountingProfile::OpenaiResponses),
+            Some("text/event-stream"),
+            None,
+        );
+        u.push(body.as_bytes());
+        u.finish();
+        assert!(u.strict_usage().is_err(), "{body}");
+    }
 }
 #[test]
 fn decompression_errors_and_bombs_never_leave_chargeable_partial_usage() {

@@ -214,7 +214,11 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                         "local".into(),
                         hellas_sdk::BackendEntry {
                             backend: upstream
-                                .open_fetch(signer.clone(), hellas_channel::test_support::context())
+                                .open_fetch(
+                                    signer.clone(),
+                                    hellas_channel::test_support::context(),
+                                    None,
+                                )
                                 .await
                                 .unwrap(),
                             evaluator: None,

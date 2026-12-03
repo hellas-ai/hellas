@@ -115,10 +115,29 @@ pub struct GrantPolicy {
     #[serde(with = "policy_bytes")]
     pub invocation_policy: InvocationPolicy,
     pub https: Option<super::resource::HttpsResource>,
-    pub responses: Option<super::responses::ResponsesResource>,
+    pub responses: Option<hellas_rpc::protocol::invocation::responses::ResponsesResource>,
     pub pricing: super::pricing::Pricing,
 }
 impl GrantPolicy {
+    /// The paid channel signs only its invocation policy. Include the same
+    /// Responses template that the grant signs in its resource terms.
+    pub fn paid_invocation_policy(&self) -> InvocationPolicy {
+        let mut policy = self.invocation_policy.clone();
+        for entry in &mut policy.admissions {
+            if let Admission::Fetch { admission } = entry
+                && admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
+            {
+                admission.responses = self.responses.clone().map(|terms| {
+                    hellas_rpc::protocol::invocation::responses::SharedResponses {
+                        resource: self.resource,
+                        terms,
+                    }
+                });
+            }
+        }
+        policy
+    }
+
     pub fn render_evaluators(&self) -> std::collections::BTreeSet<&str> {
         if let Some(evaluator) = self.backend_evaluator.as_deref() {
             return [evaluator].into();
@@ -190,7 +209,10 @@ impl GrantPolicy {
         let https = fetch
             .iter()
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::HttpV1);
-        if responses != self.responses.is_some() || https != self.https.is_some() {
+        if responses != self.responses.is_some()
+            || https != self.https.is_some()
+            || fetch.iter().any(|a| a.responses.is_some())
+        {
             return Err(GrantError::Malformed);
         }
         if (self.responses.is_some() || self.https.is_some())

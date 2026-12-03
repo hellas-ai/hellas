@@ -170,22 +170,13 @@ impl Usage {
             }
             None => (line, &b""[..]),
         };
-        match field {
-            b"data" => {
-                if !self.frame.is_empty() {
-                    self.frame.push(b'\n');
-                }
-                self.frame.extend_from_slice(value);
+        // Every other field (`event`, `id`, `retry` and fields SSE does not
+        // define) is transport metadata that cannot change billing.
+        if field == b"data" {
+            if !self.frame.is_empty() {
+                self.frame.push(b'\n');
             }
-            // `event`, `id` and `retry` are transport metadata. `retry` values
-            // are ignored rather than validated so a malformed hint cannot
-            // change billing or fault the route.
-            b"event" | b"id" | b"retry" => {}
-            _ => {
-                if matches!(self.mode, Mode::Strict(_)) {
-                    self.fail(UsageFault::Malformed);
-                }
-            }
+            self.frame.extend_from_slice(value);
         }
     }
     pub fn finish(&mut self) {
@@ -220,26 +211,18 @@ impl Usage {
     fn parse(&mut self, bytes: &[u8]) {
         let strict = matches!(self.mode, Mode::Strict(_));
         let bytes = bytes.trim_ascii();
+        // `[DONE]` ends a chat stream. A Responses stream ends on its own
+        // terminal event and may still send it.
         if bytes == b"[DONE]" {
-            if matches!(
-                self.mode,
-                Mode::Strict(AccountingProfile::OpenaiResponses | AccountingProfile::None)
-            ) {
-                self.fail(UsageFault::Malformed);
-                return;
+            if self.mode != Mode::Strict(AccountingProfile::OpenaiResponses) {
+                self.sentinel = true;
             }
-            if self.sentinel && strict {
-                self.fail(UsageFault::Malformed);
-            }
-            self.sentinel = true;
             return;
         }
-        if self.sentinel && strict {
-            self.fail(UsageFault::Malformed);
-            return;
-        }
+        // Frames after the end are read, but only usage there is refused.
+        let after_end = self.sentinel;
         let value = if strict {
-            unique_json(bytes)
+            hellas_rpc::json::unique_json(bytes)
         } else {
             serde_json::from_slice::<Value>(bytes)
         };
@@ -265,16 +248,17 @@ impl Usage {
                 .or_else(|| value.pointer("/response/usage")),
             Mode::Strict(AccountingProfile::OpenaiChat) => value.get("usage"),
             Mode::Strict(AccountingProfile::OpenaiResponses) => {
-                if self.sse {
-                    if matches!(
-                        value.get("type").and_then(Value::as_str),
-                        Some("response.completed" | "response.incomplete" | "response.failed")
-                    ) {
-                        self.sentinel = true;
-                    }
+                if !self.sse {
+                    value.get("usage")
+                } else if matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("response.completed" | "response.incomplete" | "response.failed")
+                ) {
+                    // Usage counts only from the terminal event.
+                    self.sentinel = true;
                     value.pointer("/response/usage")
                 } else {
-                    value.get("usage")
+                    None
                 }
             }
             Mode::Strict(AccountingProfile::None) => None,
@@ -289,7 +273,7 @@ impl Usage {
             return;
         }
         self.usage_chunks += 1;
-        if strict && self.usage_chunks > 1 {
+        if strict && (after_end || self.usage_chunks > 1) {
             self.fail(UsageFault::Malformed);
             return;
         }
@@ -554,76 +538,12 @@ pub fn decode_request_body<'a>(
     }
 }
 
-/// Parse JSON while rejecting duplicate keys at any depth.
-pub fn unique_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
-    serde_json::from_slice::<UniqueValue>(bytes).map(|v| v.0)
-}
-
 /// Extract the exact, bounded model identifier from a parsed request.
 pub fn request_model(value: &Value) -> Result<Option<&str>, &'static str> {
     match value.get("model") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(model)) if !model.is_empty() && model.len() <= 1024 => Ok(Some(model)),
         _ => Err("invalid model identifier"),
-    }
-}
-
-// serde_json normally keeps the last duplicate object field. Strict accounting
-// rejects that ambiguity before any usage field can be interpreted.
-struct UniqueValue(Value);
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = UniqueValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON without duplicate keys")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::from(v)))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = vec![];
-                while let Some(v) = seq.next_element::<UniqueValue>()? {
-                    out.push(v.0);
-                }
-                Ok(UniqueValue(Value::Array(out)))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, UniqueValue>()? {
-                    if out.insert(key, value.0).is_some() {
-                        return Err(serde::de::Error::custom("duplicate JSON key"));
-                    }
-                }
-                Ok(UniqueValue(Value::Object(out)))
-            }
-        }
-        d.deserialize_any(Visitor)
     }
 }
 

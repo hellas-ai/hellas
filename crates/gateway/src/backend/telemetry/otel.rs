@@ -93,8 +93,6 @@ impl Inference {
             gen_ai.provider.name = "hellas",
             gen_ai.request.model = %model,
             gen_ai.response.model = tracing::field::Empty,
-            gen_ai.response.id = tracing::field::Empty,
-            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
             gen_ai.request.stream = streaming,
             gen_ai.request.max_tokens = canonical.sampling.max_output_tokens.map(i64::from),
             gen_ai.request.temperature = canonical.sampling.temperature.map(f64::from),
@@ -180,21 +178,6 @@ impl Inference {
             }
         }
         match event {
-            OutputEvent::Adaptor(hellas_rpc::output::AdaptorEvent::CodexResponses(
-                hellas_rpc::output::CodexResponsesEvent::Completed(completed),
-            )) => {
-                self.span
-                    .record("gen_ai.response.id", &completed.response_id);
-                if let Some(model) = &completed.server_model {
-                    self.response_model(model);
-                }
-                if let Some(details) = &completed.usage.input_tokens_details
-                    && let Ok(count) = i64::try_from(details.cached_tokens)
-                {
-                    self.span
-                        .record("gen_ai.usage.cache_read.input_tokens", count);
-                }
-            }
             OutputEvent::Finished { stop_reason, usage } => {
                 if let Some(usage) = usage {
                     for (attribute, kind, count) in [

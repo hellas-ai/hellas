@@ -101,3 +101,60 @@ async fn local_and_iroh_sessions_await_the_same_external_authenticator() {
     drop(local);
     listener.shutdown().await.unwrap();
 }
+
+/// The transport deadline bounds the host, not the owner: an approval slower
+/// than it still opens a session, and a host that never answers is a timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn handshake_deadline_bounds_the_host_not_the_owner_approval() {
+    let f = fixture().await;
+    let prompt = Prompt::new();
+    let key = ROOT.passkey();
+    let (server_config, client_config) = tls_configs();
+    let socket = f.directory.path().join("approval.sock");
+    let listener = f.service.bind_local(&socket, server_config).unwrap();
+    let silent_socket = f.directory.path().join("silent.sock");
+    let _silent = tokio::net::UnixListener::bind(&silent_socket).unwrap();
+
+    let context = hellas_channel::test_support::context();
+    let approved = connect_local(
+        &context,
+        &socket,
+        client_config.clone(),
+        "localhost".try_into().unwrap(),
+        authority(),
+        &f.secret,
+        SessionKey::Passkey(&prompt),
+    );
+    tokio::pin!(approved);
+    tokio::select! {
+        result = &mut approved => panic!("returned before owner approval: {:?}", result.err()),
+        entered = prompt.entered.acquire() => entered.unwrap().forget(),
+    }
+    // Started after the prompt appeared, so its timeout means the owner has
+    // taken longer than a whole transport deadline.
+    let unanswered = connect_local(
+        &context,
+        &silent_socket,
+        client_config,
+        "localhost".try_into().unwrap(),
+        authority(),
+        &f.secret,
+        SessionKey::Passkey(&key),
+    );
+    let unanswered = tokio::select! {
+        result = &mut approved => panic!("returned before owner approval: {:?}", result.err()),
+        unanswered = unanswered => unanswered,
+    };
+    assert_eq!(unanswered.err().unwrap().code(), WireCode::DeadlineExceeded);
+    assert!(!prompt.dropped.load(Ordering::SeqCst));
+    prompt.approved.add_permits(1);
+
+    let (client, _) = approved.await.unwrap();
+    client
+        .get_host_status(read_request(ROOT_GRANT))
+        .await
+        .unwrap();
+    drop(client);
+    listener.shutdown().await.unwrap();
+}

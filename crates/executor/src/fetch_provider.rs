@@ -15,7 +15,6 @@ pub type FetchProviderStream =
 /// the selected projector decides which claims are valid and may be signed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchProviderResponseHead {
-    pub effective_model: Option<String>,
     pub http: Option<HttpResponseHead>,
 }
 
@@ -27,7 +26,7 @@ pub struct HttpResponseHead {
 
 impl FetchProviderResponseHead {
     pub const fn is_empty(&self) -> bool {
-        self.effective_model.is_none() && self.http.is_none()
+        self.http.is_none()
     }
 }
 

@@ -28,6 +28,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 use crate::application_handshake as handshake;
+pub mod admin;
 mod admission;
 pub mod bootstrap;
 mod content;
@@ -37,6 +38,7 @@ pub mod profile;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const HANDSHAKE_EXPIRED: &str = "The node control handshake timed out.";
+const CHALLENGE_EXPIRED: &str = "The authentication challenge expired.";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -172,17 +174,33 @@ impl NodeControl {
         };
         let transport = checked_transport(connection)?;
         let binding = binding(&transport)?;
-        let authenticating = async {
+        // The transport deadline bounds the exchange up to the challenge. The
+        // response may wait on the owner approving a passkey, so the
+        // challenge's own lifetime bounds it.
+        let issuing = async {
             let (mut send, mut recv) = transport
                 .connection()
                 .accept_bi()
                 .await
                 .map_err(|_| denied())?;
-            let session = handshake::accept(
+            let issued = handshake::issue(&self.node, binding, &mut recv, &mut send).await?;
+            Ok::<_, WireStatus>((send, recv, issued))
+        };
+        let (mut send, mut recv, issued) = handshake::bounded(
+            issuing,
+            self.node.context().sleep(HANDSHAKE_TIMEOUT),
+            HANDSHAKE_EXPIRED,
+        )
+        .await
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
+        .inspect_err(|status| tracing::warn!(%status, "remote control handshake failed"))?;
+        let expires = issued.deadline();
+        let authenticating = async {
+            let session = handshake::complete(
                 &self.node,
+                issued,
                 binding,
                 &mut recv,
-                &mut send,
                 handshake::Framing::Substream,
             )
             .await?;
@@ -195,11 +213,11 @@ impl NodeControl {
         };
         let (session, _slot) = handshake::bounded(
             authenticating,
-            self.node.context().sleep(HANDSHAKE_TIMEOUT),
-            HANDSHAKE_EXPIRED,
+            self.node.context().sleep_until(expires),
+            CHALLENGE_EXPIRED,
         )
         .await
-        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, CHALLENGE_EXPIRED))
         .inspect_err(|status| tracing::warn!(%status, "remote control handshake failed"))?;
         drop(peer_slot);
         drop(handshake_slot);
@@ -220,7 +238,9 @@ impl NodeControl {
         let _slot = self.local_slots.try_acquire().map_err(|_| {
             WireStatus::new(WireCode::ResourceExhausted, "node control is at capacity")
         })?;
-        let authenticating = async {
+        // As for iroh: the transport deadline ends at the challenge, the
+        // challenge's lifetime bounds the response.
+        let issuing = async {
             let (stream, context) =
                 hellas_wire::tls::accept(stream, config, HostControl::ALPN.as_bytes())
                     .await
@@ -228,33 +248,49 @@ impl NodeControl {
             let binding =
                 session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
             let (mut recv, mut send) = tokio::io::split(stream);
-            let session = handshake::accept(
-                &self.node,
-                binding,
-                &mut recv,
-                &mut send,
-                handshake::Framing::ByteStream,
-            )
-            .await?;
-            handshake::acknowledge(&mut send, handshake::Framing::ByteStream).await?;
-            Ok::<_, WireStatus>((recv.unsplit(send), context, session, binding))
+            let issued = handshake::issue(&self.node, binding, &mut recv, &mut send).await?;
+            Ok::<_, WireStatus>((recv, send, context, binding, issued))
         };
-        let (stream, context, session, binding) = handshake::bounded(
-            authenticating,
+        let (mut recv, mut send, context, binding, issued) = handshake::bounded(
+            issuing,
             self.node.context().sleep(HANDSHAKE_TIMEOUT),
             HANDSHAKE_EXPIRED,
         )
         .await?;
-        let transport =
-            hellas_wire::local::transport(stream, hellas_wire::mux::Role::Server, context)
-                .map_err(|_| unavailable())?;
+        let expires = issued.deadline();
+        let authenticating = async {
+            let session = handshake::complete(
+                &self.node,
+                issued,
+                binding,
+                &mut recv,
+                handshake::Framing::ByteStream,
+            )
+            .await?;
+            handshake::acknowledge(&mut send, handshake::Framing::ByteStream).await?;
+            Ok::<_, WireStatus>(session)
+        };
+        let session = handshake::bounded(
+            authenticating,
+            self.node.context().sleep_until(expires),
+            CHALLENGE_EXPIRED,
+        )
+        .await?;
+        let transport = hellas_wire::local::transport(
+            recv.unsplit(send),
+            hellas_wire::mux::Role::Server,
+            context,
+        )
+        .map_err(|_| unavailable())?;
         serve(transport, self.session(session, binding)).await
     }
 }
 
 /// Connect to a native socket/pipe with explicit server trust and an application
 /// credential. Same-UID admission is never substituted for either proof.
-/// Connecting and authenticating share one handshake deadline on `context`.
+/// The handshake deadline on `context` bounds each exchange with the host,
+/// not the proof: a passkey proof waits on a person, and the caller bounds
+/// that wait.
 pub async fn connect_local(
     context: &commonware_runtime::tokio::Context,
     path: impl AsRef<std::path::Path>,
@@ -270,25 +306,39 @@ pub async fn connect_local(
     ),
     WireStatus,
 > {
+    let started = context.current();
     let connecting = async {
         let stream = hellas_wire::local::connect_stream(path)
             .await
             .map_err(|_| unavailable())?;
-        connect_tls(stream, config, server, authority, credential, key).await
+        challenge_tls(stream, config, server).await
     };
-    handshake::bounded(
+    let mut challenged = handshake::bounded(
         connecting,
         context.sleep(HANDSHAKE_TIMEOUT),
         HANDSHAKE_EXPIRED,
     )
-    .await
+    .await?;
+    let proof = challenged
+        .exchange
+        .prove(authority, credential.id(), key)
+        .await?;
+    challenged.exchange.live(started, context.current())?;
+    handshake::bounded(
+        challenged.exchange.respond(credential, &proof),
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await?;
+    challenged.into_client()
 }
 
 /// Authenticate a connection dialed to the caller's independently trusted server
 /// identity. Neither authority nor transport binding is learned from the challenge.
 /// Reconnect after expiry or any handshake failure; this function never retries.
 /// Keep the returned transport with its client; no credential is retained in it.
-/// The handshake ends at its deadline on `context`.
+/// As for [`connect_local`], the handshake deadline on `context` bounds each
+/// exchange with the host and the caller bounds the proof.
 pub async fn connect_iroh(
     context: &commonware_runtime::tokio::Context,
     connection: Connection,
@@ -299,37 +349,39 @@ pub async fn connect_iroh(
     let mut close = CloseConnection(Some(connection.clone()));
     let transport = checked_transport(connection)?;
     let binding = binding(&transport)?;
-    let authenticating = async {
-        let (mut send, mut recv) = transport
+    let started = context.current();
+    let challenging = async {
+        let (send, recv) = transport
             .connection()
             .open_bi()
             .await
             .map_err(|_| denied())?;
-        handshake::connect(
-            authority,
-            binding,
-            credential,
-            key,
-            &mut recv,
-            &mut send,
-            handshake::Framing::Substream,
-        )
-        .await
+        handshake::challenge(binding, recv, send, handshake::Framing::Substream).await
     };
-    let (_, challenge) = handshake::bounded(
-        authenticating,
+    let mut challenged = handshake::bounded(
+        challenging,
         context.sleep(HANDSHAKE_TIMEOUT),
         HANDSHAKE_EXPIRED,
     )
     .await
     .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))?;
+    let proof = challenged.prove(authority, credential.id(), key).await?;
+    challenged.live(started, context.current())?;
+    handshake::bounded(
+        challenged.respond(credential, &proof),
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await
+    .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))?;
+    let (_, _, challenge) = challenged.into_parts();
     close.0 = None;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
 
 /// Connect local TLS before sending any application credential. The supplied trust
 /// store, server name and authority must be independently configured by the caller.
-/// Unbounded: the caller bounds the handshake once.
+/// Unbounded: the caller bounds the exchanges with the host.
 pub async fn connect_tls<S>(
     stream: S,
     config: Arc<hellas_wire::tls::ClientConfig>,
@@ -347,26 +399,69 @@ pub async fn connect_tls<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let mut challenged = challenge_tls(stream, config, server).await?;
+    let proof = challenged
+        .exchange
+        .prove(authority, credential.id(), key)
+        .await?;
+    challenged.exchange.respond(credential, &proof).await?;
+    challenged.into_client()
+}
+
+/// A local TLS connection holding the host's challenge.
+struct TlsChallenge<R, W> {
+    exchange: handshake::Challenged<R, W>,
+    context: hellas_wire::TransportContext,
+}
+
+async fn challenge_tls<S>(
+    stream: S,
+    config: Arc<hellas_wire::tls::ClientConfig>,
+    server: hellas_wire::tls::ServerName<'static>,
+) -> Result<
+    TlsChallenge<
+        impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    >,
+    WireStatus,
+>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (stream, context) =
         hellas_wire::tls::connect(stream, config, server, HostControl::ALPN.as_bytes())
             .await
             .map_err(|_| denied())?;
     let binding = session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
-    let (mut recv, mut send) = tokio::io::split(stream);
-    let (_, challenge) = handshake::connect(
-        authority,
-        binding,
-        credential,
-        key,
-        &mut recv,
-        &mut send,
-        handshake::Framing::ByteStream,
-    )
-    .await?;
-    let transport =
-        hellas_wire::local::transport(recv.unsplit(send), hellas_wire::mux::Role::Client, context)
-            .map_err(|_| unavailable())?;
-    Ok((HostControlClientImpl::new(transport), challenge))
+    let (recv, send) = tokio::io::split(stream);
+    let exchange =
+        handshake::challenge(binding, recv, send, handshake::Framing::ByteStream).await?;
+    Ok(TlsChallenge { exchange, context })
+}
+
+impl<R, W> TlsChallenge<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    fn into_client(
+        self,
+    ) -> Result<
+        (
+            HostControlClientImpl<hellas_wire::mux::MuxTransport>,
+            SessionChallenge,
+        ),
+        WireStatus,
+    > {
+        let (recv, send, challenge) = self.exchange.into_parts();
+        let transport = hellas_wire::local::transport(
+            tokio::io::join(recv, send),
+            hellas_wire::mux::Role::Client,
+            self.context,
+        )
+        .map_err(|_| unavailable())?;
+        Ok((HostControlClientImpl::new(transport), challenge))
+    }
 }
 
 /// Serves an authenticated session until it fails, idles or reaches its expiry
