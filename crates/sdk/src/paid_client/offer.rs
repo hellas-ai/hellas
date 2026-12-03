@@ -416,17 +416,19 @@ fn expected_delegation(
     }
 }
 
-/// Asks the provider for a quote. The session's `timeout`, or the chain's
-/// recovery bound without one, is the one deadline of the quote: source
-/// selection and an unavailable provider are both asked until it, and the
-/// provider's last cause is the error when it passes.
+/// Asks the provider for a quote. The earlier of the caller's deadline and
+/// the session's `timeout` (or the chain's recovery bound without one) is the
+/// one deadline of the quote: source selection and an unavailable provider
+/// are both asked until it, and the provider's last cause is the error when
+/// it passes.
 pub async fn request_paid_quote(
     args: &PaidWorkOptions,
     endpoint: &Endpoint,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
+    caller_deadline: Option<std::time::SystemTime>,
 ) -> Result<PaidQuote> {
-    let deadline = args.context.current() + args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
+    let deadline = args.deadline(caller_deadline, OBSERVATION_MAX_AGE);
     Box::pin(quote(args, endpoint, signer, owner, deadline)).await
 }
 

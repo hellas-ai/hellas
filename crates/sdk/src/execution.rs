@@ -549,7 +549,11 @@ pub async fn open_paid_session(
     owner: std::sync::Arc<crate::client_owner::ClientOwner>,
     funding: crate::paid_client::SessionFundingOptions,
     open: PaidOpen<'_>,
+    deadline: Option<SystemTime>,
 ) -> Result<PaidWorkSession> {
+    if deadline.is_some_and(|at| options.context.current() >= at) {
+        return Err(RequestStopped::Deadline.into());
+    }
     let PaidOpen::Attempt(job, attempt) = open else {
         let (job, quote, allow_funding) = match open {
             PaidOpen::Job(job, quote) => (Some(job), quote.cloned(), true),
@@ -567,6 +571,7 @@ pub async fn open_paid_session(
                 before_open: None,
             },
             funding,
+            deadline,
         ))
         .await?);
     };
@@ -607,6 +612,7 @@ pub async fn open_paid_session(
             })),
         },
         funding,
+        deadline,
     ))
     .await?;
     let descriptor = session.descriptor();

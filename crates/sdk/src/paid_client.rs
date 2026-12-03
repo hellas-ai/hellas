@@ -159,6 +159,17 @@ pub(crate) async fn within<T>(
 }
 
 impl PaidWorkOptions {
+    /// The earlier of the caller's deadline and this session's `timeout`
+    /// (or `default` without one), read once per operation.
+    fn deadline(
+        &self,
+        caller: Option<std::time::SystemTime>,
+        default: Duration,
+    ) -> std::time::SystemTime {
+        let own = self.context.current() + self.timeout.unwrap_or(default);
+        caller.map_or(own, |at| at.min(own))
+    }
+
     pub fn journal_root(&self) -> StoreLocation {
         self.config
             .chain
@@ -546,15 +557,17 @@ impl PaidWorkSession {
                 before_open: None,
             },
             funding,
+            None,
         ))
     }
 
     /// `before_open` runs after selected-policy admission and application
     /// reservation, so a refusal there leaves no signature and no reservation
-    /// behind. The session's `timeout`, or [`OPEN_TIMEOUT`] without one, is the
-    /// one deadline of the whole open, read once here: every stage, from
-    /// source selection to the initial observation, shares it, and its expiry
-    /// is [`PaidClientError::Timeout`] wherever it lands.
+    /// behind. The earlier of the caller's deadline and the session's
+    /// `timeout` (or [`OPEN_TIMEOUT`] without one) is the one deadline of the
+    /// whole open: every stage, from source selection to the initial
+    /// observation, shares it, and its expiry is [`PaidClientError::Timeout`]
+    /// wherever it lands.
     pub(crate) async fn open_inner(
         args: PaidWorkOptions,
         endpoint: Endpoint,
@@ -562,9 +575,10 @@ impl PaidWorkSession {
         owner: Arc<ClientOwner>,
         intent: OpenIntent<'_>,
         funding: SessionFundingOptions,
+        caller_deadline: Option<std::time::SystemTime>,
     ) -> Result<Self> {
         let context = args.context.clone();
-        let deadline = context.current() + args.timeout.unwrap_or(OPEN_TIMEOUT);
+        let deadline = args.deadline(caller_deadline, OPEN_TIMEOUT);
         within(
             &context,
             Some(deadline),

@@ -16,6 +16,7 @@ fn gateway_waits_for_slow_funding_finality() {
                 &case.endpoint,
                 &client_settlement(),
                 case.owner.principal(),
+                None,
             )
             .await
             .unwrap();

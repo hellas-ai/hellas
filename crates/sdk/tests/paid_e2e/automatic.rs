@@ -796,15 +796,15 @@ async fn compute_and_settle_inner(
     provider
         .offer_held
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut unavailable_args = options.clone();
-    unavailable_args.timeout = Some(Duration::from_millis(100));
+    let budget = Duration::from_millis(100);
     let context = hellas_channel::test_support::context();
     let started = context.current();
     let error = hellas_sdk::paid_client::request_paid_quote(
-        &unavailable_args,
+        &options,
         endpoint,
         key,
         FRIEND.principal(),
+        Some(started + budget),
     )
     .await
     .unwrap_err();
@@ -818,7 +818,7 @@ async fn compute_and_settle_inner(
         "bounded quote expiry: {error}"
     );
     let elapsed = context.current().duration_since(started).unwrap();
-    assert!(elapsed >= unavailable_args.timeout.unwrap());
+    assert!(elapsed >= budget);
     provider
         .offer_held
         .store(false, std::sync::atomic::Ordering::SeqCst);

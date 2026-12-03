@@ -3,7 +3,7 @@
 use super::{
     AttemptError, Completed, Controls, Delivery, ExecutionAttempt, ExecutionError,
     ExecutionObservers, ExecutionSession, ExecutionTarget, ExecutionTerms, PaidOpen, Result, Stop,
-    Terminal, before_proposal, open_paid_session, within,
+    Terminal, before_proposal, open_paid_session, unless_stopped, within,
 };
 use crate::job::Job;
 use crate::{BackendState, gateway_work::WorkRequest};
@@ -67,27 +67,25 @@ impl Executor {
                         ..
                     } = paid.as_ref();
                     let open = |open| {
-                        open_paid_session(
-                            options.clone(),
-                            endpoint.clone(),
-                            settlement_key.clone(),
-                            owner.clone(),
-                            self.funding,
-                            open,
+                        unless_stopped(
+                            &stop,
+                            None,
+                            Box::pin(open_paid_session(
+                                options.clone(),
+                                endpoint.clone(),
+                                settlement_key.clone(),
+                                owner.clone(),
+                                self.funding,
+                                open,
+                                deadline,
+                            )),
                         )
                     };
                     let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
                     let terms = ExecutionTerms::Paid { price: job.price() };
                     let mut completed = match self.attempt {
                         None => {
-                            let mut session = before_proposal(
-                                context,
-                                deadline,
-                                &stop,
-                                None,
-                                open(PaidOpen::Job(job, None)),
-                            )
-                            .await??;
+                            let mut session = open(PaidOpen::Job(job, None)).await??;
                             let run = ExecutionSession::Paid(&mut session)
                                 .run(&request, terms, signer, controls, None)
                                 .await;
@@ -106,14 +104,8 @@ impl Executor {
                                 if attempt.inspect()?.terminal == Terminal::Rejected {
                                     return Err(ExecutionError::Terminal);
                                 }
-                                let mut session = before_proposal(
-                                    context,
-                                    deadline,
-                                    &stop,
-                                    None,
-                                    open(PaidOpen::Attempt(job, &mut attempt)),
-                                )
-                                .await??;
+                                let mut session =
+                                    open(PaidOpen::Attempt(job, &mut attempt)).await??;
                                 let run = ExecutionSession::Paid(&mut session)
                                     .run(&request, terms, signer, controls, Some(&mut attempt))
                                     .await;

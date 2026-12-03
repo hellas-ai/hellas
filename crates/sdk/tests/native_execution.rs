@@ -183,6 +183,7 @@ async fn open_attempt(
         owner,
         funding,
         hellas_sdk::execution::PaidOpen::Attempt(&job, attempt),
+        None,
     )
     .await
 }
@@ -252,6 +253,7 @@ async fn check_other_enrollment_refused(
             endpoint,
             &client_settlement(),
             FRIEND.principal(),
+            None,
         )
         .await
         .expect_err("quote from another enrollment")
@@ -892,6 +894,7 @@ async fn check_gateway_quote(
         &endpoint,
         &settlement,
         owner.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -1064,7 +1067,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
             .await
             .unwrap();
             let mut backend = core.execution().backend("buyer").unwrap().clone();
-            let error = backend.quote().await.unwrap_err();
+            let error = backend.quote(None).await.unwrap_err();
             assert!(
                 matches!(
                     error,
@@ -1327,6 +1330,7 @@ async fn paid_fixture_for(
         &endpoint,
         &client_settlement(),
         FRIEND.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -1559,6 +1563,7 @@ async fn paid_finish(case: PaidScenario) {
         &endpoint,
         &client_settlement(),
         owner.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -1924,6 +1929,7 @@ async fn paid_finish(case: PaidScenario) {
         owner.clone(),
         SessionFundingOptions::default(),
         hellas_sdk::execution::PaidOpen::Job(&job, Some(&retained_quote)),
+        None,
     )
     .await
     .err()
@@ -1950,6 +1956,7 @@ async fn paid_finish(case: PaidScenario) {
             owner.clone(),
             SessionFundingOptions::default(),
             hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
+            None,
         ),
     )
     .await

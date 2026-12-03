@@ -480,6 +480,7 @@ pub struct PaidBackend {
 impl PaidBackend {
     async fn quote(
         &self,
+        deadline: Option<std::time::SystemTime>,
     ) -> Result<crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
         if let Some(quote) = self.cached_quote() {
             return Ok(quote);
@@ -489,6 +490,7 @@ impl PaidBackend {
             &self.endpoint,
             &self.settlement_key,
             self.owner.principal(),
+            deadline,
         )
         .await?;
         *self.quote.lock().unwrap() = Some(quote.clone());
@@ -503,7 +505,7 @@ impl PaidBackend {
         match &self.policy {
             Some(policy) => Ok((policy.clone(), self.options.expected_price)),
             None => {
-                let quote = self.quote().await?;
+                let quote = self.quote(None).await?;
                 Ok((
                     quote.policy.invocation_policy.clone(),
                     quote.policy.fixed_price,
@@ -643,11 +645,12 @@ impl Backend {
     /// price and can execute without requesting another quote.
     pub async fn quote(
         &mut self,
+        deadline: Option<std::time::SystemTime>,
     ) -> Result<Option<crate::paid_client::PaidQuote>, crate::paid_client::PaidClientError> {
         let BackendState::Paid(paid) = &mut self.state else {
             return Ok(None);
         };
-        let quote = paid.quote().await?;
+        let quote = paid.quote(deadline).await?;
         paid.options.expected_price = quote.policy.fixed_price;
         paid.policy = Some(quote.policy.invocation_policy.clone());
         Ok(Some(quote))
@@ -1235,6 +1238,7 @@ impl Backend {
                             })),
                         },
                         PaidOpen::Job(&job, cached.as_ref()),
+                        None,
                     )
                     .await?;
                     session

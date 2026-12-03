@@ -645,8 +645,8 @@ impl TargetArgs {
 }
 
 impl ResolvedBackend {
-    async fn quote_price(&mut self) -> super::CliResult<u64> {
-        let Some(quote) = self.backend.quote().await? else {
+    async fn quote_price(&mut self, deadline: Option<SystemTime>) -> super::CliResult<u64> {
+        let Some(quote) = self.backend.quote(deadline).await? else {
             return Ok(0);
         };
         print_quote(&quote);
@@ -815,7 +815,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = within(&context.context, deadline, target.quote_price()).await?;
+            let price = target.quote_price(deadline).await?;
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -1006,7 +1006,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         )
         .await?;
         let result = async {
-            let price = within(&context.context, deadline, target.quote_price()).await?;
+            let price = target.quote_price(deadline).await?;
             let policy = target.backend.policy().cloned();
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
