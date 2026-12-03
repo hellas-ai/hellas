@@ -11,9 +11,9 @@ use hellas_rpc::pb::{
         self as pb, ActivityEvent, FinalizationEvent, FinalizedBlock as ProtoFinalizedBlock,
         FinalizedSnapshot, GetConsensusInfoResponse, GetFinalizationResponse,
         GetFinalizedBlockResponse, GetLatestBlockResponse, GetRelayInfoResponse,
-        GetStateRootResponse, GetValidatorsResponse, NotarizationEvent, NotarizeEvent,
-        NullificationEvent, NullifyEvent, SubmitTxOutcome as ProtoSubmitTxOutcome,
-        SubmitTxResponse, SubmitWorkResponseRequest, activity_event, submit_tx_request,
+        GetValidatorsResponse, NotarizationEvent, NotarizeEvent, NullificationEvent, NullifyEvent,
+        SubmitTxOutcome as ProtoSubmitTxOutcome, SubmitTxResponse, SubmitWorkResponseRequest,
+        activity_event, submit_tx_request,
     },
     services::light_client::{LightClientHandler, LightClientServer},
 };
@@ -332,19 +332,6 @@ where
                 event
             },
         )))
-    }
-
-    fn get_state_root(
-        &self,
-        _request: pb::GetStateRootRequest,
-    ) -> impl Future<Output = Result<GetStateRootResponse, WireStatus>> + Send {
-        let client = self.client.clone();
-        async move {
-            let state_root = client.get_state_root().await.map_err(WireStatus::from)?;
-            Ok(GetStateRootResponse {
-                state_root: state_root.map(|root| root.to_vec()),
-            })
-        }
     }
 
     fn get_finalization(

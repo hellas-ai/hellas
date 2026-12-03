@@ -161,10 +161,6 @@ impl EdgeIndex {
                 indexed_through_height: read.proof.height,
                 indexed_through_payload: read.proof.payload.clone(),
                 complete_through_snapshot: true,
-                observed_head: Some(ObservedHead {
-                    height: read.proof.height,
-                    payload: read.proof.payload.clone(),
-                }),
                 observed_at_ms: read.proof.observed_at_ms,
                 retained_from_height: read.proof.height,
             }),

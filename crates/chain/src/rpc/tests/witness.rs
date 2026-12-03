@@ -118,7 +118,6 @@ impl LightClient for ObservedClient {
     }
 
     forward! {
-        get_state_root() -> Option<Digest>;
         get_plain_objects(request: GetObjectProofsRequest) -> hellas_rpc::pb::chain::GetObjectsResponse;
         get_finalization(payload: Digest) -> Option<Vec<u8>>;
         get_latest_block() -> Option<LatestBlock>;
@@ -480,6 +479,27 @@ fn owner_cursor_pages_remain_complete_while_every_page_has_a_new_finalized_root(
             }
         }
         assert_eq!(ids.len(), 129);
+        fixture.stop().await;
+    });
+}
+
+#[test]
+fn latest_archived_and_applied_roots_can_differ() {
+    run_qmdb(|runtime| async move {
+        let fixture = fixture(runtime).await;
+        let archived = fixture.remote.get_latest_block().await.unwrap().unwrap();
+        let applied = fixture
+            .remote
+            .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        assert_eq!(archived.payload, fixture.archived.digest());
+        assert_eq!(applied.payload, fixture.applied.digest());
+        assert!(archived.height > applied.height);
+        assert_ne!(archived.state_root, applied.state_root);
+        assert_eq!(applied.state_root, fixture.database.read().await.root());
         fixture.stop().await;
     });
 }

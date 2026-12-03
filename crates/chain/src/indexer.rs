@@ -1,3 +1,5 @@
+#[cfg(feature = "indexer-api")]
+pub(crate) mod archive_head;
 #[cfg(any(test, feature = "full-node"))]
 mod retention;
 #[cfg(feature = "indexer-api")]
@@ -57,6 +59,7 @@ pub(crate) async fn init<E, P, H>(
     start: Start<Scheme, Digest, HellasBlock>,
     provider: P,
     epocher: H,
+    #[cfg(feature = "indexer-api")] archive_head: Option<archive_head::ArchiveHead>,
 ) -> (ArchiveActor<E, P, H>, ChainIndexer, Option<Height>)
 where
     E: BufferPooler + Clock + Metrics + Spawner + Storage + CryptoRng,
@@ -73,6 +76,8 @@ where
         config,
         (),
         floor.clone(),
+        #[cfg(feature = "indexer-api")]
+        archive_head.clone(),
     )
     .await;
     let blocks = retention::open::<_, HellasBlock>(
@@ -81,8 +86,32 @@ where
         config,
         (),
         floor.clone(),
+        #[cfg(feature = "indexer-api")]
+        archive_head.clone(),
     )
     .await;
+    // Recover the same selector used by marshal, even when execution is far
+    // behind. A missing tip block can be repaired after a crash.
+    #[cfg(feature = "indexer-api")]
+    if let Some(head) = &archive_head {
+        use commonware_consensus::marshal::store::{Blocks as _, Certificates as _};
+        if let Some(height) = certificates.last_index() {
+            let cert = certificates
+                .get(commonware_storage::archive::Identifier::Index(height.get()))
+                .await
+                .expect("read archived tip certificate")
+                .expect("archive tip certificate missing");
+            let digest = cert.proposal.payload;
+            head.certificate(height.get(), digest);
+            if let Some(block) = blocks
+                .get(commonware_storage::archive::Identifier::Key(&digest))
+                .await
+                .expect("read archived tip block")
+            {
+                head.block(height.get(), digest, block.timestamp());
+            }
+        }
+    }
     let (actor, marshal, processed) = MarshalActor::init(
         context.child("marshal"),
         certificates,

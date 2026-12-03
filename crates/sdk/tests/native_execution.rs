@@ -1137,14 +1137,11 @@ async fn paid_fixture_for(
         },
     )
     .await;
-    // Paid parties refuse certified state that falls behind the local
-    // clock, so the chain certifies while a test seals nothing.
-    devnet.keep_certifying();
     let provider_node = devnet.full_node(0).clone();
 
     // Each owner delegates its allocation to its node's settlement key,
     // submitted through a validator URL by a client with no node.
-    devnet.seal().await;
+    let first_timestamp = devnet.seal().await.timestamp();
     let (provider_funding, _) = delegate_allocation(
         devnet.allocations(),
         &PROVIDER_OWNER,
@@ -1163,7 +1160,11 @@ async fn paid_fixture_for(
             hellas_chain::SubmitTxOutcome::Enqueued
         );
     }
-    devnet.seal().await;
+    // A paid quote with a response wait needs two measured block intervals.
+    // Seed three certificates before the idle producer can race the fixture.
+    devnet.seal_at(first_timestamp + 100).await;
+    devnet.seal_at(first_timestamp + 200).await;
+    devnet.keep_certifying();
 
     // The owner stores standing policy once; no client route or channel exists.
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
@@ -1383,6 +1384,11 @@ async fn paid_setup(
     let mut options = options;
     if never_catches_up {
         options.timeout = Some(Duration::from_millis(250));
+        // Fresh funding first selects a source with a certified applied block.
+        relays
+            .source
+            .tips_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     relays
         .source
@@ -1401,20 +1407,16 @@ async fn paid_setup(
         SessionFundingOptions::default(),
     );
     tokio::pin!(open);
-    // A completed typed timeout is the expected result in the outage case;
-    // it need not lose a scheduling race to the proof-attempt observer.
     if never_catches_up {
         let error = (&mut open).await.err().expect("proof reads remain bounded");
-        // A payer posting collateral scopes it from a certified height,
-        // so it asks for no quote while no proof can be read.
         assert!(
             matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::MissingState(
-                    "a certified height to bound the deposit scope"
-                )
+                hellas_sdk::paid_client::PaidClientError::Owner(
+                    hellas_sdk::client_owner::ClientOwnerError::Timeout(budget)
+                ) if Some(budget) == options.timeout
             ),
-            "typed proof read refusal: {error}"
+            "expected source selection to exhaust the funding deadline: {error}"
         );
         assert!(
             approvals.0.lock().unwrap().is_empty(),
@@ -1619,7 +1621,7 @@ async fn paid_finish(case: PaidScenario) {
             hellas_sdk::paid_client::PaidClientError::Query(
                 hellas_chain::QueryError::ReadUnavailableTimeout { timeout, reason }
             ) if *timeout == source_timeout
-                && reason.contains("chain is at height 2 but the journal requires ")
+                && reason.contains("applied state is at height 2 but the journal requires ")
         ),
         "expected a below-floor source timeout: {error}",
     );

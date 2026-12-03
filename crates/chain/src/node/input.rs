@@ -17,11 +17,20 @@ impl FinalizedInput {
         }
     }
 
-    pub(super) async fn accept(&self, incoming: &FinalizedBlock) -> Result<(), Error> {
+    pub(super) async fn accept(
+        &self,
+        incoming: &FinalizedBlock,
+        source: Option<&replication::Sources>,
+    ) -> Result<(), Error> {
         self.readiness.running()?;
-        let block = self.readiness.observe(&self.trust, incoming)?;
-        let proof = crate::finality_proof::FinalityProof::decode(&incoming.snapshot.finalization)
+        let (block, proof) = self.trust.verify(incoming)?;
+        let height = proof
+            .certified_height(incoming.snapshot.height)
             .map_err(invalid)?;
+        self.readiness.advance(Some(height), 0);
+        if let Some(source) = source {
+            source.observe(height);
+        }
         self.archive.accept_verified_proof(block, proof).await?;
         Ok(())
     }

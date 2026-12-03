@@ -35,18 +35,13 @@ message EdgeIndexSnapshot {
  EdgeIndexProofBundle block_proof = 4;
 }
 
-message EdgeIndexObservedHead {
- uint64 height = 1;
- string payload = 2;
-}
-
 message EdgeIndexIndexCoverage {
  uint32 schema_version = 1;
  uint64 indexed_from_height = 2;
  uint64 indexed_through_height = 3;
  string indexed_through_payload = 4;
  bool complete_through_snapshot = 5;
- optional EdgeIndexObservedHead observed_head = 6;
+ reserved 6; // The index checkpoint carries no observation of a source; see GET /api/v1/status.
  uint64 observed_at_ms = 7;
  uint64 retained_from_height = 8;
 }
@@ -323,4 +318,46 @@ message EdgeIndexPendingAnswer {
  EdgeIndexParserAbsent absent = 2;
  EdgeIndexParserInvalid invalid = 3;
  }
+}
+
+// A finalized block a component has reached.
+message EdgeIndexCheckpoint {
+ uint64 height = 1;
+ string payload = 2;
+}
+
+enum EdgeIndexExecutionState {
+ EDGE_INDEX_EXECUTION_STATE_UNSPECIFIED = 0;
+ EDGE_INDEX_EXECUTION_STATE_CATCHING_UP = 1;
+ EDGE_INDEX_EXECUTION_STATE_READY = 2;
+ EDGE_INDEX_EXECUTION_STATE_HALTED = 3;
+}
+
+// GET /api/v1/status: how far each component of this indexer has got.
+// An operational report, not a proof. Each value is sampled from what its
+// component already holds; components are sampled independently.
+message EdgeIndexIndexerStatus {
+ uint32 schema_version = 1;
+ string network_id = 2;
+ string trust_sha256 = 3;
+ EdgeIndexExecutionState state = 4;
+ // Newest finalization certificate in the block archive: what
+ // /api/v1/blocks/latest serves. Absent while the archive is empty.
+ optional EdgeIndexCheckpoint archive = 5;
+ // Block time of that archive block, Unix milliseconds. Absent until the
+ // block itself is archived.
+ optional uint64 archive_block_time_ms = 6;
+ // Newest block whose state is committed. Coin, object and address reads
+ // answer at this checkpoint.
+ EdgeIndexCheckpoint executed = 7;
+ // Newest block published to the EdgeIndex, the transaction locator and the
+ // saved block proofs, which commit together. Absent before the first
+ // publication.
+ optional uint64 edge_index_height = 8;
+ // Highest finalized height verified from a remote source since this process
+ // started. Absent until a source has answered.
+ optional uint64 observed_height = 9;
+ // Live source subscriptions that delivered a verified block within the
+ // feed idle timeout (20 s).
+ uint32 recent_sources = 10;
 }

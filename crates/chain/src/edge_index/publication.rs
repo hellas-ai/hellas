@@ -12,13 +12,18 @@ use commonware_cryptography::Digestible;
 use commonware_glue::stateful::db::ManagedDb;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone)]
 pub(crate) struct Publication {
     pub(crate) index: EdgeIndex,
     pub(crate) verifier: Arc<ProofVerifier>,
     pub(crate) archive: ChainIndexer,
+    pub(crate) published: Arc<AtomicU64>,
+    pub(crate) archive_head: crate::indexer::archive_head::ArchiveHead,
 }
 impl Publication {
     /// Publication can be one block ahead of Marshal's durable acknowledgment.
@@ -91,6 +96,8 @@ impl Publication {
                 return Err("historical indexing requires a directory indexed from genesis".into());
             }
         }
+        self.published
+            .fetch_max(checkpoint.height().get(), Ordering::Release);
         Ok(())
     }
 
@@ -148,7 +155,10 @@ impl Publication {
             intent.proof,
             ProofQuery::Block(FinalizedBlockQuery::Height(block.height().get())),
         )?;
-        self.index.store.publish_intent()
+        self.index.store.publish_intent()?;
+        self.published
+            .fetch_max(block.height().get(), Ordering::Release);
+        Ok(())
     }
 
     pub(crate) async fn owner_proof<E: Context + Spawner + Send + Sync + 'static>(

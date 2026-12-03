@@ -430,11 +430,6 @@ mod tests {
             )))
         }
 
-        async fn get_state_root(
-            &self,
-        ) -> Result<Option<hellas_chain::domain::Digest>, hellas_chain::QueryError> {
-            unreachable!()
-        }
         async fn get_finalization(
             &self,
             _: hellas_chain::domain::Digest,

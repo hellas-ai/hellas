@@ -21,6 +21,8 @@ pub(crate) mod replication;
 #[cfg(feature = "indexer-api")]
 mod startup;
 pub(crate) mod transport;
+#[cfg(feature = "indexer-api")]
+pub(crate) use replication::SourceStatus;
 pub use transport::FullNode;
 
 /// One bounded ChainSync recovery cycle: idle subscription, maximum retry,
@@ -310,7 +312,10 @@ pub(super) enum Trust {
     ),
 }
 impl Trust {
-    fn verify(&self, incoming: &FinalizedBlock) -> Result<HellasBlock, Error> {
+    fn verify(
+        &self,
+        incoming: &FinalizedBlock,
+    ) -> Result<(HellasBlock, crate::finality_proof::FinalityProof), Error> {
         let block = FinalizedBlockView::decode(incoming)
             .map_err(invalid)?
             .block()
@@ -344,7 +349,7 @@ impl Trust {
                     .map_err(invalid)?;
             }
         }
-        Ok(block)
+        Ok((block, proof))
     }
 }
 impl commonware_cryptography::certificate::Provider for Trust {
@@ -511,6 +516,9 @@ impl Core {
         }
         crate::execution::pipeline::verify_floor(&plan, &network.trust)?;
         let startup = plan.sync_height();
+        #[cfg(feature = "indexer-api")]
+        let archive_head = matches!(indexing, Indexing::On { .. })
+            .then(crate::indexer::archive_head::ArchiveHead::default);
         let (actor, indexer, processed) = crate::indexer::init(
             context.child("archive"),
             "chain",
@@ -518,6 +526,8 @@ impl Core {
             plan.marshal_start(genesis.clone()),
             network.trust.clone(),
             network.trust.clone(),
+            #[cfg(feature = "indexer-api")]
+            archive_head.clone(),
         )
         .await;
         #[cfg(feature = "indexer-api")]
@@ -551,6 +561,8 @@ impl Core {
                     index,
                     verifier: verifier.clone(),
                     archive: indexer.clone(),
+                    published: Default::default(),
+                    archive_head: archive_head.expect("indexed archive tracks its tip"),
                 })
             }
         };
@@ -754,18 +766,5 @@ impl Core {
         }))
     }
 }
-impl Readiness {
-    fn observe(&self, trust: &Trust, incoming: &FinalizedBlock) -> Result<HellasBlock, Error> {
-        let block = trust.verify(incoming)?;
-        let proof = crate::finality_proof::FinalityProof::decode(&incoming.snapshot.finalization)
-            .map_err(invalid)?;
-        let height = proof
-            .certified_height(incoming.snapshot.height)
-            .map_err(invalid)?;
-        self.advance(Some(height), 0);
-        Ok(block)
-    }
-}
-
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests;

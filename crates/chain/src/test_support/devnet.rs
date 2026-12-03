@@ -961,10 +961,9 @@ impl Sealer {
                 node.view()
                     .unwrap()
                     .client()
-                    .get_state_root()
-                    .await
-                    .unwrap(),
-                Some(root)
+                    .committed_root_for_test()
+                    .await,
+                root
             );
         }
         block

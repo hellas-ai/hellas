@@ -8,7 +8,7 @@ license.workspace = true
 # Opt in to tests that start local nodes or exercise complete host processes.
 integration-tests = []
 default = []
-otel = ["hellas-rpc?/otel"]
+otel = ["dep:opentelemetry", "hellas-rpc?/otel"]
 # Chain/light-client domain vocabulary: settlement keys and transactions.
 domain = [
     "dep:hellas-auth",
@@ -195,6 +195,7 @@ hellas-rpc = { workspace = true, optional = true, features = ["chain"] }
 hellas-wire = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true, features = ["tls-ring"] }
+opentelemetry = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 prometheus-client = { workspace = true, optional = true }
 prost = { version = "0.14", default-features = false, features = [

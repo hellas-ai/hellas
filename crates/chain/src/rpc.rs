@@ -72,6 +72,11 @@ enum TransactionIngress {
 }
 
 impl LocalLightClient {
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn executed_cursor(&self) -> OwnerCursor {
+        self.owner_index.cursor()
+    }
+
     #[cfg(feature = "validator")]
     pub fn new(
         databases: UtxoDatabase<commonware_runtime::tokio::Context>,
@@ -126,6 +131,11 @@ impl LocalLightClient {
         self.runtime = Some(runtime);
         self.history = Some(history);
         self
+    }
+
+    #[cfg(all(feature = "full-node", any(test, feature = "test-support")))]
+    pub(crate) async fn committed_root_for_test(&self) -> Digest {
+        self.databases.read().await.root()
     }
 
     fn require_ready(&self) -> Result<(), QueryError> {
@@ -764,11 +774,6 @@ impl LightClient for LocalLightClient {
             Some((owner, after.map(crate::domain::ObjectKey::id))),
         )
         .await
-    }
-
-    async fn get_state_root(&self) -> Result<Option<Digest>, QueryError> {
-        self.require_ready()?;
-        Ok(Some(self.databases.read().await.root()))
     }
 
     async fn get_finalization(&self, payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {

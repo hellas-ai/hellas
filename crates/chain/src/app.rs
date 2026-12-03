@@ -268,8 +268,6 @@ pub struct Application {
     #[cfg(feature = "full-node")]
     genesis_allocations: Arc<Vec<(SettlementKey, u64)>>,
     #[cfg(feature = "full-node")]
-    finalized_height: Registered<Gauge>,
-    #[cfg(feature = "full-node")]
     timestamp_ahead: Registered<Counter>,
     owner_index: OwnerIndex,
     #[cfg(feature = "full-node")]
@@ -308,9 +306,9 @@ impl Application {
         E: StorageContext + Spawner,
     {
         #[cfg(feature = "full-node")]
-        let finalized_height = context.register(
-            "finalized_height",
-            "Highest finalized block height",
+        let executed_height = context.register(
+            "executed_height",
+            "Height of the locally committed execution checkpoint",
             Gauge::default(),
         );
         #[cfg(feature = "full-node")]
@@ -328,14 +326,14 @@ impl Application {
         .await;
         let genesis = HellasBlock::genesis(genesis_leader, state_root, sync_target, genesis_digest);
         let owner_index = OwnerIndex::new(network, &genesis, genesis_allocations.clone());
+        #[cfg(feature = "full-node")]
+        let owner_index = owner_index.with_executed_height(executed_height);
         Self {
             #[cfg(feature = "full-node")]
             network,
             genesis,
             #[cfg(feature = "full-node")]
             genesis_allocations: Arc::new(genesis_allocations),
-            #[cfg(feature = "full-node")]
-            finalized_height,
             #[cfg(feature = "full-node")]
             timestamp_ahead,
             owner_index,
@@ -575,8 +573,6 @@ where
                 block.owner_root(),
                 "certified owner root differs from durable state"
             );
-            self.finalized_height
-                .set(i64::try_from(block.height().get()).unwrap_or(i64::MAX));
             // Readers woken by publication must see this block's owner cursor.
             self.owner_index.publish_cursor(block);
             if let Some(publication) = &self.publication {
@@ -852,6 +848,7 @@ mod tests {
 
     #[test]
     fn finalized_notification_observes_the_published_owner_cursor() {
+        use commonware_runtime::Metrics as _;
         use std::{
             future::Future as _,
             sync::Mutex,
@@ -928,6 +925,7 @@ mod tests {
                 &database,
             )
             .await;
+            assert!(runtime.encode().contains("app_executed_height 1"));
             task.abort();
             let _ = task.await;
             assert_eq!(

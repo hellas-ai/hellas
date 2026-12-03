@@ -14,6 +14,7 @@ provisioned genesis and trust files. The origin remains loopback-only. It serves
 - `GET /api/v1/channels/{edge_id}?payload={payload}`
 - WebSocket `/api/v1/edge-index/rpc`, the separate `hellas.chain.v1.EdgeIndex`
   service in `proto/hellas/chain/v1/edge_index.proto`.
+- `GET /api/v1/status`: how far the indexer has got (`IndexerStatus`, below).
 
 HTTP supports GET/HEAD, JSON by default, and the existing protobuf Accept types.
 Errors have the same negotiation and carry `IndexError`, including available
@@ -33,6 +34,24 @@ checkpoint height; there is no state-retention window or retention setting.
 Durable data inconsistencies return 500 `index_corrupt`, and storage failures
 return 500 `index_storage_error`; RPC maps both to `Internal`. Admission, deadline
 and scan-budget exhaustion remain transient 503 responses.
+
+`/api/v1/status` reports each component separately: `archive` is the newest
+finalization certificate in the block archive (what `/api/v1/blocks/latest`
+serves) with its block time, `executed` is the newest block whose state is
+committed (coin, object and address reads answer there), `edge_index_height` is
+the newest EdgeIndex publication (edges, transaction locator, saved block
+proofs), and `observed_height` is the highest finalized height verified from a
+remote source since the process started, with `recent_sources` counting the
+source feeds that delivered a verified block within the 20 s feed idle timeout.
+`state` is `halted` once execution has stopped, `ready` when this process has
+seen a finalized block and execution and the EdgeIndex are within 8 blocks of
+the newest height it knows, and `catching_up` otherwise. It is an operational
+report, not a proof, and it reads only state the components already hold. The
+same values are exported as the `hellas.indexer.height{component}`,
+`hellas.indexer.gap{upstream,downstream}`, `hellas.indexer.archive.block_time`
+and `hellas.indexer.sources.recent` gauges. A halted indexer exits and is
+restarted, so a client that cannot reach the route should say so rather than
+assume a state.
 
 Closed-channel details, every edge event, transaction locator and opening/closing
 certificate remain available. Historical block and transaction proof routes are

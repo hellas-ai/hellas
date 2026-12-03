@@ -1472,6 +1472,10 @@ fn cli_buys_a_paid_job_end_to_end() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
+            assert!(
+                case.quote.observed_block_ms.is_some(),
+                "the CLI requires a certified block interval for its response wait"
+            );
             let root = case.root.path().to_path_buf();
             let state = root.join("cli-buyer");
             std::fs::create_dir_all(&state).unwrap();
@@ -1514,6 +1518,8 @@ fn cli_buys_a_paid_job_end_to_end() {
             for validator in &case.relays.urls {
                 command.arg("--validator").arg(validator);
             }
+            // The command driver now owns the block cadence and seals queued payments.
+            case.devnet.stop_certifying().await;
             let output = sealing_while(&mut case.devnet, PAID_JOB_SEAL_PERIOD, command.output())
                 .await
                 .unwrap();
