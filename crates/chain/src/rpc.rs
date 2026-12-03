@@ -132,7 +132,14 @@ impl LocalLightClient {
         self
     }
 
-    #[cfg(all(feature = "full-node", any(test, feature = "test-support")))]
+    // Callers: the devnet harness and the node's integration tests.
+    #[cfg(all(
+        feature = "full-node",
+        any(
+            feature = "test-support",
+            all(test, any(feature = "validator", feature = "integration-tests"))
+        )
+    ))]
     pub(crate) async fn committed_root_for_test(&self) -> Digest {
         self.databases.read().await.root()
     }
