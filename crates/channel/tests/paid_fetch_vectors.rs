@@ -203,6 +203,7 @@ fn terminal_payload() -> Vec<u8> {
             input_tokens: Some(12),
             output_tokens: Some(2),
             total_tokens: Some(14),
+            cached_input_tokens: None,
         }),
     })
     .expect("a legal terminal payload")
@@ -341,10 +342,10 @@ fn golden_fetch_invocation_digests_are_pinned() {
         "4e56b8846ef9ed640603ddbd90bef8ba1f829b6b564abdca67e38f6a3f087e9c",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
         "aa49541c28982ea369fa43f39029f85af2d0b0d59193b364b5afb07dc10cca02",
-        "61a3e63abfd6f6a92d7a003f2c0bca2aafbb2f1fbabbb7dfbb1efd03a6bb2d41",
-        "697be6f6da0deeb3ae3a9cc9ed013b409b5fdb4f93da521cb8ba31eca85c8fb0",
-        "14ed1a2d2542a52c780a295dc8eb7d378b2636c1b735e2d09183dd889f95781b",
-        "fc24eec1cfa0ae83a77010d77404a406df52e939a7e3334978b03901ad7f45d8",
+        "ad7b130c59fbbd380625a03990c4d6bf2c5246a43dc1c37a704c37ae969209d7",
+        "065dabf3d16e5fcd2b53c9819fe159d816e24310430de4e98464b6a4d47667d0",
+        "dc4141d7e6927046127a5755e2098ae35f896c8246f3fa42bac86670c92df143",
+        "e5fcb9531e3eeba4a1c6ac367243c13e4647bdcd9077346a906d3daebe719443",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

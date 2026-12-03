@@ -563,7 +563,7 @@ async fn request_bodies_never_enter_provider_journals() {
                 .await
                 .unwrap(),
             Step::Finish => {
-                node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+                node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
                     .await
             }
             Step::Rotate => node.store.rotate().await.unwrap(),
@@ -648,7 +648,7 @@ async fn revising_terms_cannot_reset_spending() {
     node.dispatch(FRIEND, ids::FRIEND_GRANT, &first)
         .await
         .unwrap();
-    node.finish(&first, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&first, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
@@ -805,7 +805,7 @@ async fn ownership_recovery_preserves_spent_usage_pending_jobs_and_nonce_history
         &mut store,
         (finished.channel_id, finished_id),
         GrantOutcome::Failed,
-        Usage::Observed(Charge([1, 0, 0, 0, 0])),
+        Usage::Observed(Charge([1, 0, 0, 0, 0, 0])),
         false,
         1000,
     )

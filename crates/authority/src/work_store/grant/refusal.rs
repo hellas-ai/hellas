@@ -55,6 +55,7 @@ fn limit_to_wire(limit: &Limit) -> GrantLimit {
             Meter::OutputTokens => GrantMeter::OutputTokens,
             Meter::DeviceMillis => GrantMeter::DeviceMillis,
             Meter::UsdMicros => GrantMeter::UsdMicros,
+            Meter::CachedInputTokens => GrantMeter::CachedInputTokens,
         } as i32,
         window: window as i32,
         amount: limit.amount,
@@ -70,6 +71,7 @@ pub fn limit_from_wire(limit: &GrantLimit) -> Option<Limit> {
         GrantMeter::OutputTokens => Meter::OutputTokens,
         GrantMeter::DeviceMillis => Meter::DeviceMillis,
         GrantMeter::UsdMicros => Meter::UsdMicros,
+        GrantMeter::CachedInputTokens => Meter::CachedInputTokens,
     };
     let window = match GrantWindow::try_from(limit.window).ok()? {
         GrantWindow::Unspecified => return None,

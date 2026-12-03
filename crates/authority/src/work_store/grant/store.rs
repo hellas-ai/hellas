@@ -31,8 +31,15 @@ pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
 #[cfg(test)]
 mod tests;
 
-// Includes a maximum-depth dispatch audit record and terminal/accounting growth.
-pub(super) const TERMINAL_HEADROOM: usize = 5376;
+// Includes a maximum-depth dispatch audit record and terminal/accounting
+// growth: every budget ancestor's calendar counters may grow to nine-byte
+// CBOR integers.
+pub(super) const TERMINAL_HEADROOM: usize = 2736
+    + crate::model::grant::budget::MAX_BUDGET_PATH_LEN
+        * Meter::ALL.len()
+        * Window::CALENDAR.len()
+        * 2
+        * 8;
 pub(crate) const MAX_OPEN_JOBS: usize = ledger::MAX_CONCURRENT as usize;
 // Every admitted job can still require Dispatch + Terminal, plus the frame
 // crossing the soft boundary. These metadata records fit the common byte tail.
@@ -631,8 +638,9 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 }
 
 /// Application-specific resource and token constraints remain in authority.
-/// A metered generation reserves its output-token bound and one input token
-/// (see `budget::overran`).
+/// A metered generation reserves its output-token bound and one token on each
+/// input meter, so a used-up input or cached-input budget refuses the next
+/// request (see `budget::overran`).
 pub(super) fn resource_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
@@ -643,7 +651,8 @@ pub(super) fn resource_charge(
 /// What a metered generation is charged when it settles without verified
 /// usage: the vendor may have processed all of its input, so the input
 /// charged is at least the request's own size in bytes (for text, tokens are
-/// never more than bytes). `None` for work that is not a metered generation.
+/// never more than bytes), all of it uncached since nothing reported a cache
+/// hit. `None` for work that is not a metered generation.
 pub(crate) fn unverified_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
@@ -653,6 +662,7 @@ pub(crate) fn unverified_charge(
         return Ok(None);
     }
     charge.set(Meter::InputTokens, request_bytes.max(1));
+    charge.set(Meter::CachedInputTokens, 0);
     Ok(Some(charge))
 }
 
@@ -709,6 +719,7 @@ fn metered(
     if output > 0 {
         charge.set(Meter::OutputTokens, output);
         charge.set(Meter::InputTokens, 1);
+        charge.set(Meter::CachedInputTokens, 1);
     }
     Ok((charge, request_bytes as u64))
 }

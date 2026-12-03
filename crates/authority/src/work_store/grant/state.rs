@@ -80,7 +80,7 @@ impl Default for ResourceHealth {
 /// It names the frame format, so a journal written under different semantics
 /// is refused at the boundary instead of being reinterpreted. Bump it with
 /// any change to [`Frame`] or [`Change`] that is not readable as written.
-pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v6";
+pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v7";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Frame {
@@ -1027,7 +1027,7 @@ fn verify(
 
 /// Snapshots retain accounting, health and enabled/disabled paid policy semantics.
 /// Refuse pre-v7 state even when rotation removed every old frame.
-const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v7";
+const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v8";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {

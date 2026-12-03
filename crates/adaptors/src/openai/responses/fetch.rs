@@ -192,8 +192,23 @@ enum TextPart {
 
 #[derive(Deserialize)]
 struct TerminalResponse {
-    usage: Option<Usage>,
+    usage: Option<VendorUsage>,
     incomplete_details: Option<IncompleteDetails>,
+}
+
+/// The vendor reports cached input inside `input_tokens`, with the cached
+/// share as a detail.
+#[derive(Deserialize)]
+struct VendorUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    input_tokens_details: Option<InputTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct InputTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -461,6 +476,14 @@ impl ResponsesProjector {
         let usage = response
             .usage
             .filter(|usage| usage.output_tokens.is_some())
+            .map(|usage| Usage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+                cached_input_tokens: usage
+                    .input_tokens_details
+                    .and_then(|details| details.cached_tokens),
+            })
             .ok_or_else(|| fetch_failed("Responses terminal has no output token usage"))?;
         self.terminal = Some(OutputEvent::Finished {
             stop_reason,

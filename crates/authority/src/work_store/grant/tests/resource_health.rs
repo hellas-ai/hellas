@@ -87,7 +87,7 @@ async fn an_observed_overrun_quarantines_the_resource() {
         settle(
             &mut node,
             1,
-            Usage::Observed(Charge([1, 0, 9, 0, 0])),
+            Usage::Observed(Charge([1, 0, 9, 0, 0, 0])),
             false,
         )
         .await;
@@ -111,7 +111,7 @@ async fn unverified_results_pause_their_own_grant_and_a_success_does_not_reset_t
         // Fail, succeed cheaply, fail, fail: the success does not wipe the faults.
         for (nonce, usage, fault) in [
             (1, Usage::Unknown, true),
-            (2, Usage::Observed(Charge([1, 1, 2, 0, 0])), false),
+            (2, Usage::Observed(Charge([1, 1, 2, 0, 0, 0])), false),
             (3, Usage::Unknown, true),
             (4, Usage::Unknown, true),
         ] {
@@ -219,7 +219,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     settle(
         &mut node,
         1,
-        Usage::Observed(Charge([1, 0, 99, 0, 0])),
+        Usage::Observed(Charge([1, 0, 99, 0, 0, 0])),
         false,
     )
     .await;
@@ -266,7 +266,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     settle(
         &mut node,
         2,
-        Usage::Observed(Charge([1, 0, 2, 0, 0])),
+        Usage::Observed(Charge([1, 0, 2, 0, 0, 0])),
         false,
     )
     .await;
@@ -327,7 +327,7 @@ async fn accepted_policy_history_survives_current_policy_changes() {
             .unwrap(),
         &original
     );
-    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     assert_eq!(node.used(BudgetNode::Machine, Meter::Requests), 1);
     node.store.rotate().await.unwrap();

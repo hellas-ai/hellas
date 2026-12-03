@@ -38,6 +38,14 @@ pub enum UsageFault {
     Compression,
 }
 type Observer = Arc<dyn Fn(&Value) + Send + Sync>;
+/// A complete usage report under a strict profile. `input` includes the
+/// `cached` input the vendor served from its prompt cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrictUsage {
+    pub input: u64,
+    pub cached: Option<u64>,
+    pub output: u64,
+}
 #[derive(Default)]
 pub struct Usage {
     pub sse: bool,
@@ -196,17 +204,18 @@ impl Usage {
         }
         self.finished = true;
     }
-    pub fn strict_usage(&self) -> Result<(u64, u64), UsageFault> {
+    pub fn strict_usage(&self) -> Result<StrictUsage, UsageFault> {
         if let Some(fault) = self.fault {
             return Err(fault);
         }
         if !self.finished || self.usage_chunks != 1 || (self.sse && !self.sentinel) {
             return Err(UsageFault::Missing);
         }
-        Ok((
-            self.input.ok_or(UsageFault::Missing)?,
-            self.output.ok_or(UsageFault::Missing)?,
-        ))
+        Ok(StrictUsage {
+            input: self.input.ok_or(UsageFault::Missing)?,
+            cached: self.cached,
+            output: self.output.ok_or(UsageFault::Missing)?,
+        })
     }
     fn parse(&mut self, bytes: &[u8]) {
         let strict = matches!(self.mode, Mode::Strict(_));
@@ -293,13 +302,24 @@ impl Usage {
                     .or_else(|| usage.get("output_tokens")),
             ),
         };
-        let values = [
-            input,
-            output,
-            usage
+        // A strict profile reads only its own cached-input detail, which is
+        // part of its input count.
+        let cached = match self.mode {
+            Mode::Strict(AccountingProfile::OpenaiChat) => {
+                usage.pointer("/prompt_tokens_details/cached_tokens")
+            }
+            Mode::Strict(AccountingProfile::OpenaiResponses) => {
+                usage.pointer("/input_tokens_details/cached_tokens")
+            }
+            _ => usage
                 .get("cache_read_input_tokens")
                 .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
                 .or_else(|| usage.pointer("/input_tokens_details/cached_tokens")),
+        };
+        let values = [
+            input,
+            output,
+            cached,
             usage
                 .get("cache_creation_input_tokens")
                 .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))

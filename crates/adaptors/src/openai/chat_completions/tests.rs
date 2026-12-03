@@ -104,6 +104,7 @@ fn render_response_accepts_raw_assistant_message() {
             input_tokens: Some(3),
             output_tokens: Some(2),
             total_tokens: Some(5),
+            cached_input_tokens: None,
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {
@@ -182,6 +183,7 @@ fn stream_event_renders_usage_and_done() {
                     input_tokens: Some(1),
                     output_tokens: Some(2),
                     total_tokens: Some(3),
+                    cached_input_tokens: None,
                 }),
             },
         )

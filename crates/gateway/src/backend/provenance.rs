@@ -74,6 +74,7 @@ pub(super) fn usage(input_tokens: u32, output_tokens: u64) -> Usage {
         input_tokens: Some(input),
         output_tokens: Some(output_tokens),
         total_tokens: Some(input.saturating_add(output_tokens)),
+        cached_input_tokens: None,
     }
 }
 

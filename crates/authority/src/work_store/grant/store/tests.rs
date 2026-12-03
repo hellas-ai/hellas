@@ -148,7 +148,7 @@ async fn checkpoint_bound_covers_every_commit_and_replay_matches_live_state() {
                     store.release(channel, work, UnixMillis(now)).await.unwrap();
                 } else {
                     let (outcome, usage) = if next(2) == 0 {
-                        let usage = Usage::Observed(Charge([1, 0, 2, 0, 0]));
+                        let usage = Usage::Observed(Charge([1, 0, 2, 0, 0, 0]));
                         (GrantOutcome::Failed, usage)
                     } else {
                         (GrantOutcome::Indeterminate, Usage::Unknown)

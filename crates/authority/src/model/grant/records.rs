@@ -200,7 +200,7 @@ impl GrantPolicy {
         if self.pricing.rates.as_ref().is_some_and(|rates| {
             rates
                 .iter()
-                .any(|rate| !self.supports(rate.meter) || rate.meter == Meter::InputTokens)
+                .any(|rate| !self.supports(rate.meter) || input(rate.meter))
         }) {
             return Err(GrantError::Limits);
         }
@@ -254,9 +254,7 @@ impl GrantPolicy {
         if !self.supports(limit.meter) {
             return Err(GrantError::Limits);
         }
-        if limit.meter == Meter::InputTokens
-            && matches!(limit.window, Window::Held | Window::Bucket { .. })
-        {
+        if input(limit.meter) && matches!(limit.window, Window::Held | Window::Bucket { .. }) {
             return Err(GrantError::InputWindow);
         }
         Ok(())
@@ -267,7 +265,7 @@ impl GrantPolicy {
         }
         match meter {
             Meter::Requests => true,
-            Meter::InputTokens | Meter::OutputTokens => {
+            Meter::InputTokens | Meter::CachedInputTokens | Meter::OutputTokens => {
                 self.responses.is_some()
                     || self
                         .http
@@ -277,6 +275,10 @@ impl GrantPolicy {
             Meter::DeviceMillis | Meter::UsdMicros => false,
         }
     }
+}
+/// Input meters, known only after a request ran.
+fn input(meter: Meter) -> bool {
+    matches!(meter, Meter::InputTokens | Meter::CachedInputTokens)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

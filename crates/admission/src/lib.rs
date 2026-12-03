@@ -54,14 +54,18 @@ pub enum Meter {
     OutputTokens,
     DeviceMillis,
     UsdMicros,
+    /// Input the vendor served from its prompt cache; `InputTokens` then
+    /// counts only the rest.
+    CachedInputTokens,
 }
 impl Meter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Requests,
         Self::InputTokens,
         Self::OutputTokens,
         Self::DeviceMillis,
         Self::UsdMicros,
+        Self::CachedInputTokens,
     ];
     pub const fn index(self) -> usize {
         self as usize
@@ -151,6 +155,7 @@ impl std::fmt::Display for Limit {
             Meter::OutputTokens => "output tokens",
             Meter::DeviceMillis => "device milliseconds",
             Meter::UsdMicros => "USD micros",
+            Meter::CachedInputTokens => "cached input tokens",
         };
         write!(f, "{} {meter} ", self.amount)?;
         match self.window {
@@ -183,7 +188,7 @@ impl Limit {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Charge(pub [u64; 5]);
+pub struct Charge(pub [u64; Meter::ALL.len()]);
 impl Charge {
     pub const fn get(self, meter: Meter) -> u64 {
         self.0[meter.index()]
@@ -311,7 +316,7 @@ struct Tokens {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     spec: Spec,
-    counters: [[Counter; 4]; 5],
+    counters: [[Counter; 4]; Meter::ALL.len()],
     buckets: Vec<Tokens>,
     block: Option<(Millis, u16)>,
 }
@@ -497,7 +502,7 @@ impl Book {
         let node = self.nodes.entry(key).or_insert_with(|| {
             let mut node = Node {
                 spec: Spec::default(),
-                counters: [[Counter::default(); 4]; 5],
+                counters: [[Counter::default(); 4]; Meter::ALL.len()],
                 buckets: Vec::new(),
                 block: None,
             };

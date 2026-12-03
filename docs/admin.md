@@ -401,11 +401,14 @@ configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
 to apply.
 
-A metered resource (Responses, or HTTP with accounting) is shared only with both
-`--requests-per-day` and `--input-tokens-per-day`: input tokens bound what the
-owner's account processes, and requests bound refused and failed calls, which
-charge no tokens. Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
-`requests`, `input-tokens`, `output-tokens`, `device-millis` and `usd-micros`;
+A metered resource (Responses, or HTTP with accounting) is shared only with
+`--requests-per-day`, `--input-tokens-per-day` and `--cached-input-tokens-per-day`:
+input tokens bound what the owner's account processes, and requests bound refused
+and failed calls, which charge no tokens. Input the vendor serves from its prompt
+cache, most of a coding agent's input, has its own quota: it still counts against
+the owner's vendor usage, at a discount the vendor sets, so the owner chooses both
+numbers. Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
+`requests`, `input-tokens`, `cached-input-tokens`, `output-tokens`, `device-millis` and `usd-micros`;
 windows are `hour`, `day`, `week` and `total`. Duplicate pairs are refused.
 Omitting all limits bounds concurrency and job duration only. `--max-job`
 defaults to the resource's execution timeout and cannot exceed the node's
@@ -615,17 +618,20 @@ revisions. A Responses resource's `max_output_tokens` may not exceed its
 `limits.max_output_events`, so an ordinary long answer cannot end as a failure. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
 the old contract identity is rejected.
 Input tokens are known only after a request ran: built-in vendor tools such as web
-search add input the request does not contain. Admission therefore reserves one input
-token per request, so a used-up input budget refuses the next request, naming the meter,
-the limit and its period. Settlement charges the vendor's reported `input_tokens`,
-cached input included, in full. The request that crosses the limit is served and
+search add input the request does not contain. Admission therefore reserves one token
+per request on each input meter, so a used-up input or cached-input budget refuses the
+next request, naming the meter, the limit and its period. Settlement charges the
+vendor's reported cached input (`input_tokens_details.cached_tokens`, or
+`prompt_tokens_details.cached_tokens` for chat accounting) as cached input tokens and
+the rest of its `input_tokens` as input tokens; a missing cached count, or one larger
+than the input, charges all input as uncached. The request that crosses the limit is served and
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the
 resource, and input tokens cannot be priced. A job that ends without verified usage
 (cut short by a signed limit, a provider fault, a vendor stream without usage) may
 still have had all its input processed, so it is charged its output reservation and
-at least its own request size in input tokens; a vendor refusal of the request (HTTP
+at least its own request size in (uncached) input tokens; a vendor refusal of the request (HTTP
 4xx) is the caller's error and is charged one request. A grant whose jobs end without
 verified usage three times in a UTC day accepts no more that day; a verified job does
 not reset the count, and other grants of the resource are not affected. Until the first

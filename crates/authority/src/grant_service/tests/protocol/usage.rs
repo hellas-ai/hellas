@@ -89,7 +89,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
         .unwrap();
     // Late output cannot complete the job; its verified usage still settles.
     node.now = UnixMillis(request.authorization.terminal_deadline_ms.0 + 1);
-    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     let state = node.snapshot();
     assert_eq!(

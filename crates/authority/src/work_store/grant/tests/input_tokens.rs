@@ -5,11 +5,14 @@ fn daily(amount: u64) -> Limit {
     Limit::new(Meter::InputTokens, Window::Day, amount)
 }
 async fn limited(path: &std::path::Path, amount: u64) -> TestNode {
+    limited_by(path, daily(amount)).await
+}
+async fn limited_by(path: &std::path::Path, limit: Limit) -> TestNode {
     let mut node = work_node(path).build().await;
     let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
     let mut definition = ledger::definition(node.store.state().ledger(), budget).unwrap();
     definition.revision.0 += 1;
-    definition.limits = vec![daily(amount)];
+    definition.limits = vec![limit];
     node.store
         .configure_budget(definition, node.now)
         .await
@@ -27,15 +30,26 @@ async fn running(node: &mut TestNode, nonce: u64) -> Proposal {
     request
 }
 
+/// Either input meter: the request that crosses its limit is charged in full,
+/// and the next is refused naming that limit.
 #[tokio::test]
 async fn the_request_that_overruns_is_charged_in_full_and_the_next_is_refused() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = limited(directory.path(), 100).await;
+    for (meter, name) in [
+        (Meter::InputTokens, "input tokens"),
+        (Meter::CachedInputTokens, "cached input tokens"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        overrun(directory.path(), Limit::new(meter, Window::Day, 100), name).await;
+    }
+}
+async fn overrun(path: &std::path::Path, limit: Limit, name: &str) {
+    let mut node = limited_by(path, limit).await;
     let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
     let first = running(&mut node, 1).await;
-    node.finish(&first, Usage::Observed(Charge([1, 12_807, 2, 0, 0])), false)
-        .await;
-    assert_eq!(node.used(budget, Meter::InputTokens), 12_807);
+    let mut charge = Charge([1, 0, 2, 0, 0, 0]);
+    charge.set(limit.meter, 12_807);
+    node.finish(&first, Usage::Observed(charge), false).await;
+    assert_eq!(node.used(budget, limit.meter), 12_807);
     let health = node
         .store
         .state()
@@ -51,7 +65,7 @@ async fn the_request_that_overruns_is_charged_in_full_and_the_next_is_refused() 
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "admission refused: not enough remains of the limit of 100 input tokens per day"
+        format!("admission refused: not enough remains of the limit of 100 {name} per day")
     );
     let refused = hellas_rpc::pb::work::WorkRefused::from(&error)
         .grant
@@ -65,7 +79,7 @@ async fn the_request_that_overruns_is_charged_in_full_and_the_next_is_refused() 
             .limit
             .as_ref()
             .and_then(hellas_authority::work_store::grant::refusal::limit_from_wire),
-        Some(daily(100))
+        Some(limit)
     );
     assert_eq!(node.snapshot(), before);
 }
@@ -86,7 +100,7 @@ async fn requests_in_flight_hold_one_input_token_each() {
         })
     );
     for request in [&first, &second] {
-        node.finish(request, Usage::Observed(Charge([1, 50, 2, 0, 0])), false)
+        node.finish(request, Usage::Observed(Charge([1, 50, 2, 0, 0, 0])), false)
             .await;
     }
     // Both requests admitted before the budget ran out are charged in full.
@@ -98,10 +112,18 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut node = work_node(directory.path()).build().await;
     let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
-    for window in [Window::Held, Window::Bucket { every: 1000 }] {
+    for (meter, window) in [Meter::InputTokens, Meter::CachedInputTokens]
+        .into_iter()
+        .flat_map(|meter| {
+            [
+                (meter, Window::Held),
+                (meter, Window::Bucket { every: 1000 }),
+            ]
+        })
+    {
         let mut definition = ledger::definition(node.store.state().ledger(), budget).unwrap();
         definition.revision.0 += 1;
-        definition.limits = vec![Limit::new(Meter::InputTokens, window, 100)];
+        definition.limits = vec![Limit::new(meter, window, 100)];
         let before = node.snapshot();
         let error = node
             .store

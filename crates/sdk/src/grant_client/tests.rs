@@ -88,6 +88,7 @@ fn backend(slots: Arc<Semaphore>, calls: Arc<AtomicUsize>) -> Backend {
             input_tokens: Some(1),
             output_tokens: Some(1),
             total_tokens: Some(2),
+            cached_input_tokens: None,
         }),
         ..Backend::default()
     }

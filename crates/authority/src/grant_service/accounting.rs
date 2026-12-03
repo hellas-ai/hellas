@@ -69,13 +69,11 @@ pub(super) fn usage(
         else {
             return floor(UsageObservation::BackendFault);
         };
-        // The vendor's `input_tokens` already includes cached input: it is
-        // what the owner's account is charged against, so it is what a
-        // budget counts.
         let Some(hellas_rpc::output::Usage {
             input_tokens: Some(input),
             output_tokens: Some(output),
             total_tokens,
+            cached_input_tokens,
         }) = usage
         else {
             return floor(UsageObservation::BackendFault);
@@ -83,7 +81,7 @@ pub(super) fn usage(
         if total_tokens.is_some_and(|total| input.checked_add(output) != Some(total)) {
             return floor(UsageObservation::BackendFault);
         }
-        charge.set(Meter::InputTokens, input);
+        charge_input(&mut charge, input, cached_input_tokens);
         charge.set(Meter::OutputTokens, output);
         return UsageObservation::Observed(charge);
     }
@@ -174,12 +172,21 @@ pub(super) fn usage(
         }
     }
     decoder.finish();
-    let Ok((input, output)) = decoder.strict_usage() else {
+    let Ok(usage) = decoder.strict_usage() else {
         return incomplete(status);
     };
-    charge.set(Meter::InputTokens, input);
-    charge.set(Meter::OutputTokens, output);
+    charge_input(&mut charge, usage.input, usage.cached);
+    charge.set(Meter::OutputTokens, usage.output);
     UsageObservation::Observed(charge)
+}
+/// The vendor's input count includes what it served from its prompt cache,
+/// reported as a detail. Cached input is charged on its own meter and the
+/// rest as input; a missing detail, or one larger than the input, charges
+/// all of it as uncached input.
+fn charge_input(charge: &mut Charge, input: u64, cached: Option<u64>) {
+    let cached = cached.filter(|cached| *cached <= input).unwrap_or(0);
+    charge.set(Meter::InputTokens, input - cached);
+    charge.set(Meter::CachedInputTokens, cached);
 }
 /// A job that produced no verified result at all.
 pub(super) fn unverified(
@@ -297,7 +304,7 @@ mod tests {
         ] {
             assert_eq!(
                 observed(&policy, &body, &failed(reason)),
-                UsageObservation::Unverified(Charge([1, body.len() as u64, 8, 0, 0])),
+                UsageObservation::Unverified(Charge([1, body.len() as u64, 8, 0, 0, 0])),
                 "{reason:?}"
             );
         }
@@ -306,7 +313,7 @@ mod tests {
         for reason in [FailureReason::UpstreamRejected, FailureReason::Unavailable] {
             assert_eq!(
                 observed(&policy, &body, &failed(reason)),
-                UsageObservation::Observed(Charge([1, 0, 0, 0, 0])),
+                UsageObservation::Observed(Charge([1, 0, 0, 0, 0, 0])),
                 "{reason:?}"
             );
         }
@@ -360,19 +367,29 @@ mod tests {
         .map_or(Usage::Unknown, Usage::Observed)
     }
 
+    /// The vendor's input count includes its cached input; a missing cached
+    /// detail, or one above the input, charges all input as uncached.
     #[test]
-    fn responses_meter_the_reported_input_and_output_counts() {
+    fn responses_meter_uncached_and_cached_input_apart() {
         let policy = crate::test_support::policy();
-        // A one-question web search, cached input included in the 12,807.
-        for (input, output) in [(12_807, 150), (0, 0), (u64::MAX, 0)] {
+        // Reported input, cached detail and output; charged input and cached input.
+        for (input, cached, output, charged, charged_cached) in [
+            // A one-question web search, 4,352 of its 12,807 input tokens cached.
+            (12_807, Some(4_352), 150, 8_455, 4_352),
+            (12_807, None, 150, 12_807, 0),
+            (3, Some(4), 2, 3, 0),
+            (0, Some(0), 0, 0, 0),
+            (u64::MAX, Some(u64::MAX), 0, 0, u64::MAX),
+        ] {
             let events = transcript(Some(hellas_rpc::output::Usage {
                 input_tokens: Some(input),
                 output_tokens: Some(output),
                 total_tokens: input.checked_add(output),
+                cached_input_tokens: cached,
             }));
             assert_eq!(
                 metered(&policy, &events),
-                Usage::Observed(Charge([1, input, output, 0, 0]))
+                Usage::Observed(Charge([1, charged, output, 0, 0, charged_cached]))
             );
         }
         assert_eq!(
@@ -493,7 +510,7 @@ mod tests {
         let observation = http_observation(&policy, &input, &key, FailureReason::CallerLimit);
         assert_eq!(
             observation,
-            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0]))
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
         );
     }
 
@@ -504,7 +521,7 @@ mod tests {
         let observation = http_observation(&policy, &input, &key, FailureReason::Execution);
         assert_eq!(
             observation,
-            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0]))
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
         );
     }
 
@@ -517,26 +534,31 @@ mod tests {
                 input_tokens: None,
                 output_tokens: Some(2),
                 total_tokens: None,
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(3),
                 output_tokens: None,
                 total_tokens: Some(3),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(3),
                 output_tokens: Some(2),
                 total_tokens: Some(4),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: None,
                 output_tokens: Some(2),
                 total_tokens: Some(1),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(u64::MAX),
                 output_tokens: Some(2),
                 total_tokens: Some(1),
+                cached_input_tokens: None,
             }),
         ] {
             assert_eq!(metered(&policy, &transcript(observed)), Usage::Unknown);

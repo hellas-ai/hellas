@@ -10,10 +10,10 @@ fn id(n: u8) -> HoldId {
     HoldId([n; 32])
 }
 fn requests(n: u64) -> Charge {
-    Charge([n, 0, 0, 0, 0])
+    Charge([n, 0, 0, 0, 0, 0])
 }
 fn tokens(n: u64) -> Charge {
-    Charge([1, 0, n, 0, 0])
+    Charge([1, 0, n, 0, 0, 0])
 }
 fn held(n: u64) -> Limit {
     Limit::new(Meter::Requests, Window::Held, n)

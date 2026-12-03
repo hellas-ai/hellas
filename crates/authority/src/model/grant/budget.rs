@@ -85,10 +85,11 @@ impl BudgetNode {
 /// admission bounds. Input tokens are known only after the work ran (built-in
 /// vendor tools add input that the signed request does not contain), so
 /// admission reserves one, enough to refuse once a budget is used up, and
-/// settlement charges the reported count in full. Exceeding that floor is
-/// expected and never an overrun.
+/// settlement charges the reported count in full, cached and uncached input
+/// alike. Exceeding that floor is expected and never an overrun.
 pub(crate) fn overran(mut actual: Charge, reserved: Charge) -> bool {
     actual.set(Meter::InputTokens, 0);
+    actual.set(Meter::CachedInputTokens, 0);
     actual.exceeds(reserved)
 }
 /// Accounting evidence and backend attribution travel together until journal encoding.

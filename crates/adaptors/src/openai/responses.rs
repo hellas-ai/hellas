@@ -1197,13 +1197,17 @@ fn apply_terminal_details(response: &mut JsonValue, stop_reason: StopReason) {
 }
 
 fn usage_json(usage: Usage) -> JsonValue {
-    json!({
+    let mut json = json!({
         "input_tokens": usage.input_tokens.unwrap_or(0),
         "output_tokens": usage.output_tokens.unwrap_or(0),
         "total_tokens": usage.total_tokens.unwrap_or_else(|| {
             usage.input_tokens.unwrap_or(0).saturating_add(usage.output_tokens.unwrap_or(0))
         }),
-    })
+    });
+    if let Some(cached) = usage.cached_input_tokens {
+        json["input_tokens_details"] = json!({ "cached_tokens": cached });
+    }
+    json
 }
 
 fn response_event(
@@ -1508,6 +1512,7 @@ mod tests {
                         input_tokens: Some(5),
                         output_tokens: Some(1),
                         total_tokens: Some(6),
+                        cached_input_tokens: None,
                     }),
                     stop_reason: StopReason::EndOfText,
                     provenance: Some(Provenance {
@@ -1651,6 +1656,7 @@ mod tests {
                             input_tokens: Some(5),
                             output_tokens: Some(1),
                             total_tokens: Some(6),
+                            cached_input_tokens: None,
                         }),
                     },
                 )
@@ -1897,6 +1903,7 @@ mod tests {
                             input_tokens: Some(5),
                             output_tokens: Some(1),
                             total_tokens: Some(6),
+                            cached_input_tokens: None,
                         }),
                     },
                 )

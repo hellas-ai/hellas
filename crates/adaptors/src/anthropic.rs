@@ -170,6 +170,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                             input_tokens: Some(0),
                             output_tokens: Some(0),
                             total_tokens: Some(0),
+                            cached_input_tokens: None,
                         }),
                     },
                 }),
