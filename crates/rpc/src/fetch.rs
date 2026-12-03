@@ -457,7 +457,7 @@ use crate::output::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
-const EVENT_CODEC: &str = "hellas.fetch.output.event.v3";
+const EVENT_CODEC: &str = "hellas.fetch.output.event.v4";
 const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v2";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -482,6 +482,8 @@ pub enum FetchEventPayload {
     },
     StructuredOutputDelta(StructuredDelta),
     Adaptor(crate::output::AdaptorEvent),
+    ProviderItem(crate::output::ProviderItem),
+    TextAnnotation(JsonValue),
     Usage(Usage),
     Provenance(Provenance),
 }
@@ -629,6 +631,8 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
                 Ok(Self::StructuredOutputDelta(delta.clone()))
             }
             OutputEvent::Adaptor(event) => Ok(Self::Adaptor(event.clone())),
+            OutputEvent::ProviderItem(item) => Ok(Self::ProviderItem(item.clone())),
+            OutputEvent::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation.clone())),
             OutputEvent::Usage(usage) => Ok(Self::Usage(*usage)),
             OutputEvent::Provenance(provenance) => Ok(Self::Provenance(provenance.clone())),
             OutputEvent::Finished { .. } | OutputEvent::Error { .. } => {
@@ -678,6 +682,8 @@ impl TryFrom<FetchEventPayload> for OutputEvent {
                 Ok(Self::StructuredOutputDelta(delta))
             }
             FetchEventPayload::Adaptor(event) => Ok(Self::Adaptor(event)),
+            FetchEventPayload::ProviderItem(item) => Ok(Self::ProviderItem(item)),
+            FetchEventPayload::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation)),
             FetchEventPayload::Usage(usage) => Ok(Self::Usage(usage)),
             FetchEventPayload::Provenance(provenance) => Ok(Self::Provenance(provenance)),
         }
@@ -832,7 +838,7 @@ mod payload_tests {
             channel: TextChannel::Output,
         };
         let actual = hex(&encode_fetch_event_payload(&event).unwrap());
-        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7633a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
+        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7634a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
         assert_eq!(actual, expected);
     }
 }

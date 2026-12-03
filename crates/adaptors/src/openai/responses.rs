@@ -6,9 +6,9 @@ use super::project_response_format;
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, ExecutionRequest,
-    ExecutionResult, Input, InputItem, Message, ModelRef, OutputEvent, OutputItem, RawRequest,
-    ReasoningOptions, RenderContext, StopReason, StructuredDelta, TextChannel, ToolCallEnd,
-    ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse,
+    ExecutionResult, Input, InputItem, Message, ModelRef, OutputEvent, OutputItem, ProviderItem,
+    RawRequest, ReasoningOptions, RenderContext, StopReason, StructuredDelta, TextChannel,
+    ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse,
     WireStreamEvent,
     json::{
         optional_array, optional_bool, optional_f32, optional_string, optional_u32,
@@ -60,6 +60,10 @@ pub struct ResponsesStreamState {
     usage: Option<Usage>,
     provenance: Option<crate::Provenance>,
     tool_calls: Vec<ResponseToolCallState>,
+    /// Provider items carried whole, by output index, as last added or done.
+    provider_items: Vec<(usize, JsonValue)>,
+    /// Annotations on the message's output text.
+    annotations: Vec<JsonValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +110,8 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             usage: None,
             provenance: None,
             tool_calls: Vec::new(),
+            provider_items: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 
@@ -228,6 +234,8 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             }
             OutputEvent::ToolCallEnd(end) => render_tool_call_end(state, end),
             OutputEvent::StructuredOutputDelta(delta) => render_structured_delta(state, delta),
+            OutputEvent::ProviderItem(item) => render_provider_item(state, item),
+            OutputEvent::TextAnnotation(annotation) => Ok(render_annotation(state, annotation)),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "OpenAI Responses cannot render another adaptor's signed events",
             )),
@@ -560,6 +568,7 @@ fn output_items_json(
     status: &str,
 ) -> AdaptorResult<Vec<JsonValue>> {
     let mut text = String::new();
+    let mut annotations = Vec::new();
     let mut items = Vec::new();
     for item in output {
         match item {
@@ -590,12 +599,17 @@ fn output_items_json(
             })),
             OutputItem::StructuredJson(value) => text.push_str(&json_to_output_string(value)),
             OutputItem::Raw(value) => items.push(value.clone()),
+            OutputItem::Annotation(value) => annotations.push(value.clone()),
         }
     }
     if !text.is_empty() || items.is_empty() {
         items.insert(
             0,
-            message_item_json(message_id, status, vec![output_text_json(&text)]),
+            message_item_json(
+                message_id,
+                status,
+                vec![output_text_json(&text, &annotations)],
+            ),
         );
     }
     Ok(items)
@@ -651,7 +665,7 @@ fn ensure_message_item_started(state: &mut ResponsesStreamState) -> Vec<WireStre
     let output_index = next_output_index(state);
     state.message_output_index = Some(output_index);
     let item = message_item_json(&state.message_id, "in_progress", Vec::new());
-    let part = output_text_json("");
+    let part = output_text_json("", &[]);
     vec![
         response_event(
             "response.output_item.added",
@@ -779,7 +793,7 @@ fn finish_message_item(
     let Some(output_index) = state.message_output_index else {
         return Vec::new();
     };
-    let completed_text = output_text_json(&state.text);
+    let completed_text = output_text_json(&state.text, &state.annotations);
     let item = message_item_json(&state.message_id, item_status, vec![completed_text.clone()]);
     vec![
         response_event(
@@ -827,7 +841,7 @@ fn completed_output_items(state: &ResponsesStreamState, item_status: &str) -> Ve
             message_item_json(
                 &state.message_id,
                 item_status,
-                vec![output_text_json(&state.text)],
+                vec![output_text_json(&state.text, &state.annotations)],
             ),
         ));
     }
@@ -837,6 +851,7 @@ fn completed_output_items(state: &ResponsesStreamState, item_status: &str) -> Ve
             response_tool_call_item(call, item_status),
         )
     }));
+    items.extend(state.provider_items.iter().cloned());
     items.sort_by_key(|(output_index, _)| *output_index);
     items.into_iter().map(|(_, item)| item).collect()
 }
@@ -919,6 +934,103 @@ fn response_tool_call_item(call: &ResponseToolCallState, status: &str) -> JsonVa
         "arguments": call.arguments,
         "status": status,
     })
+}
+
+/// A provider item keeps its own id and JSON; only its output index and its
+/// events' stream positions are this response's.
+fn render_provider_item(
+    state: &mut ResponsesStreamState,
+    item: ProviderItem,
+) -> AdaptorResult<Vec<WireStreamEvent>> {
+    let text = |value: &JsonValue, key: &str| {
+        value
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+    };
+    let known = |state: &ResponsesStreamState, id: Option<String>| {
+        id.and_then(|id| {
+            state
+                .provider_items
+                .iter()
+                .position(|(_, item)| item.get("id").and_then(JsonValue::as_str) == Some(&id))
+        })
+    };
+    let mut events = Vec::new();
+    match item {
+        ProviderItem::Added(item) => {
+            if known(state, text(&item, "id")).is_some() {
+                return Err(AdaptorError::render("provider item added twice"));
+            }
+            events.push(add_provider_item(state, item));
+        }
+        ProviderItem::Done(item) => {
+            let position = match known(state, text(&item, "id")) {
+                Some(position) => position,
+                None => {
+                    events.push(add_provider_item(state, item.clone()));
+                    state.provider_items.len() - 1
+                }
+            };
+            state.provider_items[position].1 = item.clone();
+            let output_index = state.provider_items[position].0;
+            events.push(response_event(
+                "response.output_item.done",
+                json!({"output_index": output_index, "item": item}),
+                state,
+            ));
+        }
+        ProviderItem::Event(mut event) => {
+            let position = known(state, text(&event, "item_id"))
+                .ok_or_else(|| AdaptorError::render("provider event for an unknown item"))?;
+            let name = text(&event, "type")
+                .ok_or_else(|| AdaptorError::render("provider event without a type"))?;
+            let object = event
+                .as_object_mut()
+                .ok_or_else(|| AdaptorError::render("provider event is not an object"))?;
+            object.remove("sequence_number");
+            object.insert(
+                "output_index".into(),
+                json!(state.provider_items[position].0),
+            );
+            events.push(response_event(&name, event, state));
+        }
+    }
+    Ok(events)
+}
+
+fn add_provider_item(state: &mut ResponsesStreamState, item: JsonValue) -> WireStreamEvent {
+    let output_index = next_output_index(state);
+    state.provider_items.push((output_index, item.clone()));
+    response_event(
+        "response.output_item.added",
+        json!({"output_index": output_index, "item": item}),
+        state,
+    )
+}
+
+fn render_annotation(
+    state: &mut ResponsesStreamState,
+    annotation: JsonValue,
+) -> Vec<WireStreamEvent> {
+    let mut events = ensure_message_item_started(state);
+    let output_index = state
+        .message_output_index
+        .expect("message item is started before annotations");
+    let annotation_index = state.annotations.len();
+    state.annotations.push(annotation.clone());
+    events.push(response_event(
+        "response.output_text.annotation.added",
+        json!({
+            "item_id": state.message_id,
+            "output_index": output_index,
+            "content_index": 0,
+            "annotation_index": annotation_index,
+            "annotation": annotation,
+        }),
+        state,
+    ));
+    events
 }
 
 fn render_structured_delta(
@@ -1032,11 +1144,11 @@ fn reasoning_item_json(reasoning_id: &str, status: &str, text: &str) -> JsonValu
     })
 }
 
-fn output_text_json(text: &str) -> JsonValue {
+fn output_text_json(text: &str, annotations: &[JsonValue]) -> JsonValue {
     json!({
         "type": "output_text",
         "text": text,
-        "annotations": [],
+        "annotations": annotations,
     })
 }
 
@@ -1183,6 +1295,127 @@ mod tests {
                 "seed": 42
             })))
             .unwrap()
+    }
+
+    /// The event names of a live web search stream (one question, one search);
+    /// the values are made up.
+    #[test]
+    fn a_built_in_tool_call_and_its_citations_reach_the_recipient() {
+        use hellas_executor::{FetchProjector, ProjectedFetch};
+        let search = |status: &str| {
+            json!({"id": "ws_1", "type": "web_search_call", "status": status,
+                   "action": {"type": "search", "query": "weather"}})
+        };
+        let citation = json!({"type": "url_citation", "start_index": 0, "end_index": 5,
+                              "url": "https://example.com/", "title": "Example"});
+        let message = json!({"id": "msg_up", "type": "message", "status": "completed", "role": "assistant",
+                             "content": [{"type": "output_text", "text": "Sunny", "annotations": [citation]}]});
+        let vendor = [
+            json!({"type": "response.created", "response": {"id": "resp_up"}}),
+            json!({"type": "response.in_progress", "response": {"id": "resp_up"}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": search("in_progress")}),
+            json!({"type": "response.web_search_call.in_progress", "output_index": 0, "item_id": "ws_1"}),
+            json!({"type": "response.web_search_call.searching", "output_index": 0, "item_id": "ws_1"}),
+            json!({"type": "response.web_search_call.completed", "output_index": 0, "item_id": "ws_1"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": search("completed")}),
+            json!({"type": "response.output_item.added", "output_index": 1,
+                   "item": {"id": "msg_up", "type": "message", "status": "in_progress", "role": "assistant", "content": []}}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_up",
+                   "content_index": 0, "delta": "Sunny"}),
+            json!({"type": "response.output_text.annotation.added", "output_index": 1, "item_id": "msg_up",
+                   "content_index": 0, "annotation_index": 0, "annotation": citation}),
+            json!({"type": "response.output_text.done", "output_index": 1, "item_id": "msg_up",
+                   "content_index": 0, "text": "Sunny"}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": message}),
+            json!({"type": "response.metadata", "metadata": {}}),
+            json!({"type": "response.completed", "response": {"id": "resp_up", "status": "completed",
+                   "usage": {"input_tokens": 12807, "input_tokens_details": {"cached_tokens": 4352},
+                             "output_tokens": 150, "output_tokens_details": {"reasoning_tokens": 97},
+                             "total_tokens": 12957},
+                   "tool_usage": {"web_search": {"num_requests": 1}}}}),
+        ];
+        let mut sse = String::new();
+        for (sequence, event) in vendor.into_iter().enumerate() {
+            let mut event = event;
+            event["sequence_number"] = json!(sequence);
+            sse.push_str(&format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            ));
+        }
+        let mut projector = fetch::ResponsesProjector::default();
+        let mut projected = projector.project(sse.as_bytes()).unwrap();
+        projected.extend(projector.finish().unwrap());
+
+        let parsed = sample_request();
+        let mut state =
+            adaptor().initial_state(&parsed, RenderContext::new("resp_1", "msg_1", 123));
+        let mut events = adaptor().render_stream_start(&parsed, &mut state).unwrap();
+        for item in projected {
+            let event = match item {
+                ProjectedFetch::Event(bytes) => {
+                    hellas_rpc::fetch::decode_fetch_event_payload(&bytes)
+                }
+                ProjectedFetch::Terminal(bytes) => {
+                    hellas_rpc::fetch::decode_fetch_terminal_payload(&bytes).map(
+                        |hellas_rpc::fetch::FetchTerminalPayload::Finished {
+                             stop_reason,
+                             usage,
+                             ..
+                         }| {
+                            OutputEvent::Finished { stop_reason, usage }
+                        },
+                    )
+                }
+            }
+            .unwrap();
+            events.extend(
+                adaptor()
+                    .render_stream_event(&parsed, &mut state, event)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            event_names(&events),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.web_search_call.in_progress",
+                "response.web_search_call.searching",
+                "response.web_search_call.completed",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.annotation.added",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        let data = |index: usize| match &events[index].data {
+            WireEventData::Json(value) => value.clone(),
+            _ => panic!("expected JSON event"),
+        };
+        assert_eq!(data(2)["item"], search("in_progress"));
+        assert_eq!(data(4)["item_id"], "ws_1");
+        assert_eq!(data(4)["output_index"], 0);
+        assert_eq!(data(6)["item"], search("completed"));
+        assert_eq!(data(10)["annotation"], citation);
+        assert_eq!(data(10)["item_id"], "msg_1");
+        let completed = data(14);
+        assert_eq!(completed["response"]["output"][0], search("completed"));
+        assert_eq!(
+            completed["response"]["output"][1]["content"][0]["text"],
+            "Sunny"
+        );
+        assert_eq!(
+            completed["response"]["output"][1]["content"][0]["annotations"],
+            json!([citation])
+        );
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 12807);
     }
 
     #[test]

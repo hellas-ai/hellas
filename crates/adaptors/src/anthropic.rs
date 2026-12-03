@@ -212,6 +212,8 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 AnthropicBlockKind::Text,
                 structured_delta_string(delta),
             ),
+            // Responses items and citations have no place in this format.
+            OutputEvent::ProviderItem(_) | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Anthropic Messages cannot render adaptor-specific events",
             )),
@@ -686,6 +688,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 JsonValue::Object(_) => blocks.push(value.clone()),
                 _ => text.push_str(&json_to_wire_string(value)),
             },
+            OutputItem::Annotation(_) => {}
         }
     }
     if !text.is_empty() || blocks.is_empty() {

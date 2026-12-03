@@ -252,6 +252,8 @@ pub enum OutputItem {
     },
     StructuredJson(JsonValue),
     Raw(JsonValue),
+    /// A provider annotation on the output text, such as a URL citation.
+    Annotation(JsonValue),
 }
 
 #[cfg(test)]

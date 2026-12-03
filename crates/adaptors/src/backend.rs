@@ -88,6 +88,13 @@ impl BackendStream {
                 }
                 OutputEvent::ToolCallEnd(end) => output.finish_tool_call(end.index, end.arguments),
                 OutputEvent::StructuredOutputDelta(delta) => output.push_structured(delta),
+                OutputEvent::ProviderItem(crate::ProviderItem::Done(item)) => {
+                    output.structured.push(OutputItem::Raw(item))
+                }
+                OutputEvent::ProviderItem(_) => {}
+                OutputEvent::TextAnnotation(annotation) => {
+                    output.structured.push(OutputItem::Annotation(annotation))
+                }
                 OutputEvent::Adaptor(_) => {
                     return Err(BackendError::failed(
                         "adaptor-specific streams cannot be collected as generic output",

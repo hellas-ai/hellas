@@ -26,6 +26,12 @@ pub enum OutputEvent {
     /// an arbitrary JSON escape hatch: the attested adaptor chooses one of the
     /// typed variants below before the event is signed.
     Adaptor(AdaptorEvent),
+    /// A provider output item carried whole rather than decomposed, such as a
+    /// built-in tool call (`web_search_call`).
+    ProviderItem(ProviderItem),
+    /// A provider annotation on output text, such as a URL citation, as the
+    /// provider's JSON.
+    TextAnnotation(JsonValue),
     Usage(Usage),
     Finished {
         stop_reason: StopReason,
@@ -63,6 +69,16 @@ pub enum HttpResponseEvent {
     },
     /// Standard padded base64, preserving arbitrary binary bodies.
     Body { base64: String },
+}
+
+/// The provider's JSON for an item it added, for one of the item's own stream
+/// events (such as `response.web_search_call.searching`, without its stream
+/// position), and for the item when done. Events name their item by its `id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ProviderItem {
+    Added(JsonValue),
+    Event(JsonValue),
+    Done(JsonValue),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

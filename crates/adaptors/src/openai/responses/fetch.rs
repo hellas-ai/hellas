@@ -2,8 +2,8 @@
 //! projector and the contract that names them.
 
 use crate::{
-    OutputEvent, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta, ToolCallEnd,
-    ToolCallStart, Usage, WireEventData, WireStreamEvent,
+    OutputEvent, ProviderItem, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta,
+    ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -120,11 +120,12 @@ fn prepare_streaming_request(
     })
 }
 
-/// The Responses stream events the projector reads. The result depends only on
-/// these: streamed text, function calls, output items that carry text the
-/// stream did not deliver, and the terminal. Every other event type, and every
-/// field not named here, is ignored, so the vendor can add events and fields
-/// without breaking the stream.
+/// The Responses stream events the projector reads: streamed text, function
+/// calls, output items that carry text the stream did not deliver, text
+/// annotations and the terminal. Any other output item, such as a built-in
+/// tool call, is carried whole with its own events. Every other event type,
+/// and every field not named here, is ignored, so the vendor can add events
+/// and fields without breaking the stream.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum StreamEvent {
@@ -144,6 +145,8 @@ enum StreamEvent {
         output_index: usize,
         item: OutputItem,
     },
+    #[serde(rename = "response.output_text.annotation.added")]
+    Annotation { annotation: JsonValue },
     #[serde(rename = "response.completed")]
     Completed { response: TerminalResponse },
     #[serde(rename = "response.incomplete")]
@@ -223,6 +226,8 @@ pub struct ResponsesProjector {
     streamed: BTreeSet<usize>,
     /// Function calls by output index.
     calls: BTreeMap<usize, FunctionCall>,
+    /// Ids of output items carried whole.
+    carried: BTreeSet<String>,
     terminal: Option<OutputEvent>,
 }
 
@@ -255,6 +260,10 @@ impl ResponsesProjector {
                 output_index,
                 item: OutputItem::FunctionCall { call_id, name, .. },
             } => Ok(self.start_call(output_index, call_id, name)),
+            StreamEvent::ItemAdded {
+                item: OutputItem::Ignored,
+                ..
+            } => Ok(self.carry(&value, ProviderItem::Added)),
             StreamEvent::ItemAdded { .. } => Ok(Vec::new()),
             StreamEvent::ArgumentsDelta {
                 output_index,
@@ -273,14 +282,13 @@ impl ResponsesProjector {
                     },
                 )])
             }
-            StreamEvent::ItemDone { output_index, item } => {
-                if matches!(item, OutputItem::Ignored) {
-                    tracing::debug!(
-                        item_type = value.pointer("/item/type").and_then(JsonValue::as_str),
-                        "ignoring unknown Responses output item"
-                    );
-                }
-                Ok(self.item_done(output_index, item))
+            StreamEvent::ItemDone {
+                item: OutputItem::Ignored,
+                ..
+            } => Ok(self.carry(&value, ProviderItem::Done)),
+            StreamEvent::ItemDone { output_index, item } => Ok(self.item_done(output_index, item)),
+            StreamEvent::Annotation { annotation } => {
+                Ok(vec![OutputEvent::TextAnnotation(annotation)])
             }
             StreamEvent::Completed { response } => {
                 let stop_reason = if self.calls.is_empty() {
@@ -305,6 +313,18 @@ impl ResponsesProjector {
             StreamEvent::Failed {} | StreamEvent::Error {} => {
                 Err(fetch_failed("upstream Responses failure"))
             }
+            StreamEvent::Ignored
+                if value
+                    .get("item_id")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|id| self.carried.contains(id)) =>
+            {
+                let mut event = value;
+                if let Some(object) = event.as_object_mut() {
+                    object.remove("sequence_number");
+                }
+                Ok(vec![OutputEvent::ProviderItem(ProviderItem::Event(event))])
+            }
             StreamEvent::Ignored => {
                 tracing::debug!(
                     event_type = value.get("type").and_then(JsonValue::as_str),
@@ -313,6 +333,19 @@ impl ResponsesProjector {
                 Ok(Vec::new())
             }
         }
+    }
+
+    /// An output item the projection does not decompose, as the provider sent it.
+    fn carry(
+        &mut self,
+        value: &JsonValue,
+        phase: fn(JsonValue) -> ProviderItem,
+    ) -> Vec<OutputEvent> {
+        let item = value.get("item").cloned().unwrap_or_default();
+        if let Some(id) = item.get("id").and_then(JsonValue::as_str) {
+            self.carried.insert(id.to_owned());
+        }
+        vec![OutputEvent::ProviderItem(phase(item))]
     }
 
     fn text(&mut self, index: usize, delta: String, channel: TextChannel) -> Vec<OutputEvent> {
@@ -795,19 +828,6 @@ mod tests {
             );
             events
         };
-        let unknown_item = {
-            let mut events = base_events();
-            let item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
-            events.insert(
-                1,
-                json!({"type": "response.output_item.added", "output_index": 1, "item": item}),
-            );
-            events.insert(
-                2,
-                json!({"type": "response.output_item.done", "output_index": 1, "item": item}),
-            );
-            events
-        };
         let unknown_field = {
             let mut events = base_events();
             for event in &mut events {
@@ -837,7 +857,6 @@ mod tests {
         };
         for (label, events) in [
             ("unknown event", unknown_event),
-            ("unknown item", unknown_item),
             ("unknown field", unknown_field),
             ("missing optional field", missing_optional_field),
         ] {
