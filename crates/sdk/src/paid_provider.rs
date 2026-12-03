@@ -1656,6 +1656,7 @@ impl WorkRunner {
         self.setup_mount
             .1
             .set(AutomaticOffers::spawn(OfferAllocator {
+                channels: self.work_mount.mounted.clone(),
                 needs_restart: Default::default(),
                 config: self.config.clone(),
                 chain,

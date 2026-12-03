@@ -238,8 +238,80 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
         .unwrap()
     };
     // An unanswered offer still reserves its payment funding before its horizon.
-    assert!(offer_is_live(state, &snapshot(funding.clone())).unwrap());
+    assert!(offer_is_live(state, &snapshot(funding.clone()), 100, 0).unwrap());
     // The provider missed completion before stopping. The channel has since
     // settled, and the old funding is spent, though the offer horizon is future.
-    assert!(!offer_is_live(state, &snapshot(BTreeSet::new())).unwrap());
+    assert!(!offer_is_live(state, &snapshot(BTreeSet::new()), 100, 0).unwrap());
+}
+
+#[tokio::test]
+async fn offer_liveness_requires_the_height_in_the_provider_journal() {
+    use crate::provider::tests::node::{open_channel, write_setup_journal};
+    use hellas_chain::{LatestBlock, WorkChannelSnapshot};
+    use hellas_channel::test_support::channel::{payload_at, payment_object_for, provider};
+    let root = tempfile::tempdir().unwrap();
+    let setup = write_setup_journal(root.path()).await;
+    let origin = setup.origin().unwrap();
+    let mount = MountedWork::default();
+    let snapshot = |height, payment| {
+        WorkChannelSnapshot::new(
+            WorkChannelQuery {
+                edge: origin.edge,
+                funding: setup.funding_coins(),
+            },
+            LatestBlock {
+                height,
+                payload: payload_at(height).into(),
+                state_root: [0; 32].into(),
+                finalization: vec![],
+            },
+            0,
+            payment,
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap()
+    };
+    let live = snapshot(
+        origin.height,
+        Some(payment_object_for(*setup.bundle().unwrap().terms())),
+    );
+    let before_open = snapshot(origin.height - 1, None);
+    let required = journal_height(&mount.mounted, &setup).await.unwrap();
+    assert!(offer_is_live(&setup, &live, required, required).unwrap());
+    assert_eq!(
+        ChainNotReady::from_status(
+            &offer_is_live(&setup, &before_open, required, required).unwrap_err()
+        ),
+        Some(ChainNotReady::BehindJournal {
+            height: origin.height - 1,
+            required: origin.height
+        })
+    );
+
+    let channel = WorkService::close_only(
+        hellas_channel::test_support::context(),
+        CloseEndpoint::new(open_channel(root.path()).await, provider()).unwrap(),
+    );
+    mount
+        .mount(PeerId::from_bytes([1; 32]), &channel)
+        .await
+        .unwrap();
+    let closed = snapshot(origin.height + 1, None);
+    channel
+        .observe_absence(origin.edge, &closed.observed_channel())
+        .await
+        .unwrap();
+    let required = journal_height(&mount.mounted, &setup).await.unwrap();
+    for (snapshot, tip) in [(&live, required), (&closed, origin.height)] {
+        let status = offer_is_live(&setup, snapshot, tip, required).unwrap_err();
+        assert_eq!(
+            ChainNotReady::from_status(&status),
+            Some(ChainNotReady::BehindJournal {
+                height: origin.height,
+                required: origin.height + 1
+            })
+        );
+    }
+    assert!(!offer_is_live(&setup, &closed, required, required).unwrap());
 }

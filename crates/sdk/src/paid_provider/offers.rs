@@ -22,6 +22,7 @@ use hellas_rpc::pb::work::{
     OfferGranted, Quote, RequestOfferRequest, RequestOfferResponse, request_offer_response::Outcome,
 };
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The chain an offer allocator reads: dialled when first needed and kept
 /// while it answers.
@@ -30,6 +31,8 @@ pub(super) struct OfferChain {
         tokio::sync::watch::Receiver<WorkSettings>,
         Option<RemoteLightClient>,
     )>,
+    /// The highest provider journal cursor used by an offer request.
+    min_height: AtomicU64,
     /// Bounds dialling and each anchor read.
     context: commonware_runtime::tokio::Context,
 }
@@ -41,6 +44,7 @@ impl OfferChain {
     ) -> Self {
         Self {
             client: tokio::sync::Mutex::new((settings, None)),
+            min_height: AtomicU64::new(0),
             context,
         }
     }
@@ -55,7 +59,9 @@ impl OfferChain {
             return Ok(client.clone());
         }
         let deadline = self.context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
-        let client = crate::client_chain::connect_at(&config, &self.context, deadline, 0).await?;
+        let min_height = self.min_height.load(Ordering::Relaxed);
+        let client =
+            crate::client_chain::connect_at(&config, &self.context, deadline, min_height).await?;
         held.1 = Some(client.clone());
         Ok(client)
     }
@@ -101,6 +107,7 @@ impl OfferChain {
 }
 
 pub(super) struct OfferAllocator {
+    pub channels: Arc<Mutex<MountedChannels>>,
     pub needs_restart: std::sync::atomic::AtomicBool,
     pub config: WorkRunnerConfig,
     pub chain: Arc<OfferChain>,
@@ -246,7 +253,17 @@ fn quote(
 fn offer_is_live(
     state: &SetupState,
     snapshot: &hellas_chain::WorkChannelSnapshot,
+    tip_height: u64,
+    min_height: u64,
 ) -> Result<bool, WireStatus> {
+    let height = tip_height.min(snapshot.block().height);
+    if height < min_height {
+        return Err(ChainNotReady::BehindJournal {
+            height,
+            required: min_height,
+        }
+        .into_status());
+    }
     let bundle = state
         .bundle()
         .ok_or_else(|| unavailable("offer journal has no proposal"))?;
@@ -259,6 +276,33 @@ fn offer_is_live(
         || (!released
             && snapshot.block().height < bundle.terms().horizon.get()
             && live_funding == &funding))
+}
+
+/// A completed setup stops at its origin. Its channel journal keeps advancing
+/// and can have recorded the consumed edge just before a crash.
+async fn journal_height(
+    channels: &Mutex<MountedChannels>,
+    setup: &SetupState,
+) -> Result<u64, WireStatus> {
+    if let Some(descriptor) = setup.close_descriptor() {
+        let channel = channels
+            .lock()
+            .map_err(|_| MountError::Poisoned)?
+            .get(&descriptor.channel().id())
+            .map(|(_, mount)| mount.service.clone());
+        if let Some(channel) = channel {
+            return channel
+                .with_state(|state| {
+                    let cursor = state.cursor().0;
+                    state
+                        .edge_consumed()
+                        .map_or(cursor, |read| cursor.max(read.height))
+                })
+                .await
+                .map_err(unavailable);
+        }
+    }
+    Ok(setup.observed_height().unwrap_or(0))
 }
 
 impl OfferAllocator {
@@ -344,20 +388,26 @@ impl OfferAllocator {
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
         for service in registry.values() {
-            let state = service.state().await.map_err(unavailable)?;
-            let bundle = state
-                .bundle()
+            let query = service
+                .query()
+                .await
+                .map_err(unavailable)?
                 .ok_or_else(|| unavailable("offer journal has no proposal"))?;
             let snapshot = chain
                 .work_channel_snapshot(WorkChannelQuery {
-                    edge: bundle.edge(),
-                    funding: state.funding_coins(),
+                    edge: query.edge,
+                    funding: query.funding,
                 })
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| unavailable("finalized offer snapshot unavailable"))?;
-            let live = offer_is_live(&state, &snapshot)?;
-            if live {
+            let state = service.state().await.map_err(unavailable)?;
+            let required = journal_height(&self.channels, &state).await?;
+            let previous = self.chain.min_height.fetch_max(required, Ordering::Relaxed);
+            if offer_is_live(&state, &snapshot, tip.height, required.max(previous))? {
+                let bundle = state
+                    .bundle()
+                    .ok_or_else(|| unavailable("offer journal has no proposal"))?;
                 open += 1;
                 let payer = bundle.parties().get(Side::A);
                 if payer.owner().to_bytes() == principal || payer.signer().to_bytes() == key {

@@ -102,6 +102,8 @@ pub enum ChainNotReady {
     MissingBlocks,
     #[error("the source is at height {height}, behind the quote's height {required}")]
     BehindQuote { height: u64, required: u64 },
+    #[error("the source is at height {height}, behind the provider's journal at height {required}")]
+    BehindJournal { height: u64, required: u64 },
 }
 
 /// An offer this side cannot judge yet, or one it refuses.

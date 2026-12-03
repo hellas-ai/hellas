@@ -41,7 +41,7 @@ use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
 use hellas_channel::work_handshake::{apply_setup_exchange, prepare_setup_exchange};
 use hellas_channel::work_store::{
-    Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, TerminalOutcome,
+    Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, SetupState, TerminalOutcome,
 };
 use hellas_kernel::{
     Auth, BlockHeight, BufferWriter, ChannelAction, ChannelRecord as Contest, ChannelTerms, CoinId,
@@ -1205,15 +1205,15 @@ fn provider_journals(home: &Path) -> std::path::PathBuf {
     (crate::test_support::chain_dir(home, network()).provider_journals()).into_path_buf()
 }
 
-pub(crate) async fn write_setup_journal(root: &Path) {
+pub(crate) async fn write_setup_journal(root: &Path) -> SetupState {
     OfferFixture::first()
         .write_completed_setup_for(root, default_route_peer())
-        .await;
+        .await
 }
 
 /// Reopens the channel journal the mount opens, under exactly the
 /// channel, settlement, role and origin the descriptor fixes.
-async fn open_channel(root: &Path) -> ChannelStore {
+pub(crate) async fn open_channel(root: &Path) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let journals = provider_journals(root);
     let location = StoreLocation::for_test(&journals);
@@ -2039,7 +2039,7 @@ impl OfferFixture {
     }
 
     /// The same journal, routed to `peer`.
-    async fn write_completed_setup_for(self, root: &Path, peer: PeerId) {
+    async fn write_completed_setup_for(self, root: &Path, peer: PeerId) -> SetupState {
         let verifier = Secp256k1Verifier::new();
         let journals = provider_journals(root);
         let location = StoreLocation::for_test(&journals);
@@ -2078,6 +2078,7 @@ impl OfferFixture {
                 panic!("the routed setup record commits: {error}");
             }
         }
+        store.into_state().await
     }
 
     async fn write_completed_client_setup(self, root: &Path) {
