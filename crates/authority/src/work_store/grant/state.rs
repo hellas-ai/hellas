@@ -6,7 +6,7 @@ use super::{
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     ChannelClient,
-    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage},
+    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, overran},
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
@@ -945,9 +945,10 @@ impl State {
                 .hold(hold)
                 .ok_or(LedgerError::UnknownReservation)?;
             let observed = usage.map_or(Usage::Unknown, Usage::Observed);
-            let Discharged::Charged { overrun } = self.ledger.charge(hold, observed, now.0) else {
+            let Discharged::Charged { .. } = self.ledger.charge(hold, observed, now.0) else {
                 return Err(LedgerError::UnknownReservation.into());
             };
+            let overrun = usage.is_some_and(|actual| overran(actual, reserved));
             // Charged once; the work may still run until its enforceable lifetime ends.
             if outcome == GrantOutcome::Indeterminate {
                 self.ledger

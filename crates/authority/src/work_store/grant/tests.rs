@@ -20,6 +20,7 @@ use crate::test_support::*;
 mod budgets;
 mod catalogue;
 mod configuration;
+mod input_tokens;
 mod paid_policy;
 mod pricing;
 mod reservations;

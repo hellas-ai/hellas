@@ -631,6 +631,8 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 }
 
 /// Application-specific resource and token constraints remain in authority.
+/// A metered generation reserves its output-token bound and one input token
+/// (see `budget::overran`).
 pub(super) fn resource_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
@@ -653,20 +655,23 @@ pub(super) fn resource_charge(
             input.input.parameters.as_bytes(),
         )
         .map_err(|_| GrantError::Malformed)?;
-        if parameters.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
+        let output = if parameters.contract.schema()
+            == hellas_rpc::FetchSchema::StatelessResponsesV1
             && let Some(resource) = &policy.responses
         {
-            charge.set(
-                Meter::OutputTokens,
-                resource.matches(signed.body.as_bytes())?,
-            );
-        }
-        if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
+            resource.matches(signed.body.as_bytes())?
+        } else if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
             && let Some(resource) = &policy.https
         {
             let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
                 .map_err(|_| GrantError::Malformed)?;
-            charge.set(Meter::OutputTokens, resource.matches(&request)?);
+            resource.matches(&request)?
+        } else {
+            0
+        };
+        if output > 0 {
+            charge.set(Meter::OutputTokens, output);
+            charge.set(Meter::InputTokens, 1);
         }
     }
     Ok(charge)

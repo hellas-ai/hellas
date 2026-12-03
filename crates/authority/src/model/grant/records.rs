@@ -186,12 +186,13 @@ impl GrantPolicy {
             }
         }
         self.pricing.validate().map_err(|_| GrantError::Limits)?;
-        if self
-            .pricing
-            .rates
-            .as_ref()
-            .is_some_and(|rates| rates.iter().any(|rate| !self.supports(rate.meter)))
-        {
+        // A price needs a reservation that bounds its meter; input tokens have
+        // only a floor (see `budget::overran`).
+        if self.pricing.rates.as_ref().is_some_and(|rates| {
+            rates
+                .iter()
+                .any(|rate| !self.supports(rate.meter) || rate.meter == Meter::InputTokens)
+        }) {
             return Err(GrantError::Limits);
         }
         let fetch: Vec<_> = self
@@ -237,14 +238,14 @@ impl GrantPolicy {
         }
         match meter {
             Meter::Requests => true,
-            Meter::OutputTokens => {
+            Meter::InputTokens | Meter::OutputTokens => {
                 self.responses.is_some()
                     || self
                         .https
                         .as_ref()
                         .is_some_and(|r| r.accounting != super::resource::AccountingProfile::None)
             }
-            Meter::InputTokens | Meter::DeviceMillis | Meter::UsdMicros => false,
+            Meter::DeviceMillis | Meter::UsdMicros => false,
         }
     }
 }

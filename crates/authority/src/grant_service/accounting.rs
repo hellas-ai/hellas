@@ -1,4 +1,4 @@
-//! Meter only fully verified application output. Generic invocations cost one request.
+//! Meter only fully verified application usage. Generic invocations cost one request.
 use crate::model::grant::{
     budget::{Charge, Meter, UsageObservation},
     records::GrantPolicy,
@@ -56,20 +56,21 @@ pub(super) fn usage(
         else {
             return UsageObservation::BackendFault;
         };
-        let Some(usage) = usage else {
+        // The vendor's `input_tokens` already includes cached input: it is
+        // what the owner's account is charged against, so it is what a
+        // budget counts.
+        let Some(hellas_rpc::output::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            total_tokens,
+        }) = usage
+        else {
             return UsageObservation::BackendFault;
         };
-        let Some(output) = usage.output_tokens else {
-            return UsageObservation::BackendFault;
-        };
-        if let Some(total) = usage.total_tokens
-            && (total < output
-                || usage
-                    .input_tokens
-                    .is_some_and(|input| input.checked_add(output) != Some(total)))
-        {
+        if total_tokens.is_some_and(|total| input.checked_add(output) != Some(total)) {
             return UsageObservation::BackendFault;
         }
+        charge.set(Meter::InputTokens, input);
         charge.set(Meter::OutputTokens, output);
         return UsageObservation::Observed(charge);
     }
@@ -160,9 +161,10 @@ pub(super) fn usage(
         }
     }
     decoder.finish();
-    let Ok((_, output)) = decoder.strict_usage() else {
+    let Ok((input, output)) = decoder.strict_usage() else {
         return UsageObservation::incomplete(status);
     };
+    charge.set(Meter::InputTokens, input);
     charge.set(Meter::OutputTokens, output);
     UsageObservation::Observed(charge)
 }
@@ -251,30 +253,20 @@ mod tests {
     }
 
     #[test]
-    fn responses_meter_the_final_output_count_including_zero_and_overruns() {
+    fn responses_meter_the_reported_input_and_output_counts() {
         let policy = crate::test_support::policy();
-        for output in [0, 2, 8, 9, u64::MAX] {
-            // Input is not reserved by this schema; a known output count does not
-            // authorize charging an unbounded input meter.
+        // A one-question web search, cached input included in the 12,807.
+        for (input, output) in [(12_807, 150), (0, 0), (u64::MAX, 0)] {
             let events = transcript(Some(hellas_rpc::output::Usage {
-                input_tokens: None,
+                input_tokens: Some(input),
                 output_tokens: Some(output),
-                total_tokens: None,
+                total_tokens: input.checked_add(output),
             }));
             assert_eq!(
                 metered(&policy, &events),
-                Usage::Observed(Charge([1, 0, output, 0, 0]))
+                Usage::Observed(Charge([1, input, output, 0, 0]))
             );
         }
-        let events = transcript(Some(hellas_rpc::output::Usage {
-            input_tokens: Some(3),
-            output_tokens: Some(2),
-            total_tokens: Some(5),
-        }));
-        assert_eq!(
-            metered(&policy, &events),
-            Usage::Observed(Charge([1, 0, 2, 0, 0]))
-        );
         assert_eq!(
             metered(
                 &policy,
@@ -403,10 +395,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_output_or_contradictory_totals_never_turn_into_a_zero_charge() {
+    fn missing_counts_or_contradictory_totals_never_turn_into_a_zero_charge() {
         let policy = crate::test_support::policy();
         for observed in [
             None,
+            Some(hellas_rpc::output::Usage {
+                input_tokens: None,
+                output_tokens: Some(2),
+                total_tokens: None,
+            }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(3),
                 output_tokens: None,

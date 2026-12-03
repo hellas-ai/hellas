@@ -582,8 +582,17 @@ full bound, as does crash recovery of dispatched work. A verified output overrun
 charged in full and immediately quarantines that resource; three consecutive unknown
 usage results also quarantine it. Spending and quarantine survive restart and resource
 policy revisions. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
-the old contract identity is rejected. Input-token budgets remain unsupported for
-these resources until a conservative input bound exists.
+the old contract identity is rejected.
+Input tokens are known only after a request ran: built-in vendor tools such as web
+search add input the request does not contain. Admission therefore reserves one input
+token per request, so a used-up input budget refuses the next request, naming the meter,
+the limit and its period. Settlement charges the vendor's reported `input_tokens`,
+cached input included, in full. The request that crosses the limit is served and
+charged; requests already in flight when it does are charged too, so a budget can be
+exceeded by at most the input of the requests in flight at that moment (bounded by the
+allowance's concurrency). Exceeding the one-token reservation never quarantines the
+resource, and input tokens cannot be priced. A provider fault or missing usage charges
+the reservation on every meter, as for output tokens.
 
 Provisioning uses the client-side `machines --credential-source FILE
 --provider-config FILE create --spec FILE` command, with matching `list` and
