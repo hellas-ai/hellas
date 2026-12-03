@@ -250,6 +250,18 @@ impl FetchProviderError {
         }
     }
 
+    /// A failure of the upstream before it produced any output: it did no
+    /// work. Caller and upstream refusals keep their kind.
+    pub(crate) fn before_output(self) -> Self {
+        match self.kind {
+            FetchProviderErrorKind::Failed => Self {
+                kind: FetchProviderErrorKind::Unavailable,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// The upstream answered the request with a client error before any output.
     pub fn rejected(message: impl Into<String>) -> Self {
         Self {

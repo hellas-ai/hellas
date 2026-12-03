@@ -326,7 +326,7 @@ impl ResponsesProjector {
                 self.finish_with(response, stop_reason)
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
-                Err(fetch_failed("upstream Responses failure"))
+                Err(FetchAdaptorError::upstream("upstream Responses failure"))
             }
             // Only the item's own events (`response.<item type>.*`) are carried.
             StreamEvent::Ignored
