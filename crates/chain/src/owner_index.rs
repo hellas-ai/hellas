@@ -77,6 +77,8 @@ pub enum OwnerIndexError {
 #[derive(Clone)]
 pub struct OwnerIndex {
     inner: Arc<RwLock<State>>,
+    #[cfg(feature = "full-node")]
+    executed_height: Option<commonware_runtime::telemetry::metrics::Gauge>,
 }
 
 impl OwnerIndex {
@@ -86,6 +88,8 @@ impl OwnerIndex {
         genesis_allocations: Vec<(SettlementKey, u64)>,
     ) -> Self {
         Self {
+            #[cfg(feature = "full-node")]
+            executed_height: None,
             inner: Arc::new(RwLock::new(State::new(
                 network,
                 genesis,
@@ -102,12 +106,25 @@ impl OwnerIndex {
     }
 
     #[cfg(feature = "full-node")]
+    pub(crate) fn with_executed_height(
+        mut self,
+        gauge: commonware_runtime::telemetry::metrics::Gauge,
+    ) -> Self {
+        self.executed_height = Some(gauge);
+        self
+    }
+
+    #[cfg(feature = "full-node")]
     pub(crate) fn publish_cursor(&self, block: &HellasBlock) {
+        let height = block.height().get();
+        if let Some(gauge) = &self.executed_height {
+            gauge.set(i64::try_from(height).unwrap_or(i64::MAX));
+        }
         self.inner
             .write()
             .expect("owner index lock poisoned")
             .cursor = OwnerCursor {
-            height: block.height().get(),
+            height,
             payload: block.digest(),
             state_root: block.state_root(),
         };
