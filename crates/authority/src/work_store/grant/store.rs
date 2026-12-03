@@ -641,45 +641,82 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 /// A metered generation reserves its output-token bound and one token on each
 /// input meter, so a used-up input or cached-input budget refuses the next
 /// request (see `budget::overran`).
-pub(super) fn resource_charge(
+pub(crate) fn resource_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
 ) -> Result<Charge, NodeStoreError> {
-    metered(policy, input).map(|(charge, _)| charge)
+    let mut charge = Charge::default();
+    charge.set(Meter::Requests, 1);
+    let output = match signed_request(policy, input)? {
+        Some(SignedRequest::Responses(body)) => policy
+            .responses
+            .as_ref()
+            .map_or(Ok(0), |resource| resource.matches(body.as_bytes()))?,
+        Some(SignedRequest::Http(request)) => policy
+            .http
+            .as_ref()
+            .map_or(Ok(0), |resource| resource.matches(&request))?,
+        None => 0,
+    };
+    if output > 0 {
+        charge.set(Meter::OutputTokens, output);
+        charge.set(Meter::InputTokens, 1);
+        charge.set(Meter::CachedInputTokens, 1);
+    }
+    Ok(charge)
 }
 
 /// What a metered generation is charged when it settles without verified
 /// usage: the vendor may have processed all of its input, so the input
 /// charged is at least the request's own size in bytes (for text, tokens are
 /// never more than bytes), all of it uncached since nothing reported a cache
-/// hit. `None` for work that is not a metered generation.
+/// hit. `reserved` is what admission reserved, so the request is not checked
+/// or parsed again. `None` for work that is not a metered generation.
 pub(crate) fn unverified_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
+    reserved: Charge,
 ) -> Result<Option<Charge>, NodeStoreError> {
-    let (mut charge, request_bytes) = metered(policy, input)?;
-    if charge.get(Meter::InputTokens) == 0 {
+    if reserved.get(Meter::InputTokens) == 0 {
         return Ok(None);
     }
-    charge.set(Meter::InputTokens, request_bytes.max(1));
+    let request_bytes = match signed_request(policy, input)? {
+        Some(SignedRequest::Responses(body)) => body.as_bytes().len(),
+        // A compressed body is counted at its decoded size.
+        Some(SignedRequest::Http(request)) => {
+            let body = request.body().map_err(|_| GrantError::Malformed)?;
+            crate::model::http_usage::decode_request_body(
+                crate::model::grant::resource::request_encoding(&request)?,
+                &body,
+            )
+            .map_err(|_| GrantError::Malformed)?
+            .len()
+        }
+        None => return Ok(None),
+    };
+    let mut charge = reserved;
+    charge.set(Meter::InputTokens, (request_bytes as u64).max(1));
     charge.set(Meter::CachedInputTokens, 0);
+    charge.set(Meter::UsdMicros, 0);
     Ok(Some(charge))
 }
 
-/// The reservation and the size of the signed request body.
-fn metered(
+enum SignedRequest {
+    Responses(hellas_rpc::JsonBytes),
+    Http(hellas_rpc::http_fetch::HttpFetchRequest),
+}
+
+/// The signed request of a Fetch job under a Responses or HTTP resource.
+fn signed_request(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
-) -> Result<(Charge, u64), NodeStoreError> {
-    let mut charge = Charge::default();
-    charge.set(Meter::Requests, 1);
-    let manifest = input.manifest();
+) -> Result<Option<SignedRequest>, NodeStoreError> {
     let fetch = policy
         .invocation_policy
-        .candidates_for(manifest)
+        .candidates_for(input.manifest())
         .any(|a| matches!(a, hellas_rpc::protocol::invocation::Admission::Fetch { .. }));
     if !fetch {
-        return Ok((charge, 0));
+        return Ok(None);
     }
     let artifact = input.input.artifacts.first().ok_or(GrantError::Malformed)?;
     let events: Vec<hellas_rpc::InputEventEnvelope> =
@@ -691,35 +728,14 @@ fn metered(
         input.input.parameters.as_bytes(),
     )
     .map_err(|_| GrantError::Malformed)?;
-    let (output, request_bytes) = if parameters.contract.schema()
-        == hellas_rpc::FetchSchema::StatelessResponsesV1
-        && let Some(resource) = &policy.responses
-    {
-        (
-            resource.matches(signed.body.as_bytes())?,
-            signed.body.as_bytes().len(),
-        )
-    } else if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
-        && let Some(resource) = &policy.http
-    {
-        let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
-            .map_err(|_| GrantError::Malformed)?;
-        // A compressed body is counted at its decoded size.
-        let body = request.body().map_err(|_| GrantError::Malformed)?;
-        let decoded = crate::model::http_usage::decode_request_body(
-            crate::model::grant::resource::request_encoding(&request)?,
-            &body,
-        )
-        .map_err(|_| GrantError::Malformed)?
-        .len();
-        (resource.matches(&request)?, decoded)
-    } else {
-        (0, 0)
-    };
-    if output > 0 {
-        charge.set(Meter::OutputTokens, output);
-        charge.set(Meter::InputTokens, 1);
-        charge.set(Meter::CachedInputTokens, 1);
-    }
-    Ok((charge, request_bytes as u64))
+    Ok(match parameters.contract.schema() {
+        hellas_rpc::FetchSchema::StatelessResponsesV1 if policy.responses.is_some() => {
+            Some(SignedRequest::Responses(signed.body))
+        }
+        hellas_rpc::FetchSchema::HttpV1 if policy.http.is_some() => Some(SignedRequest::Http(
+            hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
+                .map_err(|_| GrantError::Malformed)?,
+        )),
+        _ => None,
+    })
 }

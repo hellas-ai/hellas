@@ -9,7 +9,11 @@ use std::{
     sync::Arc,
 };
 
-pub const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
+/// Decoded bytes a usage observer reads from one response: a compressed
+/// response may decode to four times the HTTP response cap. A power of two,
+/// since it also bounds a zstd frame window.
+pub const MAX_DECODED_BYTES: usize = 4 * hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+const _: () = assert!(MAX_DECODED_BYTES.is_power_of_two());
 const MAX_PENDING_BYTES: usize = 512 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -231,11 +235,11 @@ impl Usage {
         // Frames after the end are read, but only usage there is refused.
         let after_end = self.sentinel;
         let value = if strict {
-            hellas_rpc::json::unique_json(bytes)
+            hellas_rpc::json::unique_json(bytes).ok()
         } else {
-            serde_json::from_slice::<Value>(bytes)
+            serde_json::from_slice::<Value>(bytes).ok()
         };
-        let Ok(value) = value else {
+        let Some(value) = value else {
             if strict {
                 self.fail(UsageFault::Malformed);
             }
@@ -521,12 +525,13 @@ impl UsageDecoder {
     }
 }
 
-/// Decode a request body under the same bound for routing and grant checks.
+/// Decode a request body under the same bound for routing and grant checks:
+/// a decoded body may be as large as the Fetch request ceiling.
 pub fn decode_request_body<'a>(
     encoding: Option<&str>,
     body: &'a [u8],
 ) -> Result<Cow<'a, [u8]>, &'static str> {
-    const LIMIT: usize = 8 * 1024 * 1024;
+    const LIMIT: usize = hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES;
     let decode = |reader: &mut dyn Read| {
         hellas_private::read_bounded(reader, LIMIT).map_err(|error| {
             if error

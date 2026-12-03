@@ -356,9 +356,7 @@ fn validate_service_method(service: &[u8], method: &[u8]) -> Result<(), FetchPro
 }
 
 fn validate_json(field: &'static str, bytes: &[u8]) -> Result<(), FetchProtocolError> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .map(|_| ())
-        .map_err(|source| FetchProtocolError::Json { field, source })
+    crate::json::valid_json(bytes).map_err(|source| FetchProtocolError::Json { field, source })
 }
 
 fn expect_input_event(
@@ -444,7 +442,7 @@ pub enum FetchProtocolError {
     Json {
         field: &'static str,
         #[source]
-        source: serde_json::Error,
+        source: crate::json::JsonError,
     },
     #[error("fetch stream verification failed: {0}")]
     Stream(#[from] StreamVerifyError),

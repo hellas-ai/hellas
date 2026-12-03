@@ -9,12 +9,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
+/// `reserved` is what admission reserved for the job.
 pub(super) fn usage(
     policy: &GrantPolicy,
     domain: hellas_rpc::protocol::invocation::CapacityDomain,
     input: &hellas_rpc::protocol::invocation::PreparedInvocation,
     output: &InvocationOutput,
     provider: &hellas_auth::PublicKey,
+    reserved: Charge,
 ) -> UsageObservation {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
@@ -29,7 +31,7 @@ pub(super) fn usage(
     }
     // Without verified usage a metered generation is charged at least its
     // own size: the vendor may have processed all of it.
-    let floor = |otherwise| match unverified(policy, input) {
+    let floor = |otherwise| match unverified(policy, input, reserved) {
         UsageObservation::BackendFault => otherwise,
         charged => charged,
     };
@@ -192,8 +194,9 @@ fn charge_input(charge: &mut Charge, input: u64, cached: Option<u64>) {
 pub(super) fn unverified(
     policy: &GrantPolicy,
     input: &hellas_rpc::protocol::invocation::PreparedInvocation,
+    reserved: Charge,
 ) -> UsageObservation {
-    match unverified_charge(policy, input) {
+    match unverified_charge(policy, input, reserved) {
         Ok(Some(charge)) => UsageObservation::Unverified(charge),
         _ => UsageObservation::BackendFault,
     }
@@ -276,6 +279,7 @@ mod tests {
             &input,
             output,
             &provider,
+            crate::work_store::grant::store::resource_charge(policy, &input).unwrap(),
         )
     }
 
@@ -361,6 +365,7 @@ mod tests {
             &input,
             output,
             &provider,
+            Charge::default(),
         )
         .journal_fields()
         .0
@@ -491,6 +496,7 @@ mod tests {
             input,
             &output,
             &key.public_key(),
+            crate::work_store::grant::store::resource_charge(policy, input).unwrap(),
         )
     }
 
