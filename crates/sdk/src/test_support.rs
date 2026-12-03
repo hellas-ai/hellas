@@ -360,7 +360,7 @@ pub async fn accept_uploaded(
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     let (wire, upload) = upload_paid_input(fixture, service, client, request).await;
-    let response = service.accept(&wire, None).await;
+    let response = service.accept(&wire, None).await.unwrap();
     drop(upload);
     async {
         while service.content_upload_count().await.unwrap() != 0 {

@@ -80,7 +80,7 @@ where
             // surface as Internal rather than be silently swallowed.
             let chunk = match recv.next().await {
                 Some(Ok(b)) => b,
-                Some(Err(e)) => return Err(WireStatus::internal(format!("recv: {e}"))),
+                Some(Err(e)) => return Err(io_status("recv", e)),
                 None => {
                     // No body — must be a terminal-trailer-only error response.
                     // Drain to populate the trailer and surface it.
@@ -105,7 +105,7 @@ where
                         "unary handler emitted more than one body",
                     ));
                 }
-                Some(Err(e)) => return Err(WireStatus::internal(format!("recv after body: {e}"))),
+                Some(Err(e)) => return Err(io_status("recv after body", e)),
             }
             let trailer = recv
                 .trailer()
@@ -160,10 +160,10 @@ async fn send_request<S: SendHalf, R: RecvHalf, Q: Message>(
     let written = async {
         send.send_body(buf.freeze())
             .await
-            .map_err(|error| write_to_status("send", error))?;
+            .map_err(|error| io_status("send", error))?;
         send.close_send(None)
             .await
-            .map_err(|error| write_to_status("close_send", error))
+            .map_err(|error| io_status("close_send", error))
     }
     .await;
     if let Err(error) = written {
@@ -287,11 +287,14 @@ where
     result
 }
 
-fn write_to_status<E: std::error::Error + 'static>(operation: &str, error: E) -> WireStatus {
-    let code = if (&error as &dyn std::error::Error)
+fn io_status<E: std::error::Error + 'static>(operation: &str, error: E) -> WireStatus {
+    let kind = (&error as &dyn std::error::Error)
         .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    {
+        .map(std::io::Error::kind);
+    if kind == Some(std::io::ErrorKind::TimedOut) {
+        return WireStatus::deadline_exceeded(format!("The RPC timed out during {operation}."));
+    }
+    let code = if kind == Some(std::io::ErrorKind::PermissionDenied) {
         WireCode::PermissionDenied
     } else {
         WireCode::Internal
@@ -375,9 +378,7 @@ where
     ) -> Poll<Option<Result<Bytes, WireStatus>>> {
         match Pin::new(&mut self.recv).poll_next(cx) {
             Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Some(Err(WireStatus::internal(format!("recv: {e}")))))
-            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(io_status("recv", e)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -400,7 +401,7 @@ where
             this.send
                 .send_body(payload)
                 .await
-                .map_err(|error| write_to_status("send", error))
+                .map_err(|error| io_status("send", error))
         })
     }
 
@@ -413,7 +414,7 @@ where
             this.send
                 .close_send(trailer)
                 .await
-                .map_err(|error| write_to_status("close_send", error))
+                .map_err(|error| io_status("close_send", error))
         })
     }
 

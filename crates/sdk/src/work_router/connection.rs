@@ -21,6 +21,7 @@ use tokio::{
     sync::OwnedSemaphorePermit,
 };
 
+const HANDSHAKE_EXPIRED: &str = "The Work handshake timed out.";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PAYMENT: u8 = FundingKind::Payment as u8;
 const GRANT: u8 = FundingKind::Grant as u8;
@@ -91,7 +92,12 @@ impl WorkRouter {
             let inbound = transport
                 .accept()
                 .await
-                .map_err(|_| denied())?
+                .map_err(|error| match error {
+                    hellas_wire::iroh::IrohTransportError::OpenFrameTimeout => {
+                        WireStatus::deadline_exceeded("The Work Open frame timed out.")
+                    }
+                    _ => denied(),
+                })?
                 .ok_or_else(denied)?;
             if inbound.method_id != Open::METHOD_ID {
                 return Err(denied());
@@ -101,7 +107,12 @@ impl WorkRouter {
                 |request, context| open.open(request, context, Work::ALPN.as_bytes()),
             )
             .await
-            .map_err(|_| denied())?;
+            .map_err(|error| match error {
+                TransportError::TimedOut(_) => {
+                    WireStatus::deadline_exceeded("The Work Open request timed out.")
+                }
+                _ => denied(),
+            })?;
             let (mut send, mut recv) = transport
                 .connection()
                 .accept_bi()
@@ -163,10 +174,12 @@ impl WorkRouter {
                 _ => Err(denied()),
             }
         };
-        let (funding, expiry) = tokio::select! {
-            handshake = handshake => handshake?,
-            () = self.context.sleep(TIMEOUT) => return Err(denied()),
-        };
+        let (funding, expiry) =
+            handshake::bounded(handshake, self.context.sleep(TIMEOUT), HANDSHAKE_EXPIRED)
+                .await
+                .map_err(|s| {
+                    handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED)
+                })?;
         drop(pending);
         let connection = lease.connection.clone();
         let cancellation = lease.cancellation.clone();
@@ -323,10 +336,9 @@ pub(crate) async fn connect_work(
             eof(&mut recv).await.map(|()| None)
         }
     };
-    tokio::select! {
-        result = handshake => result,
-        () = context.sleep(TIMEOUT) => Err(denied()),
-    }
+    handshake::bounded(handshake, context.sleep(TIMEOUT), HANDSHAKE_EXPIRED)
+        .await
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
 }
 
 fn binding(context: &TransportContext, authorization: GrantId) -> Result<Digest, WireStatus> {

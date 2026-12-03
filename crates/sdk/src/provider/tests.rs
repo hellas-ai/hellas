@@ -203,7 +203,7 @@ async fn a_connection_without_a_first_stream_is_reaped() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code(), WireCode::PermissionDenied);
+    assert_eq!(error.code(), WireCode::DeadlineExceeded);
 }
 
 async fn daemon(

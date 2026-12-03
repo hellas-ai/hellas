@@ -36,6 +36,7 @@ pub use admission::RemoteControlAdmission;
 pub mod profile;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const HANDSHAKE_EXPIRED: &str = "The node control handshake timed out.";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -192,15 +193,14 @@ impl NodeControl {
             handshake::acknowledge(&mut send, handshake::Framing::Substream).await?;
             Ok::<_, WireStatus>((session, slot))
         };
-        let (session, _slot) = tokio::select! {
-            authenticated = authenticating => authenticated.inspect_err(|_| {
-                tracing::warn!("remote control authentication refused");
-            })?,
-            () = self.node.context().sleep(HANDSHAKE_TIMEOUT) => {
-                tracing::warn!("remote control authentication timed out");
-                return Err(denied());
-            }
-        };
+        let (session, _slot) = handshake::bounded(
+            authenticating,
+            self.node.context().sleep(HANDSHAKE_TIMEOUT),
+            HANDSHAKE_EXPIRED,
+        )
+        .await
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
+        .inspect_err(|status| tracing::warn!(%status, "remote control handshake failed"))?;
         drop(peer_slot);
         drop(handshake_slot);
         tracing::info!("remote control application session admitted");
@@ -239,10 +239,12 @@ impl NodeControl {
             handshake::acknowledge(&mut send, handshake::Framing::ByteStream).await?;
             Ok::<_, WireStatus>((recv.unsplit(send), context, session, binding))
         };
-        let (stream, context, session, binding) = tokio::select! {
-            authenticated = authenticating => authenticated?,
-            () = self.node.context().sleep(HANDSHAKE_TIMEOUT) => return Err(denied()),
-        };
+        let (stream, context, session, binding) = handshake::bounded(
+            authenticating,
+            self.node.context().sleep(HANDSHAKE_TIMEOUT),
+            HANDSHAKE_EXPIRED,
+        )
+        .await?;
         let transport =
             hellas_wire::local::transport(stream, hellas_wire::mux::Role::Server, context)
                 .map_err(|_| unavailable())?;
@@ -274,10 +276,12 @@ pub async fn connect_local(
             .map_err(|_| unavailable())?;
         connect_tls(stream, config, server, authority, credential, key).await
     };
-    tokio::select! {
-        connected = connecting => connected,
-        () = context.sleep(HANDSHAKE_TIMEOUT) => Err(denied()),
-    }
+    handshake::bounded(
+        connecting,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await
 }
 
 /// Authenticate a connection dialed to the caller's independently trusted server
@@ -312,10 +316,13 @@ pub async fn connect_iroh(
         )
         .await
     };
-    let (_, challenge) = tokio::select! {
-        authenticated = authenticating => authenticated?,
-        () = context.sleep(HANDSHAKE_TIMEOUT) => return Err(denied()),
-    };
+    let (_, challenge) = handshake::bounded(
+        authenticating,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await
+    .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))?;
     close.0 = None;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
@@ -380,7 +387,7 @@ where
         failure = failed.wait_for(Option::is_some) => {
             Err(failure.ok().and_then(|status| status.clone()).unwrap_or_else(denied))
         }
-        () = expired => Err(denied()),
+        () = expired => Err(WireStatus::deadline_exceeded("The node control session expired.")),
         result = crate::provider::serve_loop(
             &context,
             Arc::new(transport),

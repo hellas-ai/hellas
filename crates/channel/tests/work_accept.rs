@@ -177,7 +177,7 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
         )
         .await;
     }
-    service.accept(&wire, None).await
+    service.accept(&wire, None).await.unwrap()
 }
 
 // ── The prepared inputs a job executes from ───────────────────────────
@@ -319,7 +319,7 @@ async fn serve_waiting_accept(
             tokio::pin!(accept);
             assert!(futures::poll!(&mut accept).is_pending());
             waiting.wait().await;
-            Ok(accept.await)
+            accept.await
         },
     )
     .await
@@ -1700,11 +1700,11 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .as_bytes()
         .to_vec();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid,
         "a retained signature is returned only to an authenticated proposal",
     );
-    let again = service.accept(&resumed, None).await;
+    let again = service.accept(&resumed, None).await.unwrap();
     assert_eq!(
         accepted_signature(&again),
         first,
@@ -1756,11 +1756,11 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         WorkService::close_only(context(), CloseEndpoint::new(ended, provider()).unwrap());
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
     );
     assert_eq!(
-        refusal_code(&service.accept(&resumed, None).await),
+        refusal_code(&service.accept(&resumed, None).await.unwrap()),
         WorkRefusalCode::Conflict
     );
     assert_eq!(
@@ -1913,7 +1913,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
     );
     // Clear the resumed exchange through the same real expired provider, then
     // reopen the journal to prove the refusal was durable without abandonment.
-    let response = service.accept(&signed, None).await;
+    let response = service.accept(&signed, None).await.unwrap();
     assert!(matches!(
         endpoint.client().await.unwrap().accepted(&response).await,
         Err(ProposeError::Refused {
@@ -1983,7 +1983,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     let expired = signed_request(1, 1);
     assert_eq!(
-        refusal_code(&service.accept(&expired, None).await),
+        refusal_code(&service.accept(&expired, None).await.unwrap()),
         WorkRefusalCode::Expired,
         "the persisted cursor proves expiry without any new readiness",
     );
@@ -2000,7 +2000,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         .as_bytes()
         .to_vec();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
     );
     let fresh = signed_request_with(
@@ -2307,7 +2307,7 @@ async fn a_poisoned_endpoint_is_unavailable() {
     // And the refusal that answer becomes on the wire is unavailability,
     // not an accusation about the proposal.
     assert_eq!(
-        refusal_code(&service.accept(&signed_request(1, 1), None).await),
+        refusal_code(&service.accept(&signed_request(1, 1), None).await.unwrap()),
         WorkRefusalCode::Unavailable,
     );
 }
@@ -2571,6 +2571,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
                     )
                 })
                 .await
+                .unwrap()
         }
     });
     tokio::task::yield_now().await;

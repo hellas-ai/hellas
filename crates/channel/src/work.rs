@@ -2402,7 +2402,8 @@ impl WorkService {
     // answer, only a driver that offers one and then records what
     // became of it.
 
-    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<(), EndpointError> {
+    /// Whether the endpoint reached the certified anchor before its deadline.
+    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<bool, EndpointError> {
         let deadline = self.context.current() + OBSERVATION_MAX_AGE;
         loop {
             let changed = self.endpoint.changed().notified();
@@ -2413,12 +2414,12 @@ impl WorkService {
                 return Err(EndpointError::NotAdmitting);
             }
             if endpoint.state().cursor().0 >= anchor.height.get() {
-                return Ok(());
+                return Ok(true);
             }
             drop(endpoint);
             tokio::select! {
                 biased;
-                () = self.context.sleep_until(deadline) => return Err(EndpointError::CatchingUp),
+                () = self.context.sleep_until(deadline) => return Ok(false),
                 () = &mut changed => {}
             }
         }
@@ -2430,7 +2431,7 @@ impl WorkService {
         &self,
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
-    ) -> AcceptWorkResponse {
+    ) -> Result<AcceptWorkResponse, WireStatus> {
         self.accept_with_anchor(request, execution, |_| {
             core::future::ready(AnchorCertification::NotCertified)
         })
@@ -2443,7 +2444,7 @@ impl WorkService {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
         verify_anchor: F,
-    ) -> AcceptWorkResponse
+    ) -> Result<AcceptWorkResponse, WireStatus>
     where
         F: Fn(WorkAnchor) -> Fut + Send + Sync,
         Fut: Future<Output = AnchorCertification> + Send,
@@ -2454,7 +2455,7 @@ impl WorkService {
         };
         let proposal = match proposal {
             Ok(proposal) => proposal,
-            Err(refusal) => return acceptance_response(Err(refusal)),
+            Err(refusal) => return Ok(acceptance_response(Err(refusal))),
         };
         let mut verified = false;
         let (endpoint, ready) = loop {
@@ -2489,25 +2490,30 @@ impl WorkService {
                     drop(endpoint);
                     match verify_anchor(anchor).await {
                         AnchorCertification::Certified => {}
+                        AnchorCertification::TimedOut => return Err(anchor_timeout()),
                         AnchorCertification::NotCertified => {
-                            return acceptance_response(Err(Refusal::invalid(
+                            return Ok(acceptance_response(Err(Refusal::invalid(
                                 "proposal anchor is not a certified block",
-                            )));
+                            ))));
                         }
                         AnchorCertification::Unavailable => {
-                            return acceptance_response(Err(Refusal::new(
+                            return Ok(acceptance_response(Err(Refusal::new(
                                 endpoint_refusal(EndpointError::ObservationStale),
                                 "no certified source could check the proposal anchor",
-                            )));
+                            ))));
                         }
                     }
-                    if anchor.height.get() > height
-                        && let Err(error) = self.wait_for_anchor(anchor).await
-                    {
-                        return acceptance_response(Err(Refusal::new(
-                            endpoint_refusal(error),
-                            error.to_string(),
-                        )));
+                    if anchor.height.get() > height {
+                        match self.wait_for_anchor(anchor).await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(anchor_timeout()),
+                            Err(error) => {
+                                return Ok(acceptance_response(Err(Refusal::new(
+                                    endpoint_refusal(error),
+                                    error.to_string(),
+                                ))));
+                            }
+                        }
                     }
                     verified = true;
                     continue;
@@ -2531,14 +2537,14 @@ impl WorkService {
             }
             Err(_) => Err(EndpointError::Poisoned),
         };
-        match result {
+        Ok(match result {
             Ok(response) => response,
             Err(error) => AcceptWorkResponse::refused(WorkRefused {
                 grant: None,
                 code: endpoint_refusal(error).code() as i32,
                 reason: error.to_string(),
             }),
-        }
+        })
     }
 
     /// Admits one accepted job for a real invocation, and journals the
@@ -2768,6 +2774,12 @@ pub enum AnchorCertification {
     NotCertified,
     /// No source answered for this height; the proposal may be retried.
     Unavailable,
+    /// The source lookup exceeded its deadline.
+    TimedOut,
+}
+
+fn anchor_timeout() -> WireStatus {
+    WireStatus::deadline_exceeded("The provider timed out waiting for the proposal anchor.")
 }
 
 /// `NotAdmitting` is retryable for [`EndpointError::CatchingUp`]'s
@@ -2840,7 +2852,7 @@ impl WorkHandler for WorkService {
         _context: TransportContext,
     ) -> Result<impl Into<hellas_rpc::call::WithTrailer<AcceptWorkResponse>> + Send, WireStatus>
     {
-        Ok(self.accept(&request, None).await)
+        self.accept(&request, None).await
     }
 
     async fn stream_result(

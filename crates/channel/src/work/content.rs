@@ -570,6 +570,7 @@ impl WorkService {
                 result = async {
                     match verify_anchor(anchor).await {
                         super::AnchorCertification::Certified => {}
+                        super::AnchorCertification::TimedOut => return Err(super::anchor_timeout()),
                         super::AnchorCertification::NotCertified => {
                             return Err(status(Error::Denied));
                         }
@@ -580,7 +581,10 @@ impl WorkService {
                             ));
                         }
                     }
-                    self.wait_for_anchor(anchor).await.map_err(status)
+                    if !self.wait_for_anchor(anchor).await.map_err(status)? {
+                        return Err(super::anchor_timeout());
+                    }
+                    Ok(())
                 } => result?,
             }
             endpoint = self

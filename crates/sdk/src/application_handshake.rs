@@ -16,6 +16,40 @@ use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
 
+/// Race the exchange against the deadline its caller already owns.
+pub(super) async fn bounded<T>(
+    exchange: impl Future<Output = Result<T, WireStatus>>,
+    expired: impl Future<Output = ()>,
+    message: &'static str,
+) -> Result<T, WireStatus> {
+    tokio::select! {
+        result = exchange => result,
+        () = expired => Err(WireStatus::deadline_exceeded(message)),
+    }
+}
+
+/// A peer can reach its deadline first. Keep that reason across the QUIC close.
+pub(super) fn iroh_failure(
+    connection: &iroh::endpoint::Connection,
+    status: WireStatus,
+    message: &'static str,
+) -> WireStatus {
+    use iroh::endpoint::ConnectionError;
+    let code = u32::from(WireCode::DeadlineExceeded.as_u8()).into();
+    if status.code() == WireCode::DeadlineExceeded {
+        connection.close(code, status.message().as_bytes());
+    } else {
+        match connection.close_reason() {
+            Some(ConnectionError::ApplicationClosed(close)) if close.error_code == code => {
+                return WireStatus::deadline_exceeded(message);
+            }
+            Some(ConnectionError::TimedOut) => return WireStatus::deadline_exceeded(message),
+            _ => {}
+        }
+    }
+    status
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Framing {
     /// A dedicated QUIC stream must finish before ordinary RPC streams begin.
@@ -155,5 +189,46 @@ fn node_error(error: NodeStoreError) -> WireStatus {
     match error {
         NodeStoreError::Authority(_) => denied(),
         _ => unavailable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{FutureExt as _, future};
+
+    #[tokio::test]
+    async fn a_handshake_reports_what_ended_it() {
+        let message = "The handshake timed out.";
+        for (answer, expected) in [
+            (None, Err((WireCode::DeadlineExceeded, message))),
+            (
+                Some(Err(denied())),
+                Err((
+                    WireCode::PermissionDenied,
+                    "application authentication failed",
+                )),
+            ),
+            (Some(Ok(())), Ok(())),
+        ] {
+            let (exchange, expiry) = match answer {
+                Some(answer) => (
+                    future::ready(answer).left_future(),
+                    future::pending().left_future(),
+                ),
+                None => (
+                    future::pending().right_future(),
+                    future::ready(()).right_future(),
+                ),
+            };
+            let result = bounded(exchange, expiry, message).await;
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|s| (s.code(), s.message())),
+                expected
+            );
+        }
     }
 }

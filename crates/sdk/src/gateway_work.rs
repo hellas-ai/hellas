@@ -1371,6 +1371,7 @@ fn backend_failed(error: &ExecutionError) -> bool {
                 | P::OfferUnavailable { .. }
                 | P::Query(hellas_chain::QueryError::ReadUnavailableTimeout { .. })
                 | P::OfferRefused(_)
+                | P::FundingTimeout { .. }
                 | P::SetupEnded(_)
                 | P::Endpoint(_)
                 | P::ProviderIdentityPoisoned
@@ -1577,6 +1578,12 @@ fn only_funding_exhaustion_is_payment_required_before_proposal() {
 fn gateway_error(error: ExecutionError) -> WorkGatewayError {
     match error {
         ExecutionError::Grant(error) => grant_error(error),
+        ExecutionError::Paid(ref e)
+        | ExecutionError::Transaction(crate::transact::TransactError::Client(ref e))
+            if e.timed_out() =>
+        {
+            WorkGatewayError::Timeout(Box::new(error))
+        }
         #[cfg(feature = "compute")]
         ExecutionError::LocalAdmission(_) => WorkGatewayBusy.into(),
         ExecutionError::Job(error) => rejected(error),
@@ -1590,6 +1597,12 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
     use hellas_rpc::pb::work::{GrantRefusalCode as C, WorkRefused};
     let code = match &e {
         GrantClientError::Refused { code, .. } => Some(*code),
+        GrantClientError::Wire(status)
+        | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. })
+            if status.code() == hellas_wire::WireCode::DeadlineExceeded =>
+        {
+            return WorkGatewayError::Timeout(Box::new(e));
+        }
         GrantClientError::Wire(status)
         | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. })
             if matches!(

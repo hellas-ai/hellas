@@ -393,11 +393,9 @@ impl WorkHandler for MountedWorkService {
             .driver
             .as_ref()
             .map(|driver| driver.admission(self.service.clone()));
-        let response = self
-            .service
+        self.service
             .accept_with_anchor(&request, execution, |anchor| self.certifies(anchor))
-            .await;
-        Ok(response)
+            .await
     }
 
     async fn stream_result(
@@ -1800,6 +1798,7 @@ mod tests {
                         )
                     })
                     .await
+                    .unwrap()
             }
         });
         tokio::task::yield_now().await;

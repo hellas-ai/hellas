@@ -774,7 +774,7 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
     )
     .await
     .unwrap();
-    let response = service.accept(&request, None).await;
+    let response = service.accept(&request, None).await.unwrap();
     assert!(
         matches!(
             response.outcome,

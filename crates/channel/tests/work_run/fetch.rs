@@ -941,7 +941,7 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     };
     let service = service(provider_dir.path()).await;
     assert!(matches!(
-        service.accept(&request, None).await.outcome,
+        service.accept(&request, None).await.unwrap().outcome,
         Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(_))
     ));
     assert_no_bodies(provider_dir.path());

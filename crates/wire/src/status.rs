@@ -113,8 +113,8 @@ impl WireStatus {
         Self::new(WireCode::Cancelled, message)
     }
 
-    pub fn deadline_exceeded() -> Self {
-        Self::new(WireCode::DeadlineExceeded, "deadline exceeded")
+    pub fn deadline_exceeded(message: impl Into<SmolStr>) -> Self {
+        Self::new(WireCode::DeadlineExceeded, message)
     }
 }
 

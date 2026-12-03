@@ -135,13 +135,8 @@ fn read_request(grant: GrantId) -> GetHostStatusRequest {
         authorization: grant.0.to_vec(),
     }
 }
-/// The host refuses actively: a denial produced by its own handshake deadline
-/// cannot satisfy this wait.
 async fn rejected(task: tokio::task::JoinHandle<Result<(), WireStatus>>) {
-    let error = tokio::select! {
-        result = task => result.unwrap().unwrap_err(),
-        () = context().sleep(HANDSHAKE_TIMEOUT / 2) => panic!("the host waited for its deadline"),
-    };
+    let error = task.await.unwrap().unwrap_err();
     assert_eq!(error.code, WireCode::PermissionDenied);
 }
 

@@ -593,7 +593,8 @@ mod tests {
                     Err(admission::AdmissionError::Capacity.into())
                 })),
             )
-            .await;
+            .await
+            .unwrap();
         assert!(matches!(
             refusal.outcome,
             Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(_))
@@ -628,7 +629,9 @@ mod tests {
             .await;
         let (accepting, proposal) = (service.clone(), wire.clone());
         let caller =
-            tokio::spawn(async move { accepting.accept(&proposal, Some(execution)).await });
+            tokio::spawn(
+                async move { accepting.accept(&proposal, Some(execution)).await.unwrap() },
+            );
         entered.await.unwrap();
         assert_eq!(
             capacity.available_permits(),
@@ -643,7 +646,7 @@ mod tests {
             "the owned transition retains staged bytes while the real SQLite worker waits"
         );
         release.send(()).unwrap();
-        let response = service.accept(&wire, None).await;
+        let response = service.accept(&wire, None).await.unwrap();
         let work = client.accepted(&response).await.unwrap();
         let (executed, permit) = executed.await.unwrap();
         assert_eq!(
@@ -777,7 +780,7 @@ mod tests {
         )
         .await;
         let service = WorkService::new(crate::test_support::context(), provider);
-        let reply = service.accept(&request, None).await;
+        let reply = service.accept(&request, None).await.unwrap();
         let work = client.accepted(&reply).await.unwrap();
         let mut provider = service.endpoint().await.unwrap();
         let now = crate::test_support::current();
@@ -953,7 +956,7 @@ mod tests {
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
-            let reply = service.accept(&proposal, None).await;
+            let reply = service.accept(&proposal, None).await.unwrap();
             ids.push(client.accepted(&reply).await.unwrap());
         }
         let mut provider = service.endpoint().await.unwrap();
@@ -1066,7 +1069,7 @@ mod tests {
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
-            let response = service.accept(&proposal, None).await;
+            let response = service.accept(&proposal, None).await.unwrap();
             let work = client.accepted(&response).await.unwrap();
             let mut provider = service.endpoint().await.unwrap();
             let now = crate::test_support::current();
@@ -1161,7 +1164,7 @@ mod tests {
                 input.canonical_bytes().unwrap().into(),
             )
             .await;
-            let response = service.accept(&proposal, None).await;
+            let response = service.accept(&proposal, None).await.unwrap();
             jobs.push(client.accepted(&response).await.unwrap());
         }
         let mut provider = service.endpoint().await.unwrap();
@@ -1260,7 +1263,7 @@ mod tests {
             fixture::bundle(1).canonical_bytes().unwrap().into(),
         )
         .await;
-        let response = service.accept(&proposal, None).await;
+        let response = service.accept(&proposal, None).await.unwrap();
         let work = client.accepted(&response).await.unwrap();
         service.begin_run(work, &ready).await.unwrap();
         let request = client.request_delivery(work, &[7; 32]).unwrap();

@@ -75,29 +75,24 @@ impl OfferChain {
     ) -> hellas_channel::work::AnchorCertification {
         use hellas_channel::work::AnchorCertification;
         let read = async {
-            let chain = self.client().await.ok()?;
+            let chain = self.client().await?;
             chain
                 .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(
                     anchor.height.get(),
                 ))
                 .await
-                .ok()
-                .flatten()
         };
-        let block = tokio::select! {
-            block = read => block,
-            () = self.context.sleep(hellas_channel::work::OBSERVATION_MAX_AGE) => None,
+        let failure = tokio::select! {
+            result = read => match result {
+                Ok(Some(block)) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => return AnchorCertification::Certified,
+                Ok(Some(_)) => return AnchorCertification::NotCertified,
+                Err(hellas_chain::QueryError::ReadUnavailableTimeout { .. }) => AnchorCertification::TimedOut,
+                _ => AnchorCertification::Unavailable,
+            },
+            () = self.context.sleep(hellas_channel::work::OBSERVATION_MAX_AGE) => AnchorCertification::TimedOut,
         };
-        match block {
-            Some(block) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => {
-                AnchorCertification::Certified
-            }
-            Some(_) => AnchorCertification::NotCertified,
-            None => {
-                self.forget().await;
-                AnchorCertification::Unavailable
-            }
-        }
+        self.forget().await;
+        failure
     }
 
     /// Drops a client whose read failed, so the next offer dials afresh.

@@ -267,7 +267,7 @@ where
                 if idle {
                     tokio::select! {
                         next = inbound_rx.recv() => next,
-                        () = context.sleep(idle_timeout) => { result = Err(WireStatus::new(WireCode::PermissionDenied, "connection idle")); None }
+                        () = context.sleep(idle_timeout) => { result = Err(WireStatus::deadline_exceeded("The connection timed out while idle.")); None }
                     }
                 } else {
                     inbound_rx.recv().await

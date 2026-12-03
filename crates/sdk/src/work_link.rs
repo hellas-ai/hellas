@@ -169,7 +169,7 @@ impl WorkLink {
                 &self.context,
             )
             .await
-            .map_err(|error| ClientError::wire("Work authentication failed", error))?;
+            .map_err(|error| ClientError::wire("Work handshake failed", error))?;
             // Measured from before the dial, so the session never outlasts it.
             Ok(lifetime.map(|lifetime| now + lifetime))
         }

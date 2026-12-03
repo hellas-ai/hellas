@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU32, Ordering},
 };
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,7 +33,7 @@ pub struct IrohStream {
     /// happens when the OPEN frame and the first Body frame arrive in
     /// the same TCP segment and the accept loop reads past OPEN.
     prefix: BytesMut,
-    reset_flag: Arc<AtomicBool>,
+    reset_code: Arc<AtomicU32>,
     first_frame_deadline: Option<FrameDeadline>,
     partial_frame_timeout: Duration,
     write_timeout: Duration,
@@ -85,7 +85,7 @@ impl IrohStream {
             send: Some(send),
             recv: Some(recv),
             prefix: BytesMut::new(),
-            reset_flag: Arc::new(AtomicBool::new(false)),
+            reset_code: Arc::new(AtomicU32::new(0)),
             first_frame_deadline: None,
             partial_frame_timeout,
             write_timeout,
@@ -107,7 +107,7 @@ impl IrohStream {
             send: Some(send),
             recv: Some(recv),
             prefix,
-            reset_flag: Arc::new(AtomicBool::new(false)),
+            reset_code: Arc::new(AtomicU32::new(0)),
             first_frame_deadline: Some(FrameDeadline::first_request(first_frame_timeout)),
             partial_frame_timeout,
             write_timeout,
@@ -146,7 +146,7 @@ impl IrohStream {
     }
 
     fn abort(&mut self) {
-        self.reset_flag.store(true, Ordering::Release);
+        self.reset_code.store(STREAM_ERROR_CODE, Ordering::Release);
         if let Some(mut send) = self.send.take() {
             let _ = send.reset(STREAM_ERROR_CODE.into());
         }
@@ -166,12 +166,10 @@ impl crate::transport::Stream for IrohStream {
     fn split(mut self) -> (Self::SendHalf, Self::RecvHalf) {
         let send = self.send.take().expect("send already taken");
         let recv = self.recv.take().expect("recv already taken");
-        let flag = self.reset_flag.clone();
-        let flag2 = self.reset_flag.clone();
         (
             IrohSendHalf {
                 send: Some(send),
-                reset_flag: flag,
+                reset_code: self.reset_code.clone(),
                 write_timeout: self.write_timeout,
                 authority: None,
             },
@@ -179,7 +177,7 @@ impl crate::transport::Stream for IrohStream {
                 recv: Some(recv),
                 read_buf: std::mem::take(&mut self.prefix),
                 trailer: None,
-                reset_flag: flag2,
+                reset_code: self.reset_code,
                 done: false,
                 frame_deadline: self.first_frame_deadline.take(),
                 partial_frame_timeout: self.partial_frame_timeout,
@@ -194,7 +192,7 @@ impl crate::transport::Stream for IrohStream {
 
 pub struct IrohSendHalf {
     send: Option<SendStream>,
-    reset_flag: Arc<AtomicBool>,
+    reset_code: Arc<AtomicU32>,
     write_timeout: Duration,
     authority: Option<crate::WriteAuthority>,
 }
@@ -236,7 +234,7 @@ impl IrohSendHalf {
             return Ok(());
         }
         if result.is_err() {
-            self.reset_flag.store(true, Ordering::Release);
+            self.reset_code.store(STREAM_ERROR_CODE, Ordering::Release);
             if let Some(mut send) = self.send.take() {
                 let _ = send.reset(STREAM_ERROR_CODE.into());
             }
@@ -247,10 +245,11 @@ impl IrohSendHalf {
 
 impl Drop for IrohSendHalf {
     fn drop(&mut self) {
-        if self.reset_flag.load(Ordering::Acquire)
+        let code = self.reset_code.load(Ordering::Acquire);
+        if code != 0
             && let Some(mut send) = self.send.take()
         {
-            let _ = send.reset(STREAM_ERROR_CODE.into());
+            let _ = send.reset(code.into());
         }
     }
 }
@@ -311,6 +310,14 @@ impl crate::transport::SendHalf for IrohSendHalf {
             match acknowledged {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(code))) if code == 0_u32.into() => {}
+                Some(Ok(Some(code)))
+                    if code == u32::from(WireCode::DeadlineExceeded.as_u8()).into() =>
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "The peer timed out waiting for the RPC.",
+                    ));
+                }
                 Some(Ok(Some(_))) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
@@ -334,7 +341,7 @@ impl crate::transport::SendHalf for IrohSendHalf {
         if let Some(mut s) = self.send.take() {
             let _ = s.reset(STREAM_ERROR_CODE.into());
         }
-        self.reset_flag.store(true, Ordering::Release);
+        self.reset_code.store(STREAM_ERROR_CODE, Ordering::Release);
     }
 }
 
@@ -342,7 +349,7 @@ pub struct IrohRecvHalf {
     recv: Option<RecvStream>,
     read_buf: BytesMut,
     trailer: Option<Trailer>,
-    reset_flag: Arc<AtomicBool>,
+    reset_code: Arc<AtomicU32>,
     done: bool,
     frame_deadline: Option<FrameDeadline>,
     partial_frame_timeout: Duration,
@@ -352,9 +359,10 @@ impl IrohRecvHalf {
     fn abort(&mut self, code: WireCode, message: &'static str) {
         self.done = true;
         self.frame_deadline = None;
-        self.reset_flag.store(true, Ordering::Release);
+        let raw = u32::from(code.as_u8());
+        self.reset_code.store(raw, Ordering::Release);
         if let Some(mut recv) = self.recv.take() {
-            let _ = recv.stop(STREAM_ERROR_CODE.into());
+            let _ = recv.stop(raw.into());
         }
         self.trailer = Some(Trailer::from_status(code, message));
     }
@@ -445,6 +453,24 @@ impl FuturesStream for IrohRecvHalf {
                         "iroh stream ended without End frame",
                     ))));
                 }
+                Err(iroh::endpoint::ReadError::Reset(code))
+                    if code == u32::from(WireCode::DeadlineExceeded.as_u8()).into() =>
+                {
+                    this.abort(
+                        WireCode::DeadlineExceeded,
+                        "The peer timed out waiting for the RPC.",
+                    );
+                    return Poll::Ready(None);
+                }
+                Err(iroh::endpoint::ReadError::ConnectionLost(
+                    iroh::endpoint::ConnectionError::ApplicationClosed(close),
+                )) if close.error_code == u32::from(WireCode::DeadlineExceeded.as_u8()).into() => {
+                    this.abort(
+                        WireCode::DeadlineExceeded,
+                        "The peer closed the connection after its deadline.",
+                    );
+                    return Poll::Ready(None);
+                }
                 Err(iroh::endpoint::ReadError::ConnectionLost(
                     iroh::endpoint::ConnectionError::ApplicationClosed(close),
                 )) if close.error_code == u32::from(WireCode::PermissionDenied.as_u8()).into() => {
@@ -468,10 +494,11 @@ impl FuturesStream for IrohRecvHalf {
 
 impl Drop for IrohRecvHalf {
     fn drop(&mut self) {
-        if self.reset_flag.load(Ordering::Acquire)
+        let code = self.reset_code.load(Ordering::Acquire);
+        if code != 0
             && let Some(mut recv) = self.recv.take()
         {
-            let _ = recv.stop(STREAM_ERROR_CODE.into());
+            let _ = recv.stop(code.into());
         }
     }
 }
@@ -483,14 +510,15 @@ impl crate::transport::RecvHalf for IrohRecvHalf {
         self.trailer.as_ref()
     }
 
-    fn reset(&mut self, _code: WireCode) {
+    fn reset(&mut self, code: WireCode) {
+        let raw = u32::from(code.as_u8());
         if let Some(mut r) = self.recv.take() {
-            let _ = r.stop(STREAM_ERROR_CODE.into());
+            let _ = r.stop(raw.into());
         }
-        self.reset_flag.store(true, Ordering::Release);
+        self.reset_code.store(raw, Ordering::Release);
         self.done = true;
         if self.trailer.is_none() {
-            self.trailer = Some(Trailer::from_status(WireCode::Cancelled, "local reset"));
+            self.trailer = Some(Trailer::from_status(code, "local reset"));
         }
     }
 }
@@ -530,6 +558,16 @@ fn encode_outbound_frame(frame: &Frame) -> std::io::Result<BytesMut> {
 
 fn write_error(error: iroh::endpoint::WriteError) -> std::io::Error {
     let kind = match &error {
+        iroh::endpoint::WriteError::Stopped(code)
+            if *code == u32::from(WireCode::DeadlineExceeded.as_u8()).into() =>
+        {
+            std::io::ErrorKind::TimedOut
+        }
+        iroh::endpoint::WriteError::ConnectionLost(
+            iroh::endpoint::ConnectionError::ApplicationClosed(close),
+        ) if close.error_code == u32::from(WireCode::DeadlineExceeded.as_u8()).into() => {
+            std::io::ErrorKind::TimedOut
+        }
         iroh::endpoint::WriteError::ConnectionLost(
             iroh::endpoint::ConnectionError::ApplicationClosed(close),
         ) if close.error_code == u32::from(WireCode::PermissionDenied.as_u8()).into() => {

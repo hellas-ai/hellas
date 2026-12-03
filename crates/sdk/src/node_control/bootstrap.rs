@@ -11,12 +11,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 4;
+const HANDSHAKE_EXPIRED: &str = "The owner pairing handshake timed out.";
 const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024;
 const MAX_PAIRING_ATTEMPTS: usize = 8;
 const MAX_HANDSHAKES: usize = 16;
 pub const PAIRING_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// The one line a node prints and its owner pastes into `hellas pair`.
 const INVITE_PREFIX: &str = "hellas-invite:";
+
+fn pairing_expired() -> WireStatus {
+    WireStatus::deadline_exceeded("The owner pairing invitation expired.")
+}
 
 /// Public pin and one-use pairing material. Obtain this whole document through
 /// the provider's authenticated console, never through an untrusted lookup.
@@ -94,9 +99,10 @@ pub async fn accept(
     context: &commonware_runtime::tokio::Context,
 ) -> Result<NodeStore, WireStatus> {
     let now = UnixMillis::from(context.current());
-    let remaining = invitation.expires.0.checked_sub(now.0).ok_or_else(denied)?;
-    if remaining == 0
-        || remaining > PAIRING_LIFETIME.as_millis() as u64
+    if now >= invitation.expires {
+        return Err(pairing_expired());
+    }
+    if invitation.expires.0 - now.0 > PAIRING_LIFETIME.as_millis() as u64
         || endpoint.id() != invitation.node
     {
         return Err(denied());
@@ -109,7 +115,7 @@ pub async fn accept(
     let mut pending = tokio::task::JoinSet::new();
     while attempts < MAX_PAIRING_ATTEMPTS {
         let result = tokio::select! {
-            () = &mut expired => return Err(denied()),
+            () = &mut expired => return Err(pairing_expired()),
             incoming = endpoint.accept() => {
                 let incoming = incoming.ok_or_else(unavailable)?;
                 if pending.len() >= MAX_HANDSHAKES {
@@ -146,18 +152,19 @@ pub async fn accept(
                         send.flush().await.map_err(|_| denied())?;
                         Ok::<_, WireStatus>((close, send, request))
                     };
-                    tokio::select! {
-                        received = receiving => received,
-                        () = handshake_expired => Err(denied()),
-                    }
+                    handshake::bounded(receiving, handshake_expired, HANDSHAKE_EXPIRED).await
                 });
                 continue;
             },
             result = pending.join_next(), if !pending.is_empty() => result,
         };
-        let Some(Ok(Ok((_close, mut send, request)))) = result else {
-            tracing::warn!("owner bootstrap admission refused");
-            continue;
+        let (_close, mut send, request) = match result {
+            Some(Ok(Ok(request))) => request,
+            Some(Ok(Err(status))) => {
+                tracing::warn!(%status, "owner bootstrap handshake failed");
+                continue;
+            }
+            _ => continue,
         };
         // Compare in the coordinator, so concurrent readers cannot evaluate
         // guesses beyond the remaining budget. Malformed traffic never counts.
@@ -171,8 +178,8 @@ pub async fn accept(
             continue;
         }
         let now = UnixMillis::from(context.current());
-        if now.0 >= invitation.expires.0 {
-            return Err(denied());
+        if now >= invitation.expires {
+            return Err(pairing_expired());
         }
         // Admission ends the client's handshake deadline. Accepted writes must
         // still finish if the client disconnects before either reply arrives.
@@ -219,7 +226,10 @@ pub async fn connect(
 ) -> Result<(), WireStatus> {
     let now = UnixMillis::from(context.current());
     let admitted = async {
-        if now.0 >= invitation.expires.0 || invitation.addresses.len() > 16 {
+        if now >= invitation.expires {
+            return Err(pairing_expired());
+        }
+        if invitation.addresses.len() > 16 {
             return Err(denied());
         }
         let address = invitation.addresses.iter().fold(
@@ -252,10 +262,12 @@ pub async fn connect(
         }
         Ok((close, recv))
     };
-    let (_close, mut recv) = tokio::select! {
-        admitted = admitted => admitted?,
-        () = context.sleep(HANDSHAKE_TIMEOUT) => return Err(unavailable()),
-    };
+    let (_close, mut recv) = handshake::bounded(
+        admitted,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await?;
     // Admission is not success: only the second reply confirms publication.
     if recv.read_u8().await.map_err(|_| unavailable())? != VERSION {
         return Err(denied());

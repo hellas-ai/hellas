@@ -871,7 +871,8 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
         .accept_with_anchor(&expired, None, |candidate| async move {
             certified(candidate == anchor(1))
         })
-        .await;
+        .await
+        .unwrap();
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
@@ -4659,7 +4660,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
             .unwrap()
     );
     assert!(matches!(
-        held.accept(&request, None).await.outcome,
+        held.accept(&request, None).await.unwrap().outcome,
         Some(accept_work_response::Outcome::Refused(_))
     ));
     connection.cancel();

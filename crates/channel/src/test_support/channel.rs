@@ -491,7 +491,7 @@ pub async fn accept_uploaded_service(
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     let Ok(channel) = service.with_state(|state| state.channel().clone()).await else {
-        return service.accept(request, None).await;
+        return service.accept(request, None).await.unwrap();
     };
     let (wire, frames) = fixture_uploads(&channel, request);
     send_frames(service, &wire, frames).await
@@ -529,7 +529,8 @@ async fn send_frames(
         .accept_with_anchor(wire, None, |anchor| async move {
             certified(anchor == anchor_at(anchor.height.get()))
         })
-        .await;
+        .await
+        .unwrap();
     connection.cancel();
     async {
         while service.content_upload_count().await.unwrap() != 0 {
@@ -756,7 +757,7 @@ pub async fn accept_uploaded_client(
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     use crate::model::work::{WorkAuthorization, work_id};
     let Ok(a) = WorkAuthorization::decode_exact(&request.authorization) else {
-        return service.accept(request, None).await;
+        return service.accept(request, None).await.unwrap();
     };
     let frames = client
         .with_state(|state| {
@@ -769,7 +770,7 @@ pub async fn accept_uploaded_client(
         .unwrap();
     match frames {
         Some((wire, frames)) => send_frames(service, &wire, frames).await,
-        None => service.accept(request, None).await,
+        None => service.accept(request, None).await.unwrap(),
     }
 }
 

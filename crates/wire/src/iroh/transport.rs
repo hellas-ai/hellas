@@ -285,11 +285,15 @@ async fn read_open_stream(
         match n0_future::time::timeout(timeouts.open_frame, read_open).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
-                abort_raw_stream(&mut send, &mut recv);
+                abort_raw_stream(&mut send, &mut recv, STREAM_ERROR_CODE);
                 return Err(error);
             }
             Err(_) => {
-                abort_raw_stream(&mut send, &mut recv);
+                abort_raw_stream(
+                    &mut send,
+                    &mut recv,
+                    u32::from(crate::WireCode::DeadlineExceeded.as_u8()),
+                );
                 return Err(IrohTransportError::OpenFrameTimeout);
             }
         };
@@ -311,9 +315,13 @@ async fn read_open_stream(
     })
 }
 
-fn abort_raw_stream(send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) {
-    let _ = send.reset(STREAM_ERROR_CODE.into());
-    let _ = recv.stop(STREAM_ERROR_CODE.into());
+fn abort_raw_stream(
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    code: u32,
+) {
+    let _ = send.reset(code.into());
+    let _ = recv.stop(code.into());
 }
 
 /// Tri-state parse of the next length-prefixed frame as an OpenFrame.

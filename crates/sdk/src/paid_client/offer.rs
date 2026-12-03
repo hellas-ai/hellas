@@ -611,10 +611,8 @@ pub(super) async fn fund_offer(
         {
             Outcome::Granted(granted) => break SignedPaidOffer::decode(&granted.offer)?,
             Outcome::Refused(refused) => match refusal(&refused) {
-                needs_funding @ PaidClientError::OfferRefused(OfferRefusal::NeedsFunding {
-                    ..
-                }) => {
-                    deadline.waiting = Some(needs_funding);
+                PaidClientError::OfferRefused(OfferRefusal::NeedsFunding { required }) => {
+                    deadline.waiting = Some(PaidClientError::FundingTimeout { required });
                     blocks.next().await?;
                 }
                 error => return Err(error),
