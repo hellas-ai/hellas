@@ -187,6 +187,10 @@ pub enum TemplateError {
     Model,
     #[error("request settings are outside the resource policy")]
     Settings,
+    #[error(
+        "request asks for vendor storage, stored state or an unstreamed response, which no shared Responses resource allows"
+    )]
+    Fixed,
     #[error("HTTPS origin mismatch")]
     Origin,
     #[error("HTTPS path or method mismatch")]

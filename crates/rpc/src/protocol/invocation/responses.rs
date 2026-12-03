@@ -1,11 +1,15 @@
-//! Resource limits for the compiled stateless Responses request schema.
-//! These checks constrain signed requests; they never rewrite provider input.
-//! The adapter still owns complete request decoding and transport preparation.
+//! Resource limits for the stateless Responses request schema: the model,
+//! the output cap, the fields every request has fixed, and the settings a
+//! restricted resource admits. These checks constrain signed requests; the
+//! adaptor forces the fixed transport fields and passes everything else on.
 use super::fetch::TemplateError;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "fetch")]
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+#[cfg(feature = "fetch")]
+mod restricted;
 
 /// Resource identity and request limits committed by a shared paid offer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,99 +157,42 @@ impl ResponsesResource {
         if cap == 0 || cap > u64::from(self.max_output_tokens) {
             return Err(TemplateError::GenerationCap);
         }
+        check_fixed(object)?;
         if let ResponsesSettings::Restricted(settings) = &self.settings {
-            settings.check(object)?;
+            restricted::check(settings, &body)?;
         }
         Ok(cap)
     }
 }
 
+/// Refuses what every stateless Responses request has fixed, whatever its
+/// resource allows. The vendor streams the result to the provider's projector
+/// in the clear and keeps nothing, and the result may not depend on vendor
+/// state outside the signed request: no storage, earlier stored response,
+/// conversation, stored prompt or background run. The adaptor forces
+/// `stream`, `store` and unobfuscated streams.
 #[cfg(feature = "fetch")]
-impl RestrictedSettings {
-    fn check(&self, object: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
-        for (name, allowed) in [
-            ("temperature", self.temperature),
-            ("top_p", self.top_p),
-            ("tools", self.tools),
-            ("tool_choice", self.tools),
-            ("parallel_tool_calls", self.parallel_tool_calls),
-        ] {
-            if !allowed && object.contains_key(name) {
-                return Err(TemplateError::Settings);
-            }
-        }
-        if !self.tools
-            && object
-                .get("input")
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items.iter().any(|item| {
-                        matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("function_call" | "function_call_output")
-                        )
-                    })
-                })
-        {
-            return Err(TemplateError::Settings);
-        }
-        if let Some(truncation) = object.get("truncation") {
-            match truncation.as_str() {
-                Some("disabled") => {}
-                Some("auto") if self.automatic_truncation => {}
-                _ => return Err(TemplateError::Settings),
-            }
-        }
-        let reasoning = object
-            .get("reasoning")
-            .map(|value| {
-                let object = value.as_object().ok_or(TemplateError::Settings)?;
-                if object
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "effort" | "summary"))
-                {
-                    return Err(TemplateError::Settings);
-                }
-                Ok(object)
-            })
-            .transpose()?;
-        let effort = reasoning.and_then(|v| v.get("effort"));
-        if effort.is_none() && !self.reasoning_efforts.is_empty() {
-            return Err(TemplateError::Settings);
-        }
-        choice(effort, &self.reasoning_efforts)?;
-        choice(
-            reasoning.and_then(|v| v.get("summary")),
-            &self.reasoning_summaries,
-        )?;
-        let format = if let Some(text) = object.get("text") {
-            let kind = text
-                .pointer("/format/type")
-                .ok_or(TemplateError::Settings)?;
-            serde_json::from_value(kind.clone()).map_err(|_| TemplateError::Settings)?
-        } else {
-            ResponseFormat::Text
-        };
-        if !self.output_formats.contains(&format) {
-            return Err(TemplateError::Settings);
-        }
-        Ok(())
-    }
-}
-
-/// An absent value is allowed; a present one must be in the set.
-#[cfg(feature = "fetch")]
-fn choice<T: serde::de::DeserializeOwned + Ord>(
-    value: Option<&Value>,
-    allowed: &BTreeSet<T>,
-) -> Result<(), TemplateError> {
-    let Some(value) = value else {
-        return Ok(());
+pub fn check_fixed(request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
+    let set = |value: Option<&Value>| {
+        value.is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
     };
-    let value = serde_json::from_value(value.clone()).map_err(|_| TemplateError::Settings)?;
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(TemplateError::Settings)
+    if request
+        .get("stream")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(true)))
+        || set(request.get("store"))
+        || set(request
+            .get("stream_options")
+            .and_then(|options| options.get("include_obfuscation")))
+        || [
+            "previous_response_id",
+            "conversation",
+            "prompt",
+            "background",
+        ]
+        .into_iter()
+        .any(|key| set(request.get(key)))
+    {
+        return Err(TemplateError::Fixed);
     }
+    Ok(())
 }

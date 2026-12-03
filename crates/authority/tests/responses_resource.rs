@@ -100,7 +100,7 @@ fn each_settings_value_admits_what_it_allows() {
         ),
         (json!({"reasoning":{"effort":"high"}}), [ok, no, no]),
         (json!({"reasoning":{"summary":"concise"}}), [ok, no, no]),
-        (json!({"reasoning":null}), [ok, no, no]),
+        (json!({"reasoning":null}), [ok, ok, no]),
         (
             json!({"reasoning":low,"temperature":0.5,"top_p":0.9}),
             [ok, no, ok],
@@ -119,6 +119,30 @@ fn each_settings_value_admits_what_it_allows() {
             [ok, no, no],
         ),
         (json!({"reasoning":low,"input":history}), [ok, no, ok]),
+        // What coding agents send; a restricted resource admits only its closed shapes.
+        (
+            json!({"reasoning":low,"include":["reasoning.encrypted_content"]}),
+            [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"prompt_cache_key":"session"}),
+            [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"web_search"}]}),
+            [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"input":[{"type":"reasoning","summary":[],"encrypted_content":"x"}]}),
+            [ok, no, no],
+        ),
+        (json!({"reasoning":low,"a_future_field":1}), [ok, no, no]),
+        (json!({"store":true}), [Err(TemplateError::Fixed); 3]),
+        (json!({"stream":false}), [Err(TemplateError::Fixed); 3]),
+        (
+            json!({"previous_response_id":"resp_1"}),
+            [Err(TemplateError::Fixed); 3],
+        ),
         (json!({"model":"other"}), [Err(TemplateError::Model); 3]),
         (
             json!({"max_output_tokens":9}),

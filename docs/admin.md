@@ -208,18 +208,24 @@ schema and commits the adapter, driver and egress terms. For example, the curren
 `hellas-share` OpenAI Responses contract is:
 
 ```json
-{"adaptor":"openai-responses-0.0.3","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.2","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
+{"adaptor":"openai-responses-0.0.4","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.2","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
 ```
 
-Its manifest ID is `9f9737112657bdad2a126ed2926f01f1c59ab36399750fde43a8ae4c1ab2cc65`.
+Its manifest ID is `9ec0fa8abfe2ca7dd1eaae7e8463593ee24f3d6c29ec53af6d84a17ffcf631a8`.
 The supported schema names are `http_v1` and `stateless_responses_v1`;
 unsupported schemas deny. The HTTP contract uses
 `"egress":"request_https"` for the signed request's URL/TLS terms. A contract hash
 never substitutes for independently configured provider/build trust. This Responses
 driver uses bundled public roots and disables proxy inheritance, redirects and automatic
-HTTP retries. Adapter 0.0.3 also removes input-derived error diagnostics. Its new
-manifest requires explicit caller approval and a new resource revision; approvals of
-older adapter or driver versions do not carry forward.
+HTTP retries. Adapter 0.0.4 forces `stream`, `store` and unobfuscated streams and
+passes every other request field and input item on unchanged; what a request may set
+is the resource's `settings`, checked at admission. Every request, whatever its
+settings, is refused if it asks for vendor storage, an earlier stored response, a
+conversation, a stored prompt or a background run, because the result must depend only
+on the signed request. Its diagnostics never contain request input. Its new manifest
+requires explicit caller approval and a new resource revision; approvals of older
+adapter or driver versions do not carry forward, so configured resources must be
+published again.
 
 An embedding host can configure an `external_responses` upstream with a
 `stateless_responses_v1` contract and set `daemon::Options::open_upstream`.

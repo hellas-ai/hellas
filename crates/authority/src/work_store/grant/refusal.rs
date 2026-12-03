@@ -146,7 +146,9 @@ impl From<&NodeStoreError> for WorkRefused {
                 _ => C::Malformed,
             },
             NodeStoreError::Resource(error) => match error {
-                TemplateError::Model | TemplateError::Settings => C::OutOfScope,
+                TemplateError::Model | TemplateError::Settings | TemplateError::Fixed => {
+                    C::OutOfScope
+                }
                 TemplateError::Origin => C::Origin,
                 TemplateError::PathMethod => C::PathMethod,
                 TemplateError::Tls => C::Tls,
