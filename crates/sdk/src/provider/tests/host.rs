@@ -1,13 +1,15 @@
 //! SDK transport worlds built on the shared, checked Work fixture.
 use crate::{grant_client::*, node_control::profile::ClientProfile};
 use hellas_auth::authority::*;
-use hellas_authority::model::grant::records::{GrantDef, Offer, SignedOffer};
+use hellas_authority::model::grant::records::{GrantDef, GrantPolicy, Offer, SignedOffer};
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use std::sync::Arc;
 use {
-    hellas_authority::test_support as work, hellas_authority::test_support::*,
+    hellas_authority::test_support as work,
+    hellas_authority::test_support::*,
     hellas_channel::test_support::actors::*,
+    hellas_channel::test_support::{context, now},
 };
 
 pub(crate) fn provider_enrollment() -> hellas_rpc::ProviderEnrollmentBundle {
@@ -59,17 +61,48 @@ impl Host {
             },
         }
     }
+    pub async fn revise_policy(&self, policy: GrantPolicy) {
+        use hellas_authority::model::grant::admin::WorkControlCommand;
+        let admin = hellas_authority::test_support::common_node::WorkAdmin::new(
+            self.world.service.clone(),
+            self.world.secret(ROOT),
+            vec![policy],
+        )
+        .await;
+        let grant = &self.allowance;
+        admin
+            .command(WorkControlCommand::Revise {
+                id: grant.id,
+                expected_revision: grant.revision,
+                terms: hellas_authority::model::grant::admin::AllowanceTerms {
+                    policies: grant.policies.iter().map(|p| p.name.clone()).collect(),
+                    budget: grant.budget,
+                    max_job_millis: grant.max_job_millis,
+                    enabled: grant.enabled,
+                    allow_account_backed: grant.allow_account_backed,
+                },
+            })
+            .await
+            .unwrap();
+    }
     fn enrollment(&self) -> hellas_rpc::ProviderEnrollmentBundle {
         transport_enrollment(&self.transport_key)
     }
     pub fn options(&self, addresses: Vec<String>) -> GrantSessionOptions {
+        self.options_for_generation(addresses, 0)
+    }
+    pub fn options_for_generation(
+        &self,
+        addresses: Vec<String>,
+        generation: u64,
+    ) -> GrantSessionOptions {
         let provider = self.enrollment();
         let signed = SignedOffer::sign(
             Offer {
                 network: network(),
                 provider: provider.clone(),
                 grant: self.allowance.clone(),
-                generation: 0,
+                generation,
                 sequence: 1,
                 valid_until: UnixMillis(u64::MAX),
                 addresses,
@@ -77,7 +110,7 @@ impl Host {
             &PROVIDER.node_key(),
         )
         .unwrap();
-        let target = UnpinnedOffer::decode(&signed.encode().unwrap(), self.world.clock.now())
+        let target = UnpinnedOffer::decode(&signed.encode().unwrap(), now())
             .unwrap()
             .pin(&hellas_client::ProviderTrustAnchor::new(
                 provider.content_id(),
@@ -95,6 +128,7 @@ impl Host {
             journal_root: location,
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
+            context: std::sync::Arc::new(context()),
         }
     }
     pub async fn gateway_access(&self) -> hellas_gateway::GatewayAccess {
@@ -105,7 +139,7 @@ impl Host {
                 hellas_authority::node::GATEWAY_INVOKE,
                 hellas_authority::node::host_resource(authority()),
             )
-            .valid_from(self.world.clock.now())
+            .valid_from(now())
             .valid_until(UnixMillis(u64::MAX))
             .build();
         let [] = credentials::issue(
@@ -143,7 +177,7 @@ impl Host {
             .unwrap();
         let listener = endpoint.clone();
         let enrollment = self.enrollment();
-        let router = crate::work_router::WorkRouter::grants(self.world.service.clone());
+        let router = crate::work_router::WorkRouter::grants(self.world.service.clone(), context());
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             while let Some(incoming) = listener.accept().await {
@@ -162,11 +196,11 @@ impl Host {
                         .await
                     {
                         let _ = super::super::serve_loop(
+                            &context(),
                             transport,
                             server,
                             tokio::sync::watch::channel(false).1,
                             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-                            tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
                         )
                         .await;
                     }
@@ -199,9 +233,7 @@ impl HostBuilder {
         let root = tempfile::tempdir().unwrap();
         hellas_private::restrict_directory(root.path()).unwrap();
         let allowance = self.allowance.definition.clone();
-        let clock = TestClock::default();
         let world = Node::bootstrap(&root.path().join("provider"))
-            .with_clock(clock.clone())
             .with_provider(transport_enrollment(&self.transport_key))
             .with_capacity(self.capacity)
             .with_allowance(self.allowance)
@@ -215,7 +247,7 @@ impl HostBuilder {
                             allowance.id,
                         ),
                     )
-                    .valid_from(clock.now())
+                    .valid_from(UnixMillis(1000))
                     .valid_until(UnixMillis(u64::MAX))
                     .build(),
             )

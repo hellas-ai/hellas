@@ -61,6 +61,7 @@ pub struct Machine {
     pub console_url: Option<String>,
 }
 
+/// Each call resolves the provider credential on the provider's context.
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn create(&self, request: &CreateMachine) -> Result<Machine>;
@@ -80,9 +81,13 @@ pub enum ProviderConfig {
     RunPod(runpod::Config),
 }
 
-pub fn open(credential: HttpSecretConfig, config: ProviderConfig) -> Result<Box<dyn Provider>> {
+pub fn open(
+    credential: HttpSecretConfig,
+    config: ProviderConfig,
+    context: commonware_runtime::tokio::Context,
+) -> Result<Box<dyn Provider>> {
     match config {
-        ProviderConfig::RunPod(config) => runpod::open(credential, config),
+        ProviderConfig::RunPod(config) => runpod::open(credential, config, context),
     }
 }
 

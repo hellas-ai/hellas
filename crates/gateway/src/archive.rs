@@ -7,7 +7,8 @@ use serde_json::json;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Instant,
+    sync::Arc,
+    time::SystemTime,
 };
 use tokio::io::AsyncWriteExt;
 #[cfg(test)]
@@ -22,14 +23,17 @@ pub struct ArchiveOptions {
 #[derive(Clone)]
 pub(crate) struct Policy {
     pub options: ArchiveOptions,
+    /// The gateway's job table, whose clock stamps and times each exchange.
+    jobs: Arc<crate::jobs::Jobs>,
     #[cfg(feature = "otel")]
     failures: opentelemetry::metrics::Counter<u64>,
 }
 
 impl Policy {
-    pub(crate) fn new(options: ArchiveOptions) -> Self {
+    pub(crate) fn new(options: ArchiveOptions, jobs: Arc<crate::jobs::Jobs>) -> Self {
         Self {
             options,
+            jobs,
             #[cfg(feature = "otel")]
             failures: opentelemetry::global::meter("hellas.gateway.archive")
                 .u64_counter("hellas.gateway.archive.failures")
@@ -91,7 +95,7 @@ pub(crate) async fn record(
     let body =
         match axum::body::to_bytes(body, super::router::request_limit(parts.uri.path())).await {
             Ok(body) => body,
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(error) => return crate::listener::unread_body(&error).into_response(),
         };
     if ephemeral {
         // Decide retention on the decoded body: a compressed store=true must
@@ -136,6 +140,7 @@ pub(crate) async fn record(
         parts.method.as_str(),
         &body,
         &parts.headers,
+        policy.jobs.now(),
     )
     .await
     {
@@ -180,7 +185,7 @@ async fn archive_response(
     }
     let (parts, body) = response.into_parts();
     if body.is_end_stream() {
-        if let Err(error) = archive.finish().await {
+        if let Err(error) = archive.finish(policy.jobs.now()).await {
             policy.failed("finish", &error);
         }
         return axum::response::Response::from_parts(parts, body);
@@ -204,7 +209,7 @@ async fn archive_response(
                 yield frame;
             }
             if let Some(mut exchange) = archive
-                && let Err(error) = exchange.finish().await
+                && let Err(error) = exchange.finish(policy.jobs.now()).await
             {
                 policy.failed("finish", &error);
             }
@@ -221,23 +226,28 @@ pub(super) struct Exchange {
     directory: PathBuf,
     metadata: serde_json::Value,
     response: tokio::fs::File,
-    started: Instant,
+    started: SystemTime,
     bytes: usize,
+    response_limit: usize,
 }
 
 impl Exchange {
-    pub(super) async fn new(
+    async fn new(
         root: &Path,
         path: &str,
         method: &str,
         body: &Bytes,
         headers: &HeaderMap,
+        started: SystemTime,
     ) -> io::Result<Self> {
+        let response_limit = MAX_EXCHANGE_BYTES
+            .checked_sub(body.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))?;
         let root = root.to_owned();
         let body = body.clone();
         let mut metadata = json!({
             "version": 1, "path": path, "method": method, "complete": false,
-            "started_unix_ms": UnixMillis::now().unwrap_or_default().0,
+            "started_unix_ms": UnixMillis::from(started).0,
             "request_bytes": body.len(),
             "request_content_type": headers.get("content-type").and_then(|value| value.to_str().ok()),
             "request_content_encoding": headers.get("content-encoding").and_then(|value| value.to_str().ok()),
@@ -251,6 +261,8 @@ impl Exchange {
         }
         let initial = metadata.clone();
         let (directory, response) = tokio::task::spawn_blocking(move || {
+            prepare(&root)?;
+            make_room(&root, MAX_EXCHANGES, MAX_ARCHIVE_BYTES)?;
             let directory = root.join(format!("{:032x}", rand::random::<u128>()));
             prepare(&directory)?;
             hellas_private::write_atomically(&directory.join("request.bin"), ".tmp", &body)?;
@@ -268,8 +280,9 @@ impl Exchange {
             directory,
             metadata,
             response: tokio::fs::File::from_std(response),
-            started: Instant::now(),
+            started,
             bytes: 0,
+            response_limit,
         })
     }
 
@@ -290,15 +303,20 @@ impl Exchange {
     }
 
     pub(super) async fn chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > self.response_limit - self.bytes {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         self.response.write_all(bytes).await?;
         self.bytes += bytes.len();
         Ok(())
     }
 
-    pub(super) async fn finish(&mut self) -> io::Result<()> {
+    pub(super) async fn finish(&mut self, now: SystemTime) -> io::Result<()> {
         self.response.sync_all().await?;
         self.metadata["response_bytes"] = json!(self.bytes);
-        self.metadata["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        // A wall clock stepped backwards reads as no time at all.
+        let duration = now.duration_since(self.started).unwrap_or_default();
+        self.metadata["duration_ms"] = json!(duration.as_millis() as u64);
         self.metadata["complete"] = json!(true);
         self.save().await
     }
@@ -318,4 +336,54 @@ fn write_metadata(directory: &Path, metadata: &serde_json::Value) -> io::Result<
         ".tmp",
         &serde_json::to_vec(metadata)?,
     )
+}
+
+/// The archive keeps at most this many exchanges and bytes, oldest removed
+/// first. Exchanges still being written count at their size so far, so disk
+/// use can pass the byte limit by the in-flight exchanges, each capped at
+/// [`MAX_EXCHANGE_BYTES`].
+const MAX_EXCHANGES: usize = 1024;
+const MAX_ARCHIVE_BYTES: u64 = 4 << 30;
+/// Request and response bytes captured per exchange. A longer response is
+/// still delivered; its archive stays incomplete.
+const MAX_EXCHANGE_BYTES: usize = 64 << 20;
+
+/// Removes the least recently written exchanges until one more fits.
+fn make_room(root: &Path, max_exchanges: usize, max_bytes: u64) -> io::Result<()> {
+    let mut exchanges = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        match exchange_size(&entry) {
+            Ok((written, bytes)) => exchanges.push((written, bytes, entry.path())),
+            // Another request removed it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    exchanges.sort_unstable();
+    let mut count = exchanges.len();
+    let mut bytes: u64 = exchanges.iter().map(|(_, bytes, _)| bytes).sum();
+    for (_, size, path) in exchanges {
+        if count < max_exchanges && bytes + MAX_EXCHANGE_BYTES as u64 <= max_bytes {
+            break;
+        }
+        match std::fs::remove_dir_all(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        count -= 1;
+        bytes -= size;
+    }
+    Ok(())
+}
+
+fn exchange_size(entry: &std::fs::DirEntry) -> io::Result<(std::time::SystemTime, u64)> {
+    let mut bytes = 0;
+    for file in std::fs::read_dir(entry.path())? {
+        bytes += file?.metadata()?.len();
+    }
+    Ok((entry.metadata()?.modified()?, bytes))
 }

@@ -10,9 +10,10 @@ use crate::support::{
     map_store::{MapStore, map_state},
 };
 use hellas_kernel::{
-    Auth, Authority, BlockHash, BlockHeight, CloseKind, Coin, CoinId, Context, EdgeId, EventKind,
-    Funding, Genesis, Key, List, Parties, PartyKeys, Payout, Proof, ProtocolCode, Reshape, Sig,
-    State as KernelState, Terms, Tx, WorkStakeBondTerms,
+    Auth, Authority, BlockHash, BlockHeight, ChannelTerms, ChannelTiming, CloseKind, Coin,
+    CoinDelegation, CoinId, Context, EdgeId, EventKind, Funding, Genesis, Key, List, Parties,
+    PartyKeys, Payout, Proof, ProtocolCode, Reshape, Side, SideTerms, Sig, State as KernelState,
+    Terms, Tx, Validity, agreed_digest, consent_digest, contest_digest,
 };
 use itf::de::{As, Integer};
 use serde::Deserialize;
@@ -34,13 +35,13 @@ pub(crate) enum CoinTag {
     DelN2,
     Swept,
     BasicOut,
-    BondOut,
+    PaidOut,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(tag = "tag", content = "value")]
 pub(crate) enum Shape {
     Basic,
-    Bond,
+    Paid,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
@@ -60,6 +61,7 @@ pub(crate) enum AuthorityTag {
 pub(crate) enum ProofTag {
     Mutual,
     Timeout,
+    Agreed,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CoinState {
@@ -161,7 +163,7 @@ const fn authority(tag: AuthorityTag) -> Authority {
 const fn output(shape: Shape) -> CoinTag {
     match shape {
         Shape::Basic => CoinTag::BasicOut,
-        Shape::Bond => CoinTag::BondOut,
+        Shape::Paid => CoinTag::PaidOut,
     }
 }
 
@@ -220,11 +222,11 @@ impl itf::Runner for Runner {
                     PartyKeys::new(
                         concrete_key(KeyTag::O),
                         concrete_key(KeyTag::N),
-                        delegate(input.payout_delegate),
+                        CoinDelegation::plain(delegate(input.payout_delegate)),
                     ),
                     PartyKeys::sole(concrete_key(KeyTag::T)),
                 );
-                let timeout_outputs = one(parties.maker().payout(10, false));
+                let timeout_outputs = one(parties.get(hellas_kernel::Side::A).payout(10, false));
                 let terms = match input.shape {
                     Shape::Basic => Terms::basic(
                         ProtocolCode::new(5),
@@ -232,21 +234,39 @@ impl itf::Runner for Runner {
                         BlockHeight::new(2),
                         timeout_outputs,
                     ),
-                    Shape::Bond => Terms::work_stake_bond(WorkStakeBondTerms {
+                    Shape::Paid => Terms::channel(ChannelTerms {
                         parties,
-                        timeout: BlockHeight::new(2),
-                        timeout_outputs,
-                        max_job_price: 1,
+                        fee_payer: Side::A,
+                        horizon: BlockHeight::new(2),
+                        timing: ChannelTiming {
+                            admission: 1,
+                            dispatch: 1,
+                            delivery: 1,
+                            grace: 1,
+                            response: ChannelTiming::MIN_RESPONSE_BLOCKS,
+                            filing: 0,
+                            evidence: 0,
+                        },
+                        side: [
+                            SideTerms {
+                                cap: 10,
+                                ..SideTerms::default()
+                            },
+                            SideTerms::default(),
+                        ],
+                        private_policy_commitment: [0; 32],
                     }),
                 };
                 let funding = Funding::new(one(actual.ids[&input.coin]), List::empty(coin_id(0)));
-                let hash = Tx::open_hash(NETWORK, &funding, &terms);
                 opened = Some((Tx::edge_id_of(&funding, &terms), terms.clone(), input.shape));
-                Tx::open(
+                crate::support::open(
                     funding,
                     terms,
-                    witness(parties.maker(), authority(input.maker_auth), hash),
-                    witness(parties.taker(), Authority::Owner, hash),
+                    (
+                        parties.get(hellas_kernel::Side::A),
+                        authority(input.maker_auth),
+                    ),
+                    (parties.get(hellas_kernel::Side::B), Authority::Owner),
                 )
             }
             Input::CloseInput(input) | Input::RejectedCloseInput(input) => {
@@ -257,21 +277,40 @@ impl itf::Runner for Runner {
                     10,
                 ));
                 let proof = match input.proof {
-                    ProofTag::Timeout => Proof::Timeout {
-                        terms: terms.clone(),
-                        owner: if *shape == Shape::Bond && input.maker_auth == AuthorityTag::Owner {
-                            let hash = Tx::payload_hash(
-                                NETWORK,
-                                *id,
-                                CloseKind::Timeout,
-                                terms.hash(),
-                                &payouts,
-                            );
-                            Some(witness(terms.parties().maker(), Authority::Owner, hash))
-                        } else {
-                            None
-                        },
-                    },
+                    ProofTag::Timeout => Proof::timeout(terms.clone()),
+                    ProofTag::Agreed => {
+                        let validity = Validity {
+                            from: expected.height,
+                            through: expected.height,
+                        };
+                        let contest = contest_digest(
+                            NETWORK,
+                            *id,
+                            terms.hash(),
+                            None,
+                            BlockHeight::new(expected.height),
+                            1,
+                        );
+                        let lanes = [0, 0];
+                        let body =
+                            agreed_digest(NETWORK, *id, terms.hash(), contest, lanes, validity);
+                        let authorities = [authority(input.maker_auth), Authority::Owner];
+                        let auth = Side::ALL.map(|side| {
+                            let authority = authorities[side.index()];
+                            witness(
+                                terms.parties().get(side),
+                                authority,
+                                consent_digest(NETWORK, body, side, authority),
+                            )
+                        });
+                        Proof::Agreed {
+                            terms: terms.clone(),
+                            contest,
+                            lanes,
+                            validity,
+                            auth,
+                        }
+                    }
                     ProofTag::Mutual => {
                         let hash = Tx::payload_hash(
                             NETWORK,
@@ -280,14 +319,18 @@ impl itf::Runner for Runner {
                             terms.hash(),
                             &payouts,
                         );
-                        Proof::Mutual {
-                            maker: witness(
-                                terms.parties().maker(),
+                        Proof::mutual(
+                            witness(
+                                terms.parties().get(hellas_kernel::Side::A),
                                 authority(input.maker_auth),
                                 hash,
                             ),
-                            taker: witness(terms.parties().taker(), Authority::Owner, hash),
-                        }
+                            witness(
+                                terms.parties().get(hellas_kernel::Side::B),
+                                Authority::Owner,
+                                hash,
+                            ),
+                        )
                     }
                 };
                 issued = Some((
@@ -301,7 +344,6 @@ impl itf::Runner for Runner {
         let context = Context::new(
             NETWORK,
             BlockHeight::new(expected.height),
-            expected.height * 1_000,
             BlockHash::from_bytes([0; 32]),
         );
         let result = actual.kernel.apply(context, &FAKE_VERIFIER, &tx);
@@ -318,7 +360,7 @@ impl itf::Runner for Runner {
                 outputs: Reshape::output_ids(NETWORK, reshape.inputs(), reshape.outputs()),
             },
             Tx::Open { funding, terms, .. } => EventKind::EdgeOpened {
-                inputs: one(funding.maker().as_slice()[0]),
+                inputs: one(funding.get(hellas_kernel::Side::A).as_slice()[0]),
                 output: Tx::edge_id_of(funding, terms),
             },
             Tx::Close { input, outputs, .. } => EventKind::EdgeClosed {
@@ -406,7 +448,11 @@ impl itf::Runner for Runner {
                 || edges[0].1.terms() != terms.hash()
                 || *shape != expected.edge.shape
                 || edges[0].1.value() != expected.edge.value
-                || terms.parties().maker().payout_delegate()
+                || terms
+                    .parties()
+                    .get(hellas_kernel::Side::A)
+                    .payout_delegation()
+                    .key()
                     != delegate(expected.edge.payout_delegate)
             {
                 return Err("live edge differs".into());

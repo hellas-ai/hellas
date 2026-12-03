@@ -1,5 +1,4 @@
 use super::*;
-use hellas_authority::test_support::HANG_GUARD;
 
 async fn hello(connection: &Connection) -> (SendStream, RecvStream, SessionChallenge) {
     let (mut send, mut recv) = connection.open_bi().await.unwrap();
@@ -69,10 +68,7 @@ async fn authentication_rejects_prefix_only_oversize_replay_and_trailing_data_an
     let (_send, mut recv, _) = hello(&cc).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(HANG_GUARD, recv.read(&mut [0]))
-        .await
-        .unwrap()
-        .unwrap_err();
+    recv.read(&mut [0]).await.unwrap_err();
     assert_eq!(
         f.service.remote_capacity.handshakes.available_permits(),
         MAX_CONNECTIONS
@@ -91,7 +87,7 @@ async fn authentication_rejects_prefix_only_oversize_replay_and_trailing_data_an
         .unwrap();
     let (_ce, _se, cc, sc) = pair().await;
     let task = serve(&f.service, sc);
-    hellas_channel::test_support::assert_err!(connect_iroh(cc, authority(), &f.secret, hellas_authority::node::SessionKey::Passkey(&ROOT.passkey()))
+    hellas_channel::test_support::assert_err!(connect_iroh(&context(), cc, authority(), &f.secret, hellas_authority::node::SessionKey::Passkey(&ROOT.passkey()))
             .await, status if status.code() == WireCode::PermissionDenied);
     assert_eq!(
         task.await.unwrap().unwrap_err().code,

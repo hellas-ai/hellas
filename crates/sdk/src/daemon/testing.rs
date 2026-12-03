@@ -29,6 +29,9 @@ impl Daemon {
     pub fn administration(&self) -> Option<hellas_authority::grant_service::WorkAdministration> {
         self.core.administration()
     }
+    pub async fn close_channel(&self, channel: hellas_auth::Digest) -> bool {
+        self.core.close_channel(channel).await
+    }
     pub async fn shutdown(self) -> Result<()> {
         let result = self.core.shutdown().await;
         self.core.runtime.options.content.close().await;

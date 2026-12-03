@@ -125,6 +125,7 @@ fn https_offer() -> Offer {
         invocation_policy: InvocationPolicy {
             admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
                 admission: FetchAdmission {
+                    responses: None,
                     contract: hellas_rpc::FetchContract::http().unwrap(),
                     route,
                     limits: FetchLimits {

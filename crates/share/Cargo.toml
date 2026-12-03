@@ -8,26 +8,30 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
-hellas-adaptors.workspace = true
+anyhow.workspace = true
 hellas-auth.workspace = true
 hellas-authority.workspace = true
-hellas-executor.workspace = true
-hellas-private.workspace = true
+hellas-channel.workspace = true
 hellas-providers.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
 hellas-sdk.workspace = true
-hellas-store.workspace = true
+hellas-wire.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 futures.workspace = true
+hellas-adaptors.workspace = true
 hellas-attestation.workspace = true
 hellas-authority = { workspace = true, features = ["test-support"] }
 hellas-chain = { workspace = true, features = ["chain-dir"] }
 hellas-channel = { workspace = true, features = ["test-support"] }
+hellas-executor.workspace = true
 hellas-kernel.workspace = true
+hellas-private.workspace = true
 hellas-providers = { workspace = true, features = ["test-support"] }
 hellas-sdk = { workspace = true, features = ["integration-tests"] }
+hellas-store.workspace = true
 iroh.workspace = true
 rcgen = "0.14"
 reqwest = { workspace = true, features = ["json"] }
@@ -38,7 +42,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = [
     "ring",
     "tls12",

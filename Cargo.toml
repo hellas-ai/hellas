@@ -46,18 +46,18 @@ catena-lang = { git = "https://github.com/hellas-ai/catena-lang.git", branch = "
 catena-models = { git = "https://github.com/georgewhewell/catena-models.git", rev = "cdfb954ca9b5d7fc0e2f4a923e4ccd6897f034c2" }
 cc = "1"
 ciborium = "0.2"
-commonware-actor = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-broadcast = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-codec = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1", default-features = false }
-commonware-consensus = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-cryptography = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1", default-features = false }
-commonware-glue = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-p2p = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-parallel = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-resolver = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-runtime = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-storage = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
-commonware-utils = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "36fabc5cd7bad6675ab83b6784a2912cc80d94f1" }
+commonware-actor = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-broadcast = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-codec = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0", default-features = false }
+commonware-consensus = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-cryptography = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0", default-features = false }
+commonware-glue = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-p2p = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-parallel = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-resolver = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-runtime = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-storage = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
+commonware-utils = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "74b0ca5bb1d8430a2de36185fe5ff381315872c0" }
 dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"

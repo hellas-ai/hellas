@@ -25,7 +25,7 @@ use commonware_cryptography::Digestible as _;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_glue::stateful::db::DatabaseSet;
 use commonware_glue::stateful::db::{Merkleized as _, Unmerkleized as _};
-use commonware_runtime::{Spawner as _, Supervisor as _, tokio};
+use commonware_runtime::{Supervisor as _, tokio};
 use hellas_genesis::{Genesis, GenesisAllocation, GenesisValidator, TrustDocument, TrustEpoch};
 use hellas_private::Durability::Crash;
 
@@ -223,7 +223,6 @@ impl Harness {
         let context = hellas_kernel::Context::with_fees(
             self.network,
             BlockHeight::new(height),
-            height * 1_000,
             hellas_kernel::BlockHash::from_bytes(self.head.digest().0),
             domain::KERNEL_FEES,
         );
@@ -337,11 +336,14 @@ impl Harness {
     }
     fn list(&self, limit: u32) -> ListEdgesResponse {
         self.index
-            .list_edges(ListEdgesRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                limit: Some(limit),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: crate::edge_index::SCHEMA_VERSION,
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap()
     }
     fn detail(&self, id: hellas_kernel::EdgeId, payload: Option<String>) -> GetEdgeDetailResponse {
@@ -391,12 +393,7 @@ impl Harness {
                 let id = match tx {
                     Tx::Open { funding, terms, .. } => Tx::edge_id_of(&funding, &terms),
                     Tx::Close { input, .. } => input,
-                    Tx::Move { action } => match action {
-                        hellas_kernel::Move::StartPaymentClose(start) => start.payment_edge(),
-                        hellas_kernel::Move::RespondPaymentClose(response) => {
-                            response.payment_edge()
-                        }
-                    },
+                    Tx::Move { action } => action.edge,
                     Tx::Owner(_) => panic!("an edge event is never a reshape"),
                 };
                 let id = hex::encode(id.as_bytes());
@@ -458,63 +455,66 @@ fn open(
     network: hellas_kernel::NetworkId,
     funding: Funding,
     terms: Terms,
-    maker: &Secp256k1Signer,
-    taker: &Secp256k1Signer,
+    side_a: &Secp256k1Signer,
+    side_b: &Secp256k1Signer,
 ) -> Tx {
     let hash = Tx::open_hash(network, &funding, &terms);
     Tx::open(
         funding,
         terms,
-        PartyAuth::owner(Auth::native(maker.sign(hash))),
-        PartyAuth::owner(Auth::native(taker.sign(hash))),
+        PartyAuth::owner(Auth::native(side_a.sign(hash))),
+        PartyAuth::owner(Auth::native(side_b.sign(hash))),
     )
 }
 pub(crate) fn basic(
     network: hellas_kernel::NetworkId,
     index: u16,
-    maker: &Secp256k1Signer,
-    taker: &Secp256k1Signer,
+    side_a: &Secp256k1Signer,
+    side_b: &Secp256k1Signer,
 ) -> (hellas_kernel::EdgeId, Terms, Tx) {
     let terms = Terms::basic(
         ProtocolCode::new(7),
         Parties::new(
-            PartyKeys::sole(maker.party_key()),
-            PartyKeys::sole(taker.party_key()),
+            PartyKeys::sole(side_a.party_key()),
+            PartyKeys::sole(side_b.party_key()),
         ),
         BlockHeight::new(2),
-        List::take([Payout::new(maker.party_key(), 100); MAX_EDGE_OUTPUTS], 1),
+        List::take([Payout::new(side_a.party_key(), 100); MAX_EDGE_OUTPUTS], 1),
     );
     let funding = funding(index);
     let id = Tx::edge_id_of(&funding, &terms);
-    let tx = open(network, funding, terms.clone(), maker, taker);
+    let tx = open(network, funding, terms.clone(), side_a, side_b);
     (id, terms, tx)
 }
 #[test]
 fn native_edge_index_real_chain_pins_root_checks_and_restart() {
     run_qmdb(|runtime| async move {
-        let maker = signer(19);
-        let taker = signer(20);
-        let maker2 = signer(21);
-        let maker3 = signer(22);
+        let side_a = signer(19);
+        let side_b = signer(20);
+        let side_a2 = signer(21);
+        let side_a3 = signer(22);
         let allocations = vec![
-            (SettlementKey::from(maker.party_key()), 100),
-            (SettlementKey::from(maker2.party_key()), 100),
-            (SettlementKey::from(maker3.party_key()), 100),
+            (SettlementKey::from(side_a.party_key()), 100),
+            (SettlementKey::from(side_a2.party_key()), 100),
+            (SettlementKey::from(side_a3.party_key()), 100),
         ];
         let mut h = Harness::new(runtime.child("h"), allocations, "basic").await;
         assert_eq!(
             h.index
-                .list_edges(ListEdgesRequest {
-                    schema_version: crate::edge_index::SCHEMA_VERSION,
-                    ..Default::default()
-                })
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: crate::edge_index::SCHEMA_VERSION,
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new()
+                )
                 .unwrap_err()
                 .code,
             "index_not_ready"
         );
-        let (id, terms, tx) = basic(h.network, h.funding_index(&maker), &maker, &taker);
-        let (id2, terms2, tx2) = basic(h.network, h.funding_index(&maker2), &maker2, &maker2);
-        let (_, _, tx3) = basic(h.network, h.funding_index(&maker3), &maker3, &taker);
+        let (id, terms, tx) = basic(h.network, h.funding_index(&side_a), &side_a, &side_b);
+        let (id2, terms2, tx2) = basic(h.network, h.funding_index(&side_a2), &side_a2, &side_a2);
+        let (_, _, tx3) = basic(h.network, h.funding_index(&side_a3), &side_a3, &side_b);
         let opened = h
             .append(vec![
                 Transaction::Kernel(tx),
@@ -522,6 +522,28 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
                 Transaction::Kernel(tx3),
             ])
             .await;
+        for (role, signer, count) in [
+            ("side_a", &side_a, 1),
+            ("side_b", &side_a, 0),
+            ("side_b", &side_b, 2),
+        ] {
+            let page = h
+                .index
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: SCHEMA_VERSION,
+                        role: Some(role.into()),
+                        party: Some(signer.party_key().as_bytes().to_vec()),
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(page.items.len(), count, "{role}");
+            assert!(page.next_cursor.is_none());
+        }
         let first = h.list(1);
         h.check_list(&first).unwrap();
         h.export("edges", &first);
@@ -607,12 +629,15 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         let in_flight = h.index.store.read(Some(&opened.payload)).unwrap();
         let next = h
             .index
-            .list_edges(ListEdgesRequest {
-                schema_version: SCHEMA_VERSION,
-                cursor: Some(cursor.clone()),
-                limit: Some(2),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: SCHEMA_VERSION,
+                    cursor: Some(cursor.clone()),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         assert_eq!(next.data.as_ref().unwrap().items.len(), 2);
         assert!(next.data.as_ref().unwrap().next_cursor.is_none());
@@ -649,22 +674,28 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         h.export("closed-edge", &live);
         let stale = h
             .index
-            .list_edges(ListEdgesRequest {
-                schema_version: SCHEMA_VERSION,
-                cursor: Some(cursor.clone()),
-                limit: Some(2),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: SCHEMA_VERSION,
+                    cursor: Some(cursor.clone()),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap_err();
         assert_eq!((stale.status, stale.code), (409, "snapshot_unavailable"));
         assert!(
             h.index
-                .list_edges(ListEdgesRequest {
-                    schema_version: crate::edge_index::SCHEMA_VERSION,
-                    cursor: Some(cursor),
-                    state: Some("closed".into()),
-                    ..Default::default()
-                })
+                .list_edges(
+                    ListEdgesRequest {
+                        schema_version: crate::edge_index::SCHEMA_VERSION,
+                        cursor: Some(cursor),
+                        state: Some("closed".into()),
+                        ..Default::default()
+                    },
+                    &tokio_util::sync::CancellationToken::new()
+                )
                 .is_err()
         );
         let events = h
@@ -709,7 +740,7 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         );
         let index_path = h.index_path();
         assert!(index_path.exists());
-        let owner = SettlementKey::from(maker2.party_key());
+        let owner = SettlementKey::from(side_a2.party_key());
         let committed_owner = h
             .node
             .owner_proof(owner, 0, OWNER_PAGE_LIMIT, None)
@@ -725,7 +756,6 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
             hellas_kernel::Context::with_fees(
                 h.network,
                 BlockHeight::new(proof.height),
-                proof.height * 1_000,
                 hellas_kernel::BlockHash::from_bytes(h.head.digest().0),
                 domain::KERNEL_FEES,
             ),
@@ -841,386 +871,125 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         h.node.shutdown().await.unwrap();
     });
 }
-struct WorkPair {
-    client: Secp256k1Signer,
-    provider: Secp256k1Signer,
-    bond: hellas_kernel::EdgeId,
-    payment: hellas_kernel::EdgeId,
-    terms: Terms,
-    bond_terms: Terms,
-    bond_open: Tx,
-    payment_open: Tx,
-}
-fn work_pair(
-    network: hellas_kernel::NetworkId,
-    h: &Harness,
-    client_secret: u8,
-    provider_secret: u8,
-) -> WorkPair {
-    let client = signer(client_secret);
-    let provider = signer(provider_secret);
-    let body = hellas_kernel::WorkStakeBondTerms {
-        parties: Parties::new(
-            PartyKeys::sole(provider.party_key()),
-            PartyKeys::sole(client.party_key()),
-        ),
-        timeout: BlockHeight::new(5),
-        timeout_outputs: List::take([Payout::new(provider.party_key(), 12); MAX_EDGE_OUTPUTS], 1),
-        max_job_price: 4,
-    };
-    let bond_terms = Terms::work_stake_bond(body.clone());
-    let bond_funding = funding(h.funding_index(&provider));
-    let bond = Tx::edge_id_of(&bond_funding, &bond_terms);
-    let bond_open = open(
-        network,
-        bond_funding,
-        bond_terms.clone(),
-        &provider,
-        &client,
-    );
-    let terms = Terms::work_payment(hellas_kernel::WorkPaymentTerms {
-        bond_edge: bond,
-        bond_terms: body,
-        private_policy_commitment: [7; 32],
-        start_validity_blocks: 8,
-        omission_bond: 2,
-    });
-    let payment_funding = funding(h.funding_index(&client));
-    let payment = Tx::edge_id_of(&payment_funding, &terms);
-    let payment_open = open(network, payment_funding, terms.clone(), &client, &provider);
-    WorkPair {
-        client,
-        provider,
-        bond,
-        payment,
-        terms,
-        bond_terms,
-        bond_open,
-        payment_open,
-    }
-}
-#[test]
-fn native_edge_index_bond_reverse_link_requires_payment_opening_evidence() {
-    run_qmdb(|runtime| async move {
-        let network = hellas_kernel::NetworkId::new(EDGE_TEST_NETWORK_ID).unwrap();
-        let allocations = vec![
-            (SettlementKey::from(signer(31).party_key()), 100),
-            (SettlementKey::from(signer(32).party_key()), 12),
-            (SettlementKey::from(signer(33).party_key()), 100),
-            (SettlementKey::from(signer(34).party_key()), 12),
-        ];
-        let mut h = Harness::new(runtime.child("h"), allocations, "reverse-link").await;
-        let a = work_pair(network, &h, 31, 32);
-        let b = work_pair(network, &h, 33, 34);
-        h.append(vec![
-            Transaction::Kernel(a.bond_open.clone()),
-            Transaction::Kernel(b.bond_open.clone()),
-        ])
-        .await;
-        let payments = h
-            .append(vec![
-                Transaction::Kernel(a.payment_open.clone()),
-                Transaction::Kernel(b.payment_open.clone()),
-            ])
-            .await;
-        h.append(Vec::new()).await;
-        let detail = h.detail(a.bond, None);
-        h.check_edge(&detail).unwrap();
-        assert!(
-            detail
-                .envelope
-                .as_ref()
-                .unwrap()
-                .evidence
-                .iter()
-                .any(|proof| proof.payload == payments.payload),
-            "standalone bond detail must include its payment's historical opening"
-        );
-        for payment_id in ["00".repeat(32), hex::encode(b.payment.as_bytes())] {
-            let mut bad = detail.clone();
-            let data = bad.data.as_mut().unwrap();
-            data.related.as_mut().unwrap().payment_edge_id = Some(payment_id.clone());
-            let summary = data.summary.as_mut().unwrap();
-            summary.payment_edge_id = Some(payment_id.clone());
-            assert!(
-                h.check_edge(&bad).is_err(),
-                "unrelated payment {payment_id}"
-            );
-        }
-        let mut missing_proof = detail.clone();
-        missing_proof
-            .envelope
-            .as_mut()
-            .unwrap()
-            .evidence
-            .retain(|proof| proof.payload != payments.payload);
-        assert!(h.check_edge(&missing_proof).is_err());
-        runtime.stop(0, None).await.unwrap();
-    });
-}
-
 #[test]
 fn native_edge_index_work_channel_lifecycle_and_evidence() {
     run_qmdb(|runtime| async move {
         use hellas_kernel::{
-            EarnedCertificate, Move, Party, PaymentCloseResponse, PaymentCloseStart, PendingSlot,
-            Proof, RegistryChunk,
+            Authority, ChannelAction, ChannelRecord, ChannelTerms, ChannelTiming, LaneCert, Move,
+            Side, SideTerms, SignedLane, Validity,
         };
-        let network = hellas_kernel::NetworkId::new(EDGE_TEST_NETWORK_ID).unwrap();
-        let allocations = vec![
-            (SettlementKey::from(signer(31).party_key()), 100),
-            (SettlementKey::from(signer(32).party_key()), 12),
-            (SettlementKey::from(signer(33).party_key()), 100),
-            (SettlementKey::from(signer(34).party_key()), 12),
-        ];
-        let mut h = Harness::new(runtime.child("h"), allocations, "work").await;
-        let a = work_pair(network, &h, 31, 32);
-        let b = work_pair(network, &h, 33, 34);
-        let opened = h
-            .append(
-                vec![
-                    a.bond_open.clone(),
-                    a.payment_open.clone(),
-                    b.bond_open.clone(),
-                    b.payment_open.clone(),
-                ]
-                .into_iter()
-                .map(Transaction::Kernel)
-                .collect(),
-            )
-            .await;
-        let channel = |h: &Harness, id: hellas_kernel::EdgeId, payload: Option<String>| {
+        let a = signer(31);
+        let b = signer(32);
+        let mut h = Harness::new(
+            runtime.child("h"),
+            vec![
+                (SettlementKey::from(a.party_key()), 100),
+                (SettlementKey::from(b.party_key()), 12),
+            ],
+            "work",
+        )
+        .await;
+        let network = h.network;
+        let channel = ChannelTerms {
+            parties: Parties::new(
+                PartyKeys::sole(a.party_key()),
+                PartyKeys::sole(b.party_key()),
+            ),
+            horizon: BlockHeight::new(100),
+            timing: ChannelTiming {
+                admission: 1,
+                dispatch: 1,
+                delivery: 1,
+                grace: 1,
+                response: 5,
+                evidence: 0,
+                filing: 0,
+            },
+            side: [
+                SideTerms {
+                    cap: 100,
+                    ..Default::default()
+                },
+                SideTerms {
+                    cap: 12,
+                    ..Default::default()
+                },
+            ],
+            fee_payer: Side::A,
+            private_policy_commitment: [0; 32],
+        };
+        let terms = Terms::channel(channel);
+        let coins = Funding::new(
+            funding(h.funding_index(&a))
+                .get(hellas_kernel::Side::A)
+                .clone(),
+            funding(h.funding_index(&b))
+                .get(hellas_kernel::Side::A)
+                .clone(),
+        );
+        let edge = Tx::edge_id_of(&coins, &terms);
+        let body = Tx::open_hash(network, &coins, &terms);
+        let open = Tx::open(
+            coins,
+            terms.clone(),
+            PartyAuth::owner(a.sign(hellas_kernel::consent_digest(
+                network,
+                body,
+                Side::A,
+                Authority::Owner,
+            ))),
+            PartyAuth::owner(b.sign(hellas_kernel::consent_digest(
+                network,
+                body,
+                Side::B,
+                Authority::Owner,
+            ))),
+        );
+        h.append(vec![Transaction::Kernel(open)]).await;
+        let detail = |h: &Harness| {
             h.index
                 .get_work_channel_detail(GetWorkChannelDetailRequest {
-                    schema_version: crate::edge_index::SCHEMA_VERSION,
-                    payment_edge_id: hex::encode(id.as_bytes()),
-                    payload,
-                    funding: None,
+                    schema_version: SCHEMA_VERSION,
+                    edge_id: hex::encode(edge.as_bytes()),
+                    ..Default::default()
                 })
                 .unwrap()
         };
-        let initial = channel(&h, a.payment, None);
+        let initial = detail(&h);
         h.check_channel(&initial).unwrap();
-        let mut missing_reverse = initial.clone();
-        let bond = missing_reverse
-            .data
-            .as_mut()
-            .unwrap()
-            .bond
-            .as_mut()
-            .unwrap();
-        bond.related.as_mut().unwrap().payment_edge_id = None;
-        let summary = bond.summary.as_mut().unwrap();
-        summary.payment_edge_id = None;
-        assert!(h.check_channel(&missing_reverse).is_err());
         assert_eq!(initial.data.as_ref().unwrap().funding_query.len(), 2);
-        assert!(initial.data.as_ref().unwrap().live_funding.is_empty());
         h.export("channel-open", &initial);
-        h.export("edges-open", &h.list(64));
-        h.export("payment-open", &h.detail(a.payment, None));
-        h.export("bond-open", &h.detail(a.bond, None));
-        // Ordinary Proto3 decoding preserves absence. The shared consumer
-        // boundary must reject missing messages before any renderer can use them.
-        for path in [
-            "/envelope",
-            "/data",
-            "/envelope/snapshot",
-            "/envelope/index",
-            "/envelope/provenance",
-            "/envelope/snapshot/block_proof",
-            "/data/payment",
-            "/data/bond",
-            "/data/lease",
-            "/data/pending",
-            "/data/pending_slot",
-            "/data/payment/summary",
-            "/data/payment/opening",
-            "/data/payment/object_at_snapshot",
-            "/data/payment/related",
-            "/data/payment/summary/opened",
-            "/data/payment/opening/transaction",
-            "/data/payment/opening/terms",
-        ] {
-            let mut json = serde_json::to_value(&initial).unwrap();
-            *json.pointer_mut(path).unwrap() = serde_json::Value::Null;
-            let missing: GetWorkChannelDetailResponse = serde_json::from_value(json).unwrap();
-            use prost::Message;
-            let missing =
-                GetWorkChannelDetailResponse::decode(missing.encode_to_vec().as_slice()).unwrap();
-            assert!(h.check_channel(&missing).is_err(), "{path}");
-        }
-        let mut bad = initial.clone();
-        bad.data.as_mut().unwrap().lease_slots.pop();
-        assert!(h.check_channel(&bad).is_err());
-        let empty = h
-            .index
-            .get_work_channel_detail(GetWorkChannelDetailRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                payment_edge_id: hex::encode(a.payment.as_bytes()),
-                payload: None,
-                funding: Some(FundingQuery { coins: Vec::new() }),
-            })
-            .unwrap();
-        assert!(empty.data.as_ref().unwrap().funding_query.is_empty());
-        let understated = EarnedCertificate::new(a.payment, a.terms.hash(), 30);
-        let earned_hash = understated.digest(network);
-        let start_hash = hellas_kernel::start_digest(
-            network,
-            a.payment,
-            a.terms.hash(),
-            Party::Maker,
-            (2, 2),
-            earned_hash,
-        );
-        let start = Tx::move_action(Move::StartPaymentClose(PaymentCloseStart::new(
-            a.payment,
-            a.terms.clone(),
-            Party::Maker,
-            (2, 2),
-            Some((understated, PartyAuth::owner(a.client.sign(earned_hash)))),
-            PartyAuth::owner(a.client.sign(start_hash)),
-        )));
-        let start_id = hellas_kernel::start_id(start_hash, 2);
-        let earned = EarnedCertificate::new(a.payment, a.terms.hash(), 60);
-        let digest = earned.digest(network);
-        let response_hash = hellas_kernel::response_digest(
-            network,
-            a.payment,
-            a.terms.hash(),
-            start_id,
-            Party::Taker,
-            digest,
-        );
-        let response = Tx::move_action(Move::RespondPaymentClose(PaymentCloseResponse::new(
-            a.payment,
-            start_id,
-            Party::Taker,
-            (earned, PartyAuth::owner(a.client.sign(digest))),
-            PartyAuth::owner(a.provider.sign(response_hash)),
-        )));
-        h.append(vec![Transaction::Kernel(start)]).await;
-        let started = channel(&h, a.payment, None);
+        let validity = Validity {
+            from: 0,
+            through: 64,
+        };
+        let start = ChannelAction::Start {
+            opener: Side::A,
+            own: 10,
+            owed: None,
+            validity,
+            auth: PartyAuth::owner(a.sign(hellas_kernel::start_digest(
+                network,
+                edge,
+                terms.hash(),
+                Side::A,
+                10,
+                None,
+                validity,
+            ))),
+        };
+        let mv = |action| {
+            Transaction::Kernel(Tx::move_action(Move {
+                edge,
+                terms: terms.clone(),
+                action,
+            }))
+        };
+        h.append(vec![mv(start)]).await;
+        let started = detail(&h);
         h.check_channel(&started).unwrap();
-        // Both openings belong to the same historical block. Evidence occurs once,
-        // and every locator is checked against the bytes of that certified block.
-        assert!(initial.envelope.as_ref().unwrap().evidence.is_empty());
-        assert_eq!(started.envelope.as_ref().unwrap().evidence.len(), 1);
-        assert_eq!(
-            started.envelope.as_ref().unwrap().evidence[0].payload,
-            opened.payload
-        );
-        let json = serde_json::to_value(&started).unwrap();
-        assert!(json["data"]["payment"]["opening"].get("proof").is_none());
-        assert!(json["data"]["bond"]["opening"].get("proof").is_none());
-        assert_eq!(json["envelope"]["evidence"].as_array().unwrap().len(), 1);
-        for mutate in [
-            |value: &mut GetWorkChannelDetailResponse| {
-                value.envelope.as_mut().unwrap().evidence.clear();
-            },
-            |value: &mut GetWorkChannelDetailResponse| {
-                let envelope = value.envelope.as_mut().unwrap();
-                envelope.evidence.push(envelope.evidence[0].clone());
-            },
-            |value: &mut GetWorkChannelDetailResponse| {
-                value.envelope.as_mut().unwrap().evidence[0].canonical_block[0] ^= 1;
-            },
-            |value: &mut GetWorkChannelDetailResponse| {
-                value
-                    .data
-                    .as_mut()
-                    .unwrap()
-                    .payment
-                    .as_mut()
-                    .unwrap()
-                    .opening
-                    .as_mut()
-                    .unwrap()
-                    .transaction
-                    .as_mut()
-                    .unwrap()
-                    .transaction_index += 1;
-            },
-            |value: &mut GetWorkChannelDetailResponse| {
-                value.envelope.as_mut().unwrap().schema_version = 1;
-            },
-        ] {
-            let mut changed = started.clone();
-            mutate(&mut changed);
-            assert!(h.check_channel(&changed).is_err());
-        }
-        let read = h.index.store.read(None).unwrap();
-        let reference = started
-            .data
-            .as_ref()
-            .unwrap()
-            .payment
-            .as_ref()
-            .unwrap()
-            .opening
-            .as_ref()
-            .unwrap()
-            .transaction
-            .as_ref()
-            .unwrap();
-        assert!(read.transaction(reference).is_ok());
-        let mut corrupt = reference.clone();
-        corrupt.transaction_index += 1;
-        assert!(read.transaction(&corrupt).is_err());
-        corrupt = reference.clone();
-        corrupt.payload = "00".repeat(32);
-        assert!(read.transaction(&corrupt).is_err());
-        drop(read);
-        assert!(matches!(
-            started
-                .data
-                .as_ref()
-                .unwrap()
-                .pending
-                .as_ref()
-                .unwrap()
-                .answer,
-            Some(PendingState::Present(PendingProjection {
-                responded: false,
-                ..
-            }))
-        ));
-        h.export("channel-start", &started);
-        let moved = h.append(vec![Transaction::Kernel(response)]).await;
-        let pending = channel(&h, a.payment, None);
-        h.check_channel(&pending).unwrap();
-        assert_eq!(
-            pending
-                .data
-                .as_ref()
-                .unwrap()
-                .payment
-                .as_ref()
-                .unwrap()
-                .summary
-                .as_ref()
-                .unwrap()
-                .lifecycle,
-            "open"
-        );
-        assert!(matches!(
-            pending
-                .data
-                .as_ref()
-                .unwrap()
-                .pending
-                .as_ref()
-                .unwrap()
-                .answer,
-            Some(PendingState::Present(PendingProjection {
-                responded: true,
-                penalty_due: true,
-                final_cumulative: 60,
-                ..
-            }))
-        ));
-        h.export("channel-pending", &pending);
-        let chunk: RegistryChunk = crate::edge_index::projection::decode_canonical(
-            pending
+        let record = |d: &GetWorkChannelDetailResponse| {
+            let bytes = d
                 .data
                 .as_ref()
                 .unwrap()
@@ -1228,181 +997,105 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
                 .as_ref()
                 .unwrap()
                 .chunk
-                .as_deref()
-                .unwrap(),
+                .as_ref()
+                .unwrap();
+            let chunk =
+                <hellas_kernel::RegistryChunk as hellas_kernel::Decode>::decode_exact(bytes)
+                    .unwrap();
+            hellas_kernel::parse_channel_record(Some(chunk), edge)
+                .unwrap()
+                .unwrap()
+        };
+        let r: ChannelRecord = record(&started);
+        let cert = LaneCert {
+            edge,
+            terms_hash: terms.hash(),
+            payer: Side::A,
+            cumulative: 22,
+        };
+        let response = ChannelAction::Raise {
+            start_id: r.start_id,
+            side: Side::B,
+            cert: SignedLane {
+                auth: PartyAuth::owner(a.sign(cert.digest(network))),
+                cert,
+            },
+            auth: PartyAuth::owner(b.sign(hellas_kernel::raise_digest(
+                network,
+                edge,
+                terms.hash(),
+                r.start_id,
+                Side::B,
+                &cert,
+            ))),
+        };
+        h.append(vec![mv(response)]).await;
+        let answered = detail(&h);
+        h.check_channel(&answered).unwrap();
+        h.export("channel-answered", &answered);
+        let r = record(&answered);
+        assert_eq!(r.lanes, [22, 0]);
+        let mut bad = answered.clone();
+        let state = bad
+            .data
+            .as_mut()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap()
+            .answer
+            .as_mut()
+            .unwrap();
+        let PendingState::Present(pending) = state else {
+            panic!("present contest");
+        };
+        pending.b.as_mut().unwrap().floor = 22;
+        assert!(h.check_channel(&bad).is_err());
+        let height =
+            BlockHeight::new(r.start_height + channel.timing.response.max(channel.timing.evidence));
+        while h.head.height().get() + 1 < height.get() {
+            h.append(Vec::new()).await;
+        }
+        let contest = hellas_kernel::contest_digest(
+            network,
+            edge,
+            terms.hash(),
+            Some(&r),
+            height,
+            channel.timing.response,
+        );
+        let outputs = hellas_kernel::settle(
+            &channel,
+            hellas_kernel::EdgeValues::new(112, 0, hellas_kernel::Fees::ZERO),
+            Some(&r),
+            height,
+            r.lanes,
+            None,
         )
         .unwrap();
-        let PendingSlot::Present(record) =
-            hellas_kernel::parse_pending_close(Some(chunk), a.payment)
-        else {
-            panic!()
-        };
-        let outputs = List::take(
-            {
-                let mut values = [Payout::default(); MAX_EDGE_OUTPUTS];
-                values[0] = Payout::new(a.provider.party_key(), 62);
-                values[1] = Payout::new(a.client.party_key(), 38);
-                values
-            },
-            2,
-        );
         h.append(vec![Transaction::Kernel(Tx::close(
-            a.payment,
-            Proof::adjudicated(record.contest_commitment(network, a.payment, a.terms.hash())),
+            edge,
+            hellas_kernel::Proof::Contested {
+                terms: terms.clone(),
+                contest,
+            },
             outputs,
         ))])
         .await;
-        let closed = channel(&h, a.payment, None);
+        let closed = detail(&h);
         h.check_channel(&closed).unwrap();
-        assert_eq!(
-            closed
-                .data
-                .as_ref()
-                .unwrap()
-                .payment
-                .as_ref()
-                .unwrap()
-                .summary
-                .as_ref()
-                .unwrap()
-                .lifecycle,
-            "closed"
-        );
-        assert!(matches!(
-            closed.data.as_ref().unwrap().lease.as_ref().unwrap().answer,
-            Some(LeaseState::Present(_))
-        ));
-        assert!(matches!(
-            closed
-                .data
-                .as_ref()
-                .unwrap()
-                .pending
-                .as_ref()
-                .unwrap()
-                .answer,
-            Some(PendingState::Absent(_))
-        ));
-        h.export("channel-adjudicated", &closed);
-        assert_eq!(h.head.height().get(), 4);
-        assert_eq!(
-            channel(&h, b.payment, None)
-                .data
-                .as_ref()
-                .unwrap()
-                .admission,
-            "before_horizon"
-        );
-        h.append(vec![
-            Transaction::Kernel(Tx::timeout_close(a.bond, &a.bond_terms).unwrap()),
-            Transaction::Kernel(Tx::timeout_close(b.bond, &b.bond_terms).unwrap()),
-        ])
-        .await;
-        let consumed = channel(&h, b.payment, None);
-        h.check_channel(&consumed).unwrap();
-        assert_eq!(consumed.data.as_ref().unwrap().bond_state, "consumed");
-        assert_eq!(
-            consumed
-                .data
-                .as_ref()
-                .unwrap()
-                .payment
-                .as_ref()
-                .unwrap()
-                .summary
-                .as_ref()
-                .unwrap()
-                .lifecycle,
-            "open"
-        );
-        assert_eq!(consumed.data.as_ref().unwrap().admission, "ended");
-        assert!(matches!(
-            consumed
-                .data
-                .as_ref()
-                .unwrap()
-                .lease
-                .as_ref()
-                .unwrap()
-                .answer,
-            Some(LeaseState::Absent(_))
-        ));
-        h.export("channel-bond-consumed", &consumed);
-        let freeze_hash =
-            hellas_kernel::freeze_digest(network, b.payment, b.terms.hash(), 60, (6, 6));
-        let outputs = List::take(
-            {
-                let mut values = [Payout::default(); MAX_EDGE_OUTPUTS];
-                values[0] = Payout::new(b.provider.party_key(), 60);
-                values[1] = Payout::new(b.client.party_key(), 40);
-                values
-            },
-            2,
-        );
-        h.append(vec![Transaction::Kernel(Tx::close(
-            b.payment,
-            Proof::freeze(
-                60,
-                (6, 6),
-                PartyAuth::owner(b.client.sign(freeze_hash)),
-                PartyAuth::owner(b.provider.sign(freeze_hash)),
-            ),
-            outputs,
-        ))])
-        .await;
-        let frozen = channel(&h, b.payment, None);
-        h.check_channel(&frozen).unwrap();
-        assert_eq!(
-            frozen
-                .data
-                .as_ref()
-                .unwrap()
-                .payment
-                .as_ref()
-                .unwrap()
-                .summary
-                .as_ref()
-                .unwrap()
-                .lifecycle,
-            "closed"
-        );
-        assert_eq!(frozen.data.as_ref().unwrap().admission, "ended");
-        h.export("channel-frozen", &frozen);
-        assert!(h.list(64).data.as_ref().unwrap().items.is_empty());
-        h.export("edges-empty", &h.list(64));
-        for payload in [opened.payload, moved.payload] {
-            let error = h
-                .index
-                .get_work_channel_detail(GetWorkChannelDetailRequest {
-                    schema_version: SCHEMA_VERSION,
-                    payment_edge_id: hex::encode(a.payment.as_bytes()),
-                    payload: Some(payload),
-                    funding: None,
-                })
-                .unwrap_err();
-            assert_eq!((error.status, error.code), (409, "snapshot_unavailable"));
-            assert_eq!(
-                error.snapshot.unwrap().snapshot.as_ref().unwrap().payload,
-                frozen
-                    .envelope
-                    .as_ref()
-                    .unwrap()
-                    .snapshot
-                    .as_ref()
-                    .unwrap()
-                    .payload
-            );
-        }
+        assert_eq!(closed.data.as_ref().unwrap().admission, "closed");
+        h.export("channel-contested", &closed);
         let events = h
             .index
             .list_edge_events(ListEdgeEventsRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                edge_id: hex::encode(a.payment.as_bytes()),
+                schema_version: SCHEMA_VERSION,
+                edge_id: hex::encode(edge.as_bytes()),
                 limit: Some(64),
                 ..Default::default()
             })
             .unwrap();
-        projection::check_events(&events, &hex::encode(a.payment.as_bytes())).unwrap();
+        projection::check_events(&events, &hex::encode(edge.as_bytes())).unwrap();
         assert_eq!(
             events
                 .data
@@ -1410,7 +1103,7 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
                 .unwrap()
                 .items
                 .iter()
-                .map(|event| event.kind.as_str())
+                .map(|e| e.kind.as_str())
                 .collect::<Vec<_>>(),
             ["open", "move", "move", "close"]
         );
@@ -1421,18 +1114,18 @@ fn native_edge_index_work_channel_lifecycle_and_evidence() {
 #[test]
 fn native_edge_index_cold_open_serves_current_owners_without_remote_history() {
     run_qmdb(|runtime| async move {
-        let maker = signer(31);
-        let taker = signer(32);
+        let side_a = signer(31);
+        let side_b = signer(32);
         let untouched = SettlementKey::from(signer(33).party_key());
         let absent = SettlementKey::from(signer(34).party_key());
-        let owner = SettlementKey::from(maker.party_key());
+        let owner = SettlementKey::from(side_a.party_key());
         let mut h = Harness::new(
             runtime.child("cold"),
             vec![(owner, 100), (untouched, 1000)],
             "cold-owners",
         )
         .await;
-        let (id, _, opened) = basic(h.network, h.funding_index(&maker), &maker, &taker);
+        let (id, _, opened) = basic(h.network, h.funding_index(&side_a), &side_a, &side_b);
         let first = h.append(vec![Transaction::Kernel(opened)]).await;
         let latest = h.append(Vec::new()).await;
         h = h.restart(|_| {}).await;
@@ -1440,10 +1133,13 @@ fn native_edge_index_cold_open_serves_current_owners_without_remote_history() {
         let index = &h.index;
         assert_eq!(recovered.status().executed_height(), latest.height);
         let listing = index
-            .list_edges(ListEdgesRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: crate::edge_index::SCHEMA_VERSION,
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         assert_eq!(
             listing
@@ -1518,7 +1214,6 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             hellas_kernel::Context::with_fees(
                 h.network,
                 BlockHeight::new(proof.height),
-                proof.height * 1_000,
                 hellas_kernel::BlockHash::from_bytes(h.head.digest().0),
                 domain::KERNEL_FEES,
             ),

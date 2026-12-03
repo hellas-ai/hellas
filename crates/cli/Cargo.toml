@@ -50,6 +50,7 @@ async-stream = { workspace = true }
 axum = { workspace = true }
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
+commonware-runtime.workspace = true
 futures = { workspace = true }
 hellas-attestation = { workspace = true, features = ["apple-app-attest"] }
 hellas-auth.workspace = true
@@ -78,6 +79,7 @@ hellas-rpc = { workspace = true, default-features = false, features = [
     "host-control",
 ] }
 hellas-sdk = { workspace = true, default-features = false }
+hellas-share.workspace = true
 hellas-store = { workspace = true }
 hellas-wire = { workspace = true, features = [
     "unix",
@@ -113,7 +115,6 @@ tracing-subscriber.workspace = true
 catena-lang.workspace = true
 ciborium.workspace = true
 commonware-cryptography.workspace = true
-commonware-runtime.workspace = true
 hellas-authority = { workspace = true, features = ["test-support"] }
 hellas-chain = { workspace = true, features = ["client", "test-support"] }
 hellas-channel = { workspace = true, features = ["test-support"] }

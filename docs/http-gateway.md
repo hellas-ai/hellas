@@ -248,6 +248,11 @@ Setting `zdr = false` enables archives under `<home>/gateway-archive`, excluding
 authentication headers. A request can further restrict persistence with
 `x-hellas-zdr: true`.
 
+The archive keeps at most 1,024 exchanges and 4 GiB, removing the least
+recently written first. Each exchange captures at most 64 MiB of request and
+response bytes; a longer response is still delivered, and its archive is left
+incomplete.
+
 Before proposal, disconnect or `CancelJob` prevents execution. After a remote
 proposal, cancellation stops delivery while collection and settlement remain
 owned by the daemon. Shutdown drains these obligations. Fetch payloads held
@@ -259,6 +264,9 @@ hop-by-hop headers and gateway credentials are removed. Responses obey the
 signed Fetch envelope and transcript limits as well as the granted or paid
 policy. Bodies that exceed those limits fail as incomplete rather than being
 silently truncated into a successful result.
+
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
 
 Generic HTTP Fetch admits up to 8 MiB of raw response bytes. Its default policy
 sizes event JSON, artifact framing, signed envelopes and retained memory

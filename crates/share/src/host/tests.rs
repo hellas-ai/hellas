@@ -49,6 +49,7 @@ impl FetchProvider for TlsResponses {
                 request.body.as_bytes().to_vec(),
                 &request.idempotency_key(),
                 "TLS fixture",
+                std::sync::Arc::new(context()),
             )
             .await
         })
@@ -104,7 +105,6 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(ca.as_ref().der()).unwrap())
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(HANG_GUARD)
         .build()
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -164,11 +164,10 @@ use hellas_auth::authority::{CredentialSecret, GrantId, Revision};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
-    hellas_authority::test_support::HANG_GUARD, hellas_authority::test_support::Node,
-    hellas_authority::test_support::TestClock, hellas_authority::test_support::authority,
+    hellas_authority::test_support::Node, hellas_authority::test_support::authority,
     hellas_authority::test_support::ids, hellas_channel::test_support::Rights,
     hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::PROVIDER,
-    hellas_channel::test_support::actors::ROOT,
+    hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::context,
 };
 const ROOT_GRANT: GrantId = ids::ROOT_GRANT;
 const ALLOWANCE: GrantId = GrantId([7; 16]);
@@ -201,7 +200,7 @@ impl ShareFixtureBuilder {
         let upstream = tls_fixture(self.upstream).await;
         let content = hellas_channel::test_support::channel::content_store(root.path()).await;
         content.finish_recovery().await.unwrap();
-        let document = openai_document(share_options()).unwrap();
+        let document = share_document("fixture").unwrap();
         let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
         let mut routes = FetchRouteRegistry::new();
         routes.register(FetchRoute::new("openai", "responses"), FetchRouteEntry::new(
@@ -209,7 +208,7 @@ impl ShareFixtureBuilder {
             Arc::new(hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new().unwrap()),
             FetchRoutePolicy::default(),
         ).unwrap()).unwrap();
-        let clock = TestClock::new(hellas_auth::authority::UnixMillis::now().unwrap_or_default());
+        let now = hellas_channel::test_support::now();
         let mut allowance = Allowance::responses(ALLOWANCE, FRIEND);
         allowance.definition.policies = configuration.resources().to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
@@ -217,7 +216,7 @@ impl ShareFixtureBuilder {
         let world = Node::bootstrap(&location.child("provider").child("authority"))
             .with_network(hellas_authority::model::grant::grant_network())
             .with_provider(provider_bundle.clone())
-            .with_clock(clock.clone())
+            .with_now(now)
             .with_capacity(Capacity::new(1))
             .with_allowance(allowance)
             .with_grant(
@@ -227,7 +226,7 @@ impl ShareFixtureBuilder {
                         hellas_authority::grant_service::WORK_EXECUTE,
                         hellas_authority::grant_service::allowance_resource(authority(), ALLOWANCE),
                     )
-                    .valid_from(clock.now())
+                    .valid_from(now)
                     .valid_until(hellas_auth::authority::UnixMillis(u64::MAX))
                     .build(),
             )
@@ -242,10 +241,7 @@ impl ShareFixtureBuilder {
             credential: CredentialSecret::from_parts(app_secret.id(), *app_secret.expose_secret()),
             local: None,
         });
-        let node = hellas_authority::node::NodeCoordinator::new(
-            world.store,
-            Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap()),
-        );
+        let node = hellas_authority::node::NodeCoordinator::new(world.store, context());
         hellas_authority::test_support::common_node::apply_configuration(&node, &configuration)
             .await;
         let mut executor = hellas_executor::ExecutorSpawnConfig::new(
@@ -256,7 +252,7 @@ impl ShareFixtureBuilder {
         executor.fetch_queue_capacity = 0;
         let backend = hellas_sdk::BackendEntry {
             backend: hellas_sdk::Backend::fetch(
-                hellas_executor::Executor::spawn_configured(executor)
+                hellas_executor::Executor::spawn_configured(executor, context())
                     .await
                     .unwrap(),
                 configuration.resources()[0].invocation_policy.clone(),
@@ -299,7 +295,7 @@ impl ShareFixtureBuilder {
         let offer = offers.remove(0);
         let pinned = UnpinnedOffer::decode(
             &offer.encode().unwrap(),
-            hellas_auth::authority::UnixMillis::now().unwrap_or_default(),
+            hellas_channel::test_support::now(),
         )
         .unwrap()
         .pin(&hellas_sdk::client::ProviderTrustAnchor::new(
@@ -324,8 +320,8 @@ impl ShareFixtureBuilder {
                 .into(),
                 issuance: None,
                 delegation_depth: 0,
-                not_before: UnixMillis::now().unwrap_or_default(),
-                expires: UnixMillis(UnixMillis::now().unwrap_or_default().0 + 60_000),
+                not_before: hellas_channel::test_support::now(),
+                expires: UnixMillis(hellas_channel::test_support::now().0 + 60_000),
             };
             let grant = hellas_auth::authority::GrantId([0xa7; 16]);
             node.grant(
@@ -358,6 +354,7 @@ impl ShareFixtureBuilder {
                 control_timeout: std::time::Duration::from_millis(
                     pinned.offer().grant.max_job_millis.get(),
                 ),
+                context: std::sync::Arc::new(context()),
                 target: pinned,
                 principal: hellas_channel::test_support::subject_of(client_identity.node_key()),
                 signer: Arc::new(client_identity.node_key().clone()),
@@ -407,10 +404,7 @@ impl ShareFixture {
 async fn controlled_gateway_projects_the_shared_tls_response() {
     let fixture = ShareFixtureBuilder::default().start().await;
     let before = fixture.upstream.calls.load(Ordering::SeqCst);
-    let response = tokio::time::timeout(HANG_GUARD, fixture.request().send())
-        .await
-        .unwrap()
-        .unwrap();
+    let response = fixture.request().send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let value: serde_json::Value = response.json().await.unwrap();
     assert_eq!(value["output"][0]["content"][0]["text"], "hello");
@@ -431,18 +425,10 @@ async fn revoke_held_upstream() {
         .start()
         .await;
     let pending = tokio::spawn(fixture.request().send());
-    tokio::time::timeout(HANG_GUARD, held.started.notified())
-        .await
-        .unwrap();
+    held.started.notified().await;
     fixture.revoke_application().await;
-    tokio::time::timeout(HANG_GUARD, held.dropped.notified())
-        .await
-        .expect("revocation closes the upstream body");
-    let response = tokio::time::timeout(HANG_GUARD, pending)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    held.dropped.notified().await;
+    let response = pending.await.unwrap().unwrap();
     // Revocation reaches the client as a typed refusal after the upstream closes.
     let status = response.status();
     let body = response.text().await.unwrap();
@@ -461,29 +447,45 @@ fn software_enrollment(identity: &NodeIdentity) -> ProviderEnrollmentBundle {
     )
 }
 
-fn share_options() -> OpenAiShareOptions {
+fn share_document(key: &str) -> anyhow::Result<Document> {
     use hellas_auth::authority::ResourceId;
-    OpenAiShareOptions {
-        port: 0,
+    use hellas_sdk::daemon_config::ResourceKind;
+    let account = ResourceId(hellas_auth::Digest::hash(b"test account"));
+    let mut document = Document {
+        machine: Some(unlimited()),
+        budgets: vec![(account, unlimited())],
+        ..Default::default()
+    };
+    ResponsesUpstream {
         service: "openai".into(),
         method: "responses".into(),
-        bearer_token: "fixture".into(),
-        resource: ResourceId(hellas_auth::Digest::hash(b"test resource")),
-        account: ResourceId(hellas_auth::Digest::hash(b"test account")),
-        machine: unlimited(),
-        account_budget: unlimited(),
-        responses: responses_resource(),
-        pricing: pricing(),
-        max_job_millis: NonZeroU64::new(60_000).unwrap(),
-        max_in_flight: std::num::NonZeroUsize::new(2).unwrap(),
+        upstream: Upstream::OpenaiResponses {
+            secret: Some(key.into()),
+        },
+        max_in_flight: 2.try_into()?,
     }
+    .configure(
+        &mut document,
+        Resource {
+            name: "responses".into(),
+            backend: "openai".into(),
+            resource: ResourceId(hellas_auth::Digest::hash(b"test resource")),
+            account,
+            kind: ResourceKind::Responses {
+                responses: responses_resource(),
+                limits: Default::default(),
+            },
+            config_change: Default::default(),
+            rates: pricing().rates,
+            max_job_millis: NonZeroU64::new(60_000).unwrap(),
+        },
+    )?;
+    Ok(document)
 }
 #[test]
-fn openai_document_requires_a_key_and_redacts_it_from_the_echo() {
-    let mut options = share_options();
-    options.bearer_token.clear();
-    assert!(openai_document(options).is_err());
-    let document = openai_document(share_options()).unwrap();
+fn shared_document_requires_a_valid_key_and_redacts_it_from_the_echo() {
+    assert!(share_document("").is_err());
+    let document = share_document("fixture").unwrap();
     let (echo, secrets) = document.redacted();
     assert_eq!(secrets.0["openai"]["bearer"], "fixture");
     assert_eq!(document.resources.len(), 1);
@@ -498,8 +500,8 @@ fn openai_document_requires_a_key_and_redacts_it_from_the_echo() {
     echo.validate().unwrap();
 }
 
-fn responses_resource() -> hellas_authority::model::grant::responses::ResponsesResource {
-    hellas_authority::model::grant::responses::ResponsesResource {
+fn responses_resource() -> hellas_rpc::protocol::invocation::responses::ResponsesResource {
+    hellas_rpc::protocol::invocation::responses::ResponsesResource {
         model: "fixture".into(),
         max_output_tokens: 8,
         settings: Default::default(),
@@ -623,9 +625,12 @@ fn runtime(
 ) -> hellas_sdk::daemon::Options {
     let home = StoreLocation::for_test(root);
     hellas_sdk::daemon::Options {
+        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
+        request_timeouts: Default::default(),
+        context: context(),
         prover,
         chain: hellas_chain::chain_dir::ChainDir::open(
             &home,

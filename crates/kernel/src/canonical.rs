@@ -23,8 +23,62 @@
 //! fixed-width and untagged so they remain suitable as fields and hash inputs.
 
 #![allow(clippy::redundant_pub_crate)]
-
-use crate::primitive::Party;
+// Consensus sum types declare field order, tags and any reserved trailing byte once.
+macro_rules! tagged_codec {
+    (
+        $(#[$attr:meta])* pub enum $name:ident, envelope = $prefix:expr; {
+            $($(#[$vattr:meta])* $tag:literal => $variant:ident
+                $({ $($(#[$fattr:meta])* $field:ident: $ty:ty),* $(,)? })?
+                $( trailer($trailer:literal, $why:literal) )?
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$attr])* pub enum $name {
+            $($(#[$vattr])* $variant $({ $($(#[$fattr])* $field: $ty),* })?),*
+        }
+        impl crate::Encode for $name {
+            const MAX_ENCODED_SIZE: usize = 1
+                + if $prefix.is_some() { crate::canonical::ENVELOPE_SIZE } else { 0 }
+                + crate::canonical::largest_encoded_size(&[$(0 $( $(+ <$ty as crate::Encode>::MAX_ENCODED_SIZE)* )? $(+ {let _ = $trailer; 1})?),*]);
+            fn encoded_size(&self) -> usize {
+                1 + if $prefix.is_some() { crate::canonical::ENVELOPE_SIZE } else { 0 }
+                    + match self {
+                        $(Self::$variant $({ $($field),* })? => 0 $( $(+ $field.encoded_size())* )? $(+ {let _ = $trailer; 1})?),*
+                    }
+            }
+            fn encode_to<W: crate::Writer + ?Sized>(&self, w: &mut W) {
+                if let Some(prefix) = $prefix { crate::canonical::encode_envelope(w, prefix); }
+                match self {
+                    $(Self::$variant $({ $($field),* })? => {
+                        ($tag as u8).encode_to(w);
+                        $( $($field.encode_to(w);)* )?
+                        $(($trailer as u8).encode_to(w);)?
+                    }),*
+                }
+            }
+        }
+        impl crate::Decode for $name {
+            fn decode(buf: &[u8]) -> Result<(Self, usize), crate::DecodeError> {
+                let mut n = match $prefix {
+                    Some(prefix) => crate::canonical::decode_envelope(buf, prefix)?,
+                    None => 0,
+                };
+                let value = match crate::canonical::decode_field::<u8>(buf, &mut n)? {
+                    $($tag => {
+                        let value = Self::$variant $({ $($field: crate::canonical::decode_field(buf, &mut n)?),* })?;
+                        $(if crate::canonical::decode_field::<u8>(buf, &mut n)? != $trailer {
+                            return Err(crate::DecodeError::NonCanonical { field: $why });
+                        })?
+                        value
+                    }),*
+                    ,tag => return Err(crate::DecodeError::InvalidTag { tag }),
+                };
+                Ok((value, n))
+            }
+        }
+    };
+}
+pub(crate) use tagged_codec;
 
 pub(crate) const ENVELOPE_SIZE: usize = 2;
 const FORMAT_VERSION: u8 = 1;
@@ -46,13 +100,11 @@ pub(crate) mod tag {
     pub(crate) const TX: u8 = 13;
     // Tag numbers are fixed consensus assignments, not the next free
     // slot: the gaps below are reserved and must not be filled in.
-    pub(crate) const EARNED_CERTIFICATE: u8 = 20;
-    pub(crate) const PAYMENT_CLOSE_START: u8 = 21;
-    pub(crate) const PAYMENT_CLOSE_RESPONSE: u8 = 22;
-    pub(crate) const PAYMENT_CLOSE_PENDING: u8 = 23;
+    pub(crate) const CHANNEL_RECORD: u8 = 35;
     pub(crate) const REGISTRY_CHUNK: u8 = 24;
-    pub(crate) const BOND_LEASE: u8 = 31;
     pub(crate) const PARTY_AUTH: u8 = 32;
+    pub(crate) const WORK_AUTHORIZATION: u8 = 33;
+    pub(crate) const WORK_RESULT: u8 = 34;
 }
 
 /// Streaming destination for [`Encode`] output.
@@ -260,26 +312,16 @@ pub(crate) fn decode_envelope(buf: &[u8], expected_tag: u8) -> Result<usize, Dec
     Ok(consumed)
 }
 
-/// Reads the type tag of the envelope at the head of `buf` without
-/// consuming it.
-///
-/// For the one decoder that dispatches on the *nested* envelope rather
-/// than on a variant byte: a `Tx::Move` body is a complete tagged
-/// composite, so its tag is where the action kind lives and a second
-/// action byte beside it would be a redundant encoding. The tag is only
-/// peeked — the selected body still runs [`decode_envelope`], which is
-/// what checks the format version and rejects a mismatch.
-pub(crate) fn peek_envelope_tag(buf: &[u8]) -> Result<u8, DecodeError> {
-    let (header, _) = decode_fixed::<{ ENVELOPE_SIZE }>(buf)?;
-    header
-        .get(1)
-        .copied()
-        .ok_or(DecodeError::InsufficientBytes {
-            needed: ENVELOPE_SIZE,
-            got: 1,
-        })
+pub(crate) const fn largest_encoded_size(mut variants: &[usize]) -> usize {
+    let mut largest = 0;
+    while let Some((&head, rest)) = variants.split_first() {
+        if head > largest {
+            largest = head;
+        }
+        variants = rest;
+    }
+    largest
 }
-
 pub(crate) fn decode_field<T: Decode>(buf: &[u8], consumed: &mut usize) -> Result<T, DecodeError> {
     let rest = buf
         .get(*consumed..)
@@ -313,6 +355,21 @@ pub(crate) fn decode_fixed<const N: usize>(buf: &[u8]) -> Result<([u8; N], usize
 
 // -- Xet commitment over canonical bytes -------------------------------------
 
+pub(crate) fn channel_digest(
+    domain: &[u8],
+    network: crate::NetworkId,
+    edge: crate::EdgeId,
+    th: crate::TermsHash,
+    fields: impl FnOnce(&mut hellas_xet::SingleChunkHasher),
+) -> crate::PayloadHash {
+    let mut h = hellas_xet::SingleChunkHasher::new();
+    h.update(domain);
+    network.encode_to(&mut h);
+    edge.encode_to(&mut h);
+    th.encode_to(&mut h);
+    fields(&mut h);
+    crate::PayloadHash::from_bytes(h.finalize().into_bytes())
+}
 /// Computes the canonical Xet commitment over `value`'s bytes with domain
 /// separation.
 ///
@@ -463,27 +520,6 @@ impl Decode for usize {
     }
 }
 
-// -- Party (1-byte tag) ------------------------------------------------------
-
-impl Encode for Party {
-    const MAX_ENCODED_SIZE: usize = 1;
-    fn encoded_size(&self) -> usize {
-        1
-    }
-    fn encode_to<W: Writer + ?Sized>(&self, writer: &mut W) {
-        writer.write(&[self.tag()]);
-    }
-}
-
-impl Decode for Party {
-    fn decode(buf: &[u8]) -> Result<(Self, usize), DecodeError> {
-        let (byte, consumed) = u8::decode(buf)?;
-        Self::from_tag(byte)
-            .map(|party| (party, consumed))
-            .ok_or(DecodeError::InvalidTag { tag: byte })
-    }
-}
-
 // -- Option<T> (presence byte) ----------------------------------------------
 // An optional field is one presence byte, then the value only when it is
 // present. Absence writes nothing after its byte, so an absent value has
@@ -569,8 +605,7 @@ mod tests {
     use super::Encode;
     use crate::consts::{
         CLOSE, COIN_GENESIS, COIN_PAYOUT, EDGE_OPEN, ID_LENGTH, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-        OPEN, REGISTRY_CHUNK_ID, SIG_PLACEHOLDER, TERMS_BASIC, TERMS_WORK_PAYMENT,
-        TERMS_WORK_STAKE_BOND,
+        OPEN, REGISTRY_CHUNK_ID, SIG_PLACEHOLDER, TERMS_BASIC,
     };
     use crate::{CoinId, EdgeId, Key, List, NetworkId, PayloadHash, Payout, Terms, TermsHash};
 
@@ -590,8 +625,7 @@ mod tests {
             // halt in a kernel that cannot unwind. Every domain is
             // measured against the *widest* body, not its own.
             TERMS_BASIC.len() + Terms::MAX_ENCODED_SIZE,
-            TERMS_WORK_PAYMENT.len() + Terms::MAX_ENCODED_SIZE,
-            TERMS_WORK_STAKE_BOND.len() + Terms::MAX_ENCODED_SIZE,
+            crate::consts::CHANNEL_TERMS_DOMAIN.len() + crate::ChannelTerms::MAX_ENCODED_SIZE,
             OPEN.len() + EdgeId::MAX_ENCODED_SIZE,
             CLOSE.len()
                 + EdgeId::MAX_ENCODED_SIZE

@@ -4,14 +4,14 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::indexing_slicing)] // tests may index; the panic-freedom lock targets src
 
+mod support;
+
+use hellas_kernel::Side;
 use hellas_kernel::{
-    Auth, Authority, BOND_LEASE_CHUNKS, BlockHeight, BondLease, BufferWriter, Coin, CoinId, Decode,
-    DecodeError, EarnedCertificate, EdgeId, Encode, Fees, Funding, Key, List, MAX_EDGE_INPUTS,
-    MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, MAX_WEBAUTHN_DATA_LENGTH, Move, Parties, Party, PartyAuth,
-    PartyKeys, PayloadHash, PaymentCloseResponse, PaymentCloseStart, PaymentContestCommitment,
-    Payout, PendingPaymentClose, Proof, ProtocolCode, Reshape, Sig, StartId, Terms, TermsHash, Tx,
-    WebAuthnAssertion, WebAuthnData, WorkPaymentTerms, WorkStakeBondTerms, Writer, freeze_digest,
-    no_earned_digest, response_digest, settlement_commitment, start_digest, start_id,
+    Auth, Authority, BlockHeight, BufferWriter, Coin, CoinId, Decode, DecodeError, EdgeId, Encode,
+    Fees, Funding, Key, List, MAX_EDGE_INPUTS, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
+    MAX_WEBAUTHN_DATA_LENGTH, Parties, PartyAuth, PartyKeys, PayloadHash, Payout, Proof,
+    ProtocolCode, Reshape, Sig, Terms, TermsHash, Tx, WebAuthnAssertion, WebAuthnData, Writer,
 };
 
 const NETWORK: hellas_kernel::NetworkId = match hellas_kernel::NetworkId::new("hellas-kernel-test")
@@ -271,12 +271,10 @@ fn payout_encoding_round_trips_owner_value_and_consumed_size() {
         Err(DecodeError::InsufficientBytes { needed: 8, got: 7 }),
     );
 
-    // A present delegate is its byte and then the key, and that is the
-    // codec maximum.
+    // Plain delegation keeps its original tag and key encoding.
     let delegate = Key::from_bytes([0xcd; Key::LENGTH]);
     let delegated = Payout::delegated(owner, Some(delegate), 9);
     let written = delegated.write_to(&mut buf);
-    assert_eq!(written, Payout::MAX_ENCODED_SIZE);
     assert_eq!(written, undelegated + Key::LENGTH);
     assert_eq!(buf[2 + Key::LENGTH], 1);
     assert_eq!(
@@ -285,11 +283,35 @@ fn payout_encoding_round_trips_owner_value_and_consumed_size() {
     );
     assert_eq!(Payout::decode_exact(&buf[..written]), Ok(delegated));
 
-    // The presence byte has two spellings, not three.
-    buf[2 + Key::LENGTH] = 2;
+    let scoped = Payout::with_delegation(
+        owner,
+        hellas_kernel::CoinDelegation::Scoped(
+            delegate,
+            hellas_kernel::DepositScope {
+                max_deposit: 2,
+                max_award: 1,
+                remainder: PayloadHash::from_bytes([0; 32]),
+                max_job_price: 17,
+                expiry: BlockHeight::new(31),
+            },
+        ),
+        9,
+    );
+    let written = scoped.write_to(&mut buf);
+    assert_eq!(written, Payout::MAX_ENCODED_SIZE);
+    assert_eq!(buf[2 + Key::LENGTH], 2);
+    assert_eq!(
+        &buf[3 + 2 * Key::LENGTH + 48..written],
+        &[
+            0, 0, 0, 0, 0, 0, 0, 17, 1, 1, 0, 0, 0, 0, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 9
+        ],
+    );
+    assert_eq!(Payout::decode_exact(&buf[..written]), Ok(scoped));
+
+    buf[2 + Key::LENGTH] = 3;
     assert_eq!(
         Payout::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 }
 
@@ -301,7 +323,7 @@ fn bounded_list_of_payouts_uses_actual_live_encoded_size() {
 
     assert_eq!(
         outputs.encoded_size(),
-        <usize as Encode>::MAX_ENCODED_SIZE + 3 * (Payout::MAX_ENCODED_SIZE - Key::LENGTH),
+        <usize as Encode>::MAX_ENCODED_SIZE + 3 * Payout::new(owner, 1).encoded_size(),
     );
 }
 
@@ -350,15 +372,9 @@ fn full_transaction_graph_and_persistence_values_round_trip_exactly() {
     let mut mutual_buf = [0; Proof::MAX_ENCODED_SIZE + 1];
     assert_canonical_round_trip(&mutual, &mut mutual_buf);
 
-    let timeout = Proof::timeout(terms.clone(), None);
+    let timeout = Proof::timeout(terms.clone());
     let mut timeout_buf = [0; Proof::MAX_ENCODED_SIZE + 1];
     assert_canonical_round_trip(&timeout, &mut timeout_buf);
-
-    let adjudicated = Proof::adjudicated(PaymentContestCommitment::from_bytes(
-        [6; PaymentContestCommitment::LENGTH],
-    ));
-    let mut adjudicated_buf = [0; Proof::MAX_ENCODED_SIZE + 1];
-    assert_canonical_round_trip(&adjudicated, &mut adjudicated_buf);
 
     let open = Tx::open(
         funding,
@@ -371,7 +387,7 @@ fn full_transaction_graph_and_persistence_values_round_trip_exactly() {
 
     let close = Tx::close(
         EdgeId::from_bytes([0x71; EdgeId::LENGTH]),
-        Proof::timeout(terms, None),
+        Proof::timeout(terms),
         payouts(),
     );
     let mut close_buf = [0; Tx::MAX_ENCODED_SIZE + 1];
@@ -382,7 +398,7 @@ fn full_transaction_graph_and_persistence_values_round_trip_exactly() {
 fn plain_tx_decode_accepts_trailing_bytes_but_exact_decode_rejects_them() {
     let tx = Tx::close(
         EdgeId::from_bytes([0x91; EdgeId::LENGTH]),
-        Proof::timeout(terms(), None),
+        Proof::timeout(terms()),
         payouts(),
     );
     let mut buf = [0; Tx::MAX_ENCODED_SIZE + 1];
@@ -443,11 +459,11 @@ fn composite_types_have_distinct_versioned_domain_tags() {
     assert_tag!(webauthn_assertion(), WebAuthnAssertion, 9);
     assert_tag!(native_auth(6), Auth, 10);
     assert_tag!(terms(), Terms, 11);
-    assert_tag!(Proof::timeout(terms(), None), Proof, 12);
+    assert_tag!(Proof::timeout(terms()), Proof, 12);
     assert_tag!(
         Tx::close(
             EdgeId::from_bytes([7; EdgeId::LENGTH]),
-            Proof::timeout(terms(), None),
+            Proof::timeout(terms()),
             payouts(),
         ),
         Tx,
@@ -489,7 +505,7 @@ fn malformed_envelopes_variants_and_bounded_lengths_are_rejected() {
     );
 
     let mut proof_buf = [0; Proof::MAX_ENCODED_SIZE];
-    let proof_len = Proof::timeout(terms(), None).write_to(&mut proof_buf);
+    let proof_len = Proof::timeout(terms()).write_to(&mut proof_buf);
     proof_buf[2] = 0xff;
     assert_eq!(
         Proof::decode_exact(&proof_buf[..proof_len]),
@@ -499,7 +515,7 @@ fn malformed_envelopes_variants_and_bounded_lengths_are_rejected() {
     let mut tx_buf = [0; Tx::MAX_ENCODED_SIZE];
     let tx_len = Tx::close(
         EdgeId::from_bytes([3; EdgeId::LENGTH]),
-        Proof::timeout(terms(), None),
+        Proof::timeout(terms()),
         payouts(),
     )
     .write_to(&mut tx_buf);
@@ -542,26 +558,6 @@ fn malformed_envelopes_variants_and_bounded_lengths_are_rejected() {
 
 /// The two proof variants the cutover removed, named one at a time.
 ///
-/// Byte 2 was `Violation` and byte 5 was `WorkStakeMutual`. Both sit
-/// inside the assigned run rather than far outside it, so the `0xff`
-/// case above does not cover them: a decoder that grew an arm back for
-/// either of its old neighbours would still reject `0xff` and pass that
-/// test. Neither byte is reserved for anything. Both are simply
-/// invalid, and a later slice that wants one has to re-assign it in the
-/// open.
-#[test]
-fn the_removed_proof_variants_decode_as_nothing() {
-    let mut proof_buf = [0; Proof::MAX_ENCODED_SIZE];
-    let proof_len = Proof::timeout(terms(), None).write_to(&mut proof_buf);
-    for variant in [2, 5] {
-        proof_buf[2] = variant;
-        assert_eq!(
-            Proof::decode_exact(&proof_buf[..proof_len]),
-            Err(DecodeError::InvalidTag { tag: variant }),
-            "proof variant {variant}",
-        );
-    }
-}
 
 #[test]
 fn maximum_bounded_lists_reach_their_declared_codec_bounds() {
@@ -584,21 +580,40 @@ fn maximum_bounded_lists_reach_their_declared_codec_bounds() {
     let auth = Auth::webauthn(assertion);
     assert_eq!(auth.encoded_size(), Auth::MAX_ENCODED_SIZE);
 
-    // WorkPayment is the widest terms shape, so it defines the codec
-    // bound: it carries a complete bond body inside its own.
-    let max_terms = Terms::work_payment(widest_work_payment());
-    assert_eq!(max_terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
-
-    let tx = Tx::open(
-        funding,
-        max_terms,
-        PartyAuth::owner(auth.clone()),
-        PartyAuth::owner(auth),
+    let scope = hellas_kernel::DepositScope {
+        max_deposit: 2,
+        max_award: 1,
+        remainder: PayloadHash::default(),
+        max_job_price: 1,
+        expiry: BlockHeight::new(20),
+    };
+    let delegation = hellas_kernel::CoinDelegation::Scoped(key(1), scope);
+    let parties = Parties::new(
+        PartyKeys::new(key(2), key(3), delegation),
+        PartyKeys::new(key(4), key(5), delegation),
     );
+    let payouts = List::all([Payout::with_delegation(key(2), delegation, 3); MAX_EDGE_OUTPUTS]);
+    let wide_terms = Terms::basic(
+        ProtocolCode::new(7),
+        parties,
+        BlockHeight::new(8),
+        payouts.clone(),
+    );
+    assert_eq!(wide_terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
+    let max_proof = Proof::Agreed {
+        terms: wide_terms,
+        contest: PayloadHash::default(),
+        lanes: [0, 0],
+        validity: hellas_kernel::Validity {
+            from: 0,
+            through: 1,
+        },
+        auth: [PartyAuth::owner(auth.clone()), PartyAuth::owner(auth)],
+    };
+    let tx = Tx::close(EdgeId::from_bytes([1; 32]), max_proof, payouts);
+    assert_eq!(tx.encoded_size(), 5_994);
     assert_eq!(tx.encoded_size(), Tx::MAX_ENCODED_SIZE);
-    let mut buf = [0; Tx::MAX_ENCODED_SIZE];
-    assert_eq!(tx.write_to(&mut buf), Tx::MAX_ENCODED_SIZE);
-    assert_eq!(Tx::decode_exact(&buf), Ok(tx));
+    assert_canonical_round_trip(&tx, &mut [0; Tx::MAX_ENCODED_SIZE + 1]);
 }
 
 #[test]
@@ -631,82 +646,7 @@ fn arbitrary_transaction_bytes_never_panic_the_decoder() {
     }
 }
 
-/// Widest possible terms: a work payment whose embedded bond commits a
-/// signer and a payout delegate for both parties, and carries a full
-/// timeout payout list of delegated payouts.
-const fn widest_work_payment() -> WorkPaymentTerms {
-    let provider = key(0x51);
-    let provider_node = key(0x56);
-    let client = key(0x52);
-    let client_node = key(0x57);
-    let bond = WorkStakeBondTerms {
-        parties: Parties::new(
-            PartyKeys::new(provider, provider_node, Some(provider_node)),
-            PartyKeys::new(client, client_node, Some(client_node)),
-        ),
-        timeout: BlockHeight::new(200),
-        timeout_outputs: List::all(
-            [Payout::delegated(provider, Some(provider_node), 10); MAX_EDGE_OUTPUTS],
-        ),
-        max_job_price: 6,
-    };
-    WorkPaymentTerms {
-        bond_edge: EdgeId::from_bytes([0x54; EdgeId::LENGTH]),
-        bond_terms: bond,
-        private_policy_commitment: [0x55; 32],
-        start_validity_blocks: 64,
-        omission_bond: 11,
-    }
-}
-
-/// The owned maxima every stack buffer and chain payload bound is sized
-/// from. They have moved three times: up when the work profiles landed,
-/// which took `Terms` from 335 to 555 bytes, back down when the cutover
-/// reduced the stake surface to one body, which took it to 360, and up
-/// to 630 when parties gained a signer and a payout delegate. A silent
-/// fourth move would resize chain transaction buffers.
-#[test]
-fn owned_terms_and_transaction_maxima_are_pinned() {
-    assert_eq!(Terms::MAX_ENCODED_SIZE, TERMS_MAX);
-    assert_eq!(Tx::MAX_ENCODED_SIZE, TX_MAX);
-    assert_eq!(terms().encoded_size(), 246);
-}
-
-/// The widest owned bodies. Every stack buffer and chain payload bound
-/// is sized from these two numbers.
-///
-/// The identity cutover moved both: each party now commits an owner, a
-/// signer and an optional payout delegate (67 to 100 bytes a side), each
-/// payout an optional delegate, and each party witness an authority
-/// byte inside its own envelope. The widest transaction is still the
-/// open, now carrying two maximal `WebAuthn` party witnesses. Both fell by
-/// eight bytes when the response window left the payment terms for the
-/// kernel's one block-time constant.
-const TERMS_MAX: usize = 622;
-const TX_MAX: usize = 5_283;
-
-/// `Terms::decode` recomputes the terms commitment, and a work payment
-/// recomputes its embedded bond's commitment too. `SingleChunkHasher`
-/// asserts at `MIN_CHUNK_SIZE`, and the kernel cannot unwind, so the
-/// widest preimage a remote peer can hand the decoder has to stay
-/// strictly below it.
-#[test]
-fn the_widest_terms_preimage_stays_inside_one_xet_chunk() {
-    let terms = Terms::work_payment(widest_work_payment());
-    assert_eq!(terms.encoded_size(), Terms::MAX_ENCODED_SIZE);
-
-    // Longest domain separator any terms body is hashed under.
-    let longest_domain = b"hellas.terms.work-stake-bond.v4".len();
-    assert!(longest_domain + Terms::MAX_ENCODED_SIZE < hellas_xet::MIN_CHUNK_SIZE);
-
-    let mut buf = [0; Terms::MAX_ENCODED_SIZE];
-    let written = terms.write_to(&mut buf);
-    assert_eq!(written, Terms::MAX_ENCODED_SIZE);
-    assert_eq!(Terms::decode_exact(&buf), Ok(terms));
-}
-
-/// Basic-terms goldens. Every `Basic` edge is bound to these bytes, so
-/// an edit that moves either one is a consensus break, not a refactor.
+/// Exercises the maximum-width terms and funding witnesses.
 #[test]
 fn basic_terms_encoding_is_byte_identical() {
     const BASIC_BYTES: &str = "010b0007010331313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313100323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232000101000000000000006500000000000000020107313131313131313131313131313131313131313131313131313131313131313131000000000000000029010732323232323232323232323232323232323232323232323232323232323232323200000000000000003b";
@@ -724,24 +664,6 @@ fn basic_terms_encoding_is_byte_identical() {
     assert_eq!(Terms::decode_exact(&buf[..written]), Ok(basic));
 }
 
-/// Reads a hex golden into `bytes`, the inverse of [`assert_hex`].
-///
-/// A golden a test only compares against proves the encoder; a golden a
-/// test reads back into a value proves the decoder too, which is the
-/// half that a field order changed on both sides cannot fake.
-fn from_hex(expected: &str, bytes: &mut [u8]) {
-    assert_eq!(bytes.len() * 2, expected.len(), "golden length");
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let Ok(value) = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16) else {
-            panic!("golden byte {index} is not hex");
-        };
-        *byte = value;
-    }
-}
-
-/// Compares canonical bytes against a hex golden. Spelled out here
-/// rather than through a hex crate so the goldens stay readable and the
-/// comparison allocates nothing.
 fn assert_hex(bytes: &[u8], expected: &str) {
     assert_eq!(bytes.len() * 2, expected.len(), "golden length");
     for (index, byte) in bytes.iter().enumerate() {
@@ -752,400 +674,17 @@ fn assert_hex(bytes: &[u8], expected: &str) {
     }
 }
 
-// ── Work-payment close wire ───────────────────────────────────────────
+// Bilateral consent and lane wire encodings.
 
-const fn golden_edge() -> EdgeId {
-    EdgeId::from_bytes([0x11; EdgeId::LENGTH])
-}
-
-fn golden_terms_hash() -> TermsHash {
-    Terms::work_payment(widest_work_payment()).hash()
-}
-
-fn golden_certificate() -> EarnedCertificate {
-    EarnedCertificate::new(golden_edge(), golden_terms_hash(), 4_242)
-}
-
-fn golden_start(certificate: Option<(EarnedCertificate, PartyAuth)>) -> PaymentCloseStart {
-    PaymentCloseStart::new(
-        golden_edge(),
-        Terms::work_payment(widest_work_payment()),
-        Party::Taker,
-        (900, 907),
-        certificate,
-        PartyAuth::owner(Sig::from_bytes([0x77; Sig::LENGTH])),
-    )
-}
-
-fn golden_response() -> PaymentCloseResponse {
-    PaymentCloseResponse::new(
-        golden_edge(),
-        StartId::from_bytes([0x33; StartId::LENGTH]),
-        Party::Taker,
-        (
-            golden_certificate(),
-            PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
-        ),
-        PartyAuth::owner(Sig::from_bytes([0x77; Sig::LENGTH])),
-    )
-}
-
-/// The stored contest record every record and seal golden is taken from.
-///
-/// Its three u64s are pairwise distinct — deadline 907, start 4,242,
-/// final 4,243 — and its neighbouring flags disagree (responded, no
-/// penalty; then the bond; then owner-signed), so any pair of
-/// neighbouring fields exchanged in the layout or in the seal preimage
-/// moves a value some assertion below names.
-const GOLDEN_PENDING_RECORD: &str = "0117041111111111111111111111111111111111111111111111111111111111111111013333333333333333333333333333333333333333333333333333333333333333000000000000038b00000000000010920000000000001093010000000000000000110100";
-
-/// The record those bytes spell.
-///
-/// Decoded rather than constructed because decoding is the only way any
-/// code outside the kernel ever obtains one: the kernel alone writes the
-/// pending slot, and every reader — host, indexer, this test — reads it
-/// back out of stored bytes.
-fn golden_record() -> PendingPaymentClose {
-    let mut bytes = [0; PendingPaymentClose::ENCODED_SIZE];
-    from_hex(GOLDEN_PENDING_RECORD, &mut bytes);
-    let Ok(record) = PendingPaymentClose::decode_exact(&bytes) else {
-        panic!("the golden record decodes");
-    };
-    record
-}
-
-/// The stored contest record, pinned byte for byte and field for field.
-///
-/// This is consensus state under the authenticated registry root, and
-/// the seal a later close recomputes is derived from these fields: two
-/// node versions that disagreed about which eight bytes are the deadline
-/// would fork rather than merely disagree.
-///
-/// The field assertions carry the weight here, not the round trip. A
-/// field order changed in the encoder *and* the decoder together round
-/// trips perfectly and moves no byte; it is caught only by reading fixed
-/// bytes back out and finding each value where that value belongs.
-#[test]
-fn payment_close_pending_record_bytes_are_pinned() {
-    let record = golden_record();
-
-    assert_eq!(record.payment_edge(), golden_edge());
-    assert_eq!(record.opener_role(), Party::Taker);
-    assert_eq!(
-        record.start_id(),
-        StartId::from_bytes([0x33; StartId::LENGTH]),
-    );
-    assert_eq!(record.response_deadline_ms(), 907);
-    assert_eq!(record.start_cumulative(), 4_242);
-    assert_eq!(record.final_cumulative(), 4_243);
-    assert!(record.responded());
-    assert!(!record.penalty_due());
-    assert_eq!(record.penalty_amount(), 17);
-    assert_eq!(record.owner_signed(), [true, false]);
-
-    // And the encoder puts them back exactly where they were found.
-    let mut buf = [0; PendingPaymentClose::ENCODED_SIZE];
-    let written = record.write_to(&mut buf);
-    assert_eq!(written, PendingPaymentClose::ENCODED_SIZE);
-    assert_hex(&buf[..written], GOLDEN_PENDING_RECORD);
-}
-
-/// Every encoded width the design fixes for the payment close, measured
-/// at the widest body each shape admits.
-///
-/// These are the numbers every stack buffer, block budget, and quoted
-/// protocol cost is derived from. A body that grew by one field would
-/// move one of them, which is the point.
-#[test]
-fn payment_close_wire_widths_are_pinned() {
-    let certificate = golden_certificate();
-    assert_eq!(certificate.encoded_size(), 75);
-    assert_eq!(EarnedCertificate::MAX_ENCODED_SIZE, 75);
-
-    // A start carries the complete revealed payment terms, so its
-    // maximum is the widest terms plus its own fields.
-    let present = golden_start(Some((
-        certificate,
-        PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
-    )));
-    // Each native party witness is 70 bytes: its envelope, the
-    // authority byte, and the 67-byte native `Auth`.
-    assert_eq!(present.encoded_size(), 890);
-    // The maximum carries two maximal `WebAuthn` witnesses instead.
-    assert_eq!(PaymentCloseStart::MAX_ENCODED_SIZE, 5_134);
-    // Absence encodes neither conditional field: 75 + 70 bytes shorter.
-    assert_eq!(golden_start(None).encoded_size(), 890 - 75 - 70);
-
-    let response = golden_response();
-    assert_eq!(response.encoded_size(), 283);
-    assert_eq!(PaymentCloseResponse::MAX_ENCODED_SIZE, 4_527);
-
-    // The nested dispatch adds the outer `Tx` envelope and its variant
-    // byte, and nothing else: the action's own tag is what selects it.
-    let start_tx = Tx::move_action(Move::StartPaymentClose(present));
-    let response_tx = Tx::move_action(Move::RespondPaymentClose(response));
-    assert_eq!(start_tx.encoded_size(), 893);
-    assert_eq!(response_tx.encoded_size(), 286);
-
-    let freeze = Proof::freeze(
-        7,
-        (900, 907),
-        PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
-        PartyAuth::owner(Sig::from_bytes([0x77; Sig::LENGTH])),
-    );
-    let adjudicated = Proof::adjudicated(PaymentContestCommitment::from_bytes([0x88; 32]));
-    assert_eq!(freeze.encoded_size(), 167);
-    assert_eq!(adjudicated.encoded_size(), 35);
-
-    let mut split = [Payout::default(); MAX_EDGE_OUTPUTS];
-    split[0] = Payout::new(key(0x31), 7);
-    split[1] = Payout::new(key(0x32), 3);
-    let split = List::take(split, 2);
-    assert_eq!(
-        Tx::close(golden_edge(), freeze, split.clone()).encoded_size(),
-        298,
-    );
-    assert_eq!(
-        Tx::close(golden_edge(), adjudicated, split).encoded_size(),
-        166,
-    );
-
-    // The owned maxima are unchanged by the move arm: a start is at most
-    // 5,145 bytes against the ceiling the open arm sets.
-    assert_eq!(Terms::MAX_ENCODED_SIZE, TERMS_MAX);
-    assert_eq!(Tx::MAX_ENCODED_SIZE, TX_MAX);
-}
-
-/// Round trips through the exact wire, including the nested dispatch.
-#[test]
-fn payment_close_bodies_round_trip_through_the_move_envelope() {
-    let certificate = (
-        golden_certificate(),
-        PartyAuth::owner(Sig::from_bytes([0x66; Sig::LENGTH])),
-    );
-    let cases = [
-        Tx::move_action(Move::StartPaymentClose(golden_start(Some(certificate)))),
-        Tx::move_action(Move::StartPaymentClose(golden_start(None))),
-        Tx::move_action(Move::RespondPaymentClose(golden_response())),
-    ];
-
-    for tx in cases {
-        let mut buf = [0; Tx::MAX_ENCODED_SIZE];
-        let written = tx.write_to(&mut buf);
-        assert_eq!(written, tx.encoded_size());
-        assert_eq!(Tx::decode_exact(&buf[..written]), Ok(tx));
-    }
-}
-
-/// The certificate presence byte is exactly zero or one. Any other value
-/// would be a third reading of a two-state field.
-#[test]
-fn the_certificate_presence_byte_admits_only_its_two_values() {
-    let tx = Tx::move_action(Move::StartPaymentClose(golden_start(None)));
-    let mut buf = [0; Tx::MAX_ENCODED_SIZE];
-    let written = tx.write_to(&mut buf);
-
-    // Envelope + Tx variant + start envelope + version + edge + terms +
-    // role + two heights.
-    let presence = 2 + 1 + 2 + 1 + 32 + Terms::MAX_ENCODED_SIZE + 1 + 8 + 8;
-    assert_eq!(buf[presence], 0);
-    buf[presence] = 2;
-    assert_eq!(
-        Tx::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
-    );
-}
-
-/// A move dispatches on the nested envelope tag. An unassigned tag is a
-/// rejection, not a body the decoder can skip.
-#[test]
-fn an_unassigned_move_tag_is_rejected() {
-    // Envelope + Tx variant byte, then the nested envelope's type tag.
-    const NESTED_TAG: usize = 2 + 1 + 1;
-
-    let tx = Tx::move_action(Move::RespondPaymentClose(golden_response()));
-    let mut buf = [0; Tx::MAX_ENCODED_SIZE];
-    let written = tx.write_to(&mut buf);
-    assert_eq!(buf[NESTED_TAG], 22);
-    buf[NESTED_TAG] = 28;
-
-    assert_eq!(
-        Tx::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 28 }),
-    );
-}
-
-/// Consensus digests, pinned. Every one of these is a preimage a party
-/// signs or a seal the kernel recomputes, so a reordered field or a
-/// changed domain is a consensus break rather than a refactor.
-#[test]
-fn payment_close_digests_are_pinned() {
-    const EARNED: &str = "55d200306df44a2d5d5f5ff5c720d079fafff6f200331f970b83dacc1c902dd3";
-    const NO_EARNED: &str = "e96cd5aae6d70014bc1e9c77bc319226c64dea6ceef0c8b96486e45dcd2d1e2b";
-    const SETTLEMENT: &str = "0129dce9afc030cdaac9c4a56de17cdccd87ca4374a866e4890d1d1736021c39";
-    const START: &str = "b5120d380975898b78a59986551903344dc15c44721ef1685e8e723f92a09aee";
-    const START_ID: &str = "c75e30d022f0c2f802ce42549f6c9be4fd598a6fc359ad32be1d1902ad217697";
-    const RESPONSE: &str = "cac40ee3a396923c00fc96e0bdc8d35945015ab28f5e4c2da6422ba84f13e689";
-    const FREEZE: &str = "4be31fb5fdee2aa895d88e5563883c93acf30ff6998e7da7df744d6fdabc4658";
-    const CONTEST: &str = "66e0d1ffa4aa15fa8b7874cfad29b25f419c48d51a0df58ce0019fb2378bf1e5";
-
-    let edge = golden_edge();
-    let terms = golden_terms_hash();
-    let certificate = golden_certificate();
-    let earned = certificate.digest(NETWORK);
-
-    assert_hex(&earned.to_bytes(), EARNED);
-    assert_hex(&no_earned_digest(edge, terms).to_bytes(), NO_EARNED);
-    assert_hex(
-        &settlement_commitment(NETWORK, edge, terms, 4_242),
-        SETTLEMENT,
-    );
-
-    let start = start_digest(NETWORK, edge, terms, Party::Taker, (900, 907), earned);
-    assert_hex(&start.to_bytes(), START);
-    assert_hex(&start_id(start, 903).to_bytes(), START_ID);
-    assert_hex(
-        &response_digest(
-            NETWORK,
-            edge,
-            terms,
-            StartId::from_bytes([0x33; StartId::LENGTH]),
-            Party::Taker,
-            earned,
-        )
-        .to_bytes(),
-        RESPONSE,
-    );
-    assert_hex(
-        &freeze_digest(NETWORK, edge, terms, 4_242, (900, 907)).to_bytes(),
-        FREEZE,
-    );
-
-    // The contest commitment is the one digest here that crosses the
-    // wire as consensus data rather than as a signature:
-    // `Proof::Adjudicated` carries it, and the kernel admits the close
-    // only if it recomputes the same bytes from the stored record. The golden record's deadline, start
-    // and final amounts are all distinct, so a preimage whose fields
-    // changed places moves these bytes.
-    assert_hex(
-        &golden_record()
-            .contest_commitment(NETWORK, edge, terms)
-            .to_bytes(),
-        CONTEST,
-    );
-}
-
-// ── The bond lease ────────────────────────────────────────────────────
-
-/// The stored lease, byte for byte.
-///
-/// Every field is a distinct repeated byte and the horizon is a value
-/// no other field could be mistaken for, so a layout whose fields
-/// changed places moves an assertion below. The round trip alone could
-/// not: an encoder and a decoder that swapped the same two fields agree
-/// with each other perfectly and disagree with every node that did not.
-const GOLDEN_BOND_LEASE: &str = "011f0211111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333344444444444444444444444444444444444444444444444444444444444444440000000000001092";
-
-/// The lease those bytes spell.
-///
-/// Decoded rather than constructed, because decoding is the only way
-/// anything outside the kernel obtains one: the kernel alone writes the
-/// lease slots, and every reader takes it back out of stored bytes.
-fn golden_lease() -> BondLease {
-    let mut bytes = [0; BondLease::ENCODED_SIZE];
-    from_hex(GOLDEN_BOND_LEASE, &mut bytes);
-    let Ok(lease) = BondLease::decode_exact(&bytes) else {
-        panic!("the golden lease decodes");
-    };
-    lease
-}
-
-/// The lease is consensus state under the authenticated registry root,
-/// and it is what decides whether a bond may be timed out at once or
-/// must wait for its horizon. Two nodes disagreeing about which eight
-/// bytes are that horizon would fork.
-#[test]
-fn bond_lease_record_bytes_are_pinned() {
-    let lease = golden_lease();
-
-    assert_eq!(
-        lease.bond_edge(),
-        EdgeId::from_bytes([0x11; EdgeId::LENGTH])
-    );
-    assert_eq!(
-        lease.payment_edge(),
-        EdgeId::from_bytes([0x22; EdgeId::LENGTH]),
-    );
-    assert_eq!(
-        lease.payment_terms_hash(),
-        TermsHash::from_bytes([0x33; TermsHash::LENGTH]),
-    );
-    assert_eq!(lease.private_policy_commitment(), [0x44; 32]);
-    assert_eq!(lease.admission_horizon(), 4_242);
-
-    // And the encoder puts them back exactly where they were found.
-    let mut buf = [0; BondLease::ENCODED_SIZE];
-    let written = lease.write_to(&mut buf);
-    assert_eq!(written, BondLease::ENCODED_SIZE);
-    assert_hex(&buf[..written], GOLDEN_BOND_LEASE);
-}
-
-/// The widths the design fixes for the lease: 139 canonical bytes over
-/// two registry chunks. Both numbers are consensus — the first decides
-/// what a reassembled value must measure, the second how many slots
-/// every reader consults before it may answer "unleased".
-#[test]
-fn bond_lease_wire_width_is_pinned() {
-    assert_eq!(BondLease::ENCODED_SIZE, 139);
-    assert_eq!(BondLease::MAX_ENCODED_SIZE, 139);
-    assert_eq!(golden_lease().encoded_size(), 139);
-    assert_eq!(BOND_LEASE_CHUNKS, 2);
-}
-
-/// A record's own version byte and envelope tag are what stop a future
-/// shape from being read as this one.
-#[test]
-fn a_lease_decodes_only_under_its_own_tag_and_version() {
-    let mut bytes = [0; BondLease::ENCODED_SIZE];
-    from_hex(GOLDEN_BOND_LEASE, &mut bytes);
-
-    let mut wrong_tag = bytes;
-    wrong_tag[1] = 24;
-    assert_eq!(
-        BondLease::decode_exact(&wrong_tag),
-        Err(DecodeError::InvalidTag { tag: 24 }),
-    );
-
-    let mut wrong_version = bytes;
-    wrong_version[2] = 3;
-    assert_eq!(
-        BondLease::decode_exact(&wrong_version),
-        Err(DecodeError::InvalidTag { tag: 3 }),
-    );
-
-    assert_eq!(
-        BondLease::decode_exact(&bytes[..BondLease::ENCODED_SIZE - 1]),
-        Err(DecodeError::InsufficientBytes { needed: 8, got: 7 }),
-    );
-}
-
-// ── Delegation wire ───────────────────────────────────────────────────
-//
-// Every byte the identity cutover added to consensus, pinned before any
-// rule reads it: the witness classes, the delegate a coin and a payout
-// carry, the keys a party commits, the owner transaction and the two
-// hashes it is bound by. The domains behind those hashes are pinned
-// through them: a domain string that moved would move every digest here.
-
-/// The two authority bytes and the two witness curves. A P-256 and a
-/// secp256k1 key are both 33 bytes, so the only things telling the
-/// verifier which key and which curve a witness claims are these tags.
+/// Stable tags identify the signer role, authority and signature kind.
 #[test]
 fn party_witness_role_and_curve_tags_are_pinned() {
     assert_eq!(Authority::Owner.tag(), 0);
     assert_eq!(Authority::Signer.tag(), 1);
-    assert_eq!(Party::Maker.tag(), 0);
-    assert_eq!(Party::Taker.tag(), 1);
+    assert_eq!(Side::A.encoded_size(), 1);
+    assert_eq!(Side::decode(&[0]), Ok((Side::A, 1)));
+    assert_eq!(Side::decode(&[1]), Ok((Side::B, 1)));
+    assert_eq!(Side::decode(&[2]), Err(DecodeError::InvalidTag { tag: 2 }));
 
     let sig = Sig::from_bytes([0x5a; Sig::LENGTH]);
     let mut buf = [0; PartyAuth::MAX_ENCODED_SIZE];
@@ -1191,16 +730,13 @@ fn party_witness_role_and_curve_tags_are_pinned() {
     );
 }
 
-/// A coin's delegate is one presence byte, then the key only when it is
-/// present: absence has one spelling, and it is never a present all-zero
-/// key.
 #[test]
-fn coin_bytes_are_pinned_with_and_without_a_delegate() {
+fn coin_bytes_are_pinned_for_all_delegation_variants() {
     let mut buf = [0; Coin::MAX_ENCODED_SIZE];
 
     let owned = Coin::issue(key(0x31), None, 7);
     let written = owned.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE - Key::LENGTH);
+    assert_eq!(written, 44);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131000000000000000007",
@@ -1209,19 +745,40 @@ fn coin_bytes_are_pinned_with_and_without_a_delegate() {
 
     let delegated = Coin::issue(key(0x31), Some(key(0x41)), 7);
     let written = delegated.write_to(&mut buf);
-    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
-    assert_eq!(Coin::MAX_ENCODED_SIZE, 77);
+    assert_eq!(written, 77);
     assert_hex(
         &buf[..written],
         "0104313131313131313131313131313131313131313131313131313131313131313131014141414141414141414141414141414141414141414141414141414141414141410000000000000007",
     );
     assert_eq!(Coin::decode_exact(&buf[..written]), Ok(delegated));
 
-    // Delegate presence admits exactly its two values.
-    buf[2 + Key::LENGTH] = 2;
+    let scoped = Coin::with_delegation(
+        key(0x31),
+        hellas_kernel::CoinDelegation::Scoped(
+            key(0x41),
+            hellas_kernel::DepositScope {
+                max_deposit: 2,
+                max_award: 1,
+                remainder: PayloadHash::from_bytes([0; 32]),
+                max_job_price: 17,
+                expiry: BlockHeight::new(31),
+            },
+        ),
+        7,
+    );
+    let written = scoped.write_to(&mut buf);
+    assert_eq!(written, Coin::MAX_ENCODED_SIZE);
+    assert_eq!(written, 143);
+    assert_hex(
+        &buf[..written],
+        "01043131313131313131313131313131313131313131313131313131313131313131310241414141414141414141414141414141414141414141414141414141414141414100000000000000020000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000110101000000000000001f0000000000000007",
+    );
+    assert_eq!(Coin::decode_exact(&buf[..written]), Ok(scoped));
+
+    buf[2 + Key::LENGTH] = 3;
     assert_eq!(
         Coin::decode_exact(&buf[..written]),
-        Err(DecodeError::InvalidTag { tag: 2 }),
+        Err(DecodeError::InvalidTag { tag: 3 }),
     );
 }
 
@@ -1231,13 +788,21 @@ fn coin_bytes_are_pinned_with_and_without_a_delegate() {
 #[test]
 fn party_keys_bytes_are_pinned() {
     let parties = Parties::new(
-        PartyKeys::new(key(0x31), key(0x41), Some(key(0x51))),
-        PartyKeys::new(key(0x32), key(0x42), None),
+        PartyKeys::new(
+            key(0x31),
+            key(0x41),
+            hellas_kernel::CoinDelegation::plain(Some(key(0x51))),
+        ),
+        PartyKeys::new(
+            key(0x32),
+            key(0x42),
+            hellas_kernel::CoinDelegation::plain(None),
+        ),
     );
     let mut buf = [0; Parties::MAX_ENCODED_SIZE];
     let written = parties.write_to(&mut buf);
-    assert_eq!(written, Parties::MAX_ENCODED_SIZE - Key::LENGTH);
-    assert_eq!(Parties::MAX_ENCODED_SIZE, 202);
+    assert_eq!(written, 169);
+
     assert_hex(
         &buf[..written],
         concat!(
@@ -1251,25 +816,21 @@ fn party_keys_bytes_are_pinned() {
         ),
     );
     assert_eq!(Parties::decode_exact(&buf[..written]), Ok(parties));
-    assert_eq!(parties.maker().owner(), key(0x31));
-    assert_eq!(parties.maker().signer(), key(0x41));
-    assert_eq!(parties.maker().payout_delegate(), Some(key(0x51)));
-    assert_eq!(parties.taker().payout_delegate(), None);
-}
-
-/// The two terms domains that are not pinned through the basic golden:
-/// a work payment's hash and the embedded bond's, which the payment
-/// names by.
-#[test]
-fn work_terms_hashes_are_pinned() {
-    let payment = widest_work_payment();
-    assert_hex(
-        &Terms::work_payment(payment.clone()).hash().to_bytes(),
-        "a4cb8181e77829d51bf6275bbdeacd413eb0d182f6ae10c756c5b04908176f17",
+    assert_eq!(parties.get(hellas_kernel::Side::A).owner(), key(0x31));
+    assert_eq!(parties.get(hellas_kernel::Side::A).signer(), key(0x41));
+    assert_eq!(
+        parties
+            .get(hellas_kernel::Side::A)
+            .payout_delegation()
+            .key(),
+        Some(key(0x51))
     );
-    assert_hex(
-        &payment.bond_terms_hash().to_bytes(),
-        "a73c777546a3bff014c3fb3c1138acae228648b102fefdae31b1458269e7a954",
+    assert_eq!(
+        parties
+            .get(hellas_kernel::Side::B)
+            .payout_delegation()
+            .key(),
+        None
     );
 }
 
@@ -1368,34 +929,304 @@ fn reshape_bytes_and_hashes_are_pinned() {
 }
 
 #[test]
-fn timeout_owner_witness_layout_is_pinned() {
-    let terms = terms();
-    let mut body = [0; Terms::MAX_ENCODED_SIZE];
-    let terms_len = terms.write_to(&mut body);
-    for owner in [None, Some(PartyAuth::owner(native_auth(0x5a)))] {
-        let proof = Proof::timeout(terms.clone(), owner.clone());
-        let mut buf = [0; Proof::MAX_ENCODED_SIZE + 1];
-        let written = proof.write_to(&mut buf);
-        assert_eq!(proof.encoded_size(), written);
-        assert_hex(&buf[..3], "010c01");
-        assert_eq!(&buf[3..3 + terms_len], &body[..terms_len]);
-        if owner.is_some() {
-            assert_hex(
-                &buf[3 + terms_len..written],
-                concat!(
-                    "01012000010a00",
-                    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-                    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
-                ),
-            );
-        } else {
-            assert_hex(&buf[3 + terms_len..written], "00");
+fn channel_record_and_violation_wire_widths() {
+    use hellas_kernel::{
+        ChannelRecord, Side, SignedWorkResult, StartId, StartKind, WorkResultOutcome,
+        WorkViolation, WorkViolationKind,
+    };
+    let record = ChannelRecord {
+        edge: EdgeId::from_bytes([0x11; 32]),
+        start_id: StartId::from_bytes([0x22; 32]),
+        start_height: 5,
+        kind: StartKind::By(Side::B),
+        claim: 7,
+        lanes: [11, 9],
+        spoke: [true, true],
+        slashed: [true, false],
+        exit: [false, true],
+    };
+    let mut bytes = [0; 101];
+    assert_eq!(record.write_to(&mut bytes), 101);
+    assert_hex(
+        &bytes,
+        concat!(
+            "012301",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "0000000000000005",
+            "01",
+            "0000000000000007",
+            "000000000000000b",
+            "0000000000000009",
+            "27"
+        ),
+    );
+    assert_eq!(ChannelRecord::decode_exact(&bytes), Ok(record));
+    let channel = hellas_xet::XetHash::from_bytes([0x33; 32]);
+    let authorization = support::work_authorization(channel, Side::B, 2, BlockHeight::new(3), 1);
+    let work_id = authorization.work_id(NETWORK, channel);
+    let result = |variant| SignedWorkResult {
+        result: support::work_result(
+            &authorization,
+            work_id,
+            variant,
+            WorkResultOutcome::Finished,
+        ),
+        signature: Sig::from_bytes([0; 64]),
+    };
+    let mut evidence = WorkViolation {
+        authorization,
+        signatures: [Sig::from_bytes([0; 64]); 2],
+        first: result(1),
+        kind: WorkViolationKind::TermsViolation,
+    };
+    let mut wire = [0; 1123];
+    assert_eq!(evidence.write_to(&mut wire), 792);
+    assert_eq!(WorkViolation::decode_exact(&wire[..792]), Ok(evidence));
+    evidence.kind = WorkViolationKind::Equivocation(result(2));
+    assert_eq!(evidence.write_to(&mut wire), 1123);
+    assert_eq!(WorkViolation::decode_exact(&wire), Ok(evidence));
+}
+
+fn vector_channel() -> hellas_kernel::ChannelTerms {
+    use hellas_kernel::{
+        ChannelTerms, CoinDelegation, PayoutDestination, Penalty, PenaltyRoute, SideTerms,
+    };
+    ChannelTerms {
+        parties: Parties::new(PartyKeys::sole(key(1)), PartyKeys::sole(key(2))),
+        horizon: BlockHeight::new(101),
+        timing: hellas_kernel::ChannelTiming {
+            evidence: 8,
+            filing: 3,
+            ..support::TIMING
+        },
+        side: [
+            SideTerms {
+                cap: 13,
+                deposit: 7,
+                penalty: Penalty {
+                    understate: 2,
+                    violation: 5,
+                    miss: 3,
+                },
+                job_price_max: 3,
+                route: PenaltyRoute {
+                    award: 4,
+                    remainder: Some(PayoutDestination {
+                        owner: key(3),
+                        delegation: CoinDelegation::Plain(key(4)),
+                    }),
+                },
+            },
+            SideTerms {
+                cap: 11,
+                ..SideTerms::default()
+            },
+        ],
+        fee_payer: Side::B,
+        private_policy_commitment: [0x55; 32],
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table covers every signed channel preimage"
+)]
+fn channel_signing_vectors() {
+    use hellas_kernel::{
+        ChannelRecord, LaneCert, PayoutDestination, SignedWorkResult, StartId, StartKind, Validity,
+        WorkResultOutcome, WorkViolation, WorkViolationKind, absent_lane_digest, agreed_digest,
+        channel_id, concede_digest, consent_digest, contest_digest, exit_digest, raise_digest,
+        start_digest, violation_cause,
+    };
+    let c = vector_channel();
+    c.validate(BlockHeight::new(0))
+        .expect("admissible vector terms");
+    let th = Terms::channel(c).hash();
+    let edge = EdgeId::from_bytes([0x17; 32]);
+    let now = BlockHeight::new(9);
+    let valid = Validity {
+        from: 7,
+        through: 12,
+    };
+    let cert = LaneCert {
+        edge,
+        terms_hash: th,
+        payer: Side::B,
+        cumulative: 3,
+    };
+    let start = start_digest(NETWORK, edge, th, Side::A, 2, Some(&cert), valid);
+    let id = StartId::derive(NETWORK, edge, th, StartKind::By(Side::A), start, now);
+    let record = ChannelRecord {
+        edge,
+        start_id: id,
+        start_height: now.get(),
+        kind: StartKind::By(Side::A),
+        claim: 2,
+        lanes: [2, 3],
+        spoke: [true, false],
+        slashed: [false, true],
+        exit: [true, false],
+    };
+    let contest = contest_digest(NETWORK, edge, th, Some(&record), now, c.timing.response);
+    let agreed = agreed_digest(NETWORK, edge, th, contest, [4, 5], valid);
+    let channel = channel_id(NETWORK, edge, th);
+    let authorization = support::work_authorization(channel, Side::B, 1, now, 1);
+    let evidence = WorkViolation {
+        authorization,
+        signatures: [Sig::from_bytes([0x51; 64]); 2],
+        first: SignedWorkResult {
+            result: support::work_result(
+                &authorization,
+                authorization.work_id(NETWORK, channel),
+                2,
+                WorkResultOutcome::Finished,
+            ),
+            signature: Sig::from_bytes([0x61; 64]),
+        },
+        kind: WorkViolationKind::TermsViolation,
+    };
+    let mut wire = [0; hellas_kernel::ChannelTerms::MAX_ENCODED_SIZE];
+    let n = c.write_to(&mut wire);
+    assert_hex(
+        &wire[..n],
+        concat!(
+            "0103010101010101010101010101010101010101010101010101010101010101",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+            "0101010100020202020202020202020202020202020202020202020202020202",
+            "0202020202020202020202020202020202020202020202020202020202020202",
+            "0202020202020200010100000000000000650000000000000001000000000000",
+            "0001000000000000000100000000000000010000000000000002000000000000",
+            "00030000000000000008000000000000000d0000000000000007000000000000",
+            "0002000000000000000500000000000000030000000000000003000000000000",
+            "0004010303030303030303030303030303030303030303030303030303030303",
+            "0303030301040404040404040404040404040404040404040404040404040404",
+            "040404040404000000000000000b000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "5555555555555555555555555555555555555555555555555555555555555555",
+        ),
+    );
+    for (bytes, expected) in [
+        (
+            th.to_bytes(),
+            "a52d343ecd1d53d0fe4e762c1159d61e376761ebe693e1b6b073f10758da17ca",
+        ),
+        (
+            channel.into_bytes(),
+            "439e4eab87450e0787cfa00827e090b6de79da7cdb5cdd689f79f32e52062191",
+        ),
+        (
+            consent_digest(NETWORK, agreed, Side::B, Authority::Signer).to_bytes(),
+            "84f2cd4dcc1ce33424a2779598ac5c6402496e8514ea178eeef8e1977e474333",
+        ),
+        (
+            cert.digest(NETWORK).to_bytes(),
+            "d84c16c0c8f712055e4b429db5f9c93d3ed76bd6c28d99746092c1a6a7658a40",
+        ),
+        (
+            absent_lane_digest(NETWORK, edge, th, Side::B).to_bytes(),
+            "81d38004d8b723ca169a431657dab02b68de92369da6b27613297dc12f5f4d30",
+        ),
+        (
+            start.to_bytes(),
+            "afc68d160777bdcc4c74af8805c92e656d6b4e261d7670223d9eb0ca8e635910",
+        ),
+        (
+            start_digest(NETWORK, edge, th, Side::A, 2, None, valid).to_bytes(),
+            "60a37ae57c91adafef417be5a5b2752e226df271ff7d699d40a3c75de246120c",
+        ),
+        (
+            id.to_bytes(),
+            "7e123ca0be6edcd39fe6f95063f3eb23bfedbcb23625471bc9701957fa08d377",
+        ),
+        (
+            raise_digest(NETWORK, edge, th, id, Side::A, &cert).to_bytes(),
+            "4d84e70be3ab9e6555c0994e58563687c87a8908de66b9b94c649331e8bf0492",
+        ),
+        (
+            concede_digest(NETWORK, edge, th, id, Side::B).to_bytes(),
+            "d7b1d385027968fc91434aa25f36e8c352960e7eef7b6971e3037c9ee7ea46d8",
+        ),
+        (
+            exit_digest(NETWORK, edge, th, id, Side::B).to_bytes(),
+            "fce5f707fb6e92a648fafd2515662082c6b46358cc6988d1a49e33f1a5f15515",
+        ),
+        (
+            contest.to_bytes(),
+            "610ec18ddbaa3ce38bc803498c274d163551f0a13a0763aa1ddbc8d3e6ae9344",
+        ),
+        (
+            contest_digest(NETWORK, edge, th, None, now, c.timing.response).to_bytes(),
+            "9175ba5f69c42cd4dd4edcbb49e532c5747b65fef962f5277ffbad3fd039af71",
+        ),
+        (
+            agreed.to_bytes(),
+            "eec6d87bfeaacefceca9e7afa7dfe679664da7c174b24f4b30902064176c9ddb",
+        ),
+        (
+            violation_cause(NETWORK, edge, th, Side::B, &evidence).to_bytes(),
+            "501bb1116452a63c8ed0a06eff3c9b4267790b82e45edaa5539db193955eb6d0",
+        ),
+        (
+            PayoutDestination::commitment(c.side[0].route.remainder).to_bytes(),
+            "297001ccaf7fff840b4ec05a24cc8e183067c557cf051d472d0eb982c16e78c5",
+        ),
+    ] {
+        assert_hex(&bytes, expected);
+    }
+}
+
+#[test]
+fn simultaneous_penalties_exhaust_even_a_word_sized_deposit() {
+    use hellas_kernel::{
+        ChannelRecord, EdgeValues, Penalty, PenaltyRoute, SideTerms, StartKind, settle,
+    };
+    for (deposit, other_cap) in [(u64::MAX - 1, 0), (u64::MAX - 2, 1)] {
+        let mut c = vector_channel();
+        c.side = [
+            SideTerms {
+                cap: 1,
+                deposit,
+                penalty: Penalty {
+                    violation: deposit,
+                    understate: deposit,
+                    miss: 0,
+                },
+                route: PenaltyRoute {
+                    award: deposit,
+                    remainder: None,
+                },
+                job_price_max: other_cap,
+            },
+            SideTerms {
+                cap: other_cap,
+                ..SideTerms::default()
+            },
+        ];
+        if other_cap > 0 {
+            c.validate(BlockHeight::new(0)).unwrap();
         }
-        assert_eq!(Proof::decode_exact(&buf[..written]), Ok(proof));
-        buf[3 + terms_len] = 2;
-        assert_eq!(
-            Proof::decode_exact(&buf[..written]),
-            Err(DecodeError::InvalidTag { tag: 2 })
-        );
+        let record = ChannelRecord {
+            edge: EdgeId::default(),
+            start_id: hellas_kernel::StartId::default(),
+            start_height: 1,
+            kind: StartKind::By(Side::A),
+            claim: 0,
+            lanes: [1, 0],
+            spoke: [true, true],
+            slashed: [true, false],
+            exit: [false, false],
+        };
+        let outputs = settle(
+            &c,
+            EdgeValues::new(u64::MAX, 0, Fees::ZERO),
+            Some(&record),
+            BlockHeight::new(2),
+            record.lanes,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outputs.as_slice(), &[Payout::new(key(2), u64::MAX)]);
     }
 }

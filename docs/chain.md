@@ -13,14 +13,16 @@ validator host's WireGuard IP before deploying this change.
 
 `chain query --rpc URL` supports `latest-block`, `state-root`, `finalization`,
 `finalized-block`, `coin`, `edge`, `validators`, `coins-by-owner`, and
-`edges-by-owner`. Coin and edge reads are proven at the latest applied root;
+`edges-by-owner`. `latest-block` describes the newest certified block in the
+server's archive. `state-root` prints the applied height and root from
+`GetAppliedFinalizedBlock`. Coin and edge reads are proven at this applied root;
 `--trusted-rpc URL` reads them without proofs from an endpoint you trust, such
 as your own node.
 
-`chain open` reads each 32-byte secret scalar from `--maker-key FILE` and
-`--taker-key FILE`; `--maker-auth` and `--taker-auth` accept `webauthn` or
-`native`. Funding IDs use repeatable or comma-separated `--maker-funding` and
-`--taker-funding`. Terms use `--protocol`, `--timeout`, and repeatable or
+`chain open` reads each 32-byte secret scalar from `--side-a-key FILE` and
+`--side-b-key FILE`; `--side-a-auth` and `--side-b-auth` accept `webauthn` or
+`native`. Funding IDs use repeatable or comma-separated `--side-a-funding` and
+`--side-b-funding`. Terms use `--protocol`, `--timeout`, and repeatable or
 comma-separated `--timeout-payout SETTLEMENT_KEY:VALUE`. `--terms-out FILE`
 writes the canonical reveal for a later timeout close.
 
@@ -37,22 +39,22 @@ Given two P-256 key files whose settlement keys each own a 100-value coin:
 
 ```bash
 RPC=ws://127.0.0.1:56946
-MAKER_KEY=maker.key
-TAKER_KEY=taker.key
-MAKER_OWNER=maker-settlement-key
-TAKER_OWNER=taker-settlement-key
-MAKER_COIN=maker-coin-id
-TAKER_COIN=taker-coin-id
+SIDE_A_KEY=side_a.key
+SIDE_B_KEY=side_b.key
+SIDE_A_OWNER=side_a-settlement-key
+SIDE_B_OWNER=side_b-settlement-key
+SIDE_A_COIN=side_a-coin-id
+SIDE_B_COIN=side_b-coin-id
 
 OPEN=$(
   cargo run -- chain open \
     --rpc "$RPC" \
-    --maker-key "$MAKER_KEY" --maker-auth webauthn \
-    --taker-key "$TAKER_KEY" --taker-auth webauthn \
-    --maker-funding "$MAKER_COIN" --taker-funding "$TAKER_COIN" \
+    --side-a-key "$SIDE_A_KEY" --side-a-auth webauthn \
+    --side-b-key "$SIDE_B_KEY" --side-b-auth webauthn \
+    --side-a-funding "$SIDE_A_COIN" --side-b-funding "$SIDE_B_COIN" \
     --protocol 1 --timeout 1000 \
-    --timeout-payout "$MAKER_OWNER:100" \
-    --timeout-payout "$TAKER_OWNER:100"
+    --timeout-payout "$SIDE_A_OWNER:100" \
+    --timeout-payout "$SIDE_B_OWNER:100"
 )
 EDGE_ID=$(printf '%s\n' "$OPEN" | awk '$1 == "edge_id" { print $2 }')
 
@@ -61,14 +63,14 @@ cargo run -- chain query --rpc "$RPC" edge --object-id "$EDGE_ID"
 
 cargo run -- chain close \
   --rpc "$RPC" --edge-id "$EDGE_ID" --kind mutual \
-  --payout "$MAKER_OWNER:100" --payout "$TAKER_OWNER:100" \
-  --maker-key "$MAKER_KEY" --maker-auth webauthn \
-  --taker-key "$TAKER_KEY" --taker-auth webauthn
+  --payout "$SIDE_A_OWNER:100" --payout "$SIDE_B_OWNER:100" \
+  --side-a-key "$SIDE_A_KEY" --side-a-auth webauthn \
+  --side-b-key "$SIDE_B_KEY" --side-b-auth webauthn
 
 # After the close finalizes:
 cargo run -- \
-  chain query --rpc "$RPC" coins-by-owner --owner "$MAKER_OWNER"
+  chain query --rpc "$RPC" coins-by-owner --owner "$SIDE_A_OWNER"
 cargo run -- \
-  chain query --rpc "$RPC" coins-by-owner --owner "$TAKER_OWNER"
+  chain query --rpc "$RPC" coins-by-owner --owner "$SIDE_B_OWNER"
 ```
 

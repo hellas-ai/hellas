@@ -121,7 +121,6 @@ impl Fixture {
             hellas_kernel::Context::with_fees(
                 crate::domain::network_id(self.config.genesis()).unwrap(),
                 hellas_kernel::BlockHeight::new(height),
-                height * 1_000,
                 hellas_kernel::BlockHash::from_bytes(self.head.digest().0),
                 domain::KERNEL_FEES,
             ),
@@ -205,13 +204,16 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
             Start::Genesis(genesis.clone()),
             trust.clone(),
             FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
+            #[cfg(feature = "indexer-api")]
+            None,
         )
         .await;
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .bind()
             .await
             .unwrap();
-        let network = replication::Network::new(endpoint.clone(), trust.clone());
+        let network =
+            replication::Network::new(endpoint.clone(), trust.clone(), runtime.child("network"));
         let (receiver, handler) = handler::init(runtime.child("handler"), NZUsize!(256));
         let resolver = commonware_resolver::opaque::init::<_, _, _, PublicKey>(
             runtime.child("resolver"),
@@ -227,7 +229,7 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
         let task = actor.start_unbuffered(HoldAcknowledgment(send), (receiver, resolver));
         let block = fixture.next().await;
         let input = input::FinalizedInput::new(archive.clone(), Arc::default(), trust);
-        input.accept(&block).await.unwrap();
+        input.accept(&block, None).await.unwrap();
         let acknowledgment = loop {
             let update = receive.recv().await.expect("archive remained open");
             if matches!(update, Update::Block(..)) {
@@ -356,8 +358,8 @@ fn full_nodes_exchange_executed_state_without_a_validator() {
             .running()
             .unwrap();
         assert_eq!(
-            b.view().unwrap().client().get_state_root().await.unwrap(),
-            Some(block2.snapshot.state_root)
+            b.view().unwrap().client().committed_root_for_test().await,
+            block2.snapshot.state_root
         );
         assert!(!archived(&b, 1).await);
         let local = b.view().unwrap().client();
@@ -534,7 +536,12 @@ fn a_state_directory_has_one_writer_and_retained_views_stop_on_shutdown() {
         apply(&node, fixture.next().await).await.unwrap();
         let view = node.view().unwrap();
         node.shutdown().await.unwrap();
-        assert!(view.client().get_state_root().await.is_err());
+        assert!(
+            view.client()
+                .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+                .await
+                .is_err()
+        );
         drop(view);
         let node = FullNode::start(fixture.config).await.unwrap();
         node.shutdown().await.unwrap();
@@ -621,13 +628,12 @@ impl hellas_rpc::services::chain_sync::ChainSyncHandler for CorruptSource {
                 // operations for the initial target are allowed to complete.
                 // This deliberate busy response forces retry/target advancement;
                 // it does not impose a hang limit on the test.
-                if tokio::time::timeout(
-                    Duration::from_millis(200),
-                    state.advanced.subscribe().wait_for(|advanced| *advanced),
-                )
-                .await
-                .is_err()
-                {
+                let mut advanced = state.advanced.subscribe();
+                let advanced = tokio::select! {
+                    _ = advanced.wait_for(|advanced| *advanced) => true,
+                    () = hellas_channel::test_support::context().sleep(Duration::from_millis(200)) => false,
+                };
+                if !advanced {
                     return Err(hellas_wire::WireStatus::new(
                         hellas_wire::WireCode::Unavailable,
                         "state source busy",
@@ -685,6 +691,7 @@ fn certified_peer_fetch_spends_one_token_and_waits_for_local_refill() {
     };
     run_qmdb(|runtime| async move {
         let directory = tempfile::tempdir().unwrap();
+        let context = runtime.child("network");
         let mut fixture = Fixture::new(runtime, directory.path()).await;
         let block = fixture.next().await;
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -694,6 +701,7 @@ fn certified_peer_fetch_spends_one_token_and_waits_for_local_refill() {
         let mut network = super::replication::Network::new(
             endpoint,
             Trust::Genesis(Arc::new(fixture.committee.verifier.clone())),
+            context,
         );
         let mut sources = Vec::new();
         for _ in 0..6 {
@@ -1107,6 +1115,71 @@ fn index_failure_reaches_the_host_as_a_typed_error() {
     });
 }
 
+#[cfg(feature = "indexer-api")]
+#[test]
+fn source_status_requires_a_verified_remote_answer() {
+    use crate::finality_proof::FinalityProof;
+    use futures_util::StreamExt as _;
+    run_qmdb(|runtime| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new(runtime, directory.path()).await;
+        let mut first = fixture.next().await;
+        let second = fixture.next().await;
+        let node = FullNode::start(fixture.config.clone()).await.unwrap();
+        node.accept_finalized(&first).await.unwrap();
+        assert_eq!(node.source_status(), SourceStatus::default());
+
+        // The remote response proves block one via a certificate for block two.
+        let certificate = FinalityProof::decode(&second.snapshot.finalization)
+            .unwrap()
+            .certificate;
+        first.snapshot.finalization =
+            FinalityProof::encode(&certificate.encode(), std::slice::from_ref(&fixture.head))
+                .unwrap();
+        let mut forged = first.clone();
+        forged.snapshot.height = 99;
+        let samples = [
+            (None, 0, Some(first)),
+            (Some(2), 1, None),
+            (Some(2), 0, Some(forged)),
+        ];
+        let events = futures_util::stream::iter(samples).map(
+            |(highest_finalized, recent_sources, response)| {
+                assert_eq!(
+                    node.source_status(),
+                    SourceStatus {
+                        highest_finalized,
+                        recent_sources
+                    }
+                );
+                Ok(crate::server::finalized_block_response(response))
+            },
+        );
+        let mut failures = 1;
+        assert!(matches!(
+            node.0
+                .network
+                .receive_feed(
+                    node.endpoint_addr().id,
+                    &node.0.core.input,
+                    events,
+                    &mut failures
+                )
+                .await,
+            Err(Error::InvalidBlock(_))
+        ));
+        assert_eq!(failures, 0);
+        assert_eq!(
+            node.source_status(),
+            SourceStatus {
+                highest_finalized: Some(2),
+                recent_sources: 0
+            }
+        );
+        node.shutdown().await.unwrap();
+    });
+}
+
 #[cfg(feature = "validator")]
 #[test]
 fn validator_archive_seeds_execution_over_iroh() {
@@ -1149,6 +1222,7 @@ fn validator_archive_seeds_execution_over_iroh() {
             endpoint.clone(),
             fixture.database.clone(),
             fixture.committee.verifier.clone(),
+            runtime.child("chain_sync"),
         ));
         let block = fixture.next().await;
         archive
@@ -1161,8 +1235,8 @@ fn validator_archive_seeds_execution_over_iroh() {
         let node = FullNode::start(fixture.config).await.unwrap();
         let view = node.wait_ready().await.unwrap();
         assert_eq!(
-            view.client().get_state_root().await.unwrap(),
-            Some(block.snapshot.state_root)
+            view.client().committed_root_for_test().await,
+            block.snapshot.state_root
         );
         assert!(node.peer_ids().contains(&endpoint.id()));
         node.shutdown().await.unwrap();
@@ -1241,10 +1315,9 @@ fn current_state_root_and_operation_sync_target_survive_node_restart() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap(),
-            Some(block.state_root())
+                .committed_root_for_test()
+                .await,
+            block.state_root()
         );
         node.shutdown().await.unwrap();
     });
@@ -1298,10 +1371,8 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap()
-                .unwrap(),
+                .committed_root_for_test()
+                .await,
             block.snapshot.state_root
         );
         assert!(
@@ -1403,14 +1474,19 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     plan.marshal_start(genesis.clone()),
                     provider,
                     FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
+                    #[cfg(feature = "indexer-api")]
+                    None,
                 )
                 .await;
                 let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
                     .bind()
                     .await
                     .unwrap();
-                let network =
-                    replication::Network::new(endpoint.clone(), Trust::Genesis(Arc::new(verifier)));
+                let network = replication::Network::new(
+                    endpoint.clone(),
+                    Trust::Genesis(Arc::new(verifier)),
+                    context.child("network"),
+                );
                 let readiness = Arc::new(Readiness::default());
                 let mut changes = readiness.state.subscribe();
                 app.publication = Some(pipeline::Publication {
@@ -1508,8 +1584,8 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     .running()
                     .unwrap();
                 assert_eq!(
-                    client.get_state_root().await.unwrap(),
-                    Some(next.snapshot.state_root)
+                    client.committed_root_for_test().await,
+                    next.snapshot.state_root
                 );
                 archive.abort();
                 execution.abort();
@@ -1524,8 +1600,8 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
         node.accept_finalized(&second).await.unwrap();
         let view = node.wait_ready().await.unwrap();
         assert_eq!(
-            view.client().get_state_root().await.unwrap(),
-            Some(second.snapshot.state_root)
+            view.client().committed_root_for_test().await,
+            second.snapshot.state_root
         );
         apply(&node, fixture.next().await).await.unwrap();
         node.shutdown().await.unwrap();
@@ -1550,6 +1626,7 @@ async fn serve_source(server: CorruptSource) -> (iroh::Endpoint, tokio::task::Jo
                     super::transport::dispatch(
                         Arc::new(IrohTransport::new(connection)),
                         ChainSyncServer(server),
+                        &hellas_channel::test_support::context(),
                     )
                     .await;
                 }
@@ -1602,10 +1679,8 @@ fn cancelled_bootstrap_releases_its_writer_and_resumes_the_certified_floor() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap()
-                .unwrap(),
+                .committed_root_for_test()
+                .await,
             block.snapshot.state_root
         );
         node.shutdown().await.unwrap();
@@ -1668,7 +1743,8 @@ fn rejects_foreign_chain(target_network: hellas_kernel::NetworkId, target_balanc
                 .bind()
                 .await
                 .unwrap();
-            let network = replication::Network::new(client.clone(), trust);
+            let network =
+                replication::Network::new(client.clone(), trust, runtime.child("network"));
             network.seed(endpoint.addr());
             assert!(
                 network

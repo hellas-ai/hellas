@@ -38,20 +38,20 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
                 job.digest(),
             );
             let mut session = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Job(&job),
                 SessionFundingOptions {
-                    max_funding: Some(0),
+                    on_quote: None,
                     approval: None,
                 },
             )
             .await
             .unwrap();
             let proposals_before = session
-                .with_state(|state| state.proposal_nonce_high_water())
+                .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
                 .await
                 .unwrap();
             let approvals_before = case.approvals.0.lock().unwrap().len();
@@ -120,7 +120,7 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
 
             assert_eq!(
                 session
-                    .with_state(|state| state.proposal_nonce_high_water())
+                    .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
                     .await
                     .unwrap(),
                 proposals_before
@@ -133,7 +133,7 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
     });
 }
 
-fn job() -> hellas_sdk::job::Job {
+pub(super) fn job() -> hellas_sdk::job::Job {
     hellas_sdk::job::Job::fetch(
         PRICE,
         test_responses_contract(),
@@ -223,13 +223,13 @@ fn paid_attempt_reopens_after_input_is_purged() {
             let mut attempt = ExecutionAttempt::reopen_paid(&path, job, input, price).unwrap();
             assert_eq!(attempt.inspect().unwrap().work, Some(work));
             let mut session = PaidWorkSession::open(
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionOpenMode::Retained,
                 SessionFundingOptions {
-                    max_funding: Some(0),
+                    on_quote: None,
                     approval: None,
                 },
             )
@@ -252,8 +252,8 @@ fn paid_attempt_reopens_after_input_is_purged() {
             assert_eq!(
                 session
                     .with_state(|state| (
-                        state.proposal_nonce_high_water(),
-                        state.ledger().credited_cumulative()
+                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
                     ))
                     .await
                     .unwrap(),
@@ -261,7 +261,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
-            let bond = session.descriptor().bond_edge();
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             sealing_while(
@@ -269,7 +269,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
                 Duration::from_millis(100),
                 hellas_sdk::paid_client::settle_channel(
                     &case.options,
-                    bond,
+                    setup_id,
                     case.owner.principal(),
                     &client_settlement(),
                 ),
@@ -336,7 +336,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
             sealing_while(
                 &mut case.devnet,
-                Duration::from_millis(100),
+                PAID_JOB_SEAL_PERIOD,
                 execute(
                     ExecutionSession::Paid(&mut session),
                     job.input().clone(),
@@ -353,7 +353,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let result = attempt.retained_paid_result().unwrap().unwrap();
             let output = result.output.content_id().unwrap();
             let channel = result.paid.unwrap().channel_id;
-            let bond = result.paid.unwrap().bond_edge;
+            let setup_id = result.paid.unwrap().setup_id;
             attempt.reported().unwrap();
             session.shutdown().await;
             drop(session);
@@ -363,7 +363,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             assert!(matches!(
                 hellas_sdk::paid_client::settle_channel(
                     &case.options,
-                    bond,
+                    setup_id,
                     case.owner.principal(),
                     &wrong_delegate,
                 )
@@ -378,7 +378,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
             let replay = attempt.retained_paid_result().unwrap().unwrap();
             assert_eq!(replay.output.content_id().unwrap(), output);
             let paid = replay.paid.unwrap();
-            assert_eq!((paid.channel_id, paid.bond_edge), (channel, bond));
+            assert_eq!((paid.channel_id, paid.setup_id), (channel, setup_id));
             attempt.reported().unwrap();
             assert_eq!(case.approvals.0.lock().unwrap().len(), approvals);
             let result_path = path
@@ -446,9 +446,8 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
 // Establish fixture funding separately from the tracked attempts under test.
 // The SDK owns bounded funding retries on the original connection.
 async fn fund(case: &mut PaidScenario<()>) {
-    let mut session = sealing_while(
+    let mut session = include_submissions(
         &mut case.devnet,
-        Duration::from_millis(100),
         PaidWorkSession::open(
             case.options.clone(),
             case.endpoint.clone(),
@@ -478,16 +477,16 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             let path = paid_path(&case, &job, "executor");
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
             let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let executor = |attempt, max_funding, settle| Executor {
+            let executor = |attempt, options, settle| Executor {
                 backend: hellas_sdk::Backend::paid(
                     None,
-                    case.options.clone(),
+                    options,
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                 ),
                 funding: SessionFundingOptions {
-                    max_funding,
+                    on_quote: None,
                     approval: None,
                 },
                 attempt: Some(attempt),
@@ -500,9 +499,11 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     Ok(())
                 })
             };
+            let context = hellas_channel::test_support::context();
             let attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE).unwrap();
-            let refused = executor(attempt, Some(0), false)
+            let refused = executor(attempt, capped(&case.options, 0), false)
                 .run(
+                    &context,
                     &job,
                     &signer,
                     None,
@@ -513,14 +514,17 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 .await;
             assert!(matches!(
                 refused,
-                Err(ExecutionError::Paid(PaidClientError::InvalidOptions(_)))
+                Err(ExecutionError::Paid(PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )))
             ));
             let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             assert!(!attempt.inspect().unwrap().target_bound);
             let completed = sealing_while(
                 &mut case.devnet,
-                Duration::from_millis(100),
-                Box::pin(executor(attempt, None, false).run(
+                PAID_JOB_SEAL_PERIOD,
+                Box::pin(executor(attempt, case.options.clone(), false).run(
+                    &context,
                     &job,
                     &signer,
                     None,
@@ -536,9 +540,10 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
             assert!(attempt.inspect().unwrap().reported);
             // Nothing is sealed while settling: finality never arrives.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let replayed = executor(attempt, None, true)
+            let deadline = context.current() + Duration::from_secs(3);
+            let replayed = executor(attempt, case.options.clone(), true)
                 .run(
+                    &context,
                     &job,
                     &signer,
                     Some(deadline),
@@ -553,7 +558,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     hellas_sdk::execution::RequestStopped::Deadline
                 ))
             ));
-            assert!(tokio::time::Instant::now() < deadline + Duration::from_secs(1));
+            assert!(context.current() < deadline + Duration::from_secs(1));
             assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
             let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             assert_eq!(attempt.inspect().unwrap().work, Some(completed.work_id));
@@ -591,12 +596,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut mismatch,
                     job.input(),
-                    elsewhere,
+                    capped(&elsewhere, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(CLIENT_FUNDING),
+                        on_quote: None,
                         approval: Some(gate.clone())
                     }
                 )
@@ -612,17 +617,19 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, 0),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(0),
+                        on_quote: None,
                         approval: None
                     },
                 )
                 .await,
-                Err(ExecutionError::Paid(PaidClientError::InvalidOptions(_)))
+                Err(ExecutionError::Paid(PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )))
             ));
             assert!(case.approvals.0.lock().unwrap().is_empty());
             assert!(!unfunded.inspect().unwrap().target_bound);
@@ -630,12 +637,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(CLIENT_FUNDING),
+                        on_quote: None,
                         approval: Some(gate.clone())
                     }
                 )
@@ -657,12 +664,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut unfunded,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, CLIENT_FUNDING),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(CLIENT_FUNDING),
+                        on_quote: None,
                         approval: Some(gate.clone()),
                     },
                 ),
@@ -675,7 +682,7 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             drop(funded);
             drop(unfunded);
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            let mut bond = None;
+            let mut setup_id = None;
             for n in 0..2 {
                 let attempt_path = paid_path(&case, &job, &format!("tracked-{n}"));
                 let lost_attempt_path = paid_path(&case, &job, &format!("terminal-prefix-{n}"));
@@ -687,20 +694,20 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 let mut session = open_attempt(
                     &mut attempt,
                     job.input(),
-                    case.options.clone(),
+                    capped(&case.options, if n == 0 { CLIENT_FUNDING } else { 0 }),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(if n == 0 { CLIENT_FUNDING } else { 0 }),
+                        on_quote: None,
                         approval: None,
                     },
                 )
                 .await
                 .unwrap();
                 assert_eq!(
-                    *bond.get_or_insert(session.descriptor().bond_edge()),
-                    session.descriptor().bond_edge()
+                    *setup_id.get_or_insert(session.setup_id()),
+                    session.setup_id()
                 );
                 let Some(ExecutionResult::Paid(result)) = execute(
                     ExecutionSession::Paid(&mut session),
@@ -756,7 +763,9 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 assert_eq!(std::fs::read(&lost_path).unwrap(), recovered);
                 assert_eq!(
                     session
-                        .with_state(|state| state.ledger().credited_cumulative())
+                        .with_state(|state| state
+                            .ledger(hellas_kernel::Side::A)
+                            .credited_cumulative())
                         .await
                         .unwrap(),
                     PRICE * (n + 1)
@@ -776,12 +785,12 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                 open_attempt(
                     &mut attempt,
                     wrong.input(),
-                    case.options.clone(),
+                    capped(&case.options, 0),
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
                     SessionFundingOptions {
-                        max_funding: Some(0),
+                        on_quote: None,
                         approval: None
                     },
                 )
@@ -796,25 +805,21 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             case.provider_content.close().await;
             let mut attempt =
                 ExecutionAttempt::open_paid(&offline_path, job.input(), PRICE).unwrap();
-            let mut session = tokio::time::timeout(
-                Duration::from_secs(30),
-                open_attempt(
-                    &mut attempt,
-                    job.input(),
-                    case.options.clone(),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        max_funding: Some(0),
-                        approval: None,
-                    },
-                ),
+            let mut session = open_attempt(
+                &mut attempt,
+                job.input(),
+                capped(&case.options, 0),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionFundingOptions {
+                    on_quote: None,
+                    approval: None,
+                },
             )
             .await
-            .expect("retained opening does not contact provider")
             .unwrap();
-            assert_eq!(Some(session.descriptor().bond_edge()), bond);
+            assert_eq!(Some(session.setup_id()), setup_id);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             session.shutdown().await;
             case.endpoint.close().await;
@@ -905,12 +910,12 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             let mut session = open_attempt(
                 &mut attempt,
                 job.input(),
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionFundingOptions {
-                    max_funding: Some(0),
+                    on_quote: None,
                     approval: None,
                 },
             )
@@ -925,7 +930,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             );
             for field in [
                 "channel",
-                "bond",
+                "setup_id",
                 "network",
                 "provider",
                 "nonce",
@@ -934,7 +939,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             ] {
                 let mut wrong = prefix.clone();
                 match field {
-                    "channel" | "bond" | "request_commitment" => {
+                    "channel" | "setup_id" | "request_commitment" => {
                         wrong["proposal"][field] = serde_json::to_value([0x55u8; 32]).unwrap()
                     }
                     "nonce" => wrong["proposal"][field] = serde_json::json!(nonce + 1),
@@ -1010,8 +1015,8 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             assert_eq!(
                 session
                     .with_state(|state| (
-                        state.proposal_nonce_high_water(),
-                        state.ledger().credited_cumulative()
+                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
                     ))
                     .await
                     .unwrap(),
@@ -1019,13 +1024,13 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             );
             assert_eq!(upstream.calls("openai", "responses", BODY), 1);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            let bond = session.descriptor().bond_edge();
+            let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
             drop(attempt);
             // A client signature alone does not establish provider acceptance.
             let (unsigned, request_commitment) =
-                record_unsigned_proposal(&case, &job, &signer, bond, nonce + 1).await;
+                record_unsigned_proposal(&case, &job, &signer, setup_id, nonce + 1).await;
             pending["proposal"]["request_commitment"] =
                 serde_json::json!(request_commitment.as_bytes());
             let unsigned_paid_path = paid_path(&case, &job, "unsigned");
@@ -1037,12 +1042,12 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             let mut session = open_attempt(
                 &mut attempt,
                 job.input(),
-                case.options.clone(),
+                capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
                 SessionFundingOptions {
-                    max_funding: Some(0),
+                    on_quote: None,
                     approval: None,
                 },
             )
@@ -1069,8 +1074,8 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             assert_eq!(
                 session
                     .with_state(|state| (
-                        state.proposal_nonce_high_water(),
-                        state.ledger().credited_cumulative()
+                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
                     ))
                     .await
                     .unwrap(),
@@ -1130,16 +1135,16 @@ async fn record_unsigned_proposal(
     case: &PaidScenario<()>,
     job: &hellas_sdk::job::Job,
     signer: &ProducerSigningKey,
-    bond: hellas_kernel::EdgeId,
+    setup_id: hellas_channel::model::bundle::SetupId,
     nonce: u64,
 ) -> (Digest, Digest) {
-    use hellas_channel::work_store::{ChannelRecord, ChannelStore, Role, SetupStore};
+    use hellas_channel::work_store::{ChannelRecord, ChannelStore, SetupStore};
     let verifier = hellas_kernel::Secp256k1Verifier::new();
     let setup = SetupStore::open_existing(
         &case.options.journal_root(),
         case.options.config.network(),
-        bond,
-        Role::Client,
+        setup_id,
+        hellas_kernel::Side::A,
         &verifier,
     )
     .await
@@ -1150,8 +1155,7 @@ async fn record_unsigned_proposal(
     let mut channel = ChannelStore::open_existing(
         &case.options.journal_root(),
         descriptor.channel().clone(),
-        descriptor.expected_settlement().unwrap(),
-        Role::Client,
+        hellas_kernel::Side::A,
         origin,
         case.options.content.clone(),
         &verifier,
@@ -1162,23 +1166,26 @@ async fn record_unsigned_proposal(
         .prepare(
             signer,
             job.purchase_nonce(descriptor.channel().id(), nonce),
-            hellas_auth::PublicKey::Secp256k1(descriptor.channel().provider_key().to_bytes()),
+            hellas_auth::PublicKey::Secp256k1(
+                descriptor
+                    .channel()
+                    .signer(hellas_kernel::Side::B)
+                    .to_bytes(),
+            ),
             descriptor.invocation_policy(),
         )
         .unwrap();
-    let acceptance = channel.state().cursor().0 + case.options.acceptance_blocks;
-    let terminal = acceptance + case.options.terminal_blocks;
-    let payment = terminal + case.options.payment_blocks;
+    let (height, payload) = channel.state().cursor();
     let authorization = hellas_channel::job::propose(
         descriptor.channel(),
+        hellas_kernel::Side::B,
         descriptor.invocation_policy(),
-        descriptor.payment_policy(),
+        descriptor.fixed_price(),
         &input,
         nonce,
-        hellas_channel::model::work::JobDeadlines {
-            acceptance,
-            terminal,
-            payment,
+        hellas_kernel::WorkAnchor {
+            height: hellas_kernel::BlockHeight::new(height),
+            payload: hellas_kernel::PayloadHash::from_bytes(payload),
         },
     )
     .unwrap();
@@ -1187,8 +1194,11 @@ async fn record_unsigned_proposal(
         .commit(
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: client_settlement()
-                    .sign(hellas_channel::model::work::signing_hash(work)),
+                client_signature: client_settlement().sign(
+                    descriptor
+                        .channel()
+                        .job_consent(work, hellas_kernel::Side::A),
+                ),
                 prepared_input: input.canonical_bytes().unwrap().into(),
 
                 retained_tree: None,
@@ -1197,7 +1207,7 @@ async fn record_unsigned_proposal(
         )
         .await
         .unwrap();
-    (work, authorization.request_commitment.digest())
+    (work, authorization.request_commitment)
 }
 
 async fn accept_paused(
@@ -1235,7 +1245,10 @@ async fn accept_paused(
             let job = state.jobs().next().unwrap();
             assert!(job.provider_signature().is_some());
             assert!(!job.prepared_input().is_empty());
-            assert_eq!(state.ledger().credited_cumulative(), 0);
+            assert_eq!(
+                state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                0
+            );
             (job.work_id(), job.authorization().proposal_nonce)
         })
         .await
@@ -1275,12 +1288,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut first_attempt,
             first.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
-                max_funding: Some(0),
+                on_quote: None,
                 approval: None,
             },
         )
@@ -1308,7 +1321,10 @@ fn reused_nonce_scenario(
         assert!(first_record["proposal"]["outcome"].is_null());
         assert_eq!(
             session
-                .with_state(|state| (state.proposal_nonce_high_water(), state.jobs().len()))
+                .with_state(|state| (
+                    state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                    state.jobs().len()
+                ))
                 .await
                 .unwrap(),
             (0, 0)
@@ -1323,12 +1339,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut second_attempt,
             second.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
-                max_funding: Some(0),
+                on_quote: None,
                 approval: None,
             },
         )
@@ -1361,12 +1377,12 @@ fn reused_nonce_scenario(
         let mut session = open_attempt(
             &mut first_attempt,
             first.input(),
-            case.options.clone(),
+            capped(&case.options, 0),
             case.endpoint.clone(),
             client_settlement(),
             case.owner.clone(),
             SessionFundingOptions {
-                max_funding: Some(0),
+                on_quote: None,
                 approval: None,
             },
         )
@@ -1394,8 +1410,8 @@ fn reused_nonce_scenario(
         assert_eq!(
             session
                 .with_state(|state| (
-                    state.proposal_nonce_high_water(),
-                    state.ledger().credited_cumulative()
+                    state.proposal_nonce_high_water(hellas_kernel::Side::A),
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative()
                 ))
                 .await
                 .unwrap(),

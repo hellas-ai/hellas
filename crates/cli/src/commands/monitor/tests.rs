@@ -24,6 +24,7 @@ async fn discovered(number: usize) -> Peer {
 async fn interrogation_admission_bounds_active_and_completed_tasks() {
     let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
     let registry = ServiceRegistry::new(&endpoint);
+    let runtime = hellas_channel::test_support::context();
     let peer_manager = PeerManager::default();
     let admission =
         ConnectionSlots::new(MAX_INTERROGATIONS, MAX_INTERROGATIONS, MAX_INTERROGATIONS);
@@ -46,6 +47,7 @@ async fn interrogation_admission_bounds_active_and_completed_tasks() {
         "node",
         &peer,
         DiscoveryEventContext {
+            runtime: &runtime,
             registry: &registry,
             peer_manager: &peer_manager,
             interrogate: true,
@@ -63,6 +65,7 @@ async fn interrogation_admission_bounds_active_and_completed_tasks() {
         "node",
         &peer,
         DiscoveryEventContext {
+            runtime: &runtime,
             registry: &registry,
             peer_manager: &peer_manager,
             interrogate: true,
@@ -81,6 +84,7 @@ async fn interrogation_admission_bounds_active_and_completed_tasks() {
 async fn unavailable_or_full_registry_does_not_schedule_interrogation() {
     let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
     let registry = ServiceRegistry::new(&endpoint);
+    let runtime = hellas_channel::test_support::context();
     let unavailable = PeerManager::default();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = unavailable.with_registry(|_| panic!("poison registry for regression test"));
@@ -99,6 +103,7 @@ async fn unavailable_or_full_registry_does_not_schedule_interrogation() {
             "node",
             &peer,
             DiscoveryEventContext {
+                runtime: &runtime,
                 registry: &registry,
                 peer_manager,
                 interrogate: true,

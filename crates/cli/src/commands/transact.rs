@@ -1,24 +1,26 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
-use futures::TryFutureExt as _;
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
 use hellas_rpc::Assurance;
 use hellas_sdk::BackendState;
+use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
     Backend,
     execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::PaidWorkOptions,
+    paid_client::{PaidQuote, PaidWorkOptions},
 };
 use std::{
     io::Write as _,
     net::SocketAddr,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 mod client;
@@ -103,6 +105,10 @@ impl std::str::FromStr for Provider {
 }
 
 pub(crate) fn duration(value: &str) -> Result<Duration, String> {
+    duration_millis(value).map(|ms| Duration::from_millis(ms.get()))
+}
+
+fn duration_millis(value: &str) -> Result<NonZeroU64, String> {
     let (digits, scale) = if let Some(value) = value.strip_suffix("ms") {
         (value, 1)
     } else if let Some(value) = value.strip_suffix('s') {
@@ -116,13 +122,12 @@ pub(crate) fn duration(value: &str) -> Result<Duration, String> {
     } else {
         return Err("duration needs a unit: ms, s, m, h or d".into());
     };
-    let millis = digits
+    digits
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(scale))
-        .filter(|n| *n > 0)
-        .ok_or("duration must be positive and bounded")?;
-    Ok(Duration::from_millis(millis))
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| "duration must be positive and bounded".into())
 }
 
 #[derive(Clone, Debug)]
@@ -162,15 +167,40 @@ pub struct ClientArgs {
     /// Without it, wait until the job is done.
     #[arg(long, value_parser = duration)]
     timeout: Option<Duration>,
-    /// Finalized blocks allowed for paid-job admission and input upload.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
-    acceptance_blocks: u64,
-    /// Finalized blocks after admission allowed for execution and delivery.
-    #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..))]
-    terminal_blocks: u64,
-    /// Finalized blocks after execution allowed for payment.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
-    payment_blocks: u64,
+    /// Refuse a provider whose payment deadline is more than this many
+    /// finalized blocks after a job's proposal.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_payment_blocks)]
+    max_payment_blocks: NonZeroU64,
+    /// Maximum unilateral wait after a contest starts, in finalized blocks.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_close_window)]
+    max_close_window: u64,
+    /// Most finalized blocks from now to the channel's horizon.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_horizon_blocks)]
+    max_horizon_blocks: u64,
+    /// Most this buyer funds one channel with, collateral and fees included.
+    /// Defaults to --max-deposit plus 100 jobs at the quoted price. Zero
+    /// reuses an open channel and never funds a new one.
+    #[arg(long, requires = "provider", conflicts_with = "access")]
+    max_funding: Option<u64>,
+    /// Most collateral the buyer posts. Zero posts none.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_deposit)]
+    max_deposit: u64,
+    /// Maximum penalty the buyer accepts for missing an answer.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().max_miss_penalty)]
+    max_miss_penalty: u64,
+    /// Minimum filing opportunity, in blocks, on a secured channel.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().min_filing_blocks)]
+    min_filing_blocks: u64,
+    /// Shortest real time the provider's response window must span, judged
+    /// from observed block production. Defaults to the watcher's poll interval.
+    #[arg(long, requires = "provider", conflicts_with = "access", value_parser = duration_millis)]
+    min_response_wait: Option<NonZeroU64>,
+    /// Least the provider forfeits for a proven violation of a job.
+    #[arg(long, requires = "provider", conflicts_with = "access", default_value_t = PaidAcceptance::default().min_provider_violation_penalty)]
+    min_provider_violation_penalty: u64,
+    /// Accept counterparty terms whose deposit does not fully deter all simultaneous faults.
+    #[arg(long, requires = "provider", conflicts_with = "access")]
+    allow_uncovered_deposit: bool,
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
@@ -219,7 +249,7 @@ pub struct TransactArgs {
 pub(super) struct TargetArgs {
     /// The access file someone shared with you (`hellas share`); the job runs
     /// under its grant on the sharing node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses"])]
     access: Option<PathBuf>,
     /// Select a resource ID when the access file's offer has several.
     #[arg(long, requires = "access")]
@@ -230,7 +260,7 @@ pub(super) struct TargetArgs {
     /// Run on this machine's executor under your own limits; nothing is
     /// paid, granted or tracked.
     #[cfg(feature = "compute")]
-    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "acceptance_blocks", "terminal_blocks", "payment_blocks", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
+    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
     local: bool,
     #[cfg(feature = "compute")]
     #[command(flatten)]
@@ -293,6 +323,7 @@ impl ClientArgs {
         assurance: Assurance,
         config: hellas_sdk::work_config::WorkConfig,
         content: hellas_store::content::DiskStore,
+        runtime: &commonware_runtime::tokio::Context,
     ) -> super::CliResult<PaidWorkOptions> {
         let provider = self.paid_provider()?;
         Ok(PaidWorkOptions {
@@ -308,10 +339,23 @@ impl ClientArgs {
             apple_policy: self.apple_policy()?,
             assurance,
             expected_price: price,
-            acceptance_blocks: self.acceptance_blocks,
-            terminal_blocks: self.terminal_blocks,
-            payment_blocks: self.payment_blocks,
+            acceptance: PaidAcceptance {
+                max_payment_blocks: self.max_payment_blocks,
+                max_close_window: self.max_close_window,
+                max_horizon_blocks: self.max_horizon_blocks,
+                max_funding: self.max_funding,
+                max_deposit: self.max_deposit,
+                max_miss_penalty: self.max_miss_penalty,
+                min_filing_blocks: self.min_filing_blocks,
+                min_response_wait_ms: self
+                    .min_response_wait
+                    .unwrap_or(PaidAcceptance::default().min_response_wait_ms),
+                min_provider_violation_penalty: self.min_provider_violation_penalty,
+                allow_uncovered_deposit: self.allow_uncovered_deposit,
+            }
+            .into(),
             timeout: self.timeout,
+            context: std::sync::Arc::new(runtime.child("paid_work")),
         })
     }
 
@@ -328,13 +372,14 @@ use hellas_sdk::home::select_attempt;
 #[cfg(test)]
 use hellas_sdk::{home::select_policy, transact::PaidAttemptPath};
 
-/// One deadline for the whole command, from `--timeout`; without one, wait
-/// until it is done.
+/// One deadline for the whole command, from `--timeout` on the command's
+/// clock; without one, wait until it is done.
 async fn bounded<T>(
+    context: &commonware_runtime::tokio::Context,
     timeout: Option<Duration>,
-    work: impl AsyncFnOnce(Option<tokio::time::Instant>) -> super::CliResult<T>,
+    work: impl AsyncFnOnce(Option<SystemTime>) -> super::CliResult<T>,
 ) -> super::CliResult<T> {
-    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = timeout.map(|timeout| context.current() + timeout);
     work(deadline).await.map_err(|error| {
         match (timeout, error.downcast_ref::<ExecutionError>()) {
             (Some(timeout), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => {
@@ -349,21 +394,20 @@ async fn bounded<T>(
 
 /// Preparation under the command's deadline.
 async fn within<T>(
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     work: impl std::future::Future<Output = super::CliResult<T>>,
 ) -> super::CliResult<T> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, work)
-            .await
-            .map_err(|_| ExecutionError::Stopped(RequestStopped::Deadline))?,
-        None => work.await,
-    }
+    hellas_sdk::execution::within(context, deadline, work)
+        .await
+        .map_err(ExecutionError::Stopped)?
 }
 
 /// A resolved backend and the command-owned attempt.
 struct ResolvedBackend {
     backend: Backend,
     attempt: Option<PathBuf>,
+    displayed_quote: Option<(hellas_kernel::TermsHash, u64, u64)>,
 }
 
 /// Shared model selection, placement and payment flags for rendered jobs.
@@ -579,6 +623,7 @@ impl TargetArgs {
                     })
                     .await?,
                 attempt: None,
+                displayed_quote: None,
             });
         }
         let spec = match self.access {
@@ -588,16 +633,27 @@ impl TargetArgs {
                 assurance,
                 client::config(client, context).await?,
                 hellas_sdk::chain_home::open_client_content(&context.chain).await?,
+                &context.context,
             )?)),
         };
         Ok(ResolvedBackend {
             backend: context.target(spec).await?,
             attempt: self.attempt,
+            displayed_quote: None,
         })
     }
 }
 
 impl ResolvedBackend {
+    async fn quote_price(&mut self, deadline: Option<SystemTime>) -> super::CliResult<u64> {
+        let Some(quote) = self.backend.quote(deadline).await? else {
+            return Ok(0);
+        };
+        print_quote(&quote);
+        self.displayed_quote = Some(quote_commitment(&quote));
+        Ok(quote.policy.fixed_price)
+    }
+
     /// Commands add their durable attempt to the same executor gateways use.
     async fn executor(
         &self,
@@ -609,6 +665,12 @@ impl ResolvedBackend {
             .backend
             .executor(job, self.attempt.as_deref(), client.buy_again)?;
         executor.settle = client.settle;
+        let displayed = self.displayed_quote;
+        executor.funding.on_quote = Some(Arc::new(move |actual| {
+            if displayed != Some(quote_commitment(actual)) {
+                print_quote(actual);
+            }
+        }));
         let provider = match &self.backend.state {
             BackendState::Paid(paid) => paid.options.provider.to_string(),
             BackendState::Grant(grant) => {
@@ -624,6 +686,103 @@ impl ResolvedBackend {
         if let BackendState::Paid(paid) = self.backend.state {
             paid.options.content.close().await;
         }
+    }
+}
+
+fn quote_commitment(quote: &PaidQuote) -> (hellas_kernel::TermsHash, u64, u64) {
+    (
+        quote.terms.hash(),
+        quote.policy.fixed_price,
+        quote.funding_value,
+    )
+}
+
+fn print_quote(quote: &PaidQuote) {
+    let price = quote.policy.fixed_price;
+    let deadlines = quote.deadline_offsets;
+    let terms = &quote.terms;
+    let timing = terms.timing;
+    let wait = timing.response.max(timing.evidence);
+    let window = |blocks: u64| match quote.observed_block_ms {
+        Some(ms) => {
+            let elapsed = u128::from(blocks) * u128::from(ms);
+            if elapsed < 1000 {
+                format!("{blocks} blocks (about {elapsed} ms)")
+            } else {
+                format!("{blocks} blocks (about {} s)", elapsed / 1000)
+            }
+        }
+        None => format!("{blocks} blocks"),
+    };
+    let funding = match quote.retained_setup() {
+        Some(_) => "already funded".to_owned(),
+        None => format!("{} funding", quote.funding_value),
+    };
+    eprintln!(
+        "Paid quote: {price} per job, {funding}. Fee payer {:?}.",
+        terms.fee_payer
+    );
+    eprintln!(
+        "Job deadlines from proposal (blocks): acceptance +{}, dispatch +{}, delivery +{}, payment +{}.",
+        deadlines.acceptance.get(),
+        deadlines.dispatch.get(),
+        deadlines.terminal.get(),
+        deadlines.payment.get()
+    );
+    eprintln!(
+        "Horizon at height {}. Response {}, filing {}, evidence {}. Maximum unilateral wait after a start {}.",
+        terms.horizon.get(),
+        window(timing.response),
+        window(timing.filing),
+        window(timing.evidence),
+        window(wait)
+    );
+    match quote.observed_block_ms {
+        Some(ms) => {
+            eprintln!("Estimates use {ms} ms per observed block. A chain halt freezes the windows.")
+        }
+        None => eprintln!("Block-rate estimate unavailable. A chain halt freezes the windows."),
+    }
+    for side in hellas_kernel::Side::ALL {
+        let t = side.get(&terms.side);
+        let p = t.penalty;
+        let route = t.route;
+        let remainder = route.remainder.map_or_else(
+            || "none".into(),
+            |d| {
+                let owner = hellas_chain::domain::SettlementKey::from(d.owner);
+                let mut output = owner.to_string();
+                if d.owner == terms.parties.get(side).owner() {
+                    output.push_str(" (returns to this side’s owner)");
+                }
+                match d.delegation {
+                    hellas_kernel::CoinDelegation::None => {}
+                    hellas_kernel::CoinDelegation::Plain(key) => output.push_str(&format!(
+                        " with plain delegation to {}",
+                        hellas_chain::domain::SettlementKey::from(key)
+                    )),
+                    hellas_kernel::CoinDelegation::Scoped(key, _) => output.push_str(&format!(
+                        " with scoped delegation to {} (canonical destination {})",
+                        hellas_chain::domain::SettlementKey::from(key),
+                        hex::encode(hellas_channel::model::work::encode_kernel(&d))
+                    )),
+                }
+                output
+            },
+        );
+        let shortfall = t.shortfall();
+        let coverage = if t.covered() {
+            "covered".to_owned()
+        } else {
+            format!(
+                "uncovered (deposit shortfall {}, violation penalty shortfall {})",
+                shortfall.deposit, shortfall.violation
+            )
+        };
+        eprintln!(
+            "Side {side:?}: cap {}, deposit {}, job price max {}. Penalties: understate {}, violation {}, missed turn {}. First {} of forfeitures goes to the other side, remainder to {remainder}. Deposit {coverage}.",
+            t.cap, t.deposit, t.job_price_max, p.understate, p.violation, p.miss, route.award
+        );
     }
 }
 
@@ -643,8 +802,9 @@ async fn run_quoted(
     evidence: impl FnOnce(&Path) -> Option<PathBuf>,
     present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<()> + Send,
 ) -> super::CliResult<()> {
-    bounded(client.timeout, async |deadline| {
+    bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(
                 client,
@@ -655,7 +815,7 @@ async fn run_quoted(
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
+            let price = target.quote_price(deadline).await?;
             let job = build(price).await?;
             let directory = save.unwrap_or_else(|| {
                 context
@@ -706,8 +866,9 @@ async fn run_job(
         .clone()
         .or_else(|| job.require_apple_cdhash.clone());
     let assurance = effective.assurance.unwrap_or_default().max(job.assurance());
-    bounded(client.timeout, async |deadline| {
+    bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(&effective, context, job.price(), assurance),
         )
@@ -733,7 +894,7 @@ async fn execute(
     context: &Context,
     target: &mut ResolvedBackend,
     job: &Job,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<SystemTime>,
     evidence: Option<&Path>,
     present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
 ) -> super::CliResult<()> {
@@ -747,7 +908,9 @@ async fn execute(
     let job = &job
         .clone()
         .with_source_hints(hellas_store::content::SourceHints::new(sources)?);
-    let (executor, provider) = within(deadline, target.executor(client, context, job)).await?;
+    let runtime = &context.context;
+    let (executor, provider) =
+        within(runtime, deadline, target.executor(client, context, job)).await?;
     let stop = hellas_sdk::execution::stop_on(async {
         let _ = tokio::signal::ctrl_c().await;
     });
@@ -764,6 +927,7 @@ async fn execute(
     };
     let completed = executor
         .run(
+            runtime,
             job,
             &context.producer,
             deadline,
@@ -786,8 +950,9 @@ async fn execute(
 pub async fn run(args: TransactArgs, context: &Context) -> super::CliResult<()> {
     // Load every input before network activity or an owner approval.
     let Some(job) = args.job.as_deref() else {
-        return bounded(args.client.timeout, async |deadline| {
-            within(deadline, client::settle(&args.client, context)).await
+        let runtime = &context.context;
+        return bounded(runtime, args.client.timeout, async |deadline| {
+            within(runtime, deadline, client::settle(&args.client, context)).await
         })
         .await;
     };
@@ -833,15 +998,19 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
     let contract = args.contract()?;
     let assurance = args.client.assurance.unwrap_or_default();
     let target = args.target;
-    bounded(args.client.timeout, async |deadline| {
+    bounded(&context.context, args.client.timeout, async |deadline| {
         let mut target = within(
+            &context.context,
             deadline,
             target.resolve(&args.client, context, args.pay.unwrap_or(0), assurance),
         )
         .await?;
         let result = async {
-            let price = within(deadline, target.backend.quote().err_into()).await?;
-            let policy = target.backend.policy().cloned();
+            let price = target.quote_price(deadline).await?;
+            let policy = within(&context.context, deadline, async {
+                Ok(target.backend.render_policy().await?)
+            })
+            .await?;
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
             let admission = policy

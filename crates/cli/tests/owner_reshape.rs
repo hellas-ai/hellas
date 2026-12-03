@@ -1,19 +1,12 @@
-#![cfg_attr(
-    feature = "validator",
-    expect(
-        clippy::disallowed_methods,
-        reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-    )
-)]
 #![cfg(feature = "validator")]
 
+use commonware_runtime::Clock as _;
 use hellas_chain::{
     LightClient as _,
     client::RemoteLightClient,
     config::ValidatorConfig,
     domain::{ObjectKey, SettlementKey, Transaction},
 };
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_kernel::SoftPasskey;
 use hellas_kernel::{Auth, CoinId, Secp256k1Signer};
 use hellas_sdk::coin_owner::OwnerReshape;
@@ -59,18 +52,19 @@ impl Drop for Validator {
     }
 }
 async fn coin(client: &RemoteLightClient, id: CoinId) -> hellas_chain::domain::Coin {
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         loop {
             if let Ok(Some(snapshot)) = client.get_objects(vec![ObjectKey::Coin(id)]).await
                 && let Some(coin) = snapshot.coin(id).unwrap()
             {
                 return coin;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            hellas_channel::test_support::context()
+                .sleep(Duration::from_millis(100))
+                .await;
         }
-    })
+    }
     .await
-    .expect("coin finalized")
 }
 fn result_coin(output: Output) -> CoinId {
     let text = String::from_utf8(output.stdout).unwrap();
@@ -157,8 +151,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
     let node = Secp256k1Signer::from_secret_scalar([23; 32]).unwrap();
     let key_path = home.path().join("owner.key");
     hellas_private::write_secret_file(&key_path, ".key", &[21; 32]).unwrap();
-    let started = std::time::Instant::now();
-    let (validator, rpc, config, chain_path) = start_validator(
+    let (_validator, rpc, config, chain_path) = start_validator(
         home.path(),
         1,
         [
@@ -171,25 +164,17 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
     let verifier = std::sync::Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&profile).unwrap(),
     );
-    let client = tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
-                && let Ok(info) = client.get_consensus_info().await
-            {
-                let _ = info;
-                break client;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = loop {
+        if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
+            && let Ok(info) = client.get_consensus_info().await
+        {
+            let _ = info;
+            break client;
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "validator did not start: {}",
-            std::fs::read_to_string(&validator.log).unwrap()
-        )
-    });
-    eprintln!("single-validator RPC ready after {:?}", started.elapsed());
+        hellas_channel::test_support::context()
+            .sleep(Duration::from_millis(100))
+            .await;
+    };
     let mut owner_ids = Vec::new();
     for index in 0..2 {
         let id = CoinId::from_bytes(hellas_chain::domain::genesis_object_id(index).into());
@@ -206,21 +191,35 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             vec![id; hellas_kernel::MAX_EDGE_INPUTS + 1],
         ] {
             assert!(matches!(
-                OwnerReshape::prepare(&client, network, owner, &selected, None, None).await,
+                OwnerReshape::prepare(
+                    &client,
+                    network,
+                    owner,
+                    &selected,
+                    hellas_kernel::CoinDelegation::None,
+                    None
+                )
+                .await,
                 Err(hellas_sdk::coin_owner::CoinOwnerError::Inputs)
             ));
         }
         let foreign = owner_ids.iter().find(|(key, _)| *key != owner).unwrap().1;
         for absent in [foreign, CoinId::from_bytes([0xff; 32])] {
             assert!(
-                matches!(OwnerReshape::prepare(&client, network, owner, &[absent], None, None).await,
+                matches!(OwnerReshape::prepare(&client, network, owner, &[absent], hellas_kernel::CoinDelegation::None, None).await,
                 Err(hellas_sdk::coin_owner::CoinOwnerError::Missing(actual)) if actual == absent)
             );
         }
-        let plan =
-            OwnerReshape::prepare(&client, network, owner, &[id], Some(node.party_key()), None)
-                .await
-                .unwrap();
+        let plan = OwnerReshape::prepare(
+            &client,
+            network,
+            owner,
+            &[id],
+            hellas_kernel::CoinDelegation::Plain(node.party_key()),
+            None,
+        )
+        .await
+        .unwrap();
         let auth = if owner == passkey.party_key() {
             Auth::webauthn(passkey.sign(plan.payload_hash()).unwrap())
         } else {
@@ -234,7 +233,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
         let found = coin(&client, delegated).await;
         assert_eq!(found.owner.into_kernel(), owner);
         assert_eq!(
-            found.delegate.map(SettlementKey::into_kernel),
+            found.delegate().map(SettlementKey::into_kernel),
             Some(node.party_key())
         );
         let mut final_id = delegated;
@@ -248,7 +247,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
                 .args(["chain", "sweep", "--rpc", &rpc])
                 .args(["--coin", &hex::encode(delegated.to_bytes())]);
             let swept = result_coin(output(sweep));
-            assert_eq!(coin(&client, swept).await.delegate, None);
+            assert_eq!(coin(&client, swept).await.delegate(), None);
             let mut delegate = command(home.path());
             delegate
                 .arg("--passkey")
@@ -261,19 +260,44 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
                     &hex::encode(swept.to_bytes()),
                     "--node",
                     &SettlementKey::from(node.party_key()).to_string(),
+                    "--deposit-max",
+                    "20",
+                    "--deposit-max-award",
+                    "3",
+                    "--deposit-max-job-price",
+                    "7",
+                    "--deposit-expiry",
+                    "9000",
                 ]);
             let restored = result_coin(output(delegate));
             let found = coin(&client, restored).await;
             assert_eq!(
-                found.delegate.map(SettlementKey::into_kernel),
+                found.delegate().map(SettlementKey::into_kernel),
                 Some(node.party_key())
+            );
+            assert_eq!(
+                found.delegation.scope(),
+                Some(hellas_kernel::DepositScope {
+                    max_deposit: 20,
+                    max_award: 3,
+                    remainder: hellas_kernel::PayoutDestination::commitment(None),
+                    max_job_price: 7,
+                    expiry: hellas_kernel::BlockHeight::new(9000)
+                })
             );
             assert_eq!(found.value, 1000);
             final_id = restored;
         }
-        let sweep = OwnerReshape::prepare(&client, network, owner, &[final_id], None, None)
-            .await
-            .unwrap();
+        let sweep = OwnerReshape::prepare(
+            &client,
+            network,
+            owner,
+            &[final_id],
+            hellas_kernel::CoinDelegation::None,
+            None,
+        )
+        .await
+        .unwrap();
         let auth = if owner == passkey.party_key() {
             Auth::webauthn(passkey.sign(sweep.payload_hash()).unwrap())
         } else {
@@ -286,7 +310,7 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             .unwrap();
         let found = coin(&client, swept).await;
         assert_eq!(found.owner.into_kernel(), owner);
-        assert_eq!(found.delegate, None);
+        assert_eq!(found.delegate(), None);
         // A transfer must reject malformed recipients before asking for a signature.
         let mut invalid_point = [0xff; 33];
         invalid_point[0] = 2;
@@ -345,10 +369,10 @@ async fn owner_prepare_and_cli_delegate_sweep_execute_on_a_real_validator() {
             let change = coin(&client, ids[1]).await;
             assert_eq!(payment.owner.into_kernel(), native.party_key());
             assert_eq!(payment.value, 37);
-            assert_eq!(payment.delegate, None);
+            assert_eq!(payment.delegate(), None);
             assert_eq!(change.owner.into_kernel(), owner);
             assert_eq!(change.value, 963);
-            assert_eq!(change.delegate, None);
+            assert_eq!(change.delegate(), None);
             assert!(
                 OwnerReshape::pay(&client, network, owner, &[swept], native.party_key(), 37)
                     .await
@@ -365,7 +389,8 @@ async fn a_multi_validator_committee_waits_for_a_peer_floor_before_rpc_startup()
     let home = tempfile::tempdir().unwrap();
     let owner = Secp256k1Signer::from_secret_scalar([24; 32]).unwrap();
     let other_owner = Secp256k1Signer::from_secret_scalar([25; 32]).unwrap();
-    let started = std::time::Instant::now();
+    let context = hellas_channel::test_support::context();
+    let started = context.current();
     let (mut validator, rpc, _, chain_path) = start_validator(
         home.path(),
         4,
@@ -378,38 +403,28 @@ async fn a_multi_validator_committee_waits_for_a_peer_floor_before_rpc_startup()
     let verifier = std::sync::Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&profile).unwrap(),
     );
-    // A hang guard, not a speed requirement: the property is that RPC starts
-    // only after the full peer-floor probe, asserted below.
-    let client = tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            assert!(
-                validator.process.try_wait().unwrap().is_none(),
-                "validator exited: {}",
-                std::fs::read_to_string(&validator.log).unwrap()
-            );
-            if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
-                && let Ok(info) = client.get_consensus_info().await
-            {
-                assert_eq!(info.validators.len(), 4);
-                break client;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "RPC did not start after the peer-floor wait: {}",
+    let client = loop {
+        assert!(
+            validator.process.try_wait().unwrap().is_none(),
+            "validator exited: {}",
             std::fs::read_to_string(&validator.log).unwrap()
-        )
-    });
+        );
+        if let Ok(client) = RemoteLightClient::connect(rpc.clone(), verifier.clone()).await
+            && let Ok(info) = client.get_consensus_info().await
+        {
+            assert_eq!(info.validators.len(), 4);
+            break client;
+        }
+        context.sleep(Duration::from_millis(100)).await;
+    };
     // Allow startup work before the probe, never a shorter probe wait.
-    assert!(started.elapsed() >= Duration::from_secs(30));
+    let waited = context.current().duration_since(started).unwrap();
+    assert!(waited >= Duration::from_secs(30));
     assert!(
         std::fs::read_to_string(&validator.log)
             .unwrap()
             .contains("no peer offered a finalization; starting from genesis")
     );
-    eprintln!("four-validator RPC ready after {:?}", started.elapsed());
+    eprintln!("four-validator RPC ready after {waited:?}");
     drop(client);
 }

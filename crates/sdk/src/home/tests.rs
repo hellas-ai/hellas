@@ -11,7 +11,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     let directory = tempfile::tempdir().unwrap();
     let location = StoreLocation::for_test(directory.path());
     let chain = hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet);
-    let home = Home::open(&location, &chain).unwrap();
+    let home = Home::open(&location, &chain, hellas_channel::test_support::context()).unwrap();
     let principal = home.principal().unwrap();
     let holder = NodeKey::from_public_key(home.producer.public_key()).unwrap();
     let assertion = home
@@ -26,6 +26,12 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     };
     let contact = crate::contact::Contact::decode(&contact.encode().unwrap()).unwrap();
     let mut allowance = Compute.allowance(ids::ALLOWANCE, FRIEND);
+    let mut revised = allowance.definition.policies[0].clone();
+    allowance.definition.policies[0]
+        .invocation_policy
+        .limits
+        .max_upload_bytes = 1;
+    revised.revision.0 += 1;
     if let BudgetNode::Subject { subject, .. } = &mut allowance.definition.budget {
         *subject = contact.card.principal();
     }
@@ -48,7 +54,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
             ),
         }]
         .into(),
-        not_before: host.world.clock.now(),
+        not_before: hellas_channel::test_support::now(),
         expires: UnixMillis(u64::MAX),
         delegation_depth: 0,
         issuance: None,
@@ -116,8 +122,11 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
         },
     )
     .unwrap();
+    assert!(job.input().admits(target.policy().unwrap(), false).is_err());
+    host.revise_policy(revised).await;
     let run = || {
         target.executor(&job, None, false).unwrap().run(
+            &home.context,
             &job,
             &home.producer,
             None,
@@ -138,7 +147,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     remote.shutdown().await;
     host.world.service.shutdown().await.unwrap();
     host.content.close().await;
-    let reopened = Home::open(&location, &chain).unwrap();
+    let reopened = Home::open(&location, &chain, hellas_channel::test_support::context()).unwrap();
     assert_eq!(reopened.principal().unwrap(), principal);
     assert_eq!(reopened.producer.public_key(), home.producer.public_key());
     assert_eq!(reopened.chain.client(), home.chain.client());

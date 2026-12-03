@@ -13,7 +13,7 @@ fn request() -> Request {
 async fn cancel_before_execution_never_starts_and_releases_once() {
     let limit = Arc::new(RequestLimit::default());
     limit.configure(std::num::NonZeroU64::new(1));
-    let jobs = Arc::new(Jobs::new(limit));
+    let jobs = crate::test_support::jobs_with(limit);
     let job = jobs.admit(&request()).unwrap();
     let id = job.id();
     assert!(jobs.cancel(id));
@@ -30,7 +30,7 @@ async fn cancel_before_execution_never_starts_and_releases_once() {
 
 #[tokio::test]
 async fn watch_observes_admission_backend_acceptance_cancel_and_settlement_in_order() {
-    let jobs = Arc::new(Jobs::default());
+    let jobs = crate::test_support::jobs();
     let (initial, mut events) = jobs.watch(|jobs| jobs);
     assert!(initial.is_empty());
     let job = jobs.admit(&request()).unwrap();
@@ -68,6 +68,8 @@ async fn watch_observes_admission_backend_acceptance_cancel_and_settlement_in_or
 async fn exhausted_quota_prevents_routing() {
     struct Unreachable;
     impl crate::WorkExecutionBackend for Unreachable {
+        crate::test_support::no_fetch!();
+        crate::test_support::no_run!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             vec![]
         }
@@ -77,7 +79,7 @@ async fn exhausted_quota_prevents_routing() {
     }
     let limit = Arc::new(RequestLimit::default());
     limit.configure(std::num::NonZeroU64::new(1));
-    let jobs = Arc::new(Jobs::new(limit));
+    let jobs = crate::test_support::jobs_with(limit);
     let first = jobs.admit(&request()).unwrap();
     let router = crate::router::router(
         vec![],
@@ -104,7 +106,7 @@ async fn exhausted_quota_prevents_routing() {
 #[tokio::test]
 async fn cancelled_drain_keeps_work_even_when_the_table_is_poisoned() {
     for poison in [false, true] {
-        let jobs = Arc::new(Jobs::default());
+        let jobs = crate::test_support::jobs();
         let job = jobs.admit(&request()).unwrap();
         let (release, released) = oneshot::channel();
         let running = job.clone();
@@ -141,7 +143,7 @@ async fn cancelled_drain_keeps_work_even_when_the_table_is_poisoned() {
 
 #[tokio::test]
 async fn task_panic_is_reported_after_other_work_finishes() {
-    let jobs = Arc::new(Jobs::default());
+    let jobs = crate::test_support::jobs();
     let first = jobs.admit(&request()).unwrap();
     first
         .spawn("first", async {
@@ -167,7 +169,7 @@ async fn task_panic_is_reported_after_other_work_finishes() {
 async fn recovered_acceptances_do_not_consume_the_request_quota() {
     let limit = Arc::new(RequestLimit::default());
     limit.configure(std::num::NonZeroU64::new(1));
-    let jobs = Arc::new(Jobs::new(limit));
+    let jobs = crate::test_support::jobs_with(limit);
     let first = jobs.admit(&request()).unwrap();
     first.accepted();
     first.finish(Outcome::Completed);
@@ -186,7 +188,7 @@ async fn recovered_acceptances_do_not_consume_the_request_quota() {
 
 #[test]
 fn recovered_job_finishes_once_and_leaves_watch() {
-    let jobs = Arc::new(Jobs::default());
+    let jobs = crate::test_support::jobs();
     let (_, mut events) = jobs.watch(|_| ());
     let job = jobs.recover(&request()).unwrap();
     job.running("gpu");

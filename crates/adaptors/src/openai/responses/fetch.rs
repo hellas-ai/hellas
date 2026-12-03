@@ -1,20 +1,22 @@
 //! Sealed OpenAI Responses Fetch: the strict v0.0.3 request lens, the
 //! upstream SSE projector and the contract that names them.
 
-use crate::fetch::{project_events, push_sse};
 use crate::{
     OutputEvent, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta, ToolCallEnd,
     ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
-    FetchProviderResponseHead, FetchRequestView, PreparedFetchRequest, ProjectedFetch,
+    FetchRequestView, PreparedFetchRequest, ProjectedFetch,
 };
-use hellas_rpc::fetch::{MAX_FETCH_REQUEST_BODY_BYTES, encode_fetch_terminal_payload};
+use hellas_rpc::fetch::{
+    MAX_FETCH_REQUEST_BODY_BYTES, encode_fetch_event_payload, encode_fetch_terminal_payload,
+};
 use hellas_rpc::protocol::value::CanonicalDecodeError;
 use hellas_rpc::{ContentId, FetchContract, FetchEgress, FetchSchema, JsonBytes};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+use serde_json::{Number as JsonNumber, Value as JsonValue};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
@@ -53,7 +55,7 @@ impl FetchAdaptorFactory for OpenAiResponsesAdaptorFactory {
         Ok(FetchAdaptorSession {
             request_view,
             provider_request: PreparedFetchRequest::new(request, prepared.body),
-            projector: Box::new(ResponsesFetchProjector::new()),
+            projector: Box::new(ResponsesProjector::default()),
         })
     }
 }
@@ -456,1261 +458,344 @@ fn validate_number_range(
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum WireOutputItem {
+/// The Responses stream events the projector reads. The result depends only on
+/// these: streamed text, function calls, output items that carry text the
+/// stream did not deliver, and the terminal. Every other event type, and every
+/// field not named here, is ignored, so the vendor can add events and fields
+/// without breaking the stream.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum StreamEvent {
+    #[serde(rename = "response.output_text.delta")]
+    TextDelta { output_index: usize, delta: String },
+    #[serde(rename = "response.reasoning_summary_text.delta")]
+    ReasoningDelta { output_index: usize, delta: String },
+    #[serde(rename = "response.output_item.added")]
+    ItemAdded {
+        output_index: usize,
+        item: OutputItem,
+    },
+    #[serde(rename = "response.function_call_arguments.delta")]
+    ArgumentsDelta { output_index: usize, delta: String },
+    #[serde(rename = "response.output_item.done")]
+    ItemDone {
+        output_index: usize,
+        item: OutputItem,
+    },
+    #[serde(rename = "response.completed")]
+    Completed { response: TerminalResponse },
+    #[serde(rename = "response.incomplete")]
+    Incomplete { response: TerminalResponse },
+    #[serde(rename = "response.failed")]
+    Failed {},
+    #[serde(rename = "error")]
+    Error {},
+    #[serde(other)]
+    Ignored,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum OutputItem {
     #[serde(rename = "message")]
     Message {
-        id: String,
-        status: String,
-        role: String,
-        content: Vec<WireOutputText>,
+        #[serde(default)]
+        content: Vec<TextPart>,
     },
     #[serde(rename = "reasoning")]
     Reasoning {
-        id: String,
-        status: String,
         #[serde(default)]
-        summary: Vec<WireSummaryText>,
+        summary: Vec<TextPart>,
     },
     #[serde(rename = "function_call")]
-    Function {
-        id: String,
+    FunctionCall {
         call_id: String,
         name: String,
-        arguments: String,
-        status: String,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum WireOutputText {
-    #[serde(rename = "output_text")]
-    Text {
-        text: String,
         #[serde(default)]
-        annotations: Vec<JsonValue>,
+        arguments: String,
     },
+    #[serde(other)]
+    Ignored,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum WireSummaryText {
+/// A text part of a message (`output_text`) or of a reasoning summary
+/// (`summary_text`). Other parts carry nothing the projection emits.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum TextPart {
+    #[serde(rename = "output_text")]
+    Output { text: String },
     #[serde(rename = "summary_text")]
-    Text { text: String },
+    Summary { text: String },
+    #[serde(other)]
+    Ignored,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ItemSnapshot {
-    id: String,
-    status: String,
-    body: SnapshotBody,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SnapshotBody {
-    Text(TextKind, String),
-    Function {
-        call_id: String,
-        name: String,
-        arguments: String,
-    },
-}
-
-fn item_snapshot(value: &JsonValue) -> Result<ItemSnapshot, FetchAdaptorError> {
-    let item: WireOutputItem = serde_json::from_value(value.clone())
-        .map_err(|_| fetch_failed("malformed Responses output item"))?;
-    match item {
-        WireOutputItem::Message {
-            id,
-            status,
-            role,
-            content,
-        } => {
-            if role != "assistant" {
-                return Err(fetch_failed(
-                    "v0.0.3 output messages require role=assistant",
-                ));
-            }
-            if content.len() > 1 {
-                return Err(fetch_failed(
-                    "v0.0.3 output messages support one text content part",
-                ));
-            }
-            let text = content
-                .into_iter()
-                .next()
-                .map(|part| match part {
-                    WireOutputText::Text { text, annotations } if annotations.is_empty() => {
-                        Ok(text)
-                    }
-                    WireOutputText::Text { .. } => Err(fetch_failed(
-                        "v0.0.3 does not support output-text annotations",
-                    )),
-                })
-                .transpose()?
-                .unwrap_or_default();
-            Ok(ItemSnapshot {
-                id,
-                status,
-                body: SnapshotBody::Text(TextKind::Message, text),
-            })
-        }
-        WireOutputItem::Reasoning {
-            id,
-            status,
-            summary,
-        } => {
-            if summary.len() > 1 {
-                return Err(fetch_failed(
-                    "v0.0.3 reasoning supports one summary text part",
-                ));
-            }
-            let text = summary
-                .into_iter()
-                .next()
-                .map(|part| match part {
-                    WireSummaryText::Text { text } => text,
-                })
-                .unwrap_or_default();
-            Ok(ItemSnapshot {
-                id,
-                status,
-                body: SnapshotBody::Text(TextKind::Reasoning, text),
-            })
-        }
-        WireOutputItem::Function {
-            id,
-            call_id,
-            name,
-            arguments,
-            status,
-        } => Ok(ItemSnapshot {
-            id,
-            status,
-            body: SnapshotBody::Function {
-                call_id,
-                name,
-                arguments,
-            },
-        }),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextKind {
-    Message,
-    Reasoning,
-}
-
-impl TextKind {
-    fn part_index_field(self) -> &'static str {
-        match self {
-            Self::Message => "content_index",
-            Self::Reasoning => "summary_index",
-        }
-    }
-
-    fn channel(self) -> TextChannel {
-        match self {
-            Self::Message => TextChannel::Output,
-            Self::Reasoning => TextChannel::Reasoning,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum TextPhase {
-    #[default]
-    AwaitingPart,
-    Open,
-    TextDone,
-    PartDone,
-}
-
-#[derive(Debug, Default)]
-struct TextState {
-    value: String,
-    saw_delta: bool,
-    phase: TextPhase,
-}
-
-#[derive(Debug)]
-enum ItemState {
-    Text {
-        kind: TextKind,
-        id: String,
-        text: TextState,
-        done_status: Option<String>,
-    },
-    Function {
-        id: String,
-        call_id: String,
-        name: String,
-        arguments: String,
-        saw_delta: bool,
-        arguments_done: bool,
-        done_status: Option<String>,
-        tool_index: usize,
-    },
-}
-
-impl ItemState {
-    fn id(&self) -> &str {
-        match self {
-            Self::Text { id, .. } | Self::Function { id, .. } => id,
-        }
-    }
-
-    fn done_status(&self) -> Option<&str> {
-        match self {
-            Self::Text { done_status, .. } | Self::Function { done_status, .. } => {
-                done_status.as_deref()
-            }
-        }
-    }
-}
-
-struct PendingTerminal {
-    stop_reason: StopReason,
+#[derive(Deserialize)]
+struct TerminalResponse {
     usage: Option<Usage>,
+    incomplete_details: Option<IncompleteDetails>,
 }
 
-struct ResponsesFetchProjector {
+#[derive(Deserialize)]
+struct IncompleteDetails {
+    reason: Option<String>,
+}
+
+struct FunctionCall {
+    index: usize,
+    arguments: String,
+    streamed: bool,
+    ended: bool,
+}
+
+/// Projects an OpenAI Responses event stream into the standard output events.
+/// It is strict about how the stream ends (a completed terminal, or an
+/// incomplete terminal for the output cap, either with usage) and lenient
+/// about everything else. Hellas checks the projected transcript against the
+/// signed limits and meters the terminal usage.
+#[derive(Default)]
+pub struct ResponsesProjector {
     decoder: SseDecoder,
-    response_id: Option<String>,
-    response_model: Option<String>,
-    created: bool,
-    in_progress: bool,
-    next_sequence: u64,
-    items: Vec<ItemState>,
-    next_tool_index: usize,
-    terminal: Option<PendingTerminal>,
-    finished: bool,
+    /// Output items whose text arrived as deltas; their done item repeats it.
+    streamed: BTreeSet<usize>,
+    /// Function calls by output index.
+    calls: BTreeMap<usize, FunctionCall>,
+    terminal: Option<OutputEvent>,
 }
 
-impl ResponsesFetchProjector {
-    fn new() -> Self {
-        Self {
-            decoder: SseDecoder::new(),
-            response_id: None,
-            response_model: None,
-            created: false,
-            in_progress: false,
-            next_sequence: 0,
-            items: Vec::new(),
-            next_tool_index: 0,
-            terminal: None,
-            finished: false,
+impl ResponsesProjector {
+    fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+        let value: JsonValue = match frame.data {
+            WireEventData::Text(text) if text.trim() == "[DONE]" => return Ok(Vec::new()),
+            WireEventData::Text(text) => serde_json::from_str(&text),
+            WireEventData::Bytes(bytes) => serde_json::from_slice(&bytes),
+            WireEventData::Json(value) => Ok(value),
         }
-    }
-
-    fn decode_frames(
-        &mut self,
-        frames: Vec<WireStreamEvent>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        let mut output = Vec::new();
-        for frame in frames {
-            if self.terminal.is_some() {
-                return Err(fetch_failed(
-                    "Responses stream contained an event after its terminal event",
-                ));
-            }
-            output.extend(self.decode_frame(frame)?);
-        }
-        Ok(output)
-    }
-
-    fn decode_frame(
-        &mut self,
-        frame: WireStreamEvent,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        let name = frame.name;
-        let data = match frame.data {
-            WireEventData::Json(value) => value,
-            WireEventData::Text(value) if value == "[DONE]" => {
-                return Err(fetch_failed(
-                    "Responses [DONE] arrived without a verified semantic terminal",
-                ));
-            }
-            WireEventData::Text(value) => serde_json::from_str(&value)
-                .map_err(|_| fetch_failed("invalid Responses SSE JSON"))?,
-            WireEventData::Bytes(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| fetch_failed("invalid Responses SSE JSON"))?,
-        };
-        let event = data
-            .as_object()
-            .ok_or_else(|| fetch_failed("Responses SSE data must be a JSON object"))?;
-        let kind = required_string(
-            event,
-            "type",
-            "Responses SSE event requires string field `type`",
-        )?;
-        if name.as_deref() != Some(kind) {
+        .map_err(|_| fetch_failed("invalid Responses SSE JSON"))?;
+        let event = StreamEvent::deserialize(&value)
+            .map_err(|_| fetch_failed("malformed Responses stream event"))?;
+        if self.terminal.is_some() && !matches!(event, StreamEvent::Ignored) {
             return Err(fetch_failed(
-                "Responses SSE event name must exactly match its data type",
+                "Responses stream continued after its terminal",
             ));
         }
-        self.validate_sequence(event)?;
-
-        match kind {
-            "response.created" => self.lifecycle(event, false),
-            "response.in_progress" => self.lifecycle(event, true),
-            "response.output_item.added" => self.item_added(event),
-            "response.content_part.added" => self.text_part(event, TextKind::Message, false),
-            "response.output_text.delta" => self.text_delta(event, TextKind::Message),
-            "response.output_text.done" => self.text_done(event, TextKind::Message),
-            "response.content_part.done" => self.text_part(event, TextKind::Message, true),
-            "response.reasoning_summary_part.added" => {
-                self.text_part(event, TextKind::Reasoning, false)
-            }
-            "response.reasoning_summary_text.delta" => self.text_delta(event, TextKind::Reasoning),
-            "response.reasoning_summary_text.done" => self.text_done(event, TextKind::Reasoning),
-            "response.reasoning_summary_part.done" => {
-                self.text_part(event, TextKind::Reasoning, true)
-            }
-            "response.function_call_arguments.delta" => self.arguments_delta(event),
-            "response.function_call_arguments.done" => self.arguments_done(event),
-            "response.output_item.done" => self.item_done(event),
-            "response.completed" => self.terminal(event, false),
-            "response.incomplete" => self.terminal(event, true),
-            "response.failed" => self.failed(event),
-            "error" => self.error(event),
-            _ => Err(fetch_failed(
-                "unsupported Responses SSE event type in v0.0.3",
-            )),
-        }
-    }
-
-    fn validate_sequence(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<(), FetchAdaptorError> {
-        let sequence = event.get("sequence_number");
-        let sequence = sequence
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| fetch_failed("Responses SSE event requires integer sequence_number"))?;
-        if sequence != self.next_sequence {
-            return Err(fetch_failed(
-                "OpenAI Responses sequence_number is not expected",
-            ));
-        }
-        self.next_sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| fetch_failed("Responses sequence_number overflow"))?;
-        Ok(())
-    }
-
-    fn require_created(&self) -> Result<(), FetchAdaptorError> {
-        if self.created {
-            Ok(())
-        } else {
-            Err(fetch_failed(
-                "Responses semantic output arrived before response.created",
-            ))
-        }
-    }
-
-    fn lifecycle(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-        in_progress: bool,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        exact_event_fields(event, &["response"])?;
-        let response = required_object(
-            event,
-            "response",
-            "Responses lifecycle event requires object field `response`",
-        )?;
-        validate_response_fields(response)?;
-        let (id, model) = response_identity(response, "in_progress")?;
-        let output = response
-            .get("output")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| fetch_failed("Responses lifecycle event requires output array"))?;
-        if !output.is_empty() {
-            return Err(fetch_failed(
-                "Responses lifecycle event contained early semantic output",
-            ));
-        }
-        if in_progress {
-            if !self.created || self.in_progress {
-                return Err(fetch_failed("response.in_progress was early or duplicated"));
-            }
-            self.require_response(id, model)?;
-            self.in_progress = true;
-        } else {
-            if self.created {
-                return Err(fetch_failed("duplicate response.created"));
-            }
-            self.created = true;
-            self.response_id = Some(id.to_string());
-            self.response_model = Some(model.to_string());
-        }
-        Ok(Vec::new())
-    }
-
-    fn item_added(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        self.require_created()?;
-        exact_event_fields(event, &["output_index", "item"])?;
-        let index = required_index(
-            event,
-            "output_index",
-            "response.output_item.added requires integer `output_index`",
-        )?;
-        if index != self.items.len() {
-            return Err(fetch_failed(
-                "output_index is not the next contiguous index",
-            ));
-        }
-        let snapshot = item_snapshot(
-            event
-                .get("item")
-                .ok_or_else(|| fetch_failed("output_item.added missing item"))?,
-        )?;
-        if snapshot.id.is_empty() || snapshot.status != "in_progress" {
-            return Err(fetch_failed(
-                "added output item requires non-empty id and status=in_progress",
-            ));
-        }
-        if self.items.iter().any(|item| item.id() == snapshot.id) {
-            return Err(fetch_failed("duplicate Responses output item id"));
-        }
-
-        let mut output = Vec::new();
-        let state = match snapshot.body {
-            SnapshotBody::Text(kind, text) if text.is_empty() => ItemState::Text {
-                kind,
-                id: snapshot.id,
-                text: TextState::default(),
-                done_status: None,
-            },
-            SnapshotBody::Function {
-                call_id,
-                name,
-                arguments,
-            } if !call_id.is_empty() && !name.is_empty() && arguments.is_empty() => {
-                let tool_index = self.next_tool_index;
-                self.next_tool_index = self
-                    .next_tool_index
-                    .checked_add(1)
-                    .ok_or_else(|| fetch_failed("too many Responses function calls"))?;
-                output.push(OutputEvent::ToolCallStart(ToolCallStart {
-                    index: tool_index,
-                    id: Some(call_id.clone()),
-                    name: name.clone(),
-                }));
-                ItemState::Function {
-                    id: snapshot.id,
-                    call_id,
-                    name,
-                    arguments,
-                    saw_delta: false,
-                    arguments_done: false,
-                    done_status: None,
-                    tool_index,
-                }
-            }
-            _ => {
-                return Err(fetch_failed(
-                    "added output item must have an empty v0.0.3 body",
-                ));
-            }
-        };
-        self.items.push(state);
-        Ok(output)
-    }
-
-    fn text_part(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-        kind: TextKind,
-        done: bool,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        let index_field = kind.part_index_field();
-        exact_event_fields(event, &["item_id", "output_index", index_field, "part"])?;
-        let (output_index, item_id) = self.item_identity(event)?;
-        require_zero_index(event, index_field)?;
-        let part_text = match kind {
-            TextKind::Message => {
-                let part: WireOutputText = serde_json::from_value(
-                    event
-                        .get("part")
-                        .ok_or_else(|| fetch_failed("content-part event missing part"))?
-                        .clone(),
-                )
-                .map_err(|_| fetch_failed("malformed output text part"))?;
-                match part {
-                    WireOutputText::Text { text, annotations } if annotations.is_empty() => text,
-                    WireOutputText::Text { .. } => {
-                        return Err(fetch_failed("output annotations are unsupported"));
-                    }
-                }
-            }
-            TextKind::Reasoning => {
-                let part: WireSummaryText = serde_json::from_value(
-                    event
-                        .get("part")
-                        .ok_or_else(|| fetch_failed("reasoning-part event missing part"))?
-                        .clone(),
-                )
-                .map_err(|_| fetch_failed("malformed reasoning part"))?;
-                match part {
-                    WireSummaryText::Text { text } => text,
-                }
-            }
-        };
-        let text = text_state_mut(self.item_mut(output_index, &item_id)?, kind)?;
-        if done {
-            if text.phase != TextPhase::TextDone || text.value != part_text {
-                return Err(fetch_failed("part.done contradicted text.done"));
-            }
-            text.phase = TextPhase::PartDone;
-        } else if text.phase == TextPhase::AwaitingPart && part_text.is_empty() {
-            text.phase = TextPhase::Open;
-        } else {
-            return Err(fetch_failed("part.added was duplicate, late, or non-empty"));
-        }
-        Ok(Vec::new())
-    }
-
-    fn text_delta(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-        kind: TextKind,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        let index_field = kind.part_index_field();
-        exact_event_fields(
-            event,
-            &["item_id", "output_index", index_field, "delta", "logprobs"],
-        )?;
-        let (output_index, item_id) = self.item_identity(event)?;
-        require_zero_index(event, index_field)?;
-        validate_empty_logprobs(event)?;
-        let delta = required_string(
-            event,
-            "delta",
-            "Responses text delta requires string field `delta`",
-        )?;
-        let text = text_state_mut(self.item_mut(output_index, &item_id)?, kind)?;
-        if text.phase != TextPhase::Open {
-            return Err(fetch_failed(
-                "text delta arrived outside an open content part",
-            ));
-        }
-        text.saw_delta = true;
-        text.value.push_str(delta);
-        Ok(vec![OutputEvent::TextDelta {
-            index: output_index,
-            delta: delta.to_string(),
-            channel: kind.channel(),
-        }])
-    }
-
-    fn text_done(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-        kind: TextKind,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        let index_field = kind.part_index_field();
-        exact_event_fields(
-            event,
-            &["item_id", "output_index", index_field, "text", "logprobs"],
-        )?;
-        let (output_index, item_id) = self.item_identity(event)?;
-        require_zero_index(event, index_field)?;
-        validate_empty_logprobs(event)?;
-        let done = required_string(
-            event,
-            "text",
-            "Responses text done requires string field `text`",
-        )?;
-        let text = text_state_mut(self.item_mut(output_index, &item_id)?, kind)?;
-        if text.phase != TextPhase::Open {
-            return Err(fetch_failed(
-                "text.done arrived outside an open content part",
-            ));
-        }
-        let mut output = Vec::new();
-        if text.saw_delta {
-            if text.value != done {
-                return Err(fetch_failed(
-                    "semantic text deltas contradicted done representation",
-                ));
-            }
-        } else {
-            text.value.push_str(done);
-            if !done.is_empty() {
-                output.push(OutputEvent::TextDelta {
-                    index: output_index,
-                    delta: done.to_string(),
-                    channel: kind.channel(),
-                });
-            }
-        }
-        text.phase = TextPhase::TextDone;
-        Ok(output)
-    }
-
-    fn arguments_delta(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        exact_event_fields(event, &["item_id", "output_index", "delta"])?;
-        let (index, id) = self.item_identity(event)?;
-        let delta = required_string(
-            event,
-            "delta",
-            "function arguments delta requires string field `delta`",
-        )?;
-        let ItemState::Function {
-            arguments,
-            saw_delta,
-            arguments_done,
-            tool_index,
-            ..
-        } = self.item_mut(index, &id)?
-        else {
-            return Err(fetch_failed(
-                "function arguments delta targeted a non-function output item",
-            ));
-        };
-        if *arguments_done {
-            return Err(fetch_failed("arguments delta arrived after arguments.done"));
-        }
-        *saw_delta = true;
-        arguments.push_str(delta);
-        Ok(vec![OutputEvent::ToolCallArgumentsDelta(
-            ToolCallArgumentsDelta {
-                index: *tool_index,
-                delta: delta.to_string(),
-            },
-        )])
-    }
-
-    fn arguments_done(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        exact_event_fields(event, &["item_id", "output_index", "arguments", "name"])?;
-        let (index, id) = self.item_identity(event)?;
-        let done = required_string(
-            event,
-            "arguments",
-            "function arguments done requires string field `arguments`",
-        )?;
-        let done_name = event
-            .get("name")
-            .map(|_| {
-                required_string(
-                    event,
-                    "name",
-                    "function arguments done requires string field `name`",
-                )
-            })
-            .transpose()?;
-        let ItemState::Function {
-            name,
-            arguments,
-            saw_delta,
-            arguments_done,
-            tool_index,
-            ..
-        } = self.item_mut(index, &id)?
-        else {
-            return Err(fetch_failed(
-                "function arguments done targeted a non-function output item",
-            ));
-        };
-        if *arguments_done || done_name.is_some_and(|value| value != name) {
-            return Err(fetch_failed(
-                "arguments.done was duplicate or changed function name",
-            ));
-        }
-        let mut output = Vec::new();
-        if *saw_delta {
-            if arguments != done {
-                return Err(fetch_failed("argument deltas contradicted arguments.done"));
-            }
-        } else {
-            arguments.push_str(done);
-            if !done.is_empty() {
-                output.push(OutputEvent::ToolCallArgumentsDelta(
+        match event {
+            StreamEvent::TextDelta {
+                output_index,
+                delta,
+            } => Ok(self.text(output_index, delta, TextChannel::Output)),
+            StreamEvent::ReasoningDelta {
+                output_index,
+                delta,
+            } => Ok(self.text(output_index, delta, TextChannel::Reasoning)),
+            StreamEvent::ItemAdded {
+                output_index,
+                item: OutputItem::FunctionCall { call_id, name, .. },
+            } => Ok(self.start_call(output_index, call_id, name)),
+            StreamEvent::ItemAdded { .. } => Ok(Vec::new()),
+            StreamEvent::ArgumentsDelta {
+                output_index,
+                delta,
+            } => {
+                let call = self
+                    .calls
+                    .get_mut(&output_index)
+                    .ok_or_else(|| fetch_failed("function arguments for an unknown call"))?;
+                call.streamed = true;
+                call.arguments.push_str(&delta);
+                Ok(vec![OutputEvent::ToolCallArgumentsDelta(
                     ToolCallArgumentsDelta {
-                        index: *tool_index,
-                        delta: done.to_string(),
+                        index: call.index,
+                        delta,
                     },
-                ));
+                )])
             }
-        }
-        *arguments_done = true;
-        Ok(output)
-    }
-
-    fn item_done(
-        &mut self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        exact_event_fields(event, &["output_index", "item"])?;
-        let index = required_index(
-            event,
-            "output_index",
-            "response.output_item.done requires integer `output_index`",
-        )?;
-        let snapshot = item_snapshot(
-            event
-                .get("item")
-                .ok_or_else(|| fetch_failed("output_item.done missing item"))?,
-        )?;
-        if !matches!(snapshot.status.as_str(), "completed" | "incomplete") {
-            return Err(fetch_failed("invalid output_item.done status"));
-        }
-        let item = self
-            .items
-            .get_mut(index)
-            .ok_or_else(|| fetch_failed("unknown output_index"))?;
-        if item.id() != snapshot.id || item.done_status().is_some() {
-            return Err(fetch_failed(
-                "output_item.done id contradicted added item or was duplicate",
-            ));
-        }
-
-        let mut output = Vec::new();
-        match (item, snapshot.body) {
-            (
-                ItemState::Text {
-                    kind,
-                    text,
-                    done_status,
-                    ..
-                },
-                SnapshotBody::Text(done_kind, done),
-            ) if *kind == done_kind => {
-                if text.phase != TextPhase::PartDone || text.value != done {
-                    return Err(fetch_failed("output_item.done contradicted streamed text"));
+            StreamEvent::ItemDone { output_index, item } => {
+                if matches!(item, OutputItem::Ignored) {
+                    tracing::debug!(
+                        item_type = value.pointer("/item/type").and_then(JsonValue::as_str),
+                        "ignoring unknown Responses output item"
+                    );
                 }
-                *done_status = Some(snapshot.status);
+                Ok(self.item_done(output_index, item))
             }
-            (
-                ItemState::Function {
-                    call_id,
-                    name,
-                    arguments,
-                    arguments_done,
-                    done_status,
-                    tool_index,
-                    ..
-                },
-                SnapshotBody::Function {
-                    call_id: done_id,
-                    name: done_name,
-                    arguments: done_arguments,
-                },
-            ) => {
-                if !*arguments_done
-                    || call_id != &done_id
-                    || name != &done_name
-                    || arguments != &done_arguments
-                {
+            StreamEvent::Completed { response } => {
+                let stop_reason = if self.calls.is_empty() {
+                    StopReason::EndOfText
+                } else {
+                    StopReason::ToolCall
+                };
+                self.finish_with(response, stop_reason)
+            }
+            StreamEvent::Incomplete { response } => {
+                let reason = response
+                    .incomplete_details
+                    .as_ref()
+                    .and_then(|details| details.reason.as_deref());
+                if reason != Some("max_output_tokens") {
                     return Err(fetch_failed(
-                        "function output_item.done contradicted streamed call",
+                        "Responses stream is incomplete for a reason other than the output cap",
                     ));
                 }
-                *done_status = Some(snapshot.status);
-                output.push(OutputEvent::ToolCallEnd(ToolCallEnd {
-                    index: *tool_index,
-                    arguments: decode_arguments(arguments),
-                }));
+                self.finish_with(response, StopReason::MaxOutputTokens)
             }
-            _ => return Err(fetch_failed("output_item.done changed item type")),
+            StreamEvent::Failed {} | StreamEvent::Error {} => {
+                Err(fetch_failed("upstream Responses failure"))
+            }
+            StreamEvent::Ignored => {
+                tracing::debug!(
+                    event_type = value.get("type").and_then(JsonValue::as_str),
+                    "ignoring unknown Responses stream event"
+                );
+                Ok(Vec::new())
+            }
         }
-        Ok(output)
     }
 
-    fn terminal(
+    fn text(&mut self, index: usize, delta: String, channel: TextChannel) -> Vec<OutputEvent> {
+        self.streamed.insert(index);
+        vec![OutputEvent::TextDelta {
+            index,
+            delta,
+            channel,
+        }]
+    }
+
+    fn start_call(&mut self, output_index: usize, id: String, name: String) -> Vec<OutputEvent> {
+        if self.calls.contains_key(&output_index) {
+            return Vec::new();
+        }
+        let index = self.calls.len();
+        self.calls.insert(
+            output_index,
+            FunctionCall {
+                index,
+                arguments: String::new(),
+                streamed: false,
+                ended: false,
+            },
+        );
+        vec![OutputEvent::ToolCallStart(ToolCallStart {
+            index,
+            id: Some(id),
+            name,
+        })]
+    }
+
+    fn item_done(&mut self, output_index: usize, item: OutputItem) -> Vec<OutputEvent> {
+        let (parts, channel) = match item {
+            OutputItem::Message { content } => (content, TextChannel::Output),
+            OutputItem::Reasoning { summary } => (summary, TextChannel::Reasoning),
+            OutputItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let mut output = self.start_call(output_index, call_id, name);
+                let call = self
+                    .calls
+                    .get_mut(&output_index)
+                    .expect("start_call registered the call");
+                if call.ended {
+                    return output;
+                }
+                if !call.streamed && !arguments.is_empty() {
+                    call.arguments = arguments;
+                    output.push(OutputEvent::ToolCallArgumentsDelta(
+                        ToolCallArgumentsDelta {
+                            index: call.index,
+                            delta: call.arguments.clone(),
+                        },
+                    ));
+                }
+                call.ended = true;
+                output.push(OutputEvent::ToolCallEnd(ToolCallEnd {
+                    index: call.index,
+                    arguments: decode_arguments(&call.arguments),
+                }));
+                return output;
+            }
+            OutputItem::Ignored => return Vec::new(),
+        };
+        if self.streamed.contains(&output_index) {
+            return Vec::new();
+        }
+        parts
+            .into_iter()
+            .filter_map(|part| match part {
+                TextPart::Output { text } | TextPart::Summary { text } if !text.is_empty() => {
+                    Some(OutputEvent::TextDelta {
+                        index: output_index,
+                        delta: text,
+                        channel: channel.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish_with(
         &mut self,
-        event: &JsonMap<String, JsonValue>,
-        incomplete: bool,
+        response: TerminalResponse,
+        stop_reason: StopReason,
     ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        self.require_created()?;
-        exact_event_fields(event, &["response"])?;
-        let response = required_object(
-            event,
-            "response",
-            "Responses terminal event requires object field `response`",
-        )?;
-        validate_response_fields(response)?;
-        let status = if incomplete {
-            "incomplete"
-        } else {
-            "completed"
-        };
-        let (id, model) = response_identity(response, status)?;
-        self.require_response(id, model)?;
-        if response.get("error").is_some_and(|value| !value.is_null()) {
-            return Err(fetch_failed("successful/incomplete terminal carried error"));
-        }
-        let output = response
-            .get("output")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| fetch_failed("Responses terminal response missing output array"))?;
-        if output.len() != self.items.len() {
-            return Err(fetch_failed(
-                "terminal response.output length contradicted streamed items",
-            ));
-        }
-        for (index, value) in output.iter().enumerate() {
-            let snapshot = item_snapshot(value)?;
-            let item = self
-                .items
-                .get(index)
-                .ok_or_else(|| fetch_failed("terminal unknown output index"))?;
-            compare_terminal(item, &snapshot)?;
-        }
-        let usage = parse_usage(response.get("usage"))?;
-        // Keep complete verified usage for authority settlement, including overruns.
-        // The terminal is still withheld until EOF and all transcript checks pass.
-        let stop_reason = if incomplete {
-            incomplete_stop_reason(response)?
-        } else if self
-            .items
-            .iter()
-            .any(|item| matches!(item, ItemState::Function { .. }))
-        {
-            StopReason::ToolCall
-        } else {
-            StopReason::EndOfText
-        };
-        self.terminal = Some(PendingTerminal { stop_reason, usage });
+        let usage = response
+            .usage
+            .filter(|usage| usage.output_tokens.is_some())
+            .ok_or_else(|| fetch_failed("Responses terminal has no output token usage"))?;
+        self.terminal = Some(OutputEvent::Finished {
+            stop_reason,
+            usage: Some(usage),
+        });
         Ok(Vec::new())
     }
 
-    fn failed(
-        &self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        self.require_created()?;
-        exact_event_fields(event, &["response"])?;
-        let response = required_object(
-            event,
-            "response",
-            "response.failed requires object field `response`",
-        )?;
-        validate_response_fields(response)?;
-        let (id, model) = response_identity(response, "failed")?;
-        self.require_response(id, model)?;
-        response
-            .get("error")
-            .and_then(JsonValue::as_object)
-            .and_then(|error| error.get("message"))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| fetch_failed("response.failed missing error.message"))?;
-        Err(fetch_failed("upstream Responses failure"))
-    }
-
-    fn error(
-        &self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
-        exact_event_fields(event, &["code", "message", "param"])?;
-        required_string(
-            event,
-            "message",
-            "Responses error event requires string field `message`",
-        )?;
-        Err(fetch_failed("upstream Responses error"))
-    }
-
-    fn item_identity(
-        &self,
-        event: &JsonMap<String, JsonValue>,
-    ) -> Result<(usize, String), FetchAdaptorError> {
-        let index = event
-            .get("output_index")
-            .and_then(JsonValue::as_u64)
-            .and_then(|value| usize::try_from(value).ok());
-        let id = event.get("item_id").and_then(JsonValue::as_str);
-        if let (Some(index), Some(id)) = (index, id) {
-            return Ok((index, id.to_string()));
+    fn frames(
+        &mut self,
+        frames: Vec<WireStreamEvent>,
+    ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+        let mut events = Vec::new();
+        for frame in frames {
+            events.extend(self.frame(frame)?);
         }
-        Err(fetch_failed(
-            "Responses semantic event requires output_index and item_id",
-        ))
-    }
-
-    fn item_mut(&mut self, index: usize, id: &str) -> Result<&mut ItemState, FetchAdaptorError> {
-        let item = self
-            .items
-            .get_mut(index)
-            .ok_or_else(|| fetch_failed("unknown output_index"))?;
-        if item.id() != id || item.done_status().is_some() {
-            return Err(fetch_failed(
-                "item identity contradicted output_item.added or item was done",
-            ));
-        }
-        Ok(item)
-    }
-
-    fn require_response(&self, id: &str, model: &str) -> Result<(), FetchAdaptorError> {
-        if self.response_id.as_deref() == Some(id) && self.response_model.as_deref() == Some(model)
-        {
-            Ok(())
-        } else {
-            Err(fetch_failed(
-                "Responses id/model claim contradicted response.created",
-            ))
-        }
+        events
+            .iter()
+            .map(|event| {
+                encode_fetch_event_payload(event)
+                    .map(ProjectedFetch::Event)
+                    .map_err(fetch_payload_error)
+            })
+            .collect()
     }
 }
 
-impl FetchProjector for ResponsesFetchProjector {
-    fn begin(
-        &mut self,
-        head: FetchProviderResponseHead,
-    ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if head.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(fetch_failed(
-                "public OpenAI Responses v0.0.3 has no response-head model contract",
-            ))
-        }
-    }
-
+impl FetchProjector for ResponsesProjector {
     fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.finished {
-            return Err(fetch_failed("Responses projector received bytes after EOF"));
-        }
-        if self.terminal.is_some() && !bytes.is_empty() {
-            return Err(fetch_failed(
-                "Responses stream contained bytes after terminal",
-            ));
-        }
-        let frames = push_sse(&mut self.decoder, bytes)?;
-        let events = self.decode_frames(frames)?;
-        if self.terminal.is_some() && !self.decoder.pending_bytes().is_empty() {
-            return Err(fetch_failed(
-                "Responses stream contained bytes after terminal",
-            ));
-        }
-        project_events(&events).map_err(fetch_payload_error)
+        let frames = self
+            .decoder
+            .push(bytes)
+            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+        self.frames(frames)
     }
 
+    /// The terminal is released only at EOF, after every frame was read.
     fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.finished {
-            return Err(fetch_failed("Responses projector was finished twice"));
-        }
-        if !self.decoder.pending_bytes().is_empty() {
-            return Err(fetch_failed(
-                "Responses SSE stream ended without a blank-line frame delimiter",
-            ));
-        }
-        // Complete frames were consumed by project(); an empty buffer has no tail to decode.
+        let frames = self
+            .decoder
+            .finish()
+            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+        let mut projected = self.frames(frames)?;
         let terminal = self
             .terminal
             .take()
-            .ok_or_else(|| fetch_failed("Responses stream ended without verified terminal"))?;
-        let projected = ProjectedFetch::Terminal(
-            encode_fetch_terminal_payload(&OutputEvent::Finished {
-                stop_reason: terminal.stop_reason,
-                usage: terminal.usage,
-            })
-            .map_err(fetch_payload_error)?,
-        );
-        self.finished = true;
-        Ok(vec![projected])
-    }
-}
-
-fn text_state_mut(
-    item: &mut ItemState,
-    kind: TextKind,
-) -> Result<&mut TextState, FetchAdaptorError> {
-    match item {
-        ItemState::Text {
-            kind: item_kind,
-            text,
-            ..
-        } if *item_kind == kind => Ok(text),
-        _ => Err(fetch_failed("text event targeted incompatible output item")),
-    }
-}
-
-fn compare_terminal(item: &ItemState, snapshot: &ItemSnapshot) -> Result<(), FetchAdaptorError> {
-    if item.id() != snapshot.id || item.done_status() != Some(snapshot.status.as_str()) {
-        return Err(fetch_failed(
-            "terminal output contradicted output_item.done identity/status",
+            .ok_or_else(|| fetch_failed("Responses stream ended without a terminal"))?;
+        projected.push(ProjectedFetch::Terminal(
+            encode_fetch_terminal_payload(&terminal).map_err(fetch_payload_error)?,
         ));
+        Ok(projected)
     }
-    match (item, &snapshot.body) {
-        (ItemState::Text { kind, text, .. }, SnapshotBody::Text(done_kind, done))
-            if kind == done_kind && text.phase == TextPhase::PartDone && &text.value == done =>
-        {
-            Ok(())
-        }
-        (
-            ItemState::Function {
-                call_id,
-                name,
-                arguments,
-                arguments_done,
-                ..
-            },
-            SnapshotBody::Function {
-                call_id: done_id,
-                name: done_name,
-                arguments: done_arguments,
-            },
-        ) if *arguments_done
-            && call_id == done_id
-            && name == done_name
-            && arguments == done_arguments =>
-        {
-            Ok(())
-        }
-        _ => Err(fetch_failed(
-            "terminal output contradicted streamed output item",
-        )),
-    }
-}
-
-fn exact_event_fields(
-    event: &JsonMap<String, JsonValue>,
-    allowed: &[&str],
-) -> Result<(), FetchAdaptorError> {
-    if event.keys().any(|field| {
-        field.as_str() != "type"
-            && field.as_str() != "sequence_number"
-            && !allowed.contains(&field.as_str())
-    }) {
-        return Err(fetch_failed("unsupported field in Responses SSE event"));
-    }
-    Ok(())
-}
-
-fn require_zero_index(
-    event: &JsonMap<String, JsonValue>,
-    field: &str,
-) -> Result<(), FetchAdaptorError> {
-    if event.get(field).and_then(JsonValue::as_u64) == Some(0) {
-        Ok(())
-    } else {
-        Err(fetch_failed("v0.0.3 requires a zero part index"))
-    }
-}
-
-const RESPONSE_FIELDS: &[&str] = &[
-    "id",
-    "created_at",
-    "error",
-    "incomplete_details",
-    "instructions",
-    "metadata",
-    "model",
-    "object",
-    "output",
-    "parallel_tool_calls",
-    "temperature",
-    "tool_choice",
-    "tools",
-    "top_p",
-    "background",
-    "completed_at",
-    "conversation",
-    "max_output_tokens",
-    "max_tool_calls",
-    "moderation",
-    "previous_response_id",
-    "prompt",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "reasoning",
-    "safety_identifier",
-    "service_tier",
-    "status",
-    "text",
-    "top_logprobs",
-    "truncation",
-    "usage",
-    "user",
-    "store",
-    "billing",
-];
-
-fn validate_response_fields(
-    response: &JsonMap<String, JsonValue>,
-) -> Result<(), FetchAdaptorError> {
-    if response
-        .keys()
-        .any(|field| !RESPONSE_FIELDS.contains(&field.as_str()))
-    {
-        return Err(fetch_failed(
-            "unsupported field in Responses response object",
-        ));
-    }
-    Ok(())
-}
-
-fn response_identity<'a>(
-    response: &'a JsonMap<String, JsonValue>,
-    status: &str,
-) -> Result<(&'a str, &'a str), FetchAdaptorError> {
-    let id = required_string(
-        response,
-        "id",
-        "Responses response object requires string field `id`",
-    )?;
-    let model = required_string(
-        response,
-        "model",
-        "Responses response object requires string field `model`",
-    )?;
-    if id.is_empty()
-        || model.is_empty()
-        || required_string(
-            response,
-            "object",
-            "Responses response object requires string field `object`",
-        )? != "response"
-        || required_string(
-            response,
-            "status",
-            "Responses response object requires string field `status`",
-        )? != status
-    {
-        return Err(fetch_failed(
-            "Responses response id/object/status is malformed or contradictory",
-        ));
-    }
-    Ok((id, model))
-}
-
-fn incomplete_stop_reason(
-    response: &JsonMap<String, JsonValue>,
-) -> Result<StopReason, FetchAdaptorError> {
-    let details = required_object(
-        response,
-        "incomplete_details",
-        "incomplete response requires object field `incomplete_details`",
-    )?;
-    if details.len() != 1 || !details.contains_key("reason") {
-        return Err(fetch_failed("malformed incomplete_details"));
-    }
-    match required_string(
-        details,
-        "reason",
-        "incomplete_details requires string field `reason`",
-    )? {
-        "max_output_tokens" | "max_tokens" => Ok(StopReason::MaxOutputTokens),
-        "cancelled" => Ok(StopReason::Cancelled),
-        _ => Err(fetch_failed("unsupported incomplete reason")),
-    }
-}
-
-fn parse_usage(value: Option<&JsonValue>) -> Result<Option<Usage>, FetchAdaptorError> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let object = value
-        .as_object()
-        .ok_or_else(|| fetch_failed("Responses usage must be object or null"))?;
-    const FIELDS: &[&str] = &[
-        "input_tokens",
-        "output_tokens",
-        "total_tokens",
-        "input_tokens_details",
-        "output_tokens_details",
-    ];
-    if object.keys().any(|field| !FIELDS.contains(&field.as_str())) {
-        return Err(fetch_failed("unsupported Responses usage field"));
-    }
-    for field in ["input_tokens_details", "output_tokens_details"] {
-        if object
-            .get(field)
-            .is_some_and(|value| !value.is_object() && !value.is_null())
-        {
-            return Err(fetch_failed("usage details must be object or null"));
-        }
-    }
-    let usage = Usage {
-        input_tokens: optional_u64(object, "input_tokens")?,
-        output_tokens: optional_u64(object, "output_tokens")?,
-        total_tokens: optional_u64(object, "total_tokens")?,
-    };
-    if let (Some(input), Some(output), Some(total)) =
-        (usage.input_tokens, usage.output_tokens, usage.total_tokens)
-        && input.checked_add(output) != Some(total)
-    {
-        return Err(fetch_failed(
-            "Responses usage total contradicted input + output",
-        ));
-    }
-    Ok(Some(usage))
-}
-
-fn validate_empty_logprobs(event: &JsonMap<String, JsonValue>) -> Result<(), FetchAdaptorError> {
-    if event
-        .get("logprobs")
-        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-    {
-        return Err(fetch_failed(
-            "v0.0.3 does not project non-empty output logprobs",
-        ));
-    }
-    Ok(())
-}
-
-fn required_object<'a>(
-    object: &'a JsonMap<String, JsonValue>,
-    key: &str,
-    context: &'static str,
-) -> Result<&'a JsonMap<String, JsonValue>, FetchAdaptorError> {
-    object
-        .get(key)
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| fetch_failed(context))
-}
-
-fn required_string<'a>(
-    object: &'a JsonMap<String, JsonValue>,
-    key: &str,
-    context: &'static str,
-) -> Result<&'a str, FetchAdaptorError> {
-    object
-        .get(key)
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| fetch_failed(context))
-}
-
-fn required_index(
-    object: &JsonMap<String, JsonValue>,
-    key: &str,
-    context: &'static str,
-) -> Result<usize, FetchAdaptorError> {
-    object
-        .get(key)
-        .and_then(JsonValue::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| fetch_failed(context))
-}
-
-fn optional_u64(
-    object: &JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<u64>, FetchAdaptorError> {
-    object
-        .get(key)
-        .map(|value| {
-            value
-                .as_u64()
-                .ok_or_else(|| fetch_failed("Responses usage field must be integer"))
-        })
-        .transpose()
 }
 
 fn decode_arguments(arguments: &str) -> JsonValue {
@@ -1854,12 +939,6 @@ mod tests {
         ]
     }
 
-    fn with_sequences(events: &mut [JsonValue]) {
-        for (sequence, event) in events.iter_mut().enumerate() {
-            event["sequence_number"] = json!(sequence);
-        }
-    }
-
     fn sse(events: &[JsonValue]) -> Vec<u8> {
         let mut bytes = String::new();
         for event in events {
@@ -1874,28 +953,26 @@ mod tests {
         bytes.into_bytes()
     }
 
-    fn openai_sse(events: &[JsonValue]) -> Vec<u8> {
-        let mut events = events.to_vec();
-        with_sequences(&mut events);
-        sse(&events)
-    }
-
-    fn projector(environment: hellas_rpc::FetchContract) -> ResponsesFetchProjector {
-        assert_eq!(environment, responses_contract().unwrap());
-        ResponsesFetchProjector::new()
-    }
-
-    fn project_all(
-        environment: hellas_rpc::FetchContract,
-        chunks: &[&[u8]],
-    ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let mut projector = projector(environment);
+    fn project_all(chunks: &[&[u8]]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+        let mut projector = ResponsesProjector::default();
         let mut projected = Vec::new();
         for chunk in chunks {
             projected.extend(projector.project(chunk)?);
         }
         projected.extend(projector.finish()?);
         Ok(projected)
+    }
+
+    fn project_events(events: &[JsonValue]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+        project_all(&[&sse(events)])
+    }
+
+    fn incomplete(mut events: Vec<JsonValue>, reason: &str) -> Vec<JsonValue> {
+        let terminal = events.last_mut().unwrap();
+        terminal["type"] = json!("response.incomplete");
+        terminal["response"]["status"] = json!("incomplete");
+        terminal["response"]["incomplete_details"] = json!({"reason": reason});
+        events
     }
 
     fn assert_rejected(body: &[u8], expected: &str) {
@@ -2076,191 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_is_independent_of_sse_chunk_boundaries() {
-        let bytes = openai_sse(&base_events());
-        let single = [&bytes[..]];
-        let split = [&bytes[..17], &bytes[17..103], &bytes[103..]];
-
-        let projected_a = project_all(responses_contract().unwrap(), &single).unwrap();
-        let projected_b = project_all(responses_contract().unwrap(), &split).unwrap();
-
-        assert_eq!(projected_a, projected_b);
-        assert_eq!(projected_a.len(), 3);
-        assert!(matches!(projected_a[0], ProjectedFetch::Event(_)));
-        assert!(matches!(projected_a[1], ProjectedFetch::Event(_)));
-        assert!(matches!(projected_a[2], ProjectedFetch::Terminal(_)));
-    }
-
-    #[test]
-    fn openai_sse_wire_grammar_is_closed() {
-        let mut created = base_events().remove(0);
-        created["sequence_number"] = json!(0);
-        let kind = created["type"].as_str().unwrap();
-        let data = serde_json::to_string(&created).unwrap();
-        let split_at = data.find(',').unwrap() + 1;
-        let cases = [
-            (
-                "comment",
-                format!(": ping\nevent: {kind}\ndata: {data}\n\n"),
-                "non-canonical SSE lines",
-            ),
-            (
-                "unknown line",
-                format!("event: {kind}\nid: hidden\ndata: {data}\n\n"),
-                "non-canonical SSE lines",
-            ),
-            (
-                "duplicate event line",
-                format!("event: {kind}\nevent: {kind}\ndata: {data}\n\n"),
-                "non-canonical SSE lines",
-            ),
-            (
-                "late event line",
-                format!("data: {data}\nevent: {kind}\n\n"),
-                "non-canonical SSE framing",
-            ),
-            (
-                "multiline data",
-                format!(
-                    "event: {kind}\ndata: {}\ndata: {}\n\n",
-                    &data[..split_at],
-                    &data[split_at..]
-                ),
-                "non-canonical SSE framing",
-            ),
-            (
-                "missing event line",
-                format!("data: {data}\n\n"),
-                "non-canonical SSE framing",
-            ),
-            ("empty frame", "\n\n".to_string(), "non-data SSE frame"),
-            (
-                "comment-only frame",
-                ": ping\n\n".to_string(),
-                "non-data SSE frame",
-            ),
-        ];
-
-        for (label, bytes, expected) in cases {
-            let mut projector = projector(responses_contract().unwrap());
-            let error = projector.project(bytes.as_bytes()).unwrap_err().to_string();
-            assert!(error.contains(expected), "{label}: {error}");
-        }
-    }
-
-    #[test]
-    fn openai_sse_requires_an_explicit_final_frame_delimiter() {
-        let mut bytes = openai_sse(&base_events());
-        bytes.truncate(bytes.len() - 2);
-        let mut projector = projector(responses_contract().unwrap());
-        projector.project(&bytes).unwrap();
-        let error = projector.finish().unwrap_err().to_string();
-        assert!(error.contains("blank-line frame delimiter"), "{error}");
-    }
-
-    #[test]
-    fn openai_requires_sequences_and_all_delta_indices() {
-        let mut events = base_events();
-        with_sequences(&mut events);
-        project_all(responses_contract().unwrap(), &[&openai_sse(&events)]).unwrap();
-
-        let mut missing_sequence = events.clone();
-        missing_sequence[3]
-            .as_object_mut()
-            .unwrap()
-            .remove("sequence_number");
-        let error =
-            project_all(responses_contract().unwrap(), &[&sse(&missing_sequence)]).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("requires integer sequence_number"),
-            "{error}"
-        );
-
-        let mut missing_index = events;
-        missing_index[3]
-            .as_object_mut()
-            .unwrap()
-            .remove("output_index");
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&missing_index)],
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("requires output_index and item_id")
-        );
-    }
-
-    #[test]
-    fn unknown_or_malformed_semantic_events_fail_closed() {
-        let mut unknown = base_events();
-        unknown[3]["type"] = json!("response.future_semantics.delta");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&unknown)]).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported Responses SSE event")
-        );
-
-        let mut unknown_field = base_events();
-        unknown_field[3]["account_state"] = json!("sentinel");
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&unknown_field)],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("unsupported field"));
-
-        let mut missing_id = base_events();
-        missing_id[5].as_object_mut().unwrap().remove("item_id");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&missing_id)]).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("requires output_index and item_id")
-        );
-    }
-
-    #[test]
-    fn upstream_failure_diagnostics_exclude_private_content() {
-        let created = base_events().remove(0);
-        for failed in [
-            json!({
-                "type": "response.failed",
-                "response": {
-                    "id": "resp_1",
-                    "object": "response",
-                    "status": "failed",
-                    "model": TEST_MODEL,
-                    "output": [],
-                    "error": {"message": format!("secret\n{}", "x".repeat(4_096))},
-                },
-            }),
-            json!({
-                "type": "error",
-                "code": "upstream_error",
-                "message": format!("secret\n{}", "y".repeat(4_096)),
-                "param": null,
-            }),
-        ] {
-            let mut projector = projector(responses_contract().unwrap());
-            let error = projector
-                .project(&openai_sse(&[created.clone(), failed]))
-                .unwrap_err();
-            let error = assert_bounded_projector_failure(error);
-            assert!(!error.contains('\n'), "{error:?}");
-            assert!(!error.contains("secret"), "{error}");
-        }
-    }
-
-    #[test]
-    fn attacker_controlled_fields_never_enter_projector_diagnostics() {
+    fn attacker_controlled_request_fields_never_enter_diagnostics() {
         let hostile = format!("secret{}", "🧨".repeat(1_024));
         let mut request = json!({"model": TEST_MODEL, "input": "hi"});
         request[&hostile] = JsonValue::Null;
@@ -2272,318 +1165,229 @@ mod tests {
             Err(error) => error,
         };
         assert!(!assert_bounded_projector_failure(error).contains("secret"));
-
-        let unknown_type = json!({"type": hostile.clone()});
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&[unknown_type])],
-        )
-        .unwrap_err();
-        assert!(!assert_bounded_projector_failure(error).contains("secret"));
-
-        let mut unknown_field = base_events().remove(0);
-        unknown_field
-            .as_object_mut()
-            .unwrap()
-            .insert(hostile.clone(), JsonValue::Null);
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&[unknown_field])],
-        )
-        .unwrap_err();
-        assert!(!assert_bounded_projector_failure(error).contains("secret"));
-
-        let mut malformed_discriminator = base_events();
-        malformed_discriminator[1]["item"]["type"] = json!(hostile.clone());
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&malformed_discriminator)],
-        )
-        .unwrap_err();
-        assert!(!assert_bounded_projector_failure(error).contains("secret"));
-
-        let mut incomplete = base_events();
-        incomplete[7]["item"]["status"] = json!("incomplete");
-        incomplete[8]["type"] = json!("response.incomplete");
-        incomplete[8]["response"]["status"] = json!("incomplete");
-        incomplete[8]["response"]["output"][0]["status"] = json!("incomplete");
-        incomplete[8]["response"]["incomplete_details"] = json!({"reason": hostile});
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&incomplete)]).unwrap_err();
-        assert!(!assert_bounded_projector_failure(error).contains("secret"));
     }
 
     #[test]
-    fn delta_done_item_and_terminal_representations_must_agree() {
-        let mut delta_done = base_events();
-        delta_done[5]["text"] = json!("hullo");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&delta_done)]).unwrap_err();
-        assert!(error.to_string().contains("deltas contradicted"));
+    fn projection_is_independent_of_sse_chunk_boundaries() {
+        let bytes = sse(&base_events());
+        let split = [&bytes[..17], &bytes[17..103], &bytes[103..]];
 
-        let mut item_done = base_events();
-        item_done[7]["item"] = message_item("msg_1", "completed", Some("hullo"));
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&item_done)]).unwrap_err();
-        assert!(
-            error.to_string().contains("contradicted streamed text"),
-            "{error}"
-        );
+        let projected = project_all(&[&bytes]).unwrap();
 
-        let mut terminal = base_events();
-        terminal[8]["response"]["output"][0] = message_item("msg_1", "completed", Some("hullo"));
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&terminal)]).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("terminal output contradicted streamed output item"),
-            "{error}"
-        );
+        assert_eq!(projected, project_all(&split).unwrap());
+        assert_eq!(projected.len(), 3);
+        assert!(matches!(projected[0], ProjectedFetch::Event(_)));
+        assert!(matches!(projected[1], ProjectedFetch::Event(_)));
+        assert!(matches!(projected[2], ProjectedFetch::Terminal(_)));
     }
 
     #[test]
-    fn semantic_items_require_the_exact_open_delta_done_lifecycle() {
-        let mut missing_part_added = base_events();
-        missing_part_added.remove(2);
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&missing_part_added)],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("outside an open content part"));
-
-        let mut missing_part_done = base_events();
-        missing_part_done.remove(6);
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&missing_part_done)],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("output_item.done contradicted"));
-
-        let mut missing_created_output = base_events();
-        missing_created_output[0]["response"]
-            .as_object_mut()
-            .unwrap()
-            .remove("output");
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&missing_created_output)],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("requires output array"));
-    }
-
-    #[test]
-    fn response_model_claim_must_be_present_and_stable() {
-        let mut missing = base_events();
-        missing[0]["response"]
-            .as_object_mut()
-            .unwrap()
-            .remove("model");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&missing)]).unwrap_err();
-        assert!(error.to_string().contains("requires string field `model`"));
-
-        let mut changed = base_events();
-        changed[8]["response"]["model"] = json!("different-model");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&changed)]).unwrap_err();
-        assert!(error.to_string().contains("contradicted response.created"));
-    }
-
-    #[test]
-    fn terminal_requires_consistent_output_and_preserves_usage_over_the_requested_bound() {
-        let mut missing = base_events();
-        missing[8]["response"]
-            .as_object_mut()
-            .unwrap()
-            .remove("output");
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&missing)]).unwrap_err();
-        assert!(error.to_string().contains("missing output array"));
-
-        let mut over_limit = base_events();
-        over_limit[8]["response"]["usage"] = json!({
-            "input_tokens": 1,
-            "output_tokens": 9,
-            "total_tokens": 10,
-        });
-        let projected =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&over_limit)]).unwrap();
-        let ProjectedFetch::Terminal(bytes) = projected.last().unwrap() else {
-            panic!("verified terminal");
+    fn projection_ignores_what_the_result_does_not_depend_on() {
+        let expected = project_events(&base_events()).unwrap();
+        let unknown_event = {
+            let mut events = base_events();
+            events.insert(
+                1,
+                json!({"type": "response.metadata", "metadata": {"x": 1}}),
+            );
+            events
         };
-        let hellas_rpc::fetch::FetchTerminalPayload::Finished { usage, .. } =
-            hellas_rpc::fetch::decode_fetch_terminal_payload(bytes).unwrap();
-        assert_eq!(usage.unwrap().output_tokens, Some(9));
-
-        let mut contradictory = base_events();
-        contradictory[8]["response"]["usage"]["total_tokens"] = json!(99);
-        let error = project_all(
-            responses_contract().unwrap(),
-            &[&openai_sse(&contradictory)],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("usage total contradicted"));
-    }
-
-    #[test]
-    fn terminal_is_deferred_until_eof_and_post_terminal_data_is_rejected() {
-        let bytes = openai_sse(&base_events());
-        let mut first = projector(responses_contract().unwrap());
-        let projected = first.project(&bytes).unwrap();
-        assert!(
-            !projected
-                .iter()
-                .any(|event| matches!(event, ProjectedFetch::Terminal(_)))
-        );
-        assert!(matches!(
-            first.finish().unwrap().as_slice(),
-            [ProjectedFetch::Terminal(_)]
-        ));
-
-        let mut post_terminal = projector(responses_contract().unwrap());
-        post_terminal.project(&bytes).unwrap();
-        let error = post_terminal.project(b"data: {}\n\n").unwrap_err();
-        assert!(error.to_string().contains("bytes after terminal"));
-
-        for suffix in [
-            b" ".as_slice(),
-            b"data: {\"type\":\"response.future".as_slice(),
-            b": ping\n\n".as_slice(),
+        let unknown_item = {
+            let mut events = base_events();
+            let item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
+            events.insert(
+                1,
+                json!({"type": "response.output_item.added", "output_index": 1, "item": item}),
+            );
+            events.insert(
+                2,
+                json!({"type": "response.output_item.done", "output_index": 1, "item": item}),
+            );
+            events
+        };
+        let unknown_field = {
+            let mut events = base_events();
+            for event in &mut events {
+                event["safety_buffering"] = json!(false);
+            }
+            events[0]["response"]["input_transformations"] = json!([]);
+            events[8]["response"]["usage"]["output_tokens_details"] =
+                json!({"reasoning_tokens": 0});
+            events
+        };
+        let missing_optional_field = {
+            let mut events = base_events();
+            for event in &mut events {
+                let event = event.as_object_mut().unwrap();
+                event.remove("item_id");
+                event.remove("content_index");
+            }
+            for index in [0, 8] {
+                let response = events[index]["response"].as_object_mut().unwrap();
+                for field in ["id", "object", "model", "output"] {
+                    response.remove(field);
+                }
+            }
+            events[1]["item"].as_object_mut().unwrap().remove("id");
+            events[7]["item"].as_object_mut().unwrap().remove("id");
+            events
+        };
+        for (label, events) in [
+            ("unknown event", unknown_event),
+            ("unknown item", unknown_item),
+            ("unknown field", unknown_field),
+            ("missing optional field", missing_optional_field),
         ] {
-            let mut with_suffix = bytes.clone();
-            with_suffix.extend_from_slice(suffix);
-            let mut projector = projector(responses_contract().unwrap());
-            assert!(projector.project(&with_suffix).is_err());
+            let projected =
+                project_events(&events).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(projected, expected, "{label}");
         }
     }
 
     #[test]
-    fn duplicate_terminal_or_missing_terminal_is_rejected() {
-        let mut duplicate = base_events();
-        duplicate.push(duplicate.last().unwrap().clone());
-        let mut projector = projector(responses_contract().unwrap());
-        let error = projector.project(&openai_sse(&duplicate)).unwrap_err();
-        assert!(error.to_string().contains("event after its terminal"));
-
-        let mut missing = base_events();
-        missing.pop();
-        let error =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&missing)]).unwrap_err();
-        assert!(error.to_string().contains("without verified terminal"));
-    }
-
-    #[test]
-    fn later_terminal_contradiction_never_yields_a_signed_completion() {
-        let events = base_events();
-        let prefix = openai_sse(&events[..8]);
-        let mut projector = projector(responses_contract().unwrap());
-
-        let streamed = projector.project(&prefix).unwrap();
-        assert_eq!(
-            streamed
-                .iter()
-                .filter(|event| matches!(event, ProjectedFetch::Event(_)))
-                .count(),
-            2
-        );
-
-        let mut contradictory: JsonValue = events[8].clone();
-        contradictory["response"]["output"][0] =
-            message_item("msg_1", "completed", Some("different"));
-        assert!(projector.project(&openai_sse(&[contradictory])).is_err());
-    }
-
-    #[test]
-    fn reasoning_and_function_calls_are_accumulated_and_cross_checked() {
-        let reasoning = |status: &str, text: &str| {
-            json!({
-                "type": "reasoning",
-                "id": "reason_1",
-                "status": status,
-                "summary": if text.is_empty() {
-                    Vec::<JsonValue>::new()
-                } else {
-                    vec![json!({"type":"summary_text","text":text})]
-                },
-            })
+    fn projection_fails_unless_the_stream_reaches_a_terminal_with_usage() {
+        // Vendor failure text never reaches the diagnostic.
+        let hostile = format!("secret\n{}", "🧨".repeat(1_024));
+        let no_terminal = {
+            let mut events = base_events();
+            events.pop();
+            events
         };
-        let function = |status: &str, arguments: &str| {
-            json!({
-                "type": "function_call",
-                "id": "item_call_1",
-                "call_id": "call_1",
-                "name": "lookup",
-                "arguments": arguments,
-                "status": status,
-            })
+        let failed = {
+            let mut events = base_events();
+            let terminal = events.last_mut().unwrap();
+            terminal["type"] = json!("response.failed");
+            terminal["response"]["error"] = json!({"message": hostile});
+            events
+        };
+        let error = {
+            let mut events = base_events();
+            *events.last_mut().unwrap() = json!({"type": "error", "message": hostile});
+            events
+        };
+        let missing_usage = {
+            let mut events = base_events();
+            events[8]["response"]
+                .as_object_mut()
+                .unwrap()
+                .remove("usage");
+            events
+        };
+        let missing_output_tokens = {
+            let mut events = base_events();
+            events[8]["response"]["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("output_tokens");
+            events
+        };
+        let continued = {
+            let mut events = base_events();
+            events.push(events[8].clone());
+            events
+        };
+        for (label, events, expected) in [
+            ("no terminal", no_terminal, "ended without a terminal"),
+            ("failed terminal", failed, "upstream Responses failure"),
+            ("error event", error, "upstream Responses failure"),
+            (
+                "incomplete for another reason",
+                incomplete(base_events(), &hostile),
+                "other than the output cap",
+            ),
+            ("missing usage", missing_usage, "no output token usage"),
+            (
+                "missing output tokens",
+                missing_output_tokens,
+                "no output token usage",
+            ),
+            (
+                "terminal repeated",
+                continued,
+                "continued after its terminal",
+            ),
+        ] {
+            let error = assert_bounded_projector_failure(project_events(&events).unwrap_err());
+            assert!(error.contains(expected), "{label}: {error}");
+            assert!(!error.contains("secret"), "{label}: {error}");
+        }
+    }
+
+    #[test]
+    fn incomplete_at_the_output_cap_keeps_usage_over_the_requested_bound() {
+        let mut events = incomplete(base_events(), "max_output_tokens");
+        events[8]["response"]["usage"]["output_tokens"] = json!(9);
+        let projected = project_events(&events).unwrap();
+        let ProjectedFetch::Terminal(bytes) = projected.last().unwrap() else {
+            panic!("terminal");
+        };
+        let hellas_rpc::fetch::FetchTerminalPayload::Finished {
+            stop_reason, usage, ..
+        } = hellas_rpc::fetch::decode_fetch_terminal_payload(bytes).unwrap();
+        assert_eq!(stop_reason, StopReason::MaxOutputTokens);
+        assert_eq!(usage.unwrap().output_tokens, Some(9));
+    }
+
+    #[test]
+    fn reasoning_and_function_calls_are_projected() {
+        let reasoning = |text: &str| {
+            json!({"type": "reasoning", "id": "reason_1", "status": "completed",
+                "summary": [{"type": "summary_text", "text": text}]})
+        };
+        let function = |arguments: &str| {
+            json!({"type": "function_call", "id": "item_call_1", "call_id": "call_1",
+                "name": "lookup", "arguments": arguments, "status": "completed"})
         };
         let events = vec![
-            json!({"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":TEST_MODEL,"output":[]}}),
-            json!({"type":"response.output_item.added","output_index":0,"item":reasoning("in_progress", "")}),
-            json!({"type":"response.reasoning_summary_part.added","item_id":"reason_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}),
+            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress","model":TEST_MODEL,"output":[]}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":reasoning("")}),
             json!({"type":"response.reasoning_summary_text.delta","item_id":"reason_1","output_index":0,"summary_index":0,"delta":"think"}),
-            json!({"type":"response.reasoning_summary_text.done","item_id":"reason_1","output_index":0,"summary_index":0,"text":"think"}),
-            json!({"type":"response.reasoning_summary_part.done","item_id":"reason_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"think"}}),
-            json!({"type":"response.output_item.done","output_index":0,"item":reasoning("completed", "think")}),
-            json!({"type":"response.output_item.added","output_index":1,"item":function("in_progress", "")}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning("think")}),
+            json!({"type":"response.output_item.added","output_index":1,"item":function("")}),
             json!({"type":"response.function_call_arguments.delta","item_id":"item_call_1","output_index":1,"delta":"{\"x\":"}),
             json!({"type":"response.function_call_arguments.delta","item_id":"item_call_1","output_index":1,"delta":"1}"}),
-            json!({"type":"response.function_call_arguments.done","item_id":"item_call_1","output_index":1,"name":"lookup","arguments":"{\"x\":1}"}),
-            json!({"type":"response.output_item.done","output_index":1,"item":function("completed", "{\"x\":1}")}),
-            json!({"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":TEST_MODEL,"output":[reasoning("completed", "think"),function("completed", "{\"x\":1}")],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}),
+            json!({"type":"response.function_call_arguments.done","item_id":"item_call_1","output_index":1,"arguments":"{\"x\":1}"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":function("{\"x\":1}")}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}),
         ];
 
-        let projected =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&events)]).unwrap();
-        assert_eq!(projected.len(), 6);
-        assert!(matches!(
-            projected.last(),
-            Some(ProjectedFetch::Terminal(_))
-        ));
-    }
-
-    #[test]
-    fn function_argument_events_reject_non_function_items_without_panicking() {
-        let prefix = vec![
-            json!({"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":TEST_MODEL,"output":[]}}),
-            json!({"type":"response.output_item.added","output_index":0,"item":message_item("msg_1", "in_progress", None)}),
-        ];
-        let cases = [
-            json!({"type":"response.function_call_arguments.delta","item_id":"msg_1","output_index":0,"delta":"{}"}),
-            json!({"type":"response.function_call_arguments.done","item_id":"msg_1","output_index":0,"name":"lookup","arguments":"{}"}),
-        ];
-
-        for event in cases {
-            let mut events = prefix.clone();
-            events.push(event);
-            let mut projector = projector(responses_contract().unwrap());
-            let error = projector.project(&openai_sse(&events)).unwrap_err();
-            assert!(
-                error.to_string().contains("non-function output item"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn well_shaped_incomplete_terminal_is_signed() {
-        let mut events = base_events();
-        events[7]["item"]["status"] = json!("incomplete");
-        events[8]["type"] = json!("response.incomplete");
-        events[8]["response"]["status"] = json!("incomplete");
-        events[8]["response"]["output"][0]["status"] = json!("incomplete");
-        events[8]["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
-
-        let projected =
-            project_all(responses_contract().unwrap(), &[&openai_sse(&events)]).unwrap();
-        assert!(matches!(
-            projected.last(),
-            Some(ProjectedFetch::Terminal(_))
-        ));
+        let projected = project_events(&events).unwrap();
+        let decoded: Vec<OutputEvent> = projected[..projected.len() - 1]
+            .iter()
+            .map(|event| {
+                let ProjectedFetch::Event(bytes) = event else {
+                    panic!("event before terminal");
+                };
+                hellas_rpc::fetch::decode_fetch_event_payload(bytes).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                OutputEvent::TextDelta {
+                    index: 0,
+                    delta: "think".into(),
+                    channel: TextChannel::Reasoning,
+                },
+                OutputEvent::ToolCallStart(ToolCallStart {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    name: "lookup".into(),
+                }),
+                OutputEvent::ToolCallArgumentsDelta(ToolCallArgumentsDelta {
+                    index: 0,
+                    delta: "{\"x\":".into(),
+                }),
+                OutputEvent::ToolCallArgumentsDelta(ToolCallArgumentsDelta {
+                    index: 0,
+                    delta: "1}".into(),
+                }),
+                OutputEvent::ToolCallEnd(ToolCallEnd {
+                    index: 0,
+                    arguments: json!({"x": 1}),
+                }),
+            ]
+        );
     }
 
     #[test]

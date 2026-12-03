@@ -1,14 +1,13 @@
 //! An operator's HTTPS template. Repair belongs to the signing client; a
 //! provider only compares the already signed request with these terms.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::{
-    HttpFetchRequest, HttpRequestError, HttpTls, MAX_HTTP_RESPONSE_BYTES,
-};
+use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, MAX_HTTP_RESPONSE_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use crate::model::http_usage::AccountingProfile;
+use hellas_rpc::protocol::invocation::fetch::TemplateError;
 
 /// Exact model identifiers allowed on one existing HTTPS path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,34 +34,6 @@ pub struct HttpsResource {
     /// Unlisted paths retain their existing unrestricted model behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy: Option<Vec<PathModelPolicy>>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-pub enum TemplateError {
-    #[error("request model is outside the resource policy")]
-    Model,
-    #[error("request settings are outside the resource policy")]
-    Settings,
-    #[error("HTTPS origin mismatch")]
-    Origin,
-    #[error("HTTPS path or method mismatch")]
-    PathMethod,
-    #[error("HTTPS trust roots or pins mismatch")]
-    Tls,
-    #[error("invalid request headers")]
-    Headers,
-    #[error("invalid generation bound")]
-    GenerationCap,
-    #[error("invalid streaming usage request")]
-    StreamUsage,
-    #[error("response byte limit exceeds resource ceiling")]
-    ResponseCap,
-    #[error("malformed resource request")]
-    Malformed,
-}
-impl From<HttpRequestError> for TemplateError {
-    fn from(_: HttpRequestError) -> Self {
-        Self::Malformed
-    }
 }
 impl HttpsResource {
     pub fn validate(&self) -> Result<(), TemplateError> {
@@ -199,8 +170,8 @@ impl HttpsResource {
         let encoding = request_encoding(request)?;
         let decoded = crate::model::http_usage::decode_request_body(encoding, &body)
             .map_err(|_| TemplateError::Malformed)?;
-        let body: Value = crate::model::http_usage::unique_json(&decoded)
-            .map_err(|_| TemplateError::Malformed)?;
+        let body: Value =
+            hellas_rpc::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
         if let Some(policy) = policy {
             let model = crate::model::http_usage::request_model(&body)
                 .map_err(|_| TemplateError::Model)?
@@ -270,8 +241,8 @@ impl HttpsResource {
         let decoded =
             crate::model::http_usage::decode_request_body(request_encoding(request)?, &raw)
                 .map_err(|_| TemplateError::Malformed)?;
-        let mut body: Value = crate::model::http_usage::unique_json(&decoded)
-            .map_err(|_| TemplateError::Malformed)?;
+        let mut body: Value =
+            hellas_rpc::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
         let object = body.as_object_mut().ok_or(TemplateError::Malformed)?;
         let field = if self.accounting == AccountingProfile::OpenaiChat {
             "max_tokens"

@@ -20,7 +20,7 @@ use commonware_consensus::{
         standard::{Deferred, Standard},
     },
     simplex::{self, config::ForwardingPolicy, elector::RoundRobin},
-    types::{Epoch, FixedEpocher, View, ViewDelta},
+    types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::deal;
 use commonware_cryptography::{Digestible as _, Signer, ed25519};
@@ -31,7 +31,7 @@ use commonware_glue::stateful::{
 };
 use commonware_p2p::{AddressableManager, authenticated::lookup};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
+use commonware_runtime::{Clock, Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
 use commonware_storage::mmr;
 use commonware_utils::{N3f1, NZU64, ordered::Set};
 use futures::FutureExt;
@@ -39,7 +39,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::io;
 use std::sync::atomic::AtomicI64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -56,6 +56,14 @@ const PROBE_WAIT: Duration = Duration::from_secs(30);
 /// How long the floor probe waits for f + 1 replies before asking again.
 const PROBE_RETRY: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first wait before redialling a relay that failed or disconnected.
+const RELAY_RETRY_MIN: Duration = Duration::from_secs(1);
+/// Redials back off to the chain's shared reconnect cap.
+const RELAY_RETRY_MAX: Duration =
+    Duration::from_millis(crate::node::replication::MAX_RETRY_DELAY_MS);
+/// A relay connection that lasted this long was healthy: losing it restarts
+/// the backoff at its minimum.
+const RELAY_HEALTHY: Duration = Duration::from_secs(60);
 
 fn random_private_key() -> ed25519::PrivateKey {
     let mut raw = [0u8; 32];
@@ -574,6 +582,37 @@ mod genesis_allocation_tests {
     use crate::domain::SettlementKey;
 
     #[test]
+    fn shipped_devnet_payload_matches_genesis() {
+        crate::execution::test_support::run_qmdb(|runtime| async move {
+            let profile = hellas_genesis::ChainProfile::known(hellas_genesis::Chain::Devnet);
+            let genesis = profile.genesis();
+            let leader = genesis
+                .validators
+                .iter()
+                .map(|validator| {
+                    PublicKey::decode(hex::decode(&validator.public_key).unwrap().as_slice())
+                        .unwrap()
+                })
+                .min()
+                .unwrap();
+            let app = Application::new(
+                runtime.child("shipped_genesis"),
+                crate::domain::network_id(genesis).unwrap(),
+                crate::genesis_digest(genesis),
+                leader,
+                crate::config::genesis_allocations(genesis).unwrap(),
+                "chain",
+                ApplicationConfig::default(),
+            )
+            .await;
+            assert_eq!(
+                hex::encode(app.genesis_block().digest()),
+                hellas_genesis::HELLAS_DEVNET_GENESIS_PAYLOAD.trim(),
+            );
+        });
+    }
+
+    #[test]
     fn generated_network_exports_public_trust_bound_to_exact_genesis() {
         use commonware_cryptography::{Hasher as _, Sha256};
         let directory = tempfile::tempdir().unwrap();
@@ -979,13 +1018,16 @@ fn run(
             "seconds since the validator process started",
             uptime_gauge.clone(),
         );
-        let boot = Instant::now();
-        ::tokio::spawn(async move {
-            #[expect(clippy::disallowed_methods, reason = "inventory class C: deliberate uptime metric timer")]
-            let mut tick = ::tokio::time::interval(Duration::from_secs(1));
+        let boot = context.current();
+        context.child("uptime").spawn(move |context| async move {
+            // Each second is a deadline from boot, so a late wake cannot drift it.
+            let mut seconds = 0;
             loop {
-                tick.tick().await;
-                uptime_gauge.set(boot.elapsed().as_secs() as i64);
+                seconds += 1;
+                context
+                    .sleep_until(boot + Duration::from_secs(seconds))
+                    .await;
+                uptime_gauge.set(seconds as i64);
             }
         });
 
@@ -1049,13 +1091,17 @@ fn run(
         // a floor. Reachability must not bypass probing a larger committee.
         let has_other_validator = scheme.participants().iter().any(|key| key != &me);
         if plan.may_state_sync() && has_other_validator {
-            match ::tokio::time::timeout(PROBE_WAIT, probe_mailbox.subscribe()).await {
-                Ok(Ok(floor)) => {
+            let floor = ::tokio::select! {
+                floor = probe_mailbox.subscribe() => Some(floor),
+                () = context.sleep(PROBE_WAIT) => None,
+            };
+            match floor {
+                Some(Ok(floor)) => {
                     info!(round = ?floor.round(), "state syncing from a peer-certified floor");
                     plan = plan.with_floor(floor);
                 }
-                Ok(Err(_)) => panic!("floor probe stopped"),
-                Err(_) => info!("no peer offered a finalization; starting from genesis"),
+                Some(Err(_)) => panic!("floor probe stopped"),
+                None => info!("no peer offered a finalization; starting from genesis"),
             }
         }
         crate::execution::pipeline::verify_floor(&plan, &trust)
@@ -1071,6 +1117,8 @@ fn run(
             plan.marshal_start(genesis_block.clone()),
             trust,
             epocher.clone(),
+            #[cfg(feature = "indexer-api")]
+            None,
         )
         .await;
         let marshal_mailbox = chain_indexer.marshal.clone();
@@ -1143,13 +1191,9 @@ fn run(
             archive_blocks,
         );
 
-        let (finalized_tx, finalized) = ::tokio::sync::watch::channel(View::zero());
         let deferred = Deferred::new(
             context.child("deferred"),
-            crate::block_time::AwaitBlockTime {
-                inner: stateful_mailbox.clone(),
-                finalized,
-            },
+            stateful_mailbox.clone(),
             marshal_mailbox.clone(),
             epocher,
         );
@@ -1160,11 +1204,7 @@ fn run(
             blocker: oracle.clone(),
             automaton: deferred.clone(),
             relay: deferred,
-            reporter: ActivityReporter::new(
-                marshal_mailbox.clone(),
-                activity_tx.clone(),
-                finalized_tx,
-            ),
+            reporter: ActivityReporter::new(marshal_mailbox.clone(), activity_tx.clone()),
             strategy: Sequential,
             partition: format!("{partition_prefix}-simplex"),
             mailbox_size,
@@ -1245,8 +1285,9 @@ fn run(
             databases.clone(),
             crate::ConsensusVerifier::new(&consensus_info, genesis_digest)
                 .expect("provisioned consensus identity"),
+            context.child("chain_sync"),
         ));
-        let light_client_rpc_state = LightClientRpcState::default();
+        let light_client_rpc_state = LightClientRpcState::new(context.child("light_client"));
         let light_client_server_handle = if let Some(addr) = validator_config.light_client_bind {
             Some(
                 spawn_light_client_server(
@@ -1273,10 +1314,10 @@ fn run(
                 let light_client = light_client.clone();
                 let activity_tx = activity_tx.clone();
                 let rpc_state = light_client_rpc_state.clone();
-                ::tokio::spawn(async move {
-                    let mut retry = Duration::from_secs(1);
+                context.child("relay").spawn(move |context| async move {
+                    let mut retry = RELAY_RETRY_MIN;
                     loop {
-                        let connected_at = Instant::now();
+                        let connected_at = context.current();
                         info!(%relay_url, "connecting light client relay");
                         match serve_light_client_relay(
                             &relay_url,
@@ -1293,14 +1334,11 @@ fn run(
                                 warn!(%relay_url, %error, "light client relay connection failed");
                             }
                         }
-                        let next_retry = if connected_at.elapsed() >= Duration::from_secs(60) {
-                            Duration::from_secs(1)
-                        } else {
-                            retry.saturating_mul(2).min(Duration::from_secs(30))
-                        };
-                        #[expect(clippy::disallowed_methods, reason = "inventory class C: exponential backoff after relay disconnect or failure")]
-                        ::tokio::time::sleep(retry).await;
-                        retry = next_retry;
+                        if context.current() >= connected_at + RELAY_HEALTHY {
+                            retry = RELAY_RETRY_MIN;
+                        }
+                        context.sleep(retry).await;
+                        retry = retry.saturating_mul(2).min(RELAY_RETRY_MAX);
                     }
                 })
             })

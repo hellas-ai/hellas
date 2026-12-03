@@ -8,8 +8,8 @@ let
 
   chainRpcPort = 31246;
   chainOwner = "wic3EQ9UxhwPSctsVsqdK9fpqivx6bMLpZZEyVD3MYeH";
-  chainSettlementMaker = "21tzoXVq7aGx61bNRTPDVn9hJhszdDA4CPcp9LYZL8ffT";
-  chainSettlementTaker = "236h7pukvqi6u8ADu53erbWyLYXNyNEuB9BRNMXtVKUfZ";
+  chainSettlementSideA = "21tzoXVq7aGx61bNRTPDVn9hJhszdDA4CPcp9LYZL8ffT";
+  chainSettlementSideB = "236h7pukvqi6u8ADu53erbWyLYXNyNEuB9BRNMXtVKUfZ";
   chainSettlementNative = "jesTu2BpszP8DKSoi1R5G6ggjHrsrVnboLdx6V47vkoR";
 
   mkBaseNode = hellasPackage: {
@@ -232,8 +232,8 @@ in
         validatorLog = "/tmp/chain-settlement/validator.log";
         followerLog = "/tmp/chain-settlement/follower.log";
         allocations = [
-          "${chainSettlementMaker}:100"
-          "${chainSettlementTaker}:50"
+          "${chainSettlementSideA}:100"
+          "${chainSettlementSideB}:50"
           "${chainSettlementNative}:50"
         ];
         validatorSeed = 17;
@@ -243,8 +243,8 @@ in
       }}
       import re
 
-      maker = "${chainSettlementMaker}"
-      taker = "${chainSettlementTaker}"
+      side_a = "${chainSettlementSideA}"
+      side_b = "${chainSettlementSideB}"
       native = "${chainSettlementNative}"
 
       def coin_map(owner):
@@ -361,46 +361,46 @@ in
               ) from err
 
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
-          "> /tmp/chain-settlement/maker.key"
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
+          "> /tmp/chain-settlement/side_a.key"
       )
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000002\\n' "
-          "> /tmp/chain-settlement/taker.key"
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000002\\n' "
+          "> /tmp/chain-settlement/side_b.key"
       )
       machine.succeed(
-          "printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
+          "umask 077; printf '0000000000000000000000000000000000000000000000000000000000000001\\n' "
           "> /tmp/chain-settlement/native.key"
       )
       # Scenario A: two genesis P-256 owners open with WebAuthn and mutually close.
-      maker_genesis = wait_coin(maker, 100)
-      taker_genesis = wait_coin(taker, 50)
+      side_a_genesis = wait_coin(side_a, 100)
+      side_b_genesis = wait_coin(side_b, 50)
       native_coin = wait_coin(native, 50)
       height = int(latest_block()["height"])
       baseline = follower_height()
       opened = machine.succeed(
           f"{home} {cli} chain open --rpc {rpc} {trust_args} "
-          "--maker-key /tmp/chain-settlement/maker.key --maker-auth webauthn "
-          "--taker-key /tmp/chain-settlement/taker.key --taker-auth webauthn "
-          f"--maker-funding {maker_genesis} --taker-funding {taker_genesis} "
+          "--side-a-key /tmp/chain-settlement/side_a.key --side-a-auth webauthn "
+          "--side-b-key /tmp/chain-settlement/side_b.key --side-b-auth webauthn "
+          f"--side-a-funding {side_a_genesis} --side-b-funding {side_b_genesis} "
           f"--protocol 1 --timeout {height + 1000000} "
-          f"--timeout-payout {maker}:100 --timeout-payout {taker}:50"
+          f"--timeout-payout {side_a}:100 --timeout-payout {side_b}:50"
       )
       edge_a = parse_fields(opened)["edge_id"]
       wait_edge(edge_a, True)
       wait_follower(baseline)
       edge_state = edge_output(edge_a)
-      assert f"maker {maker}" in edge_state.splitlines(), edge_state
-      assert f"taker {taker}" in edge_state.splitlines(), edge_state
+      assert f"side_a {side_a}" in edge_state.splitlines(), edge_state
+      assert f"side_b {side_b}" in edge_state.splitlines(), edge_state
 
       # A close may pay only its committed owners. Keep this invalid request
       # value-conserving so it exercises the third-owner restriction.
-      balances_before = {owner: coin_map(owner)[0] for owner in [maker, taker, native]}
+      balances_before = {owner: coin_map(owner)[0] for owner in [side_a, side_b, native]}
       refused = machine.succeed(
           f"{home} {cli} chain close --rpc {rpc} {trust_args} --edge-id {edge_a} --kind mutual "
-          f"--payout {maker}:80 --payout {taker}:20 --payout {native}:50 "
-          "--maker-key /tmp/chain-settlement/maker.key --maker-auth webauthn "
-          "--taker-key /tmp/chain-settlement/taker.key --taker-auth webauthn"
+          f"--payout {side_a}:80 --payout {side_b}:20 --payout {native}:50 "
+          "--side-a-key /tmp/chain-settlement/side_a.key --side-a-auth webauthn "
+          "--side-b-key /tmp/chain-settlement/side_b.key --side-b-auth webauthn"
       )
       assert "enqueued, pending inclusion" in refused.splitlines(), refused
       refusal_height = int(latest_block()["height"])
@@ -421,14 +421,14 @@ in
       baseline = follower_height()
       machine.succeed(
           f"{home} {cli} chain close --rpc {rpc} {trust_args} --edge-id {edge_a} --kind mutual "
-          f"--payout {maker}:80 --payout {taker}:70 "
-          "--maker-key /tmp/chain-settlement/maker.key --maker-auth webauthn "
-          "--taker-key /tmp/chain-settlement/taker.key --taker-auth webauthn"
+          f"--payout {side_a}:80 --payout {side_b}:70 "
+          "--side-a-key /tmp/chain-settlement/side_a.key --side-a-auth webauthn "
+          "--side-b-key /tmp/chain-settlement/side_b.key --side-b-auth webauthn"
       )
       wait_edge(edge_a, False)
       wait_follower(baseline)
-      maker_coin = wait_coin(maker, 80)
-      assert wait_coin(taker, 70)
+      side_a_coin = wait_coin(side_a, 80)
+      assert wait_coin(side_b, 70)
       assert wait_coin(native, 50) == native_coin
 
       # Scenario B: the native genesis coin funds an all-native edge and close.
@@ -436,9 +436,9 @@ in
       baseline = follower_height()
       opened = machine.succeed(
           f"{home} {cli} chain open --rpc {rpc} {trust_args} "
-          "--maker-key /tmp/chain-settlement/native.key --maker-auth native "
-          "--taker-key /tmp/chain-settlement/native.key --taker-auth native "
-          f"--maker-funding {native_coin} --protocol 2 --timeout {height + 1000000} "
+          "--side-a-key /tmp/chain-settlement/native.key --side-a-auth native "
+          "--side-b-key /tmp/chain-settlement/native.key --side-b-auth native "
+          f"--side-a-funding {native_coin} --protocol 2 --timeout {height + 1000000} "
           f"--timeout-payout {native}:50"
       )
       edge_b = parse_fields(opened)["edge_id"]
@@ -449,8 +449,8 @@ in
       machine.succeed(
           f"{home} {cli} chain close --rpc {rpc} {trust_args} --edge-id {edge_b} --kind mutual "
           f"--payout {native}:50 "
-          "--maker-key /tmp/chain-settlement/native.key --maker-auth native "
-          "--taker-key /tmp/chain-settlement/native.key --taker-auth native"
+          "--side-a-key /tmp/chain-settlement/native.key --side-a-auth native "
+          "--side-b-key /tmp/chain-settlement/native.key --side-b-auth native"
       )
       wait_edge(edge_b, False)
       wait_follower(baseline)
@@ -462,10 +462,10 @@ in
       baseline = follower_height()
       opened = machine.succeed(
           f"{home} {cli} chain open --rpc {rpc} {trust_args} "
-          "--maker-key /tmp/chain-settlement/maker.key --maker-auth webauthn "
-          "--taker-key /tmp/chain-settlement/taker.key --taker-auth webauthn "
-          f"--maker-funding {maker_coin} --protocol 3 --timeout {timeout} "
-          f"--timeout-payout {maker}:80 --terms-out /tmp/chain-settlement/timeout.terms"
+          "--side-a-key /tmp/chain-settlement/side_a.key --side-a-auth webauthn "
+          "--side-b-key /tmp/chain-settlement/side_b.key --side-b-auth webauthn "
+          f"--side-a-funding {side_a_coin} --protocol 3 --timeout {timeout} "
+          f"--timeout-payout {side_a}:80 --terms-out /tmp/chain-settlement/timeout.terms"
       )
       edge_c = parse_fields(opened)["edge_id"]
       wait_edge(edge_c, True)
@@ -476,11 +476,11 @@ in
       baseline = follower_height()
       machine.succeed(
           f"{home} {cli} chain close --rpc {rpc} {trust_args} --edge-id {edge_c} --kind timeout "
-          f"--payout {maker}:80 --terms-file /tmp/chain-settlement/timeout.terms"
+          f"--payout {side_a}:80 --terms-file /tmp/chain-settlement/timeout.terms"
       )
       wait_edge(edge_c, False)
       wait_follower(baseline)
-      assert wait_coin(maker, 80)
+      assert wait_coin(side_a, 80)
 
     '';
   };

@@ -1,6 +1,6 @@
 //! Capacity follows an invocation from queue admission through worker teardown.
 use super::BackendFault;
-use std::{future::Future, sync::Arc, time::Instant};
+use std::{future::Future, sync::Arc, time::SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 mod cancellation;
 pub use cancellation::{CancelOnFailure, Cancellation};
@@ -152,7 +152,7 @@ impl WorkAdmission {
 
     pub fn grant(
         permit: WorkPermit,
-        deadline: Instant,
+        deadline: SystemTime,
         cancellation: Cancellation,
         dispatch: impl Future<Output = Result<(), BackendFault>> + Send + 'static,
     ) -> Self {
@@ -196,7 +196,7 @@ pub struct AdmittedWork {
 enum Funding {
     Payment,
     Grant {
-        deadline: Instant,
+        deadline: SystemTime,
         cancellation: Cancellation,
         dispatch: Dispatch,
     },
@@ -221,7 +221,7 @@ impl AdmittedWork {
     }
 
     /// A queued grant can expire or be revoked before it owns an active worker.
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<SystemTime> {
         match &self.funding {
             Funding::Payment => None,
             Funding::Grant { deadline, .. } => Some(*deadline),
@@ -237,7 +237,9 @@ impl AdmittedWork {
     }
 
     /// Durably authorize dispatch before any backend preparation or execution.
-    pub async fn dispatch(self) -> Result<RunningWork, BackendFault> {
+    /// A grant whose deadline has passed at `now` is not dispatched. A write
+    /// that outlives the deadline is refused by [`RunningWork::check_active`].
+    pub async fn dispatch(self, now: SystemTime) -> Result<RunningWork, BackendFault> {
         if self
             .permit
             .stop
@@ -246,7 +248,6 @@ impl AdmittedWork {
         {
             return Err(AdmissionError::Cancelled.into());
         }
-        let started = Instant::now();
         let (deadline, cancellation) = match self.funding {
             Funding::Payment => (None, None),
             Funding::Grant {
@@ -257,22 +258,18 @@ impl AdmittedWork {
                 if cancellation.is_cancelled() {
                     return Err(AdmissionError::Cancelled.into());
                 }
-                if started >= deadline {
+                if now >= deadline {
                     return Err(AdmissionError::Deadline.into());
                 }
                 dispatch.await?;
                 if cancellation.is_cancelled() {
                     return Err(AdmissionError::Cancelled.into());
                 }
-                if Instant::now() >= deadline {
-                    return Err(AdmissionError::Deadline.into());
-                }
                 (Some(deadline), Some(cancellation))
             }
         };
         Ok(RunningWork {
             _permit: self.permit,
-            started,
             deadline,
             cancellation,
         })
@@ -283,27 +280,20 @@ impl AdmittedWork {
 #[derive(Debug)]
 pub struct RunningWork {
     _permit: WorkPermit,
-    started: Instant,
-    deadline: Option<Instant>,
+    deadline: Option<SystemTime>,
     cancellation: Option<Cancellation>,
 }
 impl RunningWork {
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<SystemTime> {
         self.deadline
-    }
-    /// The signed grant deadline; work funded without one stops after `fallback`.
-    pub fn deadline_or(&self, fallback: std::time::Duration) -> Instant {
-        self.deadline.unwrap_or(self.started + fallback)
-    }
-    pub fn elapsed_millis(&self) -> u64 {
-        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
     /// Wait for authority cancellation without releasing physical ownership.
     /// Paid work retains its settlement duty and has no grant cancellation signal.
     pub async fn cancelled(&self) {
         cancelled(self.cancellation.clone(), self._permit.stop.clone()).await;
     }
-    pub fn check_active(&self) -> Result<(), BackendFault> {
+    /// Whether the work may still run at `now`: neither cancelled nor past its deadline.
+    pub fn check_active(&self, now: SystemTime) -> Result<(), BackendFault> {
         if self
             .cancellation
             .as_ref()
@@ -316,10 +306,7 @@ impl RunningWork {
         {
             return Err(AdmissionError::Cancelled.into());
         }
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
             Err(AdmissionError::Deadline.into())
         } else {
             Ok(())
@@ -351,6 +338,10 @@ mod tests {
     };
     use tokio::sync::Semaphore;
 
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
     fn permit(capacity: &Arc<Semaphore>, domain: CapacityDomain) -> WorkPermit {
         WorkPermit::new(domain, capacity.clone().try_acquire_owned().unwrap())
     }
@@ -375,7 +366,7 @@ mod tests {
         capacity.add_permits(1);
         let admitted = waiting.await.unwrap();
         assert_eq!(capacity.available_permits(), 0);
-        let running = admitted.dispatch().await.unwrap();
+        let running = admitted.dispatch(at(0)).await.unwrap();
         assert_eq!(capacity.available_permits(), 0);
         drop(running);
         assert_eq!(capacity.available_permits(), 1);
@@ -390,7 +381,7 @@ mod tests {
             let (commit, committed) = tokio::sync::oneshot::channel();
             let admission = WorkAdmission::grant(
                 permit(&capacity, CapacityDomain::Fetch),
-                Instant::now() + Duration::from_secs(10),
+                at(10),
                 Cancellation::new(),
                 async move {
                     committed.await.unwrap();
@@ -405,7 +396,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!dispatched.load(Ordering::SeqCst));
-            let mut dispatch = Box::pin(admitted.dispatch());
+            let mut dispatch = Box::pin(admitted.dispatch(at(0)));
             assert!(futures::poll!(&mut dispatch).is_pending());
             assert_eq!(capacity.available_permits(), 0);
             assert!(!dispatched.load(Ordering::SeqCst));
@@ -426,36 +417,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_grant_deadlines_are_not_clamped_to_the_payment_fallback() {
-        let capacity = Arc::new(Semaphore::new(2));
-        let fallback = Duration::from_secs(90);
-        let signed = Instant::now() + Duration::from_secs(20 * 60);
-        let running = WorkAdmission::grant(
-            permit(&capacity, CapacityDomain::Fetch),
-            signed,
-            Cancellation::new(),
-            async { Ok(()) },
-        )
-        .reserve(CapacityDomain::Fetch, async { panic!("reserved twice") })
-        .await
-        .unwrap()
-        .dispatch()
-        .await
-        .unwrap();
-        assert_eq!(running.deadline_or(fallback), signed);
-        let paid = AdmittedWork::payment(permit(&capacity, CapacityDomain::Fetch))
-            .dispatch()
-            .await
-            .unwrap();
-        assert!(paid.deadline_or(fallback) <= Instant::now() + fallback);
-    }
-
-    #[tokio::test]
     async fn expired_grants_release_capacity_without_dispatching() {
         let capacity = Arc::new(Semaphore::new(1));
         let admission = WorkAdmission::grant(
             permit(&capacity, CapacityDomain::Gpu),
-            Instant::now(),
+            at(10),
             Cancellation::new(),
             async { panic!("expired grant dispatched") },
         );
@@ -463,49 +429,43 @@ mod tests {
             .reserve(CapacityDomain::Gpu, async { panic!("reserved twice") })
             .await
             .unwrap();
-        let error = admitted.dispatch().await.unwrap_err();
+        let error = admitted.dispatch(at(10)).await.unwrap_err();
         assert!(matches!(
             error.source().unwrap().downcast_ref::<AdmissionError>(),
             Some(AdmissionError::Deadline)
         ));
         assert_eq!(capacity.available_permits(), 1);
 
-        // A write can finish after the grant expires. It must not return an
-        // execution permit even though its dispatch record is now durable.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let completed = Arc::new(AtomicBool::new(false));
-        let observed = completed.clone();
+        // A write can finish after the grant expires. It must not leave a
+        // running permit even though its dispatch record is now durable.
         let admitted = WorkAdmission::grant(
             permit(&capacity, CapacityDomain::Gpu),
-            deadline,
+            at(10),
             Cancellation::new(),
-            async move {
-                tokio::time::sleep_until(deadline.into()).await;
-                observed.store(true, Ordering::SeqCst);
-                Ok(())
-            },
+            async { Ok(()) },
         )
         .reserve(CapacityDomain::Gpu, async { panic!("reserved twice") })
         .await
         .unwrap();
-        let error = admitted.dispatch().await.unwrap_err();
-        assert!(completed.load(Ordering::SeqCst));
+        let running = admitted.dispatch(at(9)).await.unwrap();
+        let error = running.check_active(at(10)).unwrap_err();
         assert!(matches!(
             error.source().unwrap().downcast_ref::<AdmissionError>(),
             Some(AdmissionError::Deadline)
         ));
+        drop(running);
         assert_eq!(capacity.available_permits(), 1);
     }
 
     #[tokio::test]
     async fn cancellation_survives_dispatch_and_keeps_capacity_until_teardown() {
-        for at in ["queued", "committing", "running"] {
+        for stage in ["queued", "committing", "running"] {
             let capacity = Arc::new(Semaphore::new(1));
             let cancellation = Cancellation::new();
             let (commit, committed) = tokio::sync::oneshot::channel();
             let admitted = WorkAdmission::grant(
                 permit(&capacity, CapacityDomain::Fetch),
-                Instant::now() + Duration::from_secs(30),
+                at(30),
                 cancellation.clone(),
                 async {
                     committed.await.unwrap();
@@ -515,13 +475,13 @@ mod tests {
             .reserve(CapacityDomain::Fetch, async { panic!("reserved twice") })
             .await
             .unwrap();
-            if at == "queued" {
+            if stage == "queued" {
                 cancellation.cancel();
-                assert!(admitted.dispatch().await.is_err());
+                assert!(admitted.dispatch(at(0)).await.is_err());
             } else {
-                let mut dispatch = Box::pin(admitted.dispatch());
+                let mut dispatch = Box::pin(admitted.dispatch(at(0)));
                 assert!(futures::poll!(&mut dispatch).is_pending());
-                if at == "committing" {
+                if stage == "committing" {
                     cancellation.cancel();
                     assert!(futures::poll!(&mut dispatch).is_pending());
                     assert_eq!(capacity.available_permits(), 0);
@@ -530,12 +490,12 @@ mod tests {
                 } else {
                     commit.send(()).unwrap();
                     let running = dispatch.await.unwrap();
-                    assert!(running.check_active().is_ok());
+                    assert!(running.check_active(at(0)).is_ok());
                     let mut waiting = Box::pin(running.cancelled());
                     assert!(futures::poll!(&mut waiting).is_pending());
                     cancellation.cancel();
                     waiting.await;
-                    assert!(running.check_active().is_err());
+                    assert!(running.check_active(at(0)).is_err());
                     assert_eq!(capacity.available_permits(), 0);
                     drop(running);
                 }
@@ -587,10 +547,10 @@ mod tests {
             .await
             .unwrap();
             if dispatched {
-                let running = admitted.dispatch().await.unwrap();
+                let running = admitted.dispatch(at(0)).await.unwrap();
                 stop.cancel();
                 running.cancelled().await;
-                assert!(running.check_active().is_err());
+                assert!(running.check_active(at(0)).is_err());
                 assert!(retained.upgrade().is_some());
                 assert_eq!(capacity.available_permits(), 0);
                 drop(running);
@@ -598,7 +558,7 @@ mod tests {
                 stop.cancel();
                 admitted.cancelled().await;
                 assert!(retained.upgrade().is_some());
-                assert!(admitted.dispatch().await.is_err());
+                assert!(admitted.dispatch(at(0)).await.is_err());
             }
             assert!(retained.upgrade().is_none());
             assert_eq!(capacity.available_permits(), 1);

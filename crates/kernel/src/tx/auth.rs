@@ -138,7 +138,7 @@ impl Decode for WebAuthnAssertion {
 /// Party-key authorization over a canonical payload hash.
 ///
 /// This is a witness envelope, not a separate identity. The verifier checks
-/// each variant against the maker/taker key committed in [`crate::Terms`],
+/// each variant against the side key committed in [`crate::Terms`],
 /// for both edge opens ([`crate::Tx::open_hash`]) and cooperative closes
 /// ([`crate::Tx::payload_hash`]).
 #[allow(

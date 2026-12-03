@@ -2,6 +2,7 @@
 //! provider credentials are origin-scoped and held in memory.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -31,6 +32,8 @@ pub use config::{
 };
 
 const CHUNK_BYTES: usize = 16 * 1024;
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the response body may go without producing a byte.
 const IDLE: Duration = Duration::from_secs(90);
 
 /// Exact DNS names (not suffixes/wildcards). Empty allows any public host.
@@ -65,12 +68,14 @@ impl std::fmt::Debug for HttpCredential {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpFetchProvider {
     environment: ContentId,
     policy: HttpEgressPolicy,
     credentials: Arc<Vec<HttpCredential>>,
     clients: Arc<clients::Clients>,
+    /// Resolves refreshable credentials and times DNS and idle responses.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
 fn fault(message: &'static str) -> FetchProviderError {
@@ -81,6 +86,7 @@ impl HttpFetchProvider {
     pub fn new(
         policy: HttpEgressPolicy,
         credentials: Vec<HttpCredential>,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<Self, FetchProviderError> {
         if policy.allow_private_addresses && policy.allowed_hosts.is_empty() {
             return Err(fault("private egress requires an explicit host allowlist"));
@@ -162,6 +168,7 @@ impl HttpFetchProvider {
             policy,
             credentials: Arc::new(credentials),
             clients: Arc::new(clients::Clients::default()),
+            context: Arc::new(context),
         })
     }
 
@@ -238,15 +245,18 @@ impl HttpFetchProvider {
             match url.host().ok_or_else(|| fault("missing HTTPS host"))? {
                 url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
                 url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-                url::Host::Domain(host) => tokio::time::timeout(
-                    Duration::from_secs(10),
-                    tokio::net::lookup_host((host, port)),
-                )
-                .await
-                .map_err(|_| fault("HTTPS DNS lookup timed out"))?
-                .map_err(|_| fault("HTTPS DNS lookup failed"))?
-                .take(65)
-                .collect(),
+                url::Host::Domain(host) => {
+                    let deadline = self.context.current() + DNS_TIMEOUT;
+                    tokio::select! {
+                        addresses = tokio::net::lookup_host((host, port)) => addresses,
+                        () = self.context.sleep_until(deadline) => {
+                            return Err(fault("HTTPS DNS lookup timed out"));
+                        }
+                    }
+                    .map_err(|_| fault("HTTPS DNS lookup failed"))?
+                    .take(65)
+                    .collect()
+                }
             };
         if addresses.is_empty()
             || addresses.len() > 64
@@ -274,7 +284,7 @@ impl HttpFetchProvider {
             );
         }
         if let Some(credential) = credential {
-            let secret = credential.header_value.resolve().await?;
+            let secret = credential.header_value.resolve(&self.context).await?;
             let mut value =
                 HeaderValue::from_str(&secret).map_err(|_| fault("invalid credential header"))?;
             value.set_sensitive(true);
@@ -341,13 +351,17 @@ impl HttpFetchProvider {
             headers,
         };
         let limit = request.max_response_bytes as usize;
+        let context = self.context.clone();
         let stream = async_stream::try_stream! {
             let mut upstream = response.bytes_stream();
             let mut received = 0usize;
             loop {
-                let next = tokio::time::timeout(IDLE, upstream.next()).await
-                    .map_err(|_| fault("HTTPS response idle timeout"))?;
-                let Some(chunk) = next else { break; };
+                let idle = context.sleep(IDLE);
+                let next = tokio::select! {
+                    next = upstream.next() => Some(next),
+                    () = idle => None,
+                };
+                let Some(chunk) = next.ok_or_else(|| fault("HTTPS response idle timeout"))? else { break; };
                 let chunk = chunk.map_err(|_| fault("HTTPS response stream failed"))?;
                 received = received.checked_add(chunk.len()).ok_or_else(|| fault("HTTPS response size overflow"))?;
                 if received > limit {
@@ -363,10 +377,7 @@ impl HttpFetchProvider {
             }
         };
         Ok(FetchProviderResponse {
-            head: FetchProviderResponseHead {
-                effective_model: None,
-                http: Some(head),
-            },
+            head: FetchProviderResponseHead { http: Some(head) },
             stream: Box::pin(trace.stream(stream)),
         })
     }
@@ -448,7 +459,7 @@ impl FetchProjector for HttpProjector {
         &mut self,
         head: FetchProviderResponseHead,
     ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.started || head.effective_model.is_some() {
+        if self.started {
             return Err(FetchAdaptorError::failed("invalid HTTP response head"));
         }
         let head = head

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::Config,
-    domain::{KERNEL_FEES, ObjectKey, ObjectKind, Transaction, genesis_object_id},
+    domain::{KERNEL_FEES, ObjectKey, Transaction, genesis_object_id},
     execution::{
         ChainVerifier, execute_all,
         store::utxo_db_config,
@@ -16,7 +16,8 @@ use commonware_codec::Encode as _;
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
 use commonware_runtime::{Handle, Supervisor as _};
-use hellas_kernel::{BlockHash, BlockHeight, Context as KernelContext, PartyAuth, PartyKeys};
+use hellas_channel::test_support::context;
+use hellas_kernel::{BlockHash, BlockHeight, Context as KernelContext, PartyAuth};
 use std::collections::BTreeSet;
 
 #[cfg(feature = "client")]
@@ -29,12 +30,39 @@ struct ResponseFixture {
     chain_indexer: crate::indexer::fixtures::ArchiveSource,
     allocations: Vec<(SettlementKey, u64)>,
     contest: crate::HellasBlock,
-    valid: PaymentCloseResponse,
-    second: PaymentCloseResponse,
-    bad_action: PaymentCloseResponse,
-    absent: PaymentCloseResponse,
-    valid_responses: Vec<PaymentCloseResponse>,
+    cases: Box<ResponseCases>,
+    valid_responses: Vec<hellas_kernel::Move>,
     _indexer: Handle<()>,
+}
+
+struct ResponseCases {
+    valid: hellas_kernel::Move,
+    opposite: hellas_kernel::Move,
+    second: hellas_kernel::Move,
+    bad_action: hellas_kernel::Move,
+    absent: hellas_kernel::Move,
+}
+
+fn response_cases(
+    channel: &crate::domain::test_channel::TestChannel,
+    start_id: hellas_kernel::StartId,
+    valid: &hellas_kernel::Move,
+) -> Box<ResponseCases> {
+    use hellas_kernel::{ChannelAction, Move, Side, Sig};
+    let mut bad_action = channel.response(start_id, Side::B, 62);
+    if let ChannelAction::Raise { auth, .. } = &mut bad_action.action {
+        *auth = PartyAuth::owner(Sig::from_bytes([0; 64]));
+    }
+    Box::new(ResponseCases {
+        valid: valid.clone(),
+        opposite: channel.response(start_id, Side::A, 1),
+        second: channel.response(start_id, Side::B, 61),
+        bad_action,
+        absent: Move {
+            edge: EdgeId::from_bytes([0xa8; 32]),
+            ..valid.clone()
+        },
+    })
 }
 
 async fn response_fixture(
@@ -52,193 +80,52 @@ async fn response_fixture_with_contests(
     response_fixture_at(runtime, partition, contest_count, None).await
 }
 
-/// The fixture, optionally with one more empty block after the contests,
-/// stamped at `cursor_stamp`: the block the response pre-admission reads
-/// its clock from.
 async fn response_fixture_at(
     runtime: commonware_runtime::tokio::Context,
     partition: &'static str,
     contest_count: usize,
-    cursor_stamp: Option<u64>,
+    tip_height: Option<u64>,
 ) -> Box<ResponseFixture> {
-    use hellas_kernel::{
-        Auth, EarnedCertificate, Funding, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Move, Parties,
-        Party, PaymentCloseStart, Payout, Secp256k1Signer, Terms, WorkPaymentTerms,
-        WorkStakeBondTerms,
-    };
-
-    const FUNDING: u64 = 100;
-    const STAKE: u64 = 12;
-    const HORIZON: u64 = 500;
-    const START_AMOUNT: u64 = 30;
+    use crate::domain::test_channel::TestChannel;
+    use hellas_kernel::{ChannelAction, Side, Tx, channel_record_slot, parse_channel_record};
+    let channels: Vec<_> = (0..contest_count).map(TestChannel::new).collect();
+    let allocations: Vec<_> = channels.iter().flat_map(|c| c.allocations).collect();
     let network = crate::domain::TEST_NETWORK;
-    let client_signer = Secp256k1Signer::from_secret_scalar([0x21; 32]).expect("client key");
-    let provider_signer = Secp256k1Signer::from_secret_scalar([0x22; 32]).expect("provider key");
-    let client_key = client_signer.party_key();
-    let provider_key = provider_signer.party_key();
-
-    let mut allocations = Vec::with_capacity(contest_count * 2);
-    let mut transactions = Vec::with_capacity(contest_count * 3);
-    let mut valid_responses = Vec::with_capacity(contest_count);
-    let mut first_responses = None;
-    for contest_index in 0..contest_count {
-        let payment_coin = u16::try_from(contest_index * 2).expect("fixture coin index");
-        let bond_coin = payment_coin
-            .checked_add(1)
-            .expect("fixture bond coin index");
-        allocations.push((SettlementKey::from(client_key), FUNDING));
-        allocations.push((SettlementKey::from(provider_key), STAKE));
-
-        let bond = WorkStakeBondTerms {
-            parties: Parties::new(PartyKeys::sole(provider_key), PartyKeys::sole(client_key)),
-            timeout: BlockHeight::new(HORIZON),
-            timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
-            max_job_price: 4,
-        };
-        let bond_terms = Terms::work_stake_bond(bond.clone());
-        let bond_funding = Funding::new(
-            List::take(
-                [CoinId::from_bytes(genesis_object_id(bond_coin).into()); MAX_PARTY_INPUTS],
-                1,
-            ),
-            List::take(
-                [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS],
-                0,
-            ),
-        );
-        let bond_edge = hellas_kernel::Tx::edge_id_of(&bond_funding, &bond_terms);
-        let bond_hash = hellas_kernel::Tx::open_hash(network, &bond_funding, &bond_terms);
-        let bond_open = hellas_kernel::Tx::open(
-            bond_funding,
-            bond_terms,
-            PartyAuth::owner(Auth::native(provider_signer.sign(bond_hash))),
-            PartyAuth::owner(Auth::native(client_signer.sign(bond_hash))),
-        );
-
-        let terms = Terms::work_payment(WorkPaymentTerms {
-            bond_edge,
-            bond_terms: bond,
-            private_policy_commitment: [0x25; 32],
-            start_validity_blocks: 64,
-            omission_bond: 2,
-        });
-        let funding = Funding::new(
-            List::take(
-                [CoinId::from_bytes(genesis_object_id(payment_coin).into()); MAX_PARTY_INPUTS],
-                1,
-            ),
-            List::take(
-                [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS],
-                0,
-            ),
-        );
-        let edge = hellas_kernel::Tx::edge_id_of(&funding, &terms);
-        let open_hash = hellas_kernel::Tx::open_hash(network, &funding, &terms);
-        let payment_open = hellas_kernel::Tx::open(
-            funding,
-            terms.clone(),
-            PartyAuth::owner(Auth::native(client_signer.sign(open_hash))),
-            PartyAuth::owner(Auth::native(provider_signer.sign(open_hash))),
-        );
-
-        let understated = EarnedCertificate::new(edge, terms.hash(), START_AMOUNT);
-        let understated_digest = understated.digest(network);
-        let start_digest = hellas_kernel::start_digest(
-            network,
-            edge,
-            terms.hash(),
-            Party::Maker,
-            (2, 65),
-            understated_digest,
-        );
-        let start =
-            hellas_kernel::Tx::move_action(Move::StartPaymentClose(PaymentCloseStart::new(
-                edge,
-                terms.clone(),
-                Party::Maker,
-                (2, 65),
-                Some((
-                    understated,
-                    PartyAuth::owner(client_signer.sign(understated_digest)),
-                )),
-                PartyAuth::owner(client_signer.sign(start_digest)),
-            )));
-        let start_id = hellas_kernel::start_id(start_digest, 2);
-        let make_response = |amount: u64, action_by_provider: bool| {
-            let certificate = EarnedCertificate::new(edge, terms.hash(), amount);
-            let earned_digest = certificate.digest(network);
-            let action_digest = hellas_kernel::response_digest(
-                network,
-                edge,
-                terms.hash(),
-                start_id,
-                Party::Taker,
-                earned_digest,
-            );
-            PaymentCloseResponse::new(
-                edge,
-                start_id,
-                Party::Taker,
-                (
-                    certificate,
-                    PartyAuth::owner(client_signer.sign(earned_digest)),
-                ),
-                PartyAuth::owner(if action_by_provider {
-                    provider_signer.sign(action_digest)
-                } else {
-                    client_signer.sign(action_digest)
-                }),
-            )
-        };
-        let valid = make_response(60, true);
-        if contest_index == 0 {
-            first_responses = Some((
-                valid.clone(),
-                make_response(61, true),
-                make_response(62, false),
-                start_id,
-                terms.hash(),
-                understated_digest,
-                start_digest,
-            ));
-        }
-        valid_responses.push(valid);
-        transactions.push(Transaction::Kernel(bond_open));
-        transactions.push(Transaction::Kernel(payment_open));
-        transactions.push(Transaction::Kernel(start));
-    }
-    let (valid, second, bad_action, start_id, terms_hash, understated_digest, start_digest) =
-        first_responses.expect("response fixture has at least one contest");
-    let absent = PaymentCloseResponse::new(
-        EdgeId::from_bytes([0xa8; EdgeId::LENGTH]),
-        start_id,
-        Party::Taker,
-        (
-            EarnedCertificate::new(EdgeId::from_bytes([0xa8; EdgeId::LENGTH]), terms_hash, 63),
-            PartyAuth::owner(client_signer.sign(understated_digest)),
-        ),
-        PartyAuth::owner(provider_signer.sign(start_digest)),
-    );
-
     let config = utxo_db_config(&runtime, partition, 1024, 8);
     let database =
         <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime.child("response_database"), config).await;
     let genesis = index_genesis();
-    let floor_root = apply(&database, &allocations, 1, &[]).await;
-    let floor = index_block(&genesis, floor_root, Vec::new());
-    let contest_root = apply(&database, &allocations, 2, &transactions).await;
-    let contest = index_block(&floor, contest_root, transactions);
-    let mut finalized = vec![floor, contest.clone()];
-    if let Some(stamp) = cursor_stamp {
-        let root = apply(&database, &allocations, 3, &[]).await;
-        finalized.push(crate::execution::test_support::index_block_at(
-            &contest,
-            root,
-            Vec::new(),
-            stamp,
-        ));
+    let opens: Vec<_> = channels.iter().map(TestChannel::open).collect();
+    let floor_root = apply(&database, &allocations, 1, &opens).await;
+    let floor = index_block(&genesis, floor_root, opens);
+    let actions: Vec<_> = channels
+        .iter()
+        .map(|c| Transaction::Kernel(Tx::move_action(c.movement(ChannelAction::Expire))))
+        .collect();
+    let root = apply(&database, &allocations, 2, &actions).await;
+    let contest = index_block(&floor, root, actions);
+    let reader = database.read().await;
+    let mut valid_responses = Vec::new();
+    let mut first = None;
+    for ch in &channels {
+        let id = registry_chunk_object_id(channel_record_slot(network, ch.edge));
+        let Some(Object::RegistryChunk(chunk)) = reader.get(&id).await.unwrap() else {
+            panic!("missing expiry record")
+        };
+        let record = parse_channel_record(Some(chunk), ch.edge).unwrap().unwrap();
+        let valid = ch.response(record.start_id, Side::B, 60);
+        if first.is_none() {
+            first = Some(response_cases(ch, record.start_id, &valid));
+        }
+        valid_responses.push(valid);
     }
-
+    drop(reader);
+    let mut finalized = vec![floor, contest.clone()];
+    for h in 3..=tip_height.unwrap_or(2) {
+        let root = apply(&database, &allocations, h, &[]).await;
+        let block = index_block(finalized.last().unwrap(), root, vec![]);
+        finalized.push(block);
+    }
     let consensus = consensus_fixture(95);
     let (chain_indexer, handle) = spawn_archive(
         runtime,
@@ -287,34 +174,28 @@ async fn response_fixture_at(
         chain_indexer,
         allocations,
         contest,
-        valid,
-        second,
-        bad_action,
-        absent,
+        cases: first.expect("a response fixture needs a contest"),
         valid_responses,
         _indexer: handle,
     })
 }
 
-/// The pre-admission clock is the cursor block's own stamp: a response
-/// already at its deadline there is refused before it reaches a mempool,
-/// and one stamp earlier is admitted. The contest is accepted at block
-/// time 2 000 ms, so its window shuts at 2 000 + `RESPONSE_WINDOW_MS`.
+/// Admission validates the next inclusion height against the turn deadline.
 #[test]
-fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
+fn answer_at_the_next_blocks_deadline_is_refused() {
     use hellas_kernel::Encode as _;
     use hellas_rpc::pb::{
         chain::{SubmitTxOutcome as ProtoOutcome, SubmitWorkResponseRequest},
         services::light_client::LightClientHandler,
     };
-    let deadline = 2_000 + hellas_kernel::RESPONSE_WINDOW_MS;
-    for (stamp, admitted) in [(deadline - 1, true), (deadline, false)] {
+    for (tip, admitted) in [(3, true), (4, false)] {
         run_qmdb(move |runtime| async move {
-            let fixture = response_fixture_at(runtime, "response_block_time", 1, Some(stamp)).await;
+            let fixture = response_fixture_at(runtime, "response_deadline", 1, Some(tip)).await;
             let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-            let rpc = crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx);
-            let mut bytes = vec![0; hellas_kernel::PaymentCloseResponse::MAX_ENCODED_SIZE];
-            let written = fixture.valid.write_to(&mut bytes);
+            let rpc =
+                crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx, context());
+            let mut bytes = vec![0; hellas_kernel::Move::MAX_ENCODED_SIZE];
+            let written = fixture.cases.valid.write_to(&mut bytes);
             bytes.truncate(written);
             let outcome = LightClientHandler::submit_work_response(
                 &rpc,
@@ -329,7 +210,7 @@ fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
                 assert_ne!(
                     outcome.ok(),
                     Some(ProtoOutcome::Enqueued as i32),
-                    "a response stamped at its deadline is late",
+                    "a response included at its deadline is late",
                 );
                 assert!(
                     fixture
@@ -338,7 +219,7 @@ fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
                         .inner
                         .lock()
                         .await
-                        .responses
+                        .channel_moves
                         .is_empty()
                 );
             }
@@ -346,10 +227,8 @@ fn a_response_at_its_deadline_by_block_time_is_refused_before_the_mempool() {
     }
 }
 
-fn response_transaction(response: &PaymentCloseResponse) -> Transaction {
-    Transaction::Kernel(hellas_kernel::Tx::move_action(
-        hellas_kernel::Move::RespondPaymentClose(response.clone()),
-    ))
+fn response_transaction(response: &hellas_kernel::Move) -> Transaction {
+    Transaction::Kernel(hellas_kernel::Tx::move_action(response.clone()))
 }
 
 #[test]
@@ -367,7 +246,8 @@ fn round7_general_ids_cannot_block_response() {
     run_qmdb(|runtime| async move {
         let fixture = response_fixture(runtime, "round7_response_source_isolation").await;
         let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-        let rpc = crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx);
+        let rpc =
+            crate::server::LightClientRpc::new(fixture.client.clone(), activity_tx, context());
         let general = hellas_kernel::test_support::valid_open_tx().expect("general tx fixture");
         let mut general_bytes = vec![0; hellas_kernel::Tx::MAX_ENCODED_SIZE];
         let written = general.write_to(&mut general_bytes);
@@ -408,8 +288,8 @@ fn round7_general_ids_cannot_block_response() {
         .expect("a saturated source table returns an outcome");
         assert_eq!(response.outcome, ProtoOutcome::Full as i32);
 
-        let mut response_bytes = vec![0; hellas_kernel::PaymentCloseResponse::MAX_ENCODED_SIZE];
-        let written = fixture.valid.write_to(&mut response_bytes);
+        let mut response_bytes = vec![0; hellas_kernel::Move::MAX_ENCODED_SIZE];
+        let written = fixture.cases.valid.write_to(&mut response_bytes);
         response_bytes.truncate(written);
         let response = LightClientHandler::submit_work_response(
             &rpc,
@@ -423,7 +303,7 @@ fn round7_general_ids_cannot_block_response() {
         assert_eq!(response.outcome, ProtoOutcome::Enqueued as i32);
         let mempool = fixture.client.mempool().inner.lock().await;
         assert_eq!(mempool.general.len(), 1);
-        assert_eq!(mempool.responses.len(), 1);
+        assert_eq!(mempool.channel_moves.len(), 1);
     });
 }
 
@@ -441,7 +321,7 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.absent))
+                .submit_tx(response_transaction(&fixture.cases.absent))
                 .await
                 .expect("absent contest is an admission outcome"),
             SubmitTxOutcome::ValidationRejected,
@@ -453,14 +333,14 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
                 .inner
                 .lock()
                 .await
-                .responses
+                .channel_moves
                 .is_empty()
         );
 
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.bad_action))
+                .submit_tx(response_transaction(&fixture.cases.bad_action))
                 .await
                 .expect("bad action is an admission outcome"),
             SubmitTxOutcome::ValidationRejected,
@@ -472,14 +352,28 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
                 .inner
                 .lock()
                 .await
-                .responses
+                .channel_moves
                 .is_empty()
         );
 
+        let hellas_kernel::ChannelAction::Raise { start_id, side, .. } =
+            &fixture.cases.valid.action
+        else {
+            panic!("expected a certified raise");
+        };
+        let concession = crate::domain::test_channel::TestChannel::new(0).concede(*start_id, *side);
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.valid))
+                .submit_tx(response_transaction(&concession))
+                .await
+                .unwrap(),
+            SubmitTxOutcome::Enqueued,
+        );
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&fixture.cases.valid))
                 .await
                 .expect("valid response admission"),
             SubmitTxOutcome::Enqueued,
@@ -487,7 +381,7 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.valid))
+                .submit_tx(response_transaction(&fixture.cases.valid))
                 .await
                 .expect("exact resident admission"),
             SubmitTxOutcome::Duplicate,
@@ -495,28 +389,61 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.second))
+                .submit_tx(response_transaction(&fixture.cases.second))
                 .await
-                .expect("occupied contest admission"),
+                .expect("higher certificate replaces the resident"),
+            SubmitTxOutcome::Enqueued,
+        );
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&fixture.cases.valid))
+                .await
+                .unwrap(),
             SubmitTxOutcome::Full,
+            "a lower certificate cannot displace the higher pending floor",
         );
         let mempool = fixture.client.mempool().inner.lock().await;
-        assert_eq!(mempool.responses.len(), 1);
+        assert_eq!(mempool.channel_moves.len(), 1);
         assert_eq!(
-            payment_close_response(&mempool.responses.values().next().unwrap().transaction),
-            Some(&fixture.valid),
+            mempool
+                .channel_moves
+                .values()
+                .next()
+                .unwrap()
+                .transaction
+                .response(),
+            Some(&fixture.cases.second),
         );
         drop(mempool);
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&fixture.cases.opposite))
+                .await
+                .unwrap(),
+            SubmitTxOutcome::Enqueued
+        );
+        assert_eq!(
+            fixture
+                .client
+                .mempool()
+                .inner
+                .lock()
+                .await
+                .channel_moves
+                .len(),
+            2
+        );
 
         // The general wire method cannot smuggle the response into the
         // general queue; the dedicated method is the only wire spelling.
-        let tx =
-            hellas_kernel::Tx::move_action(hellas_kernel::Move::RespondPaymentClose(fixture.valid));
+        let tx = hellas_kernel::Tx::move_action(fixture.cases.valid);
         let mut bytes = vec![0; hellas_kernel::Tx::MAX_ENCODED_SIZE];
         let written = tx.write_to(&mut bytes);
         bytes.truncate(written);
         let (activity_tx, _activity_rx) = tokio::sync::broadcast::channel(1);
-        let rpc = crate::server::LightClientRpc::new(fixture.client, activity_tx);
+        let rpc = crate::server::LightClientRpc::new(fixture.client, activity_tx, context());
         let error = LightClientHandler::submit_tx(
             &rpc,
             SubmitTxRequest {
@@ -525,7 +452,7 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
             TransportContext::default(),
         )
         .await
-        .expect_err("SubmitTx rejects PaymentCloseResponse");
+        .expect_err("SubmitTx rejects hellas_kernel::Move");
         assert_eq!(error.code(), hellas_wire::WireCode::InvalidArgument);
     });
 }
@@ -537,7 +464,7 @@ fn resident_invalidated_by_finality_is_dropped_before_full() {
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.valid))
+                .submit_tx(response_transaction(&fixture.cases.valid))
                 .await
                 .expect("valid response admission"),
             SubmitTxOutcome::Enqueued,
@@ -546,7 +473,7 @@ fn resident_invalidated_by_finality_is_dropped_before_full() {
         // Consensus executes the same response authoritatively. Once that
         // block finalizes, the old resident is no longer valid because
         // the contest record is answered.
-        let transactions = vec![response_transaction(&fixture.valid)];
+        let transactions = vec![response_transaction(&fixture.cases.valid)];
         let root = apply(&fixture.database, &fixture.allocations, 3, &transactions).await;
         let answered = index_block(&fixture.contest, root, transactions);
         let consensus = consensus_fixture(95);
@@ -571,14 +498,14 @@ fn resident_invalidated_by_finality_is_dropped_before_full() {
         );
         let mempool = fixture.client.mempool().inner.lock().await;
         assert_eq!(
-            mempool.responses.len(),
+            mempool.channel_moves.len(),
             1,
             "the finalized-invalid resident is removed before insertion",
         );
         assert!(
             mempool
-                .responses
-                .contains_key(&(fresh.payment_edge(), fresh.start_id())),
+                .channel_moves
+                .contains_key(&response_transaction(&fresh).channel_move().unwrap().1),
             "the freed response slot is reusable",
         );
     });
@@ -588,7 +515,7 @@ fn resident_invalidated_by_finality_is_dropped_before_full() {
 fn invalid_incoming_response_does_not_sweep_residents() {
     run_qmdb(|runtime| async move {
         let fixture = response_fixture(runtime, "response_auth_before_sweep").await;
-        let resident = MempoolEntry::new(response_transaction(&fixture.bad_action));
+        let resident = MempoolEntry::new(response_transaction(&fixture.cases.bad_action));
         let resident_digest = resident.digest;
         fixture
             .client
@@ -596,27 +523,25 @@ fn invalid_incoming_response_does_not_sweep_residents() {
             .inner
             .lock()
             .await
-            .responses
-            .insert(
-                (
-                    fixture.bad_action.payment_edge(),
-                    fixture.bad_action.start_id(),
-                ),
-                resident,
-            );
+            .channel_moves
+            .insert(resident.transaction.channel_move().unwrap().1, resident);
 
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.bad_action))
+                .submit_tx(response_transaction(&fixture.cases.bad_action))
                 .await
                 .expect("bad action is an admission outcome"),
             SubmitTxOutcome::ValidationRejected,
         );
         let mempool = fixture.client.mempool().inner.lock().await;
-        assert_eq!(mempool.responses.len(), 1);
+        assert_eq!(mempool.channel_moves.len(), 1);
         assert_eq!(
-            mempool.responses.values().next().map(|entry| entry.digest),
+            mempool
+                .channel_moves
+                .values()
+                .next()
+                .map(|entry| entry.digest),
             Some(resident_digest),
             "an unauthenticated newcomer never reaches the resident sweep",
         );
@@ -629,13 +554,26 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
         let fixture = response_fixture_with_contests(
             runtime,
             "response_full_finality_sweep",
-            RESPONSE_MEMPOOL_CAPACITY + 1,
+            CHANNEL_MEMPOOL_CAPACITY + 1,
         )
         .await;
+        let hellas_kernel::ChannelAction::Raise { start_id, side, .. } = fixture.cases.valid.action
+        else {
+            panic!("fixture answer")
+        };
+        let exit = crate::domain::test_channel::TestChannel::new(0).exit(start_id, side.other());
+        assert_eq!(
+            fixture
+                .client
+                .submit_tx(response_transaction(&exit))
+                .await
+                .unwrap(),
+            SubmitTxOutcome::Enqueued
+        );
         for response in fixture
             .valid_responses
             .iter()
-            .take(RESPONSE_MEMPOOL_CAPACITY)
+            .take(CHANNEL_MEMPOOL_CAPACITY)
         {
             assert_eq!(
                 fixture
@@ -647,8 +585,15 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
             );
         }
         assert_eq!(
-            fixture.client.mempool().inner.lock().await.responses.len(),
-            RESPONSE_MEMPOOL_CAPACITY,
+            fixture
+                .client
+                .mempool()
+                .inner
+                .lock()
+                .await
+                .channel_moves
+                .len(),
+            CHANNEL_MEMPOOL_CAPACITY + 1,
         );
 
         let invalidated = fixture.valid_responses[0].clone();
@@ -666,7 +611,7 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
             Ok(ApplyOutcome::Applied)
         );
 
-        let fresh = fixture.valid_responses[RESPONSE_MEMPOOL_CAPACITY].clone();
+        let fresh = fixture.valid_responses[CHANNEL_MEMPOOL_CAPACITY].clone();
         assert_eq!(
             fixture
                 .client
@@ -677,11 +622,11 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
             "the finalized-invalid resident is swept before the capacity decision",
         );
         let mempool = fixture.client.mempool().inner.lock().await;
-        assert_eq!(mempool.responses.len(), RESPONSE_MEMPOOL_CAPACITY);
+        assert_eq!(mempool.channel_moves.len(), CHANNEL_MEMPOOL_CAPACITY + 1);
         assert!(
             mempool
-                .responses
-                .contains_key(&(fresh.payment_edge(), fresh.start_id()))
+                .channel_moves
+                .contains_key(&response_transaction(&fresh).channel_move().unwrap().1)
         );
     });
 }
@@ -718,314 +663,37 @@ async fn finalized_payload_indexer(
 
 #[test]
 fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
-    use hellas_kernel::{
-        Auth, BlockHeight, CoinId, Funding, LeaseSlots, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS,
-        Parties, Payout, PendingSlot, Secp256k1Signer, Terms as KernelTerms, Tx as KernelTx,
-        WorkPaymentTerms, WorkStakeBondTerms,
-    };
-
-    const FUNDING: u64 = 100;
-    const STAKE: u64 = 12;
-    const HORIZON: u64 = 500;
-
-    let network = crate::domain::TEST_NETWORK;
-    let Ok(client) = Secp256k1Signer::from_secret_scalar([0x21; 32]) else {
-        panic!("client key");
-    };
-    let Ok(provider) = Secp256k1Signer::from_secret_scalar([0x22; 32]) else {
-        panic!("provider key");
-    };
-    let client_key = client.party_key();
-    let provider_key = provider.party_key();
-
-    let bond = WorkStakeBondTerms {
-        parties: Parties::new(PartyKeys::sole(provider_key), PartyKeys::sole(client_key)),
-        timeout: BlockHeight::new(HORIZON),
-        timeout_outputs: List::take([Payout::new(provider_key, STAKE); MAX_EDGE_OUTPUTS], 1),
-        max_job_price: 4,
-    };
-    let bond_terms = KernelTerms::work_stake_bond(bond.clone());
-    let bond_funding = Funding::new(
-        List::take(
-            [CoinId::from_bytes(genesis_object_id(1).into()); MAX_PARTY_INPUTS],
-            1,
-        ),
-        List::take(
-            [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS],
-            0,
-        ),
-    );
-    let bond_edge = KernelTx::edge_id_of(&bond_funding, &bond_terms);
-    let bond_open_hash = KernelTx::open_hash(network, &bond_funding, &bond_terms);
-    let bond_open = KernelTx::open(
-        bond_funding,
-        bond_terms,
-        PartyAuth::owner(Auth::native(provider.sign(bond_open_hash))),
-        PartyAuth::owner(Auth::native(client.sign(bond_open_hash))),
-    );
-
-    let payment_terms = KernelTerms::work_payment(WorkPaymentTerms {
-        bond_edge,
-        bond_terms: bond,
-        private_policy_commitment: [0x25; 32],
-        start_validity_blocks: 8,
-        omission_bond: 2,
-    });
-    let payment_funding = Funding::new(
-        List::take(
-            [CoinId::from_bytes(genesis_object_id(0).into()); MAX_PARTY_INPUTS],
-            1,
-        ),
-        List::take(
-            [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS],
-            0,
-        ),
-    );
-    let payment_edge = KernelTx::edge_id_of(&payment_funding, &payment_terms);
-    let payment_open_hash = KernelTx::open_hash(network, &payment_funding, &payment_terms);
-    let payment_open = KernelTx::open(
-        payment_funding,
-        payment_terms,
-        PartyAuth::owner(Auth::native(client.sign(payment_open_hash))),
-        PartyAuth::owner(Auth::native(provider.sign(payment_open_hash))),
-    );
-
-    // The two coins the opens spend, and one the fixture leaves
-    // alone. After both opens are applied the first two are gone and
-    // the third is not, which is the whole of what a setup preflight
-    // asks.
-    let spent_by_bond = CoinId::from_bytes(genesis_object_id(1).into());
-    let spent_by_payment = CoinId::from_bytes(genesis_object_id(0).into());
-    let untouched = CoinId::from_bytes(genesis_object_id(2).into());
-    let funding: BTreeSet<CoinId> = [spent_by_bond, spent_by_payment, untouched]
-        .into_iter()
-        .collect();
-    let query = WorkChannelQuery {
-        bond_edge,
-        payment_edge: Some(payment_edge),
-        funding: funding.clone(),
-    };
-
     run_qmdb(|runtime| async move {
-        let indexer_context = runtime.child("chain_indexer");
-        let config = utxo_db_config(&runtime, "rpc_work_snapshot", 1024, 8);
-        let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config).await;
-        let allocations = vec![
-            (SettlementKey::from(client_key), FUNDING),
-            (SettlementKey::from(provider_key), STAKE),
-            // A third allocation, left unspent: the wrong-kind case
-            // below needs a coin that still exists after both opens
-            // have consumed the first two.
-            (owner_key(41), 7),
-        ];
-        let genesis = index_genesis();
-
-        // Block one: the genesis allocations alone.
-        let floor_root = apply(&database, &allocations, 1, &[]).await;
-        let floor_block = index_block(&genesis, floor_root, Vec::new());
-
-        // Block two: the two opens, in the order setup requires.
-        let transactions = vec![
-            Transaction::Kernel(bond_open),
-            Transaction::Kernel(payment_open),
-        ];
-        let open_root = apply(&database, &allocations, 2, &transactions).await;
-        let open_block = index_block(&floor_block, open_root, transactions);
-
-        let fixture = consensus_fixture(93);
-        let (chain_indexer, _handle) = spawn_archive(
-            indexer_context,
-            "rpc_work_snapshot",
-            Config {
-                mailbox_size: 32,
-                replay_buffer: 32,
-                write_buffer: 32,
-                page_cache_size: 1024,
-                page_cache_count: 8,
-                ..Config::default()
-            },
-            fixture.verifier.clone(),
-            genesis.clone(),
-        )
-        .await
-        .expect("chain indexer");
-        for block in [&floor_block, &open_block] {
-            chain_indexer
-                .publish_proof(block.clone(), &finality_envelope(&fixture, block))
-                .await
-                .expect("finalized ingest");
-        }
-
-        let behind_allocations = allocations.clone();
-        let index = OwnerIndex::new(network, &genesis, allocations);
-
-        // Before either block is applied there is no finalized state
-        // to answer from, which is not the same fact as "this is not
-        // a channel".
-        assert!(matches!(
-            work_channel_snapshot_at(&database, &index, &chain_indexer, network, query.clone())
-                .await,
-            Ok(None),
-        ));
-
-        assert_eq!(
-            index.apply_finalized(&floor_block),
-            Ok(ApplyOutcome::Applied)
-        );
-        assert_eq!(
-            index.apply_finalized(&open_block),
-            Ok(ApplyOutcome::Applied)
-        );
-
-        let snapshot =
-            work_channel_snapshot_at(&database, &index, &chain_indexer, network, query.clone())
-                .await
-                .expect("work channel snapshot")
-                .expect("finalized state is available");
-
+        let f = response_fixture(runtime, "channel_snapshot").await;
+        let edge = f.cases.valid.edge;
+        let funding = BTreeSet::from([CoinId::from_bytes(genesis_object_id(0).into())]);
+        let query = WorkChannelQuery { edge, funding };
+        let snapshot = f
+            .client
+            .work_channel_snapshot(query.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.block().payload, f.contest.digest());
         assert_eq!(snapshot.query(), &query);
-        assert_eq!(
-            snapshot.block().height,
-            commonware_consensus::Heightable::height(&open_block).get()
-        );
-        assert_eq!(snapshot.block().state_root, open_root);
-        assert_eq!(snapshot.block().payload, open_block.digest());
-        assert_eq!(snapshot.block().state_root, database.read().await.root());
-
-        let bond_state = snapshot.bond().expect("the bond edge is live");
-        assert_eq!(bond_state.value(), STAKE);
-        let payment_state = snapshot.payment().expect("the payment edge is live");
-        assert_eq!(payment_state.value(), FUNDING);
-
-        // The lease the payment open wrote, read out of the slots
-        // the kernel derives.
-        let LeaseSlots::Present(lease) = snapshot.lease() else {
-            panic!("an open payment channel holds its bond's lease");
+        assert_eq!(snapshot.edge().unwrap().terms(), f.cases.valid.terms.hash());
+        assert_eq!(snapshot.record().unwrap().edge, edge);
+        assert!(snapshot.live_funding().is_empty());
+        let absent = WorkChannelQuery {
+            edge: EdgeId::from_bytes([0xaa; 32]),
+            funding: query.funding,
         };
-        assert_eq!(lease.bond_edge(), bond_edge);
-        assert_eq!(lease.payment_edge(), payment_edge);
-        assert_eq!(lease.admission_horizon(), HORIZON);
-        assert_eq!(snapshot.pending(), PendingSlot::Absent);
-
-        // The coin answer, at the same block and out of the same
-        // reader. Both opens have executed, so the two coins they
-        // funded are gone and the third is not — and the reply is
-        // the survivors, not the question.
-        let live: BTreeSet<CoinId> = [untouched].into_iter().collect();
-        assert_eq!(snapshot.live_funding(), &live);
-        assert_eq!(snapshot.live_funding_of(&funding), Some(&live));
-        // A snapshot is an answer about the coins its own query
-        // named. Asked about any other set it says so rather than
-        // reporting a subset of a different question.
-        assert_eq!(
-            snapshot.live_funding_of(&[spent_by_bond].into_iter().collect()),
-            None,
-        );
-
-        // An index one block behind the database it is reporting for:
-        // finalization committed the next block before publishing its
-        // cursor. The snapshot is reported at the committed block the
-        // objects were read from, never at the cursor the index still names.
-        let behind = OwnerIndex::new(network, &genesis, behind_allocations);
-        assert_eq!(
-            behind.apply_finalized(&floor_block),
-            Ok(ApplyOutcome::Applied)
-        );
-        assert_ne!(behind.cursor().state_root, database.read().await.root());
-        assert!(
-            chain_indexer
-                .get_finalization(behind.cursor().payload)
-                .await
-                .expect("finalization query")
-                .is_some(),
-            "the behind cursor's own block is finalized, so only the root disagrees",
-        );
-        let behind_snapshot =
-            work_channel_snapshot_at(&database, &behind, &chain_indexer, network, query.clone())
-                .await
-                .expect("the committed block is finalized")
-                .expect("both edges are open at the committed block");
-        assert_eq!(behind_snapshot.block().payload, open_block.digest());
-        assert_eq!(behind_snapshot.block().state_root, open_root);
-        assert_eq!(behind_snapshot.live_funding(), &live);
-
-        // A channel naming a bond nobody opened is absent, not
-        // faulty, and its edges are absent too.
-        let absent = work_channel_snapshot_at(
-            &database,
-            &index,
-            &chain_indexer,
-            network,
-            WorkChannelQuery {
-                bond_edge: hellas_kernel::EdgeId::from_bytes([0xa7; 32]),
-                payment_edge: Some(hellas_kernel::EdgeId::from_bytes([0xa8; 32])),
-                funding: [CoinId::from_bytes([0xa9; CoinId::LENGTH])]
-                    .into_iter()
-                    .collect(),
-            },
-        )
-        .await
-        .expect("absent channel snapshot")
-        .expect("finalized state is available");
-        assert!(absent.bond().is_none());
-        assert!(absent.payment().is_none());
-        assert_eq!(absent.lease(), LeaseSlots::Absent);
-        assert_eq!(absent.pending(), PendingSlot::Absent);
-        assert!(
-            absent.live_funding().is_empty(),
-            "a coin nobody minted is not live",
-        );
-
-        // A live edge named as a funding coin is a typed refusal
-        // too. Coin, edge, and chunk ids share one address space, so
-        // the kind of the object found is the only thing that says
-        // the question was answered.
-        assert!(matches!(
-            work_channel_snapshot_at(
-                &database,
-                &index,
-                &chain_indexer,
-                network,
-                WorkChannelQuery {
-                    bond_edge,
-                    payment_edge: Some(payment_edge),
-                    funding: [CoinId::from_bytes(payment_edge.to_bytes())]
-                        .into_iter()
-                        .collect(),
-                },
-            )
-            .await,
-            Err(QueryError::WrongObjectKind {
-                expected: ObjectKind::Coin,
-                actual: ObjectKind::Edge,
-            }),
-        ));
-
-        // A coin where an edge was asked for is a typed refusal, not
-        // an absent edge.
-        assert!(matches!(
-            work_channel_snapshot_at(
-                &database,
-                &index,
-                &chain_indexer,
-                network,
-                WorkChannelQuery {
-                    bond_edge: hellas_kernel::EdgeId::from_bytes(genesis_object_id(2).into()),
-                    payment_edge: Some(payment_edge),
-                    funding: BTreeSet::new(),
-                },
-            )
-            .await,
-            Err(QueryError::WrongObjectKind {
-                expected: ObjectKind::Edge,
-                actual: ObjectKind::Coin,
-            }),
-        ));
+        let other = f
+            .client
+            .work_channel_snapshot(absent)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.record(), None);
+        assert_eq!(other.edge(), None);
     });
 }
 
-/// Executes one block's transactions and finalizes the result,
-/// returning the state root they produce.
 async fn apply(
     database: &UtxoDatabase<commonware_runtime::tokio::Context>,
     allocations: &[(SettlementKey, u64)],
@@ -1037,7 +705,6 @@ async fn apply(
         KernelContext::with_fees(
             crate::domain::TEST_NETWORK,
             BlockHeight::new(height),
-            height * 1_000,
             BlockHash::from_bytes([0; BlockHash::LENGTH]),
             KERNEL_FEES,
         ),
@@ -1074,7 +741,7 @@ fn every_judged_response_is_one_validation_sample() {
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.valid))
+                .submit_tx(response_transaction(&fixture.cases.valid))
                 .with_subscriber(samples.clone())
                 .await
                 .expect("a live response is an admission outcome"),
@@ -1083,7 +750,7 @@ fn every_judged_response_is_one_validation_sample() {
         assert_eq!(
             fixture
                 .client
-                .submit_tx(response_transaction(&fixture.bad_action))
+                .submit_tx(response_transaction(&fixture.cases.bad_action))
                 .with_subscriber(samples.clone())
                 .await
                 .expect("a bad action signature is an admission outcome"),
@@ -1165,32 +832,27 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
             .await
             .unwrap();
         assert_ne!(index.cursor().state_root, root);
+        let edge = EdgeId::from_bytes([71; 32]);
         let query = WorkChannelQuery {
-            bond_edge: EdgeId::from_bytes([71; 32]),
-            payment_edge: Some(EdgeId::from_bytes([72; 32])),
+            edge,
             funding: BTreeSet::new(),
         };
         // Every read resolves at once against the committed block; none waits
         // for the cursor, and nothing is published below.
         let coin = hellas_kernel::CoinId::from_bytes(ids[0].0);
-        let (objects, held, snapshot) =
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
-                tokio::join!(
-                    local.get_objects(vec![
-                        ObjectKey::Coin(coin),
-                        ObjectKey::Edge(query.bond_edge)
-                    ]),
-                    local.get_holdings(owner, None),
-                    local.work_channel_snapshot(query.clone()),
-                )
-            })
-            .await
-            .expect("reads inside the window do not wait for publication");
+        let (objects, held, snapshot) = async {
+            tokio::join!(
+                local.get_objects(vec![ObjectKey::Coin(coin), ObjectKey::Edge(edge)]),
+                local.get_holdings(owner, None),
+                local.work_channel_snapshot(query.clone()),
+            )
+        }
+        .await;
         assert_eq!(index.cursor().payload, floor.digest());
         let objects = objects.unwrap().unwrap();
         assert_eq!(objects.block.state_root, root);
         assert_eq!(objects.coin(coin).unwrap().unwrap().value, 100);
-        assert_eq!(objects.edge(query.bond_edge).unwrap(), None);
+        assert_eq!(objects.edge(edge).unwrap(), None);
         let held = held.unwrap().unwrap();
         assert_eq!(held.block.payload, next.digest());
         assert_eq!(held.block.state_root, root);

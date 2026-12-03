@@ -9,19 +9,20 @@ documentation.workspace = true
 
 [features]
 default = []
-otel = ["hellas-rpc/otel", "dep:hellas-wire"]
+otel = ["hellas-rpc/otel"]
 test-support = ["dep:rcgen", "dep:tempfile", "dep:tokio-rustls"]
 
 [dependencies]
 async-stream = { workspace = true }
 base64.workspace = true
+commonware-runtime.workspace = true
 futures.workspace = true
 hellas-adaptors.workspace = true
 hellas-auth.workspace = true
 hellas-executor = { workspace = true, default-features = false }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch"] }
-hellas-wire = { workspace = true, optional = true }
+hellas-wire.workspace = true
 rcgen = { version = "0.14", optional = true }
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = [
@@ -46,12 +47,12 @@ x509-cert.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-providers = { path = ".", features = ["test-support"] }
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen = "0.14"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = [
     "ring",
     "tls12",

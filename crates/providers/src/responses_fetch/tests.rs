@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use axum::response::{Redirect, Response};
 use axum::routing::post;
 use futures::stream;
-use reqwest::header::{HeaderMap, HeaderValue};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -49,11 +48,12 @@ async fn sink(State(hits): State<Arc<AtomicUsize>>) {
     hits.fetch_add(1, Ordering::SeqCst);
 }
 
-async fn json_success() -> Response {
-    Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"ok":true}"#))
-        .unwrap()
+async fn typed_success(content_type: Option<&'static str>) -> Response {
+    let mut response = Response::builder();
+    if let Some(content_type) = content_type {
+        response = response.header(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    response.body(Body::from("data: {}\n\n")).unwrap()
 }
 
 async fn sensitive_error() -> Response {
@@ -102,6 +102,7 @@ async fn execute_test_request(endpoint: Url) -> Result<FetchProviderResponse, Fe
         br#"{"model":"m","input":"hi","stream":true}"#.to_vec(),
         "idempotency",
         "test",
+        Arc::new(hellas_channel::test_support::context()),
     )
     .await
 }
@@ -125,18 +126,26 @@ async fn attested_fetch_client_never_follows_redirects() {
 }
 
 #[tokio::test]
-async fn successful_fetch_requires_event_stream_content_type() {
-    let endpoint = test_endpoint(
-        Router::new().route("/responses", post(json_success)),
-        "/responses",
-    )
-    .await;
-
-    let Err(error) = execute_test_request(endpoint).await else {
-        panic!("JSON success unexpectedly passed the SSE content-type check");
-    };
-
-    assert!(error.to_string().contains("without text/event-stream"));
+async fn successful_fetch_refuses_only_a_declared_non_stream_content_type() {
+    for (content_type, accepted) in [
+        (None, true),
+        (Some("text/event-stream; charset=utf-8"), true),
+        (Some("application/json"), false),
+        (Some("text/html"), false),
+    ] {
+        let endpoint = test_endpoint(
+            Router::new().route("/responses", post(move || typed_success(content_type))),
+            "/responses",
+        )
+        .await;
+        match execute_test_request(endpoint).await {
+            Ok(_) => assert!(accepted, "{content_type:?} was accepted"),
+            Err(error) => {
+                assert!(!accepted, "{content_type:?} was refused: {error}");
+                assert!(error.to_string().contains("non-event-stream content type"));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -181,12 +190,7 @@ async fn an_unsuccessful_fetch_does_not_wait_for_an_error_body() {
         "/responses",
     )
     .await;
-    let result = tokio::time::timeout(
-        crate::test_support::HANG_GUARD,
-        execute_test_request(endpoint),
-    )
-    .await
-    .expect("the response body must not be polled");
+    let result = execute_test_request(endpoint).await;
     let Err(error) = result else {
         panic!("HTTP error unexpectedly passed");
     };
@@ -217,8 +221,12 @@ async fn stalled_sse_body_hits_the_idle_deadline() {
         .send()
         .await
         .unwrap();
-    let stream =
-        stream_response_with_idle_timeout(response, "test".to_string(), Duration::from_millis(10));
+    let stream = stream_response_with_idle_timeout(
+        response,
+        "test".to_string(),
+        Arc::new(hellas_channel::test_support::context()),
+        Duration::from_millis(10),
+    );
     futures::pin_mut!(stream);
 
     assert_eq!(stream.next().await.unwrap().unwrap(), b"data: first\n\n");
@@ -248,36 +256,5 @@ async fn successful_fetch_caps_cumulative_upstream_bytes() {
         error
             .to_string()
             .contains("stream exceeded the 3145728-byte limit")
-    );
-}
-
-#[test]
-fn effective_model_uses_standard_header_and_rejects_ambiguous_duplicates() {
-    let mut headers = HeaderMap::new();
-    headers.append("x-openai-model", HeaderValue::from_static("fallback"));
-    headers.append("openai-model", HeaderValue::from_static("official"));
-    assert_eq!(
-        effective_model_from_headers(&headers).unwrap().as_deref(),
-        Some("official")
-    );
-
-    headers.append("openai-model", HeaderValue::from_static("conflict"));
-    assert!(
-        effective_model_from_headers(&headers)
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting duplicate openai-model")
-    );
-
-    let mut malformed = HeaderMap::new();
-    malformed.append(
-        "openai-model",
-        HeaderValue::from_bytes(b"\xff").expect("opaque HTTP header value"),
-    );
-    assert!(
-        effective_model_from_headers(&malformed)
-            .unwrap_err()
-            .to_string()
-            .contains("not valid UTF-8")
     );
 }

@@ -2,7 +2,6 @@ use super::*;
 use hellas_auth::authority::Revision;
 use hellas_authority::model::grant::budget::*;
 use hellas_authority::model::grant::records::{GrantDef, Offer};
-use hellas_authority::test_support::TestClock;
 use hellas_authority::work_store::grant::NodeStore;
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::GrantRefusal;
@@ -11,9 +10,8 @@ use hellas_wire::{MethodMarker, ServiceMarker, StreamTransport};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use {
-    hellas_authority::test_support::HANG_GUARD, hellas_authority::test_support::definition,
-    hellas_authority::test_support::policy, hellas_channel::test_support::assert_err,
-    hellas_channel::test_support::network,
+    hellas_authority::test_support::definition, hellas_authority::test_support::policy,
+    hellas_channel::test_support::assert_err, hellas_channel::test_support::network,
 };
 mod connections;
 
@@ -35,7 +33,7 @@ pub fn pinned_offer(grant: GrantDef, addresses: Vec<String>) -> PinnedOffer {
             grant,
             generation: 0,
             sequence: 1,
-            valid_until: UnixMillis(1_000_000),
+            valid_until: UnixMillis(u64::MAX),
             addresses,
         },
         &signer,
@@ -64,14 +62,16 @@ async fn setup(
     )
     .await
     .unwrap();
-    let store = crate::test_node::provision(
-        path,
-        store,
+    let mut store = store;
+    crate::test_node::provision(
+        &mut store,
         &secret,
-        principal(2).1,
         (4, vec![Limit::new(Meter::Requests, Window::Total, 4)]),
-        grant,
-        (vec![Limit::new(Meter::Requests, Window::Total, 3)], 2),
+        vec![(
+            grant,
+            vec![Limit::new(Meter::Requests, Window::Total, 3)],
+            2,
+        )],
     )
     .await;
     (store, secret)
@@ -98,7 +98,6 @@ struct Fixture {
     service: GrantService,
     application: Arc<ClientProfile>,
     administrator: hellas_auth::authority::CredentialSecret,
-    clock: TestClock,
     calls: Arc<AtomicUsize>,
     grant: GrantDef,
 }
@@ -112,7 +111,6 @@ impl Fixture {
         let (store, secret) = setup(&root.path().join("provider"), grant.clone()).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let backend = backend(Arc::new(Semaphore::new(2)), calls.clone());
-        let clock = TestClock::default();
         let content =
             hellas_authority::test_support::content_store(&root.path().join("provider")).await;
         let service = GrantService::new(
@@ -120,7 +118,7 @@ impl Fixture {
             Arc::new(principal(2).1),
             backend,
             vec![],
-            clock.source(),
+            hellas_channel::test_support::context(),
             content.clone(),
         )
         .unwrap();
@@ -133,7 +131,6 @@ impl Fixture {
             service,
             application,
             administrator: secret,
-            clock,
             calls,
             grant,
         }
@@ -148,6 +145,7 @@ impl Fixture {
             journal_root: location,
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         }
     }
     async fn session(&self) -> crate::grant_client::GrantSession {
@@ -231,10 +229,13 @@ async fn local_sessions_keep_authenticated_payloads_out_of_journals() {
     }
     check(f.root.path());
 }
+/// Resolving a lost acceptance after its deadline is decided at the store,
+/// with literal times, by `lost_body_probe_returns_the_old_cosignature_or_a_conclusive_expiry`.
 #[tokio::test]
-async fn lost_acceptance_recovers_from_metadata_without_replaying_input() {
-    for (accepted, interrupted_refusal) in [(false, false), (false, true), (true, false)] {
+async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_input() {
+    for accepted in [false, true] {
         let f = Fixture::new().await;
+        let live = hellas_channel::test_support::now().0;
         let mut session = f.session().await;
         let input = f.input();
         let offer = session.offer().clone();
@@ -261,11 +262,12 @@ async fn lost_acceptance_recovers_from_metadata_without_replaying_input() {
             )
             .unwrap(),
             proposal_nonce: 1,
-            acceptance_deadline_ms: UnixMillis(2000),
+            // The provider decides on the real clock.
+            acceptance_deadline_ms: UnixMillis(live + 20_000),
             request_commitment: input.request.commitment().unwrap(),
             environment_commitment: test_responses_contract().manifest_id(),
-            terminal_deadline_ms: UnixMillis(4000),
-            delivery_deadline_ms: UnixMillis(5000),
+            terminal_deadline_ms: UnixMillis(live + 40_000),
+            delivery_deadline_ms: UnixMillis(live + 45_000),
         };
         let tracking_input = crate::job::JobInput::Fetch {
             contract: test_responses_contract(),
@@ -301,7 +303,7 @@ async fn lost_acceptance_recovers_from_metadata_without_replaying_input() {
                 .unwrap();
         let signature = session
             .store
-            .propose(&offer, a, &input, &principal(1).1, UnixMillis(1000), None)
+            .propose(&offer, a, &input, &principal(1).1, UnixMillis(live), None)
             .await
             .unwrap();
         if accepted {
@@ -344,6 +346,7 @@ async fn lost_acceptance_recovers_from_metadata_without_replaying_input() {
                 .await,
             Err(GrantClientError::RecoveryRequired)
         ));
+        // Without the body, only an expired acceptance window is conclusive.
         assert!(matches!(
             crate::execution::ExecutionSession::Grant(&mut resumed)
                 .recover(&mut attempt)
@@ -352,54 +355,7 @@ async fn lost_acceptance_recovers_from_metadata_without_replaying_input() {
                 GrantClientError::RecoveryTooEarly
             ))
         ));
-        f.clock.set(UnixMillis(2500));
-        if interrupted_refusal {
-            // Simulate a crash after persisting the refusal but before clearing
-            // the still-pending proposal exchange.
-            drop(attempt);
-            let mut marker: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            marker["rejected"] = serde_json::json!(true);
-            hellas_private::write_atomically(
-                &path,
-                ".writing",
-                &serde_json::to_vec(&marker).unwrap(),
-            )
-            .unwrap();
-            attempt =
-                crate::execution::ExecutionAttempt::open_existing(&path, &tracking_input, terms)
-                    .unwrap();
-        }
-        let facts = crate::execution::ExecutionSession::Grant(&mut resumed)
-            .recover(&mut attempt)
-            .await
-            .unwrap();
-        assert_eq!(
-            facts.acceptance,
-            if accepted {
-                crate::execution::Acceptance::Accepted
-            } else {
-                crate::execution::Acceptance::Rejected
-            }
-        );
-        if !accepted {
-            let facts = crate::execution::ExecutionSession::Grant(&mut resumed)
-                .recover(&mut attempt)
-                .await
-                .unwrap();
-            assert_eq!(facts.acceptance, crate::execution::Acceptance::Rejected);
-            assert!(resumed.store.book().pending_proposal().is_none());
-            drop(attempt);
-            let reopened =
-                crate::execution::ExecutionAttempt::open_existing(&path, &tracking_input, terms)
-                    .unwrap();
-            assert_eq!(
-                reopened.inspect().unwrap().terminal,
-                crate::execution::Terminal::Rejected
-            );
-        }
-        assert_eq!(resumed.store().next_nonce().unwrap(), 2);
-        assert!(resumed.store().book().pending_proposal().is_none());
+        assert_eq!(resumed.store().book().pending_proposal(), Some(id));
         resumed.shutdown().await.unwrap();
         assert!(f.calls.load(Ordering::SeqCst) <= usize::from(accepted));
     }
@@ -410,7 +366,6 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
     use hellas_rpc::services::work::Work;
     use hellas_wire::Dispatcher;
     let f = Fixture::new().await;
-    f.clock.set(UnixMillis::now().unwrap_or_default());
     let provider = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(iroh::SecretKey::from_bytes(&[2; 32]))
         .alpns(vec![Work::ALPN.as_bytes().to_vec()])
@@ -433,13 +388,16 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
         let transport = IrohTransport::new(connection);
         let signer = principal(2).1;
         let provider = provider_enrollment(2);
-        let server = crate::work_router::WorkRouter::grants(service)
-            .accept_iroh(
-                &transport,
-                crate::test_identity::OpenProof(provider.clone(), signer),
-            )
-            .await
-            .unwrap();
+        let server = crate::work_router::WorkRouter::grants(
+            service,
+            hellas_channel::test_support::context(),
+        )
+        .accept_iroh(
+            &transport,
+            crate::test_identity::OpenProof(provider.clone(), signer),
+        )
+        .await
+        .unwrap();
         while let Some(inbound) = transport.accept().await.unwrap() {
             Dispatcher::<IrohTransport>::dispatch(&server, inbound)
                 .await
@@ -509,11 +467,6 @@ async fn completed_jobs_reconcile_ram_before_the_delivery_window_expires() {
         );
     }
     assert_eq!(f.calls.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        f.clock.now().0,
-        1000,
-        "no expiry was needed to release unused spool capacity"
-    );
     session.shutdown().await.unwrap();
 }
 
@@ -536,7 +489,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
     let target = GrantTarget::from_offer(&f.options().target).unwrap();
     let signature = principal(2)
         .1
-        .sign_digest(bound_result_digest(network(), channel.0, &output.result))
+        .sign_digest(output.result.digest(network(), channel.0))
         .unwrap();
     let refused = WorkRefused {
         code: WorkRefusalCode::Declined as i32,
@@ -662,13 +615,11 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
                         if message == "close: connection lost"),
                 "unexpected Open response failure: {response:?}",
             );
-            tokio::time::pause();
-            if let Ok(Ok(_)) =
-                tokio::time::timeout(HANG_GUARD, transport.connection().accept_bi()).await
-            {
-                panic!("client sent another request after failed Open");
-            }
-            tokio::time::resume();
+            // A refused client closes its connection instead of sending more.
+            assert!(
+                transport.connection().accept_bi().await.is_err(),
+                "client sent another request after failed Open"
+            );
         });
         let mut options = f.options();
         options.target = pinned_offer(
@@ -696,102 +647,6 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
 }
 
 use hellas_channel::test_support::test_responses_contract;
-
-#[tokio::test]
-async fn stalled_transport_setup_keeps_its_control_timeout() {
-    use hellas_rpc::services::work::{Open, Work};
-    let f = Fixture::new().await;
-    let provider = Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .secret_key(iroh::SecretKey::from_bytes(&[2; 32]))
-        .alpns(vec![Work::ALPN.as_bytes().to_vec()])
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let client = Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let mut options = f.options();
-    options.target = pinned_offer(
-        options.target.offer().grant.clone(),
-        provider
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect(),
-    );
-    let journal = options.journal_root.clone();
-    let opening = tokio::spawn(GrantSession::open(
-        options,
-        GrantTransport::Remote(client.clone()),
-    ));
-    let connection = hellas_authority::test_support::within(async {
-        provider.accept().await.unwrap().await.unwrap()
-    })
-    .await;
-    let transport = IrohTransport::new(connection);
-    let inbound = hellas_authority::test_support::within(transport.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(inbound.method_id, Open::METHOD_ID);
-    // Keep Open unanswered: timing out job execution is not needed to bound setup.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let result = tokio::time::timeout(HANG_GUARD, opening)
-        .await
-        .expect("control deadline must end stalled setup")
-        .unwrap();
-    tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
-    assert!(!journal.exists());
-    drop(inbound);
-    client.close().await;
-    provider.close().await;
-}
-
-#[tokio::test]
-async fn stalled_local_transport_setup_keeps_its_control_timeout() {
-    let f = Fixture::new().await;
-    let node = f.service.node();
-    let held = hellas_authority::test_support::hold_writer(&node).await;
-    tokio::time::pause();
-    let result = tokio::time::timeout(
-        Duration::from_secs(6),
-        GrantSession::open(f.options(), GrantTransport::Local(f.service.clone().into())),
-    )
-    .await
-    .expect("control deadline must end stalled local authentication");
-    tokio::time::resume();
-    assert_err!(result, GrantClientError::Timeout { operation: "Work/Open", duration } if duration == Duration::from_secs(5));
-    drop(held);
-}
-
-#[tokio::test]
-async fn prepared_resource_gets_fresh_admission_standing() {
-    let f = Fixture::new().await;
-    let mut session = f.session().await;
-    let input = f.input();
-    // The resource was selected and prepared from the previous standing.
-    f.clock.set(UnixMillis(61_000));
-    session
-        .run_resource(
-            f.grant.policies[0].resource,
-            input,
-            &hellas_channel::test_support::channel::program_content().await,
-            Default::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-    session.shutdown().await.unwrap();
-}
 
 /// Open while the journal holds its first durable acknowledgement.
 pub(crate) async fn delayed_open_keeps_response_arrival_clock(

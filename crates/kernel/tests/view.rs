@@ -96,7 +96,6 @@ fn view_compacts_sparse_edges_and_sorts_by_id() {
     let context = Context::new(
         support::NETWORK,
         BlockHeight::new(1),
-        1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
     );
 
@@ -134,8 +133,8 @@ fn terms(maker: hellas_kernel::Key, taker: hellas_kernel::Key, protocol: u8) -> 
 
 const REGISTRY_KEY: [u8; 32] = [0x5b; 32];
 const OTHER_KEY: [u8; 32] = [0x5c; 32];
-const NAMESPACE: RegistryNamespace = RegistryNamespace::PaymentClose;
-const RECORD: RegistryRecordTag = RegistryRecordTag::PaymentPending;
+const NAMESPACE: RegistryNamespace = RegistryNamespace::Channel;
+const RECORD: RegistryRecordTag = RegistryRecordTag::ChannelRecord;
 
 type RegistryStore = FixedStore<0, 0, 5>;
 
@@ -322,25 +321,6 @@ fn registry_value_refuses_every_corrupted_chunk_set() {
         None,
         "value length disagreement at an identical chunk count and total",
     );
-
-    // A chunk of another record kind in the middle of this record.
-    let other_kind =
-        hellas_kernel::RegistryChunk::split(NAMESPACE, RegistryRecordTag::BondLease, &value, 1)
-            .expect("same value, other record kind");
-    let hybrid = [chunks[0], (slot(REGISTRY_KEY, 1), other_kind), chunks[2]];
-    assert_eq!(read(&view_of(&hybrid), &mut buf), None, "record tag drift");
-
-    // A chunk whose own namespace is not the one its slot was derived
-    // under: the id says `PaymentClose`, the body says `BondLease`.
-    let other_namespace =
-        hellas_kernel::RegistryChunk::split(RegistryNamespace::BondLease, RECORD, &value, 1)
-            .expect("same value, other namespace");
-    let crossed = [
-        chunks[0],
-        (slot(REGISTRY_KEY, 1), other_namespace),
-        chunks[2],
-    ];
-    assert_eq!(read(&view_of(&crossed), &mut buf), None, "namespace drift");
 
     // A stale tail: a fourth chunk left behind by a longer earlier
     // value. Splicing it in would silently lengthen the record.

@@ -14,6 +14,7 @@ fn http_policy(max_encoded_prepared_input: u32, max_upload_bytes: u64) -> Invoca
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::open_fetch(false, vec![]),
                 limits: FetchLimits {
@@ -467,7 +468,7 @@ async fn typed_job_price_must_round_trip_through_toml() {
 fn fetch_unsigned_preflight_checks_the_worst_nonce_encoded_byte_ceiling() {
     let job = fetch();
     let mut expected = crate::test_support::PaidFixture::new().policy;
-    expected.payment_policy.fixed_price = job.price();
+    expected.fixed_price = job.price();
     let actual = job
         .prepare(
             &ProducerSigningKey::generate(),

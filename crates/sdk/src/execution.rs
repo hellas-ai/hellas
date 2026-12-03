@@ -3,6 +3,7 @@ use crate::gateway_work::WorkRequest;
 use crate::job::{Job, JobInput};
 use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
 use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
+use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
 use hellas_channel::model::grant::ChannelId;
 use hellas_channel::model::work::PrivateRecord;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 mod executor;
 pub use executor::Executor;
@@ -21,8 +23,6 @@ pub mod local;
 const GRANT_ATTEMPT_FORMAT: &str = "hellas.grant-attempt.v1";
 /// Format tag of a persisted completion receipt.
 const WORK_COMPLETION_FORMAT: &str = "hellas.work-completion.v1";
-/// Retained paid work must not monopolize a channel a new request needs.
-const PAID_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionTerms {
@@ -412,7 +412,7 @@ pub enum ExecutionResult {
 pub struct PaidReceipt {
     pub price: u64,
     pub channel_id: Digest,
-    pub bond_edge: hellas_kernel::EdgeId,
+    pub setup_id: hellas_channel::model::bundle::SetupId,
     /// Provider payout once the caller settled the channel.
     pub settled: Option<u64>,
 }
@@ -468,38 +468,56 @@ pub type Delivery<'a> = Box<
 
 #[derive(Default)]
 pub struct Controls<'a> {
-    /// One absolute deadline over queueing, execution, delivery and report.
-    pub deadline: Option<tokio::time::Instant>,
+    /// One deadline over queueing, execution, delivery and report, on the
+    /// clock of the session that runs it.
+    pub deadline: Option<SystemTime>,
     pub stop: Option<Stop>,
     pub observers: ExecutionObservers,
     pub deliver: Option<Delivery<'a>>,
 }
 
-/// `operation` under `deadline`.
-pub(crate) async fn within<T>(
-    deadline: Option<tokio::time::Instant>,
+/// `operation` until `deadline`, waited on `context`.
+pub async fn within<T>(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, operation)
-            .await
-            .map_err(|_| RequestStopped::Deadline),
-        None => Ok(operation.await),
+    let Some(deadline) = deadline else {
+        return Ok(operation.await);
+    };
+    tokio::select! {
+        biased;
+        output = operation => Ok(output),
+        () = context.sleep_until(deadline) => Err(RequestStopped::Deadline),
     }
 }
 
-/// Run `operation` under `deadline`, abandoning it on `stop` unless
-/// `proposed` says its proposal may already have left this process.
+/// Run `operation` until `deadline`, abandoning it on `stop` unless
+/// `proposed` says its proposal may already have left this process. An
+/// operation is not started once its deadline has passed.
 pub(crate) async fn before_proposal<T>(
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
     stop: &Stop,
     proposed: Option<&AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+    if deadline.is_some_and(|deadline| context.current() >= deadline) {
         return Err(RequestStopped::Deadline);
     }
-    let operation = within(deadline, operation);
+    // Boxed: the operation is a whole open or run, which must not be copied
+    // through both frames.
+    let operation = Box::pin(within(context, deadline, operation));
+    unless_stopped(stop, proposed, operation).await?
+}
+
+/// Run `operation`, abandoning it on `stop` unless `proposed` says its
+/// proposal may already have left this process.
+pub(crate) async fn unless_stopped<T>(
+    stop: &Stop,
+    proposed: Option<&AtomicBool>,
+    operation: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, RequestStopped> {
     tokio::pin!(operation);
     tokio::select! {
         biased;
@@ -507,9 +525,9 @@ pub(crate) async fn before_proposal<T>(
             if !proposed.is_some_and(|proposed| proposed.load(Ordering::Acquire)) {
                 return Err(RequestStopped::Disconnected);
             }
-            operation.await
+            Ok(operation.await)
         }
-        result = &mut operation => result,
+        result = &mut operation => Ok(result),
     }
 }
 
@@ -523,8 +541,7 @@ pub enum PaidOpen<'a> {
 }
 
 /// The one paid channel opener, for commands and gateway pools alike. Any
-/// error is before this request's proposal. `connection_timeout` bounds
-/// reaching the provider, not owner funding or chain finality.
+/// error is before this request's proposal.
 pub async fn open_paid_session(
     options: PaidWorkOptions,
     endpoint: iroh::Endpoint,
@@ -532,14 +549,17 @@ pub async fn open_paid_session(
     owner: std::sync::Arc<crate::client_owner::ClientOwner>,
     funding: crate::paid_client::SessionFundingOptions,
     open: PaidOpen<'_>,
-    connection_timeout: Option<std::time::Duration>,
+    deadline: Option<SystemTime>,
 ) -> Result<PaidWorkSession> {
+    if deadline.is_some_and(|at| options.context.current() >= at) {
+        return Err(RequestStopped::Deadline.into());
+    }
     let PaidOpen::Attempt(job, attempt) = open else {
         let (job, quote, allow_funding) = match open {
             PaidOpen::Job(job, quote) => (Some(job), quote.cloned(), true),
             _ => (None, None, false),
         };
-        return Ok(Box::pin(PaidWorkSession::open_inner(
+        return Ok(PaidWorkSession::open_inner(
             options,
             endpoint,
             settlement_key,
@@ -548,11 +568,12 @@ pub async fn open_paid_session(
                 job: job.map(|job| Box::new(job.clone())),
                 allow_funding,
                 quote,
+                channels: None,
                 before_open: None,
             },
-            connection_timeout,
             funding,
-        ))
+            deadline,
+        )
         .await?);
     };
     attempt.matches(
@@ -576,7 +597,7 @@ pub async fn open_paid_session(
     }
     let fresh = !purchase.has_target() || attempt.newly_bound;
     let newly_bound = &mut attempt.newly_bound;
-    let mut session = Box::pin(PaidWorkSession::open_inner(
+    let mut session = PaidWorkSession::open_inner(
         options,
         endpoint,
         settlement_key,
@@ -585,22 +606,23 @@ pub async fn open_paid_session(
             job: fresh.then(|| Box::new(job.clone())),
             allow_funding: fresh,
             quote: None,
+            channels: None,
             before_open: Some(Box::new(|| {
                 purchase.bind_target(target)?;
                 *newly_bound = false;
                 Ok(())
             })),
         },
-        connection_timeout,
         funding,
-    ))
+        deadline,
+    )
     .await?;
     let descriptor = session.descriptor();
     let AttemptRecord::Paid(purchase) = &mut attempt.record else {
         session.shutdown().await;
         return Err(ExecutionError::Identity);
     };
-    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge()) {
+    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), session.setup_id()) {
         session.shutdown().await;
         return Err(error.into());
     }
@@ -655,7 +677,7 @@ impl ExecutionAttempt {
         }
         self.newly_bound = false;
         let descriptor = session.descriptor();
-        purchase.ensure_channel(descriptor.channel().id(), descriptor.bond_edge())?;
+        purchase.ensure_channel(descriptor.channel().id(), session.setup_id())?;
         Ok(purchase)
     }
 
@@ -734,22 +756,24 @@ impl ExecutionSession<'_> {
         let proposed = Arc::new(AtomicBool::new(false));
         let completed = match (self, terms) {
             (Self::Paid(session), ExecutionTerms::Paid { price }) => {
+                let context = session.context().clone();
                 run_paid(
                     SessionSource::Direct(session),
                     request,
                     price,
                     signer,
-                    (deadline, &stop, observers, &proposed),
+                    (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
                 )
                 .await?
             }
             (Self::Grant(session), ExecutionTerms::Grant { resource }) => {
+                let context = session.context().clone();
                 run_grant(
                     SessionSource::Direct(session),
                     request,
                     resource,
-                    (deadline, &stop, observers, &proposed),
+                    (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
                 )
                 .await?
@@ -770,17 +794,29 @@ impl ExecutionSession<'_> {
 /// collecting output, then takes it again for the accounting transition.
 pub(crate) enum SessionSource<'a, S> {
     Direct(&'a mut S),
-    Shared(&'a tokio::sync::Mutex<Option<S>>),
+    Shared(
+        &'a tokio::sync::Mutex<Option<S>>,
+        Option<&'a tokio::sync::Mutex<()>>,
+    ),
 }
 enum SessionBorrow<'a, S> {
     Direct(&'a mut S),
-    Shared(tokio::sync::MutexGuard<'a, Option<S>>),
+    Shared {
+        session: tokio::sync::MutexGuard<'a, Option<S>>,
+        _exchange: Option<tokio::sync::MutexGuard<'a, ()>>,
+    },
 }
 impl<S> SessionSource<'_, S> {
     async fn borrow(&mut self) -> SessionBorrow<'_, S> {
         match self {
             Self::Direct(session) => SessionBorrow::Direct(session),
-            Self::Shared(session) => SessionBorrow::Shared(session.lock().await),
+            Self::Shared(session, exchanges) => SessionBorrow::Shared {
+                session: session.lock().await,
+                _exchange: match exchanges {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                },
+            },
         }
     }
 }
@@ -788,13 +824,16 @@ impl<S> SessionBorrow<'_, S> {
     fn get(&mut self) -> Result<&mut S> {
         match self {
             Self::Direct(session) => Ok(session),
-            Self::Shared(session) => session.as_mut().ok_or(ExecutionError::Identity),
+            Self::Shared { session, .. } => session.as_mut().ok_or(ExecutionError::Identity),
         }
     }
 }
 
+/// The request's deadline and the clock it is waited on, its stop, its
+/// observers, and whether its proposal may have left.
 type RunControls<'a> = (
-    Option<tokio::time::Instant>,
+    &'a commonware_runtime::tokio::Context,
+    Option<SystemTime>,
     &'a Stop,
     ExecutionObservers,
     &'a Arc<AtomicBool>,
@@ -805,11 +844,11 @@ pub(crate) async fn run_paid(
     request: &WorkRequest,
     price: u64,
     signer: &ProducerSigningKey,
-    (deadline, stop, observers, proposed): RunControls<'_>,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
     let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(deadline, stop, None, source.borrow()).await?;
+    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let input = request
         .admitted(
@@ -837,9 +876,8 @@ pub(crate) async fn run_paid(
     // never proposes this request, so its failure leaves fallback open. A
     // tracked attempt recovers only itself.
     if recover && !tracked && session.needs_recovery() {
-        let bound = tokio::time::Instant::now() + PAID_RECOVERY_TIMEOUT;
-        let deadline = Some(deadline.map_or(bound, |deadline| deadline.min(bound)));
         before_proposal(
+            context,
             deadline,
             stop,
             None,
@@ -850,10 +888,11 @@ pub(crate) async fn run_paid(
     }
     // The proposal nonce is journaled before its signature is released.
     let floor = session
-        .with_state(|state| state.proposal_nonce_high_water())
+        .with_state(|state| state.proposal_nonce_high_water(state.side()))
         .await
         .map_err(pre)?;
     let result = before_proposal(
+        context,
         deadline,
         stop,
         Some(proposed),
@@ -874,7 +913,7 @@ pub(crate) async fn run_paid(
                 )
             );
             let after = session
-                .with_state(|state| state.proposal_nonce_high_water())
+                .with_state(|state| state.proposal_nonce_high_water(state.side()))
                 .await
                 .ok();
             return Err(
@@ -888,6 +927,7 @@ pub(crate) async fn run_paid(
     };
     drop(held);
     let collected = within(
+        context,
         deadline,
         result.collect(
             observers.progress.as_ref(),
@@ -897,8 +937,9 @@ pub(crate) async fn run_paid(
     )
     .await?
     .map_err(committed)?;
-    let mut held = within(deadline, source.borrow()).await?;
-    let result = within(deadline, held.get().map_err(committed)?.pay(collected))
+    let mut held = within(context, deadline, source.borrow()).await?;
+    let session = held.get().map_err(committed)?;
+    let result = within(context, deadline, session.pay(collected))
         .await?
         .map_err(committed)?;
     if let Some(purchase) = purchase {
@@ -915,7 +956,7 @@ pub(crate) async fn run_paid(
                 true,
                 completed.paid.map(|paid| PaidDelivery {
                     channel_id: paid.channel_id,
-                    bond_edge: paid.bond_edge.to_bytes(),
+                    setup_id: paid.setup_id.to_bytes(),
                     provider_key: completed.provider_key,
                 }),
             )
@@ -933,7 +974,7 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
         paid: Some(PaidReceipt {
             price: result.job_price,
             channel_id: result.channel_id,
-            bond_edge: result.bond_edge,
+            setup_id: result.setup_id,
             settled: None,
         }),
         live: Some(ExecutionResult::Paid(Box::new(result))),
@@ -944,11 +985,11 @@ pub(crate) async fn run_grant(
     mut source: SessionSource<'_, crate::grant_client::GrantSession>,
     request: &WorkRequest,
     resource: ResourceId,
-    (deadline, stop, observers, proposed): RunControls<'_>,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
     let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(deadline, stop, None, source.borrow()).await?;
+    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let tracker = match attempt.as_deref_mut() {
         Some(attempt) => {
@@ -961,7 +1002,7 @@ pub(crate) async fn run_grant(
         None => None,
     };
     let assurance = session.assurance();
-    before_proposal(deadline, stop, None, async {
+    before_proposal(context, deadline, stop, None, async {
         if recover {
             session.recover().await?;
         }
@@ -996,6 +1037,7 @@ pub(crate) async fn run_grant(
     .map_err(pre)?;
     let content = input.content();
     let result = before_proposal(
+        context,
         deadline,
         stop,
         Some(proposed),
@@ -1019,17 +1061,20 @@ pub(crate) async fn run_grant(
     })?;
     drop(held);
     let collected = within(
+        context,
         deadline,
         result.collect(observers.progress, observers.accepted),
     )
     .await?
     .map_err(committed)?;
-    let mut held = within(deadline, source.borrow()).await?;
-    let result = within(deadline, held.get().map_err(committed)?.complete(collected))
+    let mut held = within(context, deadline, source.borrow()).await?;
+    let session = held.get().map_err(committed)?;
+    let result = within(context, deadline, session.complete(collected))
         .await?
         .map_err(committed)?;
     drop(held);
-    let finished = result.result.outcome == hellas_channel::model::work::ResultOutcome::Finished;
+    let finished =
+        result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
     let completed = grant_completed(result)?;
     if let Some(attempt) = attempt {
         attempt
@@ -1088,7 +1133,7 @@ pub struct RetainedExecutionResult {
 #[derive(Clone, Serialize, Deserialize)]
 struct PaidDelivery {
     channel_id: Digest,
-    bond_edge: [u8; 32],
+    setup_id: [u8; 32],
     provider_key: hellas_auth::PublicKey,
 }
 
@@ -1231,8 +1276,8 @@ impl ExecutionAttempt {
         let AttemptRecord::Paid(purchase) = &self.record else {
             return Err(ExecutionError::Identity);
         };
-        let bond_edge = hellas_kernel::EdgeId::from_bytes(paid.bond_edge);
-        if purchase.bound_channel() != Some((paid.channel_id, bond_edge)) {
+        let setup_id = hellas_channel::model::bundle::SetupId::from_bytes(paid.setup_id);
+        if purchase.bound_channel() != Some((paid.channel_id, setup_id)) {
             return Err(ExecutionError::Identity);
         }
         Ok(Some(Completed {
@@ -1243,7 +1288,7 @@ impl ExecutionAttempt {
             paid: Some(PaidReceipt {
                 price,
                 channel_id: paid.channel_id,
-                bond_edge,
+                setup_id,
                 settled: None,
             }),
             live: None,
@@ -1337,6 +1382,10 @@ pub struct ExecutionFacts {
     pub reported: bool,
 }
 impl ExecutionAttempt {
+    pub(crate) fn expired_before_acceptance(&self) -> bool {
+        matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.never_accepted())
+    }
+
     /// Bounded local inspection; does not open a session or modify markers.
     pub fn inspect(&self) -> Result<ExecutionFacts> {
         let receipt = self.read_receipt()?;
@@ -1348,7 +1397,9 @@ impl ExecutionAttempt {
                     purchase.has_target(),
                     purchase.has_proposal_intent(),
                     purchase.work_id(),
-                    if purchase.work_id().is_some() {
+                    if purchase.never_accepted() {
+                        Acceptance::Rejected
+                    } else if purchase.work_id().is_some() {
                         Acceptance::Accepted
                     } else {
                         Acceptance::Unknown
@@ -1453,7 +1504,7 @@ impl<'a> ExecutionSession<'a> {
                         }
                         if let Some(outcome) = terminal {
                             facts.terminal = if outcome
-                                == hellas_channel::model::work::ResultOutcome::Finished
+                                == hellas_channel::model::work::WorkResultOutcome::Finished
                             {
                                 Terminal::Verified
                             } else {
@@ -1553,7 +1604,7 @@ impl ExecutionAttempt {
             }
             if let Some(result) = observed.result {
                 facts.terminal = if result.result.outcome
-                    == hellas_channel::model::work::ResultOutcome::Finished
+                    == hellas_channel::model::work::WorkResultOutcome::Finished
                 {
                     Terminal::Verified
                 } else {

@@ -3,7 +3,7 @@ use crate::{
     ConsensusInfo, FinalizedBlock, FinalizedBlockQuery, LatestBlock, LightClient, ObjectSnapshot,
     QueryError, Verified,
 };
-use hellas_kernel::{Encode as _, Move as KernelMove, Tx as KernelTx};
+use hellas_kernel::Encode as _;
 use hellas_rpc::{
     SubmitTxOutcome as DomainSubmitTxOutcome,
     call::StreamingCall,
@@ -11,7 +11,12 @@ use hellas_rpc::{
     pb::{chain::*, services::light_client::LightClientClientImpl},
 };
 use hellas_wire::mux::MuxTransport;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+mod finalized;
 mod objects;
+
+pub use finalized::FinalizedBlocks;
 
 pub use objects::TrustedReader;
 
@@ -61,9 +66,8 @@ impl Connection {
 /// Wire-backed light client that connects to a remote validator or relay.
 #[derive(Clone)]
 pub struct RemoteLightClient {
-    connection: std::sync::Arc<Connection>,
-    finalized_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    applied_progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sources: Arc<Sources>,
+    validators: Arc<[String]>,
     proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
 }
 
@@ -72,34 +76,22 @@ impl RemoteLightClient {
         self.proof_verifier.network()
     }
 
-    /// Follows finalized blocks from now on. Take it before the read whose
-    /// change the caller waits for, so no block in between is missed.
-    pub async fn finalized_blocks(&self) -> Result<FinalizedBlocks, QueryError> {
-        Ok(FinalizedBlocks {
-            stream: Some(self.subscribe_finalized().await?),
-            client: self.clone(),
-        })
-    }
-
-    async fn subscribe_finalized(
-        &self,
-    ) -> Result<StreamingCall<GetFinalizedBlockResponse>, QueryError> {
-        self.rpc()
-            .await?
-            .subscribe_finalized(GetLatestBlockRequest {})
-            .await
-            .map_err(QueryError::from)
-    }
-
     /// Connect to a WebSocket endpoint.
     pub async fn connect(
         addr: impl Into<String>,
         proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
     ) -> Result<Self, QueryError> {
         Ok(Self {
-            connection: std::sync::Arc::new(Connection::open(addr.into()).await?),
-            finalized_height: Default::default(),
-            applied_progress: Default::default(),
+            sources: Arc::new(Sources {
+                active: Mutex::new(ActiveSource {
+                    connection: Arc::new(Connection::open(addr.into()).await?),
+                    seeking: false,
+                    finalized: 0,
+                    applied: 0,
+                }),
+                changed: Default::default(),
+            }),
+            validators: Arc::default(),
             proof_verifier,
         })
     }
@@ -128,54 +120,79 @@ impl RemoteLightClient {
     }
 }
 
-/// Wakes once per finalized block. A wake carries no data: the caller
-/// re-reads, with proofs, after each one.
-pub struct FinalizedBlocks {
-    client: RemoteLightClient,
-    stream: Option<StreamingCall<GetFinalizedBlockResponse>>,
+struct ActiveSource {
+    connection: Arc<Connection>,
+    seeking: bool,
+    finalized: u64,
+    applied: u64,
 }
 
-impl FinalizedBlocks {
-    /// Completes when a block has finalized since the last call.
-    ///
-    /// The server ends a subscription when its connection closes or a block
-    /// read fails; that is resubscribed, over a fresh connection if needed,
-    /// and also wakes, since blocks may have passed meanwhile. A refused
-    /// subscription is an error.
-    pub async fn next(&mut self) -> Result<(), QueryError> {
-        use futures_util::StreamExt as _;
-        if let Some(stream) = &mut self.stream {
-            match stream.next().await {
-                Some(Ok(_)) => return Ok(()),
-                Some(Err(status)) => {
-                    self.stream = None;
-                    return Err(status.into());
-                }
-                None => {}
-            }
-        }
-        if let Some(Err(status)) = self.stream.take().map(StreamingCall::finish)
-            && status.code == hellas_wire::WireCode::ResourceExhausted
-        {
-            return Err(status.into());
-        }
-        self.stream = Some(self.client.subscribe_finalized().await?);
-        Ok(())
+impl ActiveSource {
+    fn floor(&self) -> u64 {
+        self.finalized.max(self.applied)
     }
 }
 
-fn record_progress(
-    progress: &std::sync::atomic::AtomicU64,
-    height: u64,
-    latest: bool,
-) -> Result<(), QueryError> {
-    use std::sync::atomic::Ordering;
-    let known = progress.fetch_max(height, Ordering::AcqRel);
-    if latest && height < known {
+struct Sources {
+    active: Mutex<ActiveSource>,
+    changed: event_listener::Event,
+}
+
+impl Sources {
+    fn active(&self) -> MutexGuard<'_, ActiveSource> {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn connection(&self) -> Arc<Connection> {
+        self.active().connection.clone()
+    }
+
+    /// A proof and a handoff commit under this same lock. Once the old source
+    /// fails, its in-flight replies cannot change the floor for its replacement.
+    fn verified(
+        &self,
+        source: &Arc<Connection>,
+    ) -> Result<MutexGuard<'_, ActiveSource>, QueryError> {
+        let active = self.active();
+        if active.seeking || !Arc::ptr_eq(source, &active.connection) {
+            return Err(QueryError::StateUnavailable(
+                "the finalized source changed during the read".into(),
+            ));
+        }
+        Ok(active)
+    }
+
+    /// Listen before checking the connection so a concurrent handoff cannot be missed.
+    async fn while_current<T>(
+        &self,
+        source: &Arc<Connection>,
+        seeking: bool,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let changed = self.changed.listen();
+        {
+            let active = self.active();
+            if active.seeking != seeking || !Arc::ptr_eq(source, &active.connection) {
+                return None;
+            }
+        }
+        futures_util::pin_mut!(changed, work);
+        match futures_util::future::select(changed, work).await {
+            futures_util::future::Either::Left(_) => None,
+            futures_util::future::Either::Right((output, _)) => Some(output),
+        }
+    }
+}
+
+fn record_progress(known: &mut u64, height: u64, latest: bool) -> Result<(), QueryError> {
+    if latest && height < *known {
         return Err(QueryError::StateUnavailable(format!(
             "remote tip {height} is behind verified height {known}"
         )));
     }
+    *known = height.max(*known);
     Ok(())
 }
 
@@ -183,11 +200,8 @@ async fn submit_over(
     client: &LightClientClientImpl<MuxTransport>,
     tx: Transaction,
 ) -> Result<DomainSubmitTxOutcome, QueryError> {
-    if let Transaction::Kernel(KernelTx::Move {
-        action: KernelMove::RespondPaymentClose(response),
-    }) = tx
-    {
-        let mut bytes = vec![0_u8; hellas_kernel::PaymentCloseResponse::MAX_ENCODED_SIZE];
+    if let Some(response) = tx.response() {
+        let mut bytes = vec![0_u8; response.encoded_size()];
         let written = response.write_to(&mut bytes);
         bytes.truncate(written);
         let response = client
@@ -237,13 +251,13 @@ async fn connect_transport(addr: &str) -> Result<MuxTransport, QueryError> {
 
 impl RemoteLightClient {
     async fn rpc(&self) -> Result<LightClientClientImpl<MuxTransport>, QueryError> {
-        self.connection.client().await
+        self.sources.connection().client().await
     }
 
     /// Completes once the current carrier has ended.
     #[cfg(all(test, feature = "validator"))]
     pub(crate) async fn carrier_closed(&self) {
-        self.connection.current().closed().await;
+        self.sources.connection().current().closed().await;
     }
 }
 
@@ -258,6 +272,17 @@ impl LightClient for RemoteLightClient {
             .get_object_proofs(request)
             .await
             .map_err(QueryError::from)
+    }
+
+    /// A remote source serves only proven reads; relays do not pass on
+    /// unproven objects.
+    async fn get_plain_objects(
+        &self,
+        _request: GetObjectProofsRequest,
+    ) -> Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError> {
+        Err(QueryError::StateUnavailable(
+            "current objects are unavailable".into(),
+        ))
     }
 
     async fn get_objects(
@@ -278,16 +303,6 @@ impl LightClient for RemoteLightClient {
             Some((owner, after.map(crate::domain::ObjectKey::id))),
         ))
         .await
-    }
-
-    fn get_state_root(&self) -> impl Future<Output = Result<Option<Digest>, QueryError>> + Send {
-        let client = self.clone();
-        async move {
-            Ok(client
-                .get_latest_block()
-                .await?
-                .map(|snapshot| snapshot.state_root))
-        }
     }
 
     fn get_finalization(
@@ -311,11 +326,11 @@ impl LightClient for RemoteLightClient {
     fn get_latest_block(
         &self,
     ) -> impl Future<Output = Result<Option<LatestBlock>, QueryError>> + Send {
-        let progress = self.finalized_height.clone();
         let this = self.clone();
         let verifier = self.proof_verifier.clone();
         async move {
-            let client = this.rpc().await?;
+            let source = this.sources.connection();
+            let client = source.client().await?;
             let response = client
                 .get_latest_block(GetLatestBlockRequest {})
                 .await
@@ -323,7 +338,11 @@ impl LightClient for RemoteLightClient {
             let latest = response.latest.map(latest_block_from_proto).transpose()?;
             if let Some(snapshot) = &latest {
                 authenticate_snapshot(&client, snapshot, &verifier).await?;
-                record_progress(&progress, snapshot.height, true)?;
+                record_progress(
+                    &mut this.sources.verified(&source)?.finalized,
+                    snapshot.height,
+                    true,
+                )?;
             }
             Ok(latest)
         }
@@ -333,12 +352,12 @@ impl LightClient for RemoteLightClient {
         &self,
         query: FinalizedBlockQuery,
     ) -> impl Future<Output = Result<Option<FinalizedBlock>, QueryError>> + Send {
-        let progress = self.finalized_height.clone();
         let this = self.clone();
         let verifier = self.proof_verifier.clone();
         async move {
-            let response = this
-                .rpc()
+            let source = this.sources.connection();
+            let response = source
+                .client()
                 .await?
                 .get_finalized_block(finalized_block_query_to_proto(query))
                 .await
@@ -349,7 +368,7 @@ impl LightClient for RemoteLightClient {
                     .verify_finalized(block.clone(), crate::proof_verify::ProofQuery::Block(query))
                     .map_err(|error| QueryError::Remote(error.to_string()))?;
                 record_progress(
-                    &progress,
+                    &mut this.sources.verified(&source)?.finalized,
                     block.snapshot.height,
                     matches!(query, FinalizedBlockQuery::Latest),
                 )?;
@@ -365,8 +384,9 @@ impl LightClient for RemoteLightClient {
         let state = self.clone();
         let verifier = self.proof_verifier.clone();
         async move {
-            let response = state
-                .rpc()
+            let source = state.sources.connection();
+            let response = source
+                .client()
                 .await?
                 .get_applied_finalized_block(finalized_block_query_to_proto(query))
                 .await
@@ -377,7 +397,11 @@ impl LightClient for RemoteLightClient {
                     .verify_finalized(block.clone(), crate::proof_verify::ProofQuery::Block(query))
                     .map_err(|error| QueryError::Remote(error.to_string()))?;
                 if matches!(query, FinalizedBlockQuery::Latest) {
-                    record_progress(&state.applied_progress, block.snapshot.height, true)?;
+                    record_progress(
+                        &mut state.sources.verified(&source)?.applied,
+                        block.snapshot.height,
+                        true,
+                    )?;
                 }
             }
             Ok(block)
@@ -401,12 +425,7 @@ impl LightClient for RemoteLightClient {
             // and `validation_ms` run inside this interval rather than
             // beside it, so adding all three over-counts — which is the
             // safe direction for a floor that fails closed.
-            let responding = matches!(
-                &tx,
-                Transaction::Kernel(KernelTx::Move {
-                    action: KernelMove::RespondPaymentClose(_),
-                })
-            );
+            let responding = tx.response().is_some();
             let called = Timing::start();
             let outcome = match this.rpc().await {
                 Ok(client) => submit_over(&client, tx).await,

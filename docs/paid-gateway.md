@@ -32,7 +32,11 @@ and daily node-key sessions cannot change paid terms. Raw administration also ac
 `{"DisablePaidPolicy":{"expected_revision":N}}`. Set and disable share startup's
 owner/passkey checks and idempotent comparison. The expected revision is checked
 before equality: a stale request fails; equal terms at the current revision
-retain their revision and salt.
+retain their revision and salt. Disabling the policy also starts a
+unilateral close of every open channel; `hellas admin work close-channel
+CHANNEL_ID` closes one. The provider signs a Start for both lane balances,
+the payer keeps its whole response window, and the close settles once both
+windows have passed.
 
 The example admits Compute programs for the evaluator shown by `hellas routes`.
 Each `{"kind":"compute", ...}` admission is one rule. A single rule must
@@ -49,18 +53,43 @@ An evaluator-only rule also admits arbitrary programs on that evaluator.
 Only a rule pinning a program or model can declare `pure_setup_entries`.
 Fetch has its own admission in the same policy.
 
-`payment_policy` sets price and block margins; `channel_policy` limits credit;
-`offers` bounds automatic funding. At price 20 and 10 jobs per channel, capacity
-is 200. The example adds omission collateral 201 and uses zero close fees, so
-`expected_payment_values.value` is 401 and `reserve` is 0. Keep these amounts
-consistent when changing the price or channel size. Existing channels retain
-their signed terms.
+The example charges 20 per completed job. Side A, the buyer, funds a cap of 200.
+Side B can accept jobs priced up to 20. Its outgoing cap is zero. Each deposit,
+penalty and award is zero, so the example offers unsecured work. A side that
+receives a certificate keeps it durably and answers a contest with it.
 
-Stake must belong to the authority owner and be delegated to the daemon's
-settlement key. Use `chain delegate --coin COIN_ID --node SETTLEMENT_KEY
---split AMOUNT` with the owner's key and independently pinned chain. Check
-finalized coin state before relying on funding. Retain the daemon's home and
-all channel journals across restarts.
+Both sides sign the same block counts. The first four job margins are admission,
+dispatch, delivery and grace. The response window W is the number of blocks to
+answer a turn. The evidence window E is the earliest contested close after the
+first record. On a secured channel E must cover admission + dispatch + delivery
++ the promised filing margin F. The example commits W = 600 and E = F = 0.
+Explicit W must allow at least two blocks. Before quoting or granting, the
+provider also refuses a W that spans less than `offers.min_response_wait_ms`
+(default: its watcher poll, 7,500) at the latest certified block rate, a
+horizon too near for one job, and a buyer signing with its own settlement key.
+The buyer's request carries the funding delegation its owner will sign; the
+provider puts it in the buyer's party unchanged and refuses terms it does not
+admit. Its refusal names the term, the offered value and the limit, and the
+buyer's client adds the flag that sets that limit when the limit is its own.
+When a standing policy omits W,
+the provider budgets ten minutes at the faster of two consecutive certified
+intervals spanning up to sixteen blocks. Both samples must average 10 ms to
+60 s per block. The budget assumes at most one watcher poll (7.5 s) per block,
+giving W a minimum of 80 blocks. A missing or implausible sample refuses the
+automatic quote. A secured channel's default F budgets one hour at the same
+rate, and its default E is admission + dispatch + delivery + F.
+Each signed offer carries the resulting block counts.
+
+To secure B's work at the example price, one possible policy has a deposit of 22,
+a violation penalty of 20, a missed-turn penalty of 2 and an award of 22.
+With the example job margins and F = 3,600 set E to at least 6,900. Choose block
+counts using the observed block rate and your watcher availability. The owner
+may authorize a node to post this deposit with
+`chain delegate --deposit-max 22 --deposit-max-award 22 --deposit-max-job-price 20 --deposit-expiry HEIGHT`.
+The expiry must reach H + max(W, E), where H is the signed job horizon. Give every
+funding coin of that side the same delegation. Configure `--deposit-remainder`
+when the signed route sends any excess beyond the award to another destination.
+Keep the node identity and both channel journals across restarts.
 
 The provider address combines its enrollment ID and transport node ID. Buyers
 pin that enrollment; native programs run with the provider user's permissions.
@@ -71,9 +100,9 @@ For unattended service startup, `serve --config provider.toml` also accepts the
 policy itself under `[paid_policy]`, without the command wrapper or
 `expected_revision`. The provisioned owner passkey authenticates the change;
 startup compares against journaled terms under the writer lock. Identical terms
-retain their salt and revision. Removing the section disables new automatic
-offers, increments the policy revision once, and preserves all existing channel
-journals and signed terms. Restarting with the section still absent is a no-op.
+retain their salt and revision. Removing the section disables the policy: no
+new automatic offers, one revision increment, and a close of every open
+channel; channel journals and signed terms are kept. Restarting with the section still absent is a no-op.
 This never funds or delegates coins. See [the shared TOML schema](http-gateway.md#shared-toml-configuration)
 and [NixOS settings](nix.md).
 
@@ -96,12 +125,23 @@ and later jobs reuse it; `transact --settle` closes it and returns the unspent
 part. This saves the rendered job before submission, uses the existing
 transaction and payment journals, and prints decoded text.
 
-Paid CLI jobs default to 300 admission blocks, 3000 execution/delivery blocks,
-and 600 payment blocks. Override these with `--acceptance-blocks`,
-`--terminal-blocks`, and `--payment-blocks`; they count finalized blocks, not
-seconds. The provider's
-bond lifetime must cover all three windows plus channel setup. `--timeout`
-separately limits the caller's wall-clock wait; it does not extend signed deadlines.
+Each paid job derives its acceptance, dispatch, delivery and payment deadlines
+from its finalized proposal height and the channel's signed timing margins.
+Payment must fall strictly before the channel admission horizon. The provider's
+`channel_lifetime_blocks` sets the span to that horizon on new offers. Both
+sides hold the complete terms to the same kind of limits before signing. The
+client checks job duration against `--max-payment-blocks`, the horizon against
+`--max-horizon-blocks`, and max(W, E) against `--max-close-window`, all in
+finalized blocks. It also checks its funding, deposit and missed-turn penalty
+against `--max-funding`, `--max-deposit` and `--max-miss-penalty`, the
+provider's stake against `--min-provider-violation-penalty` and, on a staked
+channel, `--min-filing-blocks`. It refuses a response window that observed
+block production says spans less than `--min-response-wait` (default: the watcher's
+poll). A quote reports each side's cap, deposit, penalties, award, remainder,
+highest job price and coverage. The maximum unilateral wait
+counts from the first record. Its wall-clock estimate uses observed block
+production. A halted chain freezes every window. The `--timeout` flag limits how long the
+caller waits.
 
 Execution limits are A's: a job over the upload limit is refused before it
 runs, and a job that exceeds `execution_timeout_ms` is killed with its worker
@@ -130,21 +170,32 @@ keys are created on first use and retained with the identity.
 
 The buyer's principal key funds channels; on the devnet, `hellas faucet` gives it
 coins. A new channel asks for one owner approval over its exact quoted amount: the
-provider's jobs per channel times its price, plus omission reserve and fees.
+buyer's cap and deposit, plus the fixed opening tariff, rent and close reserve when the buyer is the fee payer.
 At most four eligible owner coins fund one delegated output; change returns
 undelegated to the same owner. The wallet records the signed reshape before
 submission and shares reservations across jobs and gateways. Later jobs reuse
 the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
+The daemon also closes it unaided: once no further job fits before the horizon and
+every job it bought is paid or past its payment deadline, it submits the buyer's
+one-sided close. It funds a new channel to that provider only after the chain shows
+the old one consumed, and it keeps watching every funded channel across restarts,
+whether or not the provider still answers or is still configured.
 
-A request without funding coins returns a quote and writes no paid journal. The
-quote states the canonical channel policy, omission collateral and exact funding.
-A funded request proves live coins owned by the client's principal and delegated
-to its settlement key. Their sum must match the quote exactly. The provider
-reserves its own owner-delegated stake within `max_stake_per_client` and
-`max_open_offers`, and creates one live offer per client principal and key.
-The original signed offer, policy and authenticated peer are durable together;
-retries return the same offer and restart requires no route configuration.
-Unanswered offers expire at their bond timeout.
+A request without funding coins returns a quote and writes no paid journal.
+The quote previews both lane policies, the horizon, all timing windows and exact buyer funding. The provider signs the funded offer, and the buyer checks that its terms match the quote. A funded request proves live coins owned by the client's
+principal and delegated to its settlement key. Their sum must match the quote.
+The provider records one live offer per client principal and key, subject to
+`max_open_offers`. The original signed offer, policy and authenticated peer
+are durable together. Repeated requests return that offer. Unanswered offers
+expire at the channel admission horizon.
+
+One paid edge holds the two caps, two deposits and the close reserve. Anyone can
+file signed evidence against a secured worker while the edge is live. The first
+proof marks that worker once and starts a contest when needed. It cannot change
+a lane or reset an existing deadline. Both parties may co-sign an immediate
+Agreed close, which waives unfiled evidence. A Contested close can settle only after both the
+response and evidence windows have elapsed, even if both sides have answered. Both closes settle
+every fault already proved by the record.
 
 `--provider` takes the address `hellas serve` prints: the content ID of the
 provider's enrollment bundle and the node ID it binds. Each live Open checks
@@ -180,14 +231,16 @@ hellas --chain-config ./chain.json chain sweep --rpc ws://127.0.0.1:8788 \
 
 `--split VALUE` creates up to three delegated coins of that value and returns the
 remainder undelegated to the owner. The node cannot authorize that owner action.
-`--node` uses base58 settlement keys; coin IDs are hex. Returned provider stake
-stays delegated by default; `offers.redelegate_payout = false` keeps it with the
-owner without delegation. Client payouts remain delegated to their own node.
+`--node` uses base58 settlement keys and coin IDs use hex. Automatic offers
+delegate the provider's payment payout to its node by default. Set
+`offers.redelegate_payout = false` to keep that payout undelegated with the
+owner. A signer-authorized paid open can retain its funding delegation on its payout,
+scope included. Owner-authorized contest statements or an explicit owner Exit
+strip that side's payout delegation. The close pays each side its remaining cap
+and deposit, plus incoming debt and awards. Each fault draws from the same
+deposit. The counterparty receives up to the award and the committed remainder
+destination gets any excess. The fee payer receives the unused close reserve.
 
-The omission bond must exceed the payment capacity. At price 20 and ten jobs,
-a capacity of 200 and omission collateral of 201 require 401 units with zero fees
-and reserve. The client checks
-this before signing setup terms or creating a journal.
 The provider verifies the buyer's delegated funding and retains the
 first authenticated peer with its offer. All participants must use the same
 compatible chain revision.
@@ -204,7 +257,14 @@ only the channel negotiation, and collection and settlement remain owned by
 each job. The stateless CLI exposes local models, grants and upstreams.
 
 HTTP Fetch routes use the same paid channels. The provider's paid policy must select the HTTP Fetch manifest and a
-matching Fetch route policy; see [HTTP routing](http-gateway.md).
+matching Fetch route policy. See [HTTP routing](http-gateway.md).
+
+For paid HTTP Fetch, a complete response that verifies against the signed job
+terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.
+Signed execution failures and incomplete responses are unpaid. Producer-signed
+mode authenticates the producer and the transcript it signed. A provider can
+fabricate the status or body, so the signature alone cannot establish what the
+origin sent.
 
 Each text job fixes the rendered program, the GGUF weights, the prompt tokens
 and the token budget (`max_tokens`, else the presentation default), cut to what
@@ -235,21 +295,15 @@ an application completion event therefore holds that channel until EOF. The
 generic HTTP route preserves those trailing bytes. Separate funded channels
 execute independently.
 
-Both endpoints follow a channel by proof-checked reads of its current state:
-the payment edge, the bond and its lease, and the pending-close slot, at one
-certified block. Each read moves the channel journal's cursor to that block;
-nothing between reads is replayed. Admission, delivery and new certificates
-stop when the latest read is older than the certified-age bound, measured from
-the block's own timestamp. Results may still be retained during an observation
-outage; existing payment certificates remain safe to retransmit.
-
-This is an online channel: its observer must detect unilateral closes and
-answer them before the response deadline, which is the inclusion block's time
-plus `RESPONSE_WINDOW_MS` (two minutes). The provider reads every channel at an
-interval derived from that window, and faster while a contest is live or a
-transaction it sent is waiting to land. The certified-age bound is derived from
-the same window, so a reachable watcher answers in time; an observer cut off
-from every validator for longer than the window can lose an answer.
+Both endpoints read the edge and its contest record at the same verified
+finalized block. A watcher can present a higher payer-signed certificate until
+the response deadline, including after it opened the contest, raised an earlier
+certificate or conceded. A first Raise or a Concede discharges an open turn.
+Contested settlement waits for the response and evidence windows to end.
+An unresolved turn defaults exactly at its block deadline and charges that
+side's missed-turn penalty. A halt leaves the deadline at the same height.
+Losing validator connectivity while blocks continue can cost the watcher its
+turn.
 
 Keep gateway and provider identities and journals across service restarts,
 including when the operating system's store is ephemeral. Startup recovers
@@ -343,10 +397,9 @@ Tracking and recovery behavior is described in
 
 `hellas transact --settle` and the SDK's `settle_channel` close an existing
 funded channel after the entire provider has stopped, including its background
-clock. The shared channel driver submits the close start as soon as it is
-signed, and the final adjudicated transaction once the read shows the contest
-answered or its deadline passed, built from the pending-close record that
-read carries. A source that fails is replaced by the next configured
-validator. Funding is returned to application accounting only after a read
-shows the payment edge consumed; the receipt's amounts are the two payout
-coins the close issues at fixed ids.
+clock. A signed start records the opener's lane claim and any incoming
+certificate. A permissionless expiry start at H grants both parties a turn.
+The driver submits Contested once the evidence period matures and every turn
+has resolved or defaulted. An Agreed settlement can close earlier when both
+sides consent to the current contest facts. After finalized inclusion, inspect
+the ordered side payouts and any nonzero penalty remainders.

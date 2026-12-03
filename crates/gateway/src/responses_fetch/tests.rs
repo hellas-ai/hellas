@@ -199,7 +199,7 @@ async fn responses_carry_provenance_at_start_and_end() {
         let app = crate::router::router(
             vec![crate::test_support::route(presentation())],
             work,
-            Arc::new(crate::jobs::Jobs::default()),
+            crate::test_support::jobs(),
             Default::default(),
         )
         .await

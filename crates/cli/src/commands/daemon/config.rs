@@ -18,9 +18,15 @@ pub(super) struct Config {
     models: Vec<String>,
     #[serde(default)]
     upstreams: std::collections::BTreeMap<String, Upstream>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "owner_paid_policy")]
     pub paid_policy: Option<PaidPolicy>,
 }
+fn owner_paid_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PaidPolicy>, D::Error> {
+    hellas_channel::model::paid_policy::deserialize_owner_config(deserializer).map(Some)
+}
+
 impl Config {
     pub fn gateway(
         models: Vec<String>,

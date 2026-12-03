@@ -198,8 +198,8 @@ impl ChannelStore {
                 authorization,
                 retained_tree,
                 ..
-            } if authorization.retention == hellas_rpc::Retention::Retain
-                && self.state().role() == Role::Client =>
+            } if authorization.retention.should_retain()
+                && authorization.worker != self.state().side =>
             {
                 (
                     work_id(self.state().channel(), authorization),
@@ -211,9 +211,10 @@ impl ChannelStore {
                 work_id,
                 retained_tree,
                 ..
-            } if self.state().job_by_id(*work_id).is_some_and(|job| {
-                job.authorization().retention == hellas_rpc::Retention::Retain
-            }) =>
+            } if self
+                .state()
+                .job_by_id(*work_id)
+                .is_some_and(|job| job.authorization().retention.should_retain()) =>
             {
                 (*work_id, None, retained_tree)
             }
@@ -222,9 +223,10 @@ impl ChannelStore {
                 transcript,
                 retained_tree,
                 ..
-            } if self.state().job_by_id(*work_id).is_some_and(|job| {
-                job.authorization().retention == hellas_rpc::Retention::Retain
-            }) =>
+            } if self
+                .state()
+                .job_by_id(*work_id)
+                .is_some_and(|job| job.authorization().retention.should_retain()) =>
             {
                 (*work_id, Some(&transcript[..]), retained_tree)
             }
@@ -286,11 +288,9 @@ impl ChannelStore {
     }
 
     fn proposal_pin(&self, work: Digest) -> bool {
-        self.state().role() == Role::Client
-            && self
-                .state()
-                .job_by_id(work)
-                .is_some_and(|job| job.phase() == JobPhase::HalfSigned)
+        self.state().job_by_id(work).is_some_and(|job| {
+            job.authorization.worker != self.state().side && job.phase() == JobPhase::HalfSigned
+        })
     }
 
     pub(crate) async fn reconcile_content(
@@ -352,7 +352,7 @@ impl ChannelStore {
                         .state()
                         .job_by_id(*work)
                         .is_some_and(|job| job.result().is_some())
-                    || self.state().close_settled().is_some()
+                    || self.state().edge_consumed().is_some()
             })
             .collect::<Vec<_>>();
         for work in ended {
@@ -376,7 +376,7 @@ impl ChannelStore {
             .state()
             .jobs()
             .filter(|job| {
-                job.authorization().retention == hellas_rpc::Retention::Retain
+                job.authorization().retention.should_retain()
                     && self.state().retained_roots().contains_key(&job.work_id())
             })
             .map(|job| (job.work_id(), *job.authorization(), job.result().is_some()))
@@ -390,20 +390,20 @@ impl ChannelStore {
                 let input = match read(
                     &store,
                     &Scope::Owner,
-                    authorization.input_content,
+                    crate::model::work::rpc_content(authorization.input_content),
                     crate::content::MAX_CONTENT_BYTES as u64,
                 )
                 .await
                 {
                     Ok(input) => input,
                     Err(Error::Missing)
-                        if self.state().role() == Role::Provider
+                        if authorization.worker == self.state().side
                             && self
                                 .state()
                                 .job_by_id(work)
                                 .is_some_and(|job| job.provider_signature().is_some()) =>
                     {
-                        tracing::error!(channel = %self.state().channel().id(), job = %work, content_id = %authorization.input_content.id(),
+                        tracing::error!(channel = %self.state().channel().id(), job = %work, content_id = %authorization.input_content.id,
                             "accepted retained input is missing; keeping the job undispatched with no output allowance");
                         let scope = self
                             .content
@@ -437,7 +437,7 @@ impl ChannelStore {
             let (_, scope) = self
                 .open_content(
                     work,
-                    authorization.retention,
+                    hellas_rpc::Retention::from(authorization.retention.should_retain()),
                     closure.clone(),
                     policy.limits.max_upload_bytes,
                 )
@@ -487,7 +487,7 @@ impl ChannelStore {
             let input = read(
                 &store,
                 &Scope::Owner,
-                authorization.input_content,
+                crate::model::work::rpc_content(authorization.input_content),
                 crate::content::MAX_CONTENT_BYTES as u64,
             )
             .await?;
@@ -556,7 +556,7 @@ impl ChannelStore {
         let Some((result, _)) = job.result() else {
             return Ok(());
         };
-        let reference = result.transcript_content;
+        let reference = crate::model::work::rpc_content(result.transcript_content);
         let transcript = read(
             &LocalStore::Disk(self.content.clone()),
             &Scope::Owner,

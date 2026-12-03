@@ -8,7 +8,6 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ws_stream_wasm::{WsMessage, WsMeta, WsStream};
 
-use crate::clock::DefaultClock;
 use crate::mux::{MessagePipe, MuxConfig, MuxTransport, Role};
 
 /// Default const-N for browser-facing WS muxes.
@@ -73,9 +72,8 @@ pub async fn connect(url: &str) -> Result<MuxTransport, WsError> {
         .map_err(|e| WsError::Connect(e.to_string()))?
         .map_err(|e| WsError::Connect(e.to_string()))?;
     let pipe = WsPipe::new(stream);
-    Ok(MuxTransport::spawn_with::<WASM_MUX_N, _, _, _>(
+    Ok(MuxTransport::spawn_with::<WASM_MUX_N, _, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         pipe,
         crate::TransportContext::default(),

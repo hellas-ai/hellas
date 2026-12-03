@@ -9,10 +9,13 @@ use futures::StreamExt;
 use tower::ServiceExt;
 
 fn policy(directory: &Path) -> Policy {
-    Policy::new(ArchiveOptions {
-        directory: directory.into(),
-        zdr: false,
-    })
+    Policy::new(
+        ArchiveOptions {
+            directory: directory.into(),
+            zdr: false,
+        },
+        crate::test_support::jobs(),
+    )
 }
 
 async fn exchange(directory: &Path) -> Exchange {
@@ -22,6 +25,7 @@ async fn exchange(directory: &Path) -> Exchange {
         "POST",
         &Bytes::from_static(b"synthetic request"),
         &HeaderMap::new(),
+        std::time::SystemTime::UNIX_EPOCH,
     )
     .await
     .unwrap()
@@ -38,10 +42,13 @@ fn router(directory: &Path, required: bool) -> Router {
             post(|body: Bytes| async move { (StatusCode::TOO_MANY_REQUESTS, body) }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            Policy::new(ArchiveOptions {
-                directory: directory.into(),
-                zdr: required,
-            }),
+            Policy::new(
+                ArchiveOptions {
+                    directory: directory.into(),
+                    zdr: required,
+                },
+                crate::test_support::jobs(),
+            ),
             record,
         ))
 }
@@ -291,19 +298,19 @@ async fn response_head_archive_failure_preserves_status_headers_and_body() {
     assert_eq!(metadata(&moved)["complete"], false);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn disk_full_does_not_truncate_a_stream_or_replace_an_empty_response() {
     let root = tempfile::tempdir().unwrap();
     for empty in [false, true] {
         let mut archive = exchange(root.path()).await;
         let directory = archive.directory.clone();
-        // /dev/full injects ENOSPC on writes without filling the host filesystem.
-        archive.response = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .await
-            .unwrap();
+        // A pipe nobody reads refuses every write and cannot be synced, as a
+        // full disk would, without relying on any device node.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        archive.response =
+            tokio::fs::File::from(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
         let body = if empty {
             Body::empty()
         } else {
@@ -452,4 +459,22 @@ async fn archive_failures_are_counted_without_changing_http_outcomes_or_counting
     }
     stages.sort();
     assert_eq!(stages, ["prepare", "request"]);
+}
+
+#[test]
+fn making_room_removes_the_least_recently_written_exchanges() {
+    let root = tempfile::tempdir().unwrap();
+    let written = |name: &str, seconds: u64| {
+        let directory = root.path().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("response.bin"), b"response").unwrap();
+        std::fs::File::open(&directory)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+        directory
+    };
+    let (old, middle, new) = (written("old", 1), written("middle", 2), written("new", 3));
+    make_room(root.path(), 2, u64::MAX).unwrap();
+    assert!(!old.exists() && !middle.exists() && new.exists());
 }

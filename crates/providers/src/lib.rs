@@ -1,7 +1,6 @@
 //! Audited sealed-Fetch HTTP egress shared by native hosts and the Hellas
 //! CLI: clients, deadlines, credentials and the fixed vendor endpoints.
 
-mod codex_responses;
 mod http;
 mod openai_responses;
 mod responses_fetch;
@@ -11,10 +10,7 @@ pub use http::{
     HttpSecretStore,
 };
 
-pub use codex_responses::{
-    CODEX_RESPONSES_ENDPOINT, CodexResponsesAdaptorFactory, codex_responses_contract,
-};
-pub use openai_responses::{OpenAiConfigError, OpenAiResponsesFetchProvider};
+pub use openai_responses::{OpenAiConfigError, OpenAiResponsesFetchProvider, openai_bearer};
 pub use responses_fetch::{execute_responses_request, responses_http_client};
 
 #[cfg(any(test, feature = "test-support"))]

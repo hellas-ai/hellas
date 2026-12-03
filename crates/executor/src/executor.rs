@@ -3,6 +3,7 @@ use crate::ExecutorMetrics;
 #[cfg(feature = "compute")]
 use crate::catena;
 use crate::{ExecutorError, FetchCall, FetchRoute, FetchRouteRegistry, ProjectedFetch};
+use commonware_runtime::Clock as _;
 use futures_util::StreamExt;
 use hellas_auth::ProducerSigningKey;
 use hellas_channel::work::{
@@ -18,7 +19,7 @@ use hellas_rpc::{
 };
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::Semaphore;
 
@@ -84,6 +85,8 @@ impl ExecutorSpawnConfig {
 }
 pub struct Executor {
     config: ExecutorSpawnConfig,
+    /// Arms each execution's deadline.
+    context: commonware_runtime::tokio::Context,
     fetch_capacity: Arc<Semaphore>,
     #[cfg(feature = "compute")]
     gpu_capacity: Arc<Semaphore>,
@@ -111,6 +114,7 @@ pub(crate) struct FetchProviderFailure {
 impl Executor {
     pub async fn spawn_configured(
         config: ExecutorSpawnConfig,
+        context: commonware_runtime::tokio::Context,
     ) -> Result<ExecutorHandle, ExecutorError> {
         if config.fetch_max_in_flight == 0 {
             return Err(ExecutorError::ResourceExhausted(
@@ -142,6 +146,7 @@ impl Executor {
                 #[cfg(feature = "compute")]
                 compute,
                 config,
+                context,
             }),
         })
     }
@@ -223,20 +228,17 @@ impl ExecutorHandle {
             CapacityDomain::Gpu => self.inner.gpu_active.clone(),
             CapacityDomain::Fetch => self.inner.fetch_active.clone(),
         };
-        let expires = admission.deadline();
-        let deadline = async {
-            match expires {
-                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                None => std::future::pending().await,
-            }
-        };
+        let context = &self.inner.context;
+        let expired = sleep_until(context, admission.deadline());
         let active = tokio::select! {
             permit = active.acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
             () = admission.cancelled() => return Err(AdmissionError::Cancelled.into()),
-            () = deadline => return Err(AdmissionError::Deadline.into()),
+            () = expired => return Err(AdmissionError::Deadline.into()),
         };
-        let running = Arc::new(admission.dispatch().await?);
-        running.check_active()?;
+        let running = Arc::new(admission.dispatch(context.current()).await?);
+        running.check_active(context.current())?;
+        let grant = running.deadline();
+        let timeout = Duration::from_millis(limits.execution_timeout_ms);
         match domain {
             #[cfg(not(feature = "compute"))]
             CapacityDomain::Gpu => Err(AdmissionError::Unsupported(domain).into()),
@@ -250,6 +252,9 @@ impl ExecutorHandle {
                 let executor = self.inner.clone();
                 let physical = running.clone();
                 let control = cancel.clone();
+                // The execution timeout starts when the module load starts:
+                // compiling is bounded only by the grant (Decision 41).
+                let (load_starts, load_started) = tokio::sync::oneshot::channel();
                 let mut task = tokio::spawn(async move {
                     let opened = {
                         let opening = async {
@@ -264,7 +269,7 @@ impl ExecutorHandle {
                         };
                         tokio::pin!(opening);
                         // The caller below cancels on admission cancellation or
-                        // deadline, and the drop guard if the caller goes away.
+                        // the deadline, and the drop guard if the caller goes away.
                         tokio::select! {
                             result = &mut opening => result,
                             () = control.cancelled() => opening.await,
@@ -290,11 +295,9 @@ impl ExecutorHandle {
                                     &control,
                                     compute.dialect,
                                 )?;
-                                let worker = compute.pool.lease_cancellable(
-                                    program.module(),
-                                    Duration::from_millis(limits.execution_timeout_ms),
-                                    control.clone(),
-                                )?;
+                                let worker = compute
+                                    .pool
+                                    .lease_cancellable(program.module(), control.clone())?;
                                 Ok::<_, Box<dyn std::error::Error>>((program, worker, readers))
                             })();
                             let (program, mut worker, mut readers) = match loaded {
@@ -303,11 +306,9 @@ impl ExecutorHandle {
                                     // Accepted work owes B a signed terminal, an
                                     // invalid plan included: B retires it unpaid.
                                     tracing::warn!(%error, "compute preparation failed");
-                                    let reason = if control.is_cancelled() {
-                                        FailureReason::Cancelled
-                                    } else {
-                                        FailureReason::Compilation
-                                    };
+                                    let reason = control
+                                        .interruption()
+                                        .map_or(FailureReason::Compilation, |i| i.reason());
                                     let (_, events) = OutputStream::new(
                                         &prepared.request,
                                         &executor.config.producer_key,
@@ -320,6 +321,7 @@ impl ExecutorHandle {
                                     return Ok(events);
                                 }
                             };
+                            let _ = load_starts.send(());
                             catena::driver::execute_signed(
                                 &mut worker,
                                 &program,
@@ -345,16 +347,21 @@ impl ExecutorHandle {
                     .await
                     .map_err(|error| ExecutorError::Execution(error.to_string()))?
                 });
-                let deadline = async {
-                    match running.deadline() {
-                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                        None => std::future::pending().await,
+                // Until the load starts only the grant bounds the run; from then
+                // the one deadline, which is never later than the grant.
+                let expired = async {
+                    tokio::select! {
+                        () = sleep_until(context, grant) => {}
+                        Ok(()) = load_started => {
+                            let deadline = execution_deadline(context.current(), grant, timeout);
+                            sleep_until(context, deadline.or(grant)).await;
+                        }
                     }
                 };
                 let result = tokio::select! {
                     result = &mut task => result,
                     () = running.cancelled() => { cancel.cancel(); task.await },
-                    () = deadline => { cancel.cancel(); task.await },
+                    () = expired => { cancel.time_out(); task.await },
                 };
                 result
                     .map_err(BackendFault::caused_by)?
@@ -362,7 +369,13 @@ impl ExecutorHandle {
             }
             CapacityDomain::Fetch => {
                 let _active = active;
-                self.run_fetch(prepared, limits, content, running, progress)
+                let deadline =
+                    execution_deadline(context.current(), grant, timeout).ok_or_else(|| {
+                        BackendFault::caused_by(ExecutorError::InvalidInput(
+                            "execution deadline overflow".into(),
+                        ))
+                    })?;
+                self.run_fetch(prepared, limits, content, running, deadline, progress)
                     .await
             }
         }
@@ -376,6 +389,7 @@ impl ExecutorHandle {
             hellas_store::content::Scope,
         ),
         running: Arc<RunningWork>,
+        deadline: SystemTime,
         progress: Option<PaidProgress>,
     ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
         let invalid = |e: &dyn std::fmt::Display| {
@@ -494,19 +508,17 @@ impl ExecutorHandle {
         let mut heap = 0u64;
         let mut largest_frame = 0u64;
         let mut payload_bytes = 0u64;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(limits.execution_timeout_ms))
-            .ok_or_else(|| invalid(&"execution deadline overflow"))?;
-        let deadline = running
-            .deadline()
-            .map_or(deadline, |grant| grant.min(deadline));
+        let expired = self.inner.context.sleep_until(deadline);
+        tokio::pin!(expired);
         let mut payloads = Vec::new();
         let mut offset = 0;
         let terminal = 'response: loop {
+            // Biased: a terminal ready only once the deadline has passed is late.
             let next = tokio::select! {
-                event = projected.next() => event,
+                biased;
                 () = running.cancelled() => break Err(FailureReason::Cancelled),
-                () = tokio::time::sleep_until(deadline.into()) => break Err(FailureReason::ExecutionTimeout),
+                () = &mut expired => break Err(FailureReason::ExecutionTimeout),
+                event = projected.next() => event,
             };
             match next {
                 Some(Ok(ProjectedFetch::Event(payload))) => {
@@ -570,11 +582,10 @@ impl ExecutorHandle {
             }
         };
         let output = match terminal {
-            Ok(terminal) if Instant::now() < deadline => {
+            Ok(terminal) => {
                 let output = fetch::output(&payloads, &terminal).map_err(|e| invalid(&e))?;
                 stream.finish_or_fail(output, 64 * 1024)
             }
-            Ok(_) => stream.fail(FailureReason::ExecutionTimeout),
             Err(reason) => stream.fail(reason),
         };
         let (_, events) = output.map_err(|e| invalid(&e))?;
@@ -591,6 +602,31 @@ impl ExecutorHandle {
         Ok(events)
     }
 }
+/// One execution's deadline: the grant's, or `timeout` from `now`, whichever
+/// comes first. `None` when `now + timeout` is not a representable time.
+fn execution_deadline(
+    now: SystemTime,
+    grant: Option<SystemTime>,
+    timeout: Duration,
+) -> Option<SystemTime> {
+    let own = now.checked_add(timeout)?;
+    Some(grant.map_or(own, |grant| grant.min(own)))
+}
+
+/// Waits until `deadline`; forever without one.
+fn sleep_until(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let expired = deadline.map(|deadline| context.sleep_until(deadline));
+    async move {
+        match expired {
+            Some(expired) => expired.await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl WorkBackend for ExecutorHandle {
     fn try_admit(
         &self,
@@ -616,6 +652,23 @@ impl WorkBackend for ExecutorHandle {
         progress: PaidProgress,
     ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
         self.invoke(input, Some(progress)).await
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn an_execution_ends_at_the_earlier_of_its_grant_and_its_timeout() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let timeout = Duration::from_secs(30);
+        let deadline = |grant| execution_deadline(now, grant, timeout);
+        assert_eq!(deadline(None), Some(now + timeout));
+        let soon = now + Duration::from_secs(10);
+        assert_eq!(deadline(Some(soon)), Some(soon));
+        let later = now + Duration::from_secs(60);
+        assert_eq!(deadline(Some(later)), Some(now + timeout));
     }
 }
 
@@ -653,7 +706,8 @@ mod content_tests {
             dialect: crate::GpuDialect::Hip,
             arch: "gfx1151".into(),
         }));
-        let executor = Executor::spawn_configured(config).await.unwrap();
+        let context = hellas_channel::test_support::context();
+        let executor = Executor::spawn_configured(config, context).await.unwrap();
         let mut prepared = fixture::bundle(1);
         prepared.request.runner_public_key = key.public_key();
         let (entered, blocked) = tokio::sync::oneshot::channel();
@@ -694,32 +748,22 @@ mod content_tests {
                 ))
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), blocked)
-            .await
-            .unwrap()
-            .unwrap();
+        blocked.await.unwrap();
         executing.abort();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), executing)
-                .await
-                .unwrap()
-                .unwrap_err()
-                .is_cancelled()
-        );
+        assert!(executing.await.unwrap_err().is_cancelled());
         assert_eq!(executor.inner.gpu_active.available_permits(), 0);
         assert_eq!(executor.inner.gpu_capacity.available_permits(), 0);
         release.send(()).unwrap();
         // The first blocked Core read completed; later checks must not block.
         drop(release);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        async {
             while executor.inner.gpu_capacity.available_permits() == 0
                 || executor.inner.gpu_active.available_permits() == 0
             {
                 tokio::task::yield_now().await;
             }
-        })
-        .await
-        .unwrap();
+        }
+        .await;
         assert_eq!(executor.inner.gpu_active.available_permits(), 1);
     }
 }

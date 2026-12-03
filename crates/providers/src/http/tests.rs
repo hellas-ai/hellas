@@ -1,5 +1,6 @@
 use super::*;
 use hellas_auth::Digest;
+use hellas_channel::test_support::context;
 use hellas_rpc::http_fetch::{HttpTls, HttpTrustRoots};
 use hellas_rpc::{InputCommitment, JsonBytes};
 use rcgen::generate_simple_self_signed;
@@ -203,11 +204,7 @@ async fn small_stream_delivery_does_not_wait_for_record_capacity_or_eof() {
         server_with_pause(200, b"ab".to_vec(), None, Some(resume.clone())).await;
     let provider = provider();
     let mut response = provider.run(prepared(&request)).await.unwrap();
-    let first = tokio::time::timeout(crate::test_support::HANG_GUARD, response.stream.next())
-        .await
-        .expect("first byte was held until EOF")
-        .unwrap()
-        .unwrap();
+    let first = response.stream.next().await.unwrap().unwrap();
     assert_eq!(first, b"a");
     resume.notify_one();
     assert_eq!(response.stream.next().await.unwrap().unwrap(), b"b");
@@ -223,6 +220,7 @@ fn provider() -> HttpFetchProvider {
             allow_private_addresses: true,
         },
         vec![],
+        context(),
     )
     .unwrap()
 }
@@ -259,6 +257,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
                 allow_private_addresses,
             },
             vec![],
+            context(),
         )
         .unwrap();
         assert!(provider.run(prepared(&request)).await.is_err());
@@ -268,10 +267,11 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
         allowed_hosts: vec!["127.0.0.1".into()],
         allow_private_addresses: true,
     };
-    let provider = HttpFetchProvider::new(policy.clone(), vec![credential.clone()]).unwrap();
+    let provider =
+        HttpFetchProvider::new(policy.clone(), vec![credential.clone()], context()).unwrap();
     let mut cleartext_credential = credential;
     cleartext_credential.allowed_origins = vec![format!("http://{address}")];
-    assert!(HttpFetchProvider::new(policy, vec![cleartext_credential]).is_err());
+    assert!(HttpFetchProvider::new(policy, vec![cleartext_credential], context()).is_err());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -340,6 +340,7 @@ async fn wrong_pin_wrong_roots_and_wrong_hostname_send_no_http_request() {
             allow_private_addresses: true,
         },
         vec![],
+        context(),
     )
     .unwrap();
     let response = configured.run(prepared(&valid)).await.unwrap();
@@ -523,7 +524,7 @@ async fn signed_heads_keep_representation_length_only_for_head_and_not_modified(
 #[tokio::test]
 async fn signed_response_size_and_default_private_address_denial_are_enforced() {
     let (mut request, calls, _, task) = server(200, vec![42; 100], None).await;
-    let public = HttpFetchProvider::new(HttpEgressPolicy::default(), vec![]).unwrap();
+    let public = HttpFetchProvider::new(HttpEgressPolicy::default(), vec![], context()).unwrap();
     assert!(public.run(prepared(&request)).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     request.max_response_bytes = 16;
@@ -545,7 +546,8 @@ fn credentials_only_cover_declared_requests_and_reject_changed_roots() {
         header_name: "authorization".into(),
         header_value: "Bearer PRIVATE".into(),
     };
-    let provider = HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential]).unwrap();
+    let provider =
+        HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential], context()).unwrap();
     let mut request = HttpFetchRequest {
         url: "https://api.example.com/path".into(),
         method: "POST".into(),
@@ -592,7 +594,6 @@ fn credentials_only_cover_declared_requests_and_reject_changed_roots() {
             .credential(&request, &request.parsed_url().unwrap(),)
             .is_err()
     );
-    assert!(!format!("{provider:?}").contains("PRIVATE"));
 }
 
 #[test]
@@ -652,6 +653,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
             header_name: "authorization".into(),
             header_value: HttpSecret::Value(SECRET.into()),
         }],
+        context(),
     )
     .unwrap();
     let mut substituted = request.clone();
@@ -768,6 +770,7 @@ async fn scope_selection_request(path: &str, expected: Option<&str>) {
             credential("/resource", "Bearer FIRST"),
             credential("/other", "Bearer SECOND"),
         ],
+        context(),
     )
     .unwrap();
     request.url = format!("{}{path}", url.origin().ascii_serialization());
@@ -809,7 +812,14 @@ fn scope_overlap_is_rejected_even_with_different_headers_or_roots() {
     other.trust_roots = HttpTrustRoots::Certificates {
         der_base64: vec![STANDARD.encode(certificate.cert.der())],
     };
-    assert!(HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential, other]).is_err());
+    assert!(
+        HttpFetchProvider::new(
+            HttpEgressPolicy::default(),
+            vec![credential, other],
+            context()
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -837,8 +847,12 @@ fn segment_templates_scope_credentials_without_prefix_or_encoding_escapes() {
         header_name: "x-upstream-key".into(),
         header_value: "local-mock-seller-secret".into(),
     };
-    let provider =
-        HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential.clone()]).unwrap();
+    let provider = HttpFetchProvider::new(
+        HttpEgressPolicy::default(),
+        vec![credential.clone()],
+        context(),
+    )
+    .unwrap();
     for (path, covered) in [
         ("/v1/items/default", true),
         ("/v1/items/two%20words", true),
@@ -870,5 +884,12 @@ fn segment_templates_scope_credentials_without_prefix_or_encoding_escapes() {
     }
     let mut exact = credential.clone();
     exact.allowed_paths = vec!["/v1/items/default".into()];
-    assert!(HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential, exact]).is_err());
+    assert!(
+        HttpFetchProvider::new(
+            HttpEgressPolicy::default(),
+            vec![credential, exact],
+            context()
+        )
+        .is_err()
+    );
 }

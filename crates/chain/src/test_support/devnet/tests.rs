@@ -46,7 +46,7 @@ fn a_passkey_spends_on_all_six_validators() {
             ] {
                 let coin = coin(&client, CoinId::from_bytes(output.0)).await.unwrap();
                 assert_eq!(
-                    (coin.owner, coin.value, coin.delegate),
+                    (coin.owner, coin.value, coin.delegate()),
                     (owner, value, None)
                 );
             }
@@ -126,20 +126,22 @@ fn a_full_node_recovers_when_its_chain_sync_source_returns_after_an_outage() {
             validator.database.clone(),
             devnet.sealer.fixture.verifier.clone(),
         );
-        let started = tokio::time::Instant::now();
+        let context = devnet.context().child("chain_sync");
+        let started = context.current();
         // Long enough for several failed reconnects with growing backoff. The
         // reconnect loop has no attempt limit, so a longer outage only waits.
         let outage = std::time::Duration::from_secs(2);
+        let returned = started + outage;
         devnet.rpc.spawn(async move {
-            tokio::time::sleep_until(started + outage).await;
+            context.sleep_until(returned).await;
             crate::node::transport::serve_validator_endpoint(
-                indexer, events, endpoint, database, verifier,
+                indexer, events, endpoint, database, verifier, context,
             )
             .await;
         });
         let block = devnet.seal().await;
         assert_eq!(block.txs().len(), 1, "recovery executes a nonempty block");
-        assert!(started.elapsed() >= outage);
+        assert!(devnet.context().current() >= returned);
         assert_eq!(
             devnet
                 .light_client(0)
@@ -330,10 +332,7 @@ fn unwinding_keeps_fixture_storage_until_aborted_tasks_finish() {
         assert!(panic.is_err());
         release.send(()).unwrap();
         assert!(
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, stopped)
-                .await
-                .unwrap()
-                .unwrap(),
+            stopped.await.unwrap(),
             "fixture storage was removed before task cleanup"
         );
     });

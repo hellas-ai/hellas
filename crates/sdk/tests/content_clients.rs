@@ -82,7 +82,10 @@ async fn serve_work(
         .iter()
         .map(ToString::to_string)
         .collect();
-    let router = hellas_sdk::work_router::WorkRouter::grants(f.service.clone());
+    let router = hellas_sdk::work_router::WorkRouter::grants(
+        f.service.clone(),
+        hellas_channel::test_support::context(),
+    );
     let proof = hellas_sdk::ProviderOpen::new(Arc::new(principal(2).1), f.enrollment.clone(), None)
         .unwrap();
     let endpoint = server.clone();
@@ -141,7 +144,7 @@ async fn remote_grant_session_routes_generic_upload_through_authenticated_work_c
     drop(session);
     client.close().await;
     server.close().await;
-    common::within(serving).await.unwrap();
+    serving.await.unwrap();
     f.service.drain().await.unwrap();
     assert_eq!(f.node_content.ram_pool().held(), 0);
     f.scan();
@@ -172,19 +175,19 @@ async fn remote_pending_upload_is_released_when_the_authenticated_work_connectio
     });
     // The SDK has completed Content.Upload and is waiting at AcceptWork. The
     // server has not accepted or installed execution; only the connection owns it.
-    common::within(pending.notified()).await;
+    pending.notified().await;
     assert!(f.node_content.ram_pool().held() > 0);
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     client.close().await;
-    assert!(common::within(running).await.unwrap().is_err());
-    common::within(async {
+    assert!(running.await.unwrap().is_err());
+    async {
         while f.node_content.ram_pool().held() != 0 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     server.close().await;
-    common::within(serving).await.unwrap();
+    serving.await.unwrap();
     f.service.drain().await.unwrap();
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     f.scan();

@@ -150,16 +150,16 @@ mod id_pins {
     #[test]
     fn work_ids_are_stable() {
         use super::services::work::{
-            AcceptWork, AdmitCertificate, GetStanding, Open, StreamResult, Work,
+            AcceptWork, AdmitCertificate, AgreeClose, GetStanding, Open, StreamResult, Work,
         };
-        // Removing GrantRefusalCode::Credential rotates Work and every method
-        // whose response contains WorkRefused. Open has no refusal and stays stable.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xcc363e2b);
+        // AdmitCertificate distinguishes confirmed, pending, cooperative-only and settled-short receipts.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x9ac5fa74);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
+        assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
         assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x2148fd40);
         assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x6f6bc033);
         assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0xe127ef67);
-        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0x7d9a26a8);
+        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0x2f6a6257);
     }
 
     /// The handshake carrier is its own service, so its ids are its own.
@@ -173,12 +173,12 @@ mod id_pins {
     #[test]
     fn work_setup_ids_are_stable() {
         use super::services::work_setup::{ExchangeSetup, Open, RequestOffer, WorkSetup};
-        // ExchangeSetup carries WorkRefused, so removing the credential refusal
-        // rotates its method and service IDs. Open and RequestOffer stay stable.
-        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x402f81f7);
+        // RequestOffer carries the client's funding delegation beside the terms,
+        // and its refusal carries the refused term.
+        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x8e5c949a);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0xcbe4ebd5);
         assert_eq!(<ExchangeSetup as MethodMarker>::METHOD_ID, 0x22ad0cc7);
-        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0x97c491fd);
+        assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0xd771e26e);
     }
 
     #[cfg(feature = "host-control")]
@@ -198,23 +198,20 @@ mod id_pins {
 
     #[cfg(feature = "chain")]
     #[test]
-    fn edge_index_schema_three_ids_are_stable() {
+    fn edge_index_schema_four_ids_are_stable() {
         use super::services::edge_index::{
             EdgeIndex, GetEdgeDetail, GetWorkChannelDetail, ListEdgeEvents, ListEdges,
         };
-        // Schema 3, after the response window became block time: the
-        // terms no longer carry `omit_response_blocks` and the pending
-        // projection reports `response_deadline_ms`, which changes the
-        // descriptor the service, detail and channel IDs are derived from.
-        // That is the point of pinning them: a wire-visible change must be a
-        // deliberate edit here, never a silent reshuffle.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x394c580c);
-        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x8bc7cf02);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x75dbc64d);
-        assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
+        // Removing IndexCoverage.observed_head, which only repeated the
+        // checkpoint, changes every method digest. The explorer reads the HTTP
+        // routes; no client outside this repository calls the RPC.
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0xfbe32202);
+        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x0eafef7b);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0xb9c0cdd9);
+        assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0x9bd20602);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0x26e6be03
+            0xe4ed7ea6
         );
     }
 
@@ -222,19 +219,16 @@ mod id_pins {
     #[test]
     fn chain_ids_are_stable() {
         use super::services::light_client::{
-            GetAppliedFinalizedBlock, GetObjectProofs, GetObjects, GetStateRoot, LightClient,
-            SubmitWorkResponse, SubscribeFinalized,
+            GetAppliedFinalizedBlock, GetObjectProofs, GetObjects, LightClient, SubmitWorkResponse,
+            SubscribeFinalized,
         };
-        // Removing GetProof, which no node answered, rotates the service
-        // digest. SERVICE_ID is never sent: a call opens by METHOD_ID alone,
-        // and every remaining method keeps its id, so 0x34db_04b6 peers
-        // interoperate.
-        assert_eq!(<LightClient as ServiceMarker>::SERVICE_ID, 0x3199_ff16);
+        // A call opens by method ID. Removing GetStateRoot changes the
+        // service digest while keeping the remaining method IDs stable.
+        assert_eq!(<LightClient as ServiceMarker>::SERVICE_ID, 0x5089_60a9);
         assert_eq!(
             <GetAppliedFinalizedBlock as MethodMarker>::METHOD_ID,
             0x6d407974
         );
-        assert_eq!(<GetStateRoot as MethodMarker>::METHOD_ID, 0xb484a429);
         assert_eq!(<SubmitWorkResponse as MethodMarker>::METHOD_ID, 0x78ea_f3a0);
         assert_eq!(<SubscribeFinalized as MethodMarker>::METHOD_ID, 0xc0ccad00);
         assert_eq!(<GetObjectProofs as MethodMarker>::METHOD_ID, 0x3ee7_8a2f);

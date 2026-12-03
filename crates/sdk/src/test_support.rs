@@ -57,18 +57,14 @@ pub(crate) fn chain_dir_with_variant(
     chain_dir_with_genesis(home, &genesis)
 }
 use hellas_channel::model::setup::{
-    ObservedChannel, ReadyChannel, WorkChannelConfig, WorkChannelDescriptor, payment_terms_hash,
+    ObservedChannel, ReadyChannel, WorkChannelDescriptor, payment_terms_hash,
 };
-use hellas_channel::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
-use hellas_channel::work::{
-    ClientEndpoint, ClientService, JobProposal, ProviderEndpoint, WorkService,
-};
+use hellas_channel::model::work::{PaidChannelPolicy, private_policy_commitment};
+use hellas_channel::work::{ClientService, JobProposal, WorkService};
 use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, LeaseSlots, List,
-    MAX_EDGE_OUTPUTS, NetworkId, Parties, PartyKeys, Payout, PendingSlot, RegistryChunk,
-    RegistryNamespace, RegistryRecordTag, Secp256k1Signer, Secp256k1Verifier, Terms, TermsHash,
-    WorkPaymentTerms, WorkStakeBondTerms, work_payment_settlement,
+    BlockHeight, Decode as _, Edge, Key, List, NetworkId, Parties, PartyKeys, Secp256k1Signer,
+    Secp256k1Verifier, Side, TermsHash,
 };
 use hellas_rpc::protocol::invocation::fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy};
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits};
@@ -89,7 +85,7 @@ pub(crate) async fn authority(
     )
     .await
     .unwrap();
-    hellas_authority::node::NodeCoordinator::new(store, std::sync::Arc::new(move || now))
+    hellas_authority::node::NodeCoordinator::new(store, hellas_channel::test_support::context())
 }
 
 pub(crate) const PRICE: u64 = 10;
@@ -113,20 +109,15 @@ pub(crate) async fn application_profile(
 pub(crate) const BODY: &[u8] =
     br#"{"model":"fixture","input":"sdk-private-request","max_output_tokens":8}"#;
 const HORIZON: u64 = 500;
-const OMISSION_BOND: u64 = 601;
 
 pub(crate) struct PaidFixture {
     pub root: tempfile::TempDir,
     pub ready: ReadyChannel,
-    /// The fixture's live bond, payment edge and lease, as a certified
-    /// read shows them.
-    pub bond: Edge,
     pub payment: Edge,
-    pub lease: LeaseSlots,
     pub descriptor: WorkChannelDescriptor,
     pub config: WorkConfig,
     pub policy: hellas_channel::model::setup::ProviderChannelPolicy,
-    pub proposal: hellas_channel::model::bundle::WorkChannelSetupBundleV2,
+    pub proposal: hellas_channel::model::bundle::ChannelSetup,
 }
 
 pub(crate) fn signer(byte: u8) -> Secp256k1Signer {
@@ -139,122 +130,62 @@ impl PaidFixture {
     }
 
     pub fn on_network(network: NetworkId) -> Self {
+        Self::with_funding(network, [11, 12])
+    }
+
+    pub fn with_funding(network: NetworkId, coins: [u8; 2]) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let payment_id = EdgeId::from_bytes([12; 32]);
-        let values = EdgeValues::new(1000, 200, Fees::ZERO);
-        let channel_policy = PaidChannelPolicyV1 {
-            compute_credit_limit: 40,
-            delivery_credit_limit: 40,
-        };
-        let work_policy = work_policy();
-        let bond_terms = WorkStakeBondTerms {
-            parties: Parties::new(
-                PartyKeys::sole(signer(2).party_key()),
-                PartyKeys::sole(signer(1).party_key()),
-            ),
-            timeout: BlockHeight::new(HORIZON),
-            timeout_outputs: List::take(
-                [Payout::new(signer(2).party_key(), 64); MAX_EDGE_OUTPUTS],
-                1,
-            ),
-            max_job_price: 40,
-        };
+        let channel_policy = PaidChannelPolicy::one_way(40, 40);
+        let mut terms = hellas_channel::test_support::channel::payment_terms();
+        terms.parties = Parties::new(
+            PartyKeys::sole(signer(1).party_key()),
+            PartyKeys::sole(signer(2).party_key()),
+        );
+        terms.horizon = BlockHeight::new(HORIZON);
+        terms.timing.admission = 49;
+        terms.timing.evidence = terms.timing.admission
+            + terms.timing.dispatch
+            + terms.timing.delivery
+            + terms.timing.filing;
+        terms.private_policy_commitment =
+            private_policy_commitment(network, &[9; 32], &channel_policy);
+        let ids = coins.map(|k| hellas_kernel::CoinId::from_bytes([k; 32]));
         let funding = hellas_kernel::Funding::new(
-            List::take(
-                [hellas_kernel::CoinId::from_bytes([11; 32]); hellas_kernel::MAX_PARTY_INPUTS],
-                1,
-            ),
-            List::empty(hellas_kernel::CoinId::from_bytes([0; 32])),
+            List::take([ids[0]; hellas_kernel::MAX_PARTY_INPUTS], 1),
+            List::take([ids[1]; hellas_kernel::MAX_PARTY_INPUTS], 1),
         );
-        let hash = hellas_kernel::Tx::open_hash(
-            network,
-            &funding,
-            &Terms::work_stake_bond(bond_terms.clone()),
-        );
-        let proposal = hellas_channel::model::bundle::WorkChannelSetupBundleV2::propose_bond(
-            network,
-            funding,
-            bond_terms.clone(),
-            hellas_kernel::PartyAuth::signer(hellas_kernel::Auth::native(signer(2).sign(hash))),
-        )
-        .unwrap();
-        let bond_id = proposal.bond_edge();
-        let terms = WorkPaymentTerms {
-            bond_edge: bond_id,
-            bond_terms: bond_terms.clone(),
-            private_policy_commitment: private_policy_commitment(
-                network,
-                &[9; 32],
-                &channel_policy,
-            ),
-            start_validity_blocks: 8,
-            omission_bond: OMISSION_BOND,
-        };
-        let descriptor = WorkChannelDescriptor::open(WorkChannelConfig {
-            payment_policy: payment_policy(),
-            network,
-            payment_edge: payment_id,
-            payment_terms: terms.clone(),
-            policy_salt: [9; 32],
-            channel_policy,
-            invocation_policy: work_policy.clone(),
-            expected_payment_values: values,
-        })
-        .unwrap();
-        let bond = edge(
-            64,
-            0,
-            signer(2).party_key(),
-            signer(1).party_key(),
-            Terms::work_stake_bond(bond_terms).hash(),
-            0b10,
-        );
-        let payment = edge(
-            1000,
-            200,
-            signer(1).party_key(),
-            signer(2).party_key(),
-            payment_terms_hash(terms.clone()),
-            0b11000,
-        );
-        let mut lease = vec![1, 31, 2];
-        lease.extend_from_slice(&bond_id.to_bytes());
-        lease.extend_from_slice(&payment_id.to_bytes());
-        lease.extend_from_slice(payment_terms_hash(terms.clone()).as_bytes());
-        lease.extend_from_slice(&terms.private_policy_commitment);
-        lease.extend_from_slice(&HORIZON.to_be_bytes());
-        let lease = hellas_kernel::parse_bond_lease(
-            [0, 1].map(|index| {
-                RegistryChunk::split(
-                    RegistryNamespace::BondLease,
-                    RegistryRecordTag::BondLease,
-                    &lease,
-                    index,
-                )
-            }),
-            bond_id,
-        );
-        assert!(matches!(lease, LeaseSlots::Present(_)));
-        let ready = descriptor
-            .check_ready(&observed(1, &bond, &payment, lease, PendingSlot::Absent))
-            .unwrap();
+        let proposal =
+            hellas_channel::model::bundle::ChannelSetup::offer(network, funding, terms).unwrap();
         let policy = hellas_channel::model::setup::ProviderChannelPolicy {
-            payment_policy: payment_policy(),
+            timing: terms.timing,
+            fixed_price: fixed_price(),
             network,
             policy_salt: [9; 32],
             channel_policy,
-            invocation_policy: work_policy,
-            expected_payment_values: values,
+            invocation_policy: work_policy(),
         };
+        let descriptor = policy.admit(proposal.edge(), terms).unwrap();
+        let value = terms.side.iter().map(|s| s.cap + s.deposit).sum();
+        let payment = edge(
+            value,
+            0,
+            signer(1).party_key(),
+            signer(2).party_key(),
+            payment_terms_hash(terms),
+            0b1100,
+        );
+        let ready = descriptor
+            .check_ready(&hellas_channel::test_support::channel::observed_at(
+                1, &payment, None,
+            ))
+            .unwrap();
         let config = WorkConfig {
             chain: chain_dir(root.path(), network),
         };
         Self {
             root,
             ready,
-            bond,
             payment,
-            lease,
             descriptor,
             config,
             policy,
@@ -274,10 +205,13 @@ impl PaidFixture {
         let store = ChannelStore::open(
             &location,
             self.ready.channel().clone(),
-            work_payment_settlement(self.policy.expected_payment_values, OMISSION_BOND).unwrap(),
-            role,
+            if role == Role::Client {
+                Side::A
+            } else {
+                Side::B
+            },
             SetupOrigin {
-                payment_edge: self.ready.channel().payment_edge(),
+                edge: self.ready.channel().edge(),
                 height: 1,
                 payload: hellas_channel::test_support::channel::payload_at(1),
             },
@@ -286,28 +220,35 @@ impl PaidFixture {
         )
         .await
         .unwrap();
-        let mut store = store;
-        if store.state().certified_at_ms() == 0 {
-            hellas_channel::work_close::observe(
-                &mut store,
-                &self.observed(1, PendingSlot::Absent),
-                &Secp256k1Verifier::new(),
-            )
-            .await
-            .unwrap();
-        }
         content.finish_recovery().await.unwrap();
         store
     }
 
     /// One fresh certified read of the fixture channel at `height`.
-    pub fn observed(&self, height: u64, pending: PendingSlot) -> ObservedChannel<'_> {
-        observed(height, &self.bond, &self.payment, self.lease, pending)
+    pub fn observed<'a>(
+        &'a self,
+        height: u64,
+        record: Option<&'a hellas_kernel::ChannelRecord>,
+    ) -> ObservedChannel<'a> {
+        hellas_channel::test_support::channel::observed_at(height, &self.payment, record)
+    }
+
+    pub async fn advance_observer(
+        &self,
+        observer: &hellas_channel::work::ChannelObserver,
+        height: u64,
+    ) {
+        let observed = self.observed(height, None);
+        observer.drive().unwrap().observe(&observed).await.unwrap();
+        observer
+            .observe_ready(self.descriptor.check_ready(&observed).unwrap())
+            .await
+            .unwrap();
     }
 
     pub async fn client(&self) -> ClientService {
         hellas_channel::test_support::channel::client_service(
-            ClientEndpoint::new(
+            hellas_channel::test_support::channel::endpoint(
                 self.ready.clone(),
                 self.store(Role::Client).await,
                 signer(1),
@@ -320,7 +261,8 @@ impl PaidFixture {
 
     pub async fn provider(&self) -> WorkService {
         WorkService::new(
-            ProviderEndpoint::new(
+            hellas_channel::test_support::context(),
+            hellas_channel::test_support::channel::endpoint(
                 self.ready.clone(),
                 self.store(Role::Provider).await,
                 signer(2),
@@ -351,34 +293,18 @@ impl PaidFixture {
                 [1; 32],
             )
             .unwrap(),
-            deadlines: JobDeadlines {
-                acceptance: 50,
-                terminal: 100,
-                payment: 200,
-            },
         }
     }
 }
 
-fn observed<'a>(
-    height: u64,
-    bond: &'a Edge,
-    payment: &'a Edge,
-    lease: LeaseSlots,
-    pending: PendingSlot,
-) -> ObservedChannel<'a> {
-    ObservedChannel {
-        height,
-        payload: hellas_channel::test_support::channel::payload_at(height),
-        certified_at_ms: hellas_channel::test_support::channel::now_ms(),
-        bond: Some(bond),
-        payment: Some(payment),
-        lease,
-        pending,
-    }
-}
-
-fn edge(value: u64, reserve: u64, maker: Key, taker: Key, terms: TermsHash, allowed: u8) -> Edge {
+fn edge(
+    value: u64,
+    reserve: u64,
+    party_a: Key,
+    party_b: Key,
+    terms: TermsHash,
+    allowed: u8,
+) -> Edge {
     // Canonical kernel edges, including their close permissions.
     let mut bytes = vec![1, 5];
     bytes.extend_from_slice(&value.to_be_bytes());
@@ -389,7 +315,7 @@ fn edge(value: u64, reserve: u64, maker: Key, taker: Key, terms: TermsHash, allo
     bytes.extend_from_slice(&HORIZON.to_be_bytes());
     bytes.extend_from_slice(&[1, 3]);
     // Each party: owner, signer, and an absent payout delegate.
-    for party in [maker, taker] {
+    for party in [party_a, party_b] {
         bytes.extend_from_slice(&party.to_bytes());
         bytes.extend_from_slice(&party.to_bytes());
         bytes.push(0);
@@ -404,6 +330,7 @@ pub(crate) fn work_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: test_responses_contract(),
                 route: FetchRoutePolicy::sealed_route("openai", "responses").unwrap(),
                 limits: FetchLimits {
@@ -424,13 +351,8 @@ pub(crate) fn work_policy() -> InvocationPolicy {
     }
 }
 
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+fn fixed_price() -> u64 {
+    PRICE
 }
 
 use hellas_channel::test_support::test_responses_contract;
@@ -443,15 +365,14 @@ pub async fn accept_uploaded(
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     let (wire, upload) = upload_paid_input(fixture, service, client, request).await;
-    let response = service.accept(&wire, None).await;
+    let response = service.accept(&wire, None).await.unwrap();
     drop(upload);
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     response
 }
 
@@ -464,10 +385,8 @@ pub async fn upload_paid_input(
     hellas_rpc::pb::work::AcceptWorkRequest,
     hellas_channel::work::admission::CancelOnFailure,
 ) {
-    use hellas_channel::model::work::{
-        PaidJobAuthorizationV2, PrivateRecord as _, signing_hash, work_id,
-    };
-    let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+    use hellas_channel::model::work::{WorkAuthorization, signing_hash, work_id};
+    let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(fixture.ready.channel(), &authorization);
     let bytes = client
         .with_state(|state| state.job_by_id(id).unwrap().prepared_input().to_vec())
@@ -560,11 +479,18 @@ pub fn gateway(
         )]
         .into(),
         signer,
+        hellas_channel::test_support::context(),
     )
 }
 
+pub fn jobs() -> std::sync::Arc<hellas_gateway::jobs::Jobs> {
+    std::sync::Arc::new(hellas_gateway::jobs::Jobs::new(
+        Default::default(),
+        hellas_channel::test_support::context(),
+    ))
+}
 pub fn job() -> std::sync::Arc<hellas_gateway::jobs::Job> {
-    request_job(&std::sync::Arc::new(hellas_gateway::jobs::Jobs::default()))
+    request_job(&jobs())
 }
 pub fn request_job(
     jobs: &std::sync::Arc<hellas_gateway::jobs::Jobs>,

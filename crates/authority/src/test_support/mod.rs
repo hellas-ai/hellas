@@ -14,12 +14,15 @@ use {
     },
 };
 tokio::task_local! {
-    /// Pause this task's bootstrap after staging is durable, before publication.
-    /// The first notification announces the pause; the second releases it.
-    pub static BOOTSTRAP_COMMIT_PAUSE: (
-        std::sync::Arc<tokio::sync::Notify>,
-        std::sync::Arc<tokio::sync::Notify>,
-    );
+    /// Exit this task's process, as power loss would, when bootstrap reaches
+    /// the named phase ("staged" or "published"). Only a child process may set it.
+    pub static BOOTSTRAP_CRASH: String;
+}
+
+pub(crate) fn bootstrap_crash_point(phase: &str) {
+    if BOOTSTRAP_CRASH.try_with(|crash| crash == phase) == Ok(true) {
+        std::process::exit(73);
+    }
 }
 
 tokio::task_local! {
@@ -40,13 +43,6 @@ pub fn pending_content(
     work: Digest,
 ) -> hellas_store::content::JobContent {
     service.pending_content(channel, work).unwrap()
-}
-
-pub(crate) async fn pause_bootstrap_commit() {
-    if let Ok((entered, release)) = BOOTSTRAP_COMMIT_PAUSE.try_with(Clone::clone) {
-        entered.notify_one();
-        release.notified().await;
-    }
 }
 
 pub fn budget() -> BudgetNode {
@@ -141,6 +137,7 @@ pub fn policy() -> GrantPolicy {
         invocation_policy: InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
+                    responses: None,
                     contract: test_responses_contract(),
                     route,
                     limits: FetchLimits {
@@ -164,11 +161,13 @@ pub fn policy() -> GrantPolicy {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
         },
-        responses: Some(crate::model::grant::responses::ResponsesResource {
-            model: "fixture".into(),
-            max_output_tokens: 8,
-            settings: Default::default(),
-        }),
+        responses: Some(
+            hellas_rpc::protocol::invocation::responses::ResponsesResource {
+                model: "fixture".into(),
+                max_output_tokens: 8,
+                settings: Default::default(),
+            },
+        ),
     }
 }
 pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
@@ -180,7 +179,7 @@ pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
             pool: common_node::POOL,
             subject: client,
         },
-        max_job_millis: NonZeroU64::new(10000).unwrap(),
+        max_job_millis: NonZeroU64::new(60_000).unwrap(),
         enabled: true,
         allow_account_backed: true,
     }
@@ -267,7 +266,7 @@ pub async fn execution_credential(
 pub async fn setup_with_credential(
     path: &std::path::Path,
 ) -> (NodeStore, hellas_auth::authority::CredentialSecret) {
-    let (store, secret) = common_node::bootstrap_node_with_credential(
+    let (mut store, secret) = common_node::bootstrap_node_with_credential(
         path,
         network(),
         Some(hellas_channel::test_support::software_enrollment(
@@ -278,14 +277,11 @@ pub async fn setup_with_credential(
     .await
     .unwrap();
     let requests = |amount| vec![Limit::new(Meter::Requests, Window::Total, amount)];
-    let store = common_node::provision(
-        path,
-        store,
+    common_node::provision(
+        &mut store,
         &secret,
-        principal(2).1,
         (4, requests(4)),
-        definition(GrantId([1; 16]), principal(1).0),
-        (requests(3), 2),
+        vec![(definition(GrantId([1; 16]), principal(1).0), requests(3), 2)],
     )
     .await;
     (store, secret)
@@ -378,6 +374,17 @@ pub fn proposal_for(
         key.sign_digest(grant_work_id(network(), &a)).unwrap(),
         input,
     )
+}
+
+/// Rebase `authorization` for a service on the real clock, far enough ahead
+/// that no test run passes a deadline by accident, and sign it again.
+pub fn live(authorization: &mut GrantJobAuthorizationV1, key: &ProducerSigningKey) -> Signature {
+    let now = hellas_channel::test_support::now().0;
+    authorization.acceptance_deadline_ms = UnixMillis(now + 20_000);
+    authorization.terminal_deadline_ms = UnixMillis(now + 40_000);
+    authorization.delivery_deadline_ms = UnixMillis(now + 45_000);
+    key.sign_digest(grant_work_id(network(), authorization))
+        .unwrap()
 }
 
 pub mod common_node;
@@ -546,8 +553,7 @@ pub mod ids {
 }
 mod node;
 pub use node::{
-    Allowance, Capacity, HANG_GUARD, Node, Proposal, TestClock, TestNode, TestService, authority,
-    provider_enrollment, within,
+    Allowance, Capacity, Node, Proposal, TestNode, TestService, authority, provider_enrollment,
 };
 
 pub mod compute;

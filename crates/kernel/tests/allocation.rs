@@ -24,7 +24,6 @@ use hellas_kernel::{
 const CONTEXT: Context = Context::new(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 
@@ -33,8 +32,14 @@ fn open_resolve_and_operation_match_do_not_allocate() {
     let maker_key = Key::from_bytes([7; Key::LENGTH]);
     let taker_key = Key::from_bytes([8; Key::LENGTH]);
     let parties = Parties::new(PartyKeys::sole(maker_key), PartyKeys::sole(taker_key));
-    let maker_auth = (parties.maker(), hellas_kernel::Authority::Owner);
-    let taker_auth = (parties.taker(), hellas_kernel::Authority::Owner);
+    let maker_auth = (
+        parties.get(hellas_kernel::Side::A),
+        hellas_kernel::Authority::Owner,
+    );
+    let taker_auth = (
+        parties.get(hellas_kernel::Side::B),
+        hellas_kernel::Authority::Owner,
+    );
     let maker = CoinId::from_bytes([1; CoinId::LENGTH]);
     let taker = CoinId::from_bytes([2; CoinId::LENGTH]);
     let funding_value = funding(maker, taker);

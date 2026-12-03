@@ -14,6 +14,7 @@ use std::future;
 use std::time::Duration;
 
 use anyhow::Context;
+use commonware_runtime::Clock as _;
 use futures::StreamExt;
 use hellas_client::iroh::build_client_registry;
 use hellas_rpc::pb::swarm::{GetKnownPeersRequest, GetNodeInfoRequest, GetNodeInfoResponse};
@@ -25,12 +26,12 @@ use hellas_wire::peers::{DiscoverySource, PeerId, PeerManager, RpcService, Trans
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointId, SecretKey};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
 
 use crate::commands::CliResult;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// One peer's interrogation: a dial and two RPCs.
+const INTERROGATION_TIMEOUT: Duration = Duration::from_secs(9);
 const MAX_INTERROGATIONS: usize = 32;
 const MAX_KNOWN_PEERS: usize = 128;
 
@@ -48,6 +49,7 @@ struct PeerInterrogationOutcome {
 }
 
 struct DiscoveryEventContext<'a> {
+    runtime: &'a commonware_runtime::tokio::Context,
     registry: &'a ServiceRegistry,
     peer_manager: &'a PeerManager,
     interrogate: bool,
@@ -60,6 +62,7 @@ pub async fn run(
     timeout_secs: Option<u64>,
     interrogate: bool,
     secret_key: SecretKey,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult<()> {
     // Bind an iroh endpoint with the Node ALPN advertised (so peers can
     // route to us), then start an mDNS address-lookup keyed by the
@@ -109,15 +112,11 @@ pub async fn run(
     );
     let mut ready = false;
 
+    let deadline = timeout_secs.map(|secs| context.current() + Duration::from_secs(secs));
     let monitor_timeout = async {
-        if let Some(secs) = timeout_secs {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class C: monitor deadline"
-            )]
-            tokio::time::sleep(Duration::from_secs(secs)).await;
-        } else {
-            future::pending::<()>().await;
+        match deadline {
+            Some(deadline) => context.sleep_until(deadline).await,
+            None => future::pending::<()>().await,
         }
     };
     tokio::pin!(monitor_timeout);
@@ -146,6 +145,7 @@ pub async fn run(
                             "node",
                             &peer,
                             DiscoveryEventContext {
+                                runtime: context,
                                 registry: &registry,
                                 peer_manager: &peer_manager,
                                 interrogate,
@@ -297,8 +297,9 @@ fn handle_discovery_event<S: RpcService>(
         *context.interrogated += 1;
         println!("event=interrogate-start peer={}", peer_id);
         let registry = context.registry.clone();
+        let expiry = context.runtime.sleep(INTERROGATION_TIMEOUT);
         context.interrogations.spawn(async move {
-            let result = interrogate_peer(registry, peer_id).await;
+            let result = interrogate_peer(registry, peer_id, expiry).await;
             // Keep occupancy until the result is drained, bounding completed
             // tasks and their responses as well as active dials and RPCs.
             (peer_id, result, permit)
@@ -315,29 +316,32 @@ fn discovery_source(source: &str) -> DiscoverySource {
     }
 }
 
+/// Interrogates `peer_id` until `expiry`, the interrogation's one deadline.
 async fn interrogate_peer(
     registry: ServiceRegistry,
     peer_id: EndpointId,
+    expiry: impl Future<Output = ()>,
 ) -> anyhow::Result<PeerInterrogationOutcome> {
-    let transport = match timeout(CONNECT_TIMEOUT, registry.pool::<Node>().transport(peer_id)).await
-    {
-        Ok(Ok(t)) => t,
-        Ok(Err(err)) => return Err(anyhow::anyhow!("failed to dial Node service: {err}")),
-        Err(_) => {
+    tokio::pin!(expiry);
+    let pool = registry.pool::<Node>();
+    let transport = tokio::select! {
+        transport = pool.transport(peer_id) => transport
+            .map_err(|err| anyhow::anyhow!("failed to dial Node service: {err}"))?,
+        () = &mut expiry => {
             return Err(anyhow::anyhow!(
-                "Node dial timed out after {CONNECT_TIMEOUT:?}"
+                "Node dial outlasted the {INTERROGATION_TIMEOUT:?} interrogation"
             ));
         }
     };
 
     let client = NodeClientImpl::new(transport);
 
-    let node_info = match timeout(RPC_TIMEOUT, client.get_node_info(GetNodeInfoRequest {})).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => return Err(anyhow::anyhow!("get_node_info RPC failed: {err}")),
-        Err(_) => {
+    let node_info = tokio::select! {
+        info = client.get_node_info(GetNodeInfoRequest {}) => info
+            .map_err(|err| anyhow::anyhow!("get_node_info RPC failed: {err}"))?,
+        () = &mut expiry => {
             return Err(anyhow::anyhow!(
-                "get_node_info timed out after {RPC_TIMEOUT:?}"
+                "get_node_info outlasted the {INTERROGATION_TIMEOUT:?} interrogation"
             ));
         }
     };
@@ -346,22 +350,21 @@ async fn interrogate_peer(
     let mut invalid_known_peers = 0usize;
     let mut known_peers_error = None;
 
-    match timeout(
-        RPC_TIMEOUT,
-        client.get_known_peers(GetKnownPeersRequest {
+    tokio::select! {
+        peers = client.get_known_peers(GetKnownPeersRequest {
             service_alpn: String::new(),
-        }),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => {
-            (known_peers, invalid_known_peers) = decode_known_peers(peer_id, resp.peer_ids);
-        }
-        Ok(Err(err)) => {
-            known_peers_error = Some(format!("get_known_peers RPC failed: {err}"));
-        }
-        Err(_) => {
-            known_peers_error = Some(format!("get_known_peers timed out after {RPC_TIMEOUT:?}"));
+        }) => match peers {
+            Ok(resp) => {
+                (known_peers, invalid_known_peers) = decode_known_peers(peer_id, resp.peer_ids);
+            }
+            Err(err) => {
+                known_peers_error = Some(format!("get_known_peers RPC failed: {err}"));
+            }
+        },
+        () = &mut expiry => {
+            known_peers_error = Some(format!(
+                "get_known_peers outlasted the {INTERROGATION_TIMEOUT:?} interrogation"
+            ));
         }
     }
 

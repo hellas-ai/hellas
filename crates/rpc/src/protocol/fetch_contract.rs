@@ -22,8 +22,6 @@ pub enum FetchSchema {
     HttpV1,
     /// Stateless bounded Responses JSON and canonical output events.
     StatelessResponsesV1,
-    /// Responses item JSON and canonical output events, without an output cap.
-    ResponsesItemsV1,
 }
 
 impl FetchSchema {
@@ -31,19 +29,14 @@ impl FetchSchema {
         match self {
             Self::HttpV1 => "hellas.fetch.schema.http.v1",
             Self::StatelessResponsesV1 => "hellas.fetch.schema.stateless-responses.v1",
-            Self::ResponsesItemsV1 => "hellas.fetch.schema.responses-items.v1",
         }
     }
 
     fn decode(id: &str) -> Result<Self, CanonicalDecodeError> {
-        [
-            Self::HttpV1,
-            Self::StatelessResponsesV1,
-            Self::ResponsesItemsV1,
-        ]
-        .into_iter()
-        .find(|schema| schema.id() == id)
-        .ok_or_else(|| invalid("unsupported Fetch request/result schema"))
+        [Self::HttpV1, Self::StatelessResponsesV1]
+            .into_iter()
+            .find(|schema| schema.id() == id)
+            .ok_or_else(|| invalid("unsupported Fetch request/result schema"))
     }
 }
 
@@ -305,7 +298,7 @@ mod tests {
         }
         let different_schema = FetchContract::new(
             original.adaptor(),
-            FetchSchema::ResponsesItemsV1,
+            FetchSchema::HttpV1,
             original.driver(),
             original.egress().clone(),
         )

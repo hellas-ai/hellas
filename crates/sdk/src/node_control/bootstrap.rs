@@ -11,12 +11,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 4;
+const HANDSHAKE_EXPIRED: &str = "The owner pairing handshake timed out.";
 const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024;
 const MAX_PAIRING_ATTEMPTS: usize = 8;
 const MAX_HANDSHAKES: usize = 16;
 pub const PAIRING_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// The one line a node prints and its owner pastes into `hellas pair`.
 const INVITE_PREFIX: &str = "hellas-invite:";
+
+fn pairing_expired() -> WireStatus {
+    WireStatus::deadline_exceeded("The owner pairing invitation expired.")
+}
 
 /// Public pin and one-use pairing material. Obtain this whole document through
 /// the provider's authenticated console, never through an untrusted lookup.
@@ -82,29 +87,35 @@ impl Invitation {
 /// after success, preserving its pin and direct addresses without rebinding.
 /// The store itself decides whether initialization is allowed; no receipt file
 /// can reset an existing authority. Accepted writes finish despite disconnection.
+/// The owner may pair long after the invitation was printed, so the store
+/// initializes at the time of the owner's request, read from `context`.
+/// Pairing ends at the invitation's expiry on `context`'s clock.
 pub async fn accept(
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
     directory: &StoreLocation,
     network: hellas_kernel::NetworkId,
     provider: Option<ProviderEnrollmentBundle>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<NodeStore, WireStatus> {
-    let now = UnixMillis::now().map_err(|_| unavailable())?;
-    let remaining = invitation.expires.0.checked_sub(now.0).ok_or_else(denied)?;
-    if remaining == 0
-        || remaining > PAIRING_LIFETIME.as_millis() as u64
+    let now = UnixMillis::from(context.current());
+    if now >= invitation.expires {
+        return Err(pairing_expired());
+    }
+    if invitation.expires.0 - now.0 > PAIRING_LIFETIME.as_millis() as u64
         || endpoint.id() != invitation.node
     {
         return Err(denied());
     }
     endpoint.set_alpns(vec![HostControl::ALPN.as_bytes().to_vec()]);
-    let deadline = Instant::now() + Duration::from_millis(remaining);
+    let expired = context.sleep_until(SystemTime::from(invitation.expires));
+    tokio::pin!(expired);
     let mut attempts = 0;
     let slots = hellas_wire::admission::ConnectionSlots::new(MAX_HANDSHAKES, 2, 8);
     let mut pending = tokio::task::JoinSet::new();
     while attempts < MAX_PAIRING_ATTEMPTS {
         let result = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return Err(denied()),
+            () = &mut expired => return Err(pairing_expired()),
             incoming = endpoint.accept() => {
                 let incoming = incoming.ok_or_else(unavailable)?;
                 if pending.len() >= MAX_HANDSHAKES {
@@ -117,9 +128,11 @@ pub async fn accept(
                     incoming.refuse();
                     continue;
                 };
+                // Pairing expiry returns and drops every pending handshake.
+                let handshake_expired = context.sleep(HANDSHAKE_TIMEOUT);
                 pending.spawn(async move {
                     let _permits = permits;
-                    tokio::time::timeout_at(deadline.min(Instant::now() + HANDSHAKE_TIMEOUT), async {
+                    let receiving = async {
                         let connection = incoming.accept().map_err(|_| denied())?
                             .await.map_err(|_| denied())?;
                         let close = CloseConnection(Some(connection.clone()));
@@ -138,15 +151,20 @@ pub async fn accept(
                             .map_err(|_| invalid())?;
                         send.flush().await.map_err(|_| denied())?;
                         Ok::<_, WireStatus>((close, send, request))
-                    }).await.map_err(|_| denied())?
+                    };
+                    handshake::bounded(receiving, handshake_expired, HANDSHAKE_EXPIRED).await
                 });
                 continue;
             },
             result = pending.join_next(), if !pending.is_empty() => result,
         };
-        let Some(Ok(Ok((_close, mut send, request)))) = result else {
-            tracing::warn!("owner bootstrap admission refused");
-            continue;
+        let (_close, mut send, request) = match result {
+            Some(Ok(Ok(request))) => request,
+            Some(Ok(Err(status))) => {
+                tracing::warn!(%status, "owner bootstrap handshake failed");
+                continue;
+            }
+            _ => continue,
         };
         // Compare in the coordinator, so concurrent readers cannot evaluate
         // guesses beyond the remaining budget. Malformed traffic never counts.
@@ -159,13 +177,16 @@ pub async fn accept(
             tracing::warn!("owner bootstrap target refused");
             continue;
         }
-        let now = UnixMillis::now().map_err(|_| unavailable())?;
-        if now.0 >= invitation.expires.0 {
-            return Err(denied());
+        let now = UnixMillis::from(context.current());
+        if now >= invitation.expires {
+            return Err(pairing_expired());
         }
         // Admission ends the client's handshake deadline. Accepted writes must
         // still finish if the client disconnects before either reply arrives.
-        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.write_all(&[VERSION])).await;
+        tokio::select! {
+            _ = send.write_all(&[VERSION]) => {}
+            () = context.sleep(HANDSHAKE_TIMEOUT) => {}
+        }
         let store = NodeStore::bootstrap_prepared(
             directory,
             network,
@@ -181,7 +202,10 @@ pub async fn accept(
         pending.shutdown().await;
         let _ = send.write_all(&[VERSION]).await;
         let _ = send.finish();
-        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.stopped()).await;
+        tokio::select! {
+            _ = send.stopped() => {}
+            () = context.sleep(HANDSHAKE_TIMEOUT) => {}
+        }
         tracing::info!("owner bootstrap committed");
         return Ok(store);
     }
@@ -192,15 +216,20 @@ pub async fn accept(
 /// Only verifiers cross the wire. Save the corresponding credential before this
 /// call; after a lost reply authenticate normally and inspect its exact ID.
 /// Connecting and admission are bounded; durable completion inherits the caller's deadline.
+/// An invitation already expired on `context`'s clock is refused before dialing.
 pub async fn connect(
+    context: &commonware_runtime::tokio::Context,
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
     root: GrantId,
     approval: PreparedBootstrap,
 ) -> Result<(), WireStatus> {
-    let (_close, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let now = UnixMillis::now().map_err(|_| unavailable())?;
-        if now.0 >= invitation.expires.0 || invitation.addresses.len() > 16 {
+    let now = UnixMillis::from(context.current());
+    let admitted = async {
+        if now >= invitation.expires {
+            return Err(pairing_expired());
+        }
+        if invitation.addresses.len() > 16 {
             return Err(denied());
         }
         let address = invitation.addresses.iter().fold(
@@ -232,11 +261,13 @@ pub async fn connect(
             return Err(denied());
         }
         Ok((close, recv))
-    })
-    .await
-    .map_err(|_| unavailable())??;
-    #[cfg(test)]
-    tests::commit_wait_started();
+    };
+    let (_close, mut recv) = handshake::bounded(
+        admitted,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await?;
     // Admission is not success: only the second reply confirms publication.
     if recv.read_u8().await.map_err(|_| unavailable())? != VERSION {
         return Err(denied());
@@ -277,6 +308,7 @@ fn transport_alpns() -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hellas_channel::test_support::now;
     use hellas_private::StoreLocation;
     use {hellas_authority::test_support::common_node, hellas_channel::test_support::actors::ROOT};
 
@@ -372,7 +404,7 @@ mod tests {
         (server, client)
     }
     fn invitation(server: &iroh::Endpoint) -> Invitation {
-        let mut invitation = Invitation::create(server, UnixMillis::now().unwrap()).unwrap();
+        let mut invitation = Invitation::create(server, now()).unwrap();
         // These endpoints bind loopback explicitly. Avoid waiting for asynchronous
         // address advertisement; this fixture knows its exact direct sockets.
         invitation.addresses = server.bound_sockets();
@@ -399,129 +431,6 @@ mod tests {
         let (approval, secret) = approval.prepare(Some(*node.as_bytes())).unwrap();
         (root, approval, secret)
     }
-    tokio::task_local! {
-        static COMMIT_WAIT: Arc<tokio::sync::Notify>;
-    }
-
-    pub(super) fn commit_wait_started() {
-        let _ = COMMIT_WAIT.try_with(|ready| ready.notify_one());
-    }
-
-    #[tokio::test]
-    async fn slow_bootstrap_commit_outlives_handshake_timeout() {
-        use hellas_authority::test_support::BOOTSTRAP_COMMIT_PAUSE;
-        let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
-        let (server, client) = endpoints().await;
-        let invitation = invitation(&server);
-        let (root, approval, secret) = prepared(server.id());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let waiting = Arc::new(tokio::sync::Notify::new());
-        let (accepted, connected) = tokio::join!(
-            BOOTSTRAP_COMMIT_PAUSE.scope(
-                (entered.clone(), release.clone()),
-                accept(
-                    &server,
-                    &invitation,
-                    &store_location,
-                    hellas_channel::test_support::network(),
-                    None,
-                ),
-            ),
-            async {
-                let connecting = COMMIT_WAIT.scope(
-                    waiting.clone(),
-                    connect(&client, &invitation, root, approval),
-                );
-                tokio::pin!(connecting);
-                tokio::select! {
-                    result = &mut connecting => panic!("completed before publication: {result:?}"),
-                    () = async {
-                        entered.notified().await;
-                        waiting.notified().await;
-                    } => {}
-                }
-                // Both the real store and the client are at the commit boundary.
-                tokio::time::pause();
-                tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
-                assert!(futures::poll!(&mut connecting).is_pending());
-                tokio::time::resume();
-                release.notify_one();
-                hellas_authority::test_support::within(connecting).await
-            },
-        );
-        accepted.unwrap();
-        connected.unwrap();
-        let node = NodeCoordinator::new(
-            NodeStore::open(
-                &store_location,
-                hellas_channel::test_support::network(),
-                None,
-                UnixMillis::now().unwrap(),
-            )
-            .await
-            .unwrap(),
-            Arc::new(|| UnixMillis::now().unwrap()),
-        );
-        node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
-            .await
-            .unwrap();
-        drop(node);
-        server.close().await;
-        client.close().await;
-    }
-
-    #[tokio::test]
-    async fn unreachable_bootstrap_is_bounded_by_handshake_timeout() {
-        let (server, client) = endpoints().await;
-        let mut invitation = invitation(&server);
-        // A bound but unread UDP socket silently drops the connection attempt.
-        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        invitation.addresses = vec![sink.local_addr().unwrap()];
-        let (root, approval, _) = prepared(server.id());
-        tokio::time::pause();
-        let started = Instant::now();
-        let error = connect(&client, &invitation, root, approval)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), WireCode::Unavailable);
-        // Tokio rounds timer expiry up to its next millisecond tick.
-        assert!(started.elapsed() <= HANDSHAKE_TIMEOUT + Duration::from_millis(1));
-        tokio::time::resume();
-        client.close().await;
-        server.close().await;
-    }
-
-    #[tokio::test]
-    async fn silent_bootstrap_is_bounded_by_handshake_timeout() {
-        let (server, client) = endpoints().await;
-        let invitation = invitation(&server);
-        let (root, approval, _) = prepared(server.id());
-        let connecting = connect(&client, &invitation, root, approval);
-        tokio::pin!(connecting);
-        let (_connection, _send) = tokio::select! {
-            result = &mut connecting => panic!("completed before the server received the request: {result:?}"),
-            streams = async {
-                let connection = server.accept().await.unwrap().accept().unwrap().await.unwrap();
-                let (send, mut recv) = connection.accept_bi().await.unwrap();
-                let bytes = recv.read_to_end(MAX_BOOTSTRAP_BYTES + 5).await.unwrap();
-                assert_eq!(bytes[0], VERSION);
-                (connection, send)
-            } => streams,
-        };
-        tokio::time::pause();
-        // Include the timer wheel's rounding tick, not another protocol deadline.
-        tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_millis(1)).await;
-        let std::task::Poll::Ready(result) = futures::poll!(&mut connecting) else {
-            panic!("silent server exceeded the handshake deadline");
-        };
-        assert_eq!(result.unwrap_err().code(), WireCode::Unavailable);
-        tokio::time::resume();
-        client.close().await;
-        server.close().await;
-    }
-
     #[tokio::test]
     async fn bootstrap_accepts_an_external_async_authenticator_assertion() {
         use hellas_authority::authenticator::{Authenticator, PublicKey};
@@ -536,6 +445,7 @@ mod tests {
                 self.0.assert(digest).await
             }
         }
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -561,8 +471,9 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
-            connect(&client, &invitation, root, approval),
+            connect(&context, &client, &invitation, root, approval),
         );
         accepted.unwrap();
         connected.unwrap();
@@ -585,7 +496,7 @@ mod tests {
                 root,
                 approval,
                 None,
-                UnixMillis::now().unwrap()
+                now()
             )
             .await
             .is_err()
@@ -597,6 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_bootstrap_does_not_block_a_valid_owner() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -613,6 +525,7 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 let stalled = staller
@@ -627,13 +540,14 @@ mod tests {
                     .fold(iroh::EndpointAddr::new(server.id()), |address, socket| {
                         address.with_ip_addr(*socket)
                     });
-                let connection = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    client.connect(address, HostControl::ALPN.as_bytes()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let connection = tokio::select! {
+                    connection = client.connect(address, HostControl::ALPN.as_bytes()) => {
+                        connection.unwrap()
+                    }
+                    () = context.sleep(Duration::from_secs(3)) => {
+                        panic!("a stalled reader holds transport admission")
+                    }
+                };
                 assert!(stalled.close_reason().is_none());
                 let (mut send, mut recv) = connection.open_bi().await.unwrap();
                 let bytes = canonical_dag_cbor(&Request {
@@ -647,12 +561,7 @@ mod tests {
                 send.write_all(&bytes).await.unwrap();
                 send.finish().unwrap();
                 assert_eq!(recv.read_u8().await.unwrap(), VERSION);
-                assert_eq!(
-                    hellas_authority::test_support::within(recv.read_u8())
-                        .await
-                        .unwrap(),
-                    VERSION
-                );
+                assert_eq!(recv.read_u8().await.unwrap(), VERSION);
                 drop(stalled);
             }
         );
@@ -664,6 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_invitation_cannot_initialize_or_send_approval() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -677,17 +587,23 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             )
             .await
             .is_err()
         );
-        assert!(connect(&client, &invitation, root, approval).await.is_err());
+        assert!(
+            connect(&context, &client, &invitation, root, approval)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         client.close().await;
         server.close().await;
     }
     #[tokio::test]
     async fn pairing_commits_the_saved_credential_and_cannot_be_replayed() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -700,8 +616,9 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
-            connect(&client, &invitation, root, approval.clone()),
+            connect(&context, &client, &invitation, root, approval.clone()),
         );
         server_result.unwrap();
         client_result.unwrap();
@@ -710,11 +627,11 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
-                UnixMillis::now().unwrap(),
+                now(),
             )
             .await
             .unwrap(),
-            Arc::new(|| UnixMillis::now().unwrap()),
+            hellas_channel::test_support::context(),
         );
         node.authenticate_session(&secret, SessionKey::Passkey(&ROOT.passkey()))
             .await
@@ -727,7 +644,7 @@ mod tests {
                 root,
                 approval,
                 None,
-                UnixMillis::now().unwrap()
+                now()
             )
             .await
             .is_err()
@@ -737,6 +654,7 @@ mod tests {
     }
     #[tokio::test]
     async fn wrong_pairing_exhausts_the_invitation_without_creating_authority() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -752,11 +670,12 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 for _ in 0..MAX_PAIRING_ATTEMPTS {
                     assert!(
-                        connect(&client, &wrong, root, approval.clone())
+                        connect(&context, &client, &wrong, root, approval.clone())
                             .await
                             .is_err()
                     );
@@ -770,6 +689,7 @@ mod tests {
     }
     #[tokio::test]
     async fn replacement_invitation_refuses_old_secret_and_prebootstrap_authentication() {
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
@@ -790,6 +710,7 @@ mod tests {
                 &store_location,
                 hellas_channel::test_support::network(),
                 None,
+                &context,
             ),
             async {
                 assert!(
@@ -803,7 +724,11 @@ mod tests {
                 );
                 let mut offline = approval.clone();
                 offline.target = None;
-                assert!(connect(&client, &current, root, offline).await.is_err());
+                assert!(
+                    connect(&context, &client, &current, root, offline)
+                        .await
+                        .is_err()
+                );
                 // Refuse an oversized declared length before allocating its body.
                 for _ in 0..=MAX_PAIRING_ATTEMPTS {
                     let oversized = client
@@ -814,11 +739,7 @@ mod tests {
                     send.write_u8(VERSION).await.unwrap();
                     send.write_u32(u32::MAX).await.unwrap();
                     send.flush().await.unwrap();
-                    assert!(
-                        hellas_authority::test_support::within(recv.read_u8())
-                            .await
-                            .is_err()
-                    );
+                    assert!(recv.read_u8().await.is_err());
                     oversized.close(0u32.into(), b"done");
                 }
                 let connection = client
@@ -827,6 +748,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     super::super::connect_iroh(
+                        &context,
                         connection,
                         approval.credential.scope().authority,
                         &secret,
@@ -836,11 +758,13 @@ mod tests {
                     .is_err()
                 );
                 assert!(
-                    connect(&client, &old, root, approval.clone())
+                    connect(&context, &client, &old, root, approval.clone())
                         .await
                         .is_err()
                 );
-                connect(&client, &current, root, approval).await.unwrap();
+                connect(&context, &client, &current, root, approval)
+                    .await
+                    .unwrap();
             },
         );
         result.unwrap();

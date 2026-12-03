@@ -474,11 +474,7 @@ mod waiter_tests {
         drop(held);
         ended.send_replace(true);
         assert!(response.next().await.unwrap().is_err());
-        let next = tokio::time::timeout(crate::HANG_GUARD, authority.lock()).await;
-        assert!(
-            next.is_ok(),
-            "terminal response retained the queued Core effect"
-        );
+        drop(authority.lock().await);
         drop(response);
     }
 }

@@ -3,7 +3,7 @@
 use super::{
     AttemptError, Completed, Controls, Delivery, ExecutionAttempt, ExecutionError,
     ExecutionObservers, ExecutionSession, ExecutionTarget, ExecutionTerms, PaidOpen, Result, Stop,
-    Terminal, before_proposal, open_paid_session, within,
+    Terminal, before_proposal, open_paid_session, unless_stopped, within,
 };
 use crate::job::Job;
 use crate::{BackendState, gateway_work::WorkRequest};
@@ -28,15 +28,21 @@ impl Executor {
     }
 
     /// Run `job` once. A retained result is delivered again without opening
-    /// anything. One absolute `deadline` covers opening, queueing, execution,
-    /// delivery, its report and settlement; `stop` abandons only unproposed
-    /// work. An unresolved earlier attempt is reported with its facts.
-    /// `observers` see acceptance and signed output prefixes as they arrive.
+    /// anything. One `deadline` on `context` covers opening, queueing,
+    /// execution, delivery, its report and settlement; `stop` abandons only
+    /// unproposed work. An unresolved earlier attempt is reported with its
+    /// facts. `observers` see acceptance and signed output prefixes as they
+    /// arrive.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one invocation's whole lifecycle"
+    )]
     pub async fn run(
         self,
+        context: &commonware_runtime::tokio::Context,
         job: &Job,
         signer: &ProducerSigningKey,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<std::time::SystemTime>,
         stop: Stop,
         observers: ExecutionObservers,
         deliver: Delivery<'_>,
@@ -61,27 +67,25 @@ impl Executor {
                         ..
                     } = paid.as_ref();
                     let open = |open| {
-                        open_paid_session(
-                            options.clone(),
-                            endpoint.clone(),
-                            settlement_key.clone(),
-                            owner.clone(),
-                            self.funding,
-                            open,
+                        unless_stopped(
+                            &stop,
                             None,
+                            Box::pin(open_paid_session(
+                                options.clone(),
+                                endpoint.clone(),
+                                settlement_key.clone(),
+                                owner.clone(),
+                                self.funding,
+                                open,
+                                deadline,
+                            )),
                         )
                     };
                     let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
                     let terms = ExecutionTerms::Paid { price: job.price() };
                     let mut completed = match self.attempt {
                         None => {
-                            let mut session = before_proposal(
-                                deadline,
-                                &stop,
-                                None,
-                                open(PaidOpen::Job(job, None)),
-                            )
-                            .await??;
+                            let mut session = open(PaidOpen::Job(job, None)).await??;
                             let run = ExecutionSession::Paid(&mut session)
                                 .run(&request, terms, signer, controls, None)
                                 .await;
@@ -100,17 +104,12 @@ impl Executor {
                                 if attempt.inspect()?.terminal == Terminal::Rejected {
                                     return Err(ExecutionError::Terminal);
                                 }
-                                let mut session = before_proposal(
-                                    deadline,
-                                    &stop,
-                                    None,
-                                    open(PaidOpen::Attempt(job, &mut attempt)),
-                                )
-                                .await??;
+                                let mut session =
+                                    open(PaidOpen::Attempt(job, &mut attempt)).await??;
                                 let run = ExecutionSession::Paid(&mut session)
                                     .run(&request, terms, signer, controls, Some(&mut attempt))
                                     .await;
-                                let run = unresolved(run, deadline, async {
+                                let run = unresolved(run, context, deadline, async {
                                     ExecutionSession::Paid(&mut session)
                                         .recover(&mut attempt)
                                         .await
@@ -125,10 +124,11 @@ impl Executor {
                         && let Some(paid) = &mut completed.paid
                     {
                         let receipt = within(
+                            context,
                             deadline,
                             crate::paid_client::settle_channel(
                                 options,
-                                paid.bond_edge,
+                                paid.setup_id,
                                 owner.principal(),
                                 settlement_key,
                             ),
@@ -157,6 +157,7 @@ impl Executor {
                     };
                     let Some(mut attempt) = self.attempt else {
                         let mut session = before_proposal(
+                            context,
                             deadline,
                             &stop,
                             None,
@@ -194,6 +195,7 @@ impl Executor {
                         return replay(&mut attempt, completed, controls.deliver);
                     }
                     let mut session = before_proposal(
+                        context,
                         deadline,
                         &stop,
                         None,
@@ -204,7 +206,7 @@ impl Executor {
                     let run = ExecutionSession::Grant(&mut session)
                         .run(&request, terms, &signer, controls, Some(&mut attempt))
                         .await;
-                    let run = unresolved(run, deadline, async {
+                    let run = unresolved(run, context, deadline, async {
                         ExecutionSession::Grant(&mut session)
                             .recover(&mut attempt)
                             .await
@@ -233,6 +235,7 @@ impl Executor {
             job.input(),
             policy,
             signer,
+            context,
             deadline,
             &stop,
             controls.observers,
@@ -263,7 +266,8 @@ fn replay(
 /// its facts are surfaced instead of a bare refusal.
 async fn unresolved(
     run: std::result::Result<Completed, AttemptError>,
-    deadline: Option<tokio::time::Instant>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<std::time::SystemTime>,
     recover: impl std::future::Future<Output = Result<super::ExecutionFacts>>,
 ) -> Result<Completed> {
     match run {
@@ -271,7 +275,7 @@ async fn unresolved(
             if matches!(*error, ExecutionError::RecoveryRequired) =>
         {
             Err(ExecutionError::Unresolved(Box::new(
-                within(deadline, recover).await??,
+                within(context, deadline, recover).await??,
             )))
         }
         run => Ok(run?),

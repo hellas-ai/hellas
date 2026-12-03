@@ -181,6 +181,36 @@ pub enum RouteError {
     RouteComponentLimit { field: &'static str, actual: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum TemplateError {
+    #[error("request model is outside the resource policy")]
+    Model,
+    #[error("request settings are outside the resource policy")]
+    Settings,
+    #[error("HTTPS origin mismatch")]
+    Origin,
+    #[error("HTTPS path or method mismatch")]
+    PathMethod,
+    #[error("HTTPS trust roots or pins mismatch")]
+    Tls,
+    #[error("invalid request headers")]
+    Headers,
+    #[error("invalid generation bound")]
+    GenerationCap,
+    #[error("invalid streaming usage request")]
+    StreamUsage,
+    #[error("response byte limit exceeds resource ceiling")]
+    ResponseCap,
+    #[error("malformed resource request")]
+    Malformed,
+}
+#[cfg(feature = "fetch")]
+impl From<crate::http_fetch::HttpRequestError> for TemplateError {
+    fn from(_: crate::http_fetch::HttpRequestError) -> Self {
+        Self::Malformed
+    }
+}
+
 /// Fetch-specific bounds; upload, output bytes and execution time belong to the
 /// common invocation limits signed by the provider's owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,10 +242,26 @@ pub struct FetchAdmission {
     pub contract: FetchContract,
     pub route: FetchRoutePolicy,
     pub limits: FetchLimits,
+    /// Owner-approved request shape for a shared Responses resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<super::responses::SharedResponses>,
 }
 impl FetchAdmission {
     pub fn validate(&self) -> Result<(), CanonicalDecodeError> {
         self.limits.validate()?;
+        if let Some(resource) = &self.responses {
+            if self.contract.schema() != crate::FetchSchema::StatelessResponsesV1
+                || !matches!(self.route, FetchRoutePolicy::SealedRoute { .. })
+            {
+                return Err(error(
+                    "a Responses resource requires a sealed stateless Responses route",
+                ));
+            }
+            resource
+                .terms
+                .validate()
+                .map_err(|e| error(e.to_string()))?;
+        }
         FetchRoutePolicy::from_canonical_body_bytes(&self.route.canonical_body_bytes())?;
         Ok(())
     }
@@ -345,6 +391,12 @@ pub(super) fn check_request(
         && (input.service != *service || input.method != *method)
     {
         return Err(error("Fetch signed route is not admitted"));
+    }
+    if let Some(resource) = &admission.responses {
+        resource
+            .terms
+            .matches(input.body.as_bytes())
+            .map_err(|e| error(e.to_string()))?;
     }
     if parameters.contract.schema() == FetchSchema::HttpV1 {
         let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())

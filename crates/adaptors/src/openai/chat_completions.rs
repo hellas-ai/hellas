@@ -259,6 +259,14 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
             }
         }
     }
+
+    fn render_error(&self, status: u16, message: String) -> WireResponse {
+        super::render_error(status, message)
+    }
+
+    fn error_code(&self, _status: u16) -> Option<String> {
+        None
+    }
 }
 
 impl ParsedChatCompletionRequest {

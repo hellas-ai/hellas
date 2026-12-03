@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct Retained<T> {
     inner: T,
     floor: Arc<AtomicU64>,
+    #[cfg(feature = "indexer-api")]
+    head: Option<archive_head::ArchiveHead>,
 }
 impl<T> Retained<T> {
     fn cap(&self, height: Height) -> Height {
@@ -27,6 +29,7 @@ pub(super) async fn open<E, V>(
     config: &Config,
     codec_config: V::Cfg,
     floor: Arc<AtomicU64>,
+    #[cfg(feature = "indexer-api")] head: Option<archive_head::ArchiveHead>,
 ) -> Retained<prunable::Archive<EightCap, E, Digest, V>>
 where
     E: BufferPooler + Clock + Metrics + Storage,
@@ -53,17 +56,31 @@ where
     )
     .await
     .expect("failed to open retained chain archive");
-    Retained { inner, floor }
+    Retained {
+        inner,
+        floor,
+        #[cfg(feature = "indexer-api")]
+        head,
+    }
 }
 
-impl<T: Blocks> Blocks for Retained<T> {
-    type Block = T::Block;
-    type Error = T::Error;
+impl<E> Blocks for Retained<prunable::Archive<EightCap, E, Digest, HellasBlock>>
+where
+    E: BufferPooler + Clock + Metrics + Storage,
+{
+    type Block = HellasBlock;
+    type Error = commonware_storage::archive::Error;
     async fn put(&mut self, block: Self::Block) -> Result<(), Self::Error> {
-        self.inner.put(block).await
-    }
-    async fn put_start_sync(&mut self, block: Self::Block) -> Result<Handle<()>, Self::Error> {
-        self.inner.put_start_sync(block).await
+        let height = block.height().get();
+        let digest = block.digest();
+        #[cfg(feature = "indexer-api")]
+        let timestamp = block.timestamp();
+        commonware_storage::archive::Archive::put(&mut self.inner, height, digest, block).await?;
+        #[cfg(feature = "indexer-api")]
+        if let Some(head) = &self.head {
+            head.block(height, digest, timestamp);
+        }
+        Ok(())
     }
     async fn sync(&mut self) -> Result<(), Self::Error> {
         self.inner.sync().await
@@ -78,7 +95,8 @@ impl<T: Blocks> Blocks for Retained<T> {
         self.inner.get(id).await
     }
     async fn prune(&mut self, min: Height) -> Result<(), Self::Error> {
-        self.inner.prune(self.cap(min)).await
+        let capped = self.cap(min);
+        Blocks::prune(&mut self.inner, capped).await
     }
     fn missing_items(&self, start: Height, max: usize) -> Vec<Height> {
         self.inner.missing_items(start, max)
@@ -90,7 +108,7 @@ impl<T: Blocks> Blocks for Retained<T> {
         self.inner.last_index()
     }
 }
-impl<T: Certificates> Certificates for Retained<T> {
+impl<T: Certificates<BlockDigest = Digest>> Certificates for Retained<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Scheme = T::Scheme;
@@ -101,15 +119,12 @@ impl<T: Certificates> Certificates for Retained<T> {
         digest: Self::BlockDigest,
         value: Certificate<Self::Scheme, Self::Commitment>,
     ) -> Result<(), Self::Error> {
-        self.inner.put(height, digest, value).await
-    }
-    async fn put_start_sync(
-        &mut self,
-        height: Height,
-        digest: Self::BlockDigest,
-        value: Certificate<Self::Scheme, Self::Commitment>,
-    ) -> Result<Handle<()>, Self::Error> {
-        self.inner.put_start_sync(height, digest, value).await
+        self.inner.put(height, digest, value).await?;
+        #[cfg(feature = "indexer-api")]
+        if let Some(head) = &self.head {
+            head.certificate(height.get(), digest);
+        }
+        Ok(())
     }
     async fn sync(&mut self) -> Result<(), Self::Error> {
         self.inner.sync().await

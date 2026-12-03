@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 
 use crate::{CreateMachine, Error, Machine, Provider, Result};
 
-pub(crate) fn open(credential: HttpSecretConfig, config: Config) -> Result<Box<dyn Provider>> {
-    Ok(Box::new(RunPod::new(credential, config)?))
+pub(crate) fn open(
+    credential: HttpSecretConfig,
+    config: Config,
+    context: commonware_runtime::tokio::Context,
+) -> Result<Box<dyn Provider>> {
+    Ok(Box::new(RunPod::new(credential, config, context)?))
 }
 
 /// RunPod's hosting tier for on-demand allocation.
@@ -68,10 +72,16 @@ struct RunPod {
     base: String,
     credential: HttpSecret,
     config: Config,
+    /// Resolves and refreshes the credential.
+    context: commonware_runtime::tokio::Context,
 }
 
 impl RunPod {
-    fn new(credential: HttpSecretConfig, config: Config) -> Result<Self> {
+    fn new(
+        credential: HttpSecretConfig,
+        config: Config,
+        context: commonware_runtime::tokio::Context,
+    ) -> Result<Self> {
         let credential = credential.into_secret().map_err(|_| Error::Credential)?;
         let client = reqwest::Client::builder()
             .user_agent(concat!("hellas-cloud/", env!("CARGO_PKG_VERSION")))
@@ -84,13 +94,14 @@ impl RunPod {
             base: config.base()?,
             credential,
             config,
+            context,
         })
     }
 
     async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let token = self
             .credential
-            .resolve()
+            .resolve(&self.context)
             .await
             .map_err(|_| Error::Credential)?;
         let mut request = self
@@ -467,6 +478,7 @@ mod tests {
                 base_url: Some(format!("http://{address}")),
                 ..config()
             }),
+            hellas_channel::test_support::context(),
         )
         .unwrap();
         let created = provider.create(&spec()).await.unwrap();
@@ -539,6 +551,7 @@ mod tests {
                 base_url: Some(format!("http://{address}")),
                 ..config()
             },
+            hellas_channel::test_support::context(),
         )
         .unwrap();
         assert!(
@@ -571,6 +584,7 @@ mod tests {
                 base_url: Some(format!("http://{address}")),
                 ..config()
             },
+            hellas_channel::test_support::context(),
         )
         .unwrap();
         let error = provider.create(&spec()).await.unwrap_err();
@@ -609,6 +623,7 @@ mod tests {
                     base_url: Some(format!("http://{address}")),
                     ..config()
                 },
+                hellas_channel::test_support::context(),
             )
             .unwrap();
             let result = provider.list().await;

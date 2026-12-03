@@ -36,16 +36,7 @@ where
     let config = tokio::Config::new().with_storage_directory(directory.path());
     // Own the composed fixture on the heap before the runtime wraps/polls it.
     // Real-chain scenarios otherwise exhaust libtest's default debug stack.
-    tokio::Runner::new(config).start(|context| {
-        let test = Box::pin(test(context));
-        async move {
-            // This is a whole-fixture hang guard, not a readiness performance bound.
-            // Leave slow hosts and deliberately contended runs time to finish replay/pruning.
-            ::tokio::time::timeout(std::time::Duration::from_secs(30 * 60), test)
-                .await
-                .expect("QMDB test exceeded its whole-test hang limit")
-        }
-    })
+    tokio::Runner::new(config).start(|context| Box::pin(test(context)))
 }
 
 pub(crate) fn validator_key(seed: u64) -> PrivateKey {
@@ -119,7 +110,7 @@ pub(crate) fn index_block_at(
     )
 }
 
-// `timeout_close`, `maker_passkey` and `taker_passkey` are read only by the
+// `timeout_close`, `party_a_passkey` and `party_b_passkey` are read only by the
 // kernel tests. `kernel_fixture` still builds them for every caller, so they
 // cannot be `cfg`-ed out without splitting the constructor; scope the
 // allowance to exactly the build where nothing reads them.
@@ -129,7 +120,7 @@ pub(crate) fn index_block_at(
 )]
 pub(crate) struct KernelFixture {
     pub(crate) allocations: Vec<(SettlementKey, u64)>,
-    pub(crate) maker: SettlementKey,
+    pub(crate) party_a: SettlementKey,
     pub(crate) funding: Funding,
     pub(crate) terms: Terms,
     pub(crate) outputs: List<Payout, MAX_EDGE_OUTPUTS>,
@@ -137,8 +128,8 @@ pub(crate) struct KernelFixture {
     pub(crate) open: Tx,
     pub(crate) mutual_close: Tx,
     pub(crate) timeout_close: Tx,
-    maker_passkey: SoftPasskey,
-    taker_passkey: SoftPasskey,
+    party_a_passkey: SoftPasskey,
+    party_b_passkey: SoftPasskey,
 }
 
 impl KernelFixture {
@@ -160,8 +151,8 @@ impl KernelFixture {
         Ok(Tx::open(
             self.funding.clone(),
             self.terms.clone(),
-            PartyAuth::owner(Auth::webauthn(self.maker_passkey.sign(wrong_hash)?)),
-            PartyAuth::owner(Auth::webauthn(self.taker_passkey.sign(hash)?)),
+            PartyAuth::owner(Auth::webauthn(self.party_a_passkey.sign(wrong_hash)?)),
+            PartyAuth::owner(Auth::webauthn(self.party_b_passkey.sign(hash)?)),
         ))
     }
 }
@@ -177,38 +168,38 @@ pub(crate) fn kernel_fixture(timeout: u64) -> Result<KernelFixture, SoftPasskeyE
 pub(crate) fn kernel_fixture_at(
     timeout: u64,
     first_allocation: u16,
-    maker_secret: u8,
-    taker_secret: u8,
+    party_a_secret: u8,
+    party_b_secret: u8,
 ) -> Result<KernelFixture, SoftPasskeyError> {
-    let maker_passkey = SoftPasskey::from_secret_scalar([maker_secret; 32])?;
-    let taker_passkey = SoftPasskey::from_secret_scalar([taker_secret; 32])?;
-    let maker = SettlementKey::from(maker_passkey.party_key());
-    let taker = SettlementKey::from(taker_passkey.party_key());
-    let taker_allocation = first_allocation
+    let party_a_passkey = SoftPasskey::from_secret_scalar([party_a_secret; 32])?;
+    let party_b_passkey = SoftPasskey::from_secret_scalar([party_b_secret; 32])?;
+    let party_a = SettlementKey::from(party_a_passkey.party_key());
+    let party_b = SettlementKey::from(party_b_passkey.party_key());
+    let party_b_allocation = first_allocation
         .checked_add(1)
         .expect("test fixture allocation index overflow");
-    let maker_inputs = List::take(
+    let party_a_inputs = List::take(
         [coin_id(genesis_object_id(first_allocation)); MAX_PARTY_INPUTS],
         1,
     );
-    let taker_inputs = List::take(
-        [coin_id(genesis_object_id(taker_allocation)); MAX_PARTY_INPUTS],
+    let party_b_inputs = List::take(
+        [coin_id(genesis_object_id(party_b_allocation)); MAX_PARTY_INPUTS],
         1,
     );
-    let funding = Funding::new(maker_inputs, taker_inputs);
+    let funding = Funding::new(party_a_inputs, party_b_inputs);
     let mut payout_values = [Payout::default(); MAX_EDGE_OUTPUTS];
     if let Some(payout) = payout_values.first_mut() {
-        *payout = Payout::new(maker_passkey.party_key(), 40);
+        *payout = Payout::new(party_a_passkey.party_key(), 40);
     }
     if let Some(payout) = payout_values.get_mut(1) {
-        *payout = Payout::new(taker_passkey.party_key(), 60);
+        *payout = Payout::new(party_b_passkey.party_key(), 60);
     }
     let outputs = List::take(payout_values, 2);
     let terms = Terms::basic(
         ProtocolCode::new(1),
         Parties::new(
-            PartyKeys::sole(maker_passkey.party_key()),
-            PartyKeys::sole(taker_passkey.party_key()),
+            PartyKeys::sole(party_a_passkey.party_key()),
+            PartyKeys::sole(party_b_passkey.party_key()),
         ),
         BlockHeight::new(timeout),
         outputs.clone(),
@@ -218,8 +209,8 @@ pub(crate) fn kernel_fixture_at(
     let open = Tx::open(
         funding.clone(),
         terms.clone(),
-        PartyAuth::owner(Auth::webauthn(maker_passkey.sign(open_hash)?)),
-        PartyAuth::owner(Auth::webauthn(taker_passkey.sign(open_hash)?)),
+        PartyAuth::owner(Auth::webauthn(party_a_passkey.sign(open_hash)?)),
+        PartyAuth::owner(Auth::webauthn(party_b_passkey.sign(open_hash)?)),
     );
     let close_hash = Tx::payload_hash(
         crate::domain::TEST_NETWORK,
@@ -231,8 +222,8 @@ pub(crate) fn kernel_fixture_at(
     let mutual_close = Tx::close(
         edge,
         Proof::mutual(
-            PartyAuth::owner(Auth::webauthn(maker_passkey.sign(close_hash)?)),
-            PartyAuth::owner(Auth::webauthn(taker_passkey.sign(close_hash)?)),
+            PartyAuth::owner(Auth::webauthn(party_a_passkey.sign(close_hash)?)),
+            PartyAuth::owner(Auth::webauthn(party_b_passkey.sign(close_hash)?)),
         ),
         outputs.clone(),
     );
@@ -240,8 +231,8 @@ pub(crate) fn kernel_fixture_at(
         Tx::timeout_close(edge, &terms).expect("basic terms commit a timeout payout");
 
     Ok(KernelFixture {
-        allocations: vec![(maker, 40), (taker, 60)],
-        maker,
+        allocations: vec![(party_a, 40), (party_b, 60)],
+        party_a,
         funding,
         terms,
         outputs,
@@ -249,8 +240,8 @@ pub(crate) fn kernel_fixture_at(
         open,
         mutual_close,
         timeout_close,
-        maker_passkey,
-        taker_passkey,
+        party_a_passkey,
+        party_b_passkey,
     })
 }
 

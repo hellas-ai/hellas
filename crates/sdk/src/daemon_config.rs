@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathB
 mod entries;
 mod fetch;
 mod resources;
-pub use resources::{Resource, ResourceKind};
+pub use hellas_channel::model::acceptance::PaidAcceptance;
+pub use resources::{Resource, ResourceKind, ResponsesLimits};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,17 +115,13 @@ pub enum BackendKind {
         provider: String,
         #[serde(default)]
         addresses: Vec<SocketAddr>,
-        #[serde(default = "acceptance_blocks")]
-        acceptance_blocks: u64,
-        #[serde(default = "terminal_blocks")]
-        terminal_blocks: u64,
-        #[serde(default = "payment_blocks")]
-        payment_blocks: u64,
         #[serde(default)]
         timeout_seconds: Option<u64>,
         #[serde(default)]
         chain: Option<hellas_chain::genesis::CustomChainFile>,
         max_price: u64,
+        #[serde(default)]
+        acceptance: Box<PaidAcceptance>,
         #[serde(default)]
         evaluator: Option<String>,
         #[serde(default, with = "crate::assurance_name::AssuranceName")]
@@ -156,6 +153,8 @@ pub enum Upstream {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret: Option<String>,
     },
+    /// The host owns this bounded Responses implementation and its credentials.
+    ExternalResponses { contract: hellas_rpc::FetchContract },
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -374,14 +373,4 @@ mod tests;
 
 fn web_pki() -> hellas_rpc::http_fetch::HttpTrustRoots {
     hellas_rpc::http_fetch::HttpTrustRoots::WebPki
-}
-
-fn acceptance_blocks() -> u64 {
-    300
-}
-fn terminal_blocks() -> u64 {
-    3000
-}
-fn payment_blocks() -> u64 {
-    600
 }

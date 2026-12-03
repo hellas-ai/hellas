@@ -1,5 +1,6 @@
 use super::Result;
 use crate::{Backend, BackendEntry, BackendState, daemon_config::BackendKind};
+use commonware_runtime::Supervisor as _;
 use hellas_attestation::ApplePolicy;
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_store::content::DiskStore;
@@ -16,7 +17,14 @@ const OPEN_GPU: hellas_executor::catena::OpenGpu = hellas_executor::catena::Gpu:
 #[cfg(all(feature = "compute", test))]
 const OPEN_GPU: hellas_executor::catena::OpenGpu = crate::test_support::open_gpu;
 
+/// Open the host's trusted provider and adaptor for a configured route and contract.
+/// Resolve credentials locally. Errors are visible in daemon status.
+pub type OpenUpstream = dyn Fn(&crate::FetchRoute, &hellas_rpc::FetchContract) -> Result<crate::FetchRouteEntry>
+    + Send
+    + Sync;
+
 pub struct Options {
+    pub open_upstream: Option<Box<OpenUpstream>>,
     pub discovery: bool,
     pub endpoint: Option<iroh::Endpoint>,
     pub remote_control: crate::node_control::RemoteControlAdmission,
@@ -28,20 +36,20 @@ pub struct Options {
     pub owner: Option<Arc<dyn hellas_authority::authenticator::Authenticator>>,
     pub chain: hellas_chain::chain_dir::ChainDir,
     pub node: hellas_authority::node::NodeCoordinator,
+    /// The daemon's runtime context; its gateway and fetch providers take children.
+    pub context: commonware_runtime::tokio::Context,
     /// Provider content; the core restores all retained chains before cleanup.
     pub content: DiskStore,
+    /// Bounds on how long an HTTP client may take to send a request.
+    pub request_timeouts: hellas_gateway::RequestTimeouts,
 }
 
 pub(super) struct Runtime {
     pub options: Options,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
     pub endpoint: tokio::sync::Mutex<Option<iroh::Endpoint>>,
-    clients: tokio::sync::Mutex<
-        std::collections::BTreeMap<
-            std::path::PathBuf,
-            (Arc<crate::client_owner::ClientOwner>, DiskStore),
-        >,
-    >,
+    clients: tokio::sync::Mutex<BTreeMap<PathBuf, ClientResources>>,
+    observers: crate::paid_client::PayerChannels,
     consumer: tokio::sync::OnceCell<iroh::Endpoint>,
     #[cfg(feature = "compute")]
     executors:
@@ -49,6 +57,11 @@ pub(super) struct Runtime {
     #[cfg(feature = "compute")]
     indexed: tokio::sync::Mutex<Files>,
     models: tokio::sync::Mutex<BTreeMap<hellas_client::model::ModelSpec, models::Cached>>,
+}
+
+struct ClientResources {
+    content: DiskStore,
+    owner: Option<Arc<crate::client_owner::ClientOwner>>,
 }
 
 pub(super) enum PreparedBackend {
@@ -112,7 +125,12 @@ impl PreparedBackend {
                 let (owner, content) = runtime.client_resources(&options.config.chain).await?;
                 options.content = content;
                 Ok(BackendEntry {
-                    backend: Backend::paid(
+                    backend: Backend::observed_paid(
+                        Some(
+                            runtime
+                                .observers
+                                .provider(&options.config, options.provider.node),
+                        ),
                         None,
                         *options,
                         endpoint,
@@ -134,6 +152,7 @@ impl Runtime {
             options,
             paid: Default::default(),
             clients: Default::default(),
+            observers: Default::default(),
             consumer: Default::default(),
             #[cfg(feature = "compute")]
             executors: Default::default(),
@@ -169,8 +188,9 @@ impl Runtime {
                 failure.get_or_insert(error);
             }
         }
-        for (_, content) in self.clients.lock().await.values() {
-            content.close().await;
+        self.observers.shutdown().await;
+        for resources in self.clients.lock().await.values() {
+            resources.content.close().await;
         }
         if let Some(endpoint) = self.consumer.get() {
             endpoint.close().await;
@@ -178,13 +198,56 @@ impl Runtime {
         failure.map_or(Ok(()), Err)
     }
 
+    pub async fn restore_payer_channels(&self) -> Result<()> {
+        let mut clients = self.clients.lock().await;
+        for chain in hellas_chain::chain_dir::ChainDir::discover(&self.options.home)? {
+            let roots = chain.client_journal_roots()?;
+            if roots.is_empty() {
+                continue;
+            }
+            let principal = match self.options.owner {
+                Some(_) => self.principal()?,
+                None => self.options.node.owner().await?,
+            };
+            let content = crate::chain_home::open_client_content(&chain).await?;
+            let config = crate::work_config::WorkConfig::from_chain_dir(chain.clone())?;
+            for root in roots {
+                self.observers
+                    .restore(
+                        &self.options.context,
+                        &root,
+                        &config,
+                        &content,
+                        principal,
+                        &self.options.settlement,
+                    )
+                    .await?;
+            }
+            clients.insert(
+                chain.as_path().to_owned(),
+                ClientResources {
+                    content,
+                    owner: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub async fn client_resources(
         &self,
         chain: &hellas_chain::chain_dir::ChainDir,
     ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
         let mut clients = self.clients.lock().await;
-        if let Some(existing) = clients.get(chain.as_path()) {
-            return Ok(existing.clone());
+        let resources = match clients.entry(chain.as_path().to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(ClientResources {
+                content: crate::chain_home::open_client_content(chain).await?,
+                owner: None,
+            }),
+        };
+        if let Some(owner) = &resources.owner {
+            return Ok((owner.clone(), resources.content.clone()));
         }
         let principal = self
             .options
@@ -196,9 +259,8 @@ impl Runtime {
             self.options.settlement.party_key(),
             chain,
         )?);
-        let content = crate::chain_home::open_client_content(chain).await?;
-        clients.insert(chain.as_path().to_owned(), (owner.clone(), content.clone()));
-        Ok((owner, content))
+        resources.owner = Some(owner.clone());
+        Ok((owner, resources.content.clone()))
     }
 
     pub(super) fn chain(
@@ -234,7 +296,13 @@ impl Runtime {
         let _ = execution;
         let (backend, evaluator) = match &configured.kind {
             BackendKind::Fetch { .. } => (
-                configured.open_fetch(self.options.signer.clone()).await?,
+                configured
+                    .open_fetch(
+                        self.options.signer.clone(),
+                        self.options.context.child("fetch"),
+                        self.options.open_upstream.as_deref(),
+                    )
+                    .await?,
                 None,
             ),
             BackendKind::Grant {
@@ -267,6 +335,7 @@ impl Runtime {
                     self.options.signer.clone(),
                     &self.options.home,
                     self.consumer_endpoint().await?,
+                    self.options.context.child("grant_work"),
                 )?;
                 let advertised = match &backend.state {
                     BackendState::Grant(grant) => grant.policy.backend_evaluator.as_ref(),
@@ -285,13 +354,11 @@ impl Runtime {
             }
             BackendKind::Paid {
                 addresses,
-                acceptance_blocks,
-                terminal_blocks,
-                payment_blocks,
                 timeout_seconds,
                 chain,
                 provider,
                 max_price,
+                acceptance,
                 evaluator,
                 assurance,
                 require_apple_app_id,
@@ -312,10 +379,9 @@ impl Runtime {
                         require_apple_cdhash.as_deref(),
                     )?,
                     expected_price: *max_price,
-                    acceptance_blocks: *acceptance_blocks,
-                    terminal_blocks: *terminal_blocks,
-                    payment_blocks: *payment_blocks,
+                    acceptance: (**acceptance).into(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
+                    context: std::sync::Arc::new(self.options.context.child("paid_work")),
                 };
                 return Ok(PreparedBackend::Paid {
                     options: Box::new(options),
@@ -342,6 +408,7 @@ impl Runtime {
                             self.options.signer.clone(),
                             hellas_executor::GpuConfig::new(gpu),
                             execution,
+                            self.options.context.child("executor"),
                         )
                         .await?;
                         executors.insert(evaluator.clone(), backend.clone());

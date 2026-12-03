@@ -8,7 +8,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use crate::clock::Clock;
 use crate::metadata::Metadata;
 use crate::status::WireCode;
 use crate::transport::{Inbound, StreamTransport, TransportContext};
@@ -109,14 +108,13 @@ impl MuxTransport {
     /// Wasm callers use `spawn_with` instead, passing
     /// `wasm_bindgen_futures::spawn_local`.
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn<const N: usize, C: Clock + Clone, P: MessagePipe>(
+    pub fn spawn<const N: usize, P: MessagePipe>(
         role: Role,
-        clock: C,
         config: MuxConfig,
         pipe: P,
         context: TransportContext,
     ) -> Self {
-        Self::spawn_with::<N, C, P, _>(role, clock, config, pipe, context, |fut| {
+        Self::spawn_with::<N, P, _>(role, config, pipe, context, |fut| {
             tokio::spawn(fut);
         })
     }
@@ -127,9 +125,8 @@ impl MuxTransport {
     ///
     /// The spawn function MUST poll the future to completion in
     /// the background — it should not block.
-    pub fn spawn_with<const N: usize, C: Clock + Clone, P: MessagePipe, F>(
+    pub fn spawn_with<const N: usize, P: MessagePipe, F>(
         role: Role,
-        clock: C,
         config: MuxConfig,
         pipe: P,
         context: TransportContext,
@@ -141,8 +138,8 @@ impl MuxTransport {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel((N / 2).max(1));
 
-        let mux = Multiplexer::<N, C>::new(role, clock, config);
-        let driver = MuxDriver::<N, C, P> {
+        let mux = Multiplexer::<N>::new(role, config);
+        let driver = MuxDriver::<N, P> {
             mux,
             pipe,
             cmd_rx,
@@ -203,8 +200,8 @@ impl StreamTransport for MuxTransport {
     }
 }
 
-struct MuxDriver<const N: usize, C: Clock + Clone, P: MessagePipe> {
-    mux: Multiplexer<N, C>,
+struct MuxDriver<const N: usize, P: MessagePipe> {
+    mux: Multiplexer<N>,
     pipe: P,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
     /// Weak by design: the driver must not keep its own command channel
@@ -232,7 +229,7 @@ struct SlotChannels {
     trailer_tx: Option<oneshot::Sender<crate::metadata::Trailer>>,
 }
 
-impl<const N: usize, C: Clock + Clone, P: MessagePipe> MuxDriver<N, C, P> {
+impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
     async fn run(mut self) {
         loop {
             tokio::select! {

@@ -9,7 +9,9 @@
 //! directory disclosure policy with an anonymous requester.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::SystemTime;
+
+use commonware_runtime::Clock as _;
 
 use hellas_rpc::call::WithTrailer;
 use hellas_rpc::pb::swarm::{
@@ -22,8 +24,10 @@ use iroh::EndpointId;
 
 #[derive(Clone)]
 pub struct NodeHandlerImpl {
+    /// Answers uptime: each request reads the time it is served at.
+    pub context: Arc<commonware_runtime::tokio::Context>,
     pub node_id: EndpointId,
-    pub started_at: Instant,
+    pub started_at: SystemTime,
     pub version: &'static str,
     pub build: Arc<str>,
     pub os: Arc<str>,
@@ -34,14 +38,16 @@ pub struct NodeHandlerImpl {
 
 impl NodeHandlerImpl {
     pub fn new(
+        context: Arc<commonware_runtime::tokio::Context>,
         node_id: EndpointId,
         build: String,
         graffiti: Vec<u8>,
         directory: Arc<PeerDirectory>,
     ) -> Self {
         Self {
+            started_at: context.current(),
+            context,
             node_id,
-            started_at: Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
             build: Arc::from(build),
             os: Arc::from(format!(
@@ -64,7 +70,13 @@ impl NodeHandler for NodeHandlerImpl {
     ) -> Result<WithTrailer<GetNodeInfoResponse>, WireStatus> {
         Ok(WithTrailer::new(GetNodeInfoResponse {
             node_id: self.node_id.to_string(),
-            uptime_seconds: self.started_at.elapsed().as_secs(),
+            // A clock stepped back before the start reports zero uptime.
+            uptime_seconds: self
+                .context
+                .current()
+                .duration_since(self.started_at)
+                .unwrap_or_default()
+                .as_secs(),
             version: self.version.to_string(),
             build: self.build.as_ref().to_string(),
             os: self.os.as_ref().to_string(),
@@ -112,6 +124,7 @@ mod tests {
             PeerDirectoryConfig::default(),
         ));
         let handler = NodeHandlerImpl::new(
+            Arc::new(hellas_channel::test_support::context()),
             id,
             "abcdef0".to_string(),
             b"test-node-graffiti".to_vec(),
@@ -127,7 +140,7 @@ mod tests {
         assert_eq!(response.graffiti, b"test-node-graffiti");
         assert!(response.os.contains('-'));
         assert!(!response.version.is_empty());
-        // Uptime monotonic; just-constructed handler reports < 1s.
+        // A just-constructed handler reports under a second.
         assert!(response.uptime_seconds <= 1);
     }
 
@@ -139,7 +152,8 @@ mod tests {
             local_peer,
             PeerDirectoryConfig::default(),
         ));
-        let handler = NodeHandlerImpl::new(id, String::new(), Vec::new(), directory);
+        let context = Arc::new(hellas_channel::test_support::context());
+        let handler = NodeHandlerImpl::new(context, id, String::new(), Vec::new(), directory);
         let resp = handler
             .get_known_peers(GetKnownPeersRequest {
                 service_alpn: "hellas.swarm.v1.Node".into(),

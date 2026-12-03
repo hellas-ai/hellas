@@ -293,7 +293,7 @@ impl ObjectSnapshot {
     pub fn delegated_coins(&self, delegate: SettlementKey) -> Vec<(hellas_kernel::CoinId, Coin)> {
         self.listed()
             .filter_map(|(key, object)| match (key, object) {
-                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate == Some(delegate) => {
+                (ObjectKey::Coin(id), Object::Coin(coin)) if coin.delegate() == Some(delegate) => {
                     Some((id, *coin))
                 }
                 _ => None,
@@ -318,10 +318,10 @@ pub struct EdgeState {
     pub reserve: u64,
     pub close_fees: hellas_kernel::Fees,
     pub timeout: hellas_kernel::BlockHeight,
-    /// The maker's committed owner.
-    pub maker: SettlementKey,
-    /// The taker's committed owner.
-    pub taker: SettlementKey,
+    /// The owner committed for side A.
+    pub side_a: SettlementKey,
+    /// The owner committed for side B.
+    pub side_b: SettlementKey,
     pub terms_hash: hellas_kernel::TermsHash,
 }
 
@@ -333,8 +333,8 @@ impl From<hellas_kernel::Edge> for EdgeState {
             reserve: edge.reserve(),
             close_fees: edge.close_fees(),
             timeout: edge.timeout(),
-            maker: SettlementKey::from(parties.maker().owner()),
-            taker: SettlementKey::from(parties.taker().owner()),
+            side_a: SettlementKey::from(parties.get(hellas_kernel::Side::A).owner()),
+            side_b: SettlementKey::from(parties.get(hellas_kernel::Side::B).owner()),
             terms_hash: edge.terms(),
         }
     }
@@ -437,55 +437,27 @@ pub trait LightClient: Clone + Send + Sync + 'static {
     /// Serves `GetObjectProofs`; only a node holding state answers.
     fn get_object_proofs(
         &self,
-        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
-    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError>> + Send
-    {
-        async {
-            Err(QueryError::StateUnavailable(
-                "current object proofs are unavailable".into(),
-            ))
-        }
-    }
+        request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError>> + Send;
 
     /// Serves `GetObjects`, the same read without proofs.
     fn get_plain_objects(
         &self,
-        _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
-    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError>> + Send
-    {
-        async {
-            Err(QueryError::StateUnavailable(
-                "current objects are unavailable".into(),
-            ))
-        }
-    }
+        request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+    ) -> impl Future<Output = Result<hellas_rpc::pb::chain::GetObjectsResponse, QueryError>> + Send;
 
     /// At most [`crate::proof_verify::MAX_CURRENT_KEYS`] objects at the latest root.
     fn get_objects(
         &self,
-        _keys: Vec<ObjectKey>,
-    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send {
-        async {
-            Err(QueryError::StateUnavailable(
-                "finalized objects are unavailable".into(),
-            ))
-        }
-    }
+        keys: Vec<ObjectKey>,
+    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send;
 
     /// One page of `owner`'s holdings after `after`, at the latest root.
     fn get_holdings(
         &self,
-        _owner: SettlementKey,
-        _after: Option<ObjectKey>,
-    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send {
-        async {
-            Err(QueryError::StateUnavailable(
-                "finalized holdings are unavailable".into(),
-            ))
-        }
-    }
-
-    fn get_state_root(&self) -> impl Future<Output = Result<Option<Digest>, QueryError>> + Send;
+        owner: SettlementKey,
+        after: Option<ObjectKey>,
+    ) -> impl Future<Output = Result<Option<Verified<ObjectSnapshot>>, QueryError>> + Send;
 
     fn get_finalization(
         &self,

@@ -29,6 +29,7 @@ impl Fake {
     }
 }
 impl WorkExecutionBackend for Fake {
+    crate::test_support::no_run!();
     fn backends(&self) -> Vec<BackendInfo> {
         self.backends.lock().unwrap().clone()
     }
@@ -86,6 +87,7 @@ fn choose(
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
         .map(|(_, selection)| selection)
@@ -122,7 +124,7 @@ async fn discovery_lists_models_from_native_and_fetch_routes_once() {
             row(&["c"], Some("chat")),
         ],
         Fake::new(),
-        Default::default(),
+        crate::test_support::jobs(),
         Default::default(),
         &models,
     )
@@ -174,6 +176,7 @@ fn routes_match_exact_keys_and_order_by_load_then_rotating_ties() {
                 "/v1/responses",
                 "GET",
                 Default::default(),
+                None,
                 None,
                 crate::test_support::job()
             )
@@ -290,6 +293,7 @@ fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
     };
@@ -373,6 +377,7 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
         calls: Mutex<Vec<(String, ComputeJob)>>,
     }
     impl WorkExecutionBackend for Renderers {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<BackendInfo> {
             [("hip", RENDERED[0]), ("cuda", RENDERED[1])]
                 .map(|(id, (dialect, arch))| BackendInfo {
@@ -473,8 +478,32 @@ fn throttling_without_retry_after_does_not_invent_a_cooldown() {
 }
 
 #[test]
+fn a_late_retry_after_applies_only_to_the_backend_instance_that_sent_it() {
+    let memory = Arc::new(RoutingState::default());
+    let routes = vec![row(&["a"], None)];
+    let work = Fake::new();
+    work.backends.lock().unwrap()[0].instance = 1;
+    let old = Routing::new(routes.clone(), work.clone(), memory.clone()).unwrap();
+    let mut request = choose(&old, None, None).unwrap();
+    request.next();
+    let reused = Routing::new(routes.clone(), work, memory.clone()).unwrap();
+    let replacement = Fake::new();
+    replacement.backends.lock().unwrap()[0].instance = 2;
+    let replaced = Routing::new(routes, replacement, memory).unwrap();
+
+    let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), "60".parse().unwrap())]);
+    request.observe(429, &headers);
+    assert_eq!(
+        choose(&reused, None, None).err().unwrap().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(order_of(choose(&replaced, None, None).unwrap()), ["a"]);
+}
+
+#[test]
 fn retry_after_uses_only_valid_upstream_durations_and_dates() {
-    assert_eq!(retry_delay(&HeaderMap::new()), None);
+    let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(retry_delay(&HeaderMap::new(), now), None);
     for (value, expected) in [
         ("invalid", None),
         ("-2", None),
@@ -483,11 +512,11 @@ fn retry_after_uses_only_valid_upstream_durations_and_dates() {
     ] {
         let headers =
             HeaderMap::from_iter([("retry-after".parse().unwrap(), value.parse().unwrap())]);
-        assert_eq!(retry_delay(&headers), expected);
+        assert_eq!(retry_delay(&headers, now), expected);
     }
-    let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(60));
+    let date = httpdate::fmt_http_date(now + Duration::from_secs(60));
     let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), date.parse().unwrap())]);
-    assert!((59..=60).contains(&retry_delay(&headers).unwrap().as_secs()));
+    assert_eq!(retry_delay(&headers, now), Some(Duration::from_secs(60)));
 }
 
 #[test]
@@ -520,6 +549,7 @@ fn snapshot_replacement_retains_pending_sessions_and_continuations() {
                 previous: Some("retained".into()),
                 ..Default::default()
             },
+            None,
             None,
             crate::test_support::job(),
         )
@@ -569,13 +599,17 @@ fn replacing_a_backend_reselects_sessions_and_discards_stale_continuations() {
                     ..Default::default()
                 },
                 None,
+                None,
                 crate::test_support::job(),
             )
             .err()
             .map(|e| e.status),
         Some(StatusCode::CONFLICT)
     );
-    let key = replaced.key("response", &[family("/v1/responses"), "old-response"]);
+    let key = (
+        None,
+        replaced.key("response", &[family("/v1/responses"), "old-response"]),
+    );
     assert!(
         !replaced
             .memory
@@ -649,6 +683,7 @@ fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
             "/v1/responses",
             "POST",
             Hints::default(),
+            None,
             Some(&connection),
             crate::test_support::job(),
         )
@@ -702,9 +737,37 @@ fn wrong_route_refuses_but_keeps_a_continuation() {
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
     };
     assert_eq!(follow("two").err().unwrap().status, StatusCode::CONFLICT);
     assert_eq!(order_of(follow("one").unwrap().1), ["a"]);
+}
+
+#[test]
+fn a_caller_at_its_binding_share_gives_up_its_least_recent_binding() {
+    let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();
+    let mut selected = choose(&routing, None, None).unwrap();
+    selected.next().unwrap();
+    let responses = selected.response_binding("/v1/responses").unwrap();
+    for id in 0..=MAX_BINDINGS_PER_CALLER {
+        responses.observe(&serde_json::json!({"id": id.to_string(), "object": "response"}));
+    }
+    let newest = (
+        None,
+        routing.key(
+            "response",
+            &[
+                family("/v1/responses"),
+                &MAX_BINDINGS_PER_CALLER.to_string(),
+            ],
+        ),
+    );
+    {
+        let state = routing.memory.state.lock().unwrap();
+        assert_eq!(state.bindings.len(), MAX_BINDINGS_PER_CALLER);
+        assert!(state.bindings.contains_key(&newest));
+    }
+    assert!(choose(&routing, None, Some("new")).is_ok());
 }

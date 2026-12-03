@@ -9,14 +9,31 @@ pub enum PaidClientError {
     Owner(#[from] crate::client_owner::ClientOwnerError),
     #[error("no retained open channel with this provider")]
     NoRetainedChannel,
+    #[error("funded channel {0} is no longer admitting work; waiting for settlement")]
+    AwaitingSettlement(hellas_auth::Digest),
+    #[error(
+        "funded channel {channel} is no longer observed: {reason}. Repair the payer journal and restart the daemon"
+    )]
+    ChannelUnobserved {
+        channel: hellas_auth::Digest,
+        reason: std::sync::Arc<str>,
+    },
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
     #[error(
         "provider charges {quoted} per job, more than the {maximum} you accept. Nothing was signed or paid."
     )]
     PriceAbove { quoted: u64, maximum: u64 },
-    #[error("provider refused offer request ({0}). Nothing was paid.")]
-    OfferRefused(i32),
+    #[error(
+        "{}. Nothing was signed or paid.",
+        hellas_channel::model::acceptance::TermsRefused { by: hellas_kernel::Side::A, refusal: *.0 }
+            .read_by(hellas_kernel::Side::A)
+    )]
+    TermsRefused(hellas_channel::model::acceptance::TermsRefusal),
+    #[error("chain not ready: {0}. Nothing was signed or paid.")]
+    ChainNotReady(#[from] hellas_channel::model::acceptance::ChainNotReady),
+    #[error("{0}. Nothing was paid.")]
+    OfferRefused(hellas_channel::model::offer::OfferRefusal),
     #[error(transparent)]
     Offer(#[from] hellas_channel::model::offer::PaidOfferError),
     #[error("invalid paid-work options: {0}")]
@@ -29,6 +46,11 @@ pub enum PaidClientError {
     UnmatchedChannel { path: PathBuf },
     #[error("multiple active jobs match this prepared input")]
     AmbiguousRecovery,
+    #[error(
+        "channel {} closed, but no validator retains its Close; what it paid is on chain under the edge's payout coins",
+        hex::encode(.0.to_bytes())
+    )]
+    CloseUnverifiable(hellas_channel::model::bundle::SetupId),
     #[error("payment deadline elapsed during result delivery")]
     PaymentExpired,
     #[error("invocation {work_id} failed ({reason:?}); nothing was paid")]
@@ -36,10 +58,12 @@ pub enum PaidClientError {
         work_id: hellas_auth::Digest,
         reason: hellas_rpc::protocol::invocation::output::FailureReason,
     },
-    #[error("{stage} deadline overflow")]
-    DeadlineOverflow { stage: &'static str },
     #[error("{stage} timed out; journals retain payment state")]
     Timeout { stage: &'static str },
+    #[error(
+        "The open timed out waiting for the provider to see the required funding of {required}."
+    )]
+    FundingTimeout { required: u64 },
     #[error("offer availability timed out: {source}; journals retain payment state")]
     OfferUnavailable {
         #[source]
@@ -100,5 +124,22 @@ pub enum PaidClientError {
     #[error(transparent)]
     Query(#[from] hellas_chain::QueryError),
     #[error(transparent)]
+    CloseHistory(#[from] hellas_chain::work_view::CloseHistoryError),
+    #[error(transparent)]
     Fetch(#[from] hellas_rpc::fetch::FetchProtocolError),
+}
+
+impl PaidClientError {
+    pub(crate) fn timed_out(&self) -> bool {
+        match self {
+            Self::Timeout { .. } | Self::OfferUnavailable { .. } | Self::FundingTimeout { .. } => {
+                true
+            }
+            Self::Client(hellas_client::ClientError::Wire { source: status, .. })
+            | Self::Propose(hellas_channel::work::ProposeError::Transport(status)) => {
+                status.code() == hellas_wire::WireCode::DeadlineExceeded
+            }
+            _ => false,
+        }
+    }
 }

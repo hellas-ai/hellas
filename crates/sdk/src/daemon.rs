@@ -3,6 +3,7 @@ use crate::daemon_config::{Document, Listener};
 use crate::{BackendEntry, ExecutorGateway};
 use arc_swap::ArcSwap;
 use axum::{Router, extract::Request, response::Response};
+use commonware_runtime::Supervisor as _;
 use futures::FutureExt;
 use hellas_auth::authority::{AuthenticatedCaller, AuthenticatedSession, GrantId, Revision};
 use hellas_authority::{model::grant::configuration::ConfigurationDocument, node::NodeCoordinator};
@@ -21,7 +22,7 @@ mod prepared;
 mod runtime;
 #[cfg(any(test, feature = "integration-tests"))]
 pub mod testing;
-pub use runtime::Options;
+pub use runtime::{OpenUpstream, Options};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
@@ -152,7 +153,7 @@ impl Core {
             options.prover = None;
         }
         let limit = Arc::new(RequestLimit::default());
-        let jobs = Arc::new(Jobs::new(limit.clone()));
+        let jobs = Arc::new(Jobs::new(limit.clone(), options.context.child("gateway")));
         let work = ExecutorGateway::prepare(
             BTreeMap::new(),
             options.signer.clone(),
@@ -179,11 +180,13 @@ impl Core {
             after_commit: Mutex::new(None),
         });
         crate::chain_home::recover_provider_chains(
+            &core.runtime.options.context,
             &core.runtime.options.home,
             &core.runtime.options.settlement,
             &core.runtime.options.content,
         )
         .await?;
+        core.runtime.restore_payer_channels().await?;
         Ok(core)
     }
 
@@ -271,22 +274,31 @@ impl Core {
         } else {
             core.node().resource_configuration().await?
         };
-        if let Some((caller, authorization, policy)) = approval {
-            core.node()
-                .reconcile_paid_policy(&caller, authorization, policy)
-                .await?;
-        }
         if changed {
             let (redacted, secrets) = candidate.document.redacted();
+            let document = ConfigurationDocument {
+                revision,
+                document: serde_json::to_string(&redacted)?,
+                secrets,
+            };
+            if let Some((caller, authorization, policy)) = approval {
+                core.node()
+                    .configure_startup_with_paid(
+                        document,
+                        &configuration,
+                        &caller,
+                        authorization,
+                        policy,
+                    )
+                    .await?;
+            } else {
+                core.node()
+                    .configure_startup(document, &configuration)
+                    .await?;
+            }
+        } else if let Some((caller, authorization, policy)) = approval {
             core.node()
-                .configure_startup(
-                    ConfigurationDocument {
-                        revision,
-                        document: serde_json::to_string(&redacted)?,
-                        secrets,
-                    },
-                    &configuration,
-                )
+                .reconcile_paid_policy(&caller, authorization, policy)
                 .await?;
         }
         core.publish(candidate.activate(&core).await);
@@ -349,6 +361,18 @@ impl Core {
         Ok(crate::node_control::NodeControl::new(self.node().clone())
             .with_content_store(self.runtime.options.content.clone())
             .with_core(self.clone())?)
+    }
+
+    /// Asks the paid-work clock that drives `channel` to start its close.
+    /// Returns whether one does.
+    pub async fn close_channel(&self, channel: hellas_auth::Digest) -> bool {
+        let chains: Vec<_> = self.runtime.paid.lock().await.values().cloned().collect();
+        for paid in chains {
+            if paid.request_close(channel).await {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn administration(
@@ -637,6 +661,7 @@ impl Core {
                         directory: self.runtime.options.home.join("gateway-archive"),
                         zdr: *zdr,
                     },
+                    self.jobs.clone(),
                     *require_auth,
                 )
                 .await?,
@@ -720,9 +745,15 @@ impl Core {
                             core.http(&id, request).await
                         }
                     });
-                    hellas_gateway::serve_listener(socket, router, listener.stop.subscribe())
-                        .map(|result| result.map_err(Error::from))
-                        .boxed()
+                    hellas_gateway::serve_listener(
+                        socket,
+                        router,
+                        listener.stop.subscribe(),
+                        Arc::new(self.runtime.options.context.child("listener")),
+                        self.runtime.options.request_timeouts,
+                    )
+                    .map(|result| result.map_err(Error::from))
+                    .boxed()
                 }
                 Bound::Iroh(bound) => {
                     bound.start();
@@ -824,9 +855,12 @@ mod tests {
         let home = hellas_private::StoreLocation::for_test(root.path());
         let core = Core::open(
             Options {
+                open_upstream: None,
                 discovery: false,
                 endpoint: None,
                 remote_control: Default::default(),
+                request_timeouts: Default::default(),
+                context: hellas_channel::test_support::context(),
                 prover: None,
                 chain: crate::test_support::chain_dir(
                     root.path(),

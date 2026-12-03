@@ -44,7 +44,8 @@ impl WorkAdministration {
     ) -> Result<WorkControlReply, NodeStoreError> {
         let operation = match &command {
             WorkControlCommand::SetPaidPolicy { .. }
-            | WorkControlCommand::DisablePaidPolicy { .. } => {
+            | WorkControlCommand::DisablePaidPolicy { .. }
+            | WorkControlCommand::CloseChannel { .. } => {
                 crate::work_store::grant::WORK_PAID_POLICY_CONFIGURE
             }
             WorkControlCommand::List
@@ -101,6 +102,9 @@ impl WorkAdministration {
                             )
                             .await?;
                         return Ok(WorkControlReply::PaidPolicyChanged { revision });
+                    }
+                    WorkControlCommand::CloseChannel { channel } => {
+                        return Ok(WorkControlReply::CloseRequested { channel });
                     }
                     WorkControlCommand::Catalogue => {
                         return Ok(WorkControlReply::Catalogue(

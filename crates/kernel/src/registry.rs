@@ -1,61 +1,18 @@
 //! Consensus-only registry state, stored as fixed-size chunks.
 //!
-//! A registry value is a protocol record that consensus must agree on but
-//! that no party owns: it is not a coin and not an edge, and nothing
-//! outside the kernel spends it. Some of those records are larger than
-//! the payload area the chain's stored object reserves, so a value is
-//! split into fixed [`RegistryChunk`]s and each chunk gets its own
-//! deterministically derived id in the same authenticated object
-//! database. The database therefore keeps one authenticated state root
-//! over coins, edges, and registry chunks alike — the alternative, a
-//! second store beside it, would put consensus state outside the root
-//! that consensus commits to.
+//! A registry chunk occupies its own derived slot in the same authenticated
+//! database as coins and edges. Its envelope commits to the namespace, record
+//! tag, value length, chunk count and index. Decoding checks the exact data
+//! length and zero padding.
 //!
-//! Splitting is what keeps the stored object at its current size. A
-//! value's length is carried by each of its chunks rather than by a
-//! separate header object, so a reader that holds any one chunk already
-//! knows how many more to fetch and how many bytes to expect.
-//!
-//! # What a single chunk can prove about itself
-//!
-//! Every canonicality rule that depends on one chunk alone is enforced by
-//! [`Decode`]: the version, the closed namespace and record tags, a
-//! nonzero value length, a chunk count derived from that length, an index
-//! inside that count, the exact data length for that index, and zero
-//! bytes after it. A stored chunk that decodes is therefore the unique
-//! encoding of the slice it claims to be.
-//!
-//! The rules that span chunks — no duplicate index, no missing index, and
-//! one exact tagged record after reassembly — cannot be decided from one
-//! chunk and are not checked here.
-//!
-//! # Who stores what here
-//!
-//! The substrate is shared and the record bodies are not. Two records
-//! exist today, and each owns its own namespace, its own slot
-//! derivation, and its own reassembly rules: the one-chunk
-//! [`crate::PendingPaymentClose`] of a payment-close contest, in
-//! [`crate::work`], and the two-chunk [`crate::BondLease`] a payment open
-//! takes over a provider's stake, in [`crate::lease`]. Both are read back
-//! through their own module rather than through a generic accessor here,
-//! because the rule that a present-but-unreadable value is a fault rather
-//! than absence is a property of the record, not of the chunk.
-//!
-//! Abstract counterpart: none yet. The Quint model in `models/` covers
-//! coins and edges; registry state enters it with the transitions that
-//! mutate it, not with the storage substrate. `models/registry.md` is the
-//! authoritative list of what that gap costs and which Rust tests stand
-//! in meanwhile.
+//! A paid channel stores a single [`crate::ChannelRecord`] in its edge-derived slot.
 
 use crate::{
     canonical::{
         Decode, DecodeError, ENVELOPE_SIZE, Encode, Writer, decode_envelope, decode_field,
         decode_fixed, encode_envelope, tag,
     },
-    consts::{
-        ID_LENGTH, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_MUTATIONS, REGISTRY_CHUNK_DATA_CAPACITY,
-        REGISTRY_CHUNK_ID,
-    },
+    consts::{ID_LENGTH, MAX_REGISTRY_CHUNKS, REGISTRY_CHUNK_DATA_CAPACITY, REGISTRY_CHUNK_ID},
     error::{ApplyError, KernelResult},
     network::NetworkId,
     store::Batch,
@@ -91,16 +48,10 @@ const _: () = assert!(
 
 /// Registry namespace a chunk id is derived under.
 ///
-/// Records of different kinds are keyed by raw 32-byte values that can
-/// legitimately be equal — the same edge names both a payment record and
-/// a lease record. The namespace enters the id preimage so those two
-/// never derive one id.
 #[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RegistryNamespace {
-    /// Keyed by payment edge.
-    PaymentClose,
-    /// Keyed by bond edge.
-    BondLease,
+    /// Keyed by edge.
+    Channel,
 }
 
 impl RegistryNamespace {
@@ -108,8 +59,7 @@ impl RegistryNamespace {
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
-            Self::PaymentClose => 0,
-            Self::BondLease => 1,
+            Self::Channel => 0,
         }
     }
 
@@ -117,8 +67,7 @@ impl RegistryNamespace {
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
-            0 => Some(Self::PaymentClose),
-            1 => Some(Self::BondLease),
+            0 => Some(Self::Channel),
             _ => None,
         }
     }
@@ -148,20 +97,10 @@ impl Decode for RegistryNamespace {
 /// Carried by every chunk so a reader knows what it is assembling before
 /// it has assembled it.
 ///
-/// It is not what keeps a chunk of one record from reading back as
-/// another: today only two pairs are producible — `PaymentClose` with
-/// `PaymentPending`, and `BondLease` with `BondLease` — so the namespace
-/// already fixes the record kind, and both reassembly sites check both
-/// bytes against constants they derive from the same record. This byte
-/// is therefore a second spelling of the first one, and deleting it is a
-/// consensus-schema step (every stored chunk loses a byte and the state
-/// root moves) rather than a local tidy.
 #[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RegistryRecordTag {
     /// Pending payment state.
-    PaymentPending,
-    /// Bond lease state.
-    BondLease,
+    ChannelRecord,
 }
 
 impl RegistryRecordTag {
@@ -169,8 +108,7 @@ impl RegistryRecordTag {
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
-            Self::PaymentPending => 0,
-            Self::BondLease => 1,
+            Self::ChannelRecord => 0,
         }
     }
 
@@ -178,8 +116,7 @@ impl RegistryRecordTag {
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
-            0 => Some(Self::PaymentPending),
-            1 => Some(Self::BondLease),
+            0 => Some(Self::ChannelRecord),
             _ => None,
         }
     }
@@ -502,12 +439,6 @@ pub struct RegistryMutation {
 }
 
 impl RegistryMutation {
-    /// The slot every unused [`RegistryDiff`] entry holds.
-    const EMPTY: Self = Self {
-        id: RegistryChunkId::from_bytes([0; RegistryChunkId::LENGTH]),
-        chunk: None,
-    };
-
     /// Stores `chunk` in the slot named by `id`.
     #[must_use]
     pub const fn write(id: RegistryChunkId, chunk: RegistryChunk) -> Self {
@@ -565,45 +496,13 @@ impl RegistryMutation {
     }
 }
 
-/// Reason a [`RegistryMutation`] could not join a [`RegistryDiff`].
-///
-/// Both variants are transition bugs rather than user input: the
-/// operation decides which slots it writes before it writes any of them.
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum RegistryDiffError {
-    /// The diff already holds [`MAX_REGISTRY_MUTATIONS`] mutations.
-    Full,
+/// The registry mutation, if any, produced by an operation.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct RegistryDiff(Option<RegistryMutation>);
 
-    /// Another mutation in the diff already writes this slot.
-    Duplicate {
-        /// Slot named twice.
-        id: RegistryChunkId,
-    },
-}
-
-/// Bounded, ordered registry writes one applied operation produces.
-///
-/// Ordered because the host replays it into durable storage in exactly
-/// this order, and duplicate-free because two writes to one slot inside
-/// a single operation would make the stored result depend on replay
-/// order rather than on the operation. Both rules are enforced at
-/// [`Self::push`], so a diff that exists is a diff a host can replay.
-///
-/// The width is [`MAX_REGISTRY_MUTATIONS`] and not a caller-chosen
-/// parameter: it is how much registry work one operation may cost a
-/// host, which is a protocol constant rather than a local choice.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub struct RegistryDiff {
-    mutations: [RegistryMutation; MAX_REGISTRY_MUTATIONS],
-    len: usize,
-}
-
-/// Prints only the live mutations, for the same reason [`crate::List`]
-/// does: the dead tail is eleven identical empty slots and would bury
-/// the one that matters in any assertion message.
-impl core::fmt::Debug for RegistryDiff {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.as_slice()).finish()
+impl From<Option<RegistryMutation>> for RegistryDiff {
+    fn from(mutation: Option<RegistryMutation>) -> Self {
+        Self(mutation)
     }
 }
 
@@ -611,49 +510,25 @@ impl RegistryDiff {
     /// Creates a diff with no mutations.
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
-            mutations: [RegistryMutation::EMPTY; MAX_REGISTRY_MUTATIONS],
-            len: 0,
-        }
-    }
-
-    /// Appends `mutation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryDiffError::Full`] once the diff holds
-    /// [`MAX_REGISTRY_MUTATIONS`] mutations, or
-    /// [`RegistryDiffError::Duplicate`] if another mutation already
-    /// writes the same slot.
-    pub fn push(&mut self, mutation: RegistryMutation) -> KernelResult<(), RegistryDiffError> {
-        if self.contains(mutation.id) {
-            return Err(RegistryDiffError::Duplicate { id: mutation.id });
-        }
-        let slot = self
-            .mutations
-            .get_mut(self.len)
-            .ok_or(RegistryDiffError::Full)?;
-        *slot = mutation;
-        self.len = self.len.saturating_add(1);
-        Ok(())
+        Self(None)
     }
 
     /// Returns the number of mutations.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.0.as_slice().len()
     }
 
     /// Returns true when the operation wrote no registry slot.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.is_none()
     }
 
     /// Borrows the mutations in replay order.
     #[must_use]
-    pub fn as_slice(&self) -> &[RegistryMutation] {
-        self.mutations.get(..self.len).unwrap_or(&[])
+    pub const fn as_slice(&self) -> &[RegistryMutation] {
+        self.0.as_slice()
     }
 
     /// Iterates over the mutations in replay order.
@@ -673,12 +548,6 @@ impl RegistryDiff {
             mutation.fold(batch)?;
         }
         Ok(())
-    }
-}
-
-impl Default for RegistryDiff {
-    fn default() -> Self {
-        Self::empty()
     }
 }
 
@@ -790,7 +659,7 @@ mod tests {
     fn slot_id(index: u8) -> RegistryChunkId {
         RegistryChunkId::derive(
             network(),
-            RegistryNamespace::BondLease,
+            RegistryNamespace::Channel,
             [0x5a; ID_LENGTH],
             index,
         )
@@ -798,8 +667,8 @@ mod tests {
 
     fn chunk(byte: u8) -> RegistryChunk {
         RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
+            RegistryNamespace::Channel,
+            RegistryRecordTag::ChannelRecord,
             &[byte; 7],
             0,
         )
@@ -814,19 +683,13 @@ mod tests {
     fn folding_writes_creates_then_replaces_the_slot_contents() {
         let mut batch = RegistryOnlyBatch::new(ids());
 
-        let mut create = RegistryDiff::empty();
-        create
-            .push(RegistryMutation::write(slot_id(0), chunk(0x11)))
-            .expect("one mutation");
+        let create = RegistryDiff::from(Some(RegistryMutation::write(slot_id(0), chunk(0x11))));
         create.fold(&mut batch).expect("create folds");
         assert_eq!(batch.registry_chunk(slot_id(0)), Some(chunk(0x11)));
 
         // A record that advances rewrites its own slot; the occupied
         // slot must not read back as `InsertError::Exists`.
-        let mut replace = RegistryDiff::empty();
-        replace
-            .push(RegistryMutation::write(slot_id(0), chunk(0x22)))
-            .expect("one mutation");
+        let replace = RegistryDiff::from(Some(RegistryMutation::write(slot_id(0), chunk(0x22))));
         replace.fold(&mut batch).expect("replace folds");
         assert_eq!(batch.registry_chunk(slot_id(0)), Some(chunk(0x22)));
     }
@@ -834,15 +697,10 @@ mod tests {
     #[test]
     fn folding_a_delete_empties_the_slot() {
         let mut batch = RegistryOnlyBatch::new(ids());
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(slot_id(1), chunk(0x33)))
-            .expect("write");
+        let diff = RegistryDiff::from(Some(RegistryMutation::write(slot_id(1), chunk(0x33))));
         diff.fold(&mut batch).expect("write folds");
 
-        let mut delete = RegistryDiff::empty();
-        delete
-            .push(RegistryMutation::delete(slot_id(1)))
-            .expect("delete");
+        let delete = RegistryDiff::from(Some(RegistryMutation::delete(slot_id(1))));
         delete.fold(&mut batch).expect("delete folds");
 
         assert_eq!(batch.registry_chunk(slot_id(1)), None);
@@ -854,9 +712,7 @@ mod tests {
     #[test]
     fn folding_a_delete_of_an_absent_slot_is_a_store_contract_violation() {
         let mut batch = RegistryOnlyBatch::new(ids());
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::delete(slot_id(2)))
-            .expect("delete");
+        let diff = RegistryDiff::from(Some(RegistryMutation::delete(slot_id(2))));
 
         assert_eq!(
             diff.fold(&mut batch),
@@ -871,9 +727,7 @@ mod tests {
     fn folding_a_write_to_an_undeclared_slot_is_rejected() {
         let mut batch = RegistryOnlyBatch::new(ids());
         let undeclared = slot_id(9);
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(undeclared, chunk(0x44)))
-            .expect("write");
+        let diff = RegistryDiff::from(Some(RegistryMutation::write(undeclared, chunk(0x44))));
 
         assert_eq!(
             diff.fold(&mut batch),
@@ -884,32 +738,18 @@ mod tests {
         );
     }
 
-    /// Replay order is the diff's order, and a fold that stopped early
-    /// would leave the store holding a prefix of what the outcome
-    /// promised its host.
     #[test]
-    fn folding_applies_every_mutation_in_order() {
+    fn a_registry_diff_folds_its_single_write_or_delete() {
         let mut batch = RegistryOnlyBatch::new(ids());
-        let mut seed = RegistryDiff::empty();
-        seed.push(RegistryMutation::write(slot_id(3), chunk(0x55)))
-            .expect("seed");
-        seed.fold(&mut batch).expect("seed folds");
-
-        // The widest diff this kernel produces, and the two kinds mixed:
-        // a fold that stopped after the write would leave the deleted
-        // slot occupied, which is the prefix its host was promised was
-        // whole.
-        let mut diff = RegistryDiff::empty();
-        diff.push(RegistryMutation::write(slot_id(0), chunk(0x66)))
-            .expect("first");
-        diff.push(RegistryMutation::delete(slot_id(3)))
-            .expect("second");
-        assert_eq!(diff.len(), MAX_REGISTRY_MUTATIONS);
-        diff.fold(&mut batch).expect("diff folds");
-
-        assert_eq!(batch.registry_chunk(slot_id(0)), Some(chunk(0x66)));
-        assert_eq!(batch.registry_chunk(slot_id(1)), None);
-        assert_eq!(batch.registry_chunk(slot_id(2)), None);
-        assert_eq!(batch.registry_chunk(slot_id(3)), None);
+        let slot = slot_id(0);
+        let value = chunk(0x66);
+        RegistryDiff::from(Some(RegistryMutation::write(slot, value)))
+            .fold(&mut batch)
+            .expect("write");
+        assert_eq!(batch.registry_chunk(slot), Some(value));
+        RegistryDiff::from(Some(RegistryMutation::delete(slot)))
+            .fold(&mut batch)
+            .expect("delete");
+        assert_eq!(batch.registry_chunk(slot), None);
     }
 }

@@ -15,6 +15,7 @@
 //! the wire between them.
 
 use hellas_channel::test_support::transport::transport_pair;
+use hellas_channel::test_support::{context, current};
 use support::temp;
 
 use hellas_auth::Digest;
@@ -23,13 +24,10 @@ use hellas_channel::model::work::{
 };
 use hellas_channel::test_support::channel::{CURSOR, PRICE, client, deadlines, provider, store_at};
 use hellas_channel::work::{
-    ClientEndpoint, EndpointError, MAX_CERTIFIED_AGE, PaymentError, ProviderEndpoint, RunError,
-    WorkRefusal, WorkService, admit_payment,
+    EndpointError, PaidEndpoint, PaymentError, RunError, WorkRefusal, WorkService, admit_payment,
 };
-use hellas_channel::work_store::{JobPhase, JobState, Role};
-use hellas_kernel::{
-    Decode as _, EarnedCertificate, EdgeId, Encode as _, Secp256k1Signer, TermsHash,
-};
+use hellas_channel::work_store::{JobPhase, JobState};
+use hellas_kernel::{Decode as _, EdgeId, Encode as _, LaneCert, Secp256k1Signer, TermsHash};
 use hellas_rpc::pb::work::{
     AdmitCertificateRequest, AdmitCertificateResponse, WorkPaid, WorkRefusalCode,
     admit_certificate_response::Outcome as AdmitOutcome,
@@ -42,7 +40,7 @@ use hellas_channel::test_support::channel::{
     accept, checked_job, ready, serve_work as serve, stop,
 };
 
-async fn close_client_content(endpoint: &mut ClientEndpoint) {
+async fn close_client_content(endpoint: &mut PaidEndpoint) {
     use hellas_channel::{work::ClientChannel as _, work_close::CloseChannel as _};
     endpoint
         .client()
@@ -74,12 +72,17 @@ async fn close_provider_content(service: &WorkService) {
 /// sent, and acknowledged.
 async fn pay_over_wire(
     service: &WorkService,
-    client: &mut ClientEndpoint,
+    client: &mut PaidEndpoint,
     id: Digest,
 ) -> Result<u64, PaymentError> {
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
-    let outcome = admit_payment(&WorkClientImpl::new(transport), client, id).await;
+    let outcome = hellas_channel::test_support::channel::admit_payment(
+        &WorkClientImpl::new(transport),
+        client,
+        id,
+    )
+    .await;
     stop(serving).await;
     outcome
 }
@@ -127,7 +130,7 @@ fn signature_over(signer: &Secp256k1Signer, hash: hellas_kernel::PayloadHash) ->
     signer.sign(hash).as_bytes().to_vec()
 }
 
-fn certificate_bytes(certificate: &EarnedCertificate) -> Vec<u8> {
+fn certificate_bytes(certificate: &LaneCert) -> Vec<u8> {
     let mut buf = vec![0_u8; certificate.encoded_size()];
     let written = certificate.write_to(&mut buf);
     buf.truncate(written);
@@ -155,12 +158,15 @@ async fn one_certificate_pays_for_one_job() {
 
     let state = fixture.client.state();
     assert!(state.jobs().next().is_none(), "the payment closes the job");
-    assert_eq!(state.ledger().credited_cumulative(), PRICE);
-    let Some(payment) = state.last_payment() else {
+    assert_eq!(
+        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+        PRICE
+    );
+    let Some(payment) = state.last_payment(hellas_kernel::Side::A) else {
         panic!("the payment is retained for re-sending");
     };
     assert_eq!(payment.work_id, id);
-    assert_eq!(payment.certificate.earned_cumulative(), PRICE);
+    assert_eq!(payment.certificate.cumulative, PRICE);
     assert_eq!(
         payment.binding.work_id, id,
         "the binding names the job it paid for",
@@ -180,8 +186,11 @@ async fn one_certificate_pays_for_one_job() {
             .await
             .expect("the endpoint is reachable");
         assert!(state.jobs().next().is_none());
-        assert_eq!(state.ledger().credited_cumulative(), PRICE);
-        assert_eq!(state.max_executable_certificate(), PRICE);
+        assert_eq!(
+            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+            PRICE
+        );
+        assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
         assert!(
             state.terminals().next().is_some(),
             "the admitted certificate is this channel's one terminal",
@@ -198,7 +207,10 @@ async fn one_certificate_pays_for_one_job() {
     // The retained payment answers for the job it paid for and no
     // other: a channel with a payment on its disk has not thereby paid
     // for everything.
-    let elsewhere = fixture.client.pay(Digest::from_bytes([0xaa; 32])).await;
+    let elsewhere = fixture
+        .client
+        .pay(Digest::from_bytes([0xaa; 32]), current())
+        .await;
     assert!(
         matches!(elsewhere, Err(PaymentError::NoSuchJob)),
         "another job's payment is not this one's: {elsewhere:?}",
@@ -211,14 +223,14 @@ async fn one_certificate_pays_for_one_job() {
     let client_store = store_at(
         fixture.client_root.path(),
         &fixture.ready,
-        Role::Client,
+        hellas_kernel::Side::A,
         CURSOR,
     )
     .await;
     let provider_store = store_at(
         fixture.provider_root.path(),
         &fixture.ready,
-        Role::Provider,
+        hellas_kernel::Side::B,
         CURSOR,
     )
     .await;
@@ -231,11 +243,17 @@ async fn one_certificate_pays_for_one_job() {
         );
         let state = store.state();
         assert!(state.jobs().next().is_none(), "the {role} job is closed");
-        assert_eq!(state.ledger().credited_cumulative(), PRICE);
-        assert_eq!(state.max_executable_certificate(), PRICE);
+        assert_eq!(
+            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+            PRICE
+        );
+        assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
     }
     assert_eq!(
-        client_store.state().last_payment().map(|p| p.work_id),
+        client_store
+            .state()
+            .last_payment(hellas_kernel::Side::A)
+            .map(|p| p.work_id),
         Some(id)
     );
 }
@@ -258,14 +276,14 @@ async fn the_provider_prices_the_payment_itself() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
     let channel = fixture.ready.channel().clone();
-    let honest = match fixture.client.pay(id).await {
+    let honest = match fixture.client.pay(id, current()).await {
         Ok(request) => request,
         Err(error) => panic!("the client signs its payment: {error}"),
     };
     let Ok(binding) = PaymentBindingV1::decode(&honest.binding) else {
         panic!("the client's own binding decodes");
     };
-    let Ok(certificate) = EarnedCertificate::decode(&honest.certificate) else {
+    let Ok(certificate) = LaneCert::decode(&honest.certificate) else {
         panic!("the client's own certificate decodes");
     };
     let certificate = certificate.0;
@@ -320,19 +338,24 @@ async fn the_provider_prices_the_payment_itself() {
     let certificates = [
         (
             "earned_cumulative",
-            EarnedCertificate::new(
-                channel.payment_edge(),
-                channel.payment_terms_hash(),
-                PRICE + 1,
-            ),
+            LaneCert {
+                cumulative: PRICE + 1,
+                ..certificate
+            },
         ),
         (
-            "payment_edge",
-            EarnedCertificate::new(other_edge, channel.payment_terms_hash(), PRICE),
+            "edge",
+            LaneCert {
+                edge: other_edge,
+                ..certificate
+            },
         ),
         (
             "payment_terms_hash",
-            EarnedCertificate::new(channel.payment_edge(), other_terms, PRICE),
+            LaneCert {
+                terms_hash: other_terms,
+                ..certificate
+            },
         ),
     ];
     for (field, mutated) in certificates {
@@ -402,12 +425,12 @@ async fn assert_nothing_credited(service: &WorkService, what: &str) {
         .await
         .expect("the endpoint is reachable");
     assert_eq!(
-        state.ledger().credited_cumulative(),
+        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
         0,
         "{what} credits nothing",
     );
     assert_eq!(
-        state.max_executable_certificate(),
+        state.banked_cumulative(hellas_kernel::Side::A),
         0,
         "{what} is not banked either",
     );
@@ -461,25 +484,33 @@ async fn an_uncomputed_job_is_not_paid_for() {
     let client_root = temp();
     let provider_root = temp();
     let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut client_store =
+        store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    let mut provider_store =
+        store_at(provider_root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
-    let Ok(mut endpoint) = ClientEndpoint::new(ready.clone(), client_store, client()) else {
+    let Ok(mut endpoint) =
+        hellas_channel::test_support::channel::endpoint(ready.clone(), client_store, client())
+    else {
         panic!("the client endpoint binds");
     };
-    let Ok(provider_endpoint) = ProviderEndpoint::new(ready.clone(), provider_store, provider())
+    let Ok(provider_endpoint) =
+        hellas_channel::test_support::channel::endpoint(ready.clone(), provider_store, provider())
     else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
+    let service = WorkService::new(context(), provider_endpoint);
 
-    let paid = endpoint.pay(id).await;
+    let paid = endpoint.pay(id, current()).await;
     let Err(PaymentError::NotPayable { phase }) = paid else {
         panic!("an accepted job with no result: {paid:?}");
     };
     assert_eq!(phase, JobPhase::Accepted);
     assert!(
-        endpoint.state().last_payment().is_none(),
+        endpoint
+            .state()
+            .last_payment(hellas_kernel::Side::A)
+            .is_none(),
         "and nothing was signed",
     );
 
@@ -487,8 +518,12 @@ async fn an_uncomputed_job_is_not_paid_for() {
     // refused by the provider, whose journal has no result to price
     // either.
     let channel = ready.channel();
-    let certificate =
-        EarnedCertificate::new(channel.payment_edge(), channel.payment_terms_hash(), PRICE);
+    let certificate = LaneCert {
+        edge: channel.edge(),
+        terms_hash: channel.payment_terms_hash(),
+        payer: hellas_kernel::Side::A,
+        cumulative: PRICE,
+    };
     let binding = PaymentBindingV1 {
         work_id: id,
         result_digest: Digest::from_bytes([0x22; 32]),
@@ -513,8 +548,11 @@ async fn an_uncomputed_job_is_not_paid_for() {
         .with_state(|state| state.clone())
         .await
         .expect("the endpoint is reachable");
-    assert_eq!(state.ledger().credited_cumulative(), 0);
-    assert_eq!(state.max_executable_certificate(), 0);
+    assert_eq!(
+        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+        0
+    );
+    assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), 0);
     assert_eq!(
         state.jobs().next().map(JobState::phase),
         Some(JobPhase::Accepted),
@@ -532,7 +570,7 @@ async fn an_uncomputed_job_is_not_paid_for() {
 async fn a_payment_is_exactly_the_bytes_the_service_defines() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
-    let honest = match fixture.client.pay(id).await {
+    let honest = match fixture.client.pay(id, current()).await {
         Ok(request) => request,
         Err(error) => panic!("the client signs its payment: {error}"),
     };
@@ -582,18 +620,34 @@ async fn a_payment_is_exactly_the_bytes_the_service_defines() {
 
 // ── Payment against default ───────────────────────────────────────────
 
-/// A defaulted job and a paid job are the same job, and exactly one of
-/// the two terminals is written.
-///
-/// Both orders, over the one file that decides them. Expiring first: the
-/// provider's watcher reaches finalized blocks past the height this
-/// client signed to pay by, and the job rests at a permanent expired
-/// terminal — the provider bears whatever it spent, there being no
-/// client charge to move. A payment then is refused *and not banked*,
-/// because the one job is already over. Paying first: the payment rests
-/// the job at a certified terminal, and there is nothing left to expire.
+/// A payment deadline crossed in a gap of a whole response window proves
+/// no default.
 #[tokio::test]
-async fn a_defaulted_job_is_not_paid_for_as_well() {
+async fn a_deadline_crossed_in_a_whole_window_gap_expires_the_job() {
+    let fixture = checked_job().await;
+    let payment = deadlines().payment.get();
+    let window = hellas_channel::test_support::channel::TEST_TIMING.response;
+    for height in [payment, payment + window] {
+        hellas_channel::test_support::channel::observe_service(&fixture.service, height, None)
+            .await;
+    }
+    fixture
+        .service
+        .with_state(|state| {
+            assert!(state.terminal_by_id(fixture.id).is_none());
+            assert_eq!(state.ledger(hellas_kernel::Side::A).released_unpaid(), 0);
+        })
+        .await
+        .expect("the endpoint is reachable");
+}
+
+/// Exactly one terminal accounts for a released job.
+///
+/// After the payable result was released, finalized progress beyond the
+/// payment deadline records a local unpaid release. A later payment is refused. A
+/// payment admitted first rests the job at a certified terminal.
+#[tokio::test]
+async fn a_job_charged_as_released_unpaid_is_not_paid_for_as_well() {
     let mut fixture = checked_job().await;
     let id = fixture.id;
     {
@@ -603,46 +657,57 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
         // pay by. No local call can ask for it.
         hellas_channel::test_support::channel::observe_service(
             provider,
-            deadlines().payment + 1,
-            hellas_kernel::PendingSlot::Absent,
+            deadlines().payment.get(),
+            None,
         )
         .await;
-        let (open_job, expired) = provider
+        hellas_channel::test_support::channel::observe_service(
+            provider,
+            deadlines().payment.get() + 1,
+            None,
+        )
+        .await;
+        provider
             .with_state(|state| {
-                (
-                    state.jobs().next().is_some(),
-                    matches!(
-                        state.terminals().next().map(|t| &t.outcome),
-                        Some(hellas_channel::work_store::TerminalOutcome::Expired { .. })
-                    ),
-                )
+                assert!(state.job_by_id(id).is_none());
+                assert!(state.terminal_by_id(id).is_none());
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).released_unpaid(),
+                    PRICE
+                );
             })
             .await
             .expect("the endpoint is reachable");
-        assert!(!open_job, "the expired job is closed");
-        assert!(expired, "and rests at an expired terminal");
     }
 
     let paid = pay_over_wire(&fixture.service, &mut fixture.client, id).await;
     let Err(PaymentError::Refused { refusal, .. }) = paid else {
-        panic!("a defaulted job takes no payment: {paid:?}");
+        panic!("an unpaid terminal takes no payment: {paid:?}");
     };
-    assert_eq!(refusal, WorkRefusal::Conflict);
+    // Once the terminal is pruned, the binding names an unknown work ID.
+    assert_eq!(refusal, WorkRefusal::Invalid);
     {
         let state = fixture
             .service
             .with_state(|state| state.clone())
             .await
             .expect("the endpoint is reachable");
-        assert_eq!(state.ledger().credited_cumulative(), 0);
         assert_eq!(
-            state.max_executable_certificate(),
+            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+            0
+        );
+        assert_eq!(
+            state.banked_cumulative(hellas_kernel::Side::A),
             0,
             "a job already expired is not banked as well",
         );
     }
     assert_eq!(
-        fixture.client.state().ledger().credited_cumulative(),
+        fixture
+            .client
+            .state()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
         PRICE,
         "the client holds a payment no provider will take",
     );
@@ -662,7 +727,7 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
     );
     assert_eq!(
         provider
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .expect("the endpoint is reachable"),
         PRICE,
@@ -673,7 +738,7 @@ async fn a_defaulted_job_is_not_paid_for_as_well() {
 async fn payment_waits_for_observation_before_signing_but_not_for_retransmission() {
     use hellas_channel::work::ClientService;
     let fixture = checked_job().await;
-    let mut client = ClientService::new(fixture.client);
+    let mut client = ClientService::new(context(), fixture.client);
     let observer = client.observer();
     let (transport, server) = transport_pair();
     let serving = serve(server, fixture.service.clone());
@@ -685,7 +750,7 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
     );
     assert_eq!(
         observer
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .unwrap(),
         0
@@ -701,7 +766,7 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
     );
     assert_eq!(
         observer
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .unwrap(),
         PRICE
@@ -709,7 +774,7 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
     assert_eq!(
         fixture
             .service
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .unwrap(),
         PRICE
@@ -721,15 +786,15 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
 async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     use hellas_channel::work::{ClientChannel as _, ClientService};
     let fixture = checked_job().await;
-    let mut client = ClientService::new(fixture.client);
+    let mut client = ClientService::new(context(), fixture.client);
     let id = fixture.id;
     assert!(matches!(
-        client.client().await.unwrap().pay(id).await,
+        client.client().await.unwrap().pay(id, current()).await,
         Err(PaymentError::Endpoint(EndpointError::ObservationStale))
     ));
     assert_eq!(
         client
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .unwrap(),
         0
@@ -739,27 +804,79 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
         .observe_ready(fixture.ready.clone())
         .await
         .unwrap();
-    let request = client.client().await.unwrap().pay(id).await.unwrap();
+    let now = current();
+    let request = client.client().await.unwrap().pay(id, now).await.unwrap();
     client.observer().suspend().await.unwrap();
     assert_eq!(
-        client.client().await.unwrap().pay(id).await.unwrap(),
+        client.client().await.unwrap().pay(id, now).await.unwrap(),
         request
     );
 
     fixture.service.require_observer().await.unwrap();
-    let mut paying = Box::pin(credit(&fixture.service, request.clone()));
-    let mut duplicate = Box::pin(credit(&fixture.service, request.clone()));
-    let mut forged_request = request.clone();
-    forged_request.binding_signature = request.certificate_signature.clone();
-    let mut forged = Box::pin(credit(&fixture.service, forged_request));
-    assert!(futures::poll!(&mut paying).is_pending());
-    assert!(futures::poll!(&mut duplicate).is_pending());
-    assert!(futures::poll!(&mut forged).is_pending());
-    assert_nothing_credited(&fixture.service, "observer has not initialized").await;
-    fixture.service.observe_ready(fixture.ready).await.unwrap();
-    assert_eq!(refusal_of(&forged.await), WorkRefusalCode::Invalid);
-    assert_nothing_credited(&fixture.service, "forged payment after a fresh observation").await;
-    let (accepted, replayed) = tokio::join!(paying, duplicate);
+    let mut forged = request.clone();
+    forged.binding_signature = request.certificate_signature.clone();
+    assert_eq!(
+        refusal_of(&credit(&fixture.service, forged).await),
+        WorkRefusalCode::Invalid
+    );
+    let service = fixture.service.clone();
+    let receipt = request.clone();
+    let paying = tokio::spawn(async move { credit(&service, receipt).await });
+    fixture.service.defense_requested().await;
+    assert_eq!(
+        fixture
+            .service
+            .with_state(|s| (
+                s.banked_cumulative(hellas_kernel::Side::A),
+                s.payment(id).is_some()
+            ))
+            .await
+            .unwrap(),
+        (0, true)
+    );
+    let payment = hellas_channel::test_support::channel::payment_object();
+    let descriptor = hellas_channel::test_support::channel::descriptor();
+    for height in [CURSOR + 1, CURSOR + 2] {
+        let mut old = hellas_channel::test_support::channel::observed_at(height, &payment, None);
+        old.certified_at_ms = 100_000 + height;
+        fixture
+            .service
+            .advance_close(&old, &hellas_channel::test_support::channel::NullSink)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .service
+                .observe_ready(descriptor.check_ready(&old).unwrap())
+                .await,
+            Err(EndpointError::ObservationStale)
+        );
+        assert_eq!(
+            fixture.service.readiness().await,
+            Err(EndpointError::ObservationStale)
+        );
+        assert_eq!(
+            fixture
+                .service
+                .with_state(|s| (s.cursor().0, s.banked_cumulative(hellas_kernel::Side::A)))
+                .await
+                .unwrap(),
+            (height, 0)
+        );
+        assert!(!paying.is_finished());
+    }
+    let h = CURSOR + 3;
+    hellas_channel::test_support::channel::observe_service(&fixture.service, h, None).await;
+    fixture
+        .service
+        .observe_ready(hellas_channel::test_support::channel::ready_of(
+            &hellas_channel::test_support::channel::descriptor(),
+            h,
+        ))
+        .await
+        .unwrap();
+    let accepted = paying.await.unwrap();
+    let replayed = credit(&fixture.service, request.clone()).await;
     assert_eq!(
         accepted.outcome,
         Some(AdmitOutcome::Paid(WorkPaid {
@@ -772,7 +889,7 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
     assert_eq!(
         fixture
             .service
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
             .await
             .unwrap(),
         PRICE
@@ -780,76 +897,64 @@ async fn stale_observation_blocks_new_money_but_preserves_retransmission() {
 }
 
 #[tokio::test]
-async fn provider_payment_is_revalidated_after_finalized_expiry() {
+async fn a_retained_receipt_is_confirmed_by_an_open_channel_after_the_job_deadline() {
     use hellas_channel::test_support::channel::{descriptor, observe_service, ready_of};
 
     let mut fixture = checked_job().await;
-    let request = fixture.client.pay(fixture.id).await.unwrap();
+    let request = fixture.client.pay(fixture.id, current()).await.unwrap();
     fixture.service.require_observer().await.unwrap();
-    let mut paying = Box::pin(credit(&fixture.service, request));
-    assert!(futures::poll!(&mut paying).is_pending());
+    let service = fixture.service.clone();
+    let paying = tokio::spawn(async move { credit(&service, request).await });
+    fixture.service.defense_requested().await;
 
-    let expired_at = deadlines().payment + 1;
-    observe_service(
-        &fixture.service,
-        expired_at,
-        hellas_kernel::PendingSlot::Absent,
-    )
-    .await;
+    let expired_at = deadlines().payment.get() + 1;
+    observe_service(&fixture.service, expired_at, None).await;
     fixture
         .service
         .observe_ready(ready_of(&descriptor(), expired_at))
         .await
         .unwrap();
-    assert_eq!(refusal_of(&paying.await), WorkRefusalCode::Conflict);
-    fixture
-        .service
-        .with_state(|state| {
-            assert_eq!(state.ledger().credited_cumulative(), 0);
-            assert_eq!(state.max_executable_certificate(), 0);
-            assert_eq!(state.jobs().len(), 0);
-        })
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn stale_provider_payment_wait_has_one_deadline() {
-    let mut fixture = checked_job().await;
-    let request = fixture.client.pay(fixture.id).await.unwrap();
-    fixture.service.require_observer().await.unwrap();
-    tokio::time::pause();
-    let mut paying = Box::pin(credit(&fixture.service, request));
-    assert!(futures::poll!(&mut paying).is_pending());
-    tokio::time::advance(MAX_CERTIFIED_AGE / 2).await;
-    fixture.service.suspend().await.unwrap();
-    assert!(futures::poll!(&mut paying).is_pending());
-    tokio::time::advance(MAX_CERTIFIED_AGE / 2).await;
-    let response = tokio::time::timeout(std::time::Duration::from_millis(10), paying)
-        .await
-        .expect("observer notifications must not reset the payment wait deadline");
-    assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-    assert_nothing_credited(&fixture.service, "observation wait expired").await;
+    assert!(matches!(
+        paying.await.unwrap().outcome,
+        Some(AdmitOutcome::Paid(_))
+    ));
+    assert_eq!(
+        fixture
+            .service
+            .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
+            .await
+            .unwrap(),
+        PRICE
+    );
 }
 
 #[tokio::test]
 async fn pending_provider_payment_wakes_on_shutdown() {
     for quiesce in [false, true] {
         let mut fixture = checked_job().await;
-        let request = fixture.client.pay(fixture.id).await.unwrap();
+        let request = fixture.client.pay(fixture.id, current()).await.unwrap();
         fixture.service.require_observer().await.unwrap();
-        let mut paying = Box::pin(credit(&fixture.service, request));
-        assert!(futures::poll!(&mut paying).is_pending());
+        let service = fixture.service.clone();
+        let paying = tokio::spawn(async move { credit(&service, request).await });
+        fixture.service.defense_requested().await;
         if quiesce {
             fixture.service.quiesce().await.unwrap();
         } else {
             fixture.service.stop().await.unwrap();
         }
-        let std::task::Poll::Ready(response) = futures::poll!(&mut paying) else {
-            panic!("shutdown must wake a payment waiting for the observer");
-        };
-        assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-        assert_nothing_credited(&fixture.service, "provider shutdown").await;
+        let response = paying.await.unwrap();
+        assert_eq!(
+            response.outcome,
+            Some(AdmitOutcome::AwaitingConfirmation(PRICE))
+        );
+        assert_eq!(
+            fixture
+                .service
+                .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
+                .await
+                .unwrap(),
+            0
+        );
     }
 }
 
@@ -862,7 +967,7 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
             .observe_ready(fixture.ready.clone())
             .await
             .unwrap();
-        let request = fixture.client.pay(fixture.id).await.unwrap();
+        let request = fixture.client.pay(fixture.id, current()).await.unwrap();
         let accepted = if paid {
             Some(admit_response(&fixture.service, request.clone()).await)
         } else {
@@ -874,8 +979,18 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
             assert!(matches!(accepted.outcome, Some(AdmitOutcome::Paid(_))));
             assert_eq!(response, accepted);
         } else {
-            assert_eq!(refusal_of(&response), WorkRefusalCode::NotReady);
-            assert_nothing_credited(&fixture.service, "observer has stopped").await;
+            assert_eq!(
+                response.outcome,
+                Some(AdmitOutcome::AwaitingConfirmation(PRICE))
+            );
+            assert_eq!(
+                fixture
+                    .service
+                    .with_state(|s| s.banked_cumulative(hellas_kernel::Side::A))
+                    .await
+                    .unwrap(),
+                0
+            );
         }
     }
 }
@@ -883,65 +998,48 @@ async fn stopped_observer_blocks_new_money_but_preserves_retransmission() {
 #[tokio::test]
 async fn client_close_recovery_does_not_require_new_work_readiness() {
     let mut fixture = checked_job().await;
-    fixture.client.pay(fixture.id).await.unwrap();
+    fixture.client.pay(fixture.id, current()).await.unwrap();
     let start = fixture.client.prepare_close().await.unwrap();
     close_client_content(&mut fixture.client).await;
     drop(fixture.client);
     let recovered_store = store_at(
         fixture.client_root.path(),
         &fixture.ready,
-        Role::Client,
+        hellas_kernel::Side::A,
         CURSOR,
     )
     .await;
-    let mut recovered = ClientEndpoint::recover(recovered_store, client()).unwrap();
+    let mut recovered = PaidEndpoint::recover(recovered_store, client()).unwrap();
     assert!(recovered.state().is_closing());
     assert_eq!(recovered.prepare_close().await.unwrap(), start);
-    assert_eq!(recovered.state().max_executable_certificate(), PRICE);
+    assert_eq!(
+        recovered.state().banked_cumulative(hellas_kernel::Side::A),
+        PRICE
+    );
 }
 
 #[tokio::test]
 async fn observed_close_and_payment_have_one_journal_order() {
     use hellas_channel::work::{ClientChannel as _, ClientService};
-    use hellas_channel::work_close::close_start;
+
     for payment_first in [false, true] {
         let fixture = checked_job().await;
-        let mut client = ClientService::new(fixture.client);
+        let mut client = ClientService::new(context(), fixture.client);
         let observer = client.observer();
         observer.observe_ready(fixture.ready.clone()).await.unwrap();
-        let start = close_start(
-            fixture.ready.channel(),
-            hellas_kernel::Party::Maker,
-            CURSOR,
-            None,
-            &self::client(),
-        )
-        .unwrap();
-        let pending = hellas_kernel::PendingSlot::Present(
-            hellas_kernel::PendingPaymentClose::from_accepted_start(
-                fixture.ready.channel().network(),
-                CURSOR + 1,
-                hellas_channel::test_support::channel::now_ms(),
-                &start,
-            )
-            .unwrap(),
-        );
-        let (bond, payment) = (
-            hellas_channel::test_support::channel::bond_object(),
-            hellas_channel::test_support::channel::payment_object(),
-        );
-        let observed = hellas_channel::test_support::channel::observed_at(
+        let record = hellas_channel::test_support::channel::contest_at(
+            fixture.ready.channel().edge(),
             CURSOR + 1,
-            &bond,
-            &payment,
-            pending,
         );
+        let payment = hellas_channel::test_support::channel::payment_object();
+        let observed =
+            hellas_channel::test_support::channel::observed_at(CURSOR + 1, &payment, Some(&record));
         if payment_first {
             let request = client
                 .client()
                 .await
                 .unwrap()
-                .pay(fixture.id)
+                .pay(fixture.id, current())
                 .await
                 .unwrap();
             let credited = admit_response(&fixture.service, request).await;
@@ -951,7 +1049,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         hellas_channel::test_support::channel::observe_service(
             &fixture.service,
             CURSOR + 1,
-            pending,
+            Some(&record),
         )
         .await;
         assert!(
@@ -960,18 +1058,24 @@ async fn observed_close_and_payment_have_one_journal_order() {
                 .await
                 .unwrap()
         );
-        let retried = client.client().await.unwrap().pay(fixture.id).await;
+        let now = current();
+        let retried = client.client().await.unwrap().pay(fixture.id, now).await;
         if payment_first {
             // Retrying the durable certificate is allowed after close observation.
             let response = admit_response(&fixture.service, retried.unwrap()).await;
             assert!(matches!(response.outcome, Some(AdmitOutcome::Paid(_))));
         } else {
-            assert!(matches!(retried, Err(PaymentError::NoSuchJob)));
+            assert!(matches!(
+                retried,
+                Err(PaymentError::Endpoint(
+                    hellas_channel::work::EndpointError::NotAdmitting
+                ))
+            ));
         }
         let expected = if payment_first { PRICE } else { 0 };
         assert_eq!(
             client
-                .with_state(|state| state.max_executable_certificate())
+                .with_state(|state| state.banked_cumulative(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             expected
@@ -979,7 +1083,7 @@ async fn observed_close_and_payment_have_one_journal_order() {
         assert_eq!(
             fixture
                 .service
-                .with_state(|state| state.max_executable_certificate())
+                .with_state(|state| state.banked_cumulative(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             expected

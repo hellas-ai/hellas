@@ -10,25 +10,19 @@
 mod support;
 
 use hellas_kernel::{
-    BOND_LEASE_CHUNKS, Batch, Decode, DecodeError, EdgeId, Encode, InsertError,
-    MAX_NETWORK_ID_LENGTH, MAX_REGISTRY_CHUNKS, MAX_REGISTRY_VALUE_LEN, NetworkId,
-    REGISTRY_CHUNK_DATA_CAPACITY, RegistryChunk, RegistryChunkId, RegistryNamespace,
-    RegistryRecordTag, Store, bond_lease_slot, bond_lease_slots,
+    Batch, Decode, DecodeError, EdgeId, Encode, InsertError, MAX_NETWORK_ID_LENGTH,
+    MAX_REGISTRY_CHUNKS, MAX_REGISTRY_VALUE_LEN, NetworkId, REGISTRY_CHUNK_DATA_CAPACITY,
+    RegistryChunk, RegistryChunkId, RegistryNamespace, RegistryRecordTag, Store,
+    channel_record_slot,
 };
 
 use support::{FixedStore, NETWORK};
 
 const CAPACITY: usize = REGISTRY_CHUNK_DATA_CAPACITY;
 
-const NAMESPACES: [RegistryNamespace; 2] = [
-    RegistryNamespace::PaymentClose,
-    RegistryNamespace::BondLease,
-];
+const NAMESPACES: [RegistryNamespace; 1] = [RegistryNamespace::Channel];
 
-const RECORD_TAGS: [RegistryRecordTag; 2] = [
-    RegistryRecordTag::PaymentPending,
-    RegistryRecordTag::BondLease,
-];
+const RECORD_TAGS: [RegistryRecordTag; 1] = [RegistryRecordTag::ChannelRecord];
 
 /// A deterministic value of `len` bytes, distinct at every position so a
 /// chunk that copies the wrong window is visible.
@@ -44,8 +38,8 @@ fn chunk_id(namespace: RegistryNamespace, key_byte: u8, index: u8) -> RegistryCh
 
 fn split(value: &[u8], index: u8) -> RegistryChunk {
     RegistryChunk::split(
-        RegistryNamespace::BondLease,
-        RegistryRecordTag::BondLease,
+        RegistryNamespace::Channel,
+        RegistryRecordTag::ChannelRecord,
         value,
         index,
     )
@@ -157,8 +151,8 @@ fn every_namespace_and_record_tag_survives_the_chunk_codec() {
     // The assigned wire numbers, not merely some stable permutation.
     // Tags 2 and 3 held the game and winner records; both were deleted
     // with the unbuilt game, and both are ordinary rejections now.
-    assert_eq!(NAMESPACES.map(RegistryNamespace::tag), [0, 1]);
-    assert_eq!(RECORD_TAGS.map(RegistryRecordTag::tag), [0, 1]);
+    assert_eq!(NAMESPACES.map(RegistryNamespace::tag), [0]);
+    assert_eq!(RECORD_TAGS.map(RegistryRecordTag::tag), [0]);
     assert_eq!(RegistryNamespace::from_tag(2), None);
     assert_eq!(RegistryRecordTag::from_tag(2), None);
     assert_eq!(RegistryRecordTag::from_tag(3), None);
@@ -263,21 +257,17 @@ fn decode_rejects_a_chunk_that_disagrees_with_itself() {
 #[test]
 fn chunk_ids_separate_namespace_key_index_and_network() {
     let other_network = NetworkId::new("hellas-kernel-other").expect("legal id");
-    let base = chunk_id(RegistryNamespace::BondLease, 0x11, 0);
+    let base = chunk_id(RegistryNamespace::Channel, 0x11, 0);
 
-    // The namespace is what keeps one raw 32-byte key from naming two
-    // records: without it, a lease and a payment record on the same edge
-    // would derive the same slot.
-    assert_ne!(base, chunk_id(RegistryNamespace::PaymentClose, 0x11, 0));
-    assert_ne!(base, chunk_id(RegistryNamespace::BondLease, 0x12, 0));
-    assert_ne!(base, chunk_id(RegistryNamespace::BondLease, 0x11, 1));
+    assert_ne!(base, chunk_id(RegistryNamespace::Channel, 0x12, 0));
+    assert_ne!(base, chunk_id(RegistryNamespace::Channel, 0x11, 1));
     assert_ne!(
         base,
-        RegistryChunkId::derive(other_network, RegistryNamespace::BondLease, [0x11; 32], 0),
+        RegistryChunkId::derive(other_network, RegistryNamespace::Channel, [0x11; 32], 0),
     );
 
     // Derivation is a pure function of its four inputs.
-    assert_eq!(base, chunk_id(RegistryNamespace::BondLease, 0x11, 0));
+    assert_eq!(base, chunk_id(RegistryNamespace::Channel, 0x11, 0));
     assert_eq!(
         RegistryChunkId::from_bytes(base.to_bytes()),
         base,
@@ -297,7 +287,7 @@ fn chunk_id_hashes_exactly_the_specified_preimage() {
     let network = NETWORK.as_bytes();
     preimage.push(u8::try_from(network.len()).unwrap());
     preimage.extend_from_slice(network);
-    preimage.push(RegistryNamespace::BondLease.tag());
+    preimage.push(RegistryNamespace::Channel.tag());
     preimage.extend_from_slice(&[0x77; 32]);
     preimage.push(9);
 
@@ -305,7 +295,7 @@ fn chunk_id_hashes_exactly_the_specified_preimage() {
     hasher.update(&preimage);
 
     assert_eq!(
-        RegistryChunkId::derive(NETWORK, RegistryNamespace::BondLease, [0x77; 32], 9).to_bytes(),
+        RegistryChunkId::derive(NETWORK, RegistryNamespace::Channel, [0x77; 32], 9).to_bytes(),
         hasher.finalize().into_bytes(),
     );
 }
@@ -328,13 +318,13 @@ fn chunk_id_preimage_stays_inside_one_xet_chunk() {
     let filled = [b'z'; MAX_NETWORK_ID_LENGTH];
     let longest = NetworkId::new(core::str::from_utf8(&filled).expect("ascii")).expect("legal id");
     assert_eq!(longest.encoded_size(), 1 + MAX_NETWORK_ID_LENGTH);
-    let _ = RegistryChunkId::derive(longest, RegistryNamespace::BondLease, [0xff; 32], u8::MAX);
+    let _ = RegistryChunkId::derive(longest, RegistryNamespace::Channel, [0xff; 32], u8::MAX);
 }
 
 #[test]
 fn store_slots_hold_chunks_only_where_the_host_declared_them() {
-    let declared = chunk_id(RegistryNamespace::BondLease, 0x11, 0);
-    let undeclared = chunk_id(RegistryNamespace::BondLease, 0x11, 1);
+    let declared = chunk_id(RegistryNamespace::Channel, 0x11, 0);
+    let undeclared = chunk_id(RegistryNamespace::Channel, 0x11, 1);
     let body = value(9);
     let chunk = split(&body, 0);
 
@@ -368,43 +358,23 @@ fn store_slots_hold_chunks_only_where_the_host_declared_them() {
     assert_eq!(store.registry_chunk(declared), Some(chunk));
 }
 
-/// The lease's slots are derived from the bond edge under the bond-lease
-/// namespace, at index 0 and 1.
-///
-/// Rebuilt from the literal preimage rather than compared against
-/// `derive` with the same arguments: that comparison would restate the
-/// implementation, and would still pass if the derivation moved to
-/// another namespace, another logical key, or another index — all three
-/// of which silently relocate every stored lease.
+/// A channel has one registry slot at index zero.
 #[test]
-fn lease_slots_derive_from_the_bond_edge_under_the_lease_namespace() {
-    let bond = EdgeId::from_bytes([0x5a; EdgeId::LENGTH]);
+fn channel_record_slot_uses_edge_and_index_zero() {
+    let edge = EdgeId::from_bytes([0x5a; EdgeId::LENGTH]);
+    let mut preimage: Vec<u8> = Vec::new();
+    preimage.extend_from_slice(b"hellas.registry.chunk-id.v2");
+    let network = NETWORK.as_bytes();
+    preimage.push(u8::try_from(network.len()).unwrap());
+    preimage.extend_from_slice(network);
+    preimage.push(RegistryNamespace::Channel.tag());
+    preimage.extend_from_slice(&edge.to_bytes());
+    preimage.push(0);
 
-    for index in 0..BOND_LEASE_CHUNKS {
-        let mut preimage: Vec<u8> = Vec::new();
-        preimage.extend_from_slice(b"hellas.registry.chunk-id.v2");
-        let network = NETWORK.as_bytes();
-        preimage.push(u8::try_from(network.len()).unwrap());
-        preimage.extend_from_slice(network);
-        preimage.push(RegistryNamespace::BondLease.tag());
-        preimage.extend_from_slice(&bond.to_bytes());
-        preimage.push(index);
-
-        let mut hasher = hellas_xet::SingleChunkHasher::new();
-        hasher.update(&preimage);
-        assert_eq!(
-            bond_lease_slot(NETWORK, bond, index).to_bytes(),
-            hasher.finalize().into_bytes(),
-            "lease chunk {index}",
-        );
-    }
-
-    // And the pair a caller preloads is those two slots in that order.
+    let mut hasher = hellas_xet::SingleChunkHasher::new();
+    hasher.update(&preimage);
     assert_eq!(
-        bond_lease_slots(NETWORK, bond),
-        [
-            bond_lease_slot(NETWORK, bond, 0),
-            bond_lease_slot(NETWORK, bond, 1),
-        ],
+        channel_record_slot(NETWORK, edge).to_bytes(),
+        hasher.finalize().into_bytes(),
     );
 }

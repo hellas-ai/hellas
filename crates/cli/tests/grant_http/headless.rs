@@ -115,10 +115,7 @@ async fn headless_gateway_hands_its_bearer_to_an_authenticated_client() {
             Ok(())
         });
     }
-    let rejected = tokio::time::timeout(HANG_GUARD, command.output())
-        .await
-        .unwrap()
-        .unwrap();
+    let rejected = command.output().await.unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("--bearer-file"));
 }

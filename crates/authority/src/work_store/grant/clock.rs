@@ -1,21 +1,37 @@
 //! Reject durable timestamps far ahead of the clock observed when opening this writer.
 use super::NodeStoreError;
 use hellas_auth::authority::UnixMillis;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_FORWARD_SKEW_MS: u64 = 60_000;
 
+/// The host's wall clock when this writer opened, and monotonic time since.
+/// A wall clock cannot detect its own jumps, so this reads the host clocks
+/// directly instead of the runtime's.
 pub(super) struct ClockBound {
     utc: UnixMillis,
     monotonic: Instant,
 }
 impl ClockBound {
-    pub(super) fn new() -> Self {
-        Self {
-            utc: UnixMillis::now().unwrap_or_default(),
-            monotonic: Instant::now(),
+    /// A host clock set before the epoch bounds nothing, so it is a jump.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clock-jump guard compares the host's wall clock with its monotonic clock; a wall clock cannot detect its own jumps"
+    )]
+    pub(super) fn new() -> Result<Self, NodeStoreError> {
+        let utc = SystemTime::now();
+        if utc < SystemTime::UNIX_EPOCH {
+            return Err(NodeStoreError::ClockJump);
         }
+        Ok(Self {
+            utc: UnixMillis::from(utc),
+            monotonic: Instant::now(),
+        })
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clock-jump guard compares the host's wall clock with its monotonic clock; a wall clock cannot detect its own jumps"
+    )]
     pub(super) fn check(&self, now: UnixMillis) -> Result<(), NodeStoreError> {
         check(self.utc, self.monotonic.elapsed(), now)
     }

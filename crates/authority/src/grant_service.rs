@@ -9,11 +9,13 @@ use crate::model::grant::{
     records::{GrantError, GrantPolicy},
     standing::StandingLocator,
 };
+use commonware_runtime::Clock as _;
 use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::{PrivateRecord, bound_result_digest, encode_transcript};
+
+use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
 use hellas_channel::work::{BackendFault, PaidProgress, PaidResultStream, WorkBackend};
 use hellas_rpc::OutputEventEnvelope;
@@ -31,9 +33,9 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::Notify;
 use {
@@ -75,7 +77,6 @@ type Run = dyn Fn(
     ) -> BoxFuture<'static, Result<Vec<OutputEventEnvelope>, BackendFault>>
     + Send
     + Sync;
-pub type GrantClock = Arc<dyn Fn() -> UnixMillis + Send + Sync>;
 
 #[derive(Clone)]
 pub struct GrantService {
@@ -238,7 +239,7 @@ impl GrantService {
         signer: Arc<ProducerSigningKey>,
         backend: B,
         addresses: Vec<String>,
-        clock: GrantClock,
+        context: commonware_runtime::tokio::Context,
         content: hellas_store::content::DiskStore,
     ) -> Result<Self, NodeStoreError> {
         if signer.public_key()
@@ -247,7 +248,7 @@ impl GrantService {
             return Err(GrantError::Signature.into());
         }
         let mut service = Self::build(
-            crate::node::NodeCoordinator::new(store, clock),
+            crate::node::NodeCoordinator::new(store, context),
             signer,
             backend,
             addresses,
@@ -324,7 +325,7 @@ impl GrantService {
         &self,
         op: impl AsyncFnOnce(&mut NodeStore, UnixMillis) -> Result<T, NodeStoreError>,
     ) -> Result<T, NodeStoreError> {
-        let _changed = crate::node::ChangeNotification(self.node.changed.clone());
+        let _changed = self.node.store.announce();
         let (mut store, now) = self.node.lock().await?;
         self.inner
             .lock()
@@ -342,12 +343,13 @@ impl GrantService {
                 )
             ) {
                 let source = Arc::new(error);
-                if let Ok(mut held) = self.inner.lock()
-                    && !matches!(held.status, ServiceStatus::Failed(_))
-                {
+                // A poisoned runtime still has to stop admitting on the failed store.
+                let mut held = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if !matches!(held.status, ServiceStatus::Failed(_)) {
                     held.discard();
                     held.status = ServiceStatus::Failed(source.clone());
                 }
+                drop(held);
                 NodeStoreError::Completion(source)
             } else {
                 error
@@ -385,7 +387,7 @@ impl GrantService {
                 locator,
                 &self.signer,
                 self.addresses.as_ref().clone(),
-                (self.node.clock)(),
+                self.node.now(),
             )?;
             access.authorize(&store, locator.grant, self.node.observed_time(&store))?;
             standing
@@ -568,14 +570,15 @@ impl GrantService {
                 if permit.domain() != domain {
                     return Err(refused(GrantRefusalCode::QueueCapacity));
                 }
-                let observed_at = Instant::now();
+                let observed_at = self.node.context.current();
                 let now = self.node.observed_time(&store);
                 let deadline = observed_at
                     .checked_add(Duration::from_millis(
                         a.terminal_deadline_ms.0.saturating_sub(now.0),
                     ))
                     .ok_or_else(|| refused(GrantRefusalCode::Malformed))?;
-                let cache = ResultCache::new(a.terminal_deadline_ms, self.node.changed.clone());
+                let cache =
+                    ResultCache::new(a.terminal_deadline_ms, self.node.store.changed().clone());
                 let work = GrantWork {
                     service: self.clone(),
                     access: access.clone(),
@@ -602,7 +605,7 @@ impl GrantService {
                 let registered_at = self.node.observed_time(&store);
                 let cancellation =
                     store.register_execution(id, a, access.clone(), &cache, registered_at);
-                cache.monitor(self.node.clock.clone());
+                cache.monitor(self.node.context.clone());
                 let mut held = self
                     .inner
                     .lock()
@@ -668,6 +671,7 @@ impl GrantService {
                 let progress_service = self.clone();
                 let progress = Arc::new(move |event| progress_service.progress(id, event));
                 let task = tokio::spawn(async move {
+                    let _changed = service.node.store.announce();
                     let execution = async {
                         (service.run)(input.clone(), policy, content, admission, progress).await
                     };
@@ -679,18 +683,17 @@ impl GrantService {
                     }
                     .unwrap_or_else(|_| Err(BackendFault::caused_by(ExecutionError::Panicked)));
                     // Retain live RAM accounting until the physical content owner is gone.
-                    let _ = job_content.end().await;
+                    if let Err(error) = job_content.end().await {
+                        tracing::warn!(?id, %error, "grant job content could not be released");
+                    }
                     if let Err(error) = service.finish(id, &input, output).await {
                         tracing::error!(?id, %error, "grant completion could not be made durable");
-                        if let Ok(mut held) = service.inner.lock() {
-                            held.fail(error);
-                            if let Some(live) = held.live.get_mut(&id) {
-                                live.phase =
-                                    LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
-                            }
+                        let mut held = service.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        held.fail(error);
+                        if let Some(live) = held.live.get_mut(&id) {
+                            live.phase = LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
                         }
                     }
-                    service.node.changed.notify_waiters();
                 });
                 held.tasks.insert(id, task);
                 drop(held);
@@ -723,14 +726,13 @@ impl GrantService {
         result
     }
 
-    #[expect(clippy::disallowed_methods, reason = "inventory class C: grant expiry")]
     async fn monitor_execution(
         &self,
         id: Digest,
         cancellation: hellas_channel::work::admission::Cancellation,
     ) {
         loop {
-            let changed = self.node.changed.notified();
+            let changed = self.node.store.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let expires = match self.node.store.lock().await {
@@ -743,12 +745,12 @@ impl GrantService {
             let Some(expires) = expires else {
                 return;
             };
-            let remaining =
-                Duration::from_millis(expires.0.saturating_sub((self.node.clock)().0).max(1));
-            tokio::select! { _ = changed => {}, _ = tokio::time::sleep(remaining) => {} }
+            let expiry = self.node.context.sleep_until(SystemTime::from(expires));
+            tokio::select! { _ = changed => {}, () = expiry => {} }
         }
     }
     fn progress(&self, id: Digest, event: OutputEventEnvelope) -> Result<(), BackendFault> {
+        let _changed = self.node.store.announce();
         let mut held = self
             .inner
             .lock()
@@ -760,11 +762,12 @@ impl GrantService {
         if !matches!(live.phase, LivePhase::Running) {
             return Err(BackendFault::caused_by(ExecutionError::NotDispatched));
         }
-        if (self.node.clock)() > live.authorization.terminal_deadline_ms {
+        let now = self.node.now();
+        if now > live.authorization.terminal_deadline_ms {
             live.cache.cancel();
             return Err(BackendFault::caused_by(ExecutionError::Deadline));
         }
-        if !live.cache.retained_at((self.node.clock)()) {
+        if !live.cache.retained_at(now) {
             return Err(hellas_channel::work::admission::AdmissionError::Cancelled.into());
         }
         let mut body = live.cache.lock().map_err(BackendFault::caused_by)?;
@@ -781,9 +784,6 @@ impl GrantService {
         live.prefix.push(&event).map_err(BackendFault::caused_by)?;
         body.bytes = next;
         body.events.push(event);
-        drop(body);
-        drop(held);
-        self.node.changed.notify_waiters();
         Ok(())
     }
     async fn finish(
@@ -851,7 +851,7 @@ impl GrantService {
                     id,
                     if completion.as_ref().is_some_and(|(_, signed, _)| {
                         signed.result.outcome
-                            == hellas_channel::model::work::ResultOutcome::Finished
+                            == hellas_channel::model::work::WorkResultOutcome::Finished
                     }) {
                         GrantOutcome::Finished
                     } else {
@@ -927,7 +927,7 @@ impl GrantService {
                     .map_err(|_| CompletionError::ProviderUnavailable)?,
             )?,
         };
-        let result = hellas_channel::job::terminal_result(
+        let result = hellas_channel::job::grant_terminal_result(
             &context,
             id,
             &a.into(),
@@ -935,11 +935,9 @@ impl GrantService {
             input,
             &events,
         )?;
-        let signature = self.signer.sign_digest(bound_result_digest(
-            context.network,
-            context.channel,
-            &result,
-        ))?;
+        let signature = self
+            .signer
+            .sign_digest(result.digest(context.network, context.channel))?;
         let verified = input
             .verify_output(
                 &live.policy.invocation_policy,
@@ -954,10 +952,6 @@ impl GrantService {
         let service = self.clone();
         self.stream_binding(async move { service.bind_delivery(&access, &request).await })
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inventory class C: delivery expiry"
-    )]
     fn stream_binding(
         &self,
         binding: impl Future<Output = Result<Arc<Delivery>, WorkRefused>> + Send + 'static,
@@ -970,7 +964,7 @@ impl GrantService {
             };
             let mut position = 0;
             loop {
-                let changed = service.node.changed.notified();
+                let changed = service.node.store.changed().notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 let wake_at = match service.stream_update(&delivery, position).await {
@@ -986,11 +980,11 @@ impl GrantService {
                     Ok((None, wake_at)) => wake_at,
                     Err(refusal) => { yield Ok(WorkStreamEvent { outcome: Some(work_stream_event::Outcome::Refused(refusal)) }); return; }
                 };
-                let remaining = Duration::from_millis(wake_at.0.saturating_sub((service.node.clock)().0).max(1));
+                let expiry = service.node.context.sleep_until(SystemTime::from(wake_at));
                 tokio::select! {
                     _ = changed => {},
                     _ = delivery.cancellation().cancelled() => {},
-                    _ = tokio::time::sleep(remaining) => {},
+                    () = expiry => {},
                 }
             }
         })
@@ -1090,6 +1084,7 @@ impl GrantService {
     pub async fn drain(&self) -> Result<(), NodeStoreError> {
         let _draining = self.draining.lock().await;
         {
+            let _changed = self.node.store.announce();
             // Wait for an acceptance already holding the writer before closing admission.
             let store = self.node.store.lock().await;
             let mut held = self.lock_for_shutdown();
@@ -1101,7 +1096,6 @@ impl GrantService {
                 held.contents.clear();
             }
         }
-        self.node.changed.notify_waiters();
         // Keep handles in the service while joining so cancelling drain never
         // detaches an execution from a later shutdown attempt.
         futures::future::poll_fn(|cx| {
@@ -1204,6 +1198,21 @@ mod admin;
 pub use admin::WorkAdministration;
 
 impl hellas_rpc::services::work::WorkHandler for GrantWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        let _ = (request, context);
+        Err::<hellas_rpc::pb::work::AgreeCloseResponse, _>(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::FailedPrecondition,
+            "a paid channel is required",
+        ))
+    }
+
     async fn get_standing(
         &self,
         request: GetStandingRequest,

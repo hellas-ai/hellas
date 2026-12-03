@@ -1,50 +1,4 @@
-//! Block context and deterministic resource pricing.
-//!
-//! Abstract counterpart: the `height` state var in `models/l1.qnt` (read
-//! by the `proofOk` Timeout guard in `models/verifier.qnt`).
-//!
-//! # Assumed of consensus
-//!
-//! **Block height advances monotonically across the chain.** The kernel
-//! reads [`BlockHeight`] off the [`Context`] it is handed and trusts it
-//! without re-checking any apply against the last one it saw. Consensus
-//! guarantees the monotonicity; `models/l1.qnt` gets it by construction,
-//! because `tick` is the only action that moves `height` and it only
-//! ever increments. Violation: a timeout proof fires at the wrong block,
-//! or a `Mutual` close is admitted after its edge expired.
-//!
-//! # Not modelled: the network
-//!
-//! [`NetworkId`] has no abstract counterpart. The models are
-//! single-network and have no notion of a network at all: `openAuthOk`
-//! and `proofOk` say only "the named party authorized this", never
-//! "...here". That is deliberate. Cross-network replay is not a temporal
-//! property — no reachable sequence of actions on one network exhibits
-//! it — so a two-network model would multiply the state space without
-//! making any new property expressible. It is a hash-domain property:
-//! [`crate::Tx::open_hash`] and [`crate::Tx::payload_hash`] commit to
-//! this field, and `tests/network.rs` pins it by replaying an identical
-//! transaction under two networks and requiring the second to be
-//! rejected. Consequence if the domains were *not* separated: every
-//! proof in every model here would still hold, and would still be about
-//! a chain whose witnesses another chain could spend.
-//!
-//! # Block time
-//!
-//! [`Context::block_time_ms`] is the timestamp the block itself carries,
-//! which consensus has already bounded: never before its parent's, and
-//! never more than [`crate::MAX_BLOCK_TIME_LEAD_MS`] past a verifier's
-//! clock. One rule reads it — the close response deadline — because
-//! that is the one settlement semantic racing a remote watcher's clock.
-//!
-//! # Deliberately absent
-//!
-//! - **Validator set.** The kernel never checks "is this signer in the
-//!   active set?" — that knowledge lives in whichever
-//!   [`crate::SigVerifier`] implementations
-//!   the chain wires in. A future dispute mode that wants validator-
-//!   quorum-signed seals expresses that policy inside the verifier
-//!   impls; [`Context`] stays oblivious.
+//! Finalized height, the previous block commitment and the resource fee schedule.
 
 use crate::canonical::{
     Decode, DecodeError, ENVELOPE_SIZE, Encode, Writer, decode_envelope, decode_field,
@@ -289,7 +243,6 @@ impl Decode for BlockHeight {
 pub struct Context {
     network: NetworkId,
     block_height: BlockHeight,
-    block_time_ms: u64,
     previous_hash: BlockHash,
     fees: Fees,
 }
@@ -305,16 +258,9 @@ impl Context {
     pub const fn new(
         network: NetworkId,
         block_height: BlockHeight,
-        block_time_ms: u64,
         previous_hash: BlockHash,
     ) -> Self {
-        Self::with_fees(
-            network,
-            block_height,
-            block_time_ms,
-            previous_hash,
-            Fees::ZERO,
-        )
+        Self::with_fees(network, block_height, previous_hash, Fees::ZERO)
     }
 
     /// Creates an operation context with an explicit fee schedule.
@@ -322,14 +268,12 @@ impl Context {
     pub const fn with_fees(
         network: NetworkId,
         block_height: BlockHeight,
-        block_time_ms: u64,
         previous_hash: BlockHash,
         fees: Fees,
     ) -> Self {
         Self {
             network,
             block_height,
-            block_time_ms,
             previous_hash,
             fees,
         }
@@ -346,12 +290,6 @@ impl Context {
     #[must_use]
     pub const fn block_height(self) -> BlockHeight {
         self.block_height
-    }
-
-    /// Returns the block's own timestamp, in milliseconds.
-    #[must_use]
-    pub const fn block_time_ms(self) -> u64 {
-        self.block_time_ms
     }
 
     /// Returns the previous finalized block hash.

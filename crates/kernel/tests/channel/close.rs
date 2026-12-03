@@ -12,7 +12,7 @@ fn close_zero_edge_without_outputs() {
     let event = apply_with(
         &mut state,
         TIMEOUT_CONTEXT,
-        &Tx::close(edge, Proof::timeout(terms_value, None), no_payouts()),
+        &Tx::close(edge, Proof::timeout(terms_value), no_payouts()),
     );
 
     assert_eq!(
@@ -71,7 +71,7 @@ fn close_uses_prepaid_reserve() {
     let funding_value = funding(MAKER_COIN, TAKER_COIN);
     let edge = Tx::edge_id_of(&funding_value, &terms_value);
     let open = open_tx(funding_value, terms_value.clone());
-    let close = Tx::close(edge, Proof::timeout(terms_value, None), outputs.clone());
+    let close = Tx::close(edge, Proof::timeout(terms_value), outputs.clone());
     let output_ids = Tx::close_output_ids(edge, &outputs);
     let maker_out = nth(&output_ids, 0);
     let taker_out = nth(&output_ids, 1);
@@ -142,14 +142,12 @@ fn close_accepts_when_current_fee_exceeds_open_reserve() {
     let cheap = Context::with_fees(
         crate::support::NETWORK,
         BlockHeight::new(1),
-        1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
         Fees::new(0, 0, 1, 0),
     );
     let expensive = Context::with_fees(
         crate::support::NETWORK,
         TIMEOUT,
-        TIMEOUT.get() * 1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
         Fees::new(0, 0, 3, 0),
     );
@@ -170,7 +168,7 @@ fn close_accepts_when_current_fee_exceeds_open_reserve() {
         ],
     );
     let _event = apply_with(&mut state, cheap, &open);
-    let close = Tx::close(edge, Proof::timeout(terms_value, None), outputs.clone());
+    let close = Tx::close(edge, Proof::timeout(terms_value), outputs.clone());
     let close_cost = close.cost();
     let output_ids = Tx::close_output_ids(edge, &outputs);
     let maker_out = nth(&output_ids, 0);
@@ -207,7 +205,6 @@ fn close_surplus_uses_selected_close_kind() {
     let proof_priced = Context::with_fees(
         crate::support::NETWORK,
         BlockHeight::new(1),
-        1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
         Fees::new(0, 0, 1, 0),
     );
@@ -340,7 +337,7 @@ fn close_accepts_timeout_witness_at_deadline() {
         TIMEOUT_CONTEXT,
         &Tx::close(
             edge(),
-            Proof::timeout(basic_terms(), None),
+            Proof::timeout(basic_terms()),
             payouts(Payout::new(MAKER, 7), Payout::new(TAKER, 8)),
         ),
     );
@@ -366,7 +363,7 @@ fn close_rejects_timeout_before_deadline_without_mutation() {
             &FAKE_VERIFIER,
             &Tx::close(
                 edge(),
-                Proof::timeout(basic_terms(), None),
+                Proof::timeout(basic_terms()),
                 payouts(Payout::new(MAKER, 7), Payout::new(TAKER, 8)),
             ),
         ),
@@ -389,7 +386,7 @@ fn close_rejects_timeout_with_nondefault_payouts_without_mutation() {
             &FAKE_VERIFIER,
             &Tx::close(
                 edge(),
-                Proof::timeout(basic_terms(), None),
+                Proof::timeout(basic_terms()),
                 payouts(Payout::new(MAKER, 8), Payout::new(TAKER, 7)),
             ),
         ),
@@ -412,7 +409,7 @@ fn close_rejects_wrong_timeout_terms_without_mutation() {
             &FAKE_VERIFIER,
             &Tx::close(
                 edge(),
-                Proof::timeout(other_terms_value(), None),
+                Proof::timeout(other_terms_value()),
                 payouts(Payout::new(MAKER, 7), Payout::new(TAKER, 8)),
             ),
         ),
@@ -455,7 +452,7 @@ fn close_spends_edge_into_three_payout_coins() {
     let funding_value = funding(MAKER_COIN, TAKER_COIN);
     let edge = Tx::edge_id_of(&funding_value, &terms_value);
     let open = open_tx(funding_value, terms_value.clone());
-    let close = Tx::close(edge, Proof::timeout(terms_value, None), outputs.clone());
+    let close = Tx::close(edge, Proof::timeout(terms_value), outputs.clone());
     let output_ids = Tx::close_output_ids(edge, &outputs);
     let maker_out = nth(&output_ids, 0);
     let taker_out = nth(&output_ids, 1);
@@ -492,7 +489,7 @@ fn close_allows_zero_value_payout_coin() {
     let funding_value = funding(MAKER_COIN, TAKER_COIN);
     let edge = Tx::edge_id_of(&funding_value, &terms_value);
     let open = open_tx(funding_value, terms_value.clone());
-    let close = Tx::close(edge, Proof::timeout(terms_value, None), outputs.clone());
+    let close = Tx::close(edge, Proof::timeout(terms_value), outputs.clone());
     let output_ids = Tx::close_output_ids(edge, &outputs);
     let maker_out = nth(&output_ids, 0);
     let taker_out = nth(&output_ids, 1);
@@ -558,7 +555,7 @@ fn close_rejects_non_conserving_payouts_without_mutation() {
         state.apply(
             CONTEXT,
             &FAKE_VERIFIER,
-            &Tx::close(edge, Proof::timeout(basic_terms(), None), outputs),
+            &Tx::close(edge, Proof::timeout(basic_terms()), outputs),
         ),
         Err(ApplyError::InvalidClose {
             input: edge,

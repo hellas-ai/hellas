@@ -10,10 +10,9 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context as StorageContext;
 use hellas_kernel::InvalidProofReason;
 use hellas_kernel::{
-    ApplyError, BOND_LEASE_CHUNKS, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext,
-    EdgeId, Event, EventKind, LeaseSlots, Move as KernelMove, Proof as KernelProof,
-    RegistryChunkId, RegistryDiff, Reshape, State, TermsProfile, Tx as KernelTx, bond_lease_slots,
-    parse_bond_lease, pending_payment_close_slot,
+    ApplyError, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext, EdgeId, Event,
+    EventKind, RegistryChunkId, RegistryDiff, Reshape, State, TermsProfile, Tx as KernelTx,
+    channel_record_slot,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -121,7 +120,7 @@ where
                 included.push(tx);
             }
             Err((next, err))
-                if err.is_transient_for_mempool() && !response_contest_was_removed(&tx, &err) =>
+                if err.is_transient_for_mempool() && !channel_edge_consumed(&tx, &err) =>
             {
                 batches = next;
                 retained.push(tx);
@@ -144,17 +143,14 @@ where
     Ok((batches, included, retained))
 }
 
-fn response_contest_was_removed(transaction: &Transaction, error: &ExecutionError) -> bool {
-    let Transaction::Kernel(KernelTx::Move {
-        action: KernelMove::RespondPaymentClose(response),
-    }) = transaction
-    else {
+fn channel_edge_consumed(transaction: &Transaction, error: &ExecutionError) -> bool {
+    let Some((response, _)) = transaction.channel_move() else {
         return false;
     };
     matches!(
         error,
         ExecutionError::ObjectNotFound { id }
-            if *id == edge_object_id(response.payment_edge())
+            if *id == edge_object_id(response.edge)
     )
 }
 
@@ -303,22 +299,14 @@ where
     let mut working = BlockWorkingSet::new();
     match tx {
         KernelTx::Open { funding, terms, .. } => {
-            for id in funding.maker().iter().chain(funding.taker()) {
+            for id in funding
+                .get(hellas_kernel::Side::A)
+                .iter()
+                .chain(funding.get(hellas_kernel::Side::B))
+            {
                 load_coin_slot(batches, &mut working, *id).await?;
             }
             load_edge_slot(batches, &mut working, KernelTx::edge_id_of(funding, terms)).await?;
-            // A work-payment open leases the bond it names, which means
-            // it reads that edge and writes both chunks of the lease.
-            // All three have to be declared: an undeclared read is
-            // reported as absence, which would let a live bond look
-            // missing, and an undeclared write cannot be replayed at
-            // all.
-            if let TermsProfile::WorkPayment(payment) = terms.profile() {
-                load_edge_slot(batches, &mut working, payment.bond_edge).await?;
-                for slot in bond_lease_slots(context.network(), payment.bond_edge) {
-                    load_registry_chunk_slot(batches, &mut working, slot).await?;
-                }
-            }
         }
         KernelTx::Close {
             input,
@@ -329,39 +317,14 @@ where
             for id in KernelTx::close_output_ids(*input, outputs).iter() {
                 load_coin_slot(batches, &mut working, *id).await?;
             }
-            // The two work-payment exits read, and retire, the contest
-            // record. Declaring it only when a record is expected would
-            // be the wrong plan for the freeze route, whose *absence*
-            // check is a read of the same slot.
-            if matches!(proof.kind(), CloseKind::Freeze | CloseKind::Adjudicated) {
+            // Both paid proofs commit the presence or absence of the record.
+            if matches!(proof.kind(), CloseKind::Agreed | CloseKind::Contested) {
                 load_registry_chunk_slot(
                     batches,
                     &mut working,
-                    pending_payment_close_slot(context.network(), *input),
+                    channel_record_slot(context.network(), *input),
                 )
                 .await?;
-            }
-            // A tag-4 bond's timeout is decided by its lease: unleased
-            // it may be taken at once, leased it waits for the horizon
-            // and deletes the record. Both slots are declared whichever
-            // way that goes, for the same reason the freeze route
-            // declares a slot it may find empty — the absence is the
-            // answer, so it has to be read rather than assumed.
-            if let KernelProof::Timeout { terms, .. } = proof
-                && matches!(terms.profile(), TermsProfile::WorkStakeBond(_))
-            {
-                let slots = bond_lease_slots(context.network(), *input);
-                for slot in slots {
-                    load_registry_chunk_slot(batches, &mut working, slot).await?;
-                }
-                // A present lease is decided by whether the payment edge
-                // it names still exists, so that edge is declared too.
-                // Its id is only knowable from the lease itself; a lease
-                // that does not parse names no edge, and the kernel
-                // refuses it on its own read.
-                if let Some(payment_edge) = leased_payment_edge(&working, input, slots) {
-                    load_edge_slot(batches, &mut working, payment_edge).await?;
-                }
             }
         }
         // A move consumes nothing. It reads the edge it addresses and
@@ -369,15 +332,12 @@ where
         // declare both: `BlockWorkingSet` reports an undeclared read as
         // absence, which would let a live edge masquerade as missing.
         KernelTx::Move { action } => {
-            let payment_edge = match action {
-                KernelMove::StartPaymentClose(start) => start.payment_edge(),
-                KernelMove::RespondPaymentClose(response) => response.payment_edge(),
-            };
-            load_edge_slot(batches, &mut working, payment_edge).await?;
+            let edge = action.edge;
+            load_edge_slot(batches, &mut working, edge).await?;
             load_registry_chunk_slot(
                 batches,
                 &mut working,
-                pending_payment_close_slot(context.network(), payment_edge),
+                channel_record_slot(context.network(), edge),
             )
             .await?;
         }
@@ -395,18 +355,6 @@ where
         }
     }
     Ok(working)
-}
-
-/// The payment edge a bond's loaded lease names, if the lease is whole.
-fn leased_payment_edge(
-    working: &BlockWorkingSet,
-    bond: &EdgeId,
-    slots: [RegistryChunkId; BOND_LEASE_CHUNKS as usize],
-) -> Option<EdgeId> {
-    match parse_bond_lease(slots.map(|slot| working.registry_chunk(slot)), *bond) {
-        LeaseSlots::Present(lease) => Some(lease.payment_edge()),
-        LeaseSlots::Absent | LeaseSlots::Faulty(_) => None,
-    }
 }
 
 // `State::apply` uses the same MissingCoin/MissingEdge variants during its
@@ -439,12 +387,7 @@ fn classify_kernel_error(working: &BlockWorkingSet, source: ApplyError) -> Execu
         | ApplyError::RegistryChunkChanged { .. }
         | ApplyError::CoinInsertRejected { .. }
         | ApplyError::EdgeInsertRejected { .. }
-        | ApplyError::RegistryChunkInsertRejected { .. }
-        // A transition that overran or duplicated its own registry diff
-        // decided which slots it writes before writing any of them, so
-        // this is the kernel disagreeing with itself rather than a
-        // payload the host can blame.
-        | ApplyError::RegistryDiffRejected { .. } => {
+        | ApplyError::RegistryChunkInsertRejected { .. } => {
             ExecutionError::KernelHostContract { error: source }
         }
         ApplyError::OutputExists { .. }
@@ -628,23 +571,14 @@ where
     (batches, None)
 }
 
-/// Consensus admission checked before the kernel ever sees the
-/// transaction: an admitted open must commit a bounded lifetime,
-/// because lifetime fees are zero and a distant timeout would be
-/// operationally permanent.
+/// Basic edge lifetimes are bounded here. Channel opens enforce their rent horizon in the kernel.
 fn check_open(context: KernelContext, tx: &KernelTx) -> Result<(), ExecutionError> {
     let KernelTx::Open { terms, .. } = tx else {
         return Ok(());
     };
-    // The kernel already prices lifetime: `open_lifetime_fee` charges
-    // `fees.lifetime * blocks` against funding and rejects an open that
-    // cannot pay for the span it commits. `KERNEL_FEES` is `Fees::ZERO`,
-    // so that bound currently charges nothing and bounds nothing, and
-    // consensus caps the span directly instead.
-    //
-    // The cap applies to EVERY open, not just bonds: a `u64::MAX`
-    // timeout on a basic edge is exactly as permanent as one on a
-    // stake bond, and locks its funding just as long.
+    if !matches!(terms.profile(), TermsProfile::Basic) {
+        return Ok(());
+    }
     let blocks = terms
         .timeout()
         .get()
@@ -655,12 +589,6 @@ fn check_open(context: KernelContext, tx: &KernelTx) -> Result<(), ExecutionErro
             max: MAX_EDGE_LIFETIME_BLOCKS,
         });
     }
-    // There is deliberately no profile gate beside the lifetime cap.
-    // Every remaining close is settleable by the kernel itself —
-    // `Mutual`, `Timeout`, `Freeze` and `Adjudicated` are checked
-    // inline, against staged registry state — and a work payment
-    // requires a live tag-4 bond to lease, so it cannot be opened
-    // against stake that does not exist.
     Ok(())
 }
 

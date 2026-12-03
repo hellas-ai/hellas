@@ -1,12 +1,14 @@
 //! Request quota using the same admission accounting as Work resources.
 use super::{Outcome, Refusal};
 use hellas_admission::{Ask, Book, Charge, HoldId, Key, Limit, Meter, Spec, Usage, Window};
+use hellas_auth::authority::UnixMillis;
 use std::{
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 #[derive(Default)]
@@ -26,11 +28,6 @@ impl RequestLimit {
     }
 }
 
-fn now() -> u64 {
-    hellas_auth::authority::UnixMillis::now()
-        .unwrap_or_default()
-        .0
-}
 fn unavailable() -> Refusal {
     Refusal {
         status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -39,7 +36,7 @@ fn unavailable() -> Refusal {
 }
 
 impl RequestLimit {
-    pub(super) fn admit(&self) -> Result<Hold, Refusal> {
+    pub(super) fn admit(&self, now: SystemTime) -> Result<Hold, Refusal> {
         let mut book = self.book.lock().map_err(|_| unavailable())?;
         let rate = self.rate.load(Ordering::Acquire);
         if book
@@ -84,7 +81,7 @@ impl RequestLimit {
                 wait: false,
                 deadline: None,
             },
-            now(),
+            UnixMillis::from(now).0,
         )
         .map_err(|_| Refusal {
             status: axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -102,14 +99,14 @@ pub(super) struct Hold {
     book: Arc<Mutex<Book>>,
 }
 impl Hold {
-    pub(super) fn finish(self, outcome: Outcome) {
+    pub(super) fn finish(self, outcome: Outcome, now: SystemTime) {
         let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         match outcome {
             Outcome::Rejected | Outcome::Cancelled => {
                 book.release(self.id);
             }
             Outcome::Completed | Outcome::Failed => {
-                book.charge(self.id, Usage::Unknown, now());
+                book.charge(self.id, Usage::Unknown, UnixMillis::from(now).0);
             }
         }
     }
@@ -118,13 +115,16 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rate book never reads a clock; its tests pass one instant.
+    const NOW: SystemTime = SystemTime::UNIX_EPOCH;
     #[test]
     fn cancellation_refunds_only_work_that_was_never_accepted() {
-        use super::super::{Jobs, Origin, Request};
+        use super::super::{Origin, Request};
         for accepted in [false, true] {
             let limit = Arc::new(RequestLimit::default());
             limit.configure(NonZeroU64::new(1));
-            let jobs = Arc::new(Jobs::new(limit.clone()));
+            let jobs = crate::test_support::jobs_with(limit.clone());
             let request = Request {
                 origin: Origin::Local,
                 method: "POST".into(),
@@ -145,19 +145,19 @@ mod tests {
     fn limit_changes_retain_reservations_and_rejected_work_releases_once() {
         let limit = RequestLimit::default();
         limit.configure(NonZeroU64::new(2));
-        let first = limit.admit().unwrap();
-        let second = limit.admit().unwrap();
-        assert!(limit.admit().is_err());
+        let first = limit.admit(NOW).unwrap();
+        let second = limit.admit(NOW).unwrap();
+        assert!(limit.admit(NOW).is_err());
         limit.configure(NonZeroU64::new(1));
-        assert!(limit.admit().is_err());
+        assert!(limit.admit(NOW).is_err());
         assert_eq!(limit.book.lock().unwrap().holds().count(), 2);
-        first.finish(Outcome::Rejected);
-        let replacement = limit.admit().unwrap();
+        first.finish(Outcome::Rejected, NOW);
+        let replacement = limit.admit(NOW).unwrap();
         assert_eq!(limit.book.lock().unwrap().holds().count(), 2);
-        second.finish(Outcome::Completed);
-        assert!(limit.admit().is_err());
-        replacement.finish(Outcome::Rejected);
-        limit.admit().unwrap().finish(Outcome::Completed);
-        assert!(limit.admit().is_err());
+        second.finish(Outcome::Completed, NOW);
+        assert!(limit.admit(NOW).is_err());
+        replacement.finish(Outcome::Rejected, NOW);
+        limit.admit(NOW).unwrap().finish(Outcome::Completed, NOW);
+        assert!(limit.admit(NOW).is_err());
     }
 }

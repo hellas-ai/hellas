@@ -3,7 +3,7 @@
 #![allow(clippy::indexing_slicing)] // tests may index; the panic-freedom lock targets src
 use hellas_kernel::{
     BlockHash, BlockHeight, CoinId, Context, Cost, Decode, DecodeError, EdgeId, Encode, Fees,
-    Funding, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Parties, Party, PartyKeys, Payout,
+    Funding, Key, List, MAX_EDGE_OUTPUTS, MAX_PARTY_INPUTS, Parties, PartyKeys, Payout,
     ProtocolCode, Sig, Terms, Tx,
 };
 
@@ -19,17 +19,6 @@ fn protocol_code_exposes_value() {
 
     assert_eq!(code.get(), 7);
     assert_eq!(code.encoded_size(), 1);
-}
-
-#[test]
-fn party_tags_are_stable() {
-    assert_eq!(Party::Maker.tag(), 0);
-    assert_eq!(Party::Taker.tag(), 1);
-    assert_eq!(Party::Maker.encoded_size(), 1);
-    assert_eq!(Party::Taker.encoded_size(), 1);
-    assert_eq!(Party::from_tag(0), Some(Party::Maker));
-    assert_eq!(Party::from_tag(1), Some(Party::Taker));
-    assert_eq!(Party::from_tag(2), None);
 }
 
 #[test]
@@ -67,7 +56,6 @@ fn context_prices_resource_costs() {
     let context = Context::with_fees(
         NETWORK,
         BlockHeight::new(7),
-        7_000,
         BlockHash::from_bytes(block_hash_bytes),
         fees,
     );

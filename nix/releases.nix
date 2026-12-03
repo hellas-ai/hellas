@@ -209,6 +209,8 @@ let
         "kernel-models"
         "kernel-model-run"
         "kernel-model-verify"
+        "kernel-model-induction"
+        "kernel-model-verify-deep"
         "kernel-fixture-freshness"
         "regressions"
       ];
@@ -225,12 +227,19 @@ let
   makeRelease =
     component: spec:
     let
+      # Every component ships the one locked graph: its sources must resolve
+      # offline and its dependency boundaries must hold. `deny` stays a CI
+      # step because it fetches the advisory database.
       checks =
         hydraLints
         // lib.genAttrs (
           [
             "unit"
             "feature-targets"
+            "cargo-sources"
+            "channel-dependencies"
+            "provider-dependencies"
+            "xet-no-alloc"
           ]
           ++ spec.checks
         ) (name: buildChecks.${name});

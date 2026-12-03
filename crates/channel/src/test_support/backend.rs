@@ -171,7 +171,7 @@ impl WorkBackend for Backend {
                 )
             })
             .await?
-            .dispatch()
+            .dispatch(crate::test_support::current())
             .await?;
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(inspect) = &self.inspect_content {

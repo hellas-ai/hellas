@@ -2,12 +2,12 @@
 
 use super::transport::transport_pair;
 use crate::model::setup::ObservedChannel;
-use crate::model::work::{PaidJobAuthorizationV2, signing_hash, work_id};
+use crate::model::work::{WorkAuthorization, encode_kernel, signing_hash, work_id};
 use crate::work::{
-    BackendFault, ClientEndpoint, ProviderEndpoint, RunOutcome, WorkBackend, WorkService,
-    fetch_result_stream, run_accepted_work,
+    BackendFault, PaidEndpoint, RunOutcome, WorkBackend, WorkService, fetch_result_stream,
+    run_accepted_work,
 };
-use hellas_kernel::PendingSlot;
+use hellas_kernel::{ChannelTerms, ChannelTiming, Penalty, PenaltyRoute, Side, SideTerms};
 use hellas_private::StoreLocation;
 use hellas_rpc::services::work::WorkServer;
 use hellas_wire::mux::MuxTransport;
@@ -20,14 +20,12 @@ use std::sync::{
 use crate::model::setup::{
     ReadyChannel, WorkChannelConfig, WorkChannelDescriptor, payment_terms_hash,
 };
-use crate::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
-use crate::work_store::{ChannelRecord, ChannelStore, Role, SetupOrigin};
+use crate::model::work::{PaidChannelPolicy, private_policy_commitment};
+use crate::work_store::{ChannelRecord, ChannelStore, SetupOrigin};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, Key, LeaseSlots, List,
-    MAX_EDGE_OUTPUTS, NetworkId, Parties, PartyKeys, Payout, Secp256k1Signer, Secp256k1Verifier,
-    Terms, TermsHash, WorkPaymentSettlement, WorkPaymentTerms, WorkStakeBondTerms,
-    work_payment_settlement,
+    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, NetworkId, Parties, PartyKeys,
+    Secp256k1Signer, Secp256k1Verifier,
 };
 use hellas_rpc::protocol::invocation::{
     self, Admission, Artifact, InvocationInput, InvocationPolicy, InvocationRequest, Limits,
@@ -39,12 +37,10 @@ pub const HORIZON: u64 = 500;
 pub const PRICE: u64 = 10;
 pub const CREDIT_LIMIT: u64 = 40;
 
-/// One over half the funding, so the bond exceeds the capacity it
-/// leaves behind at zero fees.
-pub const OMISSION_BOND: u64 = 601;
-pub const PAYMENT_VALUE: u64 = 1_000;
-pub const PAYMENT_RESERVE: u64 = 200;
-pub const STAKE: u64 = 64;
+pub const CAP_A: u64 = 399;
+pub const DEPOSIT_A: u64 = 601;
+pub const DEPOSIT_B: u64 = 64;
+pub const PAYMENT_VALUE: u64 = CAP_A + DEPOSIT_A + DEPOSIT_B;
 pub const SALT: [u8; 32] = [0x5a; 32];
 
 /// The finalized block both endpoints have processed through.
@@ -57,23 +53,25 @@ pub const PROMPT_TOKENS: u64 = 4;
 pub const WIDE_FRAME: u32 = 262_144;
 
 const FORMAT_VERSION: u8 = 1;
-const TAG_BLOCK_HEIGHT: u8 = 1;
-const TAG_FEES: u8 = 2;
-const TAG_PARTIES: u8 = 3;
 const TAG_EDGE: u8 = 5;
-const TAG_BOND_LEASE: u8 = 31;
-
-/// `Freeze | Adjudicated`: close-kind tags 3 and 4.
-const WORK_PAYMENT_CLOSES: u8 = 0b0001_1000;
-
-/// `Timeout` alone: close-kind tag 1.
-const WORK_STAKE_CLOSES: u8 = 0b0000_0010;
+/// Agreed and Contested occupy bits two and three in the kernel close set.
+const CHANNEL_CLOSES: u8 = 0b1100;
 
 pub fn network() -> NetworkId {
     let Some(network) = NetworkId::new("hellas-test") else {
         panic!("a short ascii id is a legal network id");
     };
     network
+}
+
+/// The side-specific authorization digest for jobs on the fixture network.
+pub fn job_consent(work: Digest, side: Side) -> hellas_kernel::PayloadHash {
+    hellas_kernel::consent_digest(
+        network(),
+        signing_hash(work),
+        side,
+        hellas_kernel::Authority::Signer,
+    )
 }
 
 pub fn signer(byte: u8) -> Secp256k1Signer {
@@ -91,11 +89,7 @@ pub fn provider() -> Secp256k1Signer {
     signer(0x22)
 }
 
-pub fn bond_edge() -> EdgeId {
-    EdgeId::from_bytes([0x11; EdgeId::LENGTH])
-}
-
-pub fn payment_edge() -> EdgeId {
+pub fn edge() -> EdgeId {
     EdgeId::from_bytes([0x22; EdgeId::LENGTH])
 }
 
@@ -110,27 +104,37 @@ pub fn payload_at(height: u64) -> [u8; 32] {
 
 /// The local clock, as a fixture block's certified timestamp.
 pub fn now_ms() -> u64 {
-    hellas_auth::authority::UnixMillis::now()
-        .expect("the local clock reads")
-        .0
+    super::now().0
 }
 
-/// One certified read of the fixture channel at `height`, stamped now:
-/// both edges live and leased, and the given pending-close slot.
+/// A proof-checked read of one edge and its optional contest at the given height.
 pub fn observed_at<'a>(
     height: u64,
-    bond: &'a hellas_kernel::Edge,
-    payment: &'a hellas_kernel::Edge,
-    pending: PendingSlot,
+    payment: &'a Edge,
+    record: Option<&'a hellas_kernel::ChannelRecord>,
 ) -> ObservedChannel<'a> {
     ObservedChannel {
+        settlement: None,
         height,
-        payload: payload_at(height),
         certified_at_ms: now_ms(),
-        bond: Some(bond),
+        payload: payload_at(height),
         payment: Some(payment),
-        lease: lease_over(bond_edge(), payment_edge()),
-        pending,
+        record,
+    }
+}
+
+/// A canonical finalized start from side A, at the zero values before either lane moves.
+pub fn contest_at(edge: EdgeId, height: u64) -> hellas_kernel::ChannelRecord {
+    hellas_kernel::ChannelRecord {
+        edge,
+        start_id: hellas_kernel::StartId::from_bytes(payload_at(height)),
+        start_height: height,
+        kind: hellas_kernel::StartKind::By(Side::A),
+        claim: 0,
+        lanes: [0, 0],
+        spoke: [true, false],
+        slashed: [false; 2],
+        exit: [true, false],
     }
 }
 
@@ -151,10 +155,10 @@ impl crate::work_close::TxSink for NullSink {
 pub async fn observe_service(
     service: &crate::work::WorkService,
     height: u64,
-    pending: PendingSlot,
+    record: Option<&hellas_kernel::ChannelRecord>,
 ) {
-    let (bond, payment) = (bond_object(), payment_object());
-    let observed = observed_at(height, &bond, &payment, pending);
+    let payment = payment_object();
+    let observed = observed_at(height, &payment, record);
     if let Err(error) = service.advance_close(&observed, &NullSink).await {
         panic!("the fixture read applies: {error}");
     }
@@ -168,8 +172,8 @@ pub async fn refresh(
     ready: &ReadyChannel,
     height: u64,
 ) {
-    let (bond, payment) = (bond_object(), payment_object());
-    let observed = observed_at(height, &bond, &payment, PendingSlot::Absent);
+    let payment = payment_object();
+    let observed = observed_at(height, &payment, None);
     client
         .observer()
         .drive()
@@ -182,7 +186,7 @@ pub async fn refresh(
         .observe_ready(ready.clone())
         .await
         .expect("a fresh read restores client admission");
-    observe_service(service, height, PendingSlot::Absent).await;
+    observe_service(service, height, None).await;
     service
         .observe_ready(ready.clone())
         .await
@@ -192,70 +196,138 @@ pub async fn refresh(
 /// Moves the journal's cursor to `height` with one fresh certified read of
 /// the live, uncontested fixture channel, through the production observer.
 pub async fn advance(store: &mut crate::work_store::ChannelStore, height: u64) {
-    if store.state().cursor().0 >= height && store.state().certified_at_ms() != 0 {
+    if store.state().cursor().0 >= height {
         return;
     }
-    let (bond, payment) = (bond_object(), payment_object());
-    let observed = observed_at(height, &bond, &payment, PendingSlot::Absent);
-    if let Err(error) =
-        crate::work_close::observe(store, &observed, &hellas_kernel::Secp256k1Verifier::new()).await
+    let payment = payment_object();
+    let observed = observed_at(height, &payment, None);
+    if let Err(error) = crate::work_close::observe(
+        store,
+        &observed,
+        &hellas_kernel::Secp256k1Verifier::new(),
+        super::current(),
+    )
+    .await
     {
         panic!("the fixture read applies: {error}");
     }
 }
 
-pub fn channel_policy() -> PaidChannelPolicyV1 {
+pub fn channel_policy() -> PaidChannelPolicy {
     credit_policy(CREDIT_LIMIT, CREDIT_LIMIT)
 }
 
-pub fn bond_terms() -> WorkStakeBondTerms {
-    bond_terms_for(
-        Parties::new(
-            PartyKeys::sole(provider().party_key()),
-            PartyKeys::sole(client().party_key()),
-        ),
-        BlockHeight::new(HORIZON),
-        Payout::new(provider().party_key(), STAKE),
-        40,
-    )
+pub const TEST_MIN_TIMING: ChannelTiming = ChannelTiming {
+    admission: 1,
+    dispatch: 1,
+    delivery: 1,
+    grace: 1,
+    response: 4,
+    filing: 1,
+    evidence: 4,
+};
+pub const TEST_TIMING: ChannelTiming = ChannelTiming {
+    admission: 40,
+    dispatch: 48,
+    delivery: 2,
+    grace: 100,
+    response: 8,
+    filing: 1,
+    evidence: 91,
+};
+
+/// A test source that either holds the anchor's certified block or another one.
+pub fn certified(matches: bool) -> crate::work::AnchorCertification {
+    if matches {
+        crate::work::AnchorCertification::Certified
+    } else {
+        crate::work::AnchorCertification::NotCertified
+    }
 }
 
-pub fn payment_terms() -> WorkPaymentTerms {
-    payment_terms_for(
-        bond_edge(),
-        bond_terms(),
-        private_policy_commitment(network(), &SALT, &channel_policy()),
-        8,
-        OMISSION_BOND,
-    )
+pub fn payment_terms() -> ChannelTerms {
+    let side = [(CAP_A, DEPOSIT_A, 0, 0), (0, DEPOSIT_B, PRICE, 40)].map(
+        |(cap, deposit, violation, job_price_max)| SideTerms {
+            cap,
+            deposit,
+            penalty: Penalty {
+                understate: 10,
+                violation,
+                miss: 2,
+            },
+            route: PenaltyRoute {
+                award: deposit,
+                remainder: None,
+            },
+            job_price_max,
+        },
+    );
+    ChannelTerms {
+        parties: Parties::new(
+            PartyKeys::sole(client().party_key()),
+            PartyKeys::sole(provider().party_key()),
+        ),
+        horizon: BlockHeight::new(HORIZON),
+        timing: TEST_TIMING,
+        side,
+        fee_payer: Side::A,
+        private_policy_commitment: private_policy_commitment(network(), &SALT, &channel_policy()),
+    }
+}
+
+pub fn provider_policy() -> crate::model::setup::ProviderChannelPolicy {
+    crate::model::setup::ProviderChannelPolicy {
+        network: network(),
+        policy_salt: SALT,
+        channel_policy: channel_policy(),
+        invocation_policy: work_policy(),
+        fixed_price: PRICE,
+        timing: TEST_TIMING,
+    }
+}
+
+pub fn setup_offer() -> crate::model::bundle::ChannelSetup {
+    use hellas_kernel::{CoinId, Funding, List, MAX_PARTY_INPUTS};
+    let [a, b] =
+        [1, 2].map(|byte| List::take([CoinId::from_bytes([byte; 32]); MAX_PARTY_INPUTS], 1));
+    crate::model::bundle::ChannelSetup::offer(network(), Funding::new(a, b), payment_terms())
+        .unwrap()
+}
+
+/// The three signed stages of one funded channel handshake.
+pub fn setup_revisions() -> [crate::model::bundle::ChannelSetup; 3] {
+    let offer = setup_offer();
+    let consent =
+        |bundle: &crate::model::bundle::ChannelSetup, side: Side, signer: Secp256k1Signer| {
+            hellas_kernel::PartyAuth::owner(
+                signer.sign(bundle.consent(side, hellas_kernel::Authority::Owner)),
+            )
+        };
+    let a = offer
+        .clone()
+        .sign(Side::A, consent(&offer, Side::A, client()))
+        .unwrap();
+    let b = a
+        .clone()
+        .sign(Side::B, consent(&a, Side::B, provider()))
+        .unwrap();
+    [offer, a, b]
 }
 
 pub fn payment_values() -> EdgeValues {
-    EdgeValues::new(PAYMENT_VALUE, PAYMENT_RESERVE, Fees::new(0, 0, 0, 0))
+    EdgeValues::new(PAYMENT_VALUE, 0, Fees::ZERO)
 }
 
 pub fn origin() -> SetupOrigin {
     SetupOrigin {
-        payment_edge: payment_edge(),
+        edge: edge(),
         height: 0,
         payload: payload_at(0),
     }
 }
 
-pub fn settlement() -> WorkPaymentSettlement {
-    let Some(settlement) = work_payment_settlement(payment_values(), OMISSION_BOND) else {
-        panic!("a funded edge prices both exits");
-    };
-    settlement
-}
-
-pub fn payment_policy() -> crate::model::work::JobPaymentPolicyV2 {
-    crate::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
-    }
+pub fn fixed_price() -> u64 {
+    PRICE
 }
 
 pub fn environment() -> compute::Environment {
@@ -316,61 +388,38 @@ pub fn bundle_for(
     .unwrap()
 }
 
-pub const fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 50,
-        terminal: 100,
-        payment: 200,
+pub fn anchor_at(height: u64) -> hellas_kernel::WorkAnchor {
+    hellas_kernel::WorkAnchor {
+        height: BlockHeight::new(height),
+        payload: hellas_kernel::PayloadHash::from_bytes(payload_at(height)),
     }
 }
 
-pub fn bond_object() -> Edge {
-    EdgeBytes {
-        value: STAKE,
-        reserve: 0,
-        maker: provider().party_key(),
-        taker: client().party_key(),
-        terms: Terms::work_stake_bond(bond_terms()).hash(),
-        allowed: WORK_STAKE_CLOSES,
+pub const fn deadlines() -> hellas_kernel::WorkJobDeadlines {
+    hellas_kernel::WorkJobDeadlines {
+        acceptance: BlockHeight::new(50),
+        dispatch: BlockHeight::new(98),
+        terminal: BlockHeight::new(100),
+        payment: BlockHeight::new(200),
     }
-    .build()
 }
 
 pub fn payment_object() -> Edge {
-    EdgeBytes {
-        value: PAYMENT_VALUE,
-        reserve: PAYMENT_RESERVE,
-        maker: client().party_key(),
-        taker: provider().party_key(),
-        terms: payment_terms_hash(payment_terms()),
-        allowed: WORK_PAYMENT_CLOSES,
-    }
-    .build()
+    payment_object_for(payment_terms())
 }
 
-pub fn lease_over(bond: EdgeId, payment: EdgeId) -> LeaseSlots {
-    use hellas_kernel::{RegistryChunk, RegistryNamespace, RegistryRecordTag};
-
-    let mut value = vec![FORMAT_VERSION, TAG_BOND_LEASE, 2];
-    value.extend_from_slice(&bond.to_bytes());
-    value.extend_from_slice(&payment.to_bytes());
-    value.extend_from_slice(payment_terms_hash(payment_terms()).as_bytes());
-    value.extend_from_slice(&payment_terms().private_policy_commitment);
-    value.extend_from_slice(&HORIZON.to_be_bytes());
-    let slots = [0, 1].map(|index| {
-        RegistryChunk::split(
-            RegistryNamespace::BondLease,
-            RegistryRecordTag::BondLease,
-            &value,
-            index,
-        )
-    });
-    let parsed = hellas_kernel::parse_bond_lease(slots, bond);
-    assert!(
-        matches!(parsed, hellas_kernel::LeaseSlots::Present(_)),
-        "the hand-written lease is readable, got {parsed:?}",
-    );
-    parsed
+/// The funded fixture edge at zero fees, with its parties and timeout from the supplied terms.
+pub fn payment_object_for(terms: ChannelTerms) -> Edge {
+    let value: u64 = terms.side.iter().map(|side| side.locked().unwrap()).sum();
+    let mut bytes = vec![FORMAT_VERSION, TAG_EDGE];
+    bytes.extend(value.to_be_bytes());
+    bytes.extend(0_u64.to_be_bytes());
+    bytes.extend(encode_kernel(&Fees::ZERO));
+    bytes.extend(encode_kernel(&terms.rent_until().unwrap()));
+    bytes.extend(encode_kernel(&terms.parties));
+    bytes.extend(payment_terms_hash(terms).as_bytes());
+    bytes.push(CHANNEL_CLOSES);
+    Edge::decode_exact(&bytes).unwrap()
 }
 
 pub fn bundle_bytes(nonce: u8) -> Vec<u8> {
@@ -382,7 +431,7 @@ pub fn bundle_bytes(nonce: u8) -> Vec<u8> {
 
 /// A fixture client resolves its locally held objects before exercising the
 /// provider's upload and reference-only acceptance methods. Requests produced
-/// by ClientEndpoint already name a reference; hand-authored fixture requests
+/// by PaidEndpoint already name a reference; hand-authored fixture requests
 /// still carry their local body here, before any provider call.
 pub fn fixture_uploads(
     channel: &crate::model::work::PaidChannel,
@@ -442,7 +491,7 @@ pub async fn accept_uploaded_service(
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     let Ok(channel) = service.with_state(|state| state.channel().clone()).await else {
-        return service.accept(request, None).await;
+        return service.accept(request, None).await.unwrap();
     };
     let (wire, frames) = fixture_uploads(&channel, request);
     send_frames(service, &wire, frames).await
@@ -476,24 +525,30 @@ async fn send_frames(
         // when this connection cannot open a fresh upload scope.
         let _ = super::drive_upload(stream).await;
     }
-    let response = service.accept(wire, None).await;
+    let response = service
+        .accept_with_anchor(wire, None, |anchor| async move {
+            certified(anchor == anchor_at(anchor.height.get()))
+        })
+        .await
+        .unwrap();
     connection.cancel();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the fixture upload carrier releases its claims");
+    }
+    .await;
     response
 }
 
 pub async fn seed_content(
     store: &mut ChannelStore,
-    authorization: PaidJobAuthorizationV2,
+    authorization: WorkAuthorization,
     input: bytes::Bytes,
 ) {
-    if hellas_rpc::ContentRef::for_bytes(&input) != authorization.input_content {
+    if crate::model::work::work_content(hellas_rpc::ContentRef::for_bytes(&input))
+        != authorization.input_content
+    {
         return;
     }
     let Ok(prepared) =
@@ -508,7 +563,7 @@ pub async fn seed_content(
         &policy,
         prepared.manifest(),
         &root,
-        authorization.input_content,
+        crate::model::work::rpc_content(authorization.input_content),
     ) else {
         return;
     };
@@ -519,7 +574,7 @@ pub async fn seed_content(
     let Ok((content, scope)) = store
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             policy.limits.max_upload_bytes,
         )
@@ -527,7 +582,7 @@ pub async fn seed_content(
     else {
         return;
     };
-    if authorization.retention == hellas_rpc::Retention::Retain {
+    if authorization.retention.should_retain() {
         let facts = policy.classify_manifest(prepared.manifest()).unwrap();
         store
             .reserve_retained(work, facts.max_spool_bytes)
@@ -569,13 +624,39 @@ pub fn transcript_for(request: &InvocationRequest, answer: &[u32]) -> Vec<Output
     )
 }
 
+/// An endpoint whose readiness arrived now, as a fixture's certified reads do.
+pub fn endpoint(
+    ready: ReadyChannel,
+    store: ChannelStore,
+    signer: Secp256k1Signer,
+) -> Result<PaidEndpoint, crate::work::EndpointError> {
+    PaidEndpoint::new(ready, store, signer, super::current())
+}
+
+/// Pays from a standalone client endpoint at the fixture's wall time: the
+/// certificate is committed, sent, and its answer recorded.
+pub async fn admit_payment<T>(
+    wire: &hellas_rpc::services::work::WorkClientImpl<T>,
+    client: &mut PaidEndpoint,
+    work_id: Digest,
+) -> Result<u64, crate::work::PaymentError>
+where
+    T: hellas_wire::StreamTransport + Clone + Send + Sync,
+    T::Error: std::error::Error + Send + Sync + 'static,
+    T::Stream: 'static,
+{
+    let request = client.pay(work_id, super::current()).await?;
+    let response = wire.admit_certificate(request).await?;
+    client.acknowledged(work_id, &response)
+}
+
 /// Observe the fixture's fixed finalized snapshot through the real shared client.
 /// Expiry tests supply their own bounded observation instead.
 pub async fn client_service(
-    endpoint: crate::work::ClientEndpoint,
+    endpoint: crate::work::PaidEndpoint,
     ready: ReadyChannel,
 ) -> crate::work::ClientService {
-    let service = crate::work::ClientService::new(endpoint);
+    let service = crate::work::ClientService::new(super::context(), endpoint);
     service.observer().observe_ready(ready).await.unwrap();
     service
 }
@@ -597,16 +678,16 @@ pub async fn content_store(root: &std::path::Path) -> hellas_store::content::Dis
 pub async fn store_at(
     root: &std::path::Path,
     ready: &ReadyChannel,
-    role: Role,
+    side: Side,
     height: u64,
 ) -> ChannelStore {
     let content = content_store(root).await;
-    store_at_with_content(root, ready, role, height, content).await
+    store_at_with_content(root, ready, side, height, content).await
 }
 pub async fn store_at_with_content(
     root: &std::path::Path,
     ready: &ReadyChannel,
-    role: Role,
+    side: Side,
     height: u64,
     content: hellas_store::content::DiskStore,
 ) -> ChannelStore {
@@ -614,8 +695,7 @@ pub async fn store_at_with_content(
     let mut store = match ChannelStore::open(
         &location,
         ready.channel().clone(),
-        settlement(),
-        role,
+        side,
         origin(),
         content.clone(),
         &Secp256k1Verifier::new(),
@@ -650,57 +730,19 @@ pub fn provider_producer() -> ProducerSigningKey {
     }
 }
 
-/// Construct wire fixtures independently of the production edge encoder.
-struct EdgeBytes {
-    value: u64,
-    reserve: u64,
-    maker: Key,
-    taker: Key,
-    terms: TermsHash,
-    allowed: u8,
-}
-
-impl EdgeBytes {
-    fn build(&self) -> Edge {
-        let mut out = vec![FORMAT_VERSION, TAG_EDGE];
-        out.extend_from_slice(&self.value.to_be_bytes());
-        out.extend_from_slice(&self.reserve.to_be_bytes());
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_FEES]);
-        for _ in 0..4 {
-            out.extend_from_slice(&0_u64.to_be_bytes());
-        }
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_BLOCK_HEIGHT]);
-        out.extend_from_slice(&HORIZON.to_be_bytes());
-        out.extend_from_slice(&[FORMAT_VERSION, TAG_PARTIES]);
-        // Each party: owner, signer, and an absent payout delegate.
-        for party in [self.maker, self.taker] {
-            out.extend_from_slice(&party.to_bytes());
-            out.extend_from_slice(&party.to_bytes());
-            out.push(0);
-        }
-        out.extend_from_slice(self.terms.as_bytes());
-        out.push(self.allowed);
-        match Edge::decode_exact(&out) {
-            Ok(edge) => edge,
-            Err(error) => panic!("the hand-written edge is canonical: {error:?}"),
-        }
-    }
-}
-
 pub fn descriptor() -> WorkChannelDescriptor {
     descriptor_with(work_policy())
 }
 
 pub fn descriptor_with(policy: InvocationPolicy) -> WorkChannelDescriptor {
     let config = WorkChannelConfig {
-        payment_policy: payment_policy(),
+        fixed_price: fixed_price(),
         network: network(),
-        payment_edge: payment_edge(),
+        edge: edge(),
         payment_terms: payment_terms(),
         policy_salt: SALT,
         channel_policy: channel_policy(),
         invocation_policy: policy,
-        expected_payment_values: payment_values(),
     };
     match WorkChannelDescriptor::open(config) {
         Ok(descriptor) => descriptor,
@@ -713,9 +755,9 @@ pub async fn accept_uploaded_client(
     client: &crate::work::ClientService,
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
-    use crate::model::work::{PaidJobAuthorizationV2, PrivateRecord as _, work_id};
-    let Ok(a) = PaidJobAuthorizationV2::decode(&request.authorization) else {
-        return service.accept(request, None).await;
+    use crate::model::work::{WorkAuthorization, work_id};
+    let Ok(a) = WorkAuthorization::decode_exact(&request.authorization) else {
+        return service.accept(request, None).await.unwrap();
     };
     let frames = client
         .with_state(|state| {
@@ -728,7 +770,7 @@ pub async fn accept_uploaded_client(
         .unwrap();
     match frames {
         Some((wire, frames)) => send_frames(service, &wire, frames).await,
-        None => service.accept(request, None).await,
+        None => service.accept(request, None).await.unwrap(),
     }
 }
 
@@ -740,14 +782,15 @@ pub fn ready() -> ReadyChannel {
 
 // ── The prepared inputs a job executes from ───────────────────────────
 
-pub fn authorization() -> PaidJobAuthorizationV2 {
+pub fn authorization() -> WorkAuthorization {
     match crate::job::propose(
         ready().channel(),
+        Side::B,
         &work_policy(),
-        &payment_policy(),
+        fixed_price(),
         &bundle(NONCE),
         u64::from(NONCE),
-        deadlines(),
+        anchor_at(CURSOR),
     ) {
         Ok(authorization) => authorization,
         Err(error) => panic!("the fixture authorization builds: {error}"),
@@ -770,7 +813,7 @@ pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
             store,
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: client().sign(signing_hash(id)),
+                client_signature: client().sign(ready.channel().job_consent(id, Side::A)),
                 prepared_input: prepared_input.clone().into(),
 
                 retained_tree: None,
@@ -781,7 +824,7 @@ pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
             store,
             ChannelRecord::JobAccepted {
                 work_id: id,
-                provider_signature: provider().sign(signing_hash(id)),
+                provider_signature: provider().sign(ready.channel().job_consent(id, Side::B)),
 
                 retained_tree: None,
             },
@@ -904,24 +947,33 @@ pub struct Checked {
     pub provider_root: tempfile::TempDir,
     pub ready: ReadyChannel,
     pub service: WorkService,
-    pub client: ClientEndpoint,
+    pub client: PaidEndpoint,
     pub id: Digest,
 }
 
 pub async fn checked_job() -> Checked {
+    let mut job = delivered_job().await;
+    job.client
+        .verified(job.id, &bundle(NONCE))
+        .await
+        .expect("the fixture verification records");
+    job
+}
+
+/// An in-flight payer has received the result and still owes its verification and payment.
+pub async fn delivered_job() -> Checked {
     let client_root = tempfile::tempdir().expect("a temp dir");
     let provider_root = tempfile::tempdir().expect("a temp dir");
     let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut client_store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
+    let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
 
-    let Ok(provider_endpoint) = ProviderEndpoint::new(ready.clone(), provider_store, provider())
-    else {
+    let Ok(provider_endpoint) = endpoint(ready.clone(), provider_store, provider()) else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
-    let Ok(mut client) = ClientEndpoint::new(ready.clone(), client_store, client()) else {
+    let service = WorkService::new(super::context(), provider_endpoint);
+    let Ok(mut client) = endpoint(ready.clone(), client_store, client()) else {
         panic!("the client endpoint binds");
     };
     run_to_result(&service, &ready, id).await;
@@ -933,10 +985,6 @@ pub async fn checked_job() -> Checked {
     if let Err(error) = delivered {
         panic!("the fixture delivery completes: {error}");
     }
-    // The client journals authenticated verification before signing payment.
-    if let Err(error) = client.verified(id, &bundle(NONCE)).await {
-        panic!("the fixture verification records: {error}");
-    }
     Checked {
         client_root,
         provider_root,
@@ -947,41 +995,8 @@ pub async fn checked_job() -> Checked {
     }
 }
 
-pub const fn credit_policy(compute: u64, delivery: u64) -> PaidChannelPolicyV1 {
-    PaidChannelPolicyV1 {
-        compute_credit_limit: compute,
-        delivery_credit_limit: delivery,
-    }
-}
-
-pub fn bond_terms_for(
-    parties: Parties,
-    timeout: BlockHeight,
-    payout: Payout,
-    max_job_price: u64,
-) -> WorkStakeBondTerms {
-    WorkStakeBondTerms {
-        parties,
-        timeout,
-        timeout_outputs: List::take([payout; MAX_EDGE_OUTPUTS], 1),
-        max_job_price,
-    }
-}
-
-pub fn payment_terms_for(
-    bond_edge: EdgeId,
-    bond_terms: WorkStakeBondTerms,
-    private_policy_commitment: [u8; 32],
-    start_validity_blocks: u64,
-    omission_bond: u64,
-) -> WorkPaymentTerms {
-    WorkPaymentTerms {
-        bond_edge,
-        bond_terms,
-        private_policy_commitment,
-        start_validity_blocks,
-        omission_bond,
-    }
+pub const fn credit_policy(compute: u64, delivery: u64) -> PaidChannelPolicy {
+    PaidChannelPolicy::one_way(compute, delivery)
 }
 
 impl Default for AnsweringBackend {
@@ -1004,7 +1019,7 @@ pub fn serve_setup(
 
 pub async fn exchange_setup(
     service: &crate::work_handshake::SetupService,
-    bond: EdgeId,
+    edge: EdgeId,
     bundle: Vec<u8>,
 ) -> Vec<u8> {
     use hellas_rpc::pb::work::{ExchangeSetupRequest, exchange_setup_response::Outcome};
@@ -1012,7 +1027,7 @@ pub async fn exchange_setup(
     let answered = WorkSetupHandler::exchange_setup(
         service,
         ExchangeSetupRequest {
-            bond_edge: bond.as_bytes().to_vec(),
+            setup_id: edge.as_bytes().to_vec(),
             bundle,
         },
         hellas_wire::TransportContext::default(),
@@ -1054,9 +1069,8 @@ pub fn transcript_chunks(
 }
 
 pub fn ready_of(descriptor: &WorkChannelDescriptor, height: u64) -> ReadyChannel {
-    let bond = bond_object();
     let payment = payment_object();
-    let observed = observed_at(height, &bond, &payment, PendingSlot::Absent);
+    let observed = observed_at(height, &payment, None);
     match descriptor.check_ready(&observed) {
         Ok(ready) => ready,
         Err(error) => panic!("the fixture channel is ready: {error}"),
@@ -1066,11 +1080,11 @@ pub fn ready_of(descriptor: &WorkChannelDescriptor, height: u64) -> ReadyChannel
 pub async fn open_setup_store(
     root: &std::path::Path,
     network: NetworkId,
-    bond: EdgeId,
-    role: Role,
+    edge: EdgeId,
+    side: Side,
 ) -> crate::work_store::SetupStore {
     let location = StoreLocation::for_test(root);
-    crate::work_store::SetupStore::open(&location, network, bond, role, &Secp256k1Verifier::new())
+    crate::work_store::SetupStore::open(&location, network, edge, side, &Secp256k1Verifier::new())
         .await
         .expect("the setup journal opens")
 }
@@ -1079,17 +1093,15 @@ pub async fn open_setup_store(
 pub async fn finish_setup(
     service: &crate::work_handshake::SetupService,
     caller: &mut crate::work_handshake::SetupEndpoint,
-    bond: EdgeId,
-    funding: hellas_kernel::Funding,
-    terms: WorkPaymentTerms,
+    edge: EdgeId,
 ) {
-    let proposal = exchange_setup(service, bond, Vec::new()).await;
+    let proposal = exchange_setup(service, edge, Vec::new()).await;
     caller
         .import(&proposal)
         .await
-        .expect("the client imports the bond proposal");
+        .expect("side A imports the channel proposal");
     caller
-        .propose_payment(funding, terms)
+        .propose_payment()
         .await
         .expect("the client proposes its payment");
     let offered = caller
@@ -1097,7 +1109,7 @@ pub async fn finish_setup(
         .bundle_bytes()
         .map(<[u8]>::to_vec)
         .expect("the client holds revision 2");
-    let countersigned = exchange_setup(service, bond, offered).await;
+    let countersigned = exchange_setup(service, edge, offered).await;
     caller
         .import(&countersigned)
         .await
@@ -1110,6 +1122,7 @@ pub fn fetch_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::open_fetch(false, vec!["example.com".into()]),
                 limits: FetchLimits {

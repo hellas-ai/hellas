@@ -163,12 +163,17 @@ pub enum AdminCommand {
         #[arg(long)]
         expected_revision: u64,
     },
-    /// Apply a typed JSON WorkControlCommand using the profile's selected grant.
+    /// Apply a typed JSON WorkControlCommand using the profile's selected
+    /// grant, or one of the named Work commands.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Work {
-        command: PathBuf,
+        #[arg(required = true)]
+        command: Option<PathBuf>,
         /// Write the one selected signed offer to this file.
         #[arg(long)]
         offer_out: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<WorkAction>,
     },
     /// Initialize an empty node store and issue the first application credential.
     Bootstrap {
@@ -191,6 +196,27 @@ pub enum AdminCommand {
         expected_revision: u64,
         #[command(flatten)]
         state: OfflineArgs,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum WorkAction {
+    /// Publish fixed-price offers using the named resource's execution limits.
+    Publish {
+        #[arg(long)]
+        resource: String,
+        /// JSON channel policy, price per job, timing and offer bounds.
+        #[arg(long)]
+        terms: PathBuf,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+    /// Start a unilateral close of one of this provider's paid channels. The
+    /// payer keeps its full response window; the close settles once both
+    /// windows have passed.
+    CloseChannel {
+        /// The channel ID a settlement receipt or job log names.
+        channel: hellas_auth::Digest,
     },
 }
 

@@ -142,12 +142,24 @@ impl Revision {
 )]
 pub struct UnixMillis(pub u64);
 
-impl UnixMillis {
-    /// Wall time since the Unix epoch, saturated at the largest millisecond value.
-    /// Callers decide whether a pre-epoch clock is an error or should use zero.
-    pub fn now() -> Result<Self, std::time::SystemTimeError> {
-        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        Ok(Self(elapsed.as_millis().min(u128::from(u64::MAX)) as u64))
+/// Whole milliseconds since the Unix epoch, rounded down and saturated at `u64::MAX`.
+///
+/// # Panics
+/// On a time before the epoch. A clock set before 1970 is broken, and every
+/// signed deadline compared against it would be wrong; there is no time to fall
+/// back to. Code that must survive a broken host clock checks it first.
+impl From<std::time::SystemTime> for UnixMillis {
+    fn from(time: std::time::SystemTime) -> Self {
+        let Ok(elapsed) = time.duration_since(std::time::UNIX_EPOCH) else {
+            panic!("a clock before the Unix epoch is broken");
+        };
+        Self(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+}
+
+impl From<UnixMillis> for std::time::SystemTime {
+    fn from(millis: UnixMillis) -> Self {
+        Self::UNIX_EPOCH + std::time::Duration::from_millis(millis.0)
     }
 }
 

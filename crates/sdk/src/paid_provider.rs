@@ -1,4 +1,5 @@
 //! Shared provider routing and certified-read clock for paid work.
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::Refusable;
 
@@ -7,19 +8,22 @@ use crate::work_router::{UnmountedWork, not_ready};
 use futures::future::BoxFuture;
 use hellas_auth::Digest;
 use hellas_chain::work_blocks::advance_paid_work_clock;
+use hellas_chain::work_view::ChannelHistory;
 use hellas_chain::{FinalizedWorkView, WorkBlocks, WorkChannelQuery, WorkChannelSnapshot};
+use hellas_channel::model::bundle::SetupId;
 use hellas_channel::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::work::admission::{BackendKey, WorkPermit};
 use hellas_channel::work::{AcceptExecution, BackendFault};
 use hellas_channel::work::{
-    CloseEndpoint, MAX_CERTIFIED_AGE, POLL, RunError, RunOutcome, SETUP_POLL, WorkBackend,
-    WorkService, check_certified_age, run_accepted_work,
+    CloseEndpoint, OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, RunError,
+    RunOutcome, WorkBackend, WorkService, run_accepted_work,
 };
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
 use hellas_channel::work_open::{SetupAdvance, SetupDriveError, SetupProgress, SetupQuery};
-use hellas_channel::work_store::{ChannelStore, Role, SetupStore, discover_setups};
-use hellas_kernel::{EdgeId, NetworkId, Secp256k1Signer, Secp256k1Verifier};
+use hellas_channel::work_store::setup::SetupEnd;
+use hellas_channel::work_store::{ChannelStore, SetupStore, discover_setups};
+use hellas_kernel::{NetworkId, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::call::{WithTrailer, with_trailer as wt};
 use hellas_rpc::pb::work::{
     AcceptWorkRequest, AcceptWorkResponse, AdmitCertificateRequest, AdmitCertificateResponse,
@@ -86,6 +90,8 @@ pub struct WorkRunnerConfig {
     pub chain: hellas_chain::chain_dir::ChainDir,
     /// The key every settlement this node signs is signed with.
     pub settlement_key: Secp256k1Signer,
+    /// The runtime the journals' channels, setups and offers are timed on.
+    pub context: Arc<commonware_runtime::tokio::Context>,
 }
 
 impl WorkRunnerConfig {
@@ -137,14 +143,16 @@ impl Drop for WorkWatcher {
 pub enum MountError {
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
+    #[error("offer allocation requires journal recovery: {0}")]
+    OfferAllocation(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("offer worker failed")]
     OfferWorker(#[source] tokio::task::JoinError),
     #[error("payment mount lock is poisoned")]
     Poisoned,
     #[error("channel {0:?} is already mounted")]
     DuplicateChannel(Digest),
-    #[error("setup for peer {peer:?} and bond {bond:?} is already mounted")]
-    DuplicateSetup { peer: PeerId, bond: EdgeId },
+    #[error("setup for peer {peer:?} and setup {setup_id:?} is already mounted")]
+    DuplicateSetup { peer: PeerId, setup_id: SetupId },
     #[error("missing work route")]
     MissingRoute,
     #[error("invalid funding kind")]
@@ -177,7 +185,9 @@ pub struct MountedWork {
     changes: Arc<tokio::sync::Mutex<()>>,
     driver: Option<AcceptedWorkDriver>,
     setups: Arc<std::sync::OnceLock<MountedSetup>>,
+    anchors: Arc<std::sync::OnceLock<Arc<offers::OfferChain>>>,
     mounted_changed: tokio::sync::watch::Sender<bool>,
+    close: CloseRequests,
 }
 
 impl Default for MountedWork {
@@ -187,8 +197,30 @@ impl Default for MountedWork {
             changes: Arc::new(tokio::sync::Mutex::new(())),
             driver: None,
             setups: Default::default(),
+            anchors: Default::default(),
             mounted_changed: tokio::sync::watch::channel(true).0,
+            close: Default::default(),
         }
+    }
+}
+
+/// One channel to close, answered with whether the clock drives it.
+type CloseRequest = (Digest, oneshot::Sender<bool>);
+
+/// Where operator close requests reach the running clock: the sender of
+/// the clock discovered last, if any.
+#[derive(Clone, Default)]
+struct CloseRequests(Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<CloseRequest>>>>);
+
+impl CloseRequests {
+    /// Routes later requests to a new clock.
+    fn attach(&self) -> tokio::sync::mpsc::UnboundedReceiver<CloseRequest> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
     }
 }
 
@@ -315,9 +347,38 @@ impl AcceptedWorkDriver {
 pub struct MountedWorkService {
     service: WorkService,
     driver: Option<AcceptedWorkDriver>,
+    anchors: Arc<std::sync::OnceLock<Arc<offers::OfferChain>>>,
+}
+
+impl MountedWorkService {
+    /// Submit jobs to the peer against this local side's capacity.
+    pub fn payer(&self) -> hellas_channel::work::ClientService {
+        self.service.payer()
+    }
+
+    async fn certifies(
+        &self,
+        anchor: hellas_kernel::WorkAnchor,
+    ) -> hellas_channel::work::AnchorCertification {
+        match self.anchors.get() {
+            Some(source) => source.certifies(anchor).await,
+            None => hellas_channel::work::AnchorCertification::Unavailable,
+        }
+    }
 }
 
 impl WorkHandler for MountedWorkService {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        self.service.agree_close(request, context).await
+    }
+
     async fn get_standing(
         &self,
         _request: GetStandingRequest,
@@ -335,8 +396,9 @@ impl WorkHandler for MountedWorkService {
             .driver
             .as_ref()
             .map(|driver| driver.admission(self.service.clone()));
-        let response = self.service.accept(&request, execution).await;
-        Ok(response)
+        self.service
+            .accept_with_anchor(&request, execution, |anchor| self.certifies(anchor))
+            .await
     }
 
     async fn stream_result(
@@ -357,6 +419,23 @@ impl WorkHandler for MountedWorkService {
 }
 
 impl MountedWork {
+    /// Asks the running clock to open a unilateral close of `channel` at its
+    /// next certified read. Returns whether a clock drives that channel; a
+    /// clock that has stopped answers no.
+    pub async fn request_close(&self, channel: Digest) -> bool {
+        let sender = self
+            .close
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (reply, answer) = oneshot::channel();
+        match sender {
+            Some(sender) if sender.send((channel, reply)).is_ok() => answer.await.unwrap_or(false),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn upload_stream(
         &self,
         requests: hellas_store::content::UploadRequests,
@@ -378,7 +457,9 @@ impl MountedWork {
             .ok_or_else(denied)?;
         service
             .service
-            .upload_opened(upload, context, cancellation)
+            .upload_opened_with_anchor(upload, context, cancellation, |anchor| {
+                service.certifies(anchor)
+            })
             .await
     }
     pub fn with_backend<B>(backend: B) -> Self
@@ -406,6 +487,7 @@ impl MountedWork {
             MountedWorkService {
                 service: service.clone(),
                 driver: self.driver.clone(),
+                anchors: self.anchors.clone(),
             },
         ));
         Ok(())
@@ -528,7 +610,7 @@ impl MountedWork {
         use hellas_channel::work_close::CloseChannel as _;
         let mut drivers = channels
             .iter()
-            .map(WorkService::drive)
+            .map(|service| service.drive())
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(driver) = &self.driver {
             driver.shutdown().await;
@@ -564,7 +646,7 @@ impl MountedWork {
 /// Setups indexed by authenticated peer. Serving and driving share each journal.
 #[derive(Clone, Debug, Default)]
 pub struct MountedSetup(
-    Arc<Mutex<BTreeMap<(PeerId, EdgeId), SetupService>>>,
+    Arc<Mutex<BTreeMap<(PeerId, SetupId), SetupService>>>,
     Arc<std::sync::OnceLock<AutomaticOffers>>,
     Option<hellas_store::content::DiskStore>,
 );
@@ -574,25 +656,25 @@ impl MountedSetup {
     pub fn with_content_store(content: hellas_store::content::DiskStore) -> Self {
         Self(Default::default(), Default::default(), Some(content))
     }
-    /// Mounts a distinct bond under its authenticated transport peer.
+    /// Mounts a distinct setup under its authenticated transport peer.
     pub fn mount(
         &self,
         peer: PeerId,
-        bond: EdgeId,
+        setup_id: SetupId,
         service: &SetupService,
     ) -> Result<(), MountError> {
         let mut held = self.0.lock().map_err(|_| MountError::Poisoned)?;
-        let std::collections::btree_map::Entry::Vacant(entry) = held.entry((peer, bond)) else {
-            return Err(MountError::DuplicateSetup { peer, bond });
+        let std::collections::btree_map::Entry::Vacant(entry) = held.entry((peer, setup_id)) else {
+            return Err(MountError::DuplicateSetup { peer, setup_id });
         };
         entry.insert(service.clone());
         Ok(())
     }
-    /// Selects a setup using both the authenticated peer and explicit bond.
+    /// Selects a setup using both the authenticated peer and explicit setup.
     pub fn service(
         &self,
         context: &TransportContext,
-        bond: EdgeId,
+        setup_id: SetupId,
     ) -> Result<Option<SetupService>, MountError> {
         let Some(peer) = context
             .vouched_peer()
@@ -604,20 +686,27 @@ impl MountedSetup {
             .0
             .lock()
             .map_err(|_| MountError::Poisoned)?
-            .get(&(peer, bond))
+            .get(&(peer, setup_id))
             .cloned())
     }
-    async fn clear(&self, peer: PeerId, bond: EdgeId) -> Result<(), MountError> {
+    async fn clear(&self, peer: PeerId, setup_id: SetupId) -> Result<(), MountError> {
         let setup = self
             .0
             .lock()
             .map_err(|_| MountError::Poisoned)?
-            .remove(&(peer, bond));
+            .remove(&(peer, setup_id));
         if let Some(setup) = setup {
             setup.close().await;
         }
         Ok(())
     }
+    pub(crate) async fn offers_stopped(&self) {
+        match self.1.get() {
+            Some(offers) => offers.stopped().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Releases every setup, including after a poisoned mount lock.
     pub async fn clear_all(&self) -> Result<(), MountError> {
         let (setups, result) = match self.0.lock() {
@@ -655,12 +744,15 @@ impl WorkSetupHandler for MountedSetup {
         request: ExchangeSetupRequest,
         context: TransportContext,
     ) -> Result<impl Into<WithTrailer<ExchangeSetupResponse>> + Send, WireStatus> {
-        let bond = <[u8; 32]>::try_from(request.bond_edge.as_slice())
-            .map(EdgeId::from_bytes)
+        let setup_id = <[u8; 32]>::try_from(request.setup_id.as_slice())
+            .map(SetupId::from_bytes)
             .map_err(|_| {
-                WireStatus::new(hellas_wire::WireCode::InvalidArgument, "invalid setup bond")
+                WireStatus::new(
+                    hellas_wire::WireCode::InvalidArgument,
+                    "invalid setup setup",
+                )
             })?;
-        match self.service(&context, bond)? {
+        match self.service(&context, setup_id)? {
             Some(service) => wt(service.exchange_setup(request, context)).await,
             None => wt(UnmountedWork.exchange_setup(request, context)).await,
         }
@@ -668,6 +760,20 @@ impl WorkSetupHandler for MountedSetup {
 }
 
 impl WorkHandler for MountedWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        match self.handler(&context, request.route.as_ref())? {
+            Some(service) => wt(service.agree_close(request, context)).await,
+            None => wt(UnmountedWork.agree_close(request, context)).await,
+        }
+    }
+
     async fn get_standing(
         &self,
         request: GetStandingRequest,
@@ -726,8 +832,7 @@ enum Driven {
     /// The channel this setup mounted, including the recovery authority
     /// needed to finish a job accepted before a process restart.
     Channel(Box<DrivenChannel>),
-    /// The setup ended, or its mount was refused. Nothing left to
-    /// drive.
+    /// The setup ended without a funded channel.
     Done,
 }
 
@@ -735,8 +840,11 @@ enum Driven {
 /// Live acceptance and recovery use the same journaled running marker.
 struct DrivenChannel {
     service: WorkService,
+    mounted: bool,
     descriptor: Option<WorkChannelDescriptor>,
     driver: Option<AcceptedWorkDriver>,
+    /// The operator, or a disabled paid policy, asked this provider to close.
+    close_requested: bool,
 }
 
 impl DrivenChannel {
@@ -746,9 +854,7 @@ impl DrivenChannel {
             .descriptor
             .as_ref()
             .ok_or(PaidProviderError::NoDescriptor)?;
-        if snapshot.query().bond_edge != descriptor.bond_edge()
-            || snapshot.query().payment_edge != Some(descriptor.channel().payment_edge())
-        {
+        if snapshot.query().edge != descriptor.channel().edge() {
             return Err(PaidProviderError::WrongSnapshot);
         }
         let ready = match descriptor.check_ready(&snapshot.observed_channel()) {
@@ -792,40 +898,90 @@ async fn drive_channel<T: TxSink + Sync>(
     channel: &DrivenChannel,
     snapshot: &WorkChannelSnapshot,
     sink: &T,
-    bond: &str,
+    setup: &str,
 ) -> (bool, bool) {
     let busy = match advance_paid_work_clock(&channel.service, snapshot, sink).await {
         Ok(progress) => {
-            debug!(bond, close = ?progress.close, "the channel advanced");
-            progress.bond_timeout.is_some()
-                || matches!(
-                    progress.close,
-                    hellas_channel::work_close::CloseProgress::Opened { .. }
-                        | hellas_channel::work_close::CloseProgress::Submitted { .. }
-                        | hellas_channel::work_close::CloseProgress::AdjudicationSubmitted { .. }
-                )
+            debug!(setup, close = ?progress, "the channel advanced");
+            matches!(
+                progress,
+                hellas_channel::work_close::CloseProgress::Opened { .. }
+                    | hellas_channel::work_close::CloseProgress::Submitted { .. }
+                    | hellas_channel::work_close::CloseProgress::ContestedSubmitted { .. }
+            )
         }
         Err(error) => {
             let _ = channel.service.suspend().await;
-            warn!(bond, %error, "this channel's close did not advance");
-            return (!error.source_failed(), false);
+            warn!(setup, %error, "this channel's close did not advance");
+            return (
+                !matches!(error, hellas_channel::work_close::CatchUpError::Source(_)),
+                false,
+            );
         }
     };
+    let busy =
+        busy || (channel.close_requested && start_close(channel, snapshot, sink, setup).await);
     if let Err(error) = channel.refresh(snapshot).await {
         let _ = channel.service.suspend().await;
-        debug!(bond, %error, "channel observation did not renew admission");
+        debug!(setup, %error, "channel observation did not renew admission");
     } else if let Err(error) = channel.resume_accepted().await {
-        warn!(bond, %error, "an accepted paid job did not resume");
+        warn!(setup, %error, "an accepted paid job did not resume");
     }
     (true, busy)
 }
 
+/// Opens this provider's close of a live, uncontested channel before its
+/// horizon, as the payer's close step does: the journal signs the Start, or
+/// returns the one it holds while that can still be included, and the clock
+/// resubmits a retained Start on later reads. Returns whether a Start is now
+/// in flight.
+async fn start_close<T: TxSink + Sync>(
+    channel: &DrivenChannel,
+    snapshot: &WorkChannelSnapshot,
+    sink: &T,
+    setup: &str,
+) -> bool {
+    let height = snapshot.block().height;
+    let open = snapshot.edge().is_some()
+        && snapshot.record().is_none()
+        && channel
+            .service
+            .with_state(|state| {
+                height < state.channel().payment_terms().horizon.get() && !state.signatures_frozen()
+            })
+            .await
+            .unwrap_or(false);
+    if !open {
+        return false;
+    }
+    match channel.service.prepare_close().await {
+        Ok(start) => match sink.submit(hellas_kernel::Tx::move_action(start)).await {
+            Ok(_) => {
+                info!(setup, "this provider started the channel's close");
+                true
+            }
+            Err(error) => {
+                warn!(setup, %error, "the channel's close start was not taken");
+                false
+            }
+        },
+        Err(hellas_channel::work_close::CloseError::Draining) => false,
+        Err(error) => {
+            warn!(setup, %error, "the channel's close could not start");
+            false
+        }
+    }
+}
+
 /// One setup journal on a clock.
 struct SetupClock {
-    /// The bond this journal stakes, so a log line names which one.
-    bond_edge: EdgeId,
-    /// The authenticated peer whose configured route names this bond.
-    /// Together with `bond_edge`, this is the journal's route identity;
+    history: Option<hellas_chain::work_view::CloseHistory>,
+    /// The validator a missing close history is being read from.
+    history_source: Option<hellas_chain::client::RemoteLightClient>,
+    /// The setup this journal stakes, so a log line names which one.
+    setup_id: SetupId,
+    /// The authenticated peer whose configured route names this setup.
+    /// Together with `setup_id`, this is the journal's route identity;
     /// `None` keeps an unconfigured owned journal on its close clock
     /// without making it a fallback service.
     route_peer: Option<PeerId>,
@@ -845,8 +1001,7 @@ impl Asked {
     fn query(&self) -> WorkChannelQuery {
         match self {
             Self::Setup(query) => WorkChannelQuery {
-                bond_edge: query.bond_edge,
-                payment_edge: query.payment_edge,
+                edge: query.edge,
                 funding: query.funding.clone(),
             },
             Self::Channel(query) => query.clone(),
@@ -865,14 +1020,16 @@ impl SetupClock {
             Driven::Channel(channel) => channel
                 .service
                 .with_state(|state| {
-                    Asked::Channel(WorkChannelQuery {
-                        bond_edge: state.channel().payment_terms().bond_edge,
-                        payment_edge: Some(state.channel().payment_edge()),
-                        funding: Default::default(),
+                    (!state.is_settled()).then(|| {
+                        Asked::Channel(WorkChannelQuery {
+                            edge: state.channel().edge(),
+                            funding: Default::default(),
+                        })
                     })
                 })
                 .await
-                .ok(),
+                .ok()
+                .flatten(),
             Driven::Done => None,
         }
     }
@@ -884,72 +1041,55 @@ impl SetupClock {
         asked: &Asked,
         snapshot: &WorkChannelSnapshot,
         sink: &T,
-        signer: &Secp256k1Signer,
+        config: &WorkRunnerConfig,
         work_mount: &MountedWork,
         setup_mount: &MountedSetup,
     ) -> bool
     where
         T: TxSink + Sync,
     {
-        let bond = hex::encode(self.bond_edge.to_bytes());
-        match check_certified_age(snapshot.certified_at_ms()) {
-            Ok(age) => debug!(
-                bond,
-                height = snapshot.block().height,
-                certified_age_ms = age.as_millis(),
-                "certified channel read"
-            ),
-            Err(error) => {
-                if let Driven::Channel(channel) = &self.driven {
-                    let _ = channel.service.suspend().await;
-                }
-                warn!(bond, %error, "the certified read is too old to act on");
-                return false;
-            }
-        }
+        let setup = hex::encode(self.setup_id.to_bytes());
         match (&mut self.driven, asked) {
             (Driven::Setup { service, policy }, Asked::Setup(query)) => {
                 let Some(read) = snapshot.finalized_setup(query) else {
                     return false;
                 };
                 let policy = policy.clone();
-                match service.advance_setup(&read, sink).await {
+                match service
+                    .advance_setup(&read, sink, config.context.current())
+                    .await
+                {
                     Ok(SetupAdvance {
                         progress,
                         mounted: Some(store),
                     }) => {
                         let origin = match progress {
-                            SetupProgress::Complete(origin)
-                            | SetupProgress::CloseOnly { origin, .. } => origin,
+                            SetupProgress::Complete(origin) => origin,
                             _ => {
-                                warn!(bond, "mounted channel has no verified setup origin");
+                                warn!(setup, "mounted channel has no verified setup origin");
                                 return true;
                             }
                         };
                         if let Err(error) = self
-                            .take_mount(store, signer, &policy, work_mount, origin)
+                            .take_mount(store, config, &policy, work_mount, origin)
                             .await
                         {
-                            warn!(bond, %error, "the mounted channel could not be bound");
-                            if !matches!(self.driven, Driven::Channel(_)) {
-                                self.driven = Driven::Done;
-                            }
+                            warn!(setup, %error, "the mounted channel could not be bound");
                             return true;
                         }
-                        // The read that completed the setup is the channel's
-                        // own first read: admit from it now rather than a poll
-                        // later, while the buyer is waiting on its first job.
+                        // Service close duties at the mounted cursor. New work
+                        // waits for a certified advance beyond this height.
                         let answered = match &self.driven {
                             Driven::Channel(channel) => {
                                 let (answered, busy) =
-                                    drive_channel(channel, snapshot, sink, &bond).await;
+                                    drive_channel(channel, snapshot, sink, &setup).await;
                                 self.busy = busy;
                                 answered
                             }
                             _ => true,
                         };
                         if let Some(peer) = self.route_peer
-                            && let Err(error) = setup_mount.clear(peer, self.bond_edge).await
+                            && let Err(error) = setup_mount.clear(peer, self.setup_id).await
                         {
                             warn!(%error, "setup could not be unmounted");
                         }
@@ -960,21 +1100,25 @@ impl SetupClock {
                             progress,
                             SetupProgress::Aborted(_) | SetupProgress::Faulted(_)
                         ) {
-                            warn!(bond, ?progress, "this setup ended with no channel to drive");
+                            warn!(
+                                setup,
+                                ?progress,
+                                "this setup ended with no channel to drive"
+                            );
                             self.driven = Driven::Done;
                         } else {
-                            debug!(bond, ?progress, "the setup advanced");
+                            debug!(setup, ?progress, "the setup advanced");
                         }
                         true
                     }
                     Err(error) => {
-                        warn!(bond, %error, "this setup did not advance");
+                        warn!(setup, %error, "this setup did not advance");
                         !matches!(error, SetupDriveError::Source(_))
                     }
                 }
             }
             (Driven::Channel(channel), Asked::Channel(_)) => {
-                let (answered, busy) = drive_channel(channel, snapshot, sink, &bond).await;
+                let (answered, busy) = drive_channel(channel, snapshot, sink, &setup).await;
                 self.busy = busy;
                 answered
             }
@@ -984,55 +1128,108 @@ impl SetupClock {
         }
     }
 
+    async fn retire_if_ended(
+        &mut self,
+        work_mount: &MountedWork,
+        setup_mount: &MountedSetup,
+        registry: &OfferRegistry,
+    ) {
+        if let Driven::Channel(channel) = &self.driven
+            && let Ok(Some(id)) = channel
+                .service
+                .with_state(|state| state.is_settled().then(|| state.channel().id()))
+                .await
+        {
+            if channel.mounted {
+                work_mount
+                    .mounted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+            }
+            if let Err(error) = channel.service.close().await {
+                warn!(%error, "settled channel could not be closed");
+            }
+            self.driven = Driven::Done;
+        }
+        if matches!(self.driven, Driven::Done) {
+            registry.lock().await.remove(&self.setup_id);
+            if let Some(peer) = self.route_peer
+                && let Err(error) = setup_mount.clear(peer, self.setup_id).await
+            {
+                warn!(%error, "ended setup could not be unmounted");
+            }
+        }
+    }
+
     /// Transfers the mounted store returned by setup, preserving its exclusive lock.
     async fn take_mount(
         &mut self,
         store: ChannelStore,
-        signer: &Secp256k1Signer,
+        config: &WorkRunnerConfig,
         policy: &ProviderChannelPolicy,
         mount: &MountedWork,
         origin: hellas_channel::work_store::SetupOrigin,
     ) -> Result<(), PaidProviderError> {
-        let bond = hex::encode(self.bond_edge.to_bytes());
+        let setup = hex::encode(self.setup_id.to_bytes());
         // Rebuild the descriptor from the retained policy and signed payment terms.
         let descriptor = {
             let channel = store.state().channel();
-            match policy.admit(channel.payment_edge(), channel.payment_terms().clone()) {
+            match policy.admit(channel.edge(), *channel.payment_terms()) {
                 Ok(descriptor) => Some(descriptor),
                 Err(error) => {
-                    warn!(bond, %error, "the mounted channel no longer satisfies its admission policy");
+                    warn!(setup, %error, "the mounted channel no longer satisfies its admission policy");
                     None
                 }
             }
         };
         debug!(
-            bond,
+            setup,
             height = origin.height,
             "the channel journal starts at its first sighting"
         );
-        let service = WorkService::close_only(CloseEndpoint::new(store, signer.clone())?);
+        let service = WorkService::close_only(
+            config.context.child("paid_channel"),
+            CloseEndpoint::new(store, config.settlement_key.clone())?,
+        );
         service.require_observer().await?;
+        let mounted = match self.route_peer {
+            Some(peer) => match mount.mount(peer, &service).await {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(setup, %error, "driving channel without its peer route");
+                    false
+                }
+            },
+            None => false,
+        };
         self.driven = Driven::Channel(Box::new(DrivenChannel {
-            service: service.clone(),
+            service,
+            mounted,
             descriptor,
             driver: mount.driver.clone(),
+            close_requested: false,
         }));
-        match self.route_peer {
-            Some(peer) => mount.mount(peer, &service).await?,
-            None => warn!(bond, "channel is driven without a peer route"),
-        }
         Ok(())
     }
 }
 
+type OfferRegistry = Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>;
+
 /// The clock, over every paid-work journal this node owns.
 pub struct WorkRunner {
+    health: hellas_channel::work::SourceHealth,
+    /// Every validator a missing close history may be asked of; `None` for
+    /// a clock that has only the source it is handed.
+    validators: Option<crate::work_config::WorkConfig>,
+    /// The owner's paid policy; disabling it closes every channel.
+    authority: Option<hellas_authority::node::NodeCoordinator>,
+    close_requests: tokio::sync::mpsc::UnboundedReceiver<CloseRequest>,
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
-    registry: BTreeMap<EdgeId, SetupService>,
+    registry: OfferRegistry,
     clocks: Vec<SetupClock>,
-    signer: Secp256k1Signer,
     work_mount: MountedWork,
     setup_mount: MountedSetup,
 }
@@ -1100,17 +1297,24 @@ impl WorkRunner {
         for setup in found
             .setups
             .into_iter()
-            .filter(|s| s.role == Role::Provider)
+            .filter(|s| s.side == hellas_kernel::Side::B)
         {
-            let store = SetupStore::open(
+            let mut store = SetupStore::open(
                 &config.journal_root(),
                 config.network(),
-                setup.bond_edge,
-                Role::Provider,
+                setup.setup_id,
+                hellas_kernel::Side::B,
                 &Secp256k1Verifier::new(),
             )
             .await?;
-            let recovered = match (
+            if matches!(
+                store.state().end(),
+                Some(SetupEnd::Aborted(_) | SetupEnd::Faulted(_))
+            ) {
+                store.close().await;
+                continue;
+            }
+            let mut recovered = match (
                 store.state().origin(),
                 store.state().close_descriptor(),
                 &setup_mount.2,
@@ -1118,7 +1322,7 @@ impl WorkRunner {
                 (Some(origin), Some(descriptor), Some(content)) => Box::pin(ChannelStore::recover(
                     &journal_root,
                     descriptor.channel().clone(),
-                    Role::Provider,
+                    hellas_kernel::Side::B,
                     content.clone(),
                     &Secp256k1Verifier::new(),
                 ))
@@ -1126,15 +1330,22 @@ impl WorkRunner {
                 .map(|store| (store, origin)),
                 _ => None,
             };
+            if let Some((channel, _)) = &mut recovered {
+                unmatched.remove(&ChannelStore::journal_key(channel.state().channel()));
+                if channel.state().is_settled() {
+                    channel.close().await?;
+                    store.close().await;
+                    continue;
+                }
+            }
             let (mut clock, service, policy) = Self::adopt_setup(&config, store, &setup_mount)?;
-            registry.insert(setup.bond_edge, service);
+            registry.insert(setup.setup_id, service);
             if let Some((store, origin)) = recovered {
-                unmatched.remove(&ChannelStore::journal_key(store.state().channel()));
                 clock
-                    .take_mount(store, &config.settlement_key, &policy, &work_mount, origin)
+                    .take_mount(store, &config, &policy, &work_mount, origin)
                     .await?;
                 if let Some(peer) = clock.route_peer {
-                    setup_mount.clear(peer, clock.bond_edge).await?;
+                    setup_mount.clear(peer, clock.setup_id).await?;
                 }
             }
             clocks.push(clock);
@@ -1148,14 +1359,17 @@ impl WorkRunner {
             .map_err(|_| MountError::Poisoned)?;
         let (sender, adopt) = tokio::sync::mpsc::channel(16);
         Ok(Self {
-            signer: config.settlement_key.clone(),
+            health: Default::default(),
+            validators: None,
+            authority: None,
+            close_requests: work_mount.close.attach(),
             clocks,
             work_mount,
             setup_mount,
             config,
             sender,
             adopt,
-            registry,
+            registry: Arc::new(tokio::sync::Mutex::new(registry)),
         })
     }
 
@@ -1168,13 +1382,18 @@ impl WorkRunner {
             .state()
             .offer()
             .ok_or(PaidProviderError::InvalidOffer)?;
-        if offer.offer().proposal.bond_terms().parties.maker().signer()
+        if offer
+            .offer()
+            .proposal
+            .parties()
+            .get(hellas_kernel::Side::B)
+            .signer()
             != config.settlement_key.party_key()
         {
             return Err(PaidProviderError::InvalidOffer);
         }
         let peer = PeerId::from_bytes(*peer);
-        let bond_edge = offer.offer().proposal.bond_edge();
+        let setup_id = offer.offer().proposal.setup_id();
         let policy = Box::new(offer.offer().policy.clone());
         if let Some(content) = &setup_mount.2 {
             store.set_content_store(content.clone());
@@ -1184,11 +1403,13 @@ impl WorkRunner {
             config.settlement_key.clone(),
             PaymentAdmission::Admits(policy.clone()),
         ));
-        setup_mount.mount(peer, bond_edge, &service)?;
+        setup_mount.mount(peer, setup_id, &service)?;
         Ok((
             SetupClock {
+                history: None,
+                history_source: None,
                 busy: false,
-                bond_edge,
+                setup_id,
                 route_peer: Some(peer),
                 driven: Driven::Setup {
                     service: service.clone(),
@@ -1206,13 +1427,11 @@ impl WorkRunner {
     /// so the caller redials another validator.
     pub async fn tick<S>(&mut self, source: &S) -> bool
     where
-        S: FinalizedWorkView + TxSink + Sync,
+        S: FinalizedWorkView + ChannelHistory + TxSink + Sync,
     {
         while let Ok(clock) = self.adopt.try_recv() {
             self.clocks.push(clock);
         }
-        self.clocks
-            .retain(|clock| !matches!(clock.driven, Driven::Done));
         let mut asked = Vec::new();
         for (index, clock) in self.clocks.iter().enumerate() {
             if let Some(question) = clock.asked().await {
@@ -1223,46 +1442,152 @@ impl WorkRunner {
             return true;
         }
         let queries = asked.iter().map(|(_, question)| question.query()).collect();
-        let snapshots =
-            match tokio::time::timeout(MAX_CERTIFIED_AGE, source.work_channel_snapshots(queries))
-                .await
-            {
-                Ok(Ok(snapshots)) => snapshots,
-                Ok(Err(error)) => {
+        // One deadline for the poll's read and every submission its steps
+        // make: a source that answers neither in time has failed.
+        let context = &*self.config.context;
+        let polled = context.current();
+        let answered_by = polled + OBSERVATION_MAX_AGE;
+        let snapshots = tokio::select! {
+            snapshots = source.work_channel_snapshots(queries) => match snapshots {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
                     warn!(%error, "the channels' certified read failed");
                     return false;
                 }
-                Err(_) => {
-                    warn!("the channels' certified read outlived its age bound");
-                    return false;
-                }
-            };
-        for ((index, question), snapshot) in asked.iter().zip(snapshots) {
-            let Some(snapshot) = snapshot else {
-                return false;
-            };
-            let Some(clock) = self.clocks.get_mut(*index) else {
-                continue;
-            };
-            let answered = clock
-                .tick(
-                    question,
-                    &snapshot,
-                    &BoundedSink(source),
-                    &self.signer,
-                    &self.work_mount,
-                    &self.setup_mount,
-                )
-                .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
-                .await;
-            self.work_mount.mounted_changed.send_modify(|_| {});
-            if !answered {
-                // The source failed: stop here and let the loop redial
-                // rather than wait it out once per journal.
+            },
+            () = context.sleep_until(answered_by) => {
+                warn!("the channels' certified read outlived its age bound");
                 return false;
             }
+        };
+        let mut complete = snapshots.len() == asked.len();
+        let tip = snapshots
+            .iter()
+            .flatten()
+            .max_by_key(|s| s.block().height)
+            .map(|s| (s.block().height, s.certified_at_ms()));
+        let mut reads = asked.into_iter().zip(snapshots).peekable();
+        let mut scheduled = Vec::new();
+        // The poll's walks share one deadline: a busy channel resumes next poll.
+        let walked_by = polled + OBSERVATION_SETUP_POLL;
+        for (index, clock) in self.clocks.iter_mut().enumerate() {
+            if !reads.peek().is_some_and(|((asked, _), _)| *asked == index) {
+                continue;
+            }
+            let Some(((_, question), Some(snapshot))) = reads.next() else {
+                complete = false;
+                continue;
+            };
+            let sink = BoundedSink(source, context, answered_by);
+            let config = &self.config;
+            let work_mount = &self.work_mount;
+            let setup_mount = &self.setup_mount;
+            let validators = self.validators.as_ref();
+            let registry = &self.registry;
+            scheduled.push(async move {
+                let mut snapshot = snapshot.into_inner();
+                if snapshot.edge().is_none()
+                    && let Driven::Channel(channel) = &clock.driven
+                {
+                    // Only this source contradicting the chain fails the
+                    // poll. Anything else stops this channel alone.
+                    let consumed = match channel
+                        .service
+                        .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
+                        .await
+                    {
+                        Ok(consumed) => consumed,
+                        Err(error) => {
+                            let _ = channel.service.suspend().await;
+                            warn!(%error, "channel absence could not be recorded");
+                            return true;
+                        }
+                    };
+                    match crate::paid_client::recover_close(
+                        &mut snapshot,
+                        &consumed,
+                        &mut clock.history,
+                        source,
+                        &mut clock.history_source,
+                        validators,
+                        context,
+                        walked_by,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            clock.busy = true;
+                            return true;
+                        }
+                        Err(error @ hellas_chain::work_view::CloseHistoryError::Inconsistent(_)) => {
+                            warn!(%error, "the source contradicts the chain");
+                            return false;
+                        }
+                        Err(error) => {
+                            let _ = channel.service.suspend().await;
+                            clock.busy = true;
+                            warn!(%error, "channel close history unavailable");
+                            return true;
+                        }
+                    }
+                }
+                let answered = clock
+                    .tick(&question, &snapshot, &sink, config, work_mount, setup_mount)
+                    .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
+                    .await;
+                clock.retire_if_ended(work_mount, setup_mount, registry).await;
+                work_mount.mounted_changed.send_modify(|_| {});
+                answered
+            });
         }
-        true
+        let answered = futures::future::join_all(scheduled)
+            .await
+            .into_iter()
+            .all(|ok| ok);
+        self.clocks
+            .retain(|clock| !matches!(clock.driven, Driven::Done));
+        let now = self.config.context.current();
+        let advancing = tip.is_some_and(|(height, stamp)| self.health.record(height, stamp, now));
+        complete && answered && advancing
+    }
+
+    /// Marks every channel to close once the owner has disabled the paid
+    /// policy, and each one an operator named.
+    async fn mark_closes(&mut self) {
+        let disabled = match &self.authority {
+            Some(authority) => matches!(
+                authority.paid_policy().await,
+                Ok(Some(policy)) if !policy.enabled
+            ),
+            None => false,
+        };
+        for clock in &mut self.clocks {
+            if let Driven::Channel(channel) = &mut clock.driven {
+                channel.close_requested |= disabled;
+            }
+        }
+        while let Ok(request) = self.close_requests.try_recv() {
+            self.answer_close(request).await;
+        }
+    }
+
+    /// Marks the named channel to close, answering whether this clock drives it.
+    async fn answer_close(&mut self, (id, reply): CloseRequest) {
+        let mut found = false;
+        for clock in &mut self.clocks {
+            if let Driven::Channel(channel) = &mut clock.driven
+                && channel
+                    .service
+                    .with_state(|state| state.channel().id() == id)
+                    .await
+                    .unwrap_or(false)
+            {
+                channel.close_requested = true;
+                found = true;
+            }
+        }
+        let _ = reply.send(found);
     }
 
     /// Suspends every channel's admission while no fresh read can arrive.
@@ -1277,36 +1602,48 @@ impl WorkRunner {
     /// Drives every journal over whatever `dial` connects to, redialling
     /// when a poll fails.
     ///
-    /// Every [`POLL`] — the interval the response window is sized for —
-    /// and every [`SETUP_POLL`] while a setup is waiting on an Open or a
-    /// channel has a contest live or a transaction in flight.
+    /// The shortest due channel interval determines the next shared poll.
     pub async fn run_over<S, D, F>(
         mut self,
         mut stop: oneshot::Receiver<()>,
         dial: D,
     ) -> Result<(), MountError>
     where
-        S: FinalizedWorkView + TxSink + Sync,
-        D: Fn() -> F,
-        F: core::future::Future<Output = Option<S>>,
+        S: FinalizedWorkView + ChannelHistory + TxSink + Sync,
+        D: Fn(u64) -> F,
+        F: core::future::Future<
+                Output = Option<(S, Option<hellas_chain::client::FinalizedBlocks>)>,
+            >,
     {
         let mut chain = None;
         loop {
+            self.mark_closes().await;
             if self.clocks.is_empty() {
                 tokio::select! {
                     biased;
                     _ = &mut stop => break,
                     Some(clock) = self.adopt.recv() => self.clocks.push(clock),
+                    Some(request) = self.close_requests.recv() => self.answer_close(request).await,
                 }
+                continue;
             }
             if chain.is_none() {
+                let mut cursor = 0;
+                for clock in &self.clocks {
+                    if let Driven::Channel(channel) = &clock.driven
+                        && let Ok(height) = channel.service.with_state(|s| s.cursor().0).await
+                    {
+                        cursor = cursor.max(height);
+                    }
+                }
+                let floor = self.health.reconnect_floor(cursor);
                 chain = tokio::select! {
                     biased;
                     _ = &mut stop => break,
-                    dialed = dial() => dialed,
+                    dialed = dial(floor) => dialed,
                 };
             }
-            if let Some(source) = chain.as_ref()
+            if let Some((source, _)) = chain.as_ref()
                 && !self.tick(source).await
             {
                 self.suspend_all().await;
@@ -1317,24 +1654,35 @@ impl WorkRunner {
                 .iter()
                 .any(|clock| clock.busy || matches!(clock.driven, Driven::Setup { .. }))
             {
-                SETUP_POLL
+                OBSERVATION_SETUP_POLL
             } else {
-                POLL
+                OBSERVATION_POLL
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class B/C: the certified-read poll the response window is sized for"
-            )]
-            let wait = tokio::time::sleep(poll);
+            let wait = self.config.context.sleep(poll);
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
                 Some(clock) = self.adopt.recv() => self.clocks.push(clock),
+                Some(request) = self.close_requests.recv() => self.answer_close(request).await,
+                Some(()) = async {
+                    use futures::StreamExt;
+                    self.clocks.iter().filter_map(|clock| match &clock.driven {
+                        Driven::Channel(channel) => Some(channel.service.defense_requested()),
+                        _ => None,
+                    }).collect::<futures::stream::FuturesUnordered<_>>().next().await
+                } => {},
+                Ok(()) = async {
+                    match chain.as_mut() {
+                        Some((_, Some(blocks))) => blocks.next().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {},
                 () = wait => {}
             }
         }
         self.adopt.close();
         while self.adopt.try_recv().is_ok() {}
+        self.close_requests.close();
         let result = self.unmount_all().await;
         info!("the paid-work clock stopped, and its journals are closed");
         result
@@ -1353,23 +1701,32 @@ impl WorkRunner {
 
     /// Binds the clock and the automatic offers to the configured chain.
     pub fn on_chain(
-        self,
+        mut self,
         chain: crate::work_config::WorkConfig,
         authority: hellas_authority::node::NodeCoordinator,
         provider: hellas_rpc::ProviderEnrollmentBundle,
         addresses: Vec<String>,
     ) -> ChainWorkRunner {
+        self.validators = Some(chain.clone());
+        self.authority = Some(authority.clone());
         let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
+        let chain = Arc::new(offers::OfferChain::new(
+            current.clone(),
+            self.config.context.child("offer_chain"),
+        ));
+        if self.work_mount.anchors.set(chain.clone()).is_err() {
+            panic!("paid anchor source already installed");
+        }
         self.setup_mount
             .1
             .set(AutomaticOffers::spawn(OfferAllocator {
-                needs_restart: Default::default(),
+                channels: self.work_mount.mounted.clone(),
                 config: self.config.clone(),
-                chain: offers::OfferChain::new(current.clone()),
+                chain,
                 authority,
                 provider,
                 settings: current,
-                registry: Arc::new(tokio::sync::Mutex::new(self.registry.clone())),
+                registry: self.registry.clone(),
                 adopt: self.sender.clone(),
                 mount: MountedSetup(
                     self.setup_mount.0.clone(),
@@ -1385,26 +1742,29 @@ impl WorkRunner {
     }
 }
 
-/// The chain a journal step submits to, with the same bound as a read.
+/// The chain a journal step submits to, until the deadline of the poll's read.
 ///
 /// One loop drives every journal, so a submission the source never answers
 /// would stall every channel's watcher behind it. A source that does not
-/// answer within [`MAX_CERTIFIED_AGE`] is a failed source: the step reports
-/// it and the loop redials.
-struct BoundedSink<'a, S>(&'a S);
+/// answer before the poll's deadline is a failed source: the step reports it
+/// and the loop redials.
+struct BoundedSink<'a, S>(
+    &'a S,
+    &'a commonware_runtime::tokio::Context,
+    std::time::SystemTime,
+);
 
 impl<S: TxSink + Sync> TxSink for BoundedSink<'_, S> {
     async fn submit(
         &self,
         tx: hellas_kernel::Tx,
     ) -> Result<hellas_rpc::SubmitTxOutcome, hellas_channel::work_close::BlockSourceError> {
-        tokio::time::timeout(MAX_CERTIFIED_AGE, self.0.submit(tx))
-            .await
-            .unwrap_or_else(|_| {
-                Err(hellas_channel::work_close::BlockSourceError::new(
-                    "the chain did not take the transaction within the certified-age bound",
-                ))
-            })
+        tokio::select! {
+            outcome = self.0.submit(tx) => outcome,
+            () = self.1.sleep_until(self.2) => Err(hellas_channel::work_close::BlockSourceError::new(
+                "the chain did not take the transaction within the certified-age bound",
+            )),
+        }
     }
 }
 
@@ -1425,8 +1785,10 @@ impl ChainWorkRunner {
     pub async fn run(self, stop: oneshot::Receiver<()>) -> Result<(), MountError> {
         let config = Mutex::new(self.settings.borrow().chain.clone());
         let current = Mutex::new(self.settings.subscribe());
+        let context = self.runner.config.context.clone();
+        let context = &*context;
         self.runner
-            .run_over(stop, || {
+            .run_over(stop, |floor| {
                 let config = match config.lock() {
                     Ok(mut config) => {
                         let mut current = current.lock().unwrap_or_else(|error| error.into_inner());
@@ -1439,8 +1801,12 @@ impl ChainWorkRunner {
                     Err(error) => error.into_inner().clone(),
                 };
                 async move {
-                    match crate::client_chain::connect_at(&config, MAX_CERTIFIED_AGE, 0).await {
-                        Ok(remote) => Some(WorkBlocks::new(remote)),
+                    let deadline = context.current() + OBSERVATION_MAX_AGE;
+                    match crate::client_chain::connect_at(&config, context, deadline, floor).await {
+                        Ok(remote) => {
+                            let blocks = remote.watch_finalized();
+                            Some((WorkBlocks::new(remote), Some(blocks)))
+                        }
                         Err(error) => {
                             warn!(%error, "no verified chain source answered");
                             None
@@ -1461,7 +1827,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_observation_keeps_the_original_proposal_waiting_for_finalized_progress() {
-        use hellas_channel::model::work::{PaidJobAuthorizationV2, PrivateRecord as _, work_id};
+        use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
         use hellas_channel::work::ClientChannel as _;
         let fixture = PaidFixture::new();
         let service = fixture.provider().await;
@@ -1474,28 +1840,42 @@ mod tests {
             )
             .await
             .unwrap();
-        let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+        let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
         let id = work_id(fixture.ready.channel(), &authorization);
         service.observe_ready(fixture.ready.clone()).await.unwrap();
         service.suspend().await.unwrap();
         let (wire, _upload) =
             crate::test_support::upload_paid_input(&fixture, &service, &client, &request).await;
         let mounted = MountedWorkService {
+            anchors: Default::default(),
             service: service.clone(),
             driver: None,
         };
-        let mut acceptance = Box::pin(wt(
-            mounted.accept_work(wire.clone(), TransportContext::default())
-        ));
+        // A task, so a lock the endpoint hands it is always taken up; a future
+        // polled once by hand would hold its place in the lock's queue.
+        let acceptance = tokio::spawn({
+            let (service, wire) = (service.clone(), wire.clone());
+            async move {
+                service
+                    .accept_with_anchor(&wire, None, |candidate| async move {
+                        hellas_channel::test_support::channel::certified(
+                            candidate == hellas_channel::test_support::channel::anchor_at(1),
+                        )
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::task::yield_now().await;
         assert!(
-            futures::poll!(&mut acceptance).is_pending(),
+            !acceptance.is_finished(),
             "stale observation must not abandon the signed proposal"
         );
         assert!(matches!(
             service.observe_ready(fixture.ready.clone()).await,
             Err(hellas_channel::work::EndpointError::ObservationStale)
         ));
-        assert!(futures::poll!(&mut acceptance).is_pending());
+        assert!(!acceptance.is_finished());
         assert_eq!(
             client
                 .with_state(|state| state.job_by_id(id).unwrap().phase())
@@ -1503,7 +1883,7 @@ mod tests {
                 .unwrap(),
             JobPhase::HalfSigned
         );
-        let observed = fixture.observed(2, hellas_kernel::PendingSlot::Absent);
+        let observed = fixture.observed(2, None);
         service
             .advance_close(&observed, &hellas_channel::test_support::channel::NullSink)
             .await
@@ -1512,7 +1892,7 @@ mod tests {
             .observe_ready(fixture.descriptor.check_ready(&observed).unwrap())
             .await
             .unwrap();
-        let response = acceptance.await.unwrap().response;
+        let response = acceptance.await.unwrap();
         assert_eq!(
             client
                 .client()
@@ -1532,7 +1912,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .with_state(|state| state.proposal_nonce_high_water())
+                .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
                 .await
                 .unwrap(),
             authorization.proposal_nonce
@@ -1643,6 +2023,7 @@ mod tests {
             service.observe_ready(fixture.ready.clone()).await.unwrap();
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
+                anchors: Default::default(),
                 service: service.clone(),
                 driver: None,
             };
@@ -1733,6 +2114,7 @@ mod tests {
             service.observe_ready(fixture.ready.clone()).await.unwrap();
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
+                anchors: Default::default(),
                 service: service.clone(),
                 driver: None,
             };
@@ -1747,17 +2129,17 @@ mod tests {
                 "expired" => {
                     let deadline = client
                         .with_state(|state| {
+                            let job = state.jobs().next().unwrap();
                             state
-                                .jobs()
-                                .next()
+                                .channel()
+                                .deadlines(job.authorization())
                                 .unwrap()
-                                .authorization()
-                                .acceptance_deadline
+                                .acceptance
+                                .get()
                         })
                         .await
                         .unwrap();
-                    let observed =
-                        fixture.observed(deadline + 1, hellas_kernel::PendingSlot::Absent);
+                    let observed = fixture.observed(deadline + 1, None);
                     service
                         .advance_close(&observed, &hellas_channel::test_support::channel::NullSink)
                         .await
@@ -1835,18 +2217,20 @@ mod tests {
         };
         let channel = DrivenChannel {
             service,
+            mounted: false,
             descriptor: Some(fixture.descriptor.clone()),
             driver: Some(driver),
+            close_requested: false,
         };
         assert!(channel.resume_accepted().await.unwrap());
 
         let mut reached = Vec::new();
         while reached.len() < accepted.len() {
             reached.push(
-                tokio::time::timeout(std::time::Duration::from_secs(5), dispatched.recv())
+                dispatched
+                    .recv()
                     .await
-                    .expect("every accepted job is dispatched")
-                    .unwrap(),
+                    .expect("every accepted job is dispatched"),
             );
         }
         reached.sort();
@@ -1904,7 +2288,7 @@ mod tests {
         }));
         assert!(poisoned.is_err());
         assert!(matches!(
-            setups.service(&context, fixture.descriptor.bond_edge()),
+            setups.service(&context, fixture.proposal.setup_id()),
             Err(MountError::Poisoned)
         ));
         assert!(matches!(

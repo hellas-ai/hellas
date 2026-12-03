@@ -204,6 +204,7 @@ mod tests {
     };
     use crate::{FetchAdaptorError, FetchCall, MockFetchProvider};
     use hellas_auth::Digest;
+    use hellas_channel::test_support::context;
     use hellas_rpc::{ContentId, InputCommitment, JsonBytes};
     use std::{
         pin::Pin,
@@ -423,6 +424,7 @@ mod tests {
         let mut policy = InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
+                    responses: None,
                     contract: contract.clone(),
                     route: FetchRoutePolicy::sealed_route("http", "fetch").unwrap(),
                     limits: FetchLimits {
@@ -504,7 +506,7 @@ mod tests {
                 arch: "gfx1151".into(),
             }));
         }
-        let executor = Executor::spawn_configured(config).await.unwrap();
+        let executor = Executor::spawn_configured(config, context()).await.unwrap();
         let (entered, started) = tokio::sync::oneshot::channel();
         let entered = std::sync::Mutex::new(Some(entered));
         let running = executor.clone();
@@ -535,12 +537,7 @@ mod tests {
                 first.await.unwrap()
             );
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            provider.started.notified(),
-        )
-        .await
-        .expect("first Fetch reached the provider");
+        provider.started.notified().await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         for revoked in [true, false] {
             let dispatched = Arc::new(AtomicBool::new(false));
@@ -554,7 +551,7 @@ mod tests {
                         prepare(&policy).request.runner_public_key,
                     )
                     .unwrap(),
-                std::time::Instant::now()
+                hellas_channel::test_support::current()
                     + if revoked {
                         std::time::Duration::from_secs(30)
                     } else {
@@ -587,6 +584,42 @@ mod tests {
         }
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
+
+        // A provider that stops answering ends at its execution timeout.
+        let mut stalled = policy.clone();
+        stalled.limits.execution_timeout_ms = 1;
+        let input = prepare(&stalled);
+        let events = executor
+            .execute(Admitted::new(
+                input.clone(),
+                stalled.limits,
+                CapacityDomain::Fetch,
+                (
+                    hellas_store::content::LocalStore::Memory(
+                        hellas_store::content::MemoryStore::new(
+                            hellas_store::content::Reservations::ram(
+                                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+                            ),
+                        ),
+                    ),
+                    hellas_store::content::Scope::Owner,
+                ),
+                WorkAdmission::payment(
+                    hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
+                        .unwrap()
+                        .public_key(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let output = input
+            .verify_output(&stalled, &caller.public_key(), &key.public_key(), &events)
+            .unwrap()
+            .output;
+        assert_eq!(
+            output.outcome,
+            Outcome::Failed(FailureReason::ExecutionTimeout)
+        );
 
         // Retained content lost after admission still yields an authenticated failure.
         let compute_policy = InvocationPolicy {
@@ -695,10 +728,12 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            let executor =
-                Executor::spawn_configured(ExecutorSpawnConfig::new(key.clone(), routes))
-                    .await
-                    .unwrap();
+            let executor = Executor::spawn_configured(
+                ExecutorSpawnConfig::new(key.clone(), routes),
+                context(),
+            )
+            .await
+            .unwrap();
             let input = prepare(&policy);
             let published = Arc::new(AtomicUsize::new(0));
             let observed = published.clone();
@@ -790,10 +825,12 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                let executor =
-                    Executor::spawn_configured(ExecutorSpawnConfig::new(key.clone(), routes))
-                        .await
-                        .unwrap();
+                let executor = Executor::spawn_configured(
+                    ExecutorSpawnConfig::new(key.clone(), routes),
+                    context(),
+                )
+                .await
+                .unwrap();
                 let input = prepare(&policy);
                 let events = executor
                     .execute(ticket(

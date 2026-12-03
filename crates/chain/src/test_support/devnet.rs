@@ -18,7 +18,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
-use commonware_runtime::{Handle, Supervisor as _};
+use commonware_runtime::{Clock as _, Handle, Supervisor as _};
 use hellas_kernel::{Auth, BlockHash, BlockHeight, CoinId, Context as KernelContext, PayloadHash};
 
 use crate::HellasBlock;
@@ -244,14 +244,8 @@ struct Tip {
     included: BTreeSet<Digest>,
 }
 
-/// The longest [`Devnet::keep_certifying`] lets the chain sit idle.
-///
-/// A paid watcher re-reads every `RESPONSE_WINDOW_MS / 16` and refuses a
-/// read whose block is `RESPONSE_WINDOW_MS / 8` old, as it must on a
-/// halted chain. A block at most a quarter of that poll old at each read
-/// leaves the rest of the bound for the read and the seal on a loaded host.
-const HEARTBEAT: std::time::Duration =
-    std::time::Duration::from_millis(hellas_kernel::RESPONSE_WINDOW_MS / 64);
+// Cadence for the test chain's empty-block producer.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Devnet {
     pub fn start(
@@ -379,6 +373,7 @@ impl Devnet {
                     endpoint,
                     database.clone(),
                     fixture.verifier.clone(),
+                    context.child("chain_sync"),
                 ));
 
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -392,7 +387,7 @@ impl Devnet {
                         consensus_info.clone(),
                     ),
                     events,
-                    crate::LightClientRpcState::default(),
+                    crate::LightClientRpcState::new(context.child("light_client")),
                 );
                 rpc.spawn(serve_light_client(listener, service));
 
@@ -625,6 +620,35 @@ impl Devnet {
             .client()
     }
 
+    /// `owner`'s holdings at the finalized tip, read through full node
+    /// `node`. No heartbeat seal lands during the read.
+    pub async fn holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        let _tip = self.sealer.tip.lock().await;
+        self.settled_holdings(node, owner).await
+    }
+
+    /// Holdings once full node `node` has executed the tip; a heartbeat seal
+    /// that landed just before the caller took the tip may still be executing.
+    async fn settled_holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        self.full_nodes[node]
+            .wait_ready()
+            .await
+            .expect("the full node is running")
+            .client()
+            .get_holdings(owner, None)
+            .await
+            .expect("the owner index answers")
+            .expect("the owner index has a finalized cursor")
+    }
+
     /// The last sealed block.
     pub fn head(&self) -> HellasBlock {
         self.sealer.head.lock().unwrap().clone()
@@ -641,23 +665,19 @@ impl Devnet {
     /// heartbeat stops between seals at shutdown.
     pub fn keep_certifying(&mut self) {
         let sealer = self.sealer.clone();
+        let context = self.context().child("heartbeat");
         let (stop, mut stopped) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
             loop {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "test fixture: the heartbeat is a wall-clock idle check"
-                )]
-                let idle = tokio::time::sleep(HEARTBEAT);
                 tokio::select! {
                     _ = stopped.changed() => return,
-                    () = idle => {},
+                    () = context.sleep(HEARTBEAT) => {},
                 }
                 let mut tip = sealer.tip.lock().await;
-                let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
+                let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
-                    sealer.seal(&mut tip, 0, false).await;
+                    sealer.seal(&context, &mut tip, false, now).await;
                 }
             }
         });
@@ -683,17 +703,31 @@ impl Devnet {
     /// asserts can rest on one validator's private opinion of the state.
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
-        self.seal_stamped(0)
+        Box::pin(async move {
+            let mut tip = self.sealer.tip.lock().await;
+            let context = self.context();
+            let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
+            self.sealer.seal(context, &mut tip, true, now).await
+        })
     }
 
-    /// [`Self::seal`], stamping the block no earlier than `not_before`.
-    pub fn seal_stamped(
+    /// The devnet's runtime, which proposer clocks read; teardown takes it.
+    fn context(&self) -> &Runtime {
+        self.runtime_guard
+            .as_ref()
+            .expect("a running devnet holds its runtime")
+    }
+
+    /// Finalizes the next block using the supplied proposer clock.
+    pub fn seal_at(
         &mut self,
-        not_before: u64,
+        timestamp: u64,
     ) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
             let mut tip = self.sealer.tip.lock().await;
-            self.sealer.seal(&mut tip, not_before, true).await
+            self.sealer
+                .seal(self.context(), &mut tip, true, timestamp)
+                .await
         })
     }
 
@@ -716,20 +750,10 @@ impl Devnet {
         false
     }
 
+    /// Advances the finalized chain through a channel deadline.
     pub async fn seal_through(&mut self, height: u64) {
         while self.height() < height {
             self.seal().await;
-        }
-    }
-
-    /// Seals one block stamped at or after `block_time_ms`, unless the head
-    /// already is: the way a test reaches a close deadline, which is block
-    /// time. One block, as when a live chain's next block lands after the
-    /// deadline, so the test's length does not depend on how fast this host
-    /// seals.
-    pub async fn seal_past(&mut self, block_time_ms: u64) {
-        if self.head().timestamp() < block_time_ms {
-            self.seal_stamped(block_time_ms).await;
         }
     }
 
@@ -750,14 +774,7 @@ impl Devnet {
         // The projection and the executed reads must name one block, so no
         // heartbeat seal may land between them.
         let _tip = self.sealer.tip.lock().await;
-        let Some(held) = self
-            .light_client(node)
-            .get_holdings(owner, None)
-            .await
-            .expect("the owner index answers")
-        else {
-            panic!("the owner index has a finalized cursor");
-        };
+        let held = self.settled_holdings(node, owner).await;
         assert!(
             held.holdings().is_some_and(|page| page.next.is_none()),
             "a devnet owner fits one holdings page"
@@ -823,7 +840,13 @@ impl Devnet {
 impl Sealer {
     /// Seals the next block on `tip`; with `include_mempool`, everything
     /// the validators' mempools have taken since the last block goes in.
-    async fn seal(&self, tip: &mut Tip, not_before: u64, include_mempool: bool) -> HellasBlock {
+    async fn seal(
+        &self,
+        context: &Runtime,
+        tip: &mut Tip,
+        include_mempool: bool,
+        now: u64,
+    ) -> HellasBlock {
         let mut fresh = Vec::new();
         let mut proposed = BTreeSet::new();
         for validator in self.validators.iter().filter(|_| include_mempool) {
@@ -840,7 +863,7 @@ impl Sealer {
         }
         tip.included.extend(proposed);
         tip.height += 1;
-        let timestamp = next_timestamp(&tip.head).max(not_before);
+        let timestamp = now.max(tip.head.timestamp());
 
         // The stamp is fixed before execution and the block is readable only
         // after it, so a block is born as old as its execution. Each
@@ -861,7 +884,6 @@ impl Sealer {
                         KernelContext::with_fees(
                             TEST_NETWORK,
                             BlockHeight::new(height),
-                            timestamp,
                             parent,
                             KERNEL_FEES,
                         ),
@@ -959,42 +981,32 @@ impl Sealer {
         }
         for node in &self.full_nodes {
             let mut progress = node.finalized();
-            tokio::time::timeout(crate::node::RECOVERY_TIMEOUT, async {
+            let caught_up = async {
                 while progress.borrow_and_update().executed_height() < tip.height {
                     progress.changed().await.unwrap();
                 }
                 node.wait_ready().await.unwrap();
-            })
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "full node at {:?} did not reach {}: {error}; {:?}",
+            };
+            tokio::select! {
+                () = caught_up => {}
+                () = context.sleep(crate::node::RECOVERY_TIMEOUT) => panic!(
+                    "full node at {:?} did not reach {} within one recovery cycle; {:?}",
                     *node.finalized().borrow(),
                     tip.height,
                     node.peer_registry()
-                )
-            });
+                ),
+            }
             assert_eq!(
                 node.view()
                     .unwrap()
                     .client()
-                    .get_state_root()
-                    .await
-                    .unwrap(),
-                Some(root)
+                    .committed_root_for_test()
+                    .await,
+                root
             );
         }
         block
     }
-}
-
-/// The stamp the block after `head` carries: never behind the local clock,
-/// so certified reads are as fresh as a live chain's, and at least one
-/// second after its parent, so a test reaches a block-time deadline by
-/// sealing rather than by waiting.
-fn next_timestamp(head: &HellasBlock) -> u64 {
-    let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
-    now.max(head.timestamp().saturating_add(1_000))
 }
 
 async fn stop(

@@ -147,8 +147,7 @@ impl ChannelModel {
                 Tx::Open {
                     funding,
                     terms,
-                    maker_auth: _,
-                    taker_auth: _,
+                    auth: _,
                 },
                 EventKind::EdgeOpened {
                     inputs: event_inputs,

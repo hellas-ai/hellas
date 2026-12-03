@@ -16,6 +16,43 @@ impl State {
         })
     }
 
+    /// An enabled paid offer for a Responses route carries the exact terms of
+    /// the configured resource it names. An offer without resource terms may
+    /// not use a shared resource's route.
+    pub(crate) fn check_paid_resource(&self) -> Result<(), NodeStoreError> {
+        use hellas_rpc::protocol::invocation::Admission;
+        let Some(stored) = self.paid_policy().filter(|p| p.enabled) else {
+            return Ok(());
+        };
+        let paid = &stored.policy.invocation_policy;
+        for entry in &paid.admissions {
+            let Admission::Fetch { admission } = entry else {
+                continue;
+            };
+            if admission.contract.schema() != hellas_rpc::FetchSchema::StatelessResponsesV1 {
+                continue;
+            }
+            let allowed = match &admission.responses {
+                Some(binding) => self
+                    .catalogue()
+                    .find(|resource| resource.resource == binding.resource)
+                    .is_some_and(|resource| resource.paid_invocation_policy() == *paid),
+                None => !self.catalogue().filter(|p| p.responses.is_some()).any(|resource| {
+                    resource.invocation_policy.admissions.iter().any(|candidate| {
+                        matches!(candidate, Admission::Fetch { admission: configured }
+                            if admission.contract == configured.contract && admission.route == configured.route)
+                    })
+                }),
+            };
+            if !allowed {
+                return Err(hellas_channel::model::work::PaidWorkError::Mismatch {
+                    field: "paid policy and configured shared Responses resource",
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
     pub fn resource(&self, id: ResourceId) -> Option<&GrantPolicy> {
         self.catalogue.get(&id)
     }

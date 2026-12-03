@@ -125,6 +125,10 @@ impl WorkBackend for IrohBackend {
         Ok(permit.retaining(reserved(inner, job, slot)))
     }
 
+    async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+        self.execute_stream(input, Arc::new(|_| Ok(()))).await
+    }
+
     async fn execute_stream(
         &self,
         input: Admitted,

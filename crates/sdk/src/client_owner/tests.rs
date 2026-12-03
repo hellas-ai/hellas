@@ -1,8 +1,8 @@
 use super::*;
 use hellas_chain::test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run};
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_kernel::{Payout, Secp256k1Signer, SoftPasskey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 struct Approval {
     key: SoftPasskey,
@@ -138,15 +138,12 @@ fn owner_state_uses_the_consensus_digest() {
 async fn sealing<T>(devnet: &mut Devnet, work: impl Future<Output = T>) -> T {
     tokio::pin!(work);
     loop {
-        tokio::select! { output = &mut work => return output, () = tokio::time::sleep(Duration::from_millis(500)) => {} }
+        tokio::select! { output = &mut work => return output, () = commonware_runtime::Clock::sleep(&hellas_channel::test_support::context(), Duration::from_millis(500)) => {} }
         let seal = devnet.seal();
         tokio::pin!(seal);
         tokio::select! { output = &mut work => { seal.await; return output }, _ = &mut seal => {} }
     }
 }
-// Funding waits for finality the test drives; how long that takes under load
-// is not the property, so the deadline is the hang guard, not RECOVERY_TIMEOUT.
-const FUNDING_DEADLINE: Duration = HANG_GUARD;
 #[test]
 fn durable_funding_retries_one_signature_and_reserves_other_providers() {
     run(|runtime| {
@@ -181,7 +178,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                         provider(3),
                         200,
                         FundingControls {
-                            deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                             approval: Some(&Deny),
                             before_sign: None,
                         },
@@ -198,7 +194,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     200,
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     },
@@ -218,7 +213,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     200,
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     },
@@ -268,7 +262,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     200,
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     },
@@ -297,7 +290,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     [7; 16],
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     },
@@ -314,7 +306,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     200,
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     }
@@ -324,7 +315,6 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     provider(3),
                     200,
                     FundingControls {
-                        deadline: crate::client_chain::Deadline::after(FUNDING_DEADLINE),
                         approval: Some(&gate),
                         before_sign: None,
                     }
@@ -337,8 +327,8 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             let (second, third) = sealing(&mut devnet, async {
                 tokio::join!(
-                    owner.fund(&chain, provider(4), 200, FUNDING_DEADLINE),
-                    owner.fund(&chain, provider(5), 200, FUNDING_DEADLINE)
+                    owner.fund(&chain, provider(4), 200),
+                    owner.fund(&chain, provider(5), 200)
                 )
             })
             .await;
@@ -346,7 +336,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             let third = third.unwrap();
             let coins: BTreeSet<_> = [first, second, third]
                 .into_iter()
-                .map(|funding| funding.maker().as_slice()[0])
+                .map(|funding| funding.get(hellas_kernel::Side::A).as_slice()[0])
                 .collect();
             assert_eq!(
                 coins.len(),
@@ -362,7 +352,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             for id in coins {
                 let coin = snapshot.coin(id).unwrap().expect("coin");
                 assert_eq!(coin.value, 200);
-                assert_eq!(coin.delegate, Some(delegate().into()));
+                assert_eq!(coin.delegate(), Some(delegate().into()));
             }
             devnet.shutdown().await;
         })
@@ -409,7 +399,7 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
             let approval = Arc::new(Approval::new());
             approval.pause.store(true, Ordering::SeqCst);
             let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
-            let funding = owner.fund(&chain, provider(3), 300, FUNDING_DEADLINE);
+            let funding = owner.fund(&chain, provider(3), 300);
             tokio::pin!(funding);
             tokio::select! { result = &mut funding => panic!("approval was not held: {result:?}"), () = approval.entered.notified() => {} }
             let competing = OwnerReshape::prepare(
@@ -417,7 +407,7 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                 devnet.network(),
                 OWNER.key().into_kernel(),
                 &ids.as_slice()[..1],
-                Some(
+                hellas_kernel::CoinDelegation::Plain(
                     Secp256k1Signer::from_secret_scalar([0x22; 32])
                         .unwrap()
                         .party_key(),
@@ -450,32 +440,33 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                     .iter()
                     .any(|(_, record, _)| record.state == FundingState::Conflicted)
             );
-            let other = sealing(
-                &mut devnet,
-                owner.fund(&chain, provider(4), 100, FUNDING_DEADLINE),
-            )
-            .await
-            .unwrap();
+            let other = sealing(&mut devnet, owner.fund(&chain, provider(4), 100))
+                .await
+                .unwrap();
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             let found = chain
-                .get_objects(other.maker().iter().copied().map(ObjectKey::Coin).collect())
+                .get_objects(
+                    other
+                        .get(hellas_kernel::Side::A)
+                        .iter()
+                        .copied()
+                        .map(ObjectKey::Coin)
+                        .collect(),
+                )
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(
                 other
-                    .maker()
+                    .get(hellas_kernel::Side::A)
                     .iter()
                     .filter(|id| found.coin(**id).unwrap().is_some())
                     .count(),
                 1
             );
-            let retry = sealing(
-                &mut devnet,
-                owner.fund(&chain, provider(3), 100, FUNDING_DEADLINE),
-            )
-            .await
-            .unwrap();
+            let retry = sealing(&mut devnet, owner.fund(&chain, provider(3), 100))
+                .await
+                .unwrap();
             assert_ne!(
                 retry, other,
                 "the conflicted provider can approve fresh, unreserved change"

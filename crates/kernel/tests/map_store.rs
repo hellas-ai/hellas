@@ -29,13 +29,11 @@ const TIMEOUT: BlockHeight = BlockHeight::new(2);
 const TIMEOUT_CONTEXT: Context = Context::new(
     support::NETWORK,
     TIMEOUT,
-    TIMEOUT.get() * 1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 const CONTEXT: Context = Context::new(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
 );
 
@@ -71,7 +69,7 @@ fn map_store_round_trip() {
             hellas_kernel::Authority::Owner,
         ),
     );
-    let resolve = Tx::close(edge, Proof::timeout(terms, None), outputs);
+    let resolve = Tx::close(edge, Proof::timeout(terms), outputs);
 
     let mut state = map_state([
         Genesis::coin(maker_coin, maker, 10),
@@ -136,7 +134,7 @@ fn map_store_handles_long_chain() {
             ),
         );
         let outputs = payouts(maker, taker, 7, 8);
-        let resolve = Tx::close(edge, Proof::timeout(terms.clone(), None), outputs.clone());
+        let resolve = Tx::close(edge, Proof::timeout(terms.clone()), outputs.clone());
         // The two payout coins from this resolve become the next open's
         // funding. Compute them before consuming `resolve`.
         let resolved_outputs = Tx::close_output_ids(edge, &outputs);
@@ -309,7 +307,7 @@ fn scenario() -> (State<MapStore>, Tx, Tx, EdgeId) {
             hellas_kernel::Authority::Owner,
         ),
     );
-    let close = Tx::close(edge, Proof::timeout(terms, None), outputs);
+    let close = Tx::close(edge, Proof::timeout(terms), outputs);
     let state = map_state([
         Genesis::coin(maker_coin, maker, 10),
         Genesis::coin(taker_coin, taker, 5),

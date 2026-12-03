@@ -20,8 +20,6 @@ mod close;
 mod op;
 #[path = "channel/open.rs"]
 mod open;
-#[path = "channel/work.rs"]
-mod work;
 
 use support::l1::{
     self, CONTEXT, EdgeKey, MAKER, MAKER_ID as MAKER_COIN, OpenKey, PARTIES, PROTOCOL, TAKER,
@@ -42,21 +40,18 @@ use hellas_kernel::{
 const FEE_CONTEXT: Context = Context::with_fees(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
     Fees::new(3, 0, 0, 0),
 );
 const RESOURCE_CONTEXT: Context = Context::with_fees(
     support::NETWORK,
     BlockHeight::new(1),
-    1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
     Fees::new(1, 3, 0, 3),
 );
 const RESOURCE_TIMEOUT_CONTEXT: Context = Context::with_fees(
     support::NETWORK,
     TIMEOUT,
-    TIMEOUT.get() * 1_000,
     BlockHash::from_bytes([0; BlockHash::LENGTH]),
     Fees::new(1, 3, 0, 3),
 );
@@ -98,11 +93,11 @@ fn terms_paying(maker: u64, taker: u64) -> Terms {
 }
 
 fn proof() -> Proof {
-    Proof::timeout(basic_terms(), None)
+    Proof::timeout(basic_terms())
 }
 
 fn other_proof() -> Proof {
-    Proof::timeout(other_terms_value(), None)
+    Proof::timeout(other_terms_value())
 }
 
 fn mutual_proof(input: EdgeId, outputs: &List<Payout, MAX_EDGE_OUTPUTS>) -> Proof {

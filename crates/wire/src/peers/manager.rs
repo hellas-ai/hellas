@@ -43,6 +43,10 @@ impl PeerManager {
         Self::with_config(PeerRegistryConfig::default())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the origin of peer RTTs and bookkeeping timestamps; wire is wasm-portable and holds no runtime clock"
+    )]
     pub fn with_config(config: PeerRegistryConfig) -> Self {
         Self {
             registry: Arc::new(Mutex::new(PeerRegistry::with_config(config))),
@@ -58,7 +62,17 @@ impl PeerManager {
     /// manual clock changes. All timestamps stored in `PeerEntry` and used
     /// for admission/EMA/eviction are produced by this method.
     pub fn now_ms(&self) -> u64 {
-        u64::try_from(Instant::now().duration_since(self.base).as_millis()).unwrap_or(u64::MAX)
+        millis(self.elapsed())
+    }
+
+    /// Time since this manager was constructed: the one clock reading every
+    /// timestamp and RPC duration it records derives from.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the origin of peer RTTs and bookkeeping timestamps; wire is wasm-portable and holds no runtime clock"
+    )]
+    fn elapsed(&self) -> Duration {
+        Instant::now().duration_since(self.base)
     }
 
     /// Wakes after every registry write that can change which peers are
@@ -216,7 +230,8 @@ impl PeerManager {
         kind: RequestKind,
         observation: RpcObservation,
     ) -> Result<RpcPermitGuard, PeerManagerError> {
-        let now = self.now_ms();
+        let started = self.elapsed();
+        let now = millis(started);
         let permit = self.write(|registry| {
             registry.apply(
                 now,
@@ -232,7 +247,7 @@ impl PeerManager {
         Ok(RpcPermitGuard {
             manager: self.clone(),
             permit: Some(permit),
-            started: Instant::now(),
+            started,
             observation,
         })
     }
@@ -263,7 +278,7 @@ impl PeerManager {
                 })) => {
                     #[expect(
                         clippy::disallowed_methods,
-                        reason = "admission backpressure: wait for token refill before sending an RPC"
+                        reason = "waits for the peer's admission tokens to refill; native-only, but wire takes no runtime context"
                     )]
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
@@ -405,37 +420,47 @@ impl RpcObservation {
 pub struct RpcPermitGuard {
     manager: PeerManager,
     permit: Option<Permit>,
-    started: Instant,
+    /// The manager's elapsed time when the permit was granted.
+    started: Duration,
     observation: RpcObservation,
 }
 
 impl RpcPermitGuard {
     pub fn finish_ok(&mut self) {
-        self.observe_completed_service();
-        self.release(Outcome::ok(duration_ms(self.started.elapsed())));
+        let now = self.manager.elapsed();
+        self.observe_completed_service(now);
+        self.release(now, Outcome::ok(self.rtt_ms(now)));
     }
 
     pub fn finish_err(&mut self, error: impl Into<String>) {
-        self.observe_completed_service();
-        self.release(Outcome::Err {
-            rtt_ms: Some(duration_ms(self.started.elapsed())),
+        let now = self.manager.elapsed();
+        self.observe_completed_service(now);
+        let outcome = Outcome::Err {
+            rtt_ms: Some(self.rtt_ms(now)),
             error: error.into(),
-        });
+        };
+        self.release(now, outcome);
     }
 
     /// Record failure before the transport established a peer-authenticated RPC.
     pub fn finish_connect_err(&mut self, error: impl Into<String>) {
-        self.release(Outcome::Err {
-            rtt_ms: Some(duration_ms(self.started.elapsed())),
+        let now = self.manager.elapsed();
+        let outcome = Outcome::Err {
+            rtt_ms: Some(self.rtt_ms(now)),
             error: error.into(),
-        });
+        };
+        self.release(now, outcome);
     }
 
-    fn observe_completed_service(&self) {
+    fn rtt_ms(&self, now: Duration) -> f64 {
+        duration_ms(now - self.started)
+    }
+
+    fn observe_completed_service(&self, now: Duration) {
         let Some(permit) = self.permit.as_ref() else {
             return;
         };
-        let now = self.manager.now_ms();
+        let now = millis(now);
         // Completion notifications go via `apply_completion` so a peer
         // forgotten mid-RPC stays tombstoned — the subsequent `release`
         // must be free to purge the entry. Plain `apply` would revive.
@@ -459,21 +484,22 @@ impl RpcPermitGuard {
         });
     }
 
-    fn release(&mut self, outcome: Outcome) {
+    fn release(&mut self, now: Duration, outcome: Outcome) {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        let now = self.manager.now_ms();
-        if let Ok(mut registry) = self.manager.lock() {
-            registry.release(now, permit, outcome);
-        }
+        self.manager
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(millis(now), permit, outcome);
         self.manager.released.send_replace(());
     }
 }
 
 impl Drop for RpcPermitGuard {
     fn drop(&mut self) {
-        self.release(Outcome::Cancelled);
+        self.release(self.manager.elapsed(), Outcome::Cancelled);
     }
 }
 
@@ -483,6 +509,10 @@ pub enum PeerManagerError {
     Unavailable,
     #[error(transparent)]
     Admission(#[from] AcquireDenied),
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 pub(super) fn duration_ms(duration: Duration) -> f64 {

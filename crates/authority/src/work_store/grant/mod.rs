@@ -6,7 +6,7 @@ mod catalogue;
 mod checkpoint;
 mod client;
 mod codec;
-mod delivery;
+pub(crate) mod delivery;
 mod execution;
 pub mod refusal;
 pub(crate) use administration::{BindRecord, WorkMutation, WorkRecord};
@@ -68,7 +68,7 @@ pub enum NodeStoreError {
     #[error("admission refused at {0:?}")]
     Refused(hellas_admission::Refusal),
     #[error(transparent)]
-    Resource(#[from] crate::model::grant::resource::TemplateError),
+    Resource(#[from] hellas_rpc::protocol::invocation::fetch::TemplateError),
     #[error(transparent)]
     Input(#[from] hellas_channel::model::work::PaidWorkError),
     #[error("malformed grant journal state")]

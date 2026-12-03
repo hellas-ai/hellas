@@ -8,6 +8,15 @@ pub fn configure(config: &mut prost_build::Config, fds: &FileDescriptorSet, out:
         .iter()
         .find(|f| f.name() == "hellas/chain/v1/edge_index.proto")
         .expect("EdgeIndex schema");
+    config.enum_attribute(
+        ".hellas.chain.v1.EdgeIndexExecutionState",
+        "#[derive(::serde::Serialize, ::serde::Deserialize)] #[serde(rename_all = \"snake_case\")]",
+    );
+    config.field_attribute(
+        ".hellas.chain.v1.EdgeIndexIndexerStatus.state",
+        "#[serde(with = \"crate::edge_index::execution_state\")]",
+    );
+    config.boxed(".hellas.chain.v1.EdgeIndexPublicTerms.terms.channel");
     let mut aliases = String::new();
     for message in &file.message_type {
         let name = message.name();
@@ -31,6 +40,9 @@ pub fn configure(config: &mut prost_build::Config, fds: &FileDescriptorSet, out:
                 );
             }
             let adapter = match field.r#type() {
+                Type::Uint64 if field.proto3_optional.unwrap_or(false) => {
+                    Some("optional_decimal_u64")
+                }
                 Type::Uint64 => Some("decimal_u64"),
                 Type::Bytes if field.proto3_optional.unwrap_or(false) => {
                     Some("optional_base64_bytes")

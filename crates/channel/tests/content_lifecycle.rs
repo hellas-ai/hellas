@@ -1,7 +1,7 @@
 use hellas_channel::{
     model::work::{encode_transcript, result_digest, signing_hash, work_id},
     test_support::channel as fixture,
-    work_store::{ChannelRecord, ChannelStore, Role},
+    work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
@@ -22,7 +22,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         &fixture::work_policy(),
         &fixture::manifest(),
         &environment,
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let initial = Tree::new(
@@ -69,8 +69,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     let mut journal = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready.channel().clone(),
-        fixture::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
         &verifier,
@@ -84,7 +83,8 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         &mut journal,
         ChannelRecord::JobProposed {
             authorization,
-            client_signature: fixture::client().sign(signing_hash(work)),
+            client_signature: fixture::client()
+                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
             prepared_input: input.into(),
             retained_tree: None,
         },
@@ -94,7 +94,8 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         &mut journal,
         ChannelRecord::JobAccepted {
             work_id: work,
-            provider_signature: fixture::provider().sign(signing_hash(work)),
+            provider_signature: fixture::provider()
+                .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
             retained_tree: None,
         },
     )
@@ -160,7 +161,8 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         .commit(
             ChannelRecord::JobAccepted {
                 work_id: work,
-                provider_signature: fixture::provider().sign(signing_hash(work)),
+                provider_signature: fixture::provider()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
                 retained_tree: Some(initial_root),
             },
             &verifier,
@@ -195,11 +197,12 @@ async fn pending_upload_fixture() -> (
 ) {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+    let journal =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::ProviderEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
@@ -210,11 +213,11 @@ async fn pending_upload_fixture() -> (
         )),
         authorization: authorization.encode(),
         client_signature: fixture::client()
-            .sign(signing_hash(work))
+            .sign(fixture::job_consent(work, hellas_kernel::Side::A))
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let (_, frames) = fixture::input_uploads(
@@ -226,13 +229,12 @@ async fn pending_upload_fixture() -> (
 }
 
 async fn wait_for_pending_cleanup(node: &DiskStore) {
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while node.stats().unwrap().outstanding != 0 || node.stats().unwrap().used != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().objects, 0);
 }
 
@@ -277,12 +279,8 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
                 .unwrap(),
             "stopped" => service.stop().await.unwrap(),
             "expired" => {
-                fixture::observe_service(
-                    &service,
-                    fixture::authorization().acceptance_deadline + 1,
-                    hellas_kernel::PendingSlot::Absent,
-                )
-                .await
+                fixture::observe_service(&service, fixture::deadlines().acceptance.get() + 1, None)
+                    .await
             }
             _ => unreachable!(),
         }
@@ -293,11 +291,7 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
             connection.cancel();
         } else {
             assert!(
-                tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, upload.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_err(),
+                upload.next().await.unwrap().is_err(),
                 "{end} must end the input upload"
             );
         }
@@ -507,7 +501,8 @@ async fn cancelling_initial_admission_waits_for_its_core_effect_and_cleans_the_a
 async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_without_its_body() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let mut journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+    let mut journal =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
@@ -516,7 +511,8 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         &mut journal,
         ChannelRecord::JobProposed {
             authorization,
-            client_signature: fixture::client().sign(signing_hash(work)),
+            client_signature: fixture::client()
+                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
             prepared_input: bytes.into(),
             retained_tree: None,
         },
@@ -538,8 +534,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
     let journal = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready.channel().clone(),
-        fixture::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
         &Secp256k1Verifier::new(),
@@ -563,8 +558,8 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         (0, 0)
     );
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::ProviderEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     use hellas_channel::model::work::PrivateRecord;
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
@@ -573,11 +568,11 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         )),
         authorization: authorization.encode(),
         client_signature: fixture::client()
-            .sign(signing_hash(work))
+            .sign(fixture::job_consent(work, hellas_kernel::Side::A))
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let accepted = fixture::accept_uploaded_service(&service, &request).await;
@@ -602,7 +597,8 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
 async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_charge() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let mut journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+    let mut journal =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
@@ -618,18 +614,25 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .await
         .unwrap();
     let body = node
-        .open_staged(&scope, authorization.input_content)
+        .open_staged(
+            &scope,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
+        )
         .await
         .unwrap()
         .unwrap()
-        .read_all(authorization.input_content, &node.ram_pool())
+        .read_all(
+            hellas_channel::model::work::rpc_content(authorization.input_content),
+            &node.ram_pool(),
+        )
         .await
         .unwrap();
     journal
         .commit(
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: fixture::client().sign(signing_hash(work)),
+                client_signature: fixture::client()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
                 prepared_input: body,
                 retained_tree: None,
             },
@@ -637,10 +640,10 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         )
         .await
         .unwrap();
-    assert_eq!(node.ram_pool().held(), authorization.input_content.bytes());
+    assert_eq!(node.ram_pool().held(), authorization.input_content.bytes);
     let service = hellas_channel::work::WorkService::new(
-        hellas_channel::work::ProviderEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap(),
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
     );
     use hellas_channel::model::work::PrivateRecord;
     let wire = hellas_rpc::pb::work::AcceptWorkRequest {
@@ -649,11 +652,11 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         )),
         authorization: authorization.encode(),
         client_signature: fixture::client()
-            .sign(signing_hash(work))
+            .sign(fixture::job_consent(work, hellas_kernel::Side::A))
             .as_bytes()
             .to_vec(),
         prepared_input: hellas_rpc::protocol::content::encode_reference(
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
     let (_, frames) = fixture::fixture_uploads(ready.channel(), &wire);
@@ -771,7 +774,7 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
     )
     .await
     .unwrap();
-    let response = service.accept(&request, None).await;
+    let response = service.accept(&request, None).await.unwrap();
     assert!(
         matches!(
             response.outcome,
@@ -781,13 +784,12 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
     );
     assert_eq!(service.content_upload_count().await.unwrap(), 1);
     connection.cancel();
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let work = work_id(fixture::ready().channel(), &fixture::authorization());
     let _input = service
         .begin_run(work, &service.readiness().await.unwrap())
@@ -799,7 +801,7 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
 
 #[tokio::test]
 async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recovery() {
-    for role in [Role::Client, Role::Provider] {
+    for role in [hellas_kernel::Side::A, hellas_kernel::Side::B] {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
         let mut journal = fixture::store_at(root.path(), &ready, role, fixture::CURSOR).await;
@@ -812,18 +814,20 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             &mut journal,
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: fixture::client().sign(signing_hash(work)),
+                client_signature: fixture::client()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
                 prepared_input: bytes.clone().into(),
                 retained_tree: None,
             },
         )
         .await;
-        if role == Role::Provider {
+        if role == hellas_kernel::Side::B {
             fixture::commit(
                 &mut journal,
                 ChannelRecord::JobAccepted {
                     work_id: work,
-                    provider_signature: fixture::provider().sign(signing_hash(work)),
+                    provider_signature: fixture::provider()
+                        .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
                     retained_tree: None,
                 },
             )
@@ -850,7 +854,8 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             &mut journal,
             ChannelRecord::JobAccepted {
                 work_id: work,
-                provider_signature: fixture::provider().sign(signing_hash(work)),
+                provider_signature: fixture::provider()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
                 retained_tree: None,
             },
         )
@@ -866,13 +871,13 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             &fixture::work_policy(),
             &fixture::manifest(),
             &fixture::environment().canonical_bytes().unwrap(),
-            authorization.input_content,
+            hellas_channel::model::work::rpc_content(authorization.input_content),
         )
         .unwrap();
         let (local, scope) = journal
             .open_content(
                 work,
-                authorization.retention,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
                 closure.clone(),
                 fixture::work_policy().limits.max_upload_bytes,
             )
@@ -880,7 +885,11 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             .unwrap();
         assert!(
             local
-                .open_verified(&scope, authorization.input_content, None)
+                .open_verified(
+                    &scope,
+                    hellas_channel::model::work::rpc_content(authorization.input_content),
+                    None
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -902,7 +911,6 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         let mut journal = ChannelStore::open(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            fixture::settlement(),
             role,
             fixture::origin(),
             node.clone(),
@@ -921,7 +929,7 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         let (local, scope) = journal
             .open_content(
                 work,
-                authorization.retention,
+                hellas_rpc::Retention::from(authorization.retention.should_retain()),
                 closure,
                 fixture::work_policy().limits.max_upload_bytes,
             )
@@ -929,7 +937,11 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
             .unwrap();
         assert!(
             local
-                .open_verified(&scope, authorization.input_content, None)
+                .open_verified(
+                    &scope,
+                    hellas_channel::model::work::rpc_content(authorization.input_content),
+                    None
+                )
                 .await
                 .unwrap()
                 .is_none()
@@ -941,7 +953,8 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
 async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_output_allowance() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let mut journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+    let mut journal =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
@@ -951,7 +964,8 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
         &mut journal,
         ChannelRecord::JobProposed {
             authorization,
-            client_signature: fixture::client().sign(signing_hash(work)),
+            client_signature: fixture::client()
+                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
             prepared_input: input.into(),
             retained_tree: None,
         },
@@ -961,7 +975,8 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
         &mut journal,
         ChannelRecord::JobAccepted {
             work_id: work,
-            provider_signature: fixture::provider().sign(signing_hash(work)),
+            provider_signature: fixture::provider()
+                .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
             retained_tree: None,
         },
     )
@@ -970,13 +985,13 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
         &fixture::work_policy(),
         &fixture::manifest(),
         &fixture::environment().canonical_bytes().unwrap(),
-        authorization.input_content,
+        hellas_channel::model::work::rpc_content(authorization.input_content),
     )
     .unwrap();
     let (local, scope) = journal
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure.clone(),
             fixture::work_policy().limits.max_upload_bytes,
         )
@@ -994,8 +1009,7 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     let mut reopened = ChannelStore::open_existing(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready.channel().clone(),
-        fixture::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
         &Secp256k1Verifier::new(),
@@ -1009,7 +1023,11 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     );
     assert!(
         local
-            .open_verified(&scope, authorization.input_content, None)
+            .open_verified(
+                &scope,
+                hellas_channel::model::work::rpc_content(authorization.input_content),
+                None
+            )
             .await
             .unwrap()
             .is_some()
@@ -1017,7 +1035,7 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     let (_, again) = reopened
         .open_content(
             work,
-            authorization.retention,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
             closure,
             fixture::work_policy().limits.max_upload_bytes,
         )
@@ -1040,7 +1058,8 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
 async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let mut journal = fixture::store_at(root.path(), &ready, Role::Provider, fixture::CURSOR).await;
+    let mut journal =
+        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
     let node = journal.content_store();
     let mut jobs = Vec::new();
     for nonce in 1..=4 {
@@ -1056,11 +1075,12 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         prepared.request.input = prepared.input.content_id().unwrap();
         let authorization = hellas_channel::job::propose(
             ready.channel(),
+            hellas_kernel::Side::B,
             &fixture::work_policy(),
-            &fixture::payment_policy(),
+            fixture::fixed_price(),
             &prepared,
             nonce.into(),
-            fixture::deadlines(),
+            fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
         let work = work_id(ready.channel(), &authorization);
@@ -1070,7 +1090,8 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
             &mut journal,
             ChannelRecord::JobProposed {
                 authorization,
-                client_signature: fixture::client().sign(signing_hash(work)),
+                client_signature: fixture::client()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
                 prepared_input: input.clone().into(),
                 retained_tree: None,
             },
@@ -1080,7 +1101,8 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
             &mut journal,
             ChannelRecord::JobAccepted {
                 work_id: work,
-                provider_signature: fixture::provider().sign(signing_hash(work)),
+                provider_signature: fixture::provider()
+                    .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
                 retained_tree: None,
             },
         )
@@ -1121,8 +1143,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
     let journal = ChannelStore::open_existing(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready.channel().clone(),
-        fixture::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
         &Secp256k1Verifier::new(),
@@ -1142,12 +1163,11 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         (after.used, after.outstanding),
         (before.used, before.outstanding)
     );
-    let mut endpoint =
-        hellas_channel::work::ProviderEndpoint::new(ready.clone(), journal, fixture::provider())
-            .unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap();
     for (work, input) in &jobs {
+        let now = hellas_channel::test_support::current();
         assert!(matches!(
-            endpoint.begin_run(*work, &ready).await.unwrap(),
+            endpoint.begin_run(*work, &ready, now).await.unwrap(),
             hellas_channel::work::RunAdmission::Invoke(_)
         ));
         assert_eq!(node.ram_pool().held(), input.len() as u64);
@@ -1197,7 +1217,7 @@ async fn paid_root_completion_consults_the_policy_with_the_full_missing_referenc
     )
     .await
     .unwrap();
-    let expected = fixture::authorization().input_content;
+    let expected = hellas_channel::model::work::rpc_content(fixture::authorization().input_content);
     let work = work_id(fixture::ready().channel(), &fixture::authorization());
     assert!(observed.lock().unwrap().iter().any(|(object,scope)| {
         *object==expected && matches!(scope,ScopeKind::Work{job,reservation,..} if job.id==work && *reservation!=0)
@@ -1218,7 +1238,7 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
     let stem = format!("channel-{}", hex::encode(key));
     let identity = JournalId {
         kind: JournalKind::Channel,
-        role: Role::Provider,
+        side: hellas_kernel::Side::B,
         key,
     };
     let (mut journal, _) = Journal::open_latest(
@@ -1235,7 +1255,7 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
         ChannelStore::recover(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             node.clone(),
             &Secp256k1Verifier::new()
         )
@@ -1253,7 +1273,7 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
     .unwrap();
     journal
         .append(
-            &ChannelRecord::CloseSettled {
+            &ChannelRecord::EdgeConsumed {
                 height: 1,
                 payload: [0; 32],
             }
@@ -1267,7 +1287,7 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
         ChannelStore::recover(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             node.clone(),
             &Secp256k1Verifier::new()
         )
@@ -1279,21 +1299,20 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
 }
 
 #[tokio::test]
-async fn recovery_refuses_invalid_capacity_and_a_different_signed_omission_bond() {
+async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
     use hellas_channel::work_store::{
         ChannelStateError, WorkStoreError,
         journal::{Journal, JournalId, JournalKind},
     };
-    for wrong_bond in [false, true] {
+    for wrong_side in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let settlement = fixture::settlement();
+
         let node = fixture::content_store(root.path()).await;
         let store = ChannelStore::open(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            settlement,
-            Role::Provider,
+            hellas_kernel::Side::B,
             fixture::origin(),
             node.clone(),
             &Secp256k1Verifier::new(),
@@ -1302,22 +1321,18 @@ async fn recovery_refuses_invalid_capacity_and_a_different_signed_omission_bond(
         .unwrap();
         let mut checkpoint = store.state().checkpoint();
         drop(store);
-        // The existing checkpoint starts with channel id and the four funding
-        // totals. Keep arithmetic coherent in the signed-bond negative control.
-        let capacity = if wrong_bond {
-            checkpoint[56..64].copy_from_slice(&(settlement.omission_bond() + 1).to_be_bytes());
-            settlement.capacity() - 1
+        if wrong_side {
+            checkpoint[32] = hellas_kernel::Side::A.index() as u8;
         } else {
-            settlement.capacity() + 1
-        };
-        checkpoint[48..56].copy_from_slice(&capacity.to_be_bytes());
+            checkpoint[0] ^= 1;
+        }
         let key = ChannelStore::journal_key(ready.channel());
         let (mut journal, _) = Journal::open_existing(
             &hellas_private::StoreLocation::for_test(root.path()),
             &format!("channel-{}", hex::encode(key)),
             JournalId {
                 kind: JournalKind::Channel,
-                role: Role::Provider,
+                side: hellas_kernel::Side::B,
                 key,
             },
         )
@@ -1329,18 +1344,16 @@ async fn recovery_refuses_invalid_capacity_and_a_different_signed_omission_bond(
         let error = ChannelStore::recover(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
-            Role::Provider,
+            hellas_kernel::Side::B,
             node.clone(),
             &Secp256k1Verifier::new(),
         )
         .await;
         assert!(matches!(
             error,
-            Err(WorkStoreError::Channel(ref cause)) if *cause == if wrong_bond {
-                ChannelStateError::WrongChannel { field: "omission_bond" }
-            } else {
-                ChannelStateError::Malformed
-            }
+            Err(WorkStoreError::Channel(
+                ChannelStateError::WrongChannel { .. }
+            ))
         ));
         assert!(node.collect(&Scope::Owner).await.is_err());
         node.close().await;
@@ -1364,8 +1377,7 @@ async fn even_an_empty_channel_claims_its_upper_before_offline_owner_use() {
     let channel = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(root.path()),
         fixture::ready().channel().clone(),
-        fixture::settlement(),
-        Role::Provider,
+        hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
         &Secp256k1Verifier::new(),

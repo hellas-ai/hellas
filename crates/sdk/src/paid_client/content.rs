@@ -31,7 +31,7 @@ pub async fn recover_content(
             .await
             .map_err(hellas_channel::work_store::WorkStoreError::from)?;
         if id.kind != JournalKind::Channel
-            || id.role != Role::Client
+            || id.side != hellas_kernel::Side::A
             || stem != format!("channel-{}", hex::encode(id.key))
         {
             return Err(PaidClientError::UnmatchedChannel {
@@ -46,18 +46,23 @@ pub async fn recover_content(
     for entry in found
         .setups
         .into_iter()
-        .filter(|entry| entry.role == Role::Client)
+        .filter(|entry| entry.side == hellas_kernel::Side::A)
     {
-        let setup =
-            SetupStore::open_existing(root, network, entry.bond_edge, Role::Client, &verifier)
-                .await?
-                .into_state()
-                .await;
+        let setup = SetupStore::open_existing(
+            root,
+            network,
+            entry.setup_id,
+            hellas_kernel::Side::A,
+            &verifier,
+        )
+        .await?
+        .into_state()
+        .await;
         if let Some(descriptor) = setup.close_descriptor() {
             let recovered = ChannelStore::recover(
                 root,
                 descriptor.channel().clone(),
-                Role::Client,
+                hellas_kernel::Side::A,
                 content.clone(),
                 &verifier,
             )

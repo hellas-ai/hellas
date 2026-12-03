@@ -58,20 +58,13 @@ fn check_summary(
     summary: &EdgeSummary,
     metadata: &EdgeIndexMetadata,
 ) -> Result<(), ProjectionError> {
-    for id in [&summary.edge_id, &summary.terms_hash]
-        .into_iter()
-        .chain(summary.bond_edge_id.iter())
-        .chain(summary.payment_edge_id.iter())
-    {
+    for id in [&summary.edge_id, &summary.terms_hash].into_iter() {
         validate_id(id).map_err(|e| ProjectionError::Malformed(e.into()))?;
     }
     let opened = required(&summary.opened)?;
-    if summary.maker.len() != kernel::Key::LENGTH
-        || summary.taker.len() != kernel::Key::LENGTH
-        || !matches!(
-            summary.kind.as_str(),
-            "basic" | "work-payment" | "work-stake-bond"
-        )
+    if summary.side_a.len() != kernel::Key::LENGTH
+        || summary.side_b.len() != kernel::Key::LENGTH
+        || !matches!(summary.kind.as_str(), "basic" | "channel")
         || !matches!(
             (summary.lifecycle.as_str(), &summary.closed),
             ("open", None) | ("closed", Some(_))
@@ -139,13 +132,9 @@ pub fn check_events(
                 (kernel::Tx::edge_id_of(&funding, &terms), "open")
             }
             crate::domain::Transaction::Kernel(kernel::Tx::Close { input, .. }) => (input, "close"),
-            crate::domain::Transaction::Kernel(kernel::Tx::Move { action }) => (
-                match action {
-                    kernel::Move::StartPaymentClose(start) => start.payment_edge(),
-                    kernel::Move::RespondPaymentClose(response) => response.payment_edge(),
-                },
-                "move",
-            ),
+            crate::domain::Transaction::Kernel(kernel::Tx::Move { action }) => {
+                (action.edge, "move")
+            }
             _ => return Err(ProjectionError::Binding),
         };
         if hex::encode(id.as_bytes()) != expected_edge_id || event.kind != kind {
@@ -159,41 +148,46 @@ pub fn check_events(
 mod tests {
     use super::*;
     fn payment_terms() -> kernel::Terms {
-        kernel::Terms::work_payment(kernel::WorkPaymentTerms {
-            bond_edge: kernel::EdgeId::from_bytes([3; 32]),
-            bond_terms: kernel::WorkStakeBondTerms {
-                parties: kernel::Parties::new(
-                    kernel::PartyKeys::sole(kernel::Key::from_bytes([1; kernel::Key::LENGTH])),
-                    kernel::PartyKeys::sole(kernel::Key::from_bytes([2; kernel::Key::LENGTH])),
-                ),
-                timeout: kernel::BlockHeight::new(100),
-                timeout_outputs: kernel::List::take(
-                    [kernel::Payout::default(); kernel::MAX_EDGE_OUTPUTS],
-                    0,
-                ),
-                max_job_price: u64::MAX,
+        kernel::Terms::channel(kernel::ChannelTerms {
+            parties: kernel::Parties::new(
+                kernel::PartyKeys::sole(kernel::Key::from_bytes([2; kernel::Key::LENGTH])),
+                kernel::PartyKeys::sole(kernel::Key::from_bytes([1; kernel::Key::LENGTH])),
+            ),
+            horizon: kernel::BlockHeight::new(100),
+            timing: kernel::ChannelTiming {
+                admission: 1,
+                dispatch: 1,
+                delivery: 1,
+                grace: 1,
+                response: 4,
+                evidence: 0,
+                filing: 0,
             },
+            side: [
+                kernel::SideTerms {
+                    cap: 4,
+                    ..Default::default()
+                },
+                kernel::SideTerms::default(),
+            ],
+            fee_payer: kernel::Side::A,
             private_policy_commitment: [4; 32],
-            start_validity_blocks: 8,
-            omission_bond: 5,
         })
     }
     #[test]
-    fn payment_projection_retains_embedded_bond_and_exact_admission_boundary() {
+    fn channel_projection_preserves_the_slots_and_admission_boundary() {
         let terms = payment_terms();
-        let public = public_terms(&terms).unwrap();
-        let Some(TermsKind::WorkPayment(payment)) = public.terms else {
-            panic!("work payment")
+        let Some(TermsKind::Channel(c)) = public_terms(&terms).unwrap().terms else {
+            panic!("channel terms");
         };
-        assert_eq!(payment.admission_horizon, 100);
-        assert_eq!(payment.maker, vec![2; kernel::Key::LENGTH]);
-        assert_eq!(payment.taker, vec![1; kernel::Key::LENGTH]);
-        let bond: kernel::Terms = decode_canonical(&payment.canonical_bond_terms).unwrap();
-        assert_eq!(hex::encode(bond.hash().as_bytes()), payment.bond_terms_hash);
-        assert_eq!(payment.allowed_close_kinds, ["freeze", "adjudicated"]);
-        assert_eq!(admission_at(99, &terms), "before_horizon");
-        assert_eq!(admission_at(100, &terms), "ended");
-        assert_eq!(admission_at(101, &terms), "ended");
+        assert_eq!(c.horizon, 100);
+        assert_eq!(c.response, 4);
+        assert_eq!(c.a.unwrap().cap, 4);
+        assert_eq!(c.b.unwrap().cap, 0);
+        assert_eq!(admission_at(99, &terms, false, false), "before_horizon");
+        assert_eq!(admission_at(100, &terms, false, false), "ended");
+        assert_eq!(admission_at(99, &terms, true, false), "contested");
+        assert_eq!(admission_at(99, &terms, false, true), "closed");
     }
     #[test]
     fn basic_protocol_is_decoded_without_reclassifying_unsupported_terms() {
@@ -235,20 +229,11 @@ mod tests {
             transaction_digest: "cd".repeat(32),
             transaction_index: 0,
         };
-        let summary = summary_from_open(
-            &edge_id,
-            &opened,
-            None,
-            &funding,
-            &terms,
-            None,
-            &"ef".repeat(32),
-        )
-        .unwrap();
-        assert_eq!(summary.kind, "work-payment");
+        let summary =
+            summary_from_open(&edge_id, &opened, None, &funding, &terms, &"ef".repeat(32)).unwrap();
+        assert_eq!(summary.kind, "channel");
         assert_eq!(summary.lifecycle, "open");
-        assert_eq!(summary.maker, vec![2; kernel::Key::LENGTH]);
-        assert_eq!(summary.bond_edge_id, Some("03".repeat(32)));
+        assert_eq!(summary.side_a, vec![2; kernel::Key::LENGTH]);
         assert!(
             summary_from_open(
                 &"00".repeat(32),
@@ -256,25 +241,10 @@ mod tests {
                 None,
                 &funding,
                 &terms,
-                None,
                 &"ef".repeat(32)
             )
             .is_err()
         );
-    }
-    #[test]
-    fn missing_registry_slots_are_not_a_missing_parser_answer() {
-        let terms = payment_terms();
-        let bond = kernel::EdgeId::from_bytes([3; 32]);
-        let payment = kernel::EdgeId::from_bytes([4; 32]);
-        assert!(matches!(
-            lease_projection([None, None], bond, payment, &terms).answer,
-            Some(LeaseState::Absent(_))
-        ));
-        assert!(matches!(
-            pending_projection(None, payment).answer,
-            Some(PendingState::Absent(_))
-        ));
     }
 }
 
@@ -315,7 +285,6 @@ pub fn check_detail(
     let summary = required(&detail.summary)?;
     check_summary(summary, envelope)?;
     let snapshot = required(&envelope.snapshot)?;
-    let related = required(&detail.related)?;
     let object = required(&detail.object_at_snapshot)?;
     let opening = required(&detail.opening)?;
     let transaction = required(&opening.transaction)?;
@@ -338,54 +307,15 @@ pub fn check_detail(
         return Err(ProjectionError::Binding);
     }
     let edge_id = hex::encode(kernel::Tx::edge_id_of(funding, terms).as_bytes());
-    // A bond's opening cannot name a payment created later. Authenticate any
-    // claimed reverse association with that payment's own certified opening.
-    // Absence remains a discovery claim, not a proof that no payment exists.
-    if let Some(payment_id) = &related.payment_edge_id {
-        validate_id(payment_id).map_err(|e| ProjectionError::Malformed(e.into()))?;
-        if !matches!(terms.profile(), TermsProfile::WorkStakeBond(_))
-            || !blocks.iter().any(|block| {
-                let height = block.view().height();
-                height <= snapshot.height
-                    && block.view().txs().iter().enumerate().any(|(index, tx)| {
-                        if (height, index)
-                            <= (transaction.height, transaction.transaction_index as usize)
-                        {
-                            return false;
-                        }
-                        let crate::domain::Transaction::Kernel(kernel::Tx::Open {
-                            funding,
-                            terms,
-                            ..
-                        }) = tx
-                        else {
-                            return false;
-                        };
-                        let TermsProfile::WorkPayment(payment) = terms.profile() else {
-                            return false;
-                        };
-                        hex::encode(kernel::Tx::edge_id_of(funding, terms).as_bytes())
-                            == *payment_id
-                            && hex::encode(payment.bond_edge.as_bytes()) == edge_id
-                            && encode_kernel(&kernel::Terms::work_stake_bond(
-                                payment.bond_terms.clone(),
-                            )) == opening.canonical_terms
-                    })
-            })
-        {
-            return Err(ProjectionError::Binding);
-        }
-    }
     let expected = summary_from_open(
         &edge_id,
         transaction,
         summary.closed.as_ref(),
         funding,
         terms,
-        related.payment_edge_id.as_deref(),
         &snapshot.payload,
     )?;
-    if summary != &expected || related.bond_edge_id != expected.bond_edge_id {
+    if summary != &expected {
         return Err(ProjectionError::Binding);
     }
     match (&detail.closing, &summary.closed) {
@@ -442,57 +372,17 @@ pub fn check_work_channel(
 ) -> Result<(), ProjectionError> {
     let height = required(&envelope.snapshot)?.height;
     let payment_detail = required(&detail.payment)?;
-    let bond_detail = required(&detail.bond)?;
     check_detail(payment_detail, envelope, blocks)?;
-    check_detail(bond_detail, envelope, blocks)?;
     let payment_summary = required(&payment_detail.summary)?;
-    let bond_summary = required(&bond_detail.summary)?;
     let payment_opening = required(&payment_detail.opening)?;
-    let bond_opening = required(&bond_detail.opening)?;
     let pending_slot = required(&detail.pending_slot)?;
     let payment_id = edge_id(&payment_summary.edge_id)?;
-    let bond_id = edge_id(&bond_summary.edge_id)?;
     let terms: kernel::Terms = decode_canonical(&payment_opening.canonical_terms)?;
-    let TermsProfile::WorkPayment(payment) = terms.profile() else {
+    let TermsProfile::Channel(c) = terms.profile() else {
         return Err(ProjectionError::Binding);
     };
-    if payment.bond_edge != bond_id
-        || bond_summary.payment_edge_id.as_deref() != Some(payment_summary.edge_id.as_str())
-        || encode_kernel(&kernel::Terms::work_stake_bond(payment.bond_terms.clone()))
-            != bond_opening.canonical_terms
-        || detail.admission != admission_at(height, &terms)
-    {
-        return Err(ProjectionError::Binding);
-    }
-    if detail.bond_state
-        != if bond_summary.lifecycle == "open" {
-            "live"
-        } else {
-            "consumed"
-        }
-    {
-        return Err(ProjectionError::Binding);
-    }
-    let slots = kernel::bond_lease_slots(network, bond_id);
-    if detail.lease_slots.len() != slots.len() {
-        return Err(ProjectionError::Binding);
-    }
-    let mut chunks = [None; kernel::BOND_LEASE_CHUNKS as usize];
-    for ((slot, expected), chunk) in detail.lease_slots.iter().zip(slots).zip(chunks.iter_mut()) {
-        if slot.object_id != hex::encode(expected.as_bytes()) {
-            return Err(ProjectionError::Binding);
-        }
-        *chunk = slot
-            .chunk
-            .as_ref()
-            .map(|b| decode_canonical::<kernel::RegistryChunk>(b))
-            .transpose()?;
-    }
-    if detail.lease.as_ref() != Some(&lease_projection(chunks, bond_id, payment_id, &terms)) {
-        return Err(ProjectionError::Binding);
-    }
     if pending_slot.object_id
-        != hex::encode(kernel::pending_payment_close_slot(network, payment_id).as_bytes())
+        != hex::encode(kernel::channel_record_slot(network, payment_id).as_bytes())
     {
         return Err(ProjectionError::Binding);
     }
@@ -501,10 +391,18 @@ pub fn check_work_channel(
         .as_ref()
         .map(|b| decode_canonical::<kernel::RegistryChunk>(b))
         .transpose()?;
-    if detail.pending.as_ref() != Some(&pending_projection(pending, payment_id)) {
+    if detail.pending.as_ref() != Some(&pending_projection(pending, payment_id, height, c.timing))
+        || detail.admission
+            != admission_at(
+                height,
+                &terms,
+                pending.is_some(),
+                payment_detail.closing.is_some(),
+            )
+    {
         return Err(ProjectionError::Binding);
     }
-    if detail.funding_query.len() > kernel::MAX_EDGE_INPUTS * 2
+    if detail.funding_query.len() > kernel::MAX_EDGE_INPUTS
         || !detail.funding_query.windows(2).all(|v| v[0] < v[1])
         || !detail.live_funding.windows(2).all(|v| v[0] < v[1])
     {
@@ -550,8 +448,8 @@ pub(crate) fn close_kinds(kinds: kernel::CloseKindSet) -> Vec<String> {
             match kind {
                 kernel::CloseKind::Mutual => "mutual",
                 kernel::CloseKind::Timeout => "timeout",
-                kernel::CloseKind::Freeze => "freeze",
-                kernel::CloseKind::Adjudicated => "adjudicated",
+                kernel::CloseKind::Agreed => "agreed",
+                kernel::CloseKind::Contested => "contested",
             }
             .to_owned()
         })
@@ -569,8 +467,8 @@ pub(crate) fn edge_projection(edge: &kernel::Edge) -> EdgeProjection {
             lifetime: fees.lifetime(),
         }),
         timeout: edge.timeout().get(),
-        maker: edge.parties().maker().owner().as_bytes().to_vec(),
-        taker: edge.parties().taker().owner().as_bytes().to_vec(),
+        side_a: owner_bytes(edge.parties(), hellas_kernel::Side::A),
+        side_b: owner_bytes(edge.parties(), hellas_kernel::Side::B),
         terms_hash: hex::encode(edge.terms().as_bytes()),
         allowed_close_kinds: close_kinds(edge.allowed_closes()),
     }
@@ -590,22 +488,57 @@ pub(crate) fn object_answer(edge: Option<&kernel::Edge>) -> ObjectAnswer {
         }),
     }
 }
-fn payouts(values: &[kernel::Payout]) -> Vec<PublicPayout> {
-    values
-        .iter()
-        .map(|v| PublicPayout {
-            owner: v.owner().as_bytes().to_vec(),
-            value: v.value(),
-        })
-        .collect()
+fn scope(s: kernel::DepositScope) -> DepositScope {
+    DepositScope {
+        max_deposit: s.max_deposit,
+        max_award: s.max_award,
+        remainder_commitment: s.remainder.as_bytes().to_vec(),
+        max_job_price: s.max_job_price,
+        expiry: s.expiry.get(),
+    }
 }
-fn bond_terms(bond: &kernel::WorkStakeBondTerms) -> WorkStakeBondTerms {
-    WorkStakeBondTerms {
-        maker: bond.parties.maker().owner().as_bytes().to_vec(),
-        taker: bond.parties.taker().owner().as_bytes().to_vec(),
-        timeout: bond.timeout.get(),
-        timeout_payouts: payouts(bond.timeout_outputs.as_slice()),
-        max_job_price: bond.max_job_price,
+fn destination(d: kernel::PayoutDestination) -> Destination {
+    Destination {
+        owner: d.owner.as_bytes().to_vec(),
+        delegate: d.delegation.key().map(|k| k.as_bytes().to_vec()),
+        deposit_scope: d.delegation.scope().map(scope),
+    }
+}
+fn payout(p: kernel::Payout) -> PublicPayout {
+    PublicPayout {
+        owner: p.owner().as_bytes().to_vec(),
+        delegate: p.delegate().map(|k| k.as_bytes().to_vec()),
+        deposit_scope: p.delegation().scope().map(scope),
+        value: p.value(),
+    }
+}
+fn payouts(values: &[kernel::Payout]) -> Vec<PublicPayout> {
+    values.iter().copied().map(payout).collect()
+}
+fn side_name(side: kernel::Side) -> &'static str {
+    match side {
+        kernel::Side::A => "a",
+        kernel::Side::B => "b",
+    }
+}
+fn channel_side(c: &kernel::ChannelTerms, side: kernel::Side) -> ChannelSide {
+    let t = side.get(&c.side);
+    let party = c.parties.get(side);
+    ChannelSide {
+        owner: party.owner().as_bytes().to_vec(),
+        signer: party.signer().as_bytes().to_vec(),
+        payout: Some(destination(kernel::PayoutDestination {
+            owner: party.owner(),
+            delegation: party.payout_delegation(),
+        })),
+        cap: t.cap,
+        deposit: t.deposit,
+        understate: t.penalty.understate,
+        miss: t.penalty.miss,
+        violation: t.penalty.violation,
+        job_price_max: t.job_price_max,
+        award: t.route.award,
+        remainder: t.route.remainder.map(destination),
     }
 }
 pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, ProjectionError> {
@@ -614,8 +547,8 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
             let protocol = terms.basic_protocol().ok_or(ProjectionError::Unsupported)?;
             TermsKind::Basic(BasicTerms {
                 protocol: u32::from(protocol.get()),
-                maker: terms.parties().maker().owner().as_bytes().to_vec(),
-                taker: terms.parties().taker().owner().as_bytes().to_vec(),
+                side_a: owner_bytes(terms.parties(), hellas_kernel::Side::A),
+                side_b: owner_bytes(terms.parties(), hellas_kernel::Side::B),
                 timeout: terms.timeout().get(),
                 timeout_payouts: payouts(
                     terms
@@ -625,22 +558,20 @@ pub(crate) fn public_terms(terms: &kernel::Terms) -> Result<PublicTerms, Project
                 ),
             })
         }
-        TermsProfile::WorkStakeBond(bond) => TermsKind::WorkStakeBond(bond_terms(bond)),
-        TermsProfile::WorkPayment(payment) => TermsKind::WorkPayment(WorkPaymentTerms {
-            bond_edge_id: hex::encode(payment.bond_edge.as_bytes()),
-            canonical_bond_terms: encode_kernel(&kernel::Terms::work_stake_bond(
-                payment.bond_terms.clone(),
-            )),
-            bond_terms: Some(bond_terms(&payment.bond_terms)),
-            bond_terms_hash: hex::encode(payment.bond_terms_hash().as_bytes()),
-            maker: payment.parties().maker().owner().as_bytes().to_vec(),
-            taker: payment.parties().taker().owner().as_bytes().to_vec(),
-            admission_horizon: payment.admission_horizon().get(),
-            private_policy_commitment: hex::encode(payment.private_policy_commitment),
-            omission_bond: payment.omission_bond,
-            start_validity_blocks: payment.start_validity_blocks,
-            allowed_close_kinds: close_kinds(terms.allowed_closes()),
-        }),
+        TermsProfile::Channel(c) => TermsKind::Channel(Box::new(ChannelTerms {
+            a: Some(channel_side(c, kernel::Side::A)),
+            b: Some(channel_side(c, kernel::Side::B)),
+            fee_payer: side_name(c.fee_payer).into(),
+            private_policy_commitment: hex::encode(c.private_policy_commitment),
+            horizon: c.horizon.get(),
+            admission: c.timing.admission,
+            dispatch: c.timing.dispatch,
+            delivery: c.timing.delivery,
+            grace: c.timing.grace,
+            response: c.timing.response,
+            evidence: c.timing.evidence,
+            filing: c.timing.filing,
+        })),
     };
     Ok(PublicTerms {
         terms: Some(projection),
@@ -653,7 +584,6 @@ pub(crate) fn summary_from_open(
     closed: Option<&TransactionRef>,
     funding: &kernel::Funding,
     terms: &kernel::Terms,
-    payment_edge_id: Option<&str>,
     payload: &str,
 ) -> Result<EdgeSummary, ProjectionError> {
     for id in [
@@ -667,28 +597,33 @@ pub(crate) fn summary_from_open(
     if hex::encode(kernel::Tx::edge_id_of(funding, terms).as_bytes()) != edge_id {
         return Err(ProjectionError::Binding);
     }
-    let (kind, bond_edge_id) = match terms.profile() {
-        TermsProfile::Basic => ("basic", None),
-        TermsProfile::WorkStakeBond(_) => ("work-stake-bond", None),
-        TermsProfile::WorkPayment(payment) => (
-            "work-payment",
-            Some(hex::encode(payment.bond_edge.as_bytes())),
-        ),
+    let kind = match terms.profile() {
+        TermsProfile::Basic => "basic",
+        TermsProfile::Channel(_) => "channel",
     };
-    let maker = terms.parties().maker().owner().as_bytes().to_vec();
-    let taker = terms.parties().taker().owner().as_bytes().to_vec();
+    let side_a = owner_bytes(terms.parties(), hellas_kernel::Side::A);
+    let side_b = owner_bytes(terms.parties(), hellas_kernel::Side::B);
     Ok(EdgeSummary {
         edge_id: edge_id.into(),
         kind: kind.into(),
-        maker: maker.clone(),
-        taker: taker.clone(),
+        side_a,
+        side_b,
         opened: Some(opened.clone()),
         closed: closed.cloned(),
         lifecycle: if closed.is_some() { "closed" } else { "open" }.into(),
         terms_hash: hex::encode(terms.hash().as_bytes()),
-        bond_edge_id,
-        payment_edge_id: payment_edge_id.map(str::to_owned),
     })
+}
+fn owner_bytes(parties: kernel::Parties, side: hellas_kernel::Side) -> Vec<u8> {
+    parties.get(side).owner().as_bytes().to_vec()
+}
+fn coin_hexes(funding: &kernel::Funding, side: hellas_kernel::Side) -> Vec<String> {
+    funding
+        .get(side)
+        .as_slice()
+        .iter()
+        .map(|id| hex::encode(id.as_bytes()))
+        .collect()
 }
 pub(crate) fn opening_projection(
     transaction: TransactionRef,
@@ -697,97 +632,81 @@ pub(crate) fn opening_projection(
 ) -> Result<Opening, ProjectionError> {
     Ok(Opening {
         transaction: Some(transaction),
-        funding_maker: funding
-            .maker()
-            .as_slice()
-            .iter()
-            .map(|id| hex::encode(id.as_bytes()))
-            .collect(),
-        funding_taker: funding
-            .taker()
-            .as_slice()
-            .iter()
-            .map(|id| hex::encode(id.as_bytes()))
-            .collect(),
+        funding_side_a: coin_hexes(funding, hellas_kernel::Side::A),
+        funding_side_b: coin_hexes(funding, hellas_kernel::Side::B),
         canonical_terms: encode_kernel(terms),
         terms: Some(public_terms(terms)?),
     })
 }
-/// The shared lease contract admits only strictly before the horizon.
-pub(crate) fn admission_at(height: u64, terms: &kernel::Terms) -> &'static str {
-    match terms.profile() {
-        TermsProfile::WorkPayment(payment) if height < payment.admission_horizon().get() => {
-            "before_horizon"
-        }
-        TermsProfile::WorkPayment(_) => "ended",
-        _ => "not_applicable",
-    }
-}
-pub(crate) fn lease_projection(
-    slots: [Option<kernel::RegistryChunk>; kernel::BOND_LEASE_CHUNKS as usize],
-    bond_edge: kernel::EdgeId,
-    payment_edge: kernel::EdgeId,
-    payment_terms: &kernel::Terms,
-) -> LeaseAnswer {
-    let state = match kernel::parse_bond_lease(slots, bond_edge) {
-        kernel::LeaseSlots::Absent => LeaseState::Absent(ParserAbsent {}),
-        kernel::LeaseSlots::Faulty(fault) => LeaseState::Invalid(ParserInvalid {
-            reason: format!("{fault:?}"),
-        }),
-        kernel::LeaseSlots::Present(lease) => {
-            let bound = match payment_terms.profile() {
-                TermsProfile::WorkPayment(payment) => {
-                    lease.payment_edge() == payment_edge
-                        && payment.bond_edge == bond_edge
-                        && lease.payment_terms_hash() == payment_terms.hash()
-                        && lease.private_policy_commitment() == payment.private_policy_commitment
-                        && lease.admission_horizon() == payment.admission_horizon().get()
-                }
-                _ => false,
-            };
-            if !bound {
-                LeaseState::Invalid(ParserInvalid {
-                    reason: "lease belongs to another channel or terms".into(),
-                })
-            } else {
-                LeaseState::Present(LeaseProjection {
-                    bond_edge_id: hex::encode(lease.bond_edge().as_bytes()),
-                    payment_edge_id: hex::encode(lease.payment_edge().as_bytes()),
-                    payment_terms_hash: hex::encode(lease.payment_terms_hash().as_bytes()),
-                    private_policy_commitment: hex::encode(lease.private_policy_commitment()),
-                    admission_horizon: lease.admission_horizon(),
-                })
-            }
-        }
+pub(crate) fn admission_at(
+    height: u64,
+    terms: &kernel::Terms,
+    pending: bool,
+    closed: bool,
+) -> &'static str {
+    let TermsProfile::Channel(c) = terms.profile() else {
+        return "not_applicable";
     };
-    LeaseAnswer {
-        answer: Some(state),
+    if closed {
+        "closed"
+    } else if pending {
+        "contested"
+    } else if height < c.horizon.get() {
+        "before_horizon"
+    } else {
+        "ended"
     }
 }
 pub(crate) fn pending_projection(
     chunk: Option<kernel::RegistryChunk>,
-    payment_edge: kernel::EdgeId,
+    edge: kernel::EdgeId,
+    height: u64,
+    timing: kernel::ChannelTiming,
 ) -> PendingAnswer {
-    let state = match kernel::parse_pending_close(chunk, payment_edge) {
-        kernel::PendingSlot::Absent => PendingState::Absent(ParserAbsent {}),
-        kernel::PendingSlot::Faulty(fault) => PendingState::Invalid(ParserInvalid {
-            reason: format!("{fault:?}"),
+    let state = match kernel::parse_channel_record(chunk, edge) {
+        Ok(None) => PendingState::Absent(ParserAbsent {}),
+        Err(reason) => PendingState::Invalid(ParserInvalid {
+            reason: format!("{reason:?}"),
         }),
-        kernel::PendingSlot::Present(pending) => PendingState::Present(PendingProjection {
-            payment_edge_id: hex::encode(pending.payment_edge().as_bytes()),
-            opener_role: match pending.opener_role() {
-                kernel::Party::Maker => "maker",
-                kernel::Party::Taker => "taker",
+        Ok(Some(r)) => {
+            let side = |x: kernel::Side| ContestSide {
+                floor: *x.get(&r.lanes),
+                turn: match r.turn(x, kernel::BlockHeight::new(height), timing.response) {
+                    kernel::TurnStatus::Spoke => "spoke",
+                    kernel::TurnStatus::Open => "open",
+                    kernel::TurnStatus::Defaulted => "defaulted",
+                }
+                .into(),
+                slashed: *x.get(&r.slashed),
+                exit: *x.get(&r.exit),
+            };
+            match (
+                r.start_height.checked_add(timing.response),
+                r.start_height.checked_add(timing.evidence),
+            ) {
+                (Some(turn_deadline), Some(evidence_maturity)) => {
+                    PendingState::Present(PendingProjection {
+                        edge_id: hex::encode(edge.as_bytes()),
+                        start_id: hex::encode(r.start_id.to_bytes()),
+                        start_height: r.start_height,
+                        kind: match r.kind {
+                            kernel::StartKind::By(s) => side_name(s),
+                            kernel::StartKind::Expiry => "expiry",
+                            kernel::StartKind::Evidence => "evidence",
+                        }
+                        .into(),
+                        claim: r.claim,
+                        a: Some(side(kernel::Side::A)),
+                        b: Some(side(kernel::Side::B)),
+                        turn_deadline,
+                        evidence_maturity,
+                    })
+                }
+                _ => PendingState::Invalid(ParserInvalid {
+                    reason: "deadline overflow".into(),
+                }),
             }
-            .into(),
-            start_id: hex::encode(pending.start_id().to_bytes()),
-            response_deadline_ms: pending.response_deadline_ms(),
-            start_cumulative: pending.start_cumulative(),
-            final_cumulative: pending.final_cumulative(),
-            responded: pending.responded(),
-            penalty_due: pending.penalty_due(),
-            penalty_amount: pending.penalty_amount(),
-        }),
+        }
     };
     PendingAnswer {
         answer: Some(state),

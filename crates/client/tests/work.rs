@@ -9,14 +9,16 @@
 
 use hellas_channel::test_support::channel::serve_work as serve;
 use hellas_channel::test_support::channel::{
-    CURSOR, PRICE, accept, advance, authorization, client, provider, ready, run_to_result, store_at,
+    CURSOR, PRICE, accept, admit_payment, advance, authorization, client, endpoint, provider,
+    ready, run_to_result, store_at,
 };
 
-use hellas_channel::work::{ClientEndpoint, ProviderEndpoint, WorkService};
+use hellas_channel::work::WorkService;
 use hellas_channel::work_close::CloseChannel as _;
-use hellas_channel::work_store::{JobPhase, JobState, Role};
-use hellas_client::work::payment::pay_for_result;
+use hellas_channel::work_store::{JobPhase, JobState};
 use hellas_client::work::{CollectResultOutcome, collect_result};
+use hellas_kernel::Side;
+use hellas_rpc::services::work::WorkClientImpl;
 use hellas_wire::mux::MuxTransport;
 
 // ── Fixture ───────────────────────────────────────────────────────────
@@ -50,14 +52,14 @@ async fn an_authenticated_answer_is_paid_without_reexecution() {
     let client_root = temp();
     let provider_root = temp();
     let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut client_store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
+    let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
-    let provider_endpoint = ProviderEndpoint::new(ready.clone(), provider_store, provider())
-        .expect("the provider endpoint binds");
-    let service = WorkService::new(provider_endpoint);
-    let mut endpoint = ClientEndpoint::new(ready.clone(), client_store, client())
-        .expect("the client endpoint binds");
+    let provider_endpoint =
+        endpoint(ready.clone(), provider_store, provider()).expect("the provider endpoint binds");
+    let service = WorkService::new(hellas_channel::test_support::context(), provider_endpoint);
+    let mut endpoint =
+        endpoint(ready.clone(), client_store, client()).expect("the client endpoint binds");
     run_to_result(&service, &ready, id).await;
 
     let (transport, server) = transport_pair();
@@ -80,10 +82,13 @@ async fn an_authenticated_answer_is_paid_without_reexecution() {
 
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
-    let credited = pay_for_result(transport, &mut endpoint, id).await;
+    let credited = admit_payment(&WorkClientImpl::new(transport), &mut endpoint, id).await;
     serving.abort();
     assert_eq!(credited.ok(), Some(PRICE));
-    assert_eq!(endpoint.state().ledger().credited_cumulative(), PRICE);
+    assert_eq!(
+        endpoint.state().ledger(Side::A).credited_cumulative(),
+        PRICE
+    );
 }
 
 /// Ordinary collection uses a post-delivery finalized-height
@@ -93,21 +98,22 @@ async fn ordinary_collection_refuses_a_stale_payment_boundary() {
     let client_root = temp();
     let provider_root = temp();
     let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut client_store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
+    let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
     let authorization = authorization();
-    let provider_endpoint = ProviderEndpoint::new(ready.clone(), provider_store, provider())
-        .expect("the provider endpoint binds");
-    let service = WorkService::new(provider_endpoint);
-    let mut endpoint = ClientEndpoint::new(ready.clone(), client_store, client())
-        .expect("the client endpoint binds");
+    let provider_endpoint =
+        endpoint(ready.clone(), provider_store, provider()).expect("the provider endpoint binds");
+    let service = WorkService::new(hellas_channel::test_support::context(), provider_endpoint);
+    let mut endpoint =
+        endpoint(ready.clone(), client_store, client()).expect("the client endpoint binds");
     run_to_result(&service, &ready, id).await;
 
     // The client's own certified cursor has passed the payment deadline:
     // the job is over, and its answer is not collected for payment.
     let mut store = endpoint.store().await.expect("the client journal");
-    advance(&mut store, authorization.payment_deadline.saturating_add(1)).await;
+    let payment = ready.channel().deadlines(&authorization).unwrap().payment;
+    advance(&mut store, payment.get() + 1).await;
     drop(store);
     let (transport, server) = transport_pair();
     let serving = serve(server, service);
@@ -117,7 +123,7 @@ async fn ordinary_collection_refuses_a_stale_payment_boundary() {
         !matches!(collected, Ok(CollectResultOutcome::Collected(_))),
         "the stale result is refused: {collected:?}",
     );
-    assert!(endpoint.state().last_payment().is_none());
+    assert!(endpoint.state().last_payment(Side::A).is_none());
 }
 
 /// A payment signed before a crash is re-sent after it, and credited
@@ -132,15 +138,14 @@ async fn a_payment_signed_before_a_crash_is_re_sent_after_it() {
     let client_root = temp();
     let provider_root = temp();
     let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Role::Provider, CURSOR).await;
+    let mut client_store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
+    let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
-    let Ok(provider_endpoint) = ProviderEndpoint::new(ready.clone(), provider_store, provider())
-    else {
+    let Ok(provider_endpoint) = endpoint(ready.clone(), provider_store, provider()) else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
-    let Ok(mut endpoint) = ClientEndpoint::new(ready.clone(), client_store, client()) else {
+    let service = WorkService::new(hellas_channel::test_support::context(), provider_endpoint);
+    let Ok(mut endpoint) = endpoint(ready.clone(), client_store, client()) else {
         panic!("the client endpoint binds");
     };
     run_to_result(&service, &ready, id).await;
@@ -160,7 +165,9 @@ async fn a_payment_signed_before_a_crash_is_re_sent_after_it() {
 
     // Signed, and then the process is gone before a byte of the
     // certificate leaves it.
-    let signed = endpoint.pay(id).await;
+    let signed = endpoint
+        .pay(id, hellas_channel::test_support::current())
+        .await;
     assert!(signed.is_ok(), "the client signs its payment: {signed:?}");
     endpoint
         .store()
@@ -173,7 +180,7 @@ async fn a_payment_signed_before_a_crash_is_re_sent_after_it() {
     {
         assert_eq!(
             service
-                .with_state(|state| state.ledger().credited_cumulative())
+                .with_state(|state| state.ledger(Side::A).credited_cumulative())
                 .await
                 .expect("the endpoint is reachable"),
             0,
@@ -181,18 +188,20 @@ async fn a_payment_signed_before_a_crash_is_re_sent_after_it() {
         );
     }
 
-    let recovered = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
-    let Ok(mut endpoint) = ClientEndpoint::new(ready.clone(), recovered, client()) else {
+    let recovered = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
+    let Ok(mut endpoint) =
+        hellas_channel::test_support::channel::endpoint(ready.clone(), recovered, client())
+    else {
         panic!("the client endpoint rebinds");
     };
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
-    let credited = pay_for_result(transport, &mut endpoint, id).await;
+    let credited = admit_payment(&WorkClientImpl::new(transport), &mut endpoint, id).await;
     serving.abort();
     assert_eq!(credited.ok(), Some(PRICE));
     assert_eq!(
         service
-            .with_state(|state| state.ledger().credited_cumulative())
+            .with_state(|state| state.ledger(Side::A).credited_cumulative())
             .await
             .expect("the endpoint is reachable"),
         PRICE,
@@ -221,19 +230,14 @@ async fn a_retained_model_proposal_reuploads_its_share_after_upload_connection_l
 
 #[cfg(feature = "models")]
 async fn model_job_restart(provider_held: bool) {
-    tokio::time::timeout(
-        hellas_channel::test_support::HANG_GUARD,
-        model_job_restart_inner(provider_held),
-    )
-    .await
-    .expect("the model proposal recovery completes");
+    model_job_restart_inner(provider_held).await;
 }
 
 #[cfg(feature = "models")]
 async fn model_job_restart_inner(provider_held: bool) {
     use futures::StreamExt as _;
-    use hellas_channel::model::work::{PaidJobAuthorizationV2, PrivateRecord as _, work_id};
-    use hellas_channel::test_support::channel::{advance, deadlines, origin, settlement};
+    use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
+    use hellas_channel::test_support::channel::{advance, origin};
     use hellas_channel::work::{ClientChannel, JobProposal, propose_work, resume_work_proposal};
     use hellas_channel::work_store::ChannelStore;
     use hellas_client::model::{ModelPackage, ModelRequest};
@@ -299,8 +303,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     let mut provider_store = ChannelStore::open(
         &location,
         ready.channel().clone(),
-        settlement(),
-        Role::Provider,
+        Side::B,
         origin(),
         weights_store.clone(),
         &Secp256k1Verifier::new(),
@@ -348,7 +351,6 @@ async fn model_job_restart_inner(provider_held: bool) {
             policy.canonical_bytes().expect("the policy encodes"),
         )
         .expect("the model job is a prepared invocation"),
-        deadlines: deadlines(),
     };
     let content = job.content.clone();
     if !provider_held {
@@ -367,6 +369,17 @@ async fn model_job_restart_inner(provider_held: bool) {
         completed: Arc<std::sync::atomic::AtomicBool>,
     }
     impl hellas_rpc::services::work::WorkHandler for LostAccept {
+        async fn agree_close(
+            &self,
+            request: hellas_rpc::pb::work::AgreeCloseRequest,
+            context: hellas_wire::TransportContext,
+        ) -> Result<
+            impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+            hellas_wire::WireStatus,
+        > {
+            self.service.agree_close(request, context).await
+        }
+
         async fn accept_work(
             &self,
             request: hellas_rpc::pb::work::AcceptWorkRequest,
@@ -378,7 +391,7 @@ async fn model_job_restart_inner(provider_held: bool) {
             // Retained proposals first probe for a prior durable acceptance.
             // Inject loss only after the real Content upload has completed.
 
-            let authorization = PaidJobAuthorizationV2::decode(&request.authorization).unwrap();
+            let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
             let id = self
                 .service
                 .with_state(|state| work_id(state.channel(), &authorization))
@@ -435,13 +448,13 @@ async fn model_job_restart_inner(provider_held: bool) {
     }
 
     let service = WorkService::new(
-        ProviderEndpoint::new(ready.clone(), provider_store, provider())
-            .expect("the provider endpoint binds"),
+        hellas_channel::test_support::context(),
+        endpoint(ready.clone(), provider_store, provider()).expect("the provider endpoint binds"),
     );
     let mut endpoint = hellas_channel::test_support::channel::client_service(
-        ClientEndpoint::new(
+        endpoint(
             ready.clone(),
-            store_at(client_root.path(), &ready, Role::Client, CURSOR).await,
+            store_at(client_root.path(), &ready, Side::A, CURSOR).await,
             client(),
         )
         .expect("the client endpoint binds"),
@@ -571,7 +584,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     // The unaccepted provider's carrier has ended, so its private staging is
     // abandoned. The signed client's exact retained share must survive this.
     // The reopened journal rebuilds the client's share from its own store.
-    let store = store_at(client_root.path(), &ready, Role::Client, CURSOR).await;
+    let store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
     let recovered = store
         .recoverable_content(id)
         .expect("the retained closure reads")
@@ -614,8 +627,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     let mut provider_store = ChannelStore::open(
         &location,
         ready.channel().clone(),
-        settlement(),
-        Role::Provider,
+        Side::B,
         origin(),
         weights_store.clone(),
         &Secp256k1Verifier::new(),
@@ -632,11 +644,13 @@ async fn model_job_restart_inner(provider_held: bool) {
     }
     advance(&mut provider_store, CURSOR).await;
     let service = WorkService::new(
-        ProviderEndpoint::new(ready.clone(), provider_store, provider())
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(ready.clone(), provider_store, provider())
             .expect("the provider endpoint rebinds"),
     );
     let mut endpoint =
-        ClientEndpoint::new(ready.clone(), store, client()).expect("the client endpoint rebinds");
+        hellas_channel::test_support::channel::endpoint(ready.clone(), store, client())
+            .expect("the client endpoint rebinds");
     let (transport, server) = transport_pair();
     let serving = serve(server, service);
 

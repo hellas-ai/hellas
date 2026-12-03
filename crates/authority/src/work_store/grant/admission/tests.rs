@@ -19,8 +19,8 @@ const CHILD: GrantId = GrantId([236; 16]);
 #[tokio::test]
 async fn reserved_checkpoint_space_covers_maximum_metadata() {
     use crate::work_store::grant::{GrantTerminal, SignedResult};
-    use hellas_channel::model::work::PaidJobResultV1;
-    use hellas_rpc::{EventCommitment, protocol::value::canonical_dag_cbor};
+    use hellas_channel::model::work::WorkResult;
+    use hellas_rpc::protocol::value::canonical_dag_cbor;
     let dir = tempfile::tempdir().unwrap();
     let (store, application) = setup(dir.path()).await;
     let (a, signature, _) = proposal(&store, 1);
@@ -46,14 +46,18 @@ async fn reserved_checkpoint_space_covers_maximum_metadata() {
         client_signature: signature,
         provider_signature: signature,
         result: Some(SignedResult {
-            result: PaidJobResultV1 {
+            result: WorkResult {
                 work_id: grant_work_id(network(), &a),
-                terminal_transcript_commitment: EventCommitment::from_digest(Digest::hash(
-                    b"terminal",
-                )),
+                terminal_transcript_commitment: Digest::hash(b"terminal"),
                 canonical_output_digest: Digest::hash(b"output"),
-                outcome: hellas_channel::model::work::ResultOutcome::Finished,
-                transcript_content: hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                outcome: hellas_channel::model::work::WorkResultOutcome::Finished,
+                transcript_content: hellas_channel::model::work::work_content(
+                    hellas_rpc::ContentRef::for_bytes(b"transcript"),
+                ),
+                request_commitment: Digest::hash(b"request"),
+                environment_commitment: Digest::hash(b"environment"),
+                route_commitment: Digest::hash(b"route"),
+                contract_commitment: Digest::hash(b"contract"),
             },
             signature,
         }),
@@ -361,7 +365,7 @@ impl Accepted {
     fn frame(&self, execution: ExecutionRecord) -> Frame {
         Frame {
             namespace: JOURNAL_NAMESPACE.into(),
-            now: self.node.clock.now(),
+            now: self.node.now,
             changes: vec![Change::Accepted {
                 authorization: self.request.authorization,
                 client_signature: self.request.signature,

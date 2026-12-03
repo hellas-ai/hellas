@@ -20,14 +20,26 @@ pub struct AllowanceTerms {
     pub allow_account_backed: bool,
 }
 
+fn owner_paid_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<hellas_channel::model::paid_policy::PaidPolicy>, D::Error> {
+    hellas_channel::model::paid_policy::deserialize_owner_config(deserializer).map(Box::new)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum WorkControlCommand {
     DisablePaidPolicy {
         expected_revision: Revision,
     },
+    /// Start a unilateral close of one of this provider's paid channels.
+    /// The authority checks the right; the host's channel watcher closes it.
+    CloseChannel {
+        channel: hellas_auth::Digest,
+    },
     SetPaidPolicy {
         expected_revision: Revision,
+        #[serde(deserialize_with = "owner_paid_policy")]
         policy: Box<hellas_channel::model::paid_policy::PaidPolicy>,
     },
     Catalogue,
@@ -82,6 +94,10 @@ pub struct AllowanceSummary {
 pub enum WorkControlReply {
     PaidPolicyChanged {
         revision: Revision,
+    },
+    /// The channel's watcher will open its close at its next certified read.
+    CloseRequested {
+        channel: hellas_auth::Digest,
     },
     ResourceChanged {
         resource: ResourceId,

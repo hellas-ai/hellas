@@ -39,6 +39,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
         payment_ack: Arc<tokio::sync::Notify>,
     }
     impl WorkExecutionBackend for Paid {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             crate::test_support::backend({
                 Some(hellas_client::model::evaluator(
@@ -134,6 +135,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
 async fn paid_capacity_is_a_retryable_error() {
     struct Busy;
     impl crate::WorkExecutionBackend for Busy {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             crate::test_support::backend({
                 Some(hellas_client::model::evaluator(
@@ -184,6 +186,7 @@ struct Accepting {
 }
 
 impl WorkExecutionBackend for Accepting {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(
@@ -371,6 +374,7 @@ struct Capturing {
 }
 
 impl WorkExecutionBackend for Capturing {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(
@@ -732,7 +736,7 @@ async fn test_router(
             max_tokens: 128,
         })],
         work,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
     )
     .await
@@ -748,12 +752,14 @@ async fn output_budgets_are_cut_to_the_terms() {
 
     struct Bounded(Capturing);
     impl WorkExecutionBackend for Bounded {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             self.0.backends()
         }
         fn max_steps<'a>(
             &'a self,
             _: &'a str,
+            _: &'a crate::jobs::Job,
         ) -> futures::future::BoxFuture<'a, Result<Option<u64>, crate::WorkGatewayError>> {
             Box::pin(async { Ok(Some(3)) })
         }
@@ -852,7 +858,7 @@ async fn undecodable_output_is_reported_as_unprocessable() {
             .find_map(|data| serde_json::from_str(data).ok())
             .unwrap()
     };
-    let context = || crate::dispatch::render_context("t");
+    let context = || crate::dispatch::render_context("t", std::time::SystemTime::UNIX_EPOCH);
     let messages = json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]});
     let responses = json!({"model":"m","input":"hi"});
     for stream in [false, true] {
@@ -991,6 +997,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
     use hellas_adaptors::{RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor};
     struct Work(Capturing);
     impl WorkExecutionBackend for Work {
+        crate::test_support::no_fetch!();
         fn backends(&self) -> Vec<crate::BackendInfo> {
             ["first", "second"]
                 .into_iter()
@@ -1004,6 +1011,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
         fn max_steps<'a>(
             &'a self,
             id: &'a str,
+            _: &'a crate::jobs::Job,
         ) -> futures::future::BoxFuture<'a, Result<Option<u64>, crate::WorkGatewayError>> {
             Box::pin(async move { Ok(Some(if id == "first" { 5 } else { 2 })) })
         }
@@ -1049,6 +1057,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
             crate::responses_fetch::PATH,
             "POST",
             Default::default(),
+            None,
             None,
             crate::test_support::job(),
         )

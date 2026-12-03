@@ -3,6 +3,7 @@ use crate::{
     ConsensusActivity, ConsensusInfo, FinalizedBlock, FinalizedBlockQuery, LatestBlock,
     LightClient as LightClientApi, MAX_CANONICAL_TRANSACTION_BYTES, ProposalInfo,
 };
+use commonware_runtime::Clock as _;
 use futures_util::StreamExt as _;
 use hellas_auth::authority::UnixMillis;
 use hellas_kernel::{Decode as _, Move as KernelMove, Tx as KernelTx};
@@ -11,9 +12,9 @@ use hellas_rpc::pb::{
         self as pb, ActivityEvent, FinalizationEvent, FinalizedBlock as ProtoFinalizedBlock,
         FinalizedSnapshot, GetConsensusInfoResponse, GetFinalizationResponse,
         GetFinalizedBlockResponse, GetLatestBlockResponse, GetRelayInfoResponse,
-        GetStateRootResponse, GetValidatorsResponse, NotarizationEvent, NotarizeEvent,
-        NullificationEvent, NullifyEvent, SubmitTxOutcome as ProtoSubmitTxOutcome,
-        SubmitTxResponse, SubmitWorkResponseRequest, activity_event, submit_tx_request,
+        GetValidatorsResponse, NotarizationEvent, NotarizeEvent, NullificationEvent, NullifyEvent,
+        SubmitTxOutcome as ProtoSubmitTxOutcome, SubmitTxResponse, SubmitWorkResponseRequest,
+        activity_event, submit_tx_request,
     },
     services::light_client::{LightClientHandler, LightClientServer},
 };
@@ -27,7 +28,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, broadcast},
     task::{JoinHandle, JoinSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_tungstenite::accept_async_with_config;
@@ -63,16 +64,23 @@ pub struct LightClientRpcState {
     general_route: Arc<GeneralSubmitRoute>,
     general_sources: Arc<tokio::sync::Mutex<SubmissionSourceTable>>,
     response_sources: Arc<tokio::sync::Mutex<SubmissionSourceTable>>,
+    /// The node's runtime; activity and relay handshakes are stamped with its time.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
-impl Default for LightClientRpcState {
-    fn default() -> Self {
+impl LightClientRpcState {
+    pub fn new(context: commonware_runtime::tokio::Context) -> Self {
         Self {
             response_route: Arc::new(WorkResponseRoute::default()),
             general_route: Arc::new(GeneralSubmitRoute::default()),
             general_sources: Arc::new(tokio::sync::Mutex::new(SubmissionSourceTable::default())),
             response_sources: Arc::new(tokio::sync::Mutex::new(SubmissionSourceTable::default())),
+            context: Arc::new(context),
         }
+    }
+
+    pub(crate) fn now(&self) -> UnixMillis {
+        UnixMillis::from(self.context.current())
     }
 }
 
@@ -113,8 +121,12 @@ impl SubmissionSourceTable {
 }
 
 impl<T> LightClientRpc<T> {
-    pub fn new(client: T, activity_tx: broadcast::Sender<ConsensusActivity>) -> Self {
-        Self::with_state(client, activity_tx, LightClientRpcState::default())
+    pub fn new(
+        client: T,
+        activity_tx: broadcast::Sender<ConsensusActivity>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
+        Self::with_state(client, activity_tx, LightClientRpcState::new(context))
     }
 
     pub fn with_state(
@@ -140,8 +152,26 @@ pub async fn spawn_light_client_server<T>(
 where
     T: LightClientApi,
 {
-    let listener = TcpListener::bind(addr).await?;
-    Ok(tokio::spawn(serve_listener(
+    Ok(spawn_listener(
+        TcpListener::bind(addr).await?,
+        client,
+        activity_tx,
+        state,
+    ))
+}
+
+/// Serves on an already-bound listener, so a caller that needs the address
+/// first keeps the port bound instead of releasing and re-binding it.
+pub(crate) fn spawn_listener<T>(
+    listener: TcpListener,
+    client: T,
+    activity_tx: broadcast::Sender<ConsensusActivity>,
+    state: LightClientRpcState,
+) -> JoinHandle<()>
+where
+    T: LightClientApi,
+{
+    tokio::spawn(serve_listener(
         listener,
         client,
         activity_tx,
@@ -151,7 +181,7 @@ where
             MAX_CONNECTIONS_PER_IP,
             MAX_CONNECTIONS_PER_SUBNET,
         ),
-    )))
+    ))
 }
 
 async fn serve_listener<T: LightClientApi>(
@@ -164,7 +194,6 @@ async fn serve_listener<T: LightClientApi>(
     info!(addr = ?listener.local_addr(), "light client rpc server started");
     let mut connections = JoinSet::new();
     let mut handshakes = hellas_wire::admission::Handshakes::default();
-    let epoch = Instant::now();
     loop {
         let accepted = tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => continue,
@@ -180,7 +209,7 @@ async fn serve_listener<T: LightClientApi>(
         let Some(slot) = slots.try_acquire(Some(peer.ip())) else {
             continue;
         };
-        if !handshakes.admit(Some(peer.ip()), epoch.elapsed().as_millis() as u64) {
+        if !handshakes.admit(Some(peer.ip()), state.context.current()) {
             continue;
         }
         let service =
@@ -201,35 +230,42 @@ async fn serve_connection<T>(
 where
     T: LightClientApi,
 {
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config())),
-    )
-    .await??;
+    let ws = service
+        .state
+        .context
+        .timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config())),
+        )
+        .await??;
     let transport = hellas_wire::ws::accept_upgraded(ws, None)?;
     serve_light_client_transport(transport, service).await
 }
 
 /// No new RPC Open within the idle deadline ends the connection, including quiet
 /// subscriptions. Clients can reopen them; keepalives do not extend this budget.
-struct IdleTransport<T>(T);
+struct IdleTransport<T> {
+    transport: T,
+    context: Arc<commonware_runtime::tokio::Context>,
+}
 impl<T: StreamTransport + Sync> StreamTransport for IdleTransport<T> {
     type Stream = T::Stream;
     type Error = T::Error;
     fn context(&self) -> TransportContext {
-        self.0.context()
+        self.transport.context()
     }
     async fn open(
         &self,
         method: u32,
         headers: hellas_wire::Metadata,
     ) -> Result<Self::Stream, Self::Error> {
-        self.0.open(method, headers).await
+        self.transport.open(method, headers).await
     }
     async fn accept(&self) -> Result<Option<hellas_wire::Inbound<Self::Stream>>, Self::Error> {
-        tokio::time::timeout(IDLE_TIMEOUT, self.0.accept())
-            .await
-            .unwrap_or(Ok(None))
+        tokio::select! {
+            inbound = self.transport.accept() => inbound,
+            () = self.context.sleep(IDLE_TIMEOUT) => Ok(None),
+        }
     }
 }
 
@@ -249,8 +285,10 @@ where
     C: LightClientApi,
 {
     service.subscriptions = Arc::new(Semaphore::new(MAX_SUBSCRIPTIONS));
+    let context = service.state.context.clone();
+    let lifetime = context.sleep(MAX_CONNECTION_LIFETIME);
     let serving = hellas_wire::serve_dispatched(
-        IdleTransport(transport),
+        IdleTransport { transport, context },
         "light-client",
         Some(MAX_DISPATCHES),
         || {
@@ -261,8 +299,9 @@ where
             )
         },
     );
-    if let Ok(result) = tokio::time::timeout(MAX_CONNECTION_LIFETIME, serving).await {
-        result?;
+    tokio::select! {
+        result = serving => result?,
+        () = lifetime => {}
     }
     Ok(())
 }
@@ -326,25 +365,18 @@ where
                 }
             }
         });
+        // Acknowledge only after the broadcast receiver is installed. A client
+        // can then read the tip without missing a finalization during that read.
+        let ready = futures_util::stream::once(std::future::ready(Ok(GetFinalizedBlockResponse {
+            block: None,
+        })));
+        let stream = ready.chain(stream);
         Ok(hellas_rpc::call::ResponseStream::new(stream.map(
             move |event| {
                 let _permit = &permit;
                 event
             },
         )))
-    }
-
-    fn get_state_root(
-        &self,
-        _request: pb::GetStateRootRequest,
-    ) -> impl Future<Output = Result<GetStateRootResponse, WireStatus>> + Send {
-        let client = self.client.clone();
-        async move {
-            let state_root = client.get_state_root().await.map_err(WireStatus::from)?;
-            Ok(GetStateRootResponse {
-                state_root: state_root.map(|root| root.to_vec()),
-            })
-        }
     }
 
     fn get_finalization(
@@ -392,10 +424,10 @@ where
         let client = self.client.clone();
         async move {
             let tx = transaction_from_proto(request)?;
-            if payment_close_response(&tx).is_some() {
+            if tx.response().is_some() {
                 return Err(WireStatus::new(
                     WireCode::InvalidArgument,
-                    "PaymentCloseResponse must use SubmitWorkResponse",
+                    "channel answers must use SubmitWorkResponse",
                 ));
             }
             if crate::light_client::canonical_submission_size(&tx) > MAX_CANONICAL_TRANSACTION_BYTES
@@ -437,13 +469,19 @@ where
     ) -> impl Future<Output = Result<SubmitTxResponse, WireStatus>> + Send {
         let client = self.client.clone();
         async move {
-            let response = hellas_kernel::PaymentCloseResponse::decode_exact(&request.response)
-                .map_err(|_| {
-                    WireStatus::new(
-                        WireCode::InvalidArgument,
-                        "response must be one canonical PaymentCloseResponse",
-                    )
-                })?;
+            let response = KernelMove::decode_exact(&request.response).map_err(|_| {
+                WireStatus::new(
+                    WireCode::InvalidArgument,
+                    "response must be one canonical channel move",
+                )
+            })?;
+            let tx = Transaction::Kernel(KernelTx::move_action(response));
+            if tx.response().is_none() {
+                return Err(WireStatus::new(
+                    WireCode::InvalidArgument,
+                    "SubmitWorkResponse requires Raise or Concede",
+                ));
+            }
             let height = client
                 .get_latest_block()
                 .await
@@ -460,9 +498,6 @@ where
                     outcome: ProtoSubmitTxOutcome::Full as i32,
                 });
             }
-            let tx = Transaction::Kernel(KernelTx::move_action(KernelMove::RespondPaymentClose(
-                response,
-            )));
             let outcome = client.submit_tx(tx).await.map_err(WireStatus::from)?;
             Ok(SubmitTxResponse {
                 outcome: submit_tx_outcome_to_proto(outcome) as i32,
@@ -476,6 +511,7 @@ where
     ) -> impl Future<Output = Result<ActivityStream, WireStatus>> + Send {
         let activity_tx = self.activity_tx.clone();
         let subscriptions = self.subscriptions.clone();
+        let state = self.state.clone();
         async move {
             let permit = subscriptions.try_acquire_owned().map_err(|_| {
                 WireStatus::new(
@@ -486,10 +522,11 @@ where
             let urgent_events = request.urgent_events;
             let stream = BroadcastStream::new(activity_tx.subscribe()).filter_map(move |event| {
                 let urgent_events = urgent_events.clone();
+                let observed = state.now();
                 async move {
                     match event {
                         Ok(activity) if activity_is_requested(&urgent_events, &activity) => {
-                            Some(Ok(activity_to_proto(activity)))
+                            Some(Ok(activity_to_proto(activity, observed)))
                         }
                         Ok(_) => None,
                         Err(err) => Some(Err(WireStatus::new(
@@ -571,16 +608,6 @@ fn submit_tx_outcome_to_proto(outcome: SubmitTxOutcome) -> ProtoSubmitTxOutcome 
         SubmitTxOutcome::Full => ProtoSubmitTxOutcome::Full,
         SubmitTxOutcome::ValidationRejected => ProtoSubmitTxOutcome::ValidationRejected,
     }
-}
-
-fn payment_close_response(tx: &Transaction) -> Option<&hellas_kernel::PaymentCloseResponse> {
-    let Transaction::Kernel(KernelTx::Move {
-        action: KernelMove::RespondPaymentClose(response),
-    }) = tx
-    else {
-        return None;
-    };
-    Some(response)
 }
 
 fn transaction_from_proto(request: pb::SubmitTxRequest) -> Result<Transaction, WireStatus> {
@@ -669,11 +696,7 @@ fn activity_is_requested(urgent_events: &[i32], activity: &ConsensusActivity) ->
     urgent_events.is_empty() || urgent_events.contains(&activity_kind(activity))
 }
 
-fn unix_time_ms() -> u64 {
-    UnixMillis::now().unwrap_or_default().0
-}
-
-fn activity_to_proto(activity: ConsensusActivity) -> ActivityEvent {
+fn activity_to_proto(activity: ConsensusActivity, observed: UnixMillis) -> ActivityEvent {
     let event = match activity {
         ConsensusActivity::Notarize {
             proposal,
@@ -729,16 +752,12 @@ fn activity_to_proto(activity: ConsensusActivity) -> ActivityEvent {
         event: Some(event),
         // The validator is the first observer in the transport path. Relays
         // may append later observations, preserving this source timestamp.
-        relay_timestamps: vec![unix_time_ms()],
+        relay_timestamps: vec![observed.0],
         edge_colo: String::new(),
     }
 }
 
 #[cfg(all(test, feature = "validator"))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 mod tests;
 
 /// Shared finalized read semantics for LightClient and ChainSync.

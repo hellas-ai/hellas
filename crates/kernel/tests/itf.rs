@@ -10,21 +10,13 @@
 
 //! ITF fixture replay against concrete Rust state.
 //!
-//! Quint emits each abstract trace as an `Informal Trace Format` JSON file
-//! under `models/traces/`. Each replay model records the action that produced
-//! a state (`lastInput`) and the abstract event it emitted (`lastEvent`). The
-//! runners here implement `itf::Runner`: each fixture is deserialized into the
-//! schema for its source model, then replayed against concrete Rust state.
-//! The checks assert that
-//!
-//!   - the kernel's emitted `Event` matches the abstract `lastEvent`
-//!     (`result_invariant`), and
-//!   - the kernel's live coin/edge shape matches the abstract `coins`,
-//!     `edges`, `liveCoins`, `liveEdges` after every step (`state_invariant`).
-//!
-//! Adding a trace test to an existing fixture schema means regenerating
-//! fixtures; no Rust changes are needed.
+//! Quint writes Informal Trace Format JSON to `models/traces/`. L1 and
+//! delegation fixtures compare public events and live objects after each step.
+//! Channel fixtures also compare refusal classes, fee accounting, full payout
+//! destinations and the bytes of each registry mutation in both side orders.
 
+#[path = "support/itf_channel.rs"]
+mod channel;
 #[path = "support/itf_delegation.rs"]
 mod delegation;
 mod support;
@@ -61,14 +53,8 @@ fn event_kind(outcome: &ApplyOutcome) -> Option<EventKind> {
     outcome.public_event().map(|event| event.kind().clone())
 }
 
-/// The registry half of the state comparison.
-///
-/// No Quint module holds a registry var and no trace carries a chunk,
-/// so the strongest correspondence available is that replaying a trace
-/// writes no registry state at all — if it did, the kernel would be
-/// committing consensus state the abstract state never claimed and the
-/// model would be silently incomplete rather than loudly wrong.
-/// `models/registry.md` records what that leaves unproven.
+/// The L1 and delegation traces do not write registry chunks. Channel traces
+/// separately compare the modeled record, canonical chunk and mutation event.
 fn check_no_registry_state<const C: usize, const E: usize, const R: usize>(
     view: &View<C, E, R>,
 ) -> Result<(), String> {
@@ -610,8 +596,14 @@ fn check_fee_coin(
     let (owner, id) = match tag {
         fee_itf::CoinTag::MakerCoin => (fee_model::MAKER, fee_model::MAKER_ID),
         fee_itf::CoinTag::TakerCoin => (fee_model::TAKER, fee_model::TAKER_ID),
-        fee_itf::CoinTag::MakerOut => (parties.maker().owner(), fee_model::maker_out(shape)),
-        fee_itf::CoinTag::TakerOut => (parties.taker().owner(), fee_model::taker_out(shape)),
+        fee_itf::CoinTag::MakerOut => (
+            parties.get(hellas_kernel::Side::A).owner(),
+            fee_model::maker_out(shape),
+        ),
+        fee_itf::CoinTag::TakerOut => (
+            parties.get(hellas_kernel::Side::B).owner(),
+            fee_model::taker_out(shape),
+        ),
     };
     let coin = view.coin(id).map(coin_view);
 
@@ -781,9 +773,8 @@ fn fixtures_dir() -> PathBuf {
         .join("traces")
 }
 
-fn load_fixtures() -> Vec<(PathBuf, String)> {
-    let dir = fixtures_dir();
-    let mut entries: Vec<_> = fs::read_dir(&dir)
+fn load_fixtures(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()))
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
@@ -800,7 +791,7 @@ fn load_fixtures() -> Vec<(PathBuf, String)> {
 
 #[test]
 fn replays_all_itf_fixtures() {
-    let fixtures = load_fixtures();
+    let fixtures = load_fixtures(&fixtures_dir());
     assert!(!fixtures.is_empty(), "no ITF fixtures found");
 
     for (path, json) in fixtures {
@@ -830,5 +821,20 @@ fn replays_all_itf_fixtures() {
                     .unwrap_or_else(|err| panic!("fixture {name} replay failed: {err:?}"));
             }
         }
+    }
+}
+
+#[test]
+fn replays_channel_itf_fixtures() {
+    let fixtures = load_fixtures(&fixtures_dir().join("channel"));
+    assert!(
+        !fixtures.is_empty(),
+        "no symmetric channel ITF fixtures found"
+    );
+    for (path, json) in fixtures {
+        let trace: itf::Trace<channel::State> = itf::trace_from_str(&json)
+            .unwrap_or_else(|err| panic!("invalid ITF fixture {}: {err}", path.display()));
+        channel::replay(&trace)
+            .unwrap_or_else(|err| panic!("fixture {} replay failed: {err}", path.display()));
     }
 }

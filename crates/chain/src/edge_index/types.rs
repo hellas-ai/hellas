@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn generated_proto_and_explicit_json_share_fields_and_presence() {
         let request = GetWorkChannelDetailRequest {
-            payment_edge_id: "a1".repeat(32),
+            edge_id: "a1".repeat(32),
             payload: Some("b2".repeat(32)),
             funding: Some(FundingQuery { coins: vec![] }),
             schema_version: SCHEMA_VERSION,
@@ -161,7 +161,7 @@ mod tests {
         request.kind = Some("unknown".into());
         assert!(request.validate().is_err());
         request.kind = None;
-        request.role = Some("maker".into());
+        request.role = Some("side_a".into());
         assert!(request.validate().is_err());
         request.role = None;
         request.schema_version = 1;

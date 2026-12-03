@@ -544,7 +544,7 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
             rates: None,
         },
         responses: Some(
-            hellas_authority::model::grant::responses::ResponsesResource {
+            hellas_rpc::protocol::invocation::responses::ResponsesResource {
                 model: "fixture".into(),
                 max_output_tokens: 8,
                 settings: Default::default(),

@@ -5,7 +5,7 @@
 //! call re-sends retained bytes and never credits the job twice.
 
 use hellas_auth::Digest;
-use hellas_channel::work::{ClientChannel, PaymentError, admit_payment};
+use hellas_channel::work::{ClientService, PaymentError, admit_payment};
 use hellas_rpc::services::work::WorkClientImpl;
 use hellas_wire::StreamTransport;
 
@@ -22,7 +22,7 @@ use hellas_wire::StreamTransport;
 /// journal rejects the transition, or the acknowledgement names another amount.
 pub async fn pay_for_result<T>(
     transport: T,
-    endpoint: &mut impl ClientChannel,
+    endpoint: &mut ClientService,
     work_id: Digest,
 ) -> Result<u64, PaymentError>
 where

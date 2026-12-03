@@ -9,13 +9,13 @@ use hex::encode as hex;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use hellas_kernel::{CoinId, Edge, EdgeId, LeaseSlots, NetworkId, SigVerifier, Tx};
+use hellas_kernel::{CoinId, Edge, EdgeId, NetworkId, Side, SigVerifier, Tx};
 use hellas_xet::XetFileHasher;
 
-use crate::model::bundle::{SetupBundleError, WorkChannelSetupBundleV2};
-use crate::model::setup::{CloseDescriptor, WorkSetupError};
+use crate::model::bundle::{ChannelSetup, SetupBundleError, SetupId};
+use crate::model::setup::{WorkChannelDescriptor, WorkSetupError};
 use crate::work_store::journal::{
-    Journal, JournalError, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Role,
+    Journal, JournalError, JournalId, JournalKind, MAX_CHECKPOINT_BYTES,
 };
 use crate::work_store::{
     Applied, WorkStoreError, put_bytes, put_option, put_u64, take_bool, take_bytes, take_option,
@@ -34,7 +34,7 @@ pub use store::{
 };
 
 /// Domain of the setup journal's key.
-const SETUP_KEY: &[u8] = b"hellas.work.setup-journal-key.v1";
+const SETUP_KEY: &[u8] = b"hellas.work.setup-journal-key.v2";
 
 /// Why a setup record is not one this journal may hold.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -43,7 +43,7 @@ pub enum SetupStateError {
     /// one held.
     #[error(transparent)]
     Bundle(#[from] SetupBundleError),
-    /// The bundle is over another network, or another bond, than this
+    /// The bundle is over another network, or another channel, than this
     /// journal is keyed to.
     #[error("the bundle's {field} is not the one this journal is keyed to")]
     WrongChannel {
@@ -62,8 +62,8 @@ pub enum SetupStateError {
     #[error("setup has already ended: {0}")]
     Ended(SetupEnd),
     /// A record naming an edge the retained bundle does not produce.
-    #[error("the record names payment edge {named:?}, not the retained {retained:?}")]
-    WrongPaymentEdge {
+    #[error("the record names edge {named:?}, not the retained {retained:?}")]
+    WrongEdge {
         /// Edge the record named.
         named: EdgeId,
         /// Edge the retained bundle derives.
@@ -93,11 +93,11 @@ pub enum SetupStateError {
 /// How setup ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SetupEnd {
-    /// Both edges and the lease are live. This is the only end that
+    /// The funded channel edge is live. This is the only end that
     /// produces a channel.
     #[error("complete")]
     Complete,
-    /// Setup stopped without spending the provider's stake, and without
+    /// Setup stopped without spending the provider's deposit, and without
     /// anything to reconcile.
     #[error("aborted: {0}")]
     Aborted(SetupAbort),
@@ -109,112 +109,50 @@ pub enum SetupEnd {
 /// Why setup stopped cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SetupAbort {
-    /// The retained bond Open can no longer be included: its own
-    /// timeout is at or before the finalized height. Its funding is
-    /// unspent and stays that way.
-    #[error("the retained bond open expired before it was included")]
-    BondOpenExpired,
-    /// A coin funding the client's payment Open was spent before the
-    /// bond was posted, so the channel it would insure cannot be
-    /// funded.
-    #[error("a coin funding the payment open was spent before the bond was posted")]
-    PaymentFundingSpent,
-    /// The provider's own finalized bond Timeout consumed the stake and
-    /// returned it. Contiguous history holds the bond Open and the Close
-    /// that spent it, so the absent bond and spent funding are this
-    /// endpoint's own reclaim rather than a theft: there is no channel and
-    /// nothing to reconcile.
-    #[error("the provider's own bond timeout reclaimed the stake")]
-    BondReclaimed,
+    OpenExpired,
+    FundingSpent,
+}
+impl core::fmt::Display for SetupAbort {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OpenExpired => "channel open expired",
+            Self::FundingSpent => "funding spent",
+        })
+    }
 }
 
-/// Why setup cannot continue without reconciliation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupFault {
-    /// The bond is absent and a coin that funded it is gone: something
-    /// else spent the provider's stake input.
-    #[error("the bond is absent and a coin funding it has been spent")]
-    BondFundingSpent,
-    /// The bond's lease slots hold something that is not a readable
-    /// lease.
-    #[error("the bond's lease slots are not a readable lease")]
-    LeaseMalformed,
-    /// The bond is leased to another payment edge.
-    #[error("the bond is leased to another payment channel")]
-    LeasedElsewhere,
-    /// A live object contradicts another: a payment edge without its
-    /// bond, a lease without its payment edge, or a payment edge with
-    /// no lease at all.
-    #[error("the finalized objects contradict each other")]
     UnexplainedState,
 }
+impl core::fmt::Display for SetupFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("channel state disagrees with signed setup")
+    }
+}
 
-/// What one restart, or one first submission, should do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupDecision {
-    /// Both edges and this channel's lease are live: record completion.
     Complete,
-    /// A payment Open finalized, so close recovery must be mounted even
-    /// though the admission bond or payment edge is no longer live.
-    CloseOnly,
-    /// Nothing to do here: the other party has not produced the next
-    /// revision, or the transaction this endpoint is waiting on is not
-    /// its own to send.
     AwaitingCounterparty,
-    /// Submit the retained bond Open. This is both the first
-    /// submission and every resubmission, and reaching it means the
-    /// payment-funding preflight passed at the height decided from.
-    SubmitBond,
-    /// Submit the retained payment Open over the live unleased bond.
-    SubmitPayment,
-    /// Take the unleased bond's immediate Timeout back.
-    TimeoutBond,
-    /// Stop, with the provider's coins unspent.
+    SubmitOpen,
     Abort(SetupAbort),
-    /// Stop, and reconcile by hand.
     Fault(SetupFault),
 }
 
-/// One finalized read the setup decision is made from.
-///
-/// A struct rather than five arguments, for the same reason
-/// `work_setup::ObservedChannel` is: two of its fields are
-/// `Option<&Edge>` and would otherwise be silently swappable. Coherence
-/// is the caller's: every field must come from one database snapshot at
-/// `height`, and `live_funding` in particular must be read at that same
-/// snapshot, because a coin read later than the edges is a preflight
-/// that answers about a different state than the one it is protecting.
 #[derive(Clone, Copy, Debug)]
 pub struct ObservedSetup<'a> {
-    /// Finalized height every field below was read at.
     pub height: u64,
-    /// The bond edge, or its absence.
-    pub bond: Option<&'a Edge>,
-    /// The payment edge, or its absence.
     pub payment: Option<&'a Edge>,
-    /// What the bond's lease slots held.
-    pub lease: LeaseSlots,
-    /// Every coin of the two Opens' funding that is still live at that
-    /// snapshot. A coin absent from this set is a coin that is gone.
     pub live_funding: &'a BTreeSet<CoinId>,
 }
 
-/// What one certified read showed this setup, at the facts its decisions
-/// keep: the edges this endpoint has seen live. Only
-/// `SetupState::observe` can construct it, and it is journaled only when
-/// it teaches the journal something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupObservation {
     height: u64,
-    bond_live: bool,
-    payment_live: bool,
+    edge_live: bool,
 }
 
-/// One durable step of the handshake.
-///
-/// Deliberately small. The two submission markers carry no transaction
-/// bytes because the retained bundle already is both transactions —
-/// a second copy could only ever be a different one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupRecord {
     /// The original offer and authenticated peer, durable with revision one.
@@ -234,21 +172,17 @@ pub enum SetupRecord {
         /// The revision's exact canonical bytes.
         bundle: Vec<u8>,
         /// The admitted descriptor recovered without operator configuration.
-        close_descriptor: Box<CloseDescriptor>,
+        close_descriptor: Box<WorkChannelDescriptor>,
     },
     /// A certified read showed an edge live that this journal had not
     /// seen live.
     Observed(SetupObservation),
-    /// The provider is about to submit the deterministic bond Timeout.
-    BondTimeoutSubmitted,
-    /// The retained bond Open is about to be broadcast.
-    BondSubmitted,
-    /// The retained payment Open is about to be broadcast.
-    PaymentSubmitted,
-    /// The payment edge was first seen live, by proof, at this block.
+    /// The endpoint has journaled its intent to submit the signed Open.
+    OpenSubmissionStarted,
+    /// The edge was first seen live, by proof, at this block.
     Complete {
-        /// The payment edge the retained bundle derives.
-        payment_edge: EdgeId,
+        /// The edge the retained bundle derives.
+        edge: EdgeId,
         /// Height of the certified read that first showed the edge.
         origin_height: u64,
         /// Payload digest of that block.
@@ -263,64 +197,39 @@ pub enum SetupRecord {
 
 mod tag {
     pub(super) const BUNDLE: u8 = 0;
-    pub(super) const BOND_SUBMITTED: u8 = 1;
-    pub(super) const PAYMENT_SUBMITTED: u8 = 2;
-    pub(super) const COMPLETE: u8 = 3;
-    pub(super) const ENDED: u8 = 4;
-    pub(super) const ARMED_BUNDLE: u8 = 6;
-    pub(super) const OBSERVED: u8 = 7;
-    pub(super) const BOND_TIMEOUT_SUBMITTED: u8 = 8;
-    pub(super) const OFFER: u8 = 9;
+    pub(super) const OPEN_SUBMISSION_STARTED: u8 = 1;
+    pub(super) const COMPLETE: u8 = 2;
+    pub(super) const ENDED: u8 = 3;
+    pub(super) const ARMED_BUNDLE: u8 = 4;
+    pub(super) const OBSERVED: u8 = 5;
+    pub(super) const OFFER: u8 = 6;
 }
-
-mod end_code {
-    pub(super) const COMPLETE: u8 = 0;
-    pub(super) const ABORT_BOND_EXPIRED: u8 = 1;
-    pub(super) const ABORT_PAYMENT_FUNDING_SPENT: u8 = 2;
-    pub(super) const FAULT_BOND_FUNDING_SPENT: u8 = 3;
-    pub(super) const FAULT_LEASE_MALFORMED: u8 = 4;
-    pub(super) const FAULT_LEASED_ELSEWHERE: u8 = 5;
-    pub(super) const FAULT_UNEXPLAINED: u8 = 6;
-    pub(super) const ABORT_BOND_RECLAIMED: u8 = 7;
-}
-
 const fn end_to_code(end: SetupEnd) -> u8 {
     match end {
-        SetupEnd::Complete => end_code::COMPLETE,
-        SetupEnd::Aborted(SetupAbort::BondOpenExpired) => end_code::ABORT_BOND_EXPIRED,
-        SetupEnd::Aborted(SetupAbort::PaymentFundingSpent) => end_code::ABORT_PAYMENT_FUNDING_SPENT,
-        SetupEnd::Faulted(SetupFault::BondFundingSpent) => end_code::FAULT_BOND_FUNDING_SPENT,
-        SetupEnd::Faulted(SetupFault::LeaseMalformed) => end_code::FAULT_LEASE_MALFORMED,
-        SetupEnd::Faulted(SetupFault::LeasedElsewhere) => end_code::FAULT_LEASED_ELSEWHERE,
-        SetupEnd::Faulted(SetupFault::UnexplainedState) => end_code::FAULT_UNEXPLAINED,
-        SetupEnd::Aborted(SetupAbort::BondReclaimed) => end_code::ABORT_BOND_RECLAIMED,
+        SetupEnd::Complete => 0,
+        SetupEnd::Aborted(SetupAbort::OpenExpired) => 1,
+        SetupEnd::Aborted(SetupAbort::FundingSpent) => 2,
+        SetupEnd::Faulted(SetupFault::UnexplainedState) => 3,
     }
 }
-
 const fn end_from_code(code: u8) -> Option<SetupEnd> {
     Some(match code {
-        end_code::COMPLETE => SetupEnd::Complete,
-        end_code::ABORT_BOND_EXPIRED => SetupEnd::Aborted(SetupAbort::BondOpenExpired),
-        end_code::ABORT_PAYMENT_FUNDING_SPENT => SetupEnd::Aborted(SetupAbort::PaymentFundingSpent),
-        end_code::FAULT_BOND_FUNDING_SPENT => SetupEnd::Faulted(SetupFault::BondFundingSpent),
-        end_code::FAULT_LEASE_MALFORMED => SetupEnd::Faulted(SetupFault::LeaseMalformed),
-        end_code::FAULT_LEASED_ELSEWHERE => SetupEnd::Faulted(SetupFault::LeasedElsewhere),
-        end_code::FAULT_UNEXPLAINED => SetupEnd::Faulted(SetupFault::UnexplainedState),
-        end_code::ABORT_BOND_RECLAIMED => SetupEnd::Aborted(SetupAbort::BondReclaimed),
+        0 => SetupEnd::Complete,
+        1 => SetupEnd::Aborted(SetupAbort::OpenExpired),
+        2 => SetupEnd::Aborted(SetupAbort::FundingSpent),
+        3 => SetupEnd::Faulted(SetupFault::UnexplainedState),
         _ => return None,
     })
 }
 
 /// Where this endpoint first saw the channel it opens.
 ///
-/// Recorded locally, by each party for itself: the certified read that
-/// first showed the payment edge live and leased. It is the channel
-/// journal's starting cursor and nothing else, so two parties may record
-/// different heights for the same channel.
+/// Each endpoint records the first certified block where it saw the edge live.
+/// Its journal starts there, so the endpoints may have different origins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOrigin {
-    /// The payment edge the handshake produced.
-    pub payment_edge: EdgeId,
+    /// The edge the handshake produced.
+    pub edge: EdgeId,
     /// Height of the read that first showed it.
     pub height: u64,
     /// Payload digest of that block.
@@ -332,17 +241,14 @@ pub struct SetupOrigin {
 pub struct SetupState {
     offer: Option<([u8; 32], crate::model::offer::SignedPaidOffer)>,
     network: NetworkId,
-    bond_edge: EdgeId,
-    role: Role,
-    bundle: Option<WorkChannelSetupBundleV2>,
+    setup_id: SetupId,
+    side: Side,
+    bundle: Option<ChannelSetup>,
     bundle_bytes: Vec<u8>,
-    close_descriptor: Option<CloseDescriptor>,
-    unresolved_bond_open: bool,
-    unresolved_payment_open: bool,
+    close_descriptor: Option<WorkChannelDescriptor>,
+    open_submission_pending: bool,
     observed_height: Option<u64>,
-    bond_finalized: bool,
-    payment_finalized: bool,
-    bond_timeout_submitted: bool,
+    open_finalized: bool,
     origin: Option<SetupOrigin>,
     end: Option<SetupEnd>,
 }

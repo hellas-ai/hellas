@@ -62,7 +62,7 @@ pub const MAX_CHECKPOINT_BYTES: usize = MAX_RECORD_BYTES;
 /// the setup reader fails to open rather than replaying as the wrong kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalKind {
-    /// The two-Open handshake and its recovery state.
+    /// The signed channel Open and its setup recovery state.
     Setup = 1,
     /// Metadata-only channel accounting, with content retained separately per
     /// job, and the compute and delivery lost to unpaid jobs.
@@ -71,25 +71,24 @@ pub enum JournalKind {
     Grant = 4,
 }
 
-/// Which side of the channel this endpoint is. Stored with the journal
-/// because the transition rules differ by role.
+/// What an endpoint does in one job: pay for it (`Client`) or execute it
+/// (`Provider`). A paid journal derives it per job from the job's worker
+/// side; a grant journal is always the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// The party that funds the payment edge and signs certificates.
+    /// The party that pays for this job.
     Client = 1,
-    /// The party that stakes the bond, executes, and is paid.
+    /// The party that executes a job.
     Provider = 2,
 }
 
-/// What a journal is about: its kind, its role, and the 32-byte key of the
-/// thing it records. A journal stored under one identity does not open as
-/// another.
+/// A journal is identified by its kind, endpoint side and 32-byte key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JournalId {
     /// Which journal this is.
     pub kind: JournalKind,
     /// Which side of the channel wrote it.
-    pub role: Role,
+    pub side: hellas_kernel::Side,
     /// What it is about: a channel id, or a hash over the network and an
     /// edge or a counterparty key.
     pub key: [u8; 32],
@@ -345,7 +344,7 @@ impl Journal {
             let (found, generation, checkpoint) = match read_head(&mut connection, &path).await? {
                 Some(head) => head,
                 None if create => {
-                    let (key, kind, role) = (&id.key[..], id.kind as i64, id.role as i64);
+                    let (key, kind, role) = (&id.key[..], id.kind as i64, id.side as i64);
                     sqlx::query!(
                         "INSERT INTO journal (key, kind, role, generation) VALUES (?, ?, ?, 0)",
                         key,
@@ -459,7 +458,7 @@ impl Journal {
         if let Some(ms) = timing.ms() {
             tracing::event!(
                 name: "restart_replay_ms_at_cap", target: TARGET, LEVEL,
-                kind = ?self.id.kind, role = ?self.id.role, key = %hex(self.id.key),
+                kind = ?self.id.kind, role = ?self.id.side, key = %hex(self.id.key),
                 generation = self.generation, frames = self.records,
                 bytes = self.bytes, records, ms,
             );
@@ -548,7 +547,7 @@ impl Journal {
         if let Some(ms) = rotation.ms() {
             tracing::event!(
                 name: "rotation_tail_ms", target: TARGET, LEVEL,
-                kind = ?self.id.kind, role = ?self.id.role, key = %hex(self.id.key),
+                kind = ?self.id.kind, role = ?self.id.side, key = %hex(self.id.key),
                 generation, frames, bytes, checkpoint_bytes = checkpoint.len(), ms,
             );
         }
@@ -586,7 +585,7 @@ impl Journal {
         if let Some(ms) = commit.ms() {
             tracing::event!(
                 name: "append_commit_ms", target: TARGET, LEVEL,
-                kind = ?self.id.kind, role = ?self.id.role, key = %hex(self.id.key),
+                kind = ?self.id.kind, role = ?self.id.side, key = %hex(self.id.key),
                 generation = self.generation, seq = frames, bytes = len, ms,
                 mode = %self.durability,
             );
@@ -644,7 +643,7 @@ async fn read_head(
     let Some(row) = row else {
         return Ok(None);
     };
-    use {JournalKind::*, Role::*};
+    use JournalKind::*;
     let Some(kind) = [Setup, Channel, Grant]
         .into_iter()
         .find(|k| *k as i64 == row.kind)
@@ -654,16 +653,16 @@ async fn read_head(
             kind: row.kind,
         });
     };
-    let role = [Client, Provider]
+    let side = hellas_kernel::Side::ALL
         .into_iter()
         .find(|r| *r as i64 == row.role);
     let key = <[u8; 32]>::try_from(row.key).ok();
     let generation = u64::try_from(row.generation).ok();
-    let (Some(role), Some(key), Some(generation)) = (role, key, generation) else {
+    let (Some(side), Some(key), Some(generation)) = (side, key, generation) else {
         return Err(not_a_journal());
     };
     Ok(Some((
-        JournalId { kind, role, key },
+        JournalId { kind, side, key },
         generation,
         row.checkpoint,
     )))

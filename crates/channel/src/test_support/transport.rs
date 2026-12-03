@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use hellas_wire::DefaultClock;
 use hellas_wire::mux::{MessagePipe, MuxConfig, MuxTransport, Role as MuxRole};
 use std::sync::{
     Arc,
@@ -107,9 +106,8 @@ fn pair(
 ) -> (MuxTransport, MuxTransport) {
     let (to_server, server_inbox) = mpsc::unbounded_channel();
     let (to_client, client_inbox) = mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<8, _, _>(
+    let client = MuxTransport::spawn::<8, _>(
         MuxRole::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe {
             out: to_server,
@@ -120,9 +118,8 @@ fn pair(
         },
         client_context,
     );
-    let server = MuxTransport::spawn::<8, _, _>(
+    let server = MuxTransport::spawn::<8, _>(
         MuxRole::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe {
             out: to_client,

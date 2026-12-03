@@ -6,13 +6,16 @@ pub(crate) const ROOT_GRANT: GrantId = GrantId([0; 16]);
 
 pub(crate) fn administrator(
     public: hellas_authority::authenticator::PublicKey,
+    now: UnixMillis,
 ) -> anyhow::Result<GrantSpec> {
-    administrator_for(public, AuthorityId(Digest::from_bytes(rand::random())))
+    administrator_for(public, AuthorityId(Digest::from_bytes(rand::random())), now)
 }
 
+/// The owner's administrative grant, valid for a year from `now`.
 pub(crate) fn administrator_for(
     public: hellas_authority::authenticator::PublicKey,
     authority: AuthorityId,
+    now: UnixMillis,
 ) -> anyhow::Result<GrantSpec> {
     let subject =
         PrincipalId::from_public_key(hellas_auth::PublicKey::P256(public.to_compressed()))?;
@@ -42,7 +45,6 @@ pub(crate) fn administrator_for(
             .map(|operation| operation.permission(authority, None)),
     )
     .collect::<Result<_, AuthorityError>>()?;
-    let now = UnixMillis::now()?;
     let year = 365 * 24 * 60 * 60 * 1000;
     Ok(GrantSpec {
         authority,

@@ -118,8 +118,9 @@ impl LightClient for ObservedClient {
     }
 
     forward! {
-        get_state_root() -> Option<Digest>;
         get_plain_objects(request: GetObjectProofsRequest) -> hellas_rpc::pb::chain::GetObjectsResponse;
+        get_objects(keys: Vec<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
+        get_holdings(owner: crate::domain::SettlementKey, after: Option<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
         get_finalization(payload: Digest) -> Option<Vec<u8>>;
         get_latest_block() -> Option<LatestBlock>;
         get_applied_finalized_block(query: FinalizedBlockQuery) -> Option<FinalizedBlock>;
@@ -169,7 +170,6 @@ async fn prepare(
         KernelContext::with_fees(
             crate::domain::TEST_NETWORK,
             BlockHeight::new(height),
-            height * 1_000,
             BlockHash::from_bytes(parent.digest().0),
             KERNEL_FEES,
         ),
@@ -298,20 +298,17 @@ async fn fixture_with_allocations(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let (activity, _) = tokio::sync::broadcast::channel(8);
     let operations = Arc::new(Mutex::new(Operations::default()));
-    let server = crate::server::spawn_light_client_server(
-        address,
+    let server = crate::server::spawn_listener(
+        listener,
         ObservedClient {
             local,
             operations: operations.clone(),
         },
         activity,
-        crate::server::LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+        crate::server::LightClientRpcState::new(hellas_channel::test_support::context()),
+    );
     let remote = RemoteLightClient::connect(format!("ws://{address}"), proof_verifier.clone())
         .await
         .unwrap();
@@ -481,6 +478,27 @@ fn owner_cursor_pages_remain_complete_while_every_page_has_a_new_finalized_root(
             }
         }
         assert_eq!(ids.len(), 129);
+        fixture.stop().await;
+    });
+}
+
+#[test]
+fn latest_archived_and_applied_roots_can_differ() {
+    run_qmdb(|runtime| async move {
+        let fixture = fixture(runtime).await;
+        let archived = fixture.remote.get_latest_block().await.unwrap().unwrap();
+        let applied = fixture
+            .remote
+            .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        assert_eq!(archived.payload, fixture.archived.digest());
+        assert_eq!(applied.payload, fixture.applied.digest());
+        assert!(archived.height > applied.height);
+        assert_ne!(archived.state_root, applied.state_root);
+        assert_eq!(applied.state_root, fixture.database.read().await.root());
         fixture.stop().await;
     });
 }

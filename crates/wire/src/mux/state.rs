@@ -2,7 +2,6 @@
 
 use bytes::Bytes;
 
-use crate::clock::Clock;
 use crate::frame::{CreditFrame, EndFrame, Frame, OpenFrame, ResetFrame};
 use crate::metadata::{Metadata, Trailer};
 use crate::status::WireCode;
@@ -78,7 +77,7 @@ pub enum SendBodyOutcome {
     Blocked(Bytes),
 }
 
-pub struct Multiplexer<const N: usize, C: Clock> {
+pub struct Multiplexer<const N: usize> {
     streams: [Option<StreamSlot>; N],
     /// Bitmap of free slot indices. `1` = free. One u64 word per 64 slots;
     /// allocated on construction since stable Rust can't size this as a
@@ -102,7 +101,6 @@ pub struct Multiplexer<const N: usize, C: Clock> {
     pending_terminal_free: Vec<SlotIndex>,
     /// Round-robin pointer for scheduling outbound from slots.
     rr: u16,
-    clock: C,
     config: MuxConfig,
 }
 
@@ -113,8 +111,8 @@ pub struct Multiplexer<const N: usize, C: Clock> {
 // pushes, and out-of-order `next_outbound` drains would all break
 // the snapshot invariants. Wrap in a `Mutex` if a transport ever
 // needs cross-task access.
-impl<const N: usize, C: Clock> Multiplexer<N, C> {
-    pub fn new(role: Role, clock: C, config: MuxConfig) -> Self {
+impl<const N: usize> Multiplexer<N> {
+    pub fn new(role: Role, config: MuxConfig) -> Self {
         let mut free_mask = vec![0u64; N.div_ceil(64)];
         // Mark all parity-owned slots free, others as not-our-domain.
         // We track ALL slots; just keep peer-owned slots out of the
@@ -131,7 +129,6 @@ impl<const N: usize, C: Clock> Multiplexer<N, C> {
             pending_write: None,
             pending_terminal_free: Vec::new(),
             rr: 0,
-            clock,
             config,
         }
     }
@@ -210,8 +207,7 @@ impl<const N: usize, C: Clock> Multiplexer<N, C> {
             .unwrap_or(0u16);
         let next_gen = prev_gen.wrapping_add(1);
 
-        let now = self.clock.now();
-        let mut slot = StreamSlot::open(method_id, now, self.config.stream_window);
+        let mut slot = StreamSlot::open(method_id, self.config.stream_window);
         slot.generation = next_gen;
         // Queue the OPEN frame for scheduler.
         slot.send_queue
@@ -485,8 +481,7 @@ impl<const N: usize, C: Clock> Multiplexer<N, C> {
                     ));
                 }
             }
-            let now = self.clock.now();
-            let mut slot = StreamSlot::open(open.method_id, now, self.config.stream_window);
+            let mut slot = StreamSlot::open(open.method_id, self.config.stream_window);
             slot.generation = keyed.key.generation;
             self.streams[idx as usize] = Some(slot);
             // The fresh slot record overwrites a Closed predecessor.

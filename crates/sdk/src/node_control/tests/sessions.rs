@@ -1,5 +1,5 @@
 use super::*;
-use hellas_authority::test_support::{credentials, ids, within};
+use hellas_authority::test_support::{credentials, ids};
 
 struct Reader {
     fixture: Fixture,
@@ -43,6 +43,7 @@ impl Reader {
         let closer = outgoing.clone();
         let task = serve(&fixture.service, incoming);
         let (client, _) = connect_iroh(
+            &context(),
             outgoing,
             authority(),
             &credential,
@@ -66,7 +67,7 @@ impl Reader {
     }
     async fn finish(self) {
         self.closer.close(0u32.into(), b"test completed");
-        within(self.task).await.unwrap().unwrap_err();
+        self.task.await.unwrap().unwrap_err();
         self.endpoints.0.close().await;
         self.endpoints.1.close().await;
     }
@@ -113,6 +114,7 @@ async fn a_live_connection_rechecks_its_credential_before_decoding_rpc() {
     let admin_task = serve(&reader.fixture.service, incoming);
     let closer = outgoing.clone();
     let (admin, _) = connect_iroh(
+        &context(),
         outgoing,
         authority(),
         &reader.fixture.secret,
@@ -138,11 +140,11 @@ async fn a_live_connection_rechecks_its_credential_before_decoding_rpc() {
         .await
         .unwrap_err();
     assert_eq!(
-        within(reader.task).await.unwrap().unwrap_err().code(),
+        reader.task.await.unwrap().unwrap_err().code(),
         WireCode::PermissionDenied
     );
     closer.close(0u32.into(), b"test completed");
-    within(admin_task).await.unwrap().unwrap_err();
+    admin_task.await.unwrap().unwrap_err();
     reader.endpoints.0.close().await;
     reader.endpoints.1.close().await;
 }

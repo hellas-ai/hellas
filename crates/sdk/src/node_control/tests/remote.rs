@@ -1,5 +1,4 @@
 use super::*;
-use hellas_authority::test_support::within;
 
 struct Remote {
     fixture: Fixture,
@@ -16,6 +15,7 @@ impl Remote {
         let closer = outgoing.clone();
         let task = serve(&fixture.service, incoming);
         let (client, challenge) = connect_iroh(
+            &context(),
             outgoing,
             authority(),
             &fixture.secret,
@@ -46,7 +46,7 @@ impl Remote {
     async fn shutdown(self) {
         self.closer.close(0u32.into(), b"test completed");
         assert_eq!(
-            within(self.task).await.unwrap().unwrap_err().code(),
+            self.task.await.unwrap().unwrap_err().code(),
             WireCode::Unavailable
         );
         self.endpoints.0.close().await;

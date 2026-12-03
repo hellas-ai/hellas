@@ -1,6 +1,7 @@
 //! Grant identities and authorization bytes. Admission and accounting belong to Work.
 use crate::model::work::{
-    BodyReader, EncodedNetwork, PaidWorkError, PrivateRecord, tag, versioned_record_digest, xh,
+    EncodedNetwork, PaidWorkError, PrivateRecord, record_body, record_buffer, tag,
+    versioned_record_digest, xh,
 };
 use hellas_auth::Digest;
 use hellas_auth::authority::{
@@ -29,7 +30,7 @@ pub const fn grant_network() -> NetworkId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelId(pub Digest);
 
-/// A grant job signs resource and price revisions, with no payment edges.
+/// A grant job signs resource and price revisions without an on-chain edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantJobAuthorizationV1 {
     /// Stable channel and generation selected by the caller.
@@ -64,9 +65,10 @@ pub struct GrantJobAuthorizationV1 {
     pub delivery_deadline_ms: UnixMillis,
 }
 impl PrivateRecord for GrantJobAuthorizationV1 {
-    const TAG: u8 = tag::GRANT_JOB_AUTHORIZATION_V1;
-    const BODY_SIZE: usize = 6 * 32 + 16 + 8 * 8 + 40;
-    fn encode_body(&self, out: &mut Vec<u8>) {
+    const ENCODED_SIZE: usize = 2 + 6 * 32 + 16 + 8 * 8 + 40;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = record_buffer(tag::GRANT_JOB_AUTHORIZATION_V1, Self::ENCODED_SIZE);
         out.extend_from_slice(self.channel_id.0.as_bytes());
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.grant_id.0);
@@ -85,8 +87,11 @@ impl PrivateRecord for GrantJobAuthorizationV1 {
         out.extend_from_slice(self.environment_commitment.as_bytes());
         out.extend_from_slice(&self.terminal_deadline_ms.0.to_be_bytes());
         out.extend_from_slice(&self.delivery_deadline_ms.0.to_be_bytes());
+        out
     }
-    fn decode_body(reader: &mut BodyReader<'_>) -> Result<Self, PaidWorkError> {
+
+    fn decode(bytes: &[u8]) -> Result<Self, PaidWorkError> {
+        let mut reader = record_body(bytes, tag::GRANT_JOB_AUTHORIZATION_V1, Self::ENCODED_SIZE)?;
         Ok(Self {
             channel_id: ChannelId(Digest::from_bytes(reader.bytes32()?)),
             generation: reader.u64()?,

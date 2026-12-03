@@ -1,537 +1,137 @@
-//! Paid setup, work and settlement against a signed-history devnet and two
-//! production full nodes. The devnet constructs and publishes source state;
-//! providers and clients read their own executed QMDB, fetch certified history
-//! over the network, and submit to fixture validator mempools.
-
-use hellas_channel::test_support::channel::serve_work as serve;
-use hellas_channel::test_support::channel::{AnsweringBackend, work_policy};
-use hellas_channel::work::ClientChannel as _;
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-
-use commonware_cryptography::Digestible as _;
-use hellas_channel::model::setup::{
-    ProviderChannelPolicy, ReadyChannel, WorkChannelConfig, WorkChannelDescriptor,
+//! A paid job over two synced full nodes, from one atomic Open through the final coins.
+use crate::{
+    domain::TEST_NETWORK,
+    test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run as run_qmdb},
+    work_blocks::{
+        WorkBlocks, advance_paid_work_clock,
+        test_channel::{PRICE, journal, offer, signer},
+    },
+    work_view::{CloseRecovery, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
 };
-use hellas_channel::model::work::{JobDeadlines, PaidChannelPolicyV1, private_policy_commitment};
-use hellas_channel::work::{
-    ClientEndpoint, CloseEndpoint, JobProposal, PaymentError, RunOutcome, WorkService,
-    propose_work, run_accepted_work,
+use commonware_runtime::{Clock as _, Supervisor as _};
+use hellas_channel::{
+    model::{
+        bundle::ChannelSetup,
+        setup::{ReadyChannel, Settlement, WorkChannelDescriptor},
+    },
+    test_support::{
+        channel::{AnsweringBackend, endpoint, serve_work as serve},
+        current,
+    },
+    work::{
+        ClientChannel as _, JobProposal, PaymentError, RunOutcome, WorkService, propose_work,
+        run_accepted_work,
+    },
+    work_close::{CloseProgress, TxSink},
+    work_open::{SetupProgress, advance_setup, setup_query},
+    work_store::{ReceiptSettlement, TerminalOutcome},
 };
-use hellas_channel::work_close::{CloseProgress, TxSink, close_start};
-use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
-use hellas_channel::work_open::{
-    FinalizedSetup, SetupAdvance, SetupProgress, SetupStep, advance_setup, setup_query,
+use hellas_client::work::{
+    CollectResultOutcome, CollectedResult, collect_result, payment::pay_for_result,
 };
-use hellas_channel::work_store::{Role, SetupOrigin, SetupStore};
-use hellas_client::work::payment::pay_for_result;
-use hellas_client::work::{CollectResultOutcome, CollectedResult, collect_result};
 use hellas_kernel::{
-    BlockHeight, CoinId, EdgeId, EdgeValues, Fees, Funding, List, MAX_PARTY_INPUTS, Move, Parties,
-    Party, PartyKeys, Payout, PendingSlot, Secp256k1Signer, Secp256k1Verifier,
-    Terms as KernelTerms, Tx as KernelTx, WorkPaymentTerms, WorkStakeBondTerms,
+    ChannelAction, Move, PartyAuth, Payout, Secp256k1Verifier, Side, Terms, Tx, Validity,
+    start_digest,
 };
-use hellas_store::content::DiskStore;
-use hellas_wire::TransportContext;
-use hellas_wire::mux::MuxTransport;
-
-use crate::HellasBlock;
-use crate::domain::{SettlementKey, TEST_NETWORK};
-use crate::rpc::LocalLightClient;
-use crate::test_support::devnet::{
-    Devnet, DevnetConfig, GenesisOwner, OwnerKind, delegate_allocation, genesis_coin,
-    run as run_qmdb,
+use hellas_wire::{TransportContext, mux::MuxTransport};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
 };
-use crate::work_blocks::{PaidWorkClockAdvance, WorkBlocks, advance_paid_work_clock};
-use crate::work_view::{FinalizedWorkView, WorkChannelQuery};
 
-// ── The money, and the two numbers it is made of ──────────────────────
-
-/// The whole of the client's genesis allocation, and the whole of what
-/// it funds the payment edge with.
-const CLIENT_FUNDING: u64 = 100;
-/// The whole of the provider's genesis allocation, and the whole of
-/// what it stakes on the bond. Deliberately not equal to [`PRICE`]:
-/// returned principal and earnings must be two distinguishable numbers.
-const PROVIDER_STAKE: u64 = 12;
-/// What a proved understatement forfeits.
-/// One over half the funding, so the bond exceeds the capacity it
-/// leaves behind at zero fees.
-const OMISSION_BOND: u64 = 51;
-/// The sole job's price, fixed by the execution policy both parties
-/// signed.
-const PRICE: u64 = 10;
-/// The bond's timeout, and so the channel's admission horizon. Past a
-/// whole response window: the devnet stamps at least a second per block.
-const HORIZON: u64 = 400;
-const SALT: [u8; 32] = [0x5a; 32];
-const CREDIT_LIMIT: u64 = 40;
-/// Which node the provider reads and submits at.
-const PROVIDER_NODE: usize = 0;
-/// Which node the client reads and submits at. Not the provider's.
-const CLIENT_NODE: usize = 1;
-
-// ── Identities ────────────────────────────────────────────────────────
-
-fn signer(byte: u8) -> Secp256k1Signer {
-    match Secp256k1Signer::from_secret_scalar([byte; 32]) {
-        Ok(signer) => signer,
-        Err(error) => panic!("a fixed scalar is a key: {error:?}"),
-    }
+struct Opened {
+    service: WorkService,
+    client: hellas_channel::work::ClientService,
+    ready: ReadyChannel,
 }
 
-fn client() -> Secp256k1Signer {
-    signer(0x21)
-}
-
-fn provider() -> Secp256k1Signer {
-    signer(0x22)
-}
-
-/// The two genesis allocations, as the chain minted them, and how the
-/// parties hold them.
-#[derive(Clone)]
-struct Allocations {
-    coins: Vec<(SettlementKey, u64)>,
-    owners: OwnerKind,
-    locked: bool,
-    owner_exit: bool,
-}
-impl std::ops::Deref for Allocations {
-    type Target = [(SettlementKey, u64)];
-    fn deref(&self) -> &Self::Target {
-        &self.coins
-    }
-}
-impl Allocations {
-    fn client_owner(&self) -> GenesisOwner {
-        GenesisOwner {
-            kind: self.owners,
-            secret_scalar: [0x31; 32],
-            balance: CLIENT_FUNDING,
-        }
-    }
-    fn provider_owner(&self) -> GenesisOwner {
-        GenesisOwner {
-            kind: self.owners,
-            secret_scalar: [0x32; 32],
-            balance: PROVIDER_STAKE,
-        }
-    }
-    fn client_key(&self) -> SettlementKey {
-        self.client_owner().key()
-    }
-    fn provider_key(&self) -> SettlementKey {
-        self.provider_owner().key()
-    }
-}
-
-/// One party's whole genesis allocation, reshaped into a coin delegated
-/// to its node key.
-fn delegated_funding(
-    allocations: &Allocations,
-    is_client: bool,
-) -> (crate::domain::Transaction, CoinId) {
-    let (owner, node) = if is_client {
-        (allocations.client_owner(), client())
-    } else {
-        (allocations.provider_owner(), provider())
-    };
-    delegate_allocation(allocations, &owner, node.party_key().into())
-}
-
-// ── The channel both parties sign ─────────────────────────────────────
-
-fn one_coin(id: CoinId) -> List<CoinId, MAX_PARTY_INPUTS> {
-    let mut slots = [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS];
-    slots[0] = id;
-    List::take(slots, 1)
-}
-
-fn no_coins() -> List<CoinId, MAX_PARTY_INPUTS> {
-    List::take(
-        [CoinId::from_bytes([0; CoinId::LENGTH]); MAX_PARTY_INPUTS],
-        0,
-    )
-}
-
-fn bond_terms(allocations: &Allocations) -> WorkStakeBondTerms {
-    hellas_channel::test_support::channel::bond_terms_for(
-        Parties::new(
-            PartyKeys::new(
-                allocations.provider_key().into_kernel(),
-                provider().party_key(),
-                (!allocations.locked).then_some(provider().party_key()),
-            ),
-            PartyKeys::new(
-                allocations.client_key().into_kernel(),
-                client().party_key(),
-                (!allocations.locked).then_some(client().party_key()),
-            ),
-        ),
-        BlockHeight::new(HORIZON),
-        Payout::delegated(
-            allocations.provider_key().into_kernel(),
-            (!allocations.locked).then_some(provider().party_key()),
-            PROVIDER_STAKE,
-        ),
-        CREDIT_LIMIT,
-    )
-}
-
-fn bond_funding(allocations: &Allocations) -> Funding {
-    Funding::new(
-        one_coin(delegated_funding(allocations, false).1),
-        no_coins(),
-    )
-}
-
-fn payment_funding(allocations: &Allocations) -> Funding {
-    Funding::new(one_coin(delegated_funding(allocations, true).1), no_coins())
-}
-
-fn bond_edge(allocations: &Allocations) -> EdgeId {
-    KernelTx::edge_id_of(
-        &bond_funding(allocations),
-        &KernelTerms::work_stake_bond(bond_terms(allocations)),
-    )
-}
-
-fn payment_edge(allocations: &Allocations) -> EdgeId {
-    KernelTx::edge_id_of(
-        &payment_funding(allocations),
-        &KernelTerms::work_payment(payment_terms(allocations)),
-    )
-}
-
-fn channel_policy() -> PaidChannelPolicyV1 {
-    hellas_channel::test_support::channel::credit_policy(CREDIT_LIMIT, CREDIT_LIMIT)
-}
-
-fn payment_terms(allocations: &Allocations) -> WorkPaymentTerms {
-    hellas_channel::test_support::channel::payment_terms_for(
-        bond_edge(allocations),
-        bond_terms(allocations),
-        private_policy_commitment(TEST_NETWORK, &SALT, &channel_policy()),
-        64,
-        OMISSION_BOND,
-    )
-}
-
-/// What the provider requires the client's edge to be worth: the whole
-/// allocation, no reserve, and this chain's zero fees.
-fn expected_values() -> EdgeValues {
-    EdgeValues::new(CLIENT_FUNDING, 0, Fees::new(0, 0, 0, 0))
-}
-
-fn provider_policy() -> ProviderChannelPolicy {
-    ProviderChannelPolicy {
-        payment_policy: payment_policy(),
-        network: TEST_NETWORK,
-        policy_salt: SALT,
-        channel_policy: channel_policy(),
-        invocation_policy: work_policy(),
-        expected_payment_values: expected_values(),
-    }
-}
-
-fn descriptor(allocations: &Allocations) -> WorkChannelDescriptor {
-    match WorkChannelDescriptor::open(WorkChannelConfig {
-        payment_policy: payment_policy(),
-        network: TEST_NETWORK,
-        payment_edge: payment_edge(allocations),
-        payment_terms: payment_terms(allocations),
-        policy_salt: SALT,
-        channel_policy: channel_policy(),
-        invocation_policy: work_policy(),
-        expected_payment_values: expected_values(),
-    }) {
-        Ok(descriptor) => descriptor,
-        Err(error) => panic!("the configured channel opens: {error}"),
-    }
-}
-
-// ── The chain both parties read ───────────────────────────────────────
-
-/// The six-validator devnet with both parties' allocations, and the
-/// paid-work reads this file asserts through.
-struct WorkDevnet {
-    devnet: Devnet,
-    allocations: Allocations,
-}
-
-impl std::ops::Deref for WorkDevnet {
-    type Target = Devnet;
-    fn deref(&self) -> &Devnet {
-        &self.devnet
-    }
-}
-
-impl std::ops::DerefMut for WorkDevnet {
-    fn deref_mut(&mut self) -> &mut Devnet {
-        &mut self.devnet
-    }
-}
-
-impl WorkDevnet {
-    async fn start(
-        runtime: commonware_runtime::tokio::Context,
-        name: &str,
-        owners: OwnerKind,
-        locked: bool,
-        owner_exit: bool,
-    ) -> Self {
-        let mut allocations = Allocations {
-            coins: Vec::new(),
-            owners,
-            locked,
-            owner_exit,
-        };
-        let devnet = Devnet::start(
-            runtime,
-            DevnetConfig {
-                name,
-                owners: vec![allocations.client_owner(), allocations.provider_owner()],
-                full_nodes: 2,
-            },
-        )
-        .await;
-        allocations.coins = devnet.allocations().to_vec();
-        Self {
-            devnet,
-            allocations,
-        }
-    }
-
-    fn blocks(&self, node: usize) -> WorkBlocks<LocalLightClient> {
-        WorkBlocks::new(self.light_client(node))
-    }
-
-    /// Every coin this fixture's transaction graph can mint for one
-    /// owner at the finalized tip, each checked for the delegation its
-    /// payout committed.
-    async fn coins(&self, node: usize, owner: SettlementKey) -> Vec<(CoinId, u64)> {
-        let allocations = &self.allocations;
-        let (earnings, refund) = payment_close_coins(allocations);
-        let mut ids = BTreeSet::from([
-            genesis_coin(allocations, allocations.client_key()),
-            genesis_coin(allocations, allocations.provider_key()),
-            earnings,
-            refund,
-        ]);
-        ids.extend(
-            KernelTx::close_output_ids(
-                bond_edge(allocations),
-                &bond_terms(allocations).timeout_outputs,
-            )
-            .iter()
-            .copied(),
-        );
-        let funding_coin = delegated_funding(allocations, owner == allocations.client_key()).1;
-        self.devnet
-            .coins(node, owner, ids)
-            .await
-            .into_iter()
-            .map(|(id, coin)| {
-                let undelegated = id == genesis_coin(allocations, owner)
-                    || (allocations.locked && id != funding_coin)
-                    || (allocations.owner_exit && id == refund);
-                let expected_delegate = if undelegated {
-                    None
-                } else if owner == allocations.client_key() {
-                    Some(SettlementKey::from(client().party_key()))
-                } else {
-                    Some(SettlementKey::from(provider().party_key()))
-                };
-                assert_eq!(
-                    coin.delegate, expected_delegate,
-                    "executed payout retains its committed node delegation"
-                );
-                (id, coin.value)
-            })
-            .collect()
-    }
-
-    async fn value_of(&self, node: usize, owner: SettlementKey, coin: CoinId) -> Option<u64> {
-        self.coins(node, owner)
-            .await
-            .into_iter()
-            .find(|(id, _)| *id == coin)
-            .map(|(_, value)| value)
-    }
-
-    async fn snapshot(
-        &self,
-        node: usize,
-        allocations: &Allocations,
-    ) -> crate::work_view::WorkChannelSnapshot {
-        self.light_client(node)
-            .work_channel_snapshot(WorkChannelQuery {
-                bond_edge: bond_edge(allocations),
-                payment_edge: Some(payment_edge(allocations)),
-                funding: BTreeSet::new(),
-            })
-            .await
-            .expect("a channel snapshot reads")
-            .expect("finalized channel state exists")
-            .into_inner()
-    }
-
-    async fn shutdown(self) {
-        self.devnet.shutdown().await;
-    }
-}
-
-// ── The handshake, and the setup drive ────────────────────────────────
-
-/// A fresh party's content store; its channel journal owns the paid content.
-async fn content(root: &std::path::Path) -> DiskStore {
-    let content = hellas_channel::test_support::channel::content_store(root).await;
-    content.finish_recovery().await.unwrap();
-    content
-}
-
-async fn open_setup(
-    root: &std::path::Path,
-    content: &DiskStore,
-    bond: EdgeId,
-    role: Role,
-) -> SetupStore {
-    let mut store =
-        hellas_channel::test_support::channel::open_setup_store(root, TEST_NETWORK, bond, role)
-            .await;
-    store.set_content_store(content.clone());
-    store
-}
-
-/// The provider's live setup service after a real three-revision
-/// handshake.
-///
-/// Only the provider's half stays alive, because only the provider's
-/// half is a runner's: the client's endpoint is dropped so its journal
-/// reaches the disk, and everything asserted about the client below is
-/// read back out of those files by a fresh `SetupStore::open`.
-struct Handshake {
-    provider: SetupService,
-}
-
-/// Runs the handshake and leaves the provider's half alive, exactly as
-/// the runner holds it: behind the [`SetupService`] that answered.
-async fn shake_hands(
-    provider_root: &std::path::Path,
-    client_root: &std::path::Path,
-    client_content: &DiskStore,
-    allocations: &Allocations,
-) -> Handshake {
-    let bond = bond_edge(allocations);
-    let mut proposer = SetupEndpoint::new(
-        open_setup(
-            provider_root,
-            &content(provider_root).await,
-            bond,
-            Role::Provider,
-        )
-        .await,
-        provider(),
-        PaymentAdmission::Admits(Box::new(provider_policy())),
-    );
-    if let Err(error) = proposer
-        .propose_bond(
-            TEST_NETWORK,
-            bond_funding(allocations),
-            bond_terms(allocations),
-        )
-        .await
-    {
-        panic!("the provider proposes its bond: {error}");
-    }
-    let service = SetupService::new(proposer);
-
-    let mut caller = SetupEndpoint::new(
-        open_setup(client_root, client_content, bond, Role::Client).await,
-        client(),
-        PaymentAdmission::Proposes(Box::new(provider_policy())),
-    );
-    hellas_channel::test_support::channel::finish_setup(
-        &service,
-        &mut caller,
-        bond_edge(allocations),
-        payment_funding(allocations),
-        payment_terms(allocations),
-    )
-    .await;
-    assert_eq!(
-        caller.state().revision(),
-        Some(3),
-        "both halves hold the fully countersigned setup",
-    );
-    drop(caller);
-    Handshake { provider: service }
-}
-
-/// One certified read of what a setup journal asks now.
-async fn setup_read(
-    source: &WorkBlocks<LocalLightClient>,
-    query: &hellas_channel::work_open::SetupQuery,
-) -> FinalizedSetup {
-    source
+async fn snapshot(devnet: &Devnet, node: usize, setup: &ChannelSetup) -> WorkChannelSnapshot {
+    devnet
+        .light_client(node)
         .work_channel_snapshot(WorkChannelQuery {
-            bond_edge: query.bond_edge,
-            payment_edge: query.payment_edge,
-            funding: query.funding.clone(),
+            edge: setup.edge(),
+            funding: BTreeSet::new(),
         })
         .await
-        .expect("the setup state reads")
-        .expect("certified state exists")
-        .finalized_setup(query)
-        .expect("the read answers the setup's query")
+        .unwrap()
+        .unwrap()
+        .into_inner()
 }
 
-/// One step of the provider's setup, driven the way `serve`'s clock
-/// drives it: through the same [`SetupService`] that answered the
-/// handshake, from one certified read, submitting to the same source.
-async fn provider_step(
-    service: &SetupService,
-    source: &WorkBlocks<LocalLightClient>,
-) -> SetupAdvance {
-    let query = service
-        .query()
+async fn open_channel(
+    devnet: &mut Devnet,
+    setup: &ChannelSetup,
+    descriptor: &WorkChannelDescriptor,
+    roots: &[tempfile::TempDir; 2],
+) -> Opened {
+    let verifier = Secp256k1Verifier::new();
+    let mut a = journal(roots[0].path(), Side::A, setup, descriptor).await;
+    let mut b = journal(roots[1].path(), Side::B, setup, descriptor).await;
+    let blocks = WorkBlocks::new(devnet.light_client(0));
+    let query = setup_query(b.state()).unwrap();
+    let keys = WorkChannelQuery {
+        edge: query.edge,
+        funding: query.funding.clone(),
+    };
+    let before = blocks
+        .work_channel_snapshot(keys.clone())
         .await
-        .expect("the setup is reachable")
-        .expect("the handshake names a payment edge");
-    let read = setup_read(source, &query).await;
-    match service.advance_setup(&read, source).await {
-        Ok(advance) => advance,
-        Err(error) => panic!("the provider's setup takes a step: {error}"),
+        .unwrap()
+        .unwrap()
+        .finalized_setup(&query)
+        .unwrap();
+    assert_eq!(before.live_funding, query.funding);
+    assert_eq!(
+        advance_setup(&before, &blocks, &mut b, &verifier, current())
+            .await
+            .unwrap()
+            .progress,
+        SetupProgress::Submitted {
+            outcome: crate::SubmitTxOutcome::Enqueued
+        }
+    );
+    assert_eq!(devnet.seal().await.txs().len(), 1);
+    let opened = blocks
+        .work_channel_snapshot(keys.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .finalized_setup(&query)
+        .unwrap();
+    let other = devnet
+        .light_client(1)
+        .work_channel_snapshot(keys)
+        .await
+        .unwrap()
+        .unwrap()
+        .finalized_setup(&query)
+        .unwrap();
+    assert_eq!(other, opened);
+    let a = advance_setup(&other, &blocks, &mut a, &verifier, current())
+        .await
+        .unwrap();
+    let b = advance_setup(&opened, &blocks, &mut b, &verifier, current())
+        .await
+        .unwrap();
+    assert_eq!(a.progress, b.progress);
+    assert!(matches!(b.progress, SetupProgress::Complete(_)));
+    let ready = descriptor.check_ready(&opened.observed_channel()).unwrap();
+    let service = WorkService::new(
+        hellas_channel::test_support::context(),
+        endpoint(ready.clone(), b.mounted.unwrap(), signer(Side::B)).unwrap(),
+    );
+    service.observe_ready(ready.clone()).await.unwrap();
+    let endpoint = endpoint(ready.clone(), a.mounted.unwrap(), signer(Side::A)).unwrap();
+    let client =
+        hellas_channel::test_support::channel::client_service(endpoint, ready.clone()).await;
+    Opened {
+        service,
+        client,
+        ready,
     }
 }
-
-/// The same, for the client's own journal, which submits nothing.
-async fn client_step(
-    store: &mut SetupStore,
-    source: &WorkBlocks<LocalLightClient>,
-) -> SetupAdvance {
-    let query = setup_query(store.state()).expect("the handshake names a payment edge");
-    let read = setup_read(source, &query).await;
-    match advance_setup(&read, source, store, &Secp256k1Verifier::new()).await {
-        Ok(advance) => advance,
-        Err(error) => panic!("the client's setup takes a step: {error}"),
-    }
-}
-
-// ── The job's prepared inputs ─────────────────────────────────────────
-
 fn prepared_input() -> hellas_rpc::protocol::invocation::PreparedInvocation {
     hellas_channel::test_support::channel::bundle(0x9e)
-}
-
-const fn deadlines() -> JobDeadlines {
-    JobDeadlines {
-        acceptance: 30,
-        terminal: 40,
-        payment: 50,
-    }
 }
 
 // ── Transport ─────────────────────────────────────────────────────────
@@ -547,214 +147,11 @@ fn transport_pair() -> (MuxTransport, MuxTransport) {
     hellas_channel::test_support::transport::transport_pair_with_context(session(), session())
 }
 
-// ── The whole opened channel, both halves ─────────────────────────────
-
-/// Everything the two parties hold once consensus has opened their
-/// channel: the mounted provider service, the client's endpoint, the
-/// readiness decision, and where the channel began.
-struct Opened {
-    service: WorkService,
-    client: hellas_channel::work::ClientService,
-    ready: ReadyChannel,
-    origin: SetupOrigin,
-}
-
-/// Steps 1 and 2: a real chain, a real genesis, and a real channel
-/// opened through it.
-async fn open_channel(
-    devnet: &mut WorkDevnet,
-    provider_root: &std::path::Path,
-    client_root: &std::path::Path,
-) -> Opened {
-    let allocations = devnet.allocations.clone();
-    // Full-node views are unavailable until the first certified block executes.
-    devnet.seal().await;
-    let provider_blocks = devnet.blocks(PROVIDER_NODE);
-    let client_blocks = devnet.blocks(CLIENT_NODE);
-    assert_eq!(
-        devnet
-            .value_of(
-                PROVIDER_NODE,
-                allocations.client_key(),
-                genesis_coin(&allocations, allocations.client_key())
-            )
-            .await,
-        Some(CLIENT_FUNDING),
-        "genesis funded the client owner",
-    );
-    assert_eq!(
-        devnet
-            .value_of(
-                CLIENT_NODE,
-                allocations.provider_key(),
-                genesis_coin(&allocations, allocations.provider_key())
-            )
-            .await,
-        Some(PROVIDER_STAKE),
-        "genesis funded the provider owner",
-    );
-
-    for is_client in [false, true] {
-        let crate::domain::Transaction::Kernel(tx) = delegated_funding(&allocations, is_client).0;
-        assert_eq!(
-            devnet.blocks(CLIENT_NODE).submit(tx).await.unwrap(),
-            crate::SubmitTxOutcome::Enqueued
-        );
-    }
-    devnet.seal().await;
-    let client_content = content(client_root).await;
-    let handshake = shake_hands(provider_root, client_root, &client_content, &allocations).await;
-
-    // The bond, submitted by the driver and finalized by consensus.
-    assert_eq!(
-        provider_step(&handshake.provider, &provider_blocks)
-            .await
-            .progress,
-        SetupProgress::Submitted {
-            step: SetupStep::Bond,
-            outcome: crate::SubmitTxOutcome::Enqueued,
-        },
-    );
-    let bond_block = devnet.seal().await;
-    assert_eq!(bond_block.txs().len(), 1, "one bond Open, finalized");
-
-    // Then the payment, which takes the bond's lease.
-    assert_eq!(
-        provider_step(&handshake.provider, &provider_blocks)
-            .await
-            .progress,
-        SetupProgress::Submitted {
-            step: SetupStep::Payment,
-            outcome: crate::SubmitTxOutcome::Enqueued,
-        },
-    );
-    let origin_block = devnet.seal().await;
-    assert_eq!(origin_block.txs().len(), 1, "one payment Open, finalized");
-
-    let advance = provider_step(&handshake.provider, &provider_blocks).await;
-    let SetupProgress::Complete(origin) = advance.progress else {
-        panic!("the provider completes its setup: {:?}", advance.progress);
-    };
-    assert_eq!(
-        origin,
-        SetupOrigin {
-            payment_edge: payment_edge(&allocations),
-            height: commonware_consensus::Heightable::height(&origin_block).get(),
-            payload: origin_block.digest().into(),
-        },
-        "the provider's channel begins at its first sighting of the payment edge",
-    );
-    let _ = bond_block;
-    let Some(mut provider_store) = advance.mounted else {
-        panic!("a completed setup hands back the channel it mounted");
-    };
-
-    // The client records its own first sighting, reading a different
-    // validator at the same height, so the origin is the same block. The journal is reopened from the disk, so
-    // nothing this process held in memory carries the client's half.
-    let mut client_setup = open_setup(
-        client_root,
-        &client_content,
-        bond_edge(&allocations),
-        Role::Client,
-    )
-    .await;
-    let client_advance = client_step(&mut client_setup, &client_blocks).await;
-    assert_eq!(client_advance.progress, SetupProgress::Complete(origin));
-    let Some(mut client_store) = client_advance.mounted else {
-        panic!("the client's completed setup hands back its channel");
-    };
-
-    // One coherent finalized read, and the readiness decision made from
-    // it. Both parties take their own. Admission refuses a read older than
-    // MAX_CERTIFIED_AGE, and the setup's own reads are blocks old by now, so
-    // the chain certifies a block first, as a live chain would have.
-    devnet.seal().await;
-    let provider_snapshot = devnet.snapshot(PROVIDER_NODE, &allocations).await;
-    let client_snapshot = devnet.snapshot(CLIENT_NODE, &allocations).await;
-    let payment = provider_snapshot
-        .payment()
-        .expect("the payment edge is live");
-    assert_eq!(
-        payment.values(),
-        expected_values(),
-        "the funded edge is worth what the admitted policy required",
-    );
-    assert_eq!(
-        devnet
-            .snapshot(CLIENT_NODE, &allocations)
-            .await
-            .payment()
-            .map(|edge| edge.values()),
-        Some(expected_values()),
-        "and the client's own validator says the same",
-    );
-
-    let ready = match descriptor(&allocations).check_ready(&provider_snapshot.observed_channel()) {
-        Ok(ready) => ready,
-        Err(error) => panic!("the opened channel is ready: {error}"),
-    };
-    let client_ready =
-        match descriptor(&allocations).check_ready(&client_snapshot.observed_channel()) {
-            Ok(ready) => ready,
-            Err(error) => panic!("the client's read is ready too: {error}"),
-        };
-    assert_eq!(
-        ready.settlement().capacity(),
-        CLIENT_FUNDING - OMISSION_BOND,
-    );
-
-    // Each journal records the read its readiness came from, as a watcher's
-    // does, so admission is as fresh as that read.
-    for (store, snapshot) in [
-        (&mut provider_store, &provider_snapshot),
-        (&mut client_store, &client_snapshot),
-    ] {
-        hellas_channel::work_close::observe(
-            store,
-            &snapshot.observed_channel(),
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .expect("the readiness read applies");
-    }
-
-    // The mount, in the runner's own order: close-only first, then a
-    // readiness decision admits work.
-    let close = match CloseEndpoint::new(provider_store, provider()) {
-        Ok(close) => close,
-        Err(error) => panic!("the mounted channel is this node's to close: {error}"),
-    };
-    let service = WorkService::close_only(close);
-    if let Err(error) = service.admit_new_work(ready.clone()).await {
-        panic!("the ready channel admits work: {error}");
-    }
-    let client_endpoint = match ClientEndpoint::new(client_ready.clone(), client_store, client()) {
-        Ok(endpoint) => endpoint,
-        Err(error) => panic!("the client endpoint binds: {error}"),
-    };
-
-    Opened {
-        service,
-        client: hellas_channel::test_support::channel::client_service(
-            client_endpoint,
-            client_ready,
-        )
-        .await,
-        ready,
-        origin,
-    }
-}
-
-/// Step 3: one paid job, with both invocation counts asserted.
-///
-/// Returns the price the provider acknowledged crediting.
 async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     let backend = AnsweringBackend::new();
     let provider_calls = Arc::clone(&backend.calls);
     let proposal = JobProposal {
         prepared_input: prepared_input(),
-        deadlines: deadlines(),
     };
 
     let (transport, server) = transport_pair();
@@ -790,7 +187,13 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
 
     // Nothing is payable yet: the client has not collected the
     // authenticated answer.
-    let too_early = opened.client.client().await.unwrap().pay(work_id).await;
+    let too_early = opened
+        .client
+        .client()
+        .await
+        .unwrap()
+        .pay(work_id, current())
+        .await;
     assert!(
         matches!(too_early, Err(PaymentError::NotPayable { .. })),
         "a job the client has not collected is not payable: {too_early:?}",
@@ -827,7 +230,7 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     assert_eq!(
         opened
             .service
-            .with_state(|state| state.max_executable_certificate())
+            .with_state(|state| state.banked_cumulative(Side::A))
             .await
             .expect("the endpoint is reachable"),
         PRICE,
@@ -839,478 +242,243 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     credited
 }
 
-/// One tick through the same per-channel entry `serve` puts on its timer:
-/// one certified read of the channel, then the step decided from it.
-async fn provider_clock(devnet: &WorkDevnet, service: &WorkService) -> PaidWorkClockAdvance {
-    let blocks = devnet.blocks(PROVIDER_NODE);
-    let snapshot = devnet.snapshot(PROVIDER_NODE, &devnet.allocations).await;
-    advance_paid_work_clock(service, &snapshot, &blocks)
-        .await
-        .expect("the provider's production clock advances")
-}
-
-/// What the clock handed consensus as the contest's final close, if anything.
-const fn adjudication(advance: &PaidWorkClockAdvance) -> Option<crate::SubmitTxOutcome> {
-    match advance.close {
-        CloseProgress::AdjudicationSubmitted { outcome, .. } => Some(outcome),
-        _ => None,
-    }
-}
-
-/// Drives the provider's close until the contest it opened is on chain.
-async fn drive_close_onto_chain(devnet: &mut WorkDevnet, service: &WorkService) {
-    let advance = provider_clock(devnet, service).await;
-    assert!(
-        matches!(advance.close, CloseProgress::Submitted { .. }),
-        "the production clock submits a start: {advance:?}",
-    );
-    assert_eq!(adjudication(&advance), None, "no contest is finalized yet");
-    assert_eq!(advance.bond_timeout, None, "the bond horizon is ahead");
-    devnet.seal().await;
-
-    let advance = provider_clock(devnet, service).await;
-    let CloseProgress::Opened { .. } = advance.close else {
-        panic!("the start opened a contest: {advance:?}");
-    };
-    assert_eq!(
-        adjudication(&advance),
-        None,
-        "an unresponded contest below its deadline is not final",
-    );
-    assert_eq!(advance.bond_timeout, None, "the bond horizon is ahead");
-}
-
-/// Lets the production clock submit a due adjudication and finalizes it.
-async fn settle_on_the_clock(devnet: &mut WorkDevnet, service: &WorkService) -> HellasBlock {
-    let allocations = devnet.allocations.clone();
-    assert_eq!(
-        adjudication(&provider_clock(devnet, service).await),
-        Some(crate::SubmitTxOutcome::Enqueued),
-        "the production clock submits the due adjudicated close",
-    );
-    let block = devnet.seal().await;
-    assert!(
-        block.txs().iter().any(|tx| matches!(
-            tx,
-            crate::domain::Transaction::Kernel(KernelTx::Close { input, .. })
-                if *input == payment_edge(&allocations)
-        )),
-        "the adjudicated payment close is in finalized history",
-    );
-    block
-}
-
-/// Lets the production clock return the bond after finalized payment closure.
-async fn return_the_stake(devnet: &mut WorkDevnet, service: &WorkService) -> CoinId {
-    let allocations = devnet.allocations.clone();
-    assert!(
-        devnet.height() < HORIZON,
-        "stake is reclaimed before the bond horizon"
-    );
-    assert!(
-        matches!(
-            provider_clock(devnet, service).await.bond_timeout,
-            Some(crate::SubmitTxOutcome::Enqueued | crate::SubmitTxOutcome::Duplicate)
-        ),
-        "the production clock submits the closed payment's bond timeout"
-    );
-    let block = devnet.seal().await;
-    assert!(
-        block.txs().iter().any(|tx| matches!(
-            tx,
-            crate::domain::Transaction::Kernel(KernelTx::Close { input, .. })
-                if *input == bond_edge(&allocations)
-        )),
-        "the bond timeout is in finalized history",
-    );
-    let outputs = KernelTx::close_output_ids(
-        bond_edge(&allocations),
-        &bond_terms(&allocations).timeout_outputs,
-    );
-    assert_eq!(outputs.len(), 1, "the bond has one timeout payout");
-    outputs.as_slice()[0]
-}
-
-/// The two payout coins an adjudicated payment close mints: the
-/// provider's, then the client's.
-///
-/// A payout coin's id is `(edge, position, owner)` and deliberately not
-/// its value (`crates/kernel/src/tx/payout.rs:66`), so naming a coin
-/// this way says *which* payout it is and asserts nothing about how much
-/// it is worth. That is why every amount below is a separate assertion
-/// against what the finalized QMDB stores. The order — provider first,
-/// client second — is `split_payouts`' own
-/// (`crates/kernel/src/work.rs:266-278`).
-fn payment_close_coins(allocations: &Allocations) -> (CoinId, CoinId) {
-    let edge = payment_edge(allocations);
-    (
-        Payout::delegated(
-            allocations.provider_key().into_kernel(),
-            (!allocations.locked).then_some(provider().party_key()),
-            0,
-        )
-        .id(edge, 0),
-        Payout::delegated(
-            allocations.client_key().into_kernel(),
-            (!allocations.locked).then_some(client().party_key()),
-            0,
-        )
-        .id(edge, 1),
-    )
-}
-
-// ── Steps 1–4: the money claim ────────────────────────────────────────
-
-/// The whole of §0, measured: the provider's finalized **earnings** rise
-/// by exactly the job price, and its returned stake principal is a
-/// different coin from a different close, asserted separately.
-///
-/// The settlement numbers are read back out of a validator's finalized
-/// QMDB, with its owner-index projection required to agree, never computed
-/// by this test and asserted against itself:
-///
-/// - the provider earns `10` — the certificate amount, and the price the
-///   client's own authorization fixed;
-/// - the provider's returned principal is `12` — its stake, back from
-///   the bond's timeout, and **not** earnings;
-/// - the client goes from `100` to `90`, a fall of exactly `10`.
-///
-/// `12 != 10` on purpose. A test whose stake and price were the same
-/// number could pass on principal alone.
 #[test]
-fn one_paid_job_earns_the_price_and_returns_the_stake_separately() {
-    // Owner kinds are covered by the kernel signature tests (secp256k1,
-    // webauthn); pairing each kind with one variant halves the devnets.
-    for (owners, locked) in [(OwnerKind::Native, false), (OwnerKind::Passkey, true)] {
-        eprintln!("paid lifecycle owners={owners:?}, locked={locked}");
+fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
+    for opener in Side::ALL {
         run_qmdb(move |runtime| async move {
-            let provider_root = tempfile::tempdir().expect("a temp dir");
-            let client_root = tempfile::tempdir().expect("a temp dir");
-            let mut devnet =
-                WorkDevnet::start(runtime, "work_e2e_paid", owners, locked, false).await;
-            let allocations = devnet.allocations.clone();
-
-            let mut opened =
-                open_channel(&mut devnet, provider_root.path(), client_root.path()).await;
-            assert_eq!(opened.origin.payment_edge, payment_edge(&allocations));
-
-            // The provider's stake is locked and its genesis coin is gone,
-            // so nothing it holds now can be mistaken for earnings later.
-            assert_eq!(
-                devnet
-                    .coins(PROVIDER_NODE, allocations.provider_key())
-                    .await,
-                Vec::new(),
-                "the provider holds no coin at all while its stake is bonded",
-            );
-
-            let credited = run_one_paid_job(&mut opened).await;
-            assert_eq!(credited, PRICE);
-
-            // Nothing has moved on chain yet: an admitted certificate is not
-            // a payout.
-            assert_eq!(
-                devnet
-                    .coins(PROVIDER_NODE, allocations.provider_key())
-                    .await,
-                Vec::new(),
-                "an off-chain certificate pays nobody",
-            );
-
-            // Settle. The provider opens its own close at the certificate it
-            // holds; there is nothing for anyone to answer.
-            opened
-                .service
-                .prepare_close()
-                .await
-                .expect("the provider prepares the close its certificate spends");
-            drive_close_onto_chain(&mut devnet, &opened.service).await;
-            let deadline = match devnet.snapshot(PROVIDER_NODE, &allocations).await.pending() {
-                PendingSlot::Present(pending) => {
-                    assert_eq!(
-                        pending.final_cumulative(),
-                        PRICE,
-                        "the contest consensus holds settles at the certificate the client signed",
-                    );
-                    pending.response_deadline_ms()
-                }
-                other => panic!("the start opened a contest on chain: {other:?}"),
-            };
-            devnet.seal_past(deadline).await;
-            settle_on_the_clock(&mut devnet, &opened.service).await;
-
-            // The provider's own journal, caught up past its close, agrees
-            // about what it was paid.
-            let advance = provider_clock(&devnet, &opened.service).await;
-            assert_eq!(advance.close, CloseProgress::Settled);
-            assert_eq!(adjudication(&advance), None, "the payment edge is gone");
-            assert_eq!(
-                advance.bond_timeout,
-                Some(crate::SubmitTxOutcome::Enqueued),
-                "a finalized payment close releases its bond before the horizon"
-            );
-
-            // ── The money ─────────────────────────────────────────────────
-            //
-            // Earnings first, named by the exact coin the adjudicated close
-            // minted for the provider — so this is the payout of *this*
-            // close, not a total.
-            let (earnings_coin, refund_coin) = payment_close_coins(&allocations);
-            assert_eq!(
-                devnet
-                    .value_of(PROVIDER_NODE, allocations.provider_key(), earnings_coin)
-                    .await,
-                Some(PRICE),
-                "EARNINGS: the payment close paid the provider exactly the job price",
-            );
-            assert_eq!(
-                devnet
-                    .value_of(CLIENT_NODE, allocations.provider_key(), earnings_coin)
-                    .await,
-                Some(PRICE),
-                "and a second validator's finalized QMDB says the same",
-            );
-            assert_eq!(
-                devnet
-                    .coins(PROVIDER_NODE, allocations.provider_key())
-                    .await,
-                vec![(earnings_coin, PRICE)],
-                "EARNINGS ARE THE WHOLE OF WHAT THE PROVIDER HOLDS: \
-         no principal has come back yet, so this number cannot be one",
-            );
-
-            // The client's side of the same close.
-            assert_eq!(
-                devnet
-                    .value_of(CLIENT_NODE, allocations.client_key(), refund_coin)
-                    .await,
-                Some(CLIENT_FUNDING - PRICE),
-                "the client got back its funding less exactly the job price",
-            );
-            assert_eq!(
-                devnet.coins(CLIENT_NODE, allocations.client_key()).await,
-                vec![(refund_coin, CLIENT_FUNDING - PRICE)],
-                "and holds nothing else: 100 in, 90 out, a fall of exactly 10",
-            );
-
-            // Returned principal, separately: a different coin, from a
-            // different edge, minted by a different close.
-            let principal_coin = return_the_stake(&mut devnet, &opened.service).await;
-            assert_ne!(
-                principal_coin, earnings_coin,
-                "principal and earnings are different coins",
-            );
-            assert_eq!(
-                devnet
-                    .value_of(PROVIDER_NODE, allocations.provider_key(), principal_coin)
-                    .await,
-                Some(PROVIDER_STAKE),
-                "RETURNED PRINCIPAL: the bond timeout returned the stake, 12, unchanged",
-            );
-            assert_eq!(
-                devnet
-                    .value_of(PROVIDER_NODE, allocations.provider_key(), earnings_coin)
-                    .await,
-                Some(PRICE),
-                "and the earnings coin is still exactly the price, 10, unchanged by it",
-            );
-
-            // The whole provider balance, decomposed. 22 = 10 earned + 12
-            // returned, and the two halves are named.
-            let mut held = devnet
-                .coins(PROVIDER_NODE, allocations.provider_key())
-                .await;
-            held.sort_by_key(|(_, value)| *value);
-            assert_eq!(
-                held,
-                vec![(earnings_coin, PRICE), (principal_coin, PROVIDER_STAKE)]
-            );
-            assert_eq!(
-                held.iter().map(|(_, value)| value).sum::<u64>(),
-                PRICE + PROVIDER_STAKE,
-            );
-
-            drop(opened);
-            devnet.shutdown().await;
-        });
-    }
-}
-
-// ── Step 5: the contest path ──────────────────────────────────────────
-
-/// A client that opens an understated close is answered by the runner's
-/// own close drive before the deadline, and the adjudicated close pays
-/// the certificate — plus the omission bond the understatement forfeits
-/// — rather than the claim.
-///
-/// The numbers: the client opens at `0`, having signed a certificate for
-/// `10`. The provider is paid `10 + 4 = 14`; the client gets `100 - 14 =
-/// 86`. The understated claim of `0` pays the provider nothing and is
-/// what the response overrides.
-#[test]
-fn an_understated_close_is_answered_and_pays_the_certificate() {
-    // Owner kinds are covered by the kernel signature tests (secp256k1,
-    // webauthn); pairing each kind with one variant halves the devnets.
-    for (owners, owner_exit) in [(OwnerKind::Native, false), (OwnerKind::Passkey, true)] {
-        eprintln!("contested lifecycle owners={owners:?}, owner_exit={owner_exit}");
-        run_qmdb(move |runtime| async move {
-            let provider_root = tempfile::tempdir().expect("a temp dir");
-            let client_root = tempfile::tempdir().expect("a temp dir");
-            let mut devnet =
-                WorkDevnet::start(runtime, "work_e2e_contest", owners, false, owner_exit).await;
-            let allocations = devnet.allocations.clone();
-
-            let mut opened =
-                open_channel(&mut devnet, provider_root.path(), client_root.path()).await;
-            assert_eq!(run_one_paid_job(&mut opened).await, PRICE);
-
-            // The client opens a close claiming the provider earned nothing.
-            // Its own signature, on the real start builder, at the height
-            // its own validator reports.
-            let start = close_start(
-                opened.ready.channel(),
-                Party::Maker,
-                devnet.height(),
-                None,
-                &client(),
+            let owners = vec![
+                GenesisOwner {
+                    kind: OwnerKind::Native,
+                    secret_scalar: [0x21; 32],
+                    balance: 100,
+                },
+                GenesisOwner {
+                    kind: OwnerKind::Native,
+                    secret_scalar: [0x22; 32],
+                    balance: 12,
+                },
+            ];
+            let context = runtime.child("proposer_clock");
+            let mut devnet = Devnet::start(
+                runtime,
+                DevnetConfig {
+                    name: "paid_job",
+                    owners,
+                    full_nodes: 2,
+                },
             )
-            .expect("the client signs an understated start");
-            let start = if allocations.owner_exit {
-                let hash =
-                    hellas_channel::work_close::start_body_digest(opened.ready.channel(), &start);
-                hellas_kernel::PaymentCloseStart::new(
-                    start.payment_edge(),
-                    start.terms().clone(),
-                    start.opener_role(),
-                    (start.valid_from_height(), start.valid_through_height()),
-                    start.certificate().cloned(),
-                    hellas_kernel::PartyAuth::new(
-                        hellas_kernel::Authority::Owner,
-                        allocations.client_owner().authorize(hash),
-                    ),
-                )
-            } else {
-                start
-            };
-            assert!(
-                start.certificate().is_none(),
-                "the claim under test is that the provider earned nothing",
-            );
-            let client_blocks = devnet.blocks(CLIENT_NODE);
-            assert_eq!(
-                client_blocks
-                    .submit(KernelTx::move_action(Move::StartPaymentClose(start)))
-                    .await
-                    .expect("the client's validator takes the start"),
-                crate::SubmitTxOutcome::Enqueued,
-            );
+            .await;
             devnet.seal().await;
-
-            let opened_at = devnet.head().timestamp();
-            let deadline = match devnet.snapshot(PROVIDER_NODE, &allocations).await.pending() {
-                PendingSlot::Present(pending) => {
-                    assert_eq!(
-                        pending.final_cumulative(),
-                        0,
-                        "the understated claim is on chain"
-                    );
-                    pending.response_deadline_ms()
+            let (setup, descriptor) = offer(devnet.allocations());
+            let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let mut opened = open_channel(&mut devnet, &setup, &descriptor, &roots).await;
+            assert_eq!(run_one_paid_job(&mut opened).await, PRICE);
+            let worker_blocks = WorkBlocks::new(devnet.light_client(0));
+            let payer_blocks = WorkBlocks::new(devnet.light_client(1));
+            let read = snapshot(&devnet, 0, &setup).await;
+            if opener == Side::B {
+                opened.service.prepare_close().await.unwrap();
+                assert!(matches!(
+                    advance_paid_work_clock(&opened.service, &read, &worker_blocks)
+                        .await
+                        .unwrap(),
+                    CloseProgress::Submitted {
+                        outcome: crate::SubmitTxOutcome::Enqueued,
+                        ..
+                    }
+                ));
+            } else {
+                // The payer claims zero. Its signed certificate is durable on the worker.
+                let terms = Terms::channel(*setup.terms());
+                let validity = Validity {
+                    from: read.block().height,
+                    through: read.block().height + 2,
+                };
+                let auth = PartyAuth::owner(signer(opener).sign(start_digest(
+                    TEST_NETWORK,
+                    setup.edge(),
+                    terms.hash(),
+                    opener,
+                    0,
+                    None,
+                    validity,
+                )));
+                let action = ChannelAction::Start {
+                    opener,
+                    own: 0,
+                    owed: None,
+                    validity,
+                    auth,
+                };
+                assert_eq!(
+                    payer_blocks
+                        .submit(Tx::move_action(Move {
+                            edge: setup.edge(),
+                            terms,
+                            action
+                        }))
+                        .await
+                        .unwrap(),
+                    crate::SubmitTxOutcome::Enqueued
+                );
+            }
+            // A proposer clock ahead of both watchers does not delay defense.
+            let future = hellas_auth::authority::UnixMillis::from(context.current()).0
+                + hellas_kernel::MAX_BLOCK_TIME_LEAD_MS / 2;
+            let started = devnet.seal_at(future).await;
+            assert_eq!(started.timestamp(), future);
+            let remote = crate::client::RemoteLightClient::connect(
+                devnet.light_client_url(0),
+                devnet.proof_verifier(),
+            )
+            .await
+            .unwrap();
+            let read = remote
+                .work_channel_snapshot(WorkChannelQuery {
+                    edge: setup.edge(),
+                    funding: BTreeSet::new(),
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .into_inner();
+            // A verified proof carries its block's signed timestamp.
+            assert_eq!(read.certified_at_ms(), started.timestamp());
+            let contest = read.record().unwrap();
+            assert_eq!(contest.lanes[0], if opener == Side::B { PRICE } else { 0 });
+            if opener == Side::A {
+                advance_paid_work_clock(&opened.service, &read, &worker_blocks)
+                    .await
+                    .unwrap();
+            } else {
+                let other = snapshot(&devnet, 1, &setup).await;
+                opened
+                    .client
+                    .observer()
+                    .drive()
+                    .unwrap()
+                    .advance_close(&other.observed_channel(), &payer_blocks)
+                    .await
+                    .unwrap();
+            }
+            devnet.seal().await;
+            let mut answered = snapshot(&devnet, 0, &setup).await;
+            assert_eq!(answered.record().unwrap().lanes, [PRICE, 0]);
+            assert!(answered.record().unwrap().spoke[opener.other().index()]);
+            let timing = setup.terms().timing;
+            let maturity = contest.start_height + timing.response.max(timing.evidence);
+            while answered.block().height < maturity {
+                assert!(matches!(
+                    advance_paid_work_clock(&opened.service, &answered, &worker_blocks)
+                        .await
+                        .unwrap(),
+                    CloseProgress::Opened { .. }
+                ));
+                devnet.seal().await;
+                answered = snapshot(&devnet, 0, &setup).await;
+            }
+            assert!(matches!(
+                advance_paid_work_clock(&opened.service, &answered, &worker_blocks)
+                    .await
+                    .unwrap(),
+                CloseProgress::ContestedSubmitted {
+                    outcome: crate::SubmitTxOutcome::Enqueued,
+                    ..
                 }
-                other => panic!("the client's start opened a contest: {other:?}"),
+            ));
+            devnet.seal().await;
+            let close_height = maturity + 1;
+            let (a, b) = if opener == Side::A {
+                (87, 25)
+            } else {
+                (90, 22)
             };
-            assert!(
-                deadline > opened_at,
-                "the window is open when the drive runs"
-            );
-
-            // The runner's close drive, on its cadence, over the provider's
-            // own validator. This is the whole of the provider's answer.
-            let advance = provider_clock(&devnet, &opened.service).await;
-            let CloseProgress::Opened { .. } = advance.close else {
-                panic!("the drive saw the contest: {advance:?}");
+            for node in 0..2 {
+                let closed = snapshot(&devnet, node, &setup).await;
+                assert!(closed.edge().is_none() && closed.record().is_none());
+                for (side, value) in [(Side::A, a), (Side::B, b)] {
+                    let owner = signer(side).party_key();
+                    let coin = Payout::new(owner, value).id(setup.edge(), side.index());
+                    let coins = devnet.coins(node, owner.into(), [coin]).await;
+                    assert_eq!(coins.len(), 1);
+                    assert_eq!(coins[0].0, coin);
+                    assert_eq!(coins[0].1.value, value);
+                    assert_eq!(coins[0].1.delegation, hellas_kernel::CoinDelegation::None);
+                }
+            }
+            // The payer last read the edge live before the close. Its journal
+            // bounds the walk to the blocks it missed; with the tip moved on,
+            // each wake resumes at the last authenticated parent, on either node.
+            for _ in 0..32 {
+                devnet.seal().await;
+            }
+            let payer = opened.client.observer();
+            let mut history = None;
+            let mut node = 0;
+            let recovered = loop {
+                let source = devnet.light_client(node);
+                let mut read = snapshot(&devnet, node, &setup).await;
+                let consumed = payer
+                    .observe_absence(setup.edge(), &read.observed_channel())
+                    .await
+                    .unwrap();
+                assert!(consumed.live_height < close_height);
+                let step = read
+                    .recover_close(
+                        &consumed,
+                        &mut history,
+                        &source,
+                        &context,
+                        context.current() + hellas_channel::work::OBSERVATION_SETUP_POLL,
+                    )
+                    .await
+                    .unwrap();
+                if step == CloseRecovery::Recovered {
+                    payer
+                        .drive()
+                        .unwrap()
+                        .advance_close(&read.observed_channel(), &payer_blocks)
+                        .await
+                        .unwrap();
+                    let Some(Settlement::Verified(evidence)) = read.observed_channel().settlement
+                    else {
+                        panic!("a recovered read carries its verified Close");
+                    };
+                    break evidence.clone();
+                }
+                assert_eq!(step, CloseRecovery::Walking);
+                node = 1 - node;
             };
+            assert_eq!(recovered.height, close_height);
+            assert_eq!(recovered.lanes, [PRICE, 0]);
             assert_eq!(
-                adjudication(&advance),
-                None,
-                "the response is not consensus evidence before it lands",
+                recovered.payouts,
+                [
+                    Payout::new(signer(Side::A).party_key(), a),
+                    Payout::new(signer(Side::B).party_key(), b)
+                ]
             );
-            assert_eq!(advance.bond_timeout, None, "the bond horizon is ahead");
-            let answer_block = devnet.seal().await;
-            assert!(
-                answer_block.txs().iter().any(|tx| matches!(
-                    tx,
-                    crate::domain::Transaction::Kernel(KernelTx::Move {
-                        action: Move::RespondPaymentClose(_)
-                    })
-                )),
-                "the response is in finalized history",
-            );
-            assert!(
-                answer_block.timestamp() < deadline,
-                "and it landed at block time {} — before the deadline at {deadline}",
-                answer_block.timestamp(),
-            );
-
-            let settled = match devnet.snapshot(PROVIDER_NODE, &allocations).await.pending() {
-                PendingSlot::Present(pending) => pending,
-                other => panic!("the answered contest is still pending: {other:?}"),
-            };
-            assert!(settled.responded(), "consensus recorded the answer");
+            let outcomes = payer
+                .with_state(|state| {
+                    (
+                        state.settlement().cloned(),
+                        state
+                            .terminals()
+                            .filter_map(|job| match &job.outcome {
+                                TerminalOutcome::Certified { settlement, .. } => Some(*settlement),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcomes.0.as_ref(), Some(&recovered));
             assert_eq!(
-                settled.final_cumulative(),
-                PRICE,
-                "the contest now settles at the certificate, not the claim",
+                outcomes.1,
+                [Some(ReceiptSettlement::Paid { amount: PRICE })]
             );
-
-            settle_on_the_clock(&mut devnet, &opened.service).await;
-
-            // The adjudicated payouts: the certificate plus the forfeited
-            // omission bond, and the client's remainder.
-            let paid = PRICE + OMISSION_BOND;
-            let (earnings_coin, refund_coin) = payment_close_coins(&allocations);
-            assert_eq!(
-                devnet
-                    .value_of(PROVIDER_NODE, allocations.provider_key(), earnings_coin)
-                    .await,
-                Some(paid),
-                "the adjudicated close paid the certificate amount plus the bond: 10 + 4",
-            );
-            assert_eq!(
-                devnet
-                    .coins(PROVIDER_NODE, allocations.provider_key())
-                    .await,
-                vec![(earnings_coin, paid)],
-                "and that is the whole of what the provider holds: no principal is in it",
-            );
-            assert_eq!(
-                devnet
-                    .value_of(CLIENT_NODE, allocations.client_key(), refund_coin)
-                    .await,
-                Some(CLIENT_FUNDING - paid),
-                "the client kept 86 of its 100, having tried to keep 100",
-            );
-
-            // And the principal, separately, as above.
-            let principal_coin = return_the_stake(&mut devnet, &opened.service).await;
-            assert_eq!(
-                devnet
-                    .value_of(PROVIDER_NODE, allocations.provider_key(), principal_coin)
-                    .await,
-                Some(PROVIDER_STAKE),
-                "RETURNED PRINCIPAL: still 12, still not earnings",
-            );
-
-            drop(opened);
             devnet.shutdown().await;
         });
-    }
-}
-
-fn payment_policy() -> hellas_channel::model::work::JobPaymentPolicyV2 {
-    hellas_channel::model::work::JobPaymentPolicyV2 {
-        fixed_price: PRICE,
-        dispatch_margin_blocks: 4,
-        delivery_margin_blocks: 2,
-        oracle_grace_blocks: 6,
     }
 }

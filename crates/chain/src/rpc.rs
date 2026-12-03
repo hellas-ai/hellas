@@ -1,11 +1,11 @@
 //! Local implementation of the light-client query interface.
 
 #[cfg(feature = "validator")]
-use crate::app::{Mempool, MempoolEntry, RESPONSE_MEMPOOL_CAPACITY};
+use crate::app::{CHANNEL_MEMPOOL_CAPACITY, Mempool, MempoolEntry};
 #[cfg(feature = "validator")]
 use crate::domain::{ObjectKind, edge_object_id, registry_chunk_object_id};
 #[cfg(feature = "validator")]
-use hellas_kernel::pending_payment_close_slot;
+use hellas_kernel::channel_record_slot;
 #[cfg(feature = "validator")]
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -26,8 +26,8 @@ use hellas_kernel::NetworkId;
 #[cfg(feature = "validator")]
 use hellas_kernel::{
     Batch as KernelBatch, BlockHash, BlockHeight, Coin as KernelCoin, CoinId,
-    Context as KernelContext, Edge, EdgeId, InsertError, KernelResult, PaymentCloseResponse,
-    RegistryChunk, RegistryChunkId, check_response,
+    Context as KernelContext, Edge, EdgeId, InsertError, KernelResult, RegistryChunk,
+    RegistryChunkId,
 };
 use hellas_rpc::SubmitTxOutcome;
 
@@ -57,21 +57,29 @@ pub struct LocalLightClient {
     readiness: Option<std::sync::Arc<crate::node::Readiness>>,
     chain_indexer: ChainIndexer,
     consensus_info: ConsensusInfo,
+    /// A full node's network, which also holds its runtime alive for reads.
     #[cfg(feature = "full-node")]
     history: Option<crate::node::replication::Network>,
-    #[cfg(feature = "full-node")]
-    runtime: Option<std::sync::Arc<crate::node::RuntimeGuard>>,
 }
 
 #[derive(Clone)]
 enum TransactionIngress {
     #[cfg(feature = "validator")]
     Mempool(Mempool),
+    /// Forwarding waits on the node's runtime clock.
     #[cfg(feature = "full-node")]
-    Validators(std::sync::Arc<[String]>),
+    Validators {
+        addresses: std::sync::Arc<[String]>,
+        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
+    },
 }
 
 impl LocalLightClient {
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn executed_cursor(&self) -> OwnerCursor {
+        self.owner_index.cursor()
+    }
+
     #[cfg(feature = "validator")]
     pub fn new(
         databases: UtxoDatabase<commonware_runtime::tokio::Context>,
@@ -89,8 +97,6 @@ impl LocalLightClient {
             chain_indexer,
             consensus_info,
             #[cfg(feature = "full-node")]
-            runtime: None,
-            #[cfg(feature = "full-node")]
             history: None,
         }
     }
@@ -102,6 +108,7 @@ impl LocalLightClient {
         chain_indexer: ChainIndexer,
         consensus_info: ConsensusInfo,
         validators: Vec<String>,
+        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
         readiness: std::sync::Arc<crate::node::Readiness>,
     ) -> Self {
         Self {
@@ -109,23 +116,32 @@ impl LocalLightClient {
             owner_index,
             chain_indexer,
             consensus_info,
-            ingress: TransactionIngress::Validators(validators.into()),
+            ingress: TransactionIngress::Validators {
+                addresses: validators.into(),
+                runtime,
+            },
             readiness: Some(readiness),
-            runtime: None,
             #[cfg(feature = "full-node")]
             history: None,
         }
     }
 
     #[cfg(feature = "full-node")]
-    pub(crate) fn retain_node(
-        mut self,
-        runtime: std::sync::Arc<crate::node::RuntimeGuard>,
-        history: crate::node::replication::Network,
-    ) -> Self {
-        self.runtime = Some(runtime);
+    pub(crate) fn retain_node(mut self, history: crate::node::replication::Network) -> Self {
         self.history = Some(history);
         self
+    }
+
+    // Callers: the devnet harness and the node's integration tests.
+    #[cfg(all(
+        feature = "full-node",
+        any(
+            feature = "test-support",
+            all(test, any(feature = "validator", feature = "integration-tests"))
+        )
+    ))]
+    pub(crate) async fn committed_root_for_test(&self) -> Digest {
+        self.databases.read().await.root()
     }
 
     fn require_ready(&self) -> Result<(), QueryError> {
@@ -141,7 +157,7 @@ impl LocalLightClient {
         match &self.ingress {
             TransactionIngress::Mempool(pool) => pool,
             #[cfg(feature = "full-node")]
-            TransactionIngress::Validators(_) => unreachable!("full nodes forward submissions"),
+            TransactionIngress::Validators { .. } => unreachable!("full nodes forward submissions"),
         }
     }
 
@@ -155,9 +171,10 @@ impl LocalLightClient {
     }
 
     #[cfg(feature = "validator")]
-    async fn submit_response(
+    async fn submit_channel_move(
         &self,
-        response: PaymentCloseResponse,
+        response: hellas_kernel::Move,
+        slot: crate::domain::ChannelSlot,
     ) -> Result<SubmitTxOutcome, QueryError> {
         let Some(network) = NetworkId::new(&self.consensus_info.network_id) else {
             return Err(QueryError::StateUnavailable(format!(
@@ -165,10 +182,7 @@ impl LocalLightClient {
                 self.consensus_info.network_id
             )));
         };
-        let slot = (response.payment_edge(), response.start_id());
-        let transaction = Transaction::Kernel(hellas_kernel::Tx::move_action(
-            hellas_kernel::Move::RespondPaymentClose(response.clone()),
-        ));
+        let transaction = Transaction::Kernel(hellas_kernel::Tx::move_action(response.clone()));
         let incoming = MempoolEntry::new(transaction);
 
         // Hold one finalized reader across authentication, the resident sweep,
@@ -187,20 +201,6 @@ impl LocalLightClient {
                 "owner index and application state are not synchronized".to_string(),
             ));
         }
-        // The next block is stamped no earlier than this one, so a response
-        // already late at this block's time is late at inclusion too.
-        let Some(finalized) = self
-            .chain_indexer
-            .get_finalized_block(FinalizedBlockQuery::Payload(cursor.payload))
-            .await?
-        else {
-            return Err(QueryError::StateUnavailable(
-                "owner index cursor finalization is unavailable".to_string(),
-            ));
-        };
-        let cursor_time_ms = crate::block_view::FinalizedBlockView::decode(&finalized)
-            .map_err(|error| QueryError::StateUnavailable(error.to_string()))?
-            .timestamp();
         let Some(admission_height) = cursor.height.checked_add(1) else {
             return Err(QueryError::StateUnavailable(
                 "finalized height has no successor for response admission".to_string(),
@@ -209,47 +209,13 @@ impl LocalLightClient {
         let context = KernelContext::with_fees(
             network,
             BlockHeight::new(admission_height),
-            cursor_time_ms,
             BlockHash::from_bytes(cursor.payload.0),
             crate::domain::KERNEL_FEES,
         );
 
         let mut batch = ResponseAdmissionBatch::default();
-        let incoming_edge = response.payment_edge();
-        match reader
-            .get(&edge_object_id(incoming_edge))
-            .await
-            .map_err(|error| QueryError::StateUnavailable(format!("edge read failed: {error:?}")))?
-        {
-            Some(Object::Edge(edge)) => {
-                batch.edges.insert(incoming_edge, edge);
-            }
-            Some(object) => {
-                return Err(QueryError::WrongObjectKind {
-                    expected: ObjectKind::Edge,
-                    actual: object.kind(),
-                });
-            }
-            None => {}
-        }
-        let incoming_pending = pending_payment_close_slot(network, incoming_edge);
-        match reader
-            .get(&registry_chunk_object_id(incoming_pending))
-            .await
-            .map_err(|error| {
-                QueryError::StateUnavailable(format!("registry read failed: {error:?}"))
-            })? {
-            Some(Object::RegistryChunk(chunk)) => {
-                batch.registry.insert(incoming_pending, chunk);
-            }
-            Some(object) => {
-                return Err(QueryError::WrongObjectKind {
-                    expected: ObjectKind::RegistryChunk,
-                    actual: object.kind(),
-                });
-            }
-            None => {}
-        }
+        let incoming_edge = response.edge;
+        batch.load(&reader, network, incoming_edge).await?;
 
         let verifier = crate::execution::ChainVerifier::new();
         // `validation_ms`: the extracted response validator, the one §4
@@ -257,14 +223,21 @@ impl LocalLightClient {
         // a rejected response paid for it, so both are sampled — the
         // rejection is validation that ran, not validation that did not.
         let validated = Timing::start();
-        let admissible = check_response(&response, context, &verifier, &batch).is_ok();
+        let admissible = response.validate(context, &verifier, &batch).is_ok();
         if let Some(ms) = validated.ms() {
+            let start_id = match &response.action {
+                hellas_kernel::ChannelAction::Raise { start_id, .. }
+                | hellas_kernel::ChannelAction::Concede { start_id, .. }
+                | hellas_kernel::ChannelAction::Exit { start_id, .. } => Some(start_id),
+                _ => None,
+            };
             tracing::event!(
                 name: "validation_ms",
                 target: TARGET,
                 LEVEL,
                 edge = ?incoming_edge,
-                start_id = ?response.start_id(),
+                slot = ?slot,
+                start_id = ?start_id,
                 admissible,
                 ms,
             );
@@ -276,86 +249,45 @@ impl LocalLightClient {
         // Serialize the sweep and insertion only after the newcomer has
         // authenticated. Residents are still judged against the same reader.
         let mut mempool = self.mempool().inner.lock().await;
-        let residents: Vec<PaymentCloseResponse> = mempool
-            .responses
+        let residents: Vec<EdgeId> = mempool
+            .channel_moves
             .values()
-            .filter_map(|entry| payment_close_response(&entry.transaction).cloned())
-            .collect();
-        for candidate in residents.iter() {
-            let edge_id = candidate.payment_edge();
-            if let Entry::Vacant(slot) = batch.edges.entry(edge_id) {
-                match reader
-                    .get(&edge_object_id(edge_id))
-                    .await
-                    .map_err(|error| {
-                        QueryError::StateUnavailable(format!("edge read failed: {error:?}"))
-                    })? {
-                    Some(Object::Edge(edge)) => {
-                        slot.insert(edge);
-                    }
-                    Some(object) => {
-                        return Err(QueryError::WrongObjectKind {
-                            expected: ObjectKind::Edge,
-                            actual: object.kind(),
-                        });
-                    }
-                    None => {}
-                }
-            }
-            let pending_id = pending_payment_close_slot(network, edge_id);
-            if let Entry::Vacant(slot) = batch.registry.entry(pending_id) {
-                match reader
-                    .get(&registry_chunk_object_id(pending_id))
-                    .await
-                    .map_err(|error| {
-                        QueryError::StateUnavailable(format!("registry read failed: {error:?}"))
-                    })? {
-                    Some(Object::RegistryChunk(chunk)) => {
-                        slot.insert(chunk);
-                    }
-                    Some(object) => {
-                        return Err(QueryError::WrongObjectKind {
-                            expected: ObjectKind::RegistryChunk,
-                            actual: object.kind(),
-                        });
-                    }
-                    None => {}
-                }
-            }
-        }
-
-        mempool.responses.retain(|_, resident| {
-            payment_close_response(&resident.transaction).is_some_and(|resident_response| {
-                check_response(resident_response, context, &verifier, &batch).is_ok()
+            .filter_map(|entry| {
+                entry
+                    .transaction
+                    .channel_move()
+                    .map(|(action, _)| action.edge)
             })
-        });
-        if mempool
-            .responses
-            .get(&slot)
-            .is_some_and(|resident| resident.digest == incoming.digest)
-        {
-            return Ok(SubmitTxOutcome::Duplicate);
+            .collect();
+        for edge in residents {
+            batch.load(&reader, network, edge).await?;
         }
 
-        if mempool.responses.contains_key(&slot)
-            || mempool.responses.len() >= RESPONSE_MEMPOOL_CAPACITY
+        mempool.channel_moves.retain(|_, resident| {
+            resident
+                .transaction
+                .channel_move()
+                .is_some_and(|(response, _)| response.validate(context, &verifier, &batch).is_ok())
+        });
+        if let Some(resident) = mempool.channel_moves.get(&slot) {
+            if resident.digest == incoming.digest {
+                return Ok(SubmitTxOutcome::Duplicate);
+            }
+            if incoming.transaction.raised_floor() <= resident.transaction.raised_floor() {
+                return Ok(SubmitTxOutcome::Full);
+            }
+        } else if mempool
+            .channel_moves
+            .keys()
+            .filter(|key| key.is_answer() == slot.is_answer())
+            .count()
+            >= CHANNEL_MEMPOOL_CAPACITY
         {
             return Ok(SubmitTxOutcome::Full);
         }
-        mempool.responses.insert(slot, incoming);
+        mempool.channel_moves.insert(slot, incoming);
         Ok(SubmitTxOutcome::Enqueued)
     }
-}
-
-#[cfg(feature = "validator")]
-fn payment_close_response(transaction: &Transaction) -> Option<&PaymentCloseResponse> {
-    let Transaction::Kernel(hellas_kernel::Tx::Move {
-        action: hellas_kernel::Move::RespondPaymentClose(response),
-    }) = transaction
-    else {
-        return None;
-    };
-    Some(response)
 }
 
 #[cfg(feature = "validator")]
@@ -363,6 +295,55 @@ fn payment_close_response(transaction: &Transaction) -> Option<&PaymentCloseResp
 struct ResponseAdmissionBatch {
     edges: BTreeMap<EdgeId, Edge>,
     registry: BTreeMap<RegistryChunkId, RegistryChunk>,
+}
+
+#[cfg(feature = "validator")]
+impl ResponseAdmissionBatch {
+    /// Reads the edge and record slot a move on `edge` is judged against, once.
+    async fn load(
+        &mut self,
+        reader: &UtxoDb<commonware_runtime::tokio::Context>,
+        network: NetworkId,
+        edge: EdgeId,
+    ) -> Result<(), QueryError> {
+        if let Entry::Vacant(slot) = self.edges.entry(edge) {
+            match reader.get(&edge_object_id(edge)).await.map_err(|error| {
+                QueryError::StateUnavailable(format!("edge read failed: {error:?}"))
+            })? {
+                Some(Object::Edge(edge)) => {
+                    slot.insert(edge);
+                }
+                Some(object) => {
+                    return Err(QueryError::WrongObjectKind {
+                        expected: ObjectKind::Edge,
+                        actual: object.kind(),
+                    });
+                }
+                None => {}
+            }
+        }
+        let record = channel_record_slot(network, edge);
+        if let Entry::Vacant(slot) = self.registry.entry(record) {
+            match reader
+                .get(&registry_chunk_object_id(record))
+                .await
+                .map_err(|error| {
+                    QueryError::StateUnavailable(format!("registry read failed: {error:?}"))
+                })? {
+                Some(Object::RegistryChunk(chunk)) => {
+                    slot.insert(chunk);
+                }
+                Some(object) => {
+                    return Err(QueryError::WrongObjectKind {
+                        expected: ObjectKind::RegistryChunk,
+                        actual: object.kind(),
+                    });
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "validator")]
@@ -589,7 +570,7 @@ async fn read_objects(
 ///
 /// The queried funding coins come out of that same reader, not out of
 /// the owner index and not out of a second call. A setup decision locks
-/// a provider's stake on the premise that the client's funding is still
+/// a side's deposit on the premise that the other side's funding is still
 /// live, and a coin read at any other state is a premise about a state
 /// the decision is not being made at.
 async fn work_channel_snapshot_at(
@@ -801,11 +782,6 @@ impl LightClient for LocalLightClient {
         .await
     }
 
-    async fn get_state_root(&self) -> Result<Option<Digest>, QueryError> {
-        self.require_ready()?;
-        Ok(Some(self.databases.read().await.root()))
-    }
-
     async fn get_finalization(&self, payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {
         #[cfg(feature = "full-node")]
         if let Some(readiness) = &self.readiness {
@@ -902,25 +878,26 @@ impl LightClient for LocalLightClient {
             match &self.ingress {
                 #[cfg(feature = "validator")]
                 TransactionIngress::Mempool(_) => {
-                    if let Some(response) = payment_close_response(&tx).cloned() {
-                        self.submit_response(response).await
+                    if let Some((action, slot)) = tx.channel_move() {
+                        self.submit_channel_move(action.clone(), slot).await
                     } else {
                         Ok(self.submit_general(tx).await)
                     }
                 }
                 #[cfg(feature = "full-node")]
-                TransactionIngress::Validators(validators) => {
+                TransactionIngress::Validators { addresses, runtime } => {
+                    use commonware_runtime::Clock as _;
                     let mut error = QueryError::Connect("no validator seed is reachable".into());
-                    for address in validators.iter() {
-                        let result =
-                            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                                crate::client::forward_submission(address, tx.clone()).await
-                            })
-                            .await;
+                    for address in addresses.iter() {
+                        let forward = crate::client::forward_submission(address, tx.clone());
+                        let result = tokio::select! {
+                            result = forward => Some(result),
+                            () = runtime.context().sleep(std::time::Duration::from_secs(5)) => None,
+                        };
                         match result {
-                            Ok(Ok(outcome)) => return Ok(outcome),
-                            Ok(Err(failure)) => error = failure,
-                            Err(_) => {}
+                            Some(Ok(outcome)) => return Ok(outcome),
+                            Some(Err(failure)) => error = failure,
+                            None => {}
                         }
                     }
                     Err(error)

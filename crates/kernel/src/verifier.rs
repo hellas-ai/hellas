@@ -1,16 +1,4 @@
-//! Witness verification boundary.
-//!
-//! The transition core delegates cryptography through one narrow trait.
-//! [`SigVerifier`] decides whether a party-key [`Auth`] witness is valid
-//! over a canonical payload hash. Used for [`crate::Tx::Open`],
-//! [`Proof::Mutual`], and the work-payment `Freeze`.
-//!
-//! [`Proof::Timeout`] and the adjudicated work-payment close need no
-//! cryptography — their admissibility is structural (terms-hash
-//! binding, height guard, payout shape, staged registry state) and the
-//! kernel handles both inline. No close consults an external verifier;
-//! there is no seal trait, and adding one is a protocol decision, not
-//! an extension point.
+//! Verifies canonical native and `WebAuthn` witnesses over kernel commitments.
 //!
 //! Production callers wire a real implementation — typically a
 //! preverified-cache lookup populated off the apply critical path — so
@@ -23,8 +11,6 @@
 //! `sigOk` predicate is pure — the abstract model takes the verifier on
 //! faith.
 //!
-//! [`Proof::Mutual`]: crate::Proof::Mutual
-//! [`Proof::Timeout`]: crate::Proof::Timeout
 
 use crate::primitive::{Key, PayloadHash, Sig};
 use crate::tx::Auth;

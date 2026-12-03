@@ -19,10 +19,7 @@
 //!
 //! # Scope
 //!
-//! Real ECDSA covers [`SigVerifier`] cleanly: the open authorizations
-//! and the cooperative-close signatures used by [`crate::Proof::Mutual`]
-//! and the work-payment `Freeze`. Nothing else needs a verifier: every
-//! remaining close is decided structurally by the kernel.
+//! Opens, lane certificates, contest statements, cooperative closes and work records use the same native verifier.
 
 use core::fmt;
 

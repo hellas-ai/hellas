@@ -11,7 +11,7 @@ use crate::{domain::SettlementKey, execution::store::UtxoDatabase};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::CertifiableBlock as _;
 use commonware_cryptography::Digestible as _;
-use commonware_runtime::{Spawner as _, Supervisor as _, tokio as runtime};
+use commonware_runtime::{Clock as _, Spawner as _, Supervisor as _, tokio as runtime};
 use std::{num::NonZeroU64, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,8 @@ pub(crate) mod replication;
 #[cfg(feature = "indexer-api")]
 mod startup;
 pub(crate) mod transport;
+#[cfg(feature = "indexer-api")]
+pub(crate) use replication::SourceStatus;
 pub use transport::FullNode;
 
 /// One bounded ChainSync recovery cycle: idle subscription, maximum retry,
@@ -285,6 +287,11 @@ pub struct ChainView(LocalLightClient);
 /// Commonware's Context owns its Tokio runtime. Keep its final owner outside
 /// an async task, including when an application drops its last query handle.
 pub(crate) struct RuntimeGuard(pub Option<runtime::Context>);
+impl RuntimeGuard {
+    pub(crate) fn context(&self) -> &runtime::Context {
+        self.0.as_ref().expect("only drop takes the context")
+    }
+}
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
         if let Some(context) = self.0.take() {
@@ -310,7 +317,10 @@ pub(super) enum Trust {
     ),
 }
 impl Trust {
-    fn verify(&self, incoming: &FinalizedBlock) -> Result<HellasBlock, Error> {
+    fn verify(
+        &self,
+        incoming: &FinalizedBlock,
+    ) -> Result<(HellasBlock, crate::finality_proof::FinalityProof), Error> {
         let block = FinalizedBlockView::decode(incoming)
             .map_err(invalid)?
             .block()
@@ -344,7 +354,7 @@ impl Trust {
                     .map_err(invalid)?;
             }
         }
-        Ok(block)
+        Ok((block, proof))
     }
 }
 impl commonware_cryptography::certificate::Provider for Trust {
@@ -511,6 +521,9 @@ impl Core {
         }
         crate::execution::pipeline::verify_floor(&plan, &network.trust)?;
         let startup = plan.sync_height();
+        #[cfg(feature = "indexer-api")]
+        let archive_head = matches!(indexing, Indexing::On { .. })
+            .then(crate::indexer::archive_head::ArchiveHead::default);
         let (actor, indexer, processed) = crate::indexer::init(
             context.child("archive"),
             "chain",
@@ -518,6 +531,8 @@ impl Core {
             plan.marshal_start(genesis.clone()),
             network.trust.clone(),
             network.trust.clone(),
+            #[cfg(feature = "indexer-api")]
+            archive_head.clone(),
         )
         .await;
         #[cfg(feature = "indexer-api")]
@@ -551,6 +566,8 @@ impl Core {
                     index,
                     verifier: verifier.clone(),
                     archive: indexer.clone(),
+                    published: Default::default(),
+                    archive_head: archive_head.expect("indexed archive tracks its tip"),
                 })
             }
         };
@@ -670,7 +687,8 @@ impl Core {
                 Ok::<_, QueryError>(())
             };
             let result = tokio::select! {
-                result = tokio::time::timeout(RECOVERY_TIMEOUT, recovery) => result.map_err(storage).and_then(|result| result.map_err(Error::from)),
+                result = recovery => result.map_err(Error::from),
+                () = context.sleep(RECOVERY_TIMEOUT) => Err(storage(commonware_runtime::Error::Timeout)),
                 _ = stopped.cancelled() => Err(readiness.stopped_error()),
             };
             if let Err(error) = result {
@@ -737,6 +755,7 @@ impl Core {
             indexer.clone(),
             info,
             config.validators.clone(),
+            network.runtime.clone(),
             readiness.clone(),
         );
         Ok(Arc::new(Self {
@@ -754,18 +773,5 @@ impl Core {
         }))
     }
 }
-impl Readiness {
-    fn observe(&self, trust: &Trust, incoming: &FinalizedBlock) -> Result<HellasBlock, Error> {
-        let block = trust.verify(incoming)?;
-        let proof = crate::finality_proof::FinalityProof::decode(&incoming.snapshot.finalization)
-            .map_err(invalid)?;
-        let height = proof
-            .certified_height(incoming.snapshot.height)
-            .map_err(invalid)?;
-        self.advance(Some(height), 0);
-        Ok(block)
-    }
-}
-
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests;

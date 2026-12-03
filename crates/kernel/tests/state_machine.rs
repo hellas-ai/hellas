@@ -91,7 +91,6 @@ const fn context_at(height: u64) -> Context {
     Context::new(
         support::NETWORK,
         BlockHeight::new(height),
-        height * 1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
     )
 }
@@ -116,11 +115,7 @@ fn timeout_close(params: Params) -> Tx {
         params.timeout_maker_pay,
         params.total() - params.timeout_maker_pay,
     );
-    Tx::close(
-        params.edge_id(),
-        Proof::timeout(params.terms(), None),
-        outputs,
-    )
+    Tx::close(params.edge_id(), Proof::timeout(params.terms()), outputs)
 }
 
 fn mutual_close(params: Params, maker_pay: u64) -> Tx {

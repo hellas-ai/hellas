@@ -5,13 +5,13 @@ use crate::{
     work_router::{WorkConnection, WorkRouter},
 };
 use hellas_auth::authority::{AuthorityId, CredentialSecret};
+use hellas_channel::test_support::assert_err;
 use hellas_rpc::authentication::MAX_AUTHENTICATION_MESSAGE_BYTES;
 use hellas_rpc::pb::work::{FundingKind, WorkRoute};
 use hellas_rpc::services::work::{AcceptWork, Open, Work, WorkClientImpl};
 use hellas_wire::{Dispatcher, Metadata, WireCode};
 use iroh::{EndpointAddr, TransportAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use {hellas_authority::test_support::within, hellas_channel::test_support::assert_err};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApplicationAttack {
@@ -96,8 +96,12 @@ impl Pair {
         let identity = principal(1).1;
         let (server, client) = tokio::join!(router.accept_iroh(&self.incoming, proof()), async {
             self.open().await;
-            crate::work_router::connect_work(&self.outgoing, application.map(|a| (a, &identity)))
-                .await
+            crate::work_router::connect_work(
+                &self.outgoing,
+                application.map(|a| (a, &identity)),
+                &hellas_channel::test_support::context(),
+            )
+            .await
         },);
         client.unwrap();
         server.unwrap()
@@ -113,21 +117,18 @@ fn proof() -> OpenProof {
         principal(2).1,
     )
 }
-fn current(f: &Fixture) {
-    f.clock.set(UnixMillis::now().unwrap_or_default());
-}
 
 #[tokio::test]
 async fn funding_is_fixed_for_the_authenticated_connection() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::with_backend(backend(
                 Arc::new(Semaphore::new(1)),
                 f.calls.clone(),
             )),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         for grant in [false, true] {
             let pair = Pair::new().await;
@@ -166,24 +167,22 @@ async fn funding_is_fixed_for_the_authenticated_connection() {
                 .unwrap();
             let inbound = other.incoming.accept().await.unwrap().unwrap();
             assert_err!(
-                within(Dispatcher::<IrohTransport>::dispatch(&server, inbound)).await,
+                Dispatcher::<IrohTransport>::dispatch(&server, inbound).await,
                 hellas_wire::TransportError::Protocol(_)
             );
             other.close().await;
             drop(server);
             pair.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    async {
         let f = Fixture::new().await;
-        current(&f);
-        let router = WorkRouter::grants(f.service.clone());
+        let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
         for attack in [
             ApplicationAttack::Identity,
             ApplicationAttack::Audience,
@@ -272,22 +271,21 @@ async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
             pair.close().await;
         }
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::with_backend(backend(
                 Arc::new(Semaphore::new(1)),
                 f.calls.clone(),
             )),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         for attack in [
             FundingAttack::BeforeOpen,
@@ -328,16 +326,13 @@ async fn ordinary_work_and_malformed_funding_cannot_bypass_authentication() {
             );
             pair.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }.await;
 }
 
 #[tokio::test]
 async fn revoked_credentials_are_rejected_before_work_body_decoding() {
     let f = Fixture::new().await;
-    current(&f);
-    let router = WorkRouter::grants(f.service.clone());
+    let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
     let pair = Pair::new().await;
     let server = pair.admit(&router, Some(&f.application)).await;
     let node = f.service.node();
@@ -357,14 +352,14 @@ async fn revoked_credentials_are_rejected_before_work_body_decoding() {
         .unwrap();
     let inbound = pair.incoming.accept().await.unwrap().unwrap();
     assert_err!(
-        within(Dispatcher::<IrohTransport>::dispatch(&server, inbound)).await,
+        Dispatcher::<IrohTransport>::dispatch(&server, inbound).await,
         hellas_wire::TransportError::Protocol(_)
     );
     use hellas_wire::{RecvHalf as _, Stream as _};
     let (_send, mut recv) = stream.split();
-    assert!(within(recv.next()).await.is_none());
+    assert!(recv.next().await.is_none());
     assert_eq!(recv.trailer().unwrap().status, WireCode::PermissionDenied);
-    within(pair.outgoing.connection().closed()).await;
+    pair.outgoing.connection().closed().await;
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     drop(server);
     pair.close().await;
@@ -372,12 +367,12 @@ async fn revoked_credentials_are_rejected_before_work_body_decoding() {
 
 #[tokio::test]
 async fn public_connections_leave_grant_capacity_and_sessions_recover_after_close() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    async {
         let f = Fixture::new().await;
-        current(&f);
         let router = WorkRouter::both(
             crate::paid_provider::MountedWork::default(),
             f.service.clone(),
+            hellas_channel::test_support::context(),
         );
         // Share endpoint runtimes while keeping all 128 QUIC connections live.
         let provider = Pair::endpoint(2, true).await;
@@ -401,6 +396,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
                     crate::work_router::connect_work(
                         &pair.outgoing,
                         application.map(|a| (a, &identity)),
+                        &hellas_channel::test_support::context(),
                     )
                     .await
                 });
@@ -440,17 +436,15 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
         {
             endpoint.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
-async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+async fn stalled_handshakes_release_admission_when_they_end() {
+    async {
         let f = Fixture::new().await;
-        current(&f);
-        let router = WorkRouter::grants(f.service.clone());
+        let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
         let provider = Pair::endpoint(2, true).await;
         let first = Pair::endpoint(20, false).await;
         let second = Pair::endpoint(21, false).await;
@@ -483,35 +477,41 @@ async fn stalled_handshakes_release_admission_on_cancellation_and_deadline() {
         drop(pending.pop());
         let admitted = Pair::connect(newcomer.clone(), provider.clone()).await;
         let session = admitted.admit(&router, Some(&f.application)).await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        for handshake in pending {
-            assert_eq!(
-                handshake.await.err().unwrap().code,
-                WireCode::PermissionDenied
-            );
+        // Ending the stalled handshakes, as their deadline does, returns every
+        // pending slot: sixteen new handshakes are pending at once. When a
+        // saturated endpoint's bucket refills is admission/tests.rs's.
+        drop(pending);
+        let late = [
+            Pair::endpoint(31, false).await,
+            Pair::endpoint(32, false).await,
+        ];
+        let mut stalled = Vec::new();
+        for n in 0..16 {
+            stalled.push(Pair::connect(late[n / 8].clone(), provider.clone()).await);
         }
-        tokio::time::resume();
-        // The previously saturated endpoint can authenticate after its stale
-        // connections expire; its endpoint lease was returned too.
-        let recovered = Pair::connect(first.clone(), provider.clone()).await;
-        let recovered_session = recovered.admit(&router, Some(&f.application)).await;
-        drop(recovered_session);
-        drop(recovered);
+        let mut held: Vec<_> = stalled
+            .iter()
+            .map(|pair| Box::pin(router.accept_iroh(&pair.incoming, proof())))
+            .collect();
+        for handshake in &mut held {
+            assert!(futures::poll!(handshake.as_mut()).is_pending());
+        }
+        drop(held);
+        drop(stalled);
         drop(session);
         drop(admitted);
         drop(pairs);
-        for endpoint in [first, second, newcomer, provider] {
+        let [late_a, late_b] = late;
+        for endpoint in [first, second, newcomer, late_a, late_b, provider] {
             endpoint.close().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
 async fn cancelling_application_authentication_closes_the_uncached_connection() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    async {
         let f = Fixture::new().await;
         let pair = Pair::new().await;
         let link = WorkLink::new(
@@ -524,6 +524,7 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
                 Default::default(),
                 std::sync::Arc::new(crate::test_support::SoftwareOnly),
             ),
+            Arc::new(hellas_channel::test_support::context()),
         )
         .with_application(f.application.clone(), Arc::new(principal(1).1));
         let dialing = tokio::spawn(async move { link.work().await });
@@ -549,9 +550,8 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
         assert!(dialing.await.err().unwrap().is_cancelled());
         transport.connection().closed().await;
         pair.close().await;
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
@@ -568,7 +568,6 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             PinValue, RemoteStore, Reservations, Scope, Target,
         };
         let f = Fixture::new().await;
-        current(&f);
         let bytes = b"private content";
         let selected = PinName::object(hellas_rpc::ContentRef::for_bytes(bytes).id());
         let neighbor = PinName::new("granted/selected-neighbor".into()).unwrap();
@@ -603,7 +602,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
                 resource: content_resource(object.id()),
             }]
             .into(),
-            not_before: f.clock.now(),
+            not_before: hellas_channel::test_support::now(),
             expires: administrator.expires(),
             delegation_depth: 0,
             issuance: None,
@@ -635,16 +634,23 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
         };
         let pair = Pair::new().await;
         let server = pair
-            .admit(&WorkRouter::grants(f.service.clone()), Some(&profile))
+            .admit(
+                &WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context()),
+                Some(&profile),
+            )
             .await;
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let mut serving = tokio::spawn(crate::provider::serve_loop(
-            Arc::new(IrohTransport::new(pair.incoming.connection().clone())),
-            server,
-            stopped,
-            crate::transport_admission::IDLE_TIMEOUT,
-            tokio::time::Instant::now() + crate::transport_admission::MAX_LIFETIME,
-        ));
+        let transport = Arc::new(IrohTransport::new(pair.incoming.connection().clone()));
+        let mut serving = tokio::spawn(async move {
+            crate::provider::serve_loop(
+                &hellas_channel::test_support::context(),
+                transport,
+                server,
+                stopped,
+                crate::transport_admission::IDLE_TIMEOUT,
+            )
+            .await
+        });
         let remote = RemoteStore::new(
             IrohTransport::new(pair.outgoing.connection().clone()),
             Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
@@ -764,15 +770,15 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             .await
             .unwrap();
         assert!(
-            matches!(within(watch.next()).await.unwrap().unwrap(), hellas_store::content::PinEvent::Set { name, value: Some(_), .. } if name == selected)
+            matches!(watch.next().await.unwrap().unwrap(), hellas_store::content::PinEvent::Set { name, value: Some(_), .. } if name == selected)
         );
         if draining {
             // Keep the authenticated watch and credential alive through the actual
             // Work reply drain; no expiry, revocation or client disconnect helps it.
             assert!(futures::poll!(watch.next()).is_pending());
             stop.send_replace(true);
-            within(f.service.drain()).await.unwrap();
-            within(&mut serving).await.unwrap().unwrap();
+            f.service.drain().await.unwrap();
+            (&mut serving).await.unwrap().unwrap();
         } else {
             node.grant(
                 &administrator,
@@ -785,7 +791,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
             .await
             .unwrap();
         }
-        assert!(matches!(within(watch.next()).await, Some(Err(_)) | None));
+        assert!(matches!(watch.next().await, Some(Err(_)) | None));
         if !draining {
             assert!(matches!(
                 remote.stat(&Scope::Owner, &at).await,
@@ -800,7 +806,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
         drop(watch);
         stop.send_replace(true);
         if !draining {
-            within(serving).await.unwrap().unwrap();
+            serving.await.unwrap().unwrap();
         }
         pair.close().await;
     }

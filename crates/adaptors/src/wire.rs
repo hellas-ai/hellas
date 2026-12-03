@@ -87,10 +87,7 @@ pub struct SseDecoder {
     buffer: Vec<u8>,
     scanned: usize,
     received_bytes: usize,
-    frames: u64,
     events: u64,
-    ignored_lines: u64,
-    noncanonical_lines: u64,
 }
 
 /// Maximum raw bytes in a complete SSE response accepted by the built-in
@@ -120,34 +117,6 @@ pub const MAX_SSE_EVENTS: u64 = 65_536;
 impl SseDecoder {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Number of raw SSE frames consumed, including comment-only frames.
-    /// Strict adaptors use this to reject semantically invisible framing.
-    pub const fn frame_count(&self) -> u64 {
-        self.frames
-    }
-
-    /// Number of comment, unknown, malformed, or duplicate `event` lines
-    /// discarded while applying ordinary SSE semantics. Sealed adaptors use
-    /// this to require a closed framing grammar without changing permissive
-    /// presentation adaptors.
-    pub const fn ignored_line_count(&self) -> u64 {
-        self.ignored_lines
-    }
-
-    /// Number of lines which are meaningful under the permissive SSE grammar
-    /// but not in the sealed one-event/one-data framing used by strict
-    /// adaptors. Presentation adaptors retain ordinary SSE compatibility;
-    /// sealed adaptors reject this counter instead of accepting and silently
-    /// normalizing an alternative wire representation.
-    pub const fn noncanonical_line_count(&self) -> u64 {
-        self.noncanonical_lines
-    }
-
-    /// Bytes retained after the last complete frame delimiter.
-    pub fn pending_bytes(&self) -> &[u8] {
-        &self.buffer
     }
 
     pub fn push(&mut self, mut bytes: &[u8]) -> AdaptorResult<Vec<WireStreamEvent>> {
@@ -210,11 +179,8 @@ impl SseDecoder {
             self.buffer.clear();
             return Ok(Vec::new());
         }
-        self.record_frame()?;
         let frame = std::mem::take(&mut self.buffer);
-        let (event, ignored_lines, noncanonical_lines) = parse_sse_frame(&frame)?;
-        self.ignored_lines = self.ignored_lines.saturating_add(ignored_lines);
-        self.noncanonical_lines = self.noncanonical_lines.saturating_add(noncanonical_lines);
+        let event = parse_sse_frame(&frame)?;
         if event.is_some() {
             self.record_event()?;
         }
@@ -229,12 +195,7 @@ impl SseDecoder {
             if frame_end - consumed > MAX_SSE_FRAME_BYTES {
                 return Err(sse_frame_limit_error());
             }
-            self.record_frame()?;
-            let (event, ignored_lines, noncanonical_lines) =
-                parse_sse_frame(&self.buffer[consumed..frame_end])?;
-            self.ignored_lines = self.ignored_lines.saturating_add(ignored_lines);
-            self.noncanonical_lines = self.noncanonical_lines.saturating_add(noncanonical_lines);
-            if let Some(event) = event {
+            if let Some(event) = parse_sse_frame(&self.buffer[consumed..frame_end])? {
                 self.record_event()?;
                 events.push(event);
             }
@@ -250,14 +211,6 @@ impl SseDecoder {
             .max(consumed)
             - consumed;
         self.buffer.drain(..consumed);
-        Ok(())
-    }
-
-    fn record_frame(&mut self) -> AdaptorResult<()> {
-        self.frames = self
-            .frames
-            .checked_add(1)
-            .ok_or_else(|| AdaptorError::invalid_response("SSE raw frame count overflowed"))?;
         Ok(())
     }
 
@@ -325,55 +278,33 @@ fn find_sse_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_sse_frame(frame: &[u8]) -> AdaptorResult<(Option<WireStreamEvent>, u64, u64)> {
+fn parse_sse_frame(frame: &[u8]) -> AdaptorResult<Option<WireStreamEvent>> {
     let text = std::str::from_utf8(frame).map_err(|source| {
         AdaptorError::invalid_response(format!("invalid UTF-8 in SSE stream: {source}"))
     })?;
     let mut name = None;
     let mut data = Vec::new();
-    let mut ignored_lines = 0_u64;
-    let mut noncanonical_lines = 0_u64;
 
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            noncanonical_lines = noncanonical_lines.saturating_add(1);
-            continue;
-        }
-        if line.starts_with(':') {
-            ignored_lines = ignored_lines.saturating_add(1);
+        if line.is_empty() || line.starts_with(':') {
             continue;
         }
         let Some((field, value)) = line.split_once(':') else {
-            ignored_lines = ignored_lines.saturating_add(1);
             continue;
         };
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" if name.is_none() => {
-                if !data.is_empty() {
-                    noncanonical_lines = noncanonical_lines.saturating_add(1);
-                }
-                name = Some(value.to_string());
-            }
-            "data" => {
-                if name.is_none() || !data.is_empty() {
-                    noncanonical_lines = noncanonical_lines.saturating_add(1);
-                }
-                data.push(value.to_string());
-            }
-            _ => ignored_lines = ignored_lines.saturating_add(1),
+            "event" if name.is_none() => name = Some(value.to_string()),
+            "data" => data.push(value.to_string()),
+            _ => {}
         }
     }
 
     if data.is_empty() {
-        return Ok((None, ignored_lines, noncanonical_lines));
+        return Ok(None);
     }
-    Ok((
-        Some(WireStreamEvent::text(name, data.join("\n"))),
-        ignored_lines,
-        noncanonical_lines,
-    ))
+    Ok(Some(WireStreamEvent::text(name, data.join("\n"))))
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@ use hellas_private::StoreLocation;
 
 #[tokio::test]
 async fn signed_model_and_settings_limits_reject_before_client_signing_and_provider_reservation() {
-    use crate::model::grant::resource::TemplateError;
     use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(&directory.path().join("provider")).await;
     let now = UnixMillis(1000);
@@ -57,6 +57,13 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
             .await, NodeStoreError::Grant(error) if error == if revision.0 == 0 { GrantError::Malformed } else { GrantError::OutOfScope });
         assert_eq!(store.state(), &original);
     }
+    let paid = policy().paid_invocation_policy();
+    let paid_input = |input: &hellas_rpc::protocol::invocation::PreparedInvocation| {
+        let mut prepared = input.clone();
+        prepared.application_policy = hellas_rpc::JsonBytes(paid.canonical_bytes().unwrap());
+        paid.admit(&prepared, &principal(1).1.public_key())
+    };
+    assert!(paid_input(&valid_input).is_ok());
     for (body, expected) in [
         (br#"{"model":"other","input":"private","max_output_tokens":8}"#.as_slice(), TemplateError::Model),
         (br#"{"model":"fixture","input":"private"}"#, TemplateError::GenerationCap),
@@ -71,6 +78,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
         ).unwrap();
         let input = hellas_rpc::protocol::invocation::fetch::prepare(&events, &test_responses_contract(), valid_input.request.runner_public_key,
             valid_input.application_policy.0.clone(), valid_input.request.nonce).unwrap();
+        assert!(paid_input(&input).is_err());
         let mut a = template;
         a.input_content = hellas_rpc::ContentRef::for_bytes(&input.canonical_bytes().unwrap());
         a.prepared_input_digest = hellas_channel::job::bound_prepared_input_digest(network(), a.channel_id.0, &input).unwrap();
@@ -288,7 +296,7 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
 
 #[tokio::test]
 async fn same_work_policy_uses_the_selected_resources_https_bounds() {
-    use crate::model::grant::resource::*;
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(directory.path()).await;
     let now = UnixMillis(1000);
@@ -358,7 +366,7 @@ async fn rename_resource(node: &mut TestNode, config_change: ConfigChange) -> Gr
     changed.name = "renamed".into();
     changed.config_change = config_change;
     node.store
-        .configure_resource(changed.clone(), node.clock.now())
+        .configure_resource(changed.clone(), node.now)
         .await
         .unwrap();
     changed
@@ -416,7 +424,7 @@ async fn a_resource_revision_cannot_be_reused() {
     let changed = rename_resource(&mut node, ConfigChange::Release).await;
     let expected = changed.revision;
     let before = node.snapshot();
-    assert_err!(node.store.configure_resource(changed, node.clock.now()).await,
+    assert_err!(node.store.configure_resource(changed, node.now).await,
         NodeStoreError::Grant(GrantError::Revision(actual)) if actual == expected);
     assert_eq!(node.snapshot(), before);
 }
@@ -430,7 +438,7 @@ async fn a_resource_cannot_move_to_another_account() {
     moved.account = ResourceId(Digest::hash(b"unrelated account"));
     let before = node.snapshot();
     assert_err!(
-        node.store.configure_resource(moved, node.clock.now()).await,
+        node.store.configure_resource(moved, node.now).await,
         NodeStoreError::Grant(GrantError::OutOfScope)
     );
     assert_eq!(node.snapshot(), before);
@@ -452,7 +460,7 @@ async fn checkpoints_bind_every_policy_copy_to_its_account() {
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
     terms.policies = vec![changed];
-    node.store.define(terms, node.clock.now()).await.unwrap();
+    node.store.define(terms, node.now).await.unwrap();
     node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
         .await;
     let checkpoint = serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap();

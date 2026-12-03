@@ -24,6 +24,8 @@ pub(crate) use tests::{Harness as IndexedNodeHarness, basic as indexed_basic};
 
 #[cfg(feature = "indexer-api")]
 mod execution;
+#[cfg(feature = "indexer-api")]
+pub(crate) use execution::QUERY_BUDGET;
 
 #[cfg(feature = "indexer-api")]
 mod publication;

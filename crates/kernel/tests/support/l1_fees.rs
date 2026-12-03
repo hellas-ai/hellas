@@ -96,7 +96,6 @@ pub(crate) fn context(height: i64, fees: Fees) -> Context {
     Context::with_fees(
         super::NETWORK,
         BlockHeight::new(height),
-        height * 1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
         fees,
     )
@@ -108,11 +107,11 @@ pub(crate) fn open(shape: FundingShape) -> Tx {
         open_funding(shape),
         terms(shape),
         (
-            hellas_kernel::PartyKeys::sole(parties.maker().owner()),
+            hellas_kernel::PartyKeys::sole(parties.get(hellas_kernel::Side::A).owner()),
             hellas_kernel::Authority::Owner,
         ),
         (
-            hellas_kernel::PartyKeys::sole(parties.taker().owner()),
+            hellas_kernel::PartyKeys::sole(parties.get(hellas_kernel::Side::B).owner()),
             hellas_kernel::Authority::Owner,
         ),
     )
@@ -128,11 +127,11 @@ pub(crate) fn close(shape: FundingShape, proof: ProofKey) -> Tx {
                 input,
                 terms(shape).hash(),
                 &outputs,
-                parties.maker().owner(),
-                parties.taker().owner(),
+                parties.get(hellas_kernel::Side::A).owner(),
+                parties.get(hellas_kernel::Side::B).owner(),
             )
         }
-        ProofKey::Timeout => Proof::timeout(terms(shape), None),
+        ProofKey::Timeout => Proof::timeout(terms(shape)),
     };
     Tx::close(input, proof, outputs)
 }

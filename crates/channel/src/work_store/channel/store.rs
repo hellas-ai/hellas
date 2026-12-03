@@ -10,6 +10,7 @@ type ContentEntry = (
 /// The durable channel journal: the state above and the file it is
 /// replayed from.
 pub struct ChannelStore {
+    root: StoreLocation,
     journal: Journal,
     pub(super) state: Channel,
     pub(crate) contents: BTreeMap<Digest, ContentEntry>,
@@ -31,7 +32,11 @@ impl ChannelStore {
         let pending = self
             .contents
             .iter()
-            .filter(|_| self.state.role == Role::Provider)
+            .filter(|(id, _)| {
+                self.state
+                    .job_by_id(**id)
+                    .is_none_or(|job| job.authorization.worker == self.state.side)
+            })
             .filter_map(|(work, (_, scope, _))| {
                 if let hellas_store::content::ScopeKind::Work { reservation, .. } = scope.kind {
                     Some((*work, reservation))
@@ -56,20 +61,14 @@ impl ChannelStore {
     /// Opens one channel's journal, replaying and re-checking every
     /// record it holds.
     ///
-    /// `settlement` is what the funded payment edge can settle, taken
+    /// `settlement` is what the funded edge can settle, taken
     /// from the finalized read that established the channel is live. It
-    /// is a channel constant: a payment edge's value is fixed when it is
+    /// is a channel constant: a edge's value is fixed when it is
     /// opened, and every payment this store admits is bounded by it.
     ///
-    /// `origin` is where the channel begins: the finalized block that
-    /// carried its payment Open, which the setup handshake recorded.
-    /// The cursor starts there rather than at nothing, and that is the
-    /// whole of why it is required. A store that began with no cursor
-    /// would have its watcher anchor at whatever height it first
-    /// caught up to — skipping every block between the channel opening
-    /// and that catch-up, and with them every close and every payment
-    /// those blocks carried. The origin's payment edge must be this
-    /// channel's, so the height cannot be another channel's.
+    /// `origin` identifies the first finalized block where this endpoint saw
+    /// the edge live. Its watcher starts at that cursor on recovery and processes
+    /// subsequent blocks in order.
     ///
     /// A job left in its running phase by the process that did not come
     /// back makes the state indeterminate. Opening does not resolve it,
@@ -84,24 +83,14 @@ impl ChannelStore {
     pub async fn open<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
         origin: SetupOrigin,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(
-            root,
-            channel,
-            Some(settlement),
-            role,
-            Some(origin),
-            content,
-            verifier,
-            false,
-        )
-        .await?
-        .ok_or_else(|| ChannelStateError::Malformed.into())
+        Self::open_inner(root, channel, side, Some(origin), content, verifier, false)
+            .await?
+            .ok_or_else(|| ChannelStateError::Malformed.into())
     }
 
     /// Replays an initialized channel without creating an empty replacement.
@@ -109,24 +98,14 @@ impl ChannelStore {
     pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: WorkPaymentSettlement,
-        role: Role,
+        side: Side,
         origin: SetupOrigin,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(
-            root,
-            channel,
-            Some(settlement),
-            role,
-            Some(origin),
-            content,
-            verifier,
-            true,
-        )
-        .await?
-        .ok_or_else(|| ChannelStateError::Malformed.into())
+        Self::open_inner(root, channel, side, Some(origin), content, verifier, true)
+            .await?
+            .ok_or_else(|| ChannelStateError::Malformed.into())
     }
 
     /// Recover the journal's initialized funding binding without a chain read.
@@ -134,14 +113,59 @@ impl ChannelStore {
     pub async fn recover<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        role: Role,
+        side: Side,
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Option<Self>, WorkStoreError> {
-        match Self::open_inner(root, channel, None, role, None, content, verifier, true).await {
+        match Self::open_inner(root, channel, side, None, content, verifier, true).await {
             Err(WorkStoreError::Journal(JournalError::Missing { .. })) => Ok(None),
             result => result,
         }
+    }
+
+    /// Replay the retained channel without taking ownership of its content store.
+    /// An uninitialized or still-open channel has no settlement.
+    pub async fn retained_settlement<V: SigVerifier>(
+        root: &StoreLocation,
+        channel: &PaidChannel,
+        side: Side,
+        verifier: &V,
+    ) -> Result<Option<Settlement>, WorkStoreError> {
+        let key = Self::journal_key(channel);
+        let stem = format!("channel-{}", hex(key));
+        let id = JournalId {
+            kind: JournalKind::Channel,
+            side,
+            key,
+        };
+        let (mut journal, replay) = match Journal::open_existing(root, &stem, id).await {
+            Ok(opened) => opened,
+            Err(JournalError::Missing { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let state = Self::replay(channel, side, &replay, verifier)?;
+        journal.close().await;
+        Ok(state.and_then(|state| state.funding.settlement.map(|settlement| *settlement)))
+    }
+
+    fn replay<V: SigVerifier>(
+        channel: &PaidChannel,
+        side: Side,
+        replay: &crate::work_store::journal::Replay,
+        verifier: &V,
+    ) -> Result<Option<Channel>, WorkStoreError> {
+        let Some(bytes) = &replay.checkpoint else {
+            return if replay.records.is_empty() {
+                Ok(None)
+            } else {
+                Err(ChannelStateError::Malformed.into())
+            };
+        };
+        let mut state = Channel::from_checkpoint(bytes, channel.clone(), side, verifier)?;
+        for bytes in &replay.records {
+            state.apply(&ChannelRecord::decode(bytes)?, verifier, true)?;
+        }
+        Ok(Some(state))
     }
 
     pub fn journal_key(channel: &PaidChannel) -> [u8; 32] {
@@ -152,17 +176,16 @@ impl ChannelStore {
     async fn open_inner<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
-        settlement: Option<WorkPaymentSettlement>,
-        role: Role,
+        side: Side,
         origin: Option<SetupOrigin>,
         content: hellas_store::content::DiskStore,
         verifier: &V,
         existing: bool,
     ) -> Result<Option<Self>, WorkStoreError> {
         content.claim_work().await?;
-        if origin.is_some_and(|origin| origin.payment_edge != channel.payment_edge()) {
+        if origin.is_some_and(|origin| origin.edge != channel.edge()) {
             return Err(ChannelStateError::WrongChannel {
-                field: "setup origin payment_edge",
+                field: "setup origin edge",
             }
             .into());
         }
@@ -171,7 +194,7 @@ impl ChannelStore {
         let replayed = hellas_rpc::observe::Timing::start();
         let id = JournalId {
             kind: JournalKind::Channel,
-            role,
+            side,
             key,
         };
         let (mut journal, replay) = if existing {
@@ -179,30 +202,17 @@ impl ChannelStore {
         } else {
             Journal::open_latest(root, &stem, id).await?
         };
-        let mut state = match &replay.checkpoint {
-            Some(bytes) => {
-                let settlement = match settlement {
-                    Some(settlement) => settlement,
-                    None => Channel::checkpoint_settlement(bytes, &channel)?,
-                };
-                Channel::from_checkpoint(bytes, channel, settlement, role, verifier)?
-            }
-            None if !replay.records.is_empty() => return Err(ChannelStateError::Malformed.into()),
+        let mut state = match Self::replay(&channel, side, &replay, verifier)? {
+            Some(state) => state,
             None => {
-                let Some(settlement) = settlement else {
+                let Some(origin) = origin else {
                     return Ok(None);
                 };
-                let origin = origin.ok_or(ChannelStateError::Malformed)?;
-                let state = Channel::new(channel, settlement, role, origin);
-                // Persist the actual funding binding before any channel effect.
+                let state = Channel::new(channel, side, origin);
                 journal.rotate(&state.checkpoint_for_storage()).await?;
                 state
             }
         };
-        for bytes in &replay.records {
-            let record = ChannelRecord::decode(bytes)?;
-            state.apply(&record, verifier, true)?;
-        }
         state.book.indeterminate = state
             .book
             .jobs
@@ -212,6 +222,7 @@ impl ChannelStore {
             .collect();
         journal.observe_replay(replayed, replay.records.len());
         let mut store = Self {
+            root: root.clone(),
             journal,
             state,
             content,
@@ -222,9 +233,12 @@ impl ChannelStore {
         // land between the cursor record and the expiry, and a process from
         // before a conclusive rule existed may have advanced past a deadline
         // it never applied. The cursor block is the last finalized height
-        // this endpoint read, so it is what says the job is over now.
+        // this endpoint read, so it is what says the job is over now. That
+        // read's timeliness is not retained, so it releases credit.
         let (height, payload) = store.state().cursor();
-        for (work_id, outcome) in crate::work_close::expiry_at(store.state(), height, payload) {
+        for (work_id, outcome) in
+            crate::work_close::expiry_at(store.state(), height, payload, false)?
+        {
             store
                 .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
                 .await?;
@@ -249,9 +263,6 @@ impl ChannelStore {
         &mut self,
         verifier: &V,
     ) -> Result<(), WorkStoreError> {
-        if self.state.role() != Role::Client {
-            return Ok(());
-        }
         let Some(work_id) = self.state.job_book().pending_proposal() else {
             return Ok(());
         };
@@ -285,7 +296,11 @@ impl ChannelStore {
         work_id: Digest,
         bytes: Vec<u8>,
     ) -> Result<(), WorkStoreError> {
-        if self.state.role() != Role::Client {
+        if self
+            .state
+            .job_by_id(work_id)
+            .is_none_or(|job| job.authorization.worker == self.state.side())
+        {
             return Err(ChannelStateError::Malformed.into());
         }
         self.state.restore_input(work_id, bytes.into())?;
@@ -387,9 +402,20 @@ impl ChannelStore {
                 // answered with and the terminal that pays for it — because
                 // by then there is no refusal left that costs nothing.
                 if let Some(tail) = record.checkpoint_tail() {
-                    let len = next.checkpoint_for_storage().len().saturating_add(tail);
+                    // Every outstanding proposal can still acquire its own receipt.
+                    let reserved = tail.saturating_mul(next.jobs().len());
+                    let len = next.checkpoint_for_storage().len().saturating_add(reserved);
                     if len > MAX_CHECKPOINT_BYTES {
                         return Err(JournalError::CheckpointTooLarge { len }.into());
+                    }
+                }
+                if matches!(record, ChannelRecord::Anchored { .. }) {
+                    for terminal in self
+                        .state
+                        .terminals()
+                        .filter(|t| next.terminal_by_id(t.work_id).is_none())
+                    {
+                        self.publish_purchase(terminal)?;
                     }
                 }
                 self.rotate_if_full(record.is_new_work()).await?;
@@ -403,6 +429,22 @@ impl ChannelStore {
             }
             Ok(&self.state)
         })
+    }
+
+    fn publish_purchase(&self, terminal: &JobTerminal) -> Result<(), WorkStoreError> {
+        let authorization = &terminal.proposal.authorization;
+        if authorization.worker != self.state.side()
+            && let Some(outcome) = purchase::PurchaseTerminal::from_terminal(terminal)
+        {
+            purchase::PurchaseTracking::new(
+                &self.root,
+                self.state.channel().id(),
+                authorization.request_commitment,
+            )
+            .publish(outcome)
+            .map_err(JournalError::from)?;
+        }
+        Ok(())
     }
 
     /// Moves the journal on to its next generation, carrying this state
@@ -460,12 +502,7 @@ impl ChannelStore {
     }
 }
 
-/// Returns the key a channel journal is named and bound by.
-///
-/// The channel id, which already binds the network, both edges, and
-/// both terms bodies. A journal opened for a channel whose terms,
-/// edges, or network differ by one byte is a journal with another key,
-/// and the header check refuses it.
+/// The channel ID commits to its network, edge and terms hash.
 fn channel_key(channel: &PaidChannel) -> Digest {
     let mut hasher = XetFileHasher::new();
     hasher.update(CHANNEL_KEY);

@@ -1,9 +1,10 @@
 //! Structured grant refusals. Diagnostics never select client recovery policy.
 use super::{NodeStoreError, ledger::LedgerError};
-use crate::model::grant::{records::GrantError, resource::TemplateError};
+use crate::model::grant::records::GrantError;
 use hellas_admission::{Why, Window};
 use hellas_channel::work_store::ChannelStateError;
 use hellas_rpc::pb::work::{GrantRefusal, GrantRefusalCode, WorkRefusalCode, WorkRefused};
+use hellas_rpc::protocol::invocation::fetch::TemplateError;
 
 pub fn refused(code: GrantRefusalCode) -> WorkRefused {
     let outer = match code {

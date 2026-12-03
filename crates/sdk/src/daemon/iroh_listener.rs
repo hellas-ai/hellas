@@ -7,6 +7,7 @@ use crate::{
     },
     work_router::WorkRouter,
 };
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_authority::grant_service::{GrantService, WorkAdministration};
 use hellas_wire::peers::{PeerDirectory, PeerId};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,12 @@ pub(super) struct Paid {
     watcher: Mutex<Option<WorkWatcher>>,
 }
 impl Paid {
+    /// Whether this chain's running clock drives `channel` and will close it.
+    pub async fn request_close(&self, channel: hellas_auth::Digest) -> bool {
+        let running = self.watcher.lock().unwrap().is_some();
+        running && self.work.request_close(channel).await
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.work.stop_pending();
         let watcher = self.watcher.lock().unwrap().take();
@@ -151,6 +158,9 @@ impl Bound {
                 WorkRunnerConfig {
                     chain: self.chain.chain.clone(),
                     settlement_key: core.runtime.options.settlement.clone(),
+                    context: std::sync::Arc::new(
+                        core.runtime.options.context.child("paid_provider"),
+                    ),
                 },
                 self.paid.work.clone(),
                 self.paid.setup.clone(),
@@ -194,6 +204,7 @@ impl Bound {
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
         let core_options = core.upgrade().ok_or("daemon stopped")?;
+        let context = Arc::new(core_options.runtime.options.context.child("provider"));
         let content = core_options.runtime.options.content.clone();
         let control = core_options
             .control()?
@@ -212,6 +223,7 @@ impl Bound {
             hellas_rpc::peer_directory_config(),
         ));
         let mut node = crate::provider::NodeHandlerImpl::new(
+            Arc::new(context.child("node")),
             self.endpoint.id(),
             hellas_rpc::GIT_REV.into(),
             vec![],
@@ -223,46 +235,53 @@ impl Bound {
             .map(|alpn| String::from_utf8_lossy(alpn).into_owned())
             .collect();
         let services = crate::provider::Services {
+            context: context.clone(),
             open_identity: self.open.clone(),
             node,
             setup: self.paid.setup.clone(),
-            work: WorkRouter::both(self.paid.work.clone(), self.grants.clone()),
+            work: WorkRouter::both(
+                self.paid.work.clone(),
+                self.grants.clone(),
+                context.child("work"),
+            ),
             control,
             content,
         };
         let (quiesce, quiesced) = watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
         let mut admission = crate::transport_admission::Admission::new();
-        loop {
+        let offers_stopped = loop {
             let incoming = tokio::select! {
                 biased;
-                _ = stop.wait_for(|stop| *stop) => break,
+                _ = stop.wait_for(|stop| *stop) => break false,
+                _ = self.paid.setup.offers_stopped() => break true,
                 completed = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(error)) = completed { tracing::warn!(%error, "iroh connection failed"); }
                     continue;
                 }
-                incoming = self.endpoint.accept() => match incoming { Some(incoming) => incoming, None => break },
+                incoming = self.endpoint.accept() => match incoming { Some(incoming) => incoming, None => break false },
             };
             if tasks.len() >= 128 {
                 incoming.refuse();
                 continue;
             }
-            let Some(pending) = admission.accept(incoming) else {
+            let Some(pending) = admission.accept(incoming, context.current()) else {
                 continue;
             };
             let services = services.clone();
             let mut stopped = quiesced.clone();
             tasks.spawn(async move {
+                let context = services.context.clone();
                 let admitted = tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => return,
-                    admitted = pending.finish() => match admitted { Some(admitted) => admitted, None => return },
+                    admitted = pending.finish(&context) => match admitted { Some(admitted) => admitted, None => return },
                 };
                 let connection = admitted.connection.clone();
-                if let Some(Err(error)) = admitted.run(services.serve(connection, stopped)).await {
+                if let Some(Err(error)) = admitted.run(&context, services.serve(connection, stopped)).await {
                     tracing::warn!(%error, "iroh request failed");
                 }
             });
-        }
+        };
         if let Some(discovery) = discovery {
             discovery.shutdown().await;
         }
@@ -275,6 +294,10 @@ impl Bound {
         let grants = self.grants.shutdown().await;
         self.endpoint.close().await;
         grants?;
+        if offers_stopped {
+            self.paid.shutdown().await?;
+            return Err("paid offer allocator stopped".into());
+        }
         Ok(())
     }
 }
@@ -297,9 +320,12 @@ mod tests {
         crate::provider::tests::node::write_accepted_channel(directory.path()).await;
         let content = hellas_channel::test_support::channel::content_store(directory.path()).await;
         let options = Options {
+            open_upstream: None,
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
+            request_timeouts: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover: None,
             chain: crate::test_support::chain_dir(
                 directory.path(),

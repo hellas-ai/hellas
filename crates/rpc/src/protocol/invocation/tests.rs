@@ -5,6 +5,7 @@ use hellas_auth::ProducerSigningKey;
 
 fn fetch_admission() -> FetchAdmission {
     FetchAdmission {
+        responses: None,
         contract: FetchContract::http().unwrap(),
         route: FetchRoutePolicy::open_fetch(false, vec!["example.com".into()]),
         limits: FetchLimits {

@@ -1,7 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 #![cfg(unix)]
 mod contact;
 mod headless;
@@ -12,6 +8,7 @@ mod local_whisper;
 mod managed;
 mod offer_gateway;
 
+use commonware_runtime::Clock as _;
 use hellas_authority::test_support::common_node;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -31,11 +28,6 @@ use tokio::{
     process::{Child, Command},
     sync::Semaphore,
 };
-
-/// Bound for a hung process or request, not a performance requirement. These
-/// tests start real nodes that compile, sign and journal while CI runs many
-/// suites at once; the properties under test never depend on how fast that is.
-const HANG_GUARD: Duration = Duration::from_secs(120);
 
 struct Https {
     origin: String,
@@ -241,10 +233,7 @@ impl Cli {
         command
     }
     async fn output(&self, args: &[&str]) -> std::process::Output {
-        tokio::time::timeout(HANG_GUARD, self.command(args).output())
-            .await
-            .unwrap()
-            .unwrap()
+        self.command(args).output().await.unwrap()
     }
     async fn run(&self, args: &[&str]) -> String {
         let output = self.output(args).await;
@@ -291,7 +280,6 @@ struct Process {
 }
 impl Process {
     async fn wait_for(&mut self, marker: &str) -> String {
-        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         loop {
             let log = std::fs::read_to_string(&self.log).unwrap();
             if let Some((_, tail)) = log.split_once(marker) {
@@ -301,21 +289,16 @@ impl Process {
                 self.child.try_wait().unwrap().is_none(),
                 "process exited: {log}"
             );
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "waiting for {marker}: {log}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            hellas_channel::test_support::context()
+                .sleep(Duration::from_millis(50))
+                .await;
         }
     }
     async fn stop(&mut self) {
         unsafe {
             libc::kill(self.child.id().unwrap() as i32, libc::SIGTERM);
         }
-        let status = tokio::time::timeout(HANG_GUARD, self.child.wait())
-            .await
-            .unwrap()
-            .unwrap();
+        let status = self.child.wait().await.unwrap();
         assert!(
             status.success(),
             "{}",
@@ -455,7 +438,7 @@ async fn issue_work_profile_at(
 ) -> PathBuf {
     use hellas_auth::authority as auth;
     let profile = hellas_sdk::node_control::profile::ClientProfile::load(administrator).unwrap();
-    let now = hellas_auth::authority::UnixMillis::now().unwrap_or_default();
+    let now = hellas_channel::test_support::now();
     let scope = auth::GrantSpec {
         authority: profile.authority,
         subject,
@@ -521,7 +504,6 @@ fn gateway_client(token: &str) -> reqwest::Client {
                 .into_iter()
                 .collect(),
         )
-        .timeout(HANG_GUARD)
         .build()
         .unwrap()
 }
@@ -534,6 +516,7 @@ fn http_invocation_policy() -> hellas_rpc::protocol::invocation::InvocationPolic
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
+                responses: None,
                 contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::sealed_route("http", "request").unwrap(),
                 limits: FetchLimits {

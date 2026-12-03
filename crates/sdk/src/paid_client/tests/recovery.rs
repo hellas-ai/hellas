@@ -46,7 +46,9 @@ impl WorkBackend for Backend {
             .reserve(async { self.try_admit(&backend, caller) })
             .await?
             .into_parts_and_admission();
-        let _running = admission.dispatch().await?;
+        let _running = admission
+            .dispatch(hellas_channel::test_support::current())
+            .await?;
         let key = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
         Ok(hellas_rpc::protocol::invocation::fetch::output(
             &[encode_fetch_event_payload(&OutputEvent::TextDelta {
@@ -96,7 +98,7 @@ async fn accept_uploaded_fetch(
 
 #[tokio::test]
 async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    async {
         let fixture = PaidFixture::new();
         let provider = fixture.provider().await;
         let mut client = fixture.client().await;
@@ -174,7 +176,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 .await
                 .unwrap()
                 .state()
-                .last_payment()
+                .last_payment(hellas_kernel::Side::A)
                 .is_none()
         );
         assert_no_payloads(fixture.root.path());
@@ -204,7 +206,9 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             Default::default(),
             crate::identity::assertion_counters(fixture.root.path()),
         );
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
         let serving = tokio::spawn({
+            let rpc_calls = rpc_calls.clone();
             let server = server.clone();
             let provider = provider.clone();
             async move {
@@ -213,12 +217,14 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     let bundle = bundle.clone();
                     let key = key.clone();
                     let provider = provider.clone();
+                    let rpc_calls = rpc_calls.clone();
                     tasks.spawn(async move {
                         let transport = IrohTransport::new(incoming.await.unwrap());
                         serve_open::<hellas_rpc::services::work::Open>(&transport, bundle, key)
                             .await;
                         let handler = WorkServer(provider);
                         while let Ok(Some(inbound)) = transport.accept().await {
+                            rpc_calls.fetch_add(1, Ordering::SeqCst);
                             Dispatcher::<IrohTransport>::dispatch(&handler, inbound)
                                 .await
                                 .unwrap();
@@ -233,7 +239,10 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         for restart in 0..2 {
             let store = fixture.store(Role::Client).await;
             assert!(store.state().job_by_id(lost).is_some());
-            assert_eq!(store.state().last_payment().is_some(), restart == 1);
+            assert_eq!(
+                store.state().last_payment(hellas_kernel::Side::A).is_some(),
+                restart == 1
+            );
             for job in store.state().jobs() {
                 assert!(job.prepared_input().is_empty());
                 assert!(job.transcript().is_empty());
@@ -250,17 +259,20 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 );
             }
             let content = store.content_store();
-            let client = ClientService::new(ClientEndpoint::recover(store, signer(1)).unwrap());
-            client
-                .observer()
-                .observe_ready(fixture.ready.clone())
-                .await
-                .unwrap();
+            let client = ClientService::new(
+                hellas_channel::test_support::context(),
+                PaidEndpoint::recover(store, signer(1)).unwrap(),
+            );
+            fixture
+                .advance_observer(&client.observer(), 2 + restart)
+                .await;
+            fixture.advance_observer(&provider, 2 + restart).await;
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
                 .await
                 .unwrap();
             let mut session = PaidWorkSession {
                 provider_assurance: Assurance::ProducerSigned,
+                setup_id: fixture.proposal.setup_id(),
                 args: PaidWorkOptions {
                     content,
                     config: fixture.config.clone(),
@@ -269,10 +281,9 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     apple_policy: Default::default(),
                     assurance: Assurance::ProducerSigned,
                     expected_price: PRICE,
-                    acceptance_blocks: 50,
-                    terminal_blocks: 100,
-                    payment_blocks: 200,
+                    acceptance: Default::default(),
                     timeout: Some(Duration::from_secs(5)),
+                    context: std::sync::Arc::new(hellas_channel::test_support::context()),
                 },
                 descriptor: fixture.descriptor.clone(),
                 policy: fixture.policy.clone(),
@@ -281,6 +292,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     server.bound_sockets(),
                     endpoint.clone(),
                     trust.clone(),
+                    std::sync::Arc::new(hellas_channel::test_support::context()),
                 )),
                 client,
                 observer: None,
@@ -301,11 +313,47 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             assert!(!session.needs_recovery);
             assert_eq!(
                 provider
-                    .with_state(|state| state.ledger().credited_cumulative())
+                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
                     .await
                     .unwrap(),
                 PRICE
             );
+            if restart == 1 {
+                use hellas_channel::work_close::CloseChannel as _;
+                let worker = session.client.worker();
+                let mut driver = worker.drive().unwrap();
+                let mut journal = driver.store().await.unwrap();
+                let height = journal.state().cursor().0;
+                journal
+                    .commit(
+                        hellas_channel::work_store::ChannelRecord::CloseIntent {
+                            validity: hellas_kernel::Validity {
+                                from: height,
+                                through: height + 1,
+                            },
+                        },
+                        &hellas_kernel::Secp256k1Verifier::new(),
+                    )
+                    .await
+                    .unwrap();
+                drop(journal);
+                drop(driver);
+                session.needs_recovery = true;
+                let before = rpc_calls.load(Ordering::SeqCst);
+                assert!(
+                    session
+                        .run(
+                            None,
+                            &hellas_channel::test_support::channel::program_content().await,
+                            true,
+                            None
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(rpc_calls.load(Ordering::SeqCst), before);
+            }
             assert_no_payloads(fixture.root.path());
             session.shutdown().await;
             session.args.content.close().await;
@@ -315,7 +363,6 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         assert_eq!(backend.0.load(Ordering::SeqCst), 1);
         server.close().await;
         serving.await.unwrap();
-    })
-    .await
-    .expect("recovery completes without a validator or payload replay");
+    }
+    .await;
 }

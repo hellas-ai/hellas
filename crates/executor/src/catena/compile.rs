@@ -117,8 +117,8 @@ pub fn compile_cancellable(
     // keeps a lock held by another process from blocking the executor or creating
     // an unbounded number of abandoned threads.
     let guard = cancel
-        .block_on(None, CACHE.lock())
-        .ok_or("Catena frontend compile cancelled")?;
+        .block_on(CACHE.lock())
+        .map_err(|_| "Catena frontend compile cancelled")?;
     let sources = sources.to_vec();
     let executable = executable.to_owned();
     check_cancelled()?;
@@ -136,10 +136,10 @@ pub fn compile_cancellable(
             .map_err(|error| error.to_string());
         let _ = send.send(result);
     });
-    let result = cancel.block_on(None, receive);
+    let result = cancel.block_on(receive);
     check_cancelled()?;
     match result {
-        Some(Ok(result)) => result.map_err(Into::into),
+        Ok(Ok(result)) => result.map_err(Into::into),
         _ => Err("Catena cache operation failed".into()),
     }
 }
@@ -164,7 +164,7 @@ fn compile_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let watchdog = Watchdog::with_cancel(child.id() as i32, None, cancel.clone());
+    let watchdog = Watchdog::with_cancel(child.id() as i32, cancel.clone());
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let stdout = child.stdout.take().unwrap();

@@ -3,13 +3,12 @@ use hellas_auth::Digest;
 use hellas_auth::authority::{GrantId, NodeKey, PrincipalId, ResourceId, Revision, UnixMillis};
 use hellas_channel::job;
 use hellas_channel::model::grant::*;
-use hellas_channel::model::work::{
-    JobPaymentPolicyV2, PaidJobAuthorizationV2, PrivateRecord, job_payment_policy_digest,
-    paid_work_v2_id,
+use hellas_channel::model::work::{PrivateRecord, WorkAuthorization};
+use hellas_kernel::{
+    BlockHeight, NetworkId, PayloadHash, WorkAnchor, WorkContentRef, WorkRetention,
 };
-use hellas_kernel::NetworkId;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits, compute};
-use hellas_rpc::{ContentId, RequestCommitment, Retention};
+use hellas_rpc::{ContentId, RequestCommitment};
 fn network() -> NetworkId {
     NetworkId::new("funding-v2").unwrap()
 }
@@ -32,8 +31,7 @@ fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 const INVOCATION: &str = "82781b68656c6c61732e696e766f636174696f6e2e706f6c6963792e7632a2666c696d697473a4696d61785f73746570731a090a0b0c706d61785f6f75747075745f62797465731a05060708706d61785f75706c6f61645f62797465731a0102030474657865637574696f6e5f74696d656f75745f6d731a111213146a61646d697373696f6e7381a2646b696e6467636f6d70757465696576616c7561746f72781a68656c6c61732f636174656e612d646661643837343338303138";
-const PAYMENT: &str = "01080102030405060708111213141516171821222324252627283132333435363738";
-const PAID: &str = "01090101010101010101010101010101010101010101010101010101010101010101060606060606060606060606060606060606060606060606060606060606060607070707070707070707070707070707070707070707070707070707070707076060606060606060606060606060606060606060606060606060606060606060616263646566676808080808080808080808080808080808080808080808080808080808080808080102030405060708111213141516171809090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a21222324252627283132333435363738414243444546474801";
+const PAID: &str = "01210101010101010101010101010101010101010101010101010101010101010101010606060606060606060606060606060606060606060606060606060606060606606060606060606060606060606060606060606060606060606060606060606061626364656667680808080808080808080808080808080808080808080808080808080808080808010203040506070811121314151617180b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b09090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d3132333435363738212223242526272801";
 const GRANT: &str = "010a01010101010101010101010101010101010101010101010101010101010101010f0f0f0f0f0f0f0f0202020202020202020202020202020203030303030303030d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d04040404040404040e0e0e0e0e0e0e0e05050505050505050505050505050505050505050505050505050505050505056060606060606060606060606060606060606060606060606060606060606060616263646566676806060606060606060606060606060606060606060606060606060606060606060707070707070707080808080808080809090909090909090909090909090909090909090909090909090909090909090a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c";
 
 fn invocation() -> InvocationPolicy {
@@ -47,29 +45,28 @@ fn invocation() -> InvocationPolicy {
         },
     }
 }
-fn payment() -> JobPaymentPolicyV2 {
-    JobPaymentPolicyV2 {
-        fixed_price: 0x0102030405060708,
-        dispatch_margin_blocks: 0x1112131415161718,
-        delivery_margin_blocks: 0x2122232425262728,
-        oracle_grace_blocks: 0x3132333435363738,
-    }
-}
-fn paid() -> PaidJobAuthorizationV2 {
-    PaidJobAuthorizationV2 {
+fn paid() -> WorkAuthorization {
+    WorkAuthorization {
+        worker: hellas_kernel::Side::B,
         channel_id: d(1),
         work_policy_digest: d(6),
-        payment_policy_digest: d(7),
-        input_content: hellas_rpc::ContentRef::new(c(0x60), 0x6162636465666768),
+        input_content: WorkContentRef {
+            id: d(0x60),
+            bytes: 0x6162636465666768,
+        },
         prepared_input_digest: d(8),
         proposal_nonce: 0x0102030405060708,
-        acceptance_deadline: 0x1112131415161718,
-        request_commitment: RequestCommitment::from_digest(d(9)),
-        environment_commitment: c(10),
+        anchor: WorkAnchor {
+            height: BlockHeight::new(0x1112131415161718),
+            payload: PayloadHash::from_bytes([11; 32]),
+        },
+        request_commitment: d(9),
+        environment_commitment: d(10),
+        route_commitment: d(12),
+        contract_commitment: d(13),
+        max_transcript_bytes: 0x3132333435363738,
         price: 0x2122232425262728,
-        terminal_deadline: 0x3132333435363738,
-        payment_deadline: 0x4142434445464748,
-        retention: Retention::Retain,
+        retention: WorkRetention::Retain,
     }
 }
 fn grant() -> GrantJobAuthorizationV1 {
@@ -98,7 +95,7 @@ fn record<R: PrivateRecord + std::fmt::Debug + PartialEq>(value: R, expected: &s
     assert_eq!(value.encode(), golden);
     assert_eq!(R::decode(&golden).unwrap(), value);
     for tag in 0..=255 {
-        if tag == R::TAG {
+        if tag == golden[1] {
             continue;
         }
         let mut wrong = golden.clone();
@@ -118,21 +115,20 @@ fn record<R: PrivateRecord + std::fmt::Debug + PartialEq>(value: R, expected: &s
 #[test]
 fn record_bytes_and_all_envelopes_are_pinned() {
     assert_eq!(hex(&invocation().canonical_bytes().unwrap()), INVOCATION);
-    record(payment(), PAYMENT, 34);
-    record(paid(), PAID, 275);
+    record(paid(), PAID, 332);
     record(grant(), GRANT, 314);
 }
 #[test]
 fn obsolete_authorization_widths_and_policy_tags_are_refused() {
-    for size in [330, 402] {
+    for size in [330, 331, 363, 402] {
         let mut old = bytes(PAID);
         old.resize(size, 0);
-        assert!(PaidJobAuthorizationV2::decode(&old).is_err());
+        assert!(WorkAuthorization::decode(&old).is_err());
     }
     for tag in [1, 2, 5, 6, 7] {
         let mut wrong = bytes(PAID);
         wrong[1] = tag;
-        assert!(PaidJobAuthorizationV2::decode(&wrong).is_err());
+        assert!(WorkAuthorization::decode(&wrong).is_err());
     }
 }
 #[test]
@@ -146,18 +142,11 @@ fn independent_preimages_match_the_versioned_digest_domains() {
             job::policy_digest(network(), channel(), &invocation()).unwrap(),
         ),
         (
-            "payment",
-            "hellas.work.job-payment-policy.v2",
-            PAYMENT,
-            channel(),
-            job_payment_policy_digest(network(), channel(), &payment()),
-        ),
-        (
             "paid",
-            "hellas.work.paid-job-authorize.v2",
+            "hellas.work.paid-job-authorize.v5",
             PAID,
             channel(),
-            paid_work_v2_id(network(), channel(), &paid()),
+            paid().work_id(network(), channel()),
         ),
         (
             "grant",
@@ -177,9 +166,8 @@ fn independent_preimages_match_the_versioned_digest_domains() {
         assert_eq!(actual.as_bytes(), expected.as_bytes());
         let golden = match name {
             "invocation" => "d869f09279c7867908b9f15e78461c67a5b0c3813b4c3e6d04f1478bd4f425bd",
-            "payment" => "acce5bee9ffcfc0a3d79884c2989384458aa52691b0750a7161da4800720d771",
-            "paid" => "a6355f9b5ccee30d70203959e9a09a70f27ff7c29c1adb637a48e9fc397d43eb",
             "grant" => "95e0601f3319c852f7a7f1dcc25954fbd89d3d7cc3bd0fa84c9c01c223d9e75e",
+            "paid" => "2f2a15416fdf695c79c10be7d5fbb8fa1fa4225a2e69403ee45e3d374fe89582",
             _ => unreachable!(),
         };
         assert_eq!(hex(expected.as_bytes()), golden);
@@ -239,44 +227,19 @@ fn grant_channel_separates_every_identity_and_generation() {
     );
 }
 #[test]
-fn a_zero_payment_term_is_rejected_independently_of_application_bounds() {
-    payment().check().unwrap();
-    for policy in [
-        JobPaymentPolicyV2 {
-            fixed_price: 0,
-            ..payment()
-        },
-        JobPaymentPolicyV2 {
-            dispatch_margin_blocks: 0,
-            ..payment()
-        },
-        JobPaymentPolicyV2 {
-            delivery_margin_blocks: 0,
-            ..payment()
-        },
-        JobPaymentPolicyV2 {
-            oracle_grace_blocks: 0,
-            ..payment()
-        },
-    ] {
-        assert!(policy.check().is_err());
-    }
-}
-
-#[test]
-fn payment_and_work_policy_commitments_are_independent_signed_fields() {
-    let first = paid_work_v2_id(network(), channel(), &paid());
+fn price_and_work_policy_commitment_are_independent_signed_fields() {
+    let first = paid().work_id(network(), channel());
     let mut changed = paid();
-    changed.payment_policy_digest = d(80);
-    assert_ne!(first, paid_work_v2_id(network(), channel(), &changed));
+    changed.price += 1;
+    assert_ne!(first, changed.work_id(network(), channel()));
     changed = paid();
     changed.work_policy_digest = d(80);
-    assert_ne!(first, paid_work_v2_id(network(), channel(), &changed));
+    assert_ne!(first, changed.work_id(network(), channel()));
     assert_ne!(
         first,
-        paid_work_v2_id(NetworkId::new("other").unwrap(), channel(), &paid())
+        paid().work_id(NetworkId::new("other").unwrap(), channel())
     );
-    assert_ne!(first, paid_work_v2_id(network(), d(80), &paid()));
+    assert_ne!(first, paid().work_id(network(), d(80)));
 }
 
 #[test]

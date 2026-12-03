@@ -152,7 +152,6 @@ pub(crate) fn context_for_height(height: i64) -> Result<Context, String> {
         // itself is pinned by tests/network.rs.
         super::NETWORK,
         BlockHeight::new(height),
-        height * 1_000,
         BlockHash::from_bytes([0; BlockHash::LENGTH]),
     ))
 }
@@ -238,7 +237,7 @@ fn rejected_close_op(body: &CloseInputBody) -> Tx {
         ProofTag::Mutual => {
             super::placeholder_mutual(input, terms.hash(), &canonical, l1::MAKER, l1::TAKER)
         }
-        ProofTag::Timeout => Proof::timeout(terms, None),
+        ProofTag::Timeout => Proof::timeout(terms),
     };
     Tx::close(input, proof, outputs)
 }
@@ -258,7 +257,7 @@ pub(crate) fn close_op(body: &CloseInputBody) -> Tx {
         ProofTag::Mutual => {
             super::placeholder_mutual(input, terms.hash(), &outputs, l1::MAKER, l1::TAKER)
         }
-        ProofTag::Timeout => Proof::timeout(terms, None),
+        ProofTag::Timeout => Proof::timeout(terms),
     };
     Tx::close(input, proof, outputs)
 }

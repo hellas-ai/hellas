@@ -1,12 +1,17 @@
 //! Both command forms translate into the SDK's single daemon document.
 use anyhow::{Context, Result, ensure};
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
+use hellas_rpc::protocol::invocation::responses::ResponsesResource;
 use hellas_sdk::daemon::{Core, Options};
-use hellas_sdk::daemon_config::{Backend, BackendKind, Document, Listener};
+use hellas_sdk::daemon_config::{
+    Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
+};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +29,35 @@ pub struct ServeArgs {
     config_file: Option<PathBuf>,
     #[arg(long)]
     port: Option<u16>,
+    #[command(flatten)]
+    request_timeouts: RequestTimeoutArgs,
+}
+
+/// How long an HTTP client may take to send each part of a request.
+#[derive(clap::Args)]
+pub struct RequestTimeoutArgs {
+    /// How long a connection may wait for the next request's headers, from
+    /// accept or from the end of its previous response; an idle keep-alive
+    /// connection is then closed. Default 30s: far beyond what a client that
+    /// is sending needs, and short enough to free idle and stalled sockets
+    /// within half a minute.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    header_timeout: Option<std::time::Duration>,
+    /// How long a request's body may take to arrive once its headers have.
+    /// Default 120s: carries the largest upload, a 32 MiB audio file, at
+    /// about 2.2 Mbit/s. Raise it for slower uplinks.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    body_timeout: Option<std::time::Duration>,
+}
+
+impl RequestTimeoutArgs {
+    fn timeouts(&self) -> hellas_gateway::RequestTimeouts {
+        let default = hellas_gateway::RequestTimeouts::default();
+        hellas_gateway::RequestTimeouts {
+            headers: self.header_timeout.unwrap_or(default.headers),
+            body: self.body_timeout.unwrap_or(default.body),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -53,6 +87,8 @@ pub struct GatewayArgs {
     pub require_auth: bool,
     #[arg(last = true, allow_hyphen_values = true, requires = "wrap")]
     pub wrap_args: Vec<String>,
+    #[command(flatten)]
+    pub request_timeouts: RequestTimeoutArgs,
 }
 
 #[derive(clap::Args)]
@@ -70,6 +106,20 @@ pub enum BackendCommand {
         url: String,
         #[arg(long)]
         key_file: PathBuf,
+    },
+    /// Share a bounded OpenAI Platform Responses resource over Work.
+    AddResponses {
+        name: String,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        max_output_tokens: NonZeroU32,
+        #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
+        max_request_body_bytes: NonZeroU32,
+        #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
+        max_output_events: NonZeroU32,
     },
     Rm {
         name: String,
@@ -443,6 +493,45 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
         }) => {
             expand_upstream(document, &name, &url, &key_file)?;
         }
+        Edit::Backend(BackendCommand::AddResponses {
+            name,
+            key_file,
+            model,
+            max_output_tokens,
+            max_request_body_bytes,
+            max_output_events,
+        }) => {
+            validate_name(&name)?;
+            ensure!(
+                !document.backends.contains_key(&name)
+                    && !document.resources.iter().any(|r| r.name == name),
+                "backend or resource already exists"
+            );
+            let resource = Resource::new(
+                name.clone(),
+                name.clone(),
+                ResourceKind::Responses {
+                    responses: ResponsesResource {
+                        model,
+                        max_output_tokens: max_output_tokens.get(),
+                        settings: Default::default(),
+                    },
+                    limits: ResponsesLimits {
+                        max_request_body_bytes,
+                        max_output_events,
+                    },
+                },
+            );
+            hellas_share::ResponsesUpstream {
+                service: name,
+                method: "responses".into(),
+                upstream: Upstream::OpenaiResponses {
+                    secret: Some(key(&key_file)?),
+                },
+                max_in_flight: NonZeroUsize::MIN,
+            }
+            .configure(document, resource)?;
+        }
         Edit::Backend(BackendCommand::Rm { name }) => document
             .remove_backend(&name)
             .map_err(anyhow::Error::from_boxed)?,
@@ -646,7 +735,7 @@ async fn options(
     owner: Option<&hellas_kernel::SoftPasskey>,
     profile: &hellas_chain::genesis::ChainProfile,
     node: hellas_authority::node::NodeCoordinator,
-    endpoint: Option<iroh::Endpoint>,
+    context: commonware_runtime::tokio::Context,
 ) -> Result<hellas_sdk::daemon::Options> {
     let settlement = hellas_sdk::identity::settlement_signer(identity)?;
     let content = hellas_store::content::DiskStore::open(
@@ -661,6 +750,7 @@ async fn options(
     )
     .await?;
     Ok(hellas_sdk::daemon::Options {
+        open_upstream: None,
         discovery: true,
         chain: hellas_chain::chain_dir::ChainDir::open(&home, profile)?,
         home,
@@ -672,9 +762,11 @@ async fn options(
             .cloned()
             .map(|owner| Arc::new(owner) as Arc<dyn Authenticator>),
         node,
+        context,
         content,
-        endpoint,
+        endpoint: None,
         remote_control: Default::default(),
+        request_timeouts: Default::default(),
     })
 }
 
@@ -684,6 +776,7 @@ pub async fn gateway(
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: Option<&hellas_kernel::SoftPasskey>,
     chain: &hellas_chain::genesis::ChainProfile,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let configured = match args.config {
@@ -732,19 +825,24 @@ pub async fn gateway(
         .tempdir_in(home)?;
     let ephemeral = hellas_kernel::SoftPasskey::from_secret_scalar(rand::random())
         .map_err(|_| anyhow::anyhow!("invalid ephemeral key"))?;
-    let (node, access) =
-        super::admin::gateway_authority(&home.child(temporary.path()), identity, &ephemeral)
-            .await?;
-    let options = options(
+    let (node, access) = super::admin::gateway_authority(
+        &home.child(temporary.path()),
+        identity,
+        &ephemeral,
+        runtime,
+    )
+    .await?;
+    let mut options = options(
         home.clone(),
         home.child("content"),
         identity,
         owner,
         chain,
         node.clone(),
-        None,
+        runtime.child("daemon"),
     )
     .await?;
+    options.request_timeouts = args.request_timeouts.timeouts();
     context.content = Some(options.content.clone());
     run_daemon(
         options,
@@ -804,6 +902,7 @@ pub async fn gateway(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     home: &StoreLocation,
     identity: &hellas_sdk::identity::LocalIdentity,
@@ -811,10 +910,14 @@ pub async fn serve(
     chain: &hellas_chain::genesis::ChainProfile,
     args: ServeArgs,
     content_dir: StoreLocation,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let ServeArgs {
-        port, config_file, ..
+        port,
+        config_file,
+        request_timeouts,
+        ..
     } = args;
     let declarative = config_file.is_some();
     let desired = if let Some(path) = config_file {
@@ -839,21 +942,19 @@ pub async fn serve(
             identity,
             owner.context("--config requires --passkey")?,
             &ownership,
+            hellas_auth::authority::UnixMillis::from(runtime.current()),
         )
         .await?;
         let authorization = store.state().authority().root_grant();
         (None, store, Some((state, credential, authorization)))
     } else {
         let (endpoint, store) = tokio::select! {
-            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership) => result?,
+            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership, runtime) => result?,
             signal = &mut shutdown => return Ok(signal?),
         };
         (endpoint, store, None)
     };
-    let node = hellas_authority::node::NodeCoordinator::new(
-        store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
-    );
+    let node = hellas_authority::node::NodeCoordinator::new(store, runtime.child("authority"));
     let mut options = options(
         home.clone(),
         content_dir,
@@ -861,9 +962,11 @@ pub async fn serve(
         owner,
         chain,
         node,
-        endpoint,
+        runtime.child("daemon"),
     )
     .await?;
+    options.endpoint = endpoint;
+    options.request_timeouts = request_timeouts.timeouts();
     options.remote_control = hellas_sdk::node_control::RemoteControlAdmission::credential_gated();
     run_daemon(
         options,
@@ -1276,6 +1379,96 @@ mod tests {
         .await
         .unwrap();
         assert!(document.routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn responses_backend_flags_set_resource_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("key");
+        hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
+        for (flags, expected) in [
+            (vec![], (65536, 4096)),
+            (
+                vec![
+                    "--max-request-body-bytes",
+                    "262144",
+                    "--max-output-events",
+                    "6000",
+                ],
+                (262144, 6000),
+            ),
+        ] {
+            let args = [
+                "hellas",
+                "backend",
+                "add-responses",
+                "account",
+                "--key-file",
+                key.to_str().unwrap(),
+                "--model",
+                "fixture",
+                "--max-output-tokens",
+                "17",
+            ];
+            let parsed = crate::Cli::try_parse_from(args.into_iter().chain(flags)).unwrap();
+            let crate::Commands::Backend { command, .. } = parsed.command else {
+                unreachable!()
+            };
+            let mut doc = Document::default();
+            apply(
+                &mut doc,
+                Edit::Backend(command),
+                &model_context(root.path()),
+            )
+            .await
+            .unwrap();
+            let ResourceKind::Responses { responses, limits } = &doc.resources[0].kind else {
+                unreachable!()
+            };
+            assert_eq!(
+                (responses.model.as_str(), responses.max_output_tokens),
+                ("fixture", 17)
+            );
+            assert_eq!(
+                (
+                    limits.max_request_body_bytes.get(),
+                    limits.max_output_events.get()
+                ),
+                expected
+            );
+            let policy = doc.resources[0]
+                .fetch_policy(&doc.backends["account"])
+                .unwrap()
+                .paid_invocation_policy();
+            let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
+                &policy.admissions[..]
+            else {
+                unreachable!()
+            };
+            assert_eq!(admission.limits.max_output_events, expected.1);
+            let signer = hellas_auth::ProducerSigningKey::from_secret_bytes([7; 32]).unwrap();
+            let mut body = br#"{"model":"fixture","input":"x","max_output_tokens":17}"#.to_vec();
+            body.resize(expected.0 as usize, b' ');
+            let events = hellas_rpc::fetch::build_input_events_with_retention(
+                "account",
+                "responses",
+                &body,
+                admission.contract.manifest_id(),
+                hellas_rpc::Assurance::ProducerSigned,
+                &signer,
+                hellas_rpc::Retention::Ephemeral,
+            )
+            .unwrap();
+            let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
+                &events,
+                &admission.contract,
+                signer.public_key(),
+                policy.canonical_bytes().unwrap(),
+                [9; 32],
+            )
+            .unwrap();
+            policy.admit(&prepared, &signer.public_key()).unwrap();
+        }
     }
 
     #[test]

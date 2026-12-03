@@ -132,7 +132,30 @@ presents any other enrollment, before anything is signed or funded.
 Paid jobs act for the home's principal key, `<home>/principal.key`, created on
 first use; `--passkey FILE` points at a key held outside the home. `hellas
 faucet [--amount N]` pays it devnet coins from a random public faucet account
-and waits until the payment is final. The default chain is the shipped devnet. Select a compiled chain with
+and waits until the payment is final. The signed channel terms determine job deadlines from the finalized proposal
+height. Before funding, the buyer holds every quoted term to its own limits.
+`--max-payment-blocks` bounds the job interval and `--max-horizon-blocks`
+(default 100,000) the blocks to the channel horizon; a horizon too near for
+one job is refused. `--max-close-window` bounds the maximum unilateral wait
+after a start, max(response, evidence), in finalized blocks.
+`--min-response-wait` refuses a response window shorter than this much
+observed block production; the default is the watcher's poll interval, so a
+close can always be answered. `--min-filing-blocks` sets the minimum filing
+margin against a staked provider. `--max-funding` caps what one channel
+locks, fees included; the default is `--max-deposit` plus 100 jobs at the
+quoted price, and zero only reuses an open channel. `--max-deposit` (default
+0) caps the buyer's collateral, and the owner's funding delegation is scoped
+to it, not to the provider's terms. `--max-miss-penalty` caps the buyer's
+missed-turn charge. The buyer's own forfeits may go only to its own owner.
+`--min-provider-violation-penalty` (default 0) is the least the provider must
+forfeit for a proven violation.
+`--allow-uncovered-deposit` accepts counterparty terms that leave some
+simultaneously provable penalties discounted or make a violation cheaper than
+an understatement. A buyer may buy from a provider with the same owner, never
+with the same settlement key. Quotes show these terms before funding. Wall-clock
+estimates use the observed block rate. `--timeout` controls the caller's own wait.
+
+The default chain is the shipped devnet. Select a compiled chain with
 `--chain devnet`, or pass one authenticated JSON profile with `--chain-config FILE`.
 The profile contains the exact `genesis_json` bytes as a JSON string, `trust`,
 and a nonempty `validators` URL list. `--timeout 90s` bounds the whole operation;
@@ -146,7 +169,7 @@ Fetch's encoded-input size check uses the largest purchase-nonce encoding,
 reserving up to 32 bytes more than a particular purchase needs. One owner
 approval funds the quoted channel amount; later jobs reuse its balance.
 `--settle` closes the channel after the job. With no `--job`, it discovers
-retained channels from signed local journals, keyed by their exact bonds, and
+retained channels from signed local journals, keyed by their paid edge IDs, and
 closes them using verified finalized blocks. This path resumes an interrupted close without
 contacting the provider, reading live object proofs or requesting new funding.
 Missing, corrupt or mismatched journals stop settlement rather than being
@@ -165,7 +188,7 @@ intentionally have different trust boundaries:
 | Application | Root and trusted computation | Outside that guarantee |
 | --- | --- | --- |
 | `hellas/catena-dfad87438018-<runtime>-<arch>` (the id a GPU runtime registers for the device it opened, such as `-hip-gfx1151` or `-cuda-sm_120`), `compute-0.0.1` | The GPU runtime and device architecture the program is compiled for, exact Catena Hex sources, named content-addressed assets, inputs, the call plan (calls, optional step loop and stop rule) and declared outputs | Where sources and weights come from, tokenizer, chat template, text decoding, and API presentation |
-| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.1`, `codex-responses-0.0.2` or `openai-responses-0.0.3`) | A strict stateless Responses field set; typed reconstruction of provider-shaped JSON; `stream=true` and upstream `store=false`; the exact official Codex or OpenAI HTTPS endpoint; no redirects; and SSE response projection | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
+| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.1` or `openai-responses-0.0.3`) | HTTP request and response validation under the signed URL and TLS terms. The sealed Responses adaptor also validates its stateless fields, reconstructs the request with `stream=true` and `store=false`, and projects SSE from the fixed OpenAI HTTPS endpoint without redirects. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
 
 Fetch's purpose is to attest the exact transformation around a
 remote request, so structuring and destructuring are inside that application's
@@ -495,13 +518,14 @@ If payment succeeded but output was lost before reporting, retry prints
 `already paid (work …, price …), result lost` and refuses another charge.
 `--buy-again` explicitly buys another result. It preserves the identity of an
 unfinished unpaid purchase. `transact --settle --provider ENROLLMENT_ID@NODE_ID` still closes
-the original channel. After finalized payment closure, whichever party sees it
-first returns the provider's bond stake by its Timeout, freeing the per-client
-allowance for another channel. While that reclaim is still pending, a fresh
-channel is refused before another owner funding approval. A payment interrupted before acknowledgement is resolved
-against the existing signed channel journal.
+the original channel. A contested close returns the deposits after accounting
+for recorded violations, proven understatements and unreturned turns. A payment interrupted before acknowledgement is resolved against
+the existing signed channel journal.
 
-Fetch request/response bodies stay in memory in channel/provider journals.
+Paid HTTP Fetch pays for any complete response that verifies against the
+signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
+
+Request and response bodies stay in memory during paid Fetch.
 An explicitly saved job folder retains caller-owned input, and selected output
 files retain the caller's result. A paid Fetch result lost with the process
 cannot be replayed from those journals.
@@ -515,7 +539,7 @@ The SDK's `execution` module provides `ExecutionAttempt` and a borrowed
 attempt at a caller-owned private path with the original `JobInput` and exact
 `ExecutionTerms`. For a new paid attempt, `open_paid_session` binds the target
 before selecting its channel. A retained channel uses its signed policy without
-a fresh quote or funding approval; a zero funding cap permits that reuse.
+a fresh quote or funding approval; a zero `max_funding` permits only that reuse.
 Fresh funding checks the actual quote and approval before owner signing. Grant callers use
 `open_grant_session` with the selected resource. Use a new path for each
 intentional execution; an existing path binds the original input, target and

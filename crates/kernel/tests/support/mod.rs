@@ -28,6 +28,73 @@ pub(crate) const NETWORK: NetworkId = match NetworkId::new("hellas-kernel-test")
     None => panic!("literal is a legal network id"),
 };
 
+pub(crate) const TIMING: hellas_kernel::ChannelTiming = hellas_kernel::ChannelTiming {
+    admission: 1,
+    dispatch: 1,
+    delivery: 1,
+    grace: 1,
+    response: 2,
+    evidence: 0,
+    filing: 0,
+};
+
+pub(crate) fn work_authorization(
+    channel_id: hellas_xet::XetHash,
+    worker: hellas_kernel::Side,
+    proposal_nonce: u64,
+    height: BlockHeight,
+    price: u64,
+) -> hellas_kernel::WorkAuthorization {
+    use hellas_kernel::{WorkAnchor, WorkAuthorization, WorkContentRef, WorkRetention};
+    let digest = |byte| hellas_xet::XetHash::from_bytes([byte; 32]);
+    WorkAuthorization {
+        channel_id,
+        worker,
+        work_policy_digest: digest(1),
+        input_content: WorkContentRef {
+            id: digest(3),
+            bytes: 1,
+        },
+        prepared_input_digest: digest(4),
+        proposal_nonce,
+        anchor: WorkAnchor {
+            height,
+            payload: PayloadHash::from_bytes([5; 32]),
+        },
+        request_commitment: digest(6),
+        environment_commitment: digest(7),
+        route_commitment: digest(8),
+        contract_commitment: digest(9),
+        max_transcript_bytes: 1,
+        price,
+        retention: WorkRetention::Ephemeral,
+    }
+}
+
+pub(crate) const fn work_result(
+    authorization: &hellas_kernel::WorkAuthorization,
+    work_id: hellas_xet::XetHash,
+    variant: u8,
+    outcome: hellas_kernel::WorkResultOutcome,
+) -> hellas_kernel::WorkResult {
+    use hellas_kernel::{WorkContentRef, WorkResult};
+    let content = hellas_xet::XetHash::from_bytes([variant; 32]);
+    WorkResult {
+        work_id,
+        terminal_transcript_commitment: content,
+        canonical_output_digest: content,
+        outcome,
+        transcript_content: WorkContentRef {
+            id: content,
+            bytes: 1,
+        },
+        request_commitment: authorization.request_commitment,
+        environment_commitment: authorization.environment_commitment,
+        route_commitment: authorization.route_commitment,
+        contract_commitment: authorization.contract_commitment,
+    }
+}
+
 /// Forgeable verifier used by every test in this crate. Accepts the
 /// deterministic shapes produced by [`Sig::placeholder`] in place of
 /// real cryptography. Production callers must wire verifiers backed by
@@ -271,8 +338,8 @@ pub(crate) const CANARY_REGISTRY_SLOTS: usize = 2;
 
 pub(crate) fn canary_registry_slots() -> [RegistryChunkId; CANARY_REGISTRY_SLOTS] {
     [
-        RegistryChunkId::derive(NETWORK, RegistryNamespace::PaymentClose, [0xc0; 32], 0),
-        RegistryChunkId::derive(NETWORK, RegistryNamespace::BondLease, [0xc1; 32], 0),
+        RegistryChunkId::derive(NETWORK, RegistryNamespace::Channel, [0xc0; 32], 0),
+        RegistryChunkId::derive(NETWORK, RegistryNamespace::Channel, [0xc1; 32], 0),
     ]
 }
 
@@ -388,12 +455,15 @@ pub(crate) fn open(
     taker: (hellas_kernel::PartyKeys, hellas_kernel::Authority),
 ) -> Tx {
     let hash = Tx::open_hash(NETWORK, &funding, &terms);
-    Tx::open(
-        funding,
-        terms,
-        witness(maker.0, maker.1, hash),
-        witness(taker.0, taker.1, hash),
-    )
+    let digest = |side, authority| match terms.profile() {
+        hellas_kernel::TermsProfile::Basic => hash,
+        hellas_kernel::TermsProfile::Channel(_) => {
+            hellas_kernel::consent_digest(NETWORK, hash, side, authority)
+        }
+    };
+    let a = witness(maker.0, maker.1, digest(hellas_kernel::Side::A, maker.1));
+    let b = witness(taker.0, taker.1, digest(hellas_kernel::Side::B, taker.1));
+    Tx::open(funding, terms, a, b)
 }
 
 /// Placeholder-signed mutual close proof over the canonical close payload.

@@ -41,7 +41,14 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
             },
         },
     };
-    let backend = configured.open_fetch(signer.clone()).await.unwrap();
+    let backend = configured
+        .open_fetch(
+            signer.clone(),
+            hellas_channel::test_support::context(),
+            None,
+        )
+        .await
+        .unwrap();
     let gateway = ExecutorGateway::new(
         [(
             "test".into(),
@@ -53,6 +60,7 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
         )]
         .into(),
         signer,
+        hellas_channel::test_support::context(),
     );
     let host = crate::test_support::Host::builder().build().await;
     let access = host.gateway_access().await;

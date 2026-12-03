@@ -26,11 +26,14 @@ message GetOperationsResponse {
 
 service LightClient {
   rpc GetObjectProofs(GetObjectProofsRequest) returns (GetObjectProofsResponse);
+  // The first response has no block and acknowledges that the subscription is
+  // installed. Later responses follow finalized-block events.
   rpc SubscribeFinalized(GetLatestBlockRequest) returns (stream GetFinalizedBlockResponse);
-  rpc GetStateRoot(GetStateRootRequest) returns (GetStateRootResponse);
   rpc GetFinalization(GetFinalizationRequest) returns (GetFinalizationResponse);
   rpc GetLatestBlock(GetLatestBlockRequest) returns (GetLatestBlockResponse);
   rpc GetFinalizedBlock(GetFinalizedBlockRequest) returns (GetFinalizedBlockResponse);
+  // A certified block whose state this node has committed. Without a selector,
+  // returns its latest applied checkpoint; its archive can already be ahead.
   rpc GetAppliedFinalizedBlock(GetFinalizedBlockRequest) returns (GetFinalizedBlockResponse);
   rpc SubmitTx(SubmitTxRequest) returns (SubmitTxResponse);
   rpc SubmitWorkResponse(SubmitWorkResponseRequest) returns (SubmitTxResponse);
@@ -127,11 +130,6 @@ message OwnerPageProof {
   OwnerPathProof after_path = 7;
 }
 
-message GetStateRootRequest {}
-message GetStateRootResponse {
-  optional bytes state_root = 1;
-}
-
 message GetFinalizationRequest {
   bytes payload = 1;
 }
@@ -176,7 +174,7 @@ message SubmitTxRequest {
   }
 }
 
-// A canonical kernel PaymentCloseResponse body. This method deliberately
+// A canonical channel Move carrying Raise or Concede. This method deliberately
 // carries no transport identity or caller-supplied admission key.
 message SubmitWorkResponseRequest {
   bytes response = 1;

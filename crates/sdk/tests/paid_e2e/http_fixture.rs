@@ -51,6 +51,9 @@ impl Mock {
             while let Ok((socket, _)) = listener.accept().await {
                 let (acceptor, capture) = (acceptor.clone(), capture.clone());
                 tokio::spawn(async move {
+                    // The fixture writes separate chunk headers and bodies on
+                    // loopback. Keep delayed ACKs from pacing those writes.
+                    socket.set_nodelay(true).unwrap();
                     let mut stream = acceptor.accept(socket).await.unwrap();
                     let mut request = Vec::new();
                     let mut buf = [0; 8192];
@@ -171,16 +174,17 @@ pub(super) async fn access(
     use auth::*;
     use hellas_authority::{
         node::{GATEWAY_INVOKE, host_resource},
-        test_support::{TestClock, common_node, ids::ROOT_GRANT},
+        test_support::{common_node, ids::ROOT_GRANT},
     };
     let authority = AuthorityId(Digest::hash(b"audio gateway probe"));
-    let now = UnixMillis(1000);
+    // The gateway authenticates on the real clock.
+    let now = hellas_channel::test_support::now();
     let spec = common_node::admin_spec(
         authority,
         ROOT.principal(),
         &[(GATEWAY_INVOKE, host_resource(authority))],
-        (now, UnixMillis(100_000)),
-        (99_000, 0),
+        (now, UnixMillis(u64::MAX)),
+        (u64::MAX, 0),
         &[],
     );
     let (store, admin) = NodeStore::bootstrap(
@@ -200,12 +204,12 @@ pub(super) async fn access(
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(store, TestClock::new(now).source());
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let caller = hellas_authority::test_support::session(&node, &admin).await;
     let scope = hellas_channel::test_support::Rights::new(authority, ROOT)
         .allow(GATEWAY_INVOKE, host_resource(authority))
         .valid_from(now)
-        .valid_until(UnixMillis(90_000))
+        .valid_until(UnixMillis(u64::MAX))
         .build();
     let grant = GrantId([104; 16]);
     node.grant(

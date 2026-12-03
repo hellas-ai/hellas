@@ -16,17 +16,16 @@ use hellas_store::content::*;
 #[tokio::test]
 async fn owner_content_uses_the_authenticated_providerless_control_connection() {
     let root = tempfile::tempdir().unwrap();
-    let clock = common::TestClock::default();
     let (journal, secret) = common::common_node::bootstrap_node_with_credential(
         root.path(),
         common::network(),
         None,
-        clock.now(),
+        hellas_auth::authority::UnixMillis(1000),
     )
     .await
     .unwrap();
     let authority = journal.state().authority().authority();
-    let node = NodeCoordinator::new(journal, clock.source());
+    let node = NodeCoordinator::new(journal, hellas_channel::test_support::context());
     let store = common::content_store(root.path()).await;
     let control = NodeControl::new(node.clone()).with_content_store(store.clone());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -119,13 +118,7 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_ok()
-    );
+    assert!(watch.next().await.unwrap().is_ok());
     drop(watch);
     let changed = remote
         .pins(&Scope::Owner, "rpc/", Default::default())
@@ -170,10 +163,7 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
     drop(upload);
     drop(remote);
     drop(client);
-    let _ = tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, serving)
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = serving.await.unwrap();
     assert_eq!(
         store
             .pins(&Scope::Owner, "rpc/", Default::default())
@@ -379,27 +369,12 @@ async fn an_open_public_watch_cannot_delay_standalone_provider_shutdown() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    watch.next().await.unwrap().unwrap();
     // The stream has delivered an event and is still open; do not close its
     // transport or drop the watch before waiting for the real provider stop.
     assert!(futures::poll!(watch.next()).is_pending());
-    tokio::time::timeout(
-        hellas_channel::test_support::HANG_GUARD,
-        provider.shutdown(),
-    )
-    .await
-    .expect("public watch cannot hold the provider's reply drain")
-    .unwrap();
-    assert!(
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, watch.next())
-            .await
-            .unwrap()
-            .is_none_or(|event| event.is_err())
-    );
+    provider.shutdown().await.unwrap();
+    assert!(watch.next().await.is_none_or(|event| event.is_err()));
     drop(watch);
     drop(remote);
     client.close().await;
@@ -426,14 +401,11 @@ async fn content_daemon(
         &home.child("authority"),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
-        hellas_auth::authority::UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(
-        store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap()),
-    );
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let chain = hellas_chain::chain_dir::ChainDir::open(
         &home,
         &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
@@ -441,9 +413,12 @@ async fn content_daemon(
     .unwrap();
     Core::open(
         Options {
+            open_upstream: None,
             discovery: false,
             endpoint,
             remote_control: Default::default(),
+            request_timeouts: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover: None,
             home,
             signer,

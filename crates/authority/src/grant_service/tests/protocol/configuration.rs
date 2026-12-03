@@ -16,11 +16,11 @@ async fn resource_changes_keep_or_cancel_execution_and_delivery() {
             let id = accepted_id(
                 crate::test_support::accept_grant(&work, &request, &principal(1).1).await,
             );
-            within(backend.started.notified()).await;
+            backend.started.notified().await;
             let cache = cache::cached(&service, id);
             if completed {
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
             }
             let binding = service
                 .bind_delivery(&work.access, &delivery::delivery_request(&a, id))
@@ -47,9 +47,9 @@ async fn resource_changes_keep_or_cancel_execution_and_delivery() {
                 assert!(cache.cancellation().is_cancelled());
             }
             if !completed {
-                within(backend.cancelled.notified()).await;
+                backend.cancelled.notified().await;
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
             }
         }
     }
@@ -81,7 +81,7 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
     };
     let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
     let id = accepted_id(crate::test_support::accept_grant(&work, &request, &principal(1).1).await);
-    within(backend.started.notified()).await;
+    backend.started.notified().await;
     let binding = service
         .bind_delivery(&work.access, &delivery::delivery_request(&a, id))
         .await
@@ -94,7 +94,7 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
         .unwrap();
     assert!(!binding.cancellation().is_cancelled());
     backend.finish.release();
-    within(service.drain()).await.unwrap();
+    service.drain().await.unwrap();
     assert!(
         snapshot(&service)
             .await

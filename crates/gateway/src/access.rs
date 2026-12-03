@@ -2,7 +2,7 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, Response, StatusCode, header};
 use futures::future::BoxFuture;
-use hellas_auth::authority::{CredentialId, CredentialSecret, GrantId};
+use hellas_auth::authority::{CredentialId, CredentialSecret, GrantId, PrincipalId};
 use hellas_authority::node::NodeCoordinator;
 use std::{
     fmt,
@@ -60,7 +60,10 @@ impl GatewayAccess {
     }
 }
 
-async fn authorizes(node: &NodeCoordinator, headers: &HeaderMap) -> Option<crate::jobs::Origin> {
+async fn authorizes(
+    node: &NodeCoordinator,
+    headers: &HeaderMap,
+) -> Option<(PrincipalId, crate::jobs::Origin)> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -88,9 +91,12 @@ async fn authorizes(node: &NodeCoordinator, headers: &HeaderMap) -> Option<crate
         .await
         .ok()?;
     node.authorize_gateway_bearer(&caller).await.ok()?;
-    Some(crate::jobs::Origin::Http {
-        credential: id.to_string(),
-    })
+    Some((
+        caller.subject(),
+        crate::jobs::Origin::Http {
+            credential: id.to_string(),
+        },
+    ))
 }
 impl fmt::Debug for GatewayAccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -199,9 +205,10 @@ where
                 request.extensions_mut().insert(crate::jobs::Origin::Local);
                 return inner.call(request).await;
             }
-            let Some(origin) = authorizes(&node, request.headers()).await else {
+            let Some((subject, origin)) = authorizes(&node, request.headers()).await else {
                 return Ok(unauthorized(request.uri().path()));
             };
+            request.extensions_mut().insert(subject);
             request.extensions_mut().insert(origin);
             // This credential belongs to local HTTP admission, never upstream.
             request.headers_mut().remove(header::AUTHORIZATION);

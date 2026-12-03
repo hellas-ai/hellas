@@ -30,20 +30,31 @@ pub struct WorkRouter {
     pending: Arc<Semaphore>,
     public: Arc<Semaphore>,
     unverified: admission::UnverifiedAdmission,
+    /// Times each connection's handshake and its admission.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 impl WorkRouter {
-    pub fn grants(grants: GrantService) -> Self {
-        Self::new(Some(grants), None)
+    pub fn grants(grants: GrantService, context: commonware_runtime::tokio::Context) -> Self {
+        Self::new(Some(grants), None, context)
     }
-    pub fn payment(payment: MountedWork) -> Self {
-        Self::new(None, Some(payment))
+    pub fn payment(payment: MountedWork, context: commonware_runtime::tokio::Context) -> Self {
+        Self::new(None, Some(payment), context)
     }
-    pub fn both(payment: MountedWork, grants: GrantService) -> Self {
-        Self::new(Some(grants), Some(payment))
+    pub fn both(
+        payment: MountedWork,
+        grants: GrantService,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
+        Self::new(Some(grants), Some(payment), context)
     }
-    fn new(grants: Option<GrantService>, payment: Option<MountedWork>) -> Self {
+    fn new(
+        grants: Option<GrantService>,
+        payment: Option<MountedWork>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
         let public_slots = if grants.is_some() { 64 } else { 128 };
         Self {
+            context: Arc::new(context),
             grants,
             payment,
             slots: Arc::new(Semaphore::new(128)),
@@ -86,10 +97,11 @@ impl WorkSetupHandler for UnmountedWork {
         Ok(hellas_rpc::pb::work::RequestOfferResponse {
             outcome: Some(
                 hellas_rpc::pb::work::request_offer_response::Outcome::Refused(
-                    hellas_rpc::pb::work::OfferRefused {
-                        code: hellas_rpc::pb::work::OfferRefusalCode::NoPolicy as i32,
-                        required: 0,
-                    },
+                    hellas_channel::model::offer::OfferRefusal::NoPolicy
+                        .to_wire()
+                        .map_err(|error| {
+                            WireStatus::new(WireCode::Unavailable, error.to_string())
+                        })?,
                 ),
             ),
         })
@@ -105,6 +117,21 @@ impl WorkSetupHandler for UnmountedWork {
 }
 
 impl WorkHandler for UnmountedWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        let _ = (request, context);
+        Err::<hellas_rpc::pb::work::AgreeCloseResponse, _>(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::FailedPrecondition,
+            "a paid channel is required",
+        ))
+    }
+
     async fn get_standing(
         &self,
         _request: GetStandingRequest,
@@ -142,6 +169,20 @@ impl WorkHandler for UnmountedWork {
 }
 
 impl WorkHandler for ConnectionWork {
+    async fn agree_close(
+        &self,
+        request: hellas_rpc::pb::work::AgreeCloseRequest,
+        context: hellas_wire::TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AgreeCloseResponse>> + Send,
+        hellas_wire::WireStatus,
+    > {
+        match self.handler(&context, request.route.as_ref()).await? {
+            Handler::Payment(service) => wt(service.agree_close(request, context)).await,
+            _ => wt(UnmountedWork.agree_close(request, context)).await,
+        }
+    }
+
     async fn get_standing(
         &self,
         request: GetStandingRequest,

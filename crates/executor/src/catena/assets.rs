@@ -4,7 +4,7 @@ use catena_lang::{
 };
 use hellas_rpc::ContentRef;
 use hellas_store::content::VerifiedReader;
-use std::{collections::BTreeMap, io::Read, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, io::Read, sync::Arc};
 use tokio::sync::Mutex;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -219,7 +219,6 @@ impl Assets {
             object,
             vec![(0, object.bytes())],
             &super::Cancellation::default(),
-            None,
         )
     }
     pub(crate) fn pin_for_job(
@@ -228,11 +227,8 @@ impl Assets {
         object: ContentRef,
         ranges: Vec<(u64, u64)>,
         cancel: &super::Cancellation,
-        deadline: Option<Instant>,
     ) -> Result<Arc<Resident>> {
-        let mut state = cancel
-            .block_on(deadline, self.state.lock())
-            .ok_or("asset pin timed out or cancelled")?;
+        let mut state = cancel.block_on(self.state.lock())?;
         let layout = Layout::new(object, ranges)?;
         let key = CacheKey::Asset(object, layout.clone());
         if let Some(Allocation::Asset(resident)) = state.get(&key) {
@@ -254,12 +250,9 @@ impl Assets {
         &self,
         key: SetupKey,
         cancel: &super::Cancellation,
-        deadline: Instant,
         run: impl FnOnce() -> Result<Vec<MemOwn>>,
     ) -> Result<Arc<PreparedBuffers>> {
-        let mut state = cancel
-            .block_on(Some(deadline), self.state.lock())
-            .ok_or("setup wait timed out or cancelled")?;
+        let mut state = cancel.block_on(self.state.lock())?;
         let key = CacheKey::Setup(key);
         if let Some(Allocation::Setup(buffers)) = state.get(&key) {
             return Ok(buffers.clone());
@@ -347,7 +340,6 @@ pub fn upload(bytes: &[u8], dialect: GpuDialect) -> Result<MemOwn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     fn reader(bytes: &[u8]) -> VerifiedReader {
         VerifiedReader::Memory(std::io::Cursor::new(bytes.to_vec().into()))
     }
@@ -433,51 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn resident_pin_lock_wait_obeys_cancellation_and_deadline() {
+    fn resident_pin_lock_wait_ends_on_interruption_or_release() {
         let assets = Assets::new(0, GpuDialect::Hip);
         let held = assets.state.try_lock().unwrap();
         let object = ContentRef::for_bytes(b"not accessed");
-        for cancelled in [false, true] {
-            let cancel = super::super::Cancellation::default();
-            if cancelled {
-                cancel.cancel();
-            }
-            let start = Instant::now();
-            let result = assets.pin_for_job(
-                reader(b"not accessed"),
-                object,
-                vec![(0, object.bytes())],
-                &cancel,
-                Some(start + Duration::from_millis(20)),
-            );
-            assert!(
-                result
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("timed out or cancelled")
-            );
-        }
         let pin = |cancel: super::super::Cancellation| {
             let result = assets.pin_for_job(
                 reader(b"not accessed"),
                 object,
                 vec![(0, object.bytes())],
                 &cancel,
-                None,
             );
             result.err().unwrap().to_string()
         };
         std::thread::scope(|scope| {
-            // With the lock held throughout, only cancellation ends this wait.
+            // With the lock held throughout, only the interruption ends this wait.
             let cancel = super::super::Cancellation::default();
             let waiter = scope.spawn({
                 let cancel = cancel.clone();
                 move || pin(cancel)
             });
-            cancel.cancel();
-            assert!(waiter.join().unwrap().contains("timed out or cancelled"));
-            // Releasing the lock wakes a waiter with no deadline; it then
+            cancel.time_out();
+            assert_eq!(waiter.join().unwrap(), "Catena execution timed out");
+            // Releasing the lock wakes an uninterrupted waiter; it then
             // reaches the capacity check.
             let waiter = scope.spawn(move || pin(Default::default()));
             drop(held);

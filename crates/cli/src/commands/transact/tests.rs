@@ -15,11 +15,18 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
     for extra in [
         &["--settle"][..],
         &["--buy-again"],
+        &["--max-payment-blocks", "100"],
+        &["--max-close-window", "10"],
+        &["--max-horizon-blocks", "10"],
+        &["--max-funding", "10"],
+        &["--max-deposit", "10"],
+        &["--min-provider-violation-penalty", "10"],
+        &["--max-miss-penalty", "2"],
+        &["--min-filing-blocks", "4"],
+        &["--min-response-wait", "1s"],
+        &["--allow-uncovered-deposit"],
         &["--validator", "ws://localhost"],
         &["--address", "127.0.0.1:1"],
-        &["--acceptance-blocks", "300"],
-        &["--terminal-blocks", "3000"],
-        &["--payment-blocks", "600"],
     ] {
         assert!(parse(extra).is_err(), "{extra:?}");
     }
@@ -41,13 +48,16 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
         Some(&owner),
         &StoreLocation::for_test(root.path()),
         &chain,
+        hellas_channel::test_support::context(),
     )
     .unwrap();
     let endpoint = context.paid_endpoint().await.unwrap();
     let result: crate::commands::CliResult<()> = context
-        .command(bounded(Some(Duration::from_millis(1)), async |deadline| {
-            within(deadline, std::future::pending()).await
-        }))
+        .command(bounded(
+            &context.context,
+            Some(Duration::ZERO),
+            async |deadline| within(&context.context, deadline, std::future::pending()).await,
+        ))
         .await;
     assert!(
         result
@@ -56,59 +66,6 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
             .starts_with("exceeded --timeout")
     );
     assert!(endpoint.is_closed());
-}
-
-#[tokio::test]
-async fn paid_deadline_options_reach_the_signed_job_configuration() {
-    let root = tempfile::tempdir().unwrap();
-    let identity_path = root.path().join("identity");
-    let identity = hellas_sdk::identity::load_or_create(&identity_path).unwrap();
-    let owner = hellas_kernel::SoftPasskey::from_secret_scalar([7; 32]).unwrap();
-    let location = StoreLocation::for_test(root.path());
-    let context = Context::new(
-        &identity,
-        Some(&owner),
-        &location,
-        &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
-    )
-    .unwrap();
-    for (extra, expected) in [
-        (vec![], (300, 3000, 600)),
-        (
-            vec![
-                "--acceptance-blocks",
-                "444",
-                "--terminal-blocks",
-                "555",
-                "--payment-blocks",
-                "666",
-            ],
-            (444, 555, 666),
-        ),
-    ] {
-        let args = fetch_args(&extra).client;
-        let location = StoreLocation::for_test(root.path());
-        let config = hellas_sdk::work_config::WorkConfig::for_chain(
-            hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
-            &location,
-        )
-        .unwrap();
-        let content = hellas_sdk::chain_home::open_client_content(&context.chain)
-            .await
-            .unwrap();
-        let options = args
-            .options_with_config(20, Assurance::ProducerSigned, config, content.clone())
-            .unwrap();
-        assert_eq!(
-            (
-                options.acceptance_blocks,
-                options.terminal_blocks,
-                options.payment_blocks
-            ),
-            expected
-        );
-        content.close().await;
-    }
 }
 
 #[test]
@@ -402,6 +359,7 @@ assurance = "producer-signed"
     let policy = hellas_rpc::protocol::invocation::InvocationPolicy {
         admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
             admission: hellas_rpc::protocol::invocation::fetch::FetchAdmission {
+                responses: None,
                 contract: contract.clone(),
                 route: hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::open_fetch(
                     false,
@@ -486,7 +444,7 @@ fn output_claims_only_provider_signature_and_job_binding() {
         paid: Some(hellas_sdk::execution::PaidReceipt {
             price: 20,
             channel_id: hellas_auth::Digest::from_bytes([3; 32]),
-            bond_edge: hellas_kernel::EdgeId::from_bytes([1; 32]),
+            setup_id: hellas_channel::model::bundle::SetupId::from_bytes([1; 32]),
             settled: None,
         }),
         live: None,

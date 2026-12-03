@@ -5,8 +5,9 @@
 //! including routing, inference and the payment acknowledgement.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::SystemTime;
 
 use futures::Stream;
 use hellas_adaptors::{BackendError, BackendEvent, BackendRequest, Input, OutputEvent, StopReason};
@@ -56,7 +57,8 @@ impl InferenceMetrics {
 
 pub(crate) struct Inference {
     pub(crate) span: Span,
-    started: Instant,
+    jobs: Arc<crate::jobs::Jobs>,
+    started: SystemTime,
     terminal: bool,
     first_chunk: bool,
     streaming: bool,
@@ -65,7 +67,11 @@ pub(crate) struct Inference {
 }
 
 impl Inference {
-    pub(crate) fn new(request: &BackendRequest, metrics: &InferenceMetrics) -> Self {
+    pub(crate) fn new(
+        request: &BackendRequest,
+        metrics: &InferenceMetrics,
+        jobs: Arc<crate::jobs::Jobs>,
+    ) -> Self {
         let canonical = &request.execution.canonical;
         let operation = match canonical.input {
             Input::Text(_) => "text_completion",
@@ -87,8 +93,6 @@ impl Inference {
             gen_ai.provider.name = "hellas",
             gen_ai.request.model = %model,
             gen_ai.response.model = tracing::field::Empty,
-            gen_ai.response.id = tracing::field::Empty,
-            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
             gen_ai.request.stream = streaming,
             gen_ai.request.max_tokens = canonical.sampling.max_output_tokens.map(i64::from),
             gen_ai.request.temperature = canonical.sampling.temperature.map(f64::from),
@@ -101,7 +105,8 @@ impl Inference {
         );
         Self {
             span,
-            started: Instant::now(),
+            started: jobs.now(),
+            jobs,
             terminal: false,
             first_chunk: true,
             streaming,
@@ -164,7 +169,7 @@ impl Inference {
         if self.first_chunk {
             self.first_chunk = false;
             if self.streaming {
-                let seconds = self.started.elapsed().as_secs_f64();
+                let seconds = self.jobs.elapsed(self.started).as_secs_f64();
                 self.span
                     .record("gen_ai.response.time_to_first_chunk", seconds);
                 self.metrics
@@ -173,21 +178,6 @@ impl Inference {
             }
         }
         match event {
-            OutputEvent::Adaptor(hellas_rpc::output::AdaptorEvent::CodexResponses(
-                hellas_rpc::output::CodexResponsesEvent::Completed(completed),
-            )) => {
-                self.span
-                    .record("gen_ai.response.id", &completed.response_id);
-                if let Some(model) = &completed.server_model {
-                    self.response_model(model);
-                }
-                if let Some(details) = &completed.usage.input_tokens_details
-                    && let Ok(count) = i64::try_from(details.cached_tokens)
-                {
-                    self.span
-                        .record("gen_ai.usage.cache_read.input_tokens", count);
-                }
-            }
             OutputEvent::Finished { stop_reason, usage } => {
                 if let Some(usage) = usage {
                     for (attribute, kind, count) in [
@@ -232,9 +222,10 @@ impl Inference {
             self.span.record("otel.status_code", "ERROR");
             self.attributes.push(KeyValue::new("error.type", error));
         }
-        self.metrics
-            .duration
-            .record(self.started.elapsed().as_secs_f64(), &self.attributes);
+        self.metrics.duration.record(
+            self.jobs.elapsed(self.started).as_secs_f64(),
+            &self.attributes,
+        );
     }
 }
 

@@ -10,8 +10,13 @@ use hellas_kernel::{
     Reshape, Secp256k1Verifier, SigVerifier, Tx,
 };
 
+/// Maximum holdings pages inspected to fund a single paid-channel request.
+pub(crate) const MAX_FUNDING_PAGES: usize = 32;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoinOwnerError {
+    #[error("could not fund the channel within the first {MAX_FUNDING_PAGES} holdings pages")]
+    FundingScanLimit,
     #[error("channel requires {required} but at most four eligible coins provide {available}")]
     Insufficient { required: u64, available: u64 },
     #[error(transparent)]
@@ -72,7 +77,15 @@ impl OwnerReshape {
         amount: u64,
     ) -> Result<Self, CoinOwnerError> {
         Self::validate_recipient(recipient)?;
-        let mut plan = Self::prepare(chain, network, owner, selected, None, None).await?;
+        let mut plan = Self::prepare(
+            chain,
+            network,
+            owner,
+            selected,
+            hellas_kernel::CoinDelegation::None,
+            None,
+        )
+        .await?;
         let balance = plan.outputs.as_slice()[0].value();
         if amount == 0 || amount > balance {
             return Err(CoinOwnerError::Payment);
@@ -96,7 +109,7 @@ impl OwnerReshape {
         network: NetworkId,
         owner: Key,
         selected: &[CoinId],
-        delegate: Option<Key>,
+        delegation: hellas_kernel::CoinDelegation,
         split: Option<u64>,
     ) -> Result<Self, CoinOwnerError> {
         if selected.is_empty()
@@ -137,19 +150,19 @@ impl OwnerReshape {
         }
         let mut outputs = Vec::new();
         if let Some(unit) = split {
-            if delegate.is_none() || unit == 0 || unit > value {
+            if delegation.key().is_none() || unit == 0 || unit > value {
                 return Err(CoinOwnerError::Split);
             }
             let count = (value / unit).min((MAX_EDGE_OUTPUTS - 1) as u64);
             for _ in 0..count {
-                outputs.push(Payout::delegated(owner, delegate, unit));
+                outputs.push(Payout::with_delegation(owner, delegation, unit));
             }
             let change = value - count * unit;
             if change > 0 {
                 outputs.push(Payout::new(owner, change));
             }
         } else {
-            outputs.push(Payout::delegated(owner, delegate, value));
+            outputs.push(Payout::with_delegation(owner, delegation, value));
         }
         let count = outputs.len();
         let slots = std::array::from_fn(|index| {
@@ -178,7 +191,7 @@ impl OwnerReshape {
             network,
             owner,
             need,
-            delegate,
+            hellas_kernel::CoinDelegation::Plain(delegate),
             &std::collections::BTreeSet::new(),
         )
         .await
@@ -189,15 +202,16 @@ impl OwnerReshape {
         network: NetworkId,
         owner: Key,
         need: u64,
-        delegate: Key,
+        delegation: hellas_kernel::CoinDelegation,
         reserved: &std::collections::BTreeSet<CoinId>,
     ) -> Result<Self, CoinOwnerError> {
         if need == 0 {
             return Err(CoinOwnerError::Split);
         }
+        let delegate = delegation.key().ok_or(CoinOwnerError::Split)?;
         let mut eligible = Vec::new();
         let mut after = None;
-        loop {
+        for _ in 0..MAX_FUNDING_PAGES {
             let page = chain
                 .get_holdings(owner.into(), after)
                 .await?
@@ -208,7 +222,8 @@ impl OwnerReshape {
                     .filter_map(|(id, coin)| {
                         (!reserved.contains(&id)
                             && coin.value > 0
-                            && (coin.delegate.is_none() || coin.delegate == Some(delegate.into())))
+                            && (coin.delegate().is_none()
+                                || coin.delegate() == Some(delegate.into())))
                         .then_some((id, coin.value))
                     }),
             );
@@ -241,10 +256,13 @@ impl OwnerReshape {
                 .ok_or(CoinOwnerError::ValueOverflow)?;
             selected.push(coin);
         }
-        if selected.is_empty() {
+        if covered < need {
+            if after.is_some() {
+                return Err(CoinOwnerError::FundingScanLimit);
+            }
             return Err(CoinOwnerError::Insufficient {
                 required: need,
-                available: 0,
+                available: covered,
             });
         }
         // Discovery can span finalized roots. Re-read every selected input together
@@ -268,7 +286,7 @@ impl OwnerReshape {
                 return Err(CoinOwnerError::Missing(*id));
             };
             if coin.owner != owner.into()
-                || (coin.delegate.is_some() && coin.delegate != Some(delegate.into()))
+                || (coin.delegate().is_some() && coin.delegate() != Some(delegate.into()))
             {
                 return Err(CoinOwnerError::Missing(*id));
             }
@@ -291,7 +309,7 @@ impl OwnerReshape {
             }),
             selected.len(),
         );
-        let mut payouts = vec![Payout::delegated(owner, Some(delegate), need)];
+        let mut payouts = vec![Payout::with_delegation(owner, delegation, need)];
         if total > need {
             payouts.push(Payout::new(owner, total - need));
         }
@@ -352,6 +370,7 @@ mod tests {
     struct PagedFunding {
         owner: hellas_chain::domain::SettlementKey,
         network: NetworkId,
+        page_size: usize,
         pages: std::sync::Arc<std::sync::atomic::AtomicU64>,
         reads: std::sync::Arc<std::sync::Mutex<Vec<Vec<hellas_chain::domain::ObjectKey>>>>,
     }
@@ -364,6 +383,21 @@ mod tests {
     }
 
     impl hellas_chain::LightClient for PagedFunding {
+        async fn get_object_proofs(
+            &self,
+            _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> Result<hellas_rpc::pb::chain::GetObjectProofsResponse, hellas_chain::QueryError>
+        {
+            unreachable!("funding reads holdings and objects, never raw proofs")
+        }
+
+        async fn get_plain_objects(
+            &self,
+            _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> Result<hellas_rpc::pb::chain::GetObjectsResponse, hellas_chain::QueryError> {
+            unreachable!("funding reads holdings and objects, never raw proofs")
+        }
+
         async fn get_holdings(
             &self,
             owner: hellas_chain::domain::SettlementKey,
@@ -374,7 +408,7 @@ mod tests {
         > {
             assert_eq!(owner, self.owner);
             let start = after.map_or(1, |key| key.id().0[0] as usize + 1);
-            let end = (start + 32).min(130);
+            let end = (start + self.page_size).min(130);
             let page = self.pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let keys: Vec<_> = (start..end)
                 .map(|index| hellas_chain::domain::ObjectId::from([index as u8; 32]))
@@ -420,11 +454,6 @@ mod tests {
             )))
         }
 
-        async fn get_state_root(
-            &self,
-        ) -> Result<Option<hellas_chain::domain::Digest>, hellas_chain::QueryError> {
-            unreachable!()
-        }
         async fn get_finalization(
             &self,
             _: hellas_chain::domain::Digest,
@@ -466,6 +495,7 @@ mod tests {
         let source = PagedFunding {
             owner,
             network,
+            page_size: 32,
             pages: Default::default(),
             reads: Default::default(),
         };
@@ -490,6 +520,32 @@ mod tests {
         assert!(reads.iter().all(|batch| batch.len() <= 32));
         assert_eq!(plan.floor(), Some((7, [6; 32])));
         assert_eq!(plan.outputs().as_slice()[0].value(), 200);
+    }
+
+    #[tokio::test]
+    async fn funding_stops_at_its_page_limit_when_no_coin_large_enough_has_appeared() {
+        let signer = Secp256k1Signer::from_secret_scalar([21; 32]).unwrap();
+        let source = PagedFunding {
+            owner: signer.party_key().into(),
+            network: NetworkId::new("paged-funding-test").unwrap(),
+            page_size: 1,
+            pages: Default::default(),
+            reads: Default::default(),
+        };
+        let result = OwnerReshape::split(
+            &source,
+            source.network,
+            signer.party_key(),
+            200,
+            signer.party_key(),
+        )
+        .await;
+        assert!(matches!(result, Err(CoinOwnerError::FundingScanLimit)));
+        assert_eq!(
+            source.pages.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_FUNDING_PAGES as u64
+        );
+        assert!(source.reads.lock().unwrap().is_empty());
     }
 
     #[test]

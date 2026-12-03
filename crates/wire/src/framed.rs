@@ -155,12 +155,10 @@ mod tests {
 
         left.write_all(&framed[..7]).await.unwrap();
         // Poll once so the partial frame is read, then drop the future.
-        let cancelled = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            receiver.recv_message(),
-        )
-        .await;
-        assert!(cancelled.is_err(), "the frame is incomplete");
+        assert!(
+            futures::poll!(std::pin::pin!(receiver.recv_message())).is_pending(),
+            "the frame is incomplete"
+        );
 
         left.write_all(&framed[7..]).await.unwrap();
         assert_eq!(
