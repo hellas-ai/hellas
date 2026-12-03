@@ -30,6 +30,8 @@ pub struct ResourceGrant {
     /// Required for a metered resource (Responses, or HTTP with accounting),
     /// refused for any other.
     pub quota: Option<MeteredQuota>,
+    /// Jobs at once. Before a job of the day ends without verified usage, all
+    /// of them may, so this bounds the share's unpaid input per day.
     pub max_in_flight: NonZeroU16,
     /// An omitted duration uses the resource's execution timeout.
     pub max_job: Option<Duration>,

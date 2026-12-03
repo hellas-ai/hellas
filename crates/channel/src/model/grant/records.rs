@@ -47,7 +47,7 @@ pub enum GrantError {
     #[error("resource is quarantined")]
     Quarantined,
     #[error(
-        "this grant's jobs in flight and its jobs that ended without verified usage today reach three; it accepts more as jobs finish or the UTC day ends"
+        "this grant had jobs end without verified usage today; until the UTC day ends, those jobs and its jobs in flight may not exceed three"
     )]
     Unverified,
 }

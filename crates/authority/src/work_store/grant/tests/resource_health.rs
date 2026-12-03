@@ -7,7 +7,13 @@ enum Profile {
     Http,
 }
 async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
-    let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+    fixture_with(path, profile, Allowance::responses(ids::ALLOWANCE, FRIEND)).await
+}
+async fn fixture_with(
+    path: &std::path::Path,
+    profile: Profile,
+    mut allowance: Allowance,
+) -> TestNode {
     if matches!(profile, Profile::Http) {
         use_http(
             &mut allowance.definition.policies[0],
@@ -15,6 +21,7 @@ async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
         );
     }
     Node::bootstrap(path)
+        .with_capacity(Capacity::new(64))
         .with_grant(
             ids::FRIEND_GRANT,
             Rights::new(authority(), FRIEND)
@@ -29,20 +36,27 @@ async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
         .build()
         .await
 }
-async fn settle(node: &mut TestNode, nonce: u64, usage: Usage, fault: bool) {
+fn proposal(node: &TestNode, nonce: u64) -> Proposal {
     let mut request = node.proposal(FRIEND, ids::ALLOWANCE, nonce);
     let now = node.now.0;
     request.authorization.acceptance_deadline_ms = UnixMillis(now + 1000);
     request.authorization.terminal_deadline_ms = UnixMillis(now + 4000);
     request.authorization.delivery_deadline_ms = UnixMillis(now + 5000);
     request.signature = FRIEND.node_key().sign_digest(request.work()).unwrap();
+    request
+}
+async fn end(node: &mut TestNode, request: &Proposal, usage: Usage, fault: bool) {
+    node.dispatch(FRIEND, ids::FRIEND_GRANT, request)
+        .await
+        .unwrap();
+    node.finish(request, usage, fault).await;
+}
+async fn settle(node: &mut TestNode, nonce: u64, usage: Usage, fault: bool) {
+    let request = proposal(node, nonce);
     node.accept(FRIEND, ids::FRIEND_GRANT, &request)
         .await
         .unwrap();
-    node.dispatch(FRIEND, ids::FRIEND_GRANT, &request)
-        .await
-        .unwrap();
-    node.finish(&request, usage, fault).await;
+    end(node, &request, usage, fault).await;
 }
 fn quarantined(node: &TestNode) -> bool {
     node.store
@@ -118,30 +132,70 @@ async fn unverified_results_pause_their_own_grant_and_a_success_does_not_reset_t
         );
         assert_eq!(
             error.to_string(),
-            "this grant's jobs in flight and its jobs that ended without verified usage today reach three; it accepts more as jobs finish or the UTC day ends"
+            "this grant had jobs end without verified usage today; until the UTC day ends, those jobs and its jobs in flight may not exceed three"
         );
         assert_eq!(node.snapshot(), before);
     }
 }
 
-/// Two unverified jobs settled, then several started at once: only one more
-/// is admitted, so no more than three can end unverified in the day.
+/// With concurrency N, k of a grant's jobs ended unverified today and some
+/// in flight, the next job is admitted while no job has ended unverified and
+/// fewer than N run; after one has, only while those and the jobs in flight
+/// stay under three.
 #[tokio::test]
-async fn jobs_in_flight_hold_places_in_the_daily_allowance() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Responses).await;
-    for nonce in 1..=2 {
-        settle(&mut node, nonce, Usage::Unknown, true).await;
+async fn unverified_jobs_today_limit_jobs_in_flight_and_concurrency_does_otherwise() {
+    enum Next {
+        Admitted,
+        Concurrency,
+        Unverified,
     }
-    let started = node.proposal(FRIEND, ids::ALLOWANCE, 3);
-    node.accept(FRIEND, ids::FRIEND_GRANT, &started)
-        .await
-        .unwrap();
-    let concurrent = node.proposal(FRIEND, ids::ALLOWANCE, 4);
-    assert_err!(
-        node.accept(FRIEND, ids::FRIEND_GRANT, &concurrent).await,
-        NodeStoreError::Grant(GrantError::Unverified)
-    );
+    for (k, in_flight, n, next) in [
+        (0_u16, 15_u16, 16_u16, Next::Admitted),
+        (0, 16, 16, Next::Concurrency),
+        (0, 3, 4, Next::Admitted),
+        (1, 1, 16, Next::Admitted),
+        (1, 2, 16, Next::Unverified),
+        (1, 15, 16, Next::Unverified),
+        (2, 0, 16, Next::Admitted),
+        (3, 0, 16, Next::Unverified),
+        (16, 0, 16, Next::Unverified),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let allowance = Allowance::responses(ids::ALLOWANCE, FRIEND).with_concurrency(n);
+        let mut node = fixture_with(directory.path(), Profile::Responses, allowance).await;
+        // All start before any ends, as an agent's parallel jobs do.
+        let mut started = Vec::new();
+        for nonce in 1..=k + in_flight {
+            let request = proposal(&node, u64::from(nonce));
+            node.accept(FRIEND, ids::FRIEND_GRANT, &request)
+                .await
+                .unwrap();
+            started.push(request);
+        }
+        for request in &started[..usize::from(k)] {
+            end(&mut node, request, Usage::Unknown, true).await;
+        }
+        let request = proposal(&node, 1000);
+        let result = node.accept(FRIEND, ids::FRIEND_GRANT, &request).await;
+        let case = (k, in_flight, n);
+        match next {
+            Next::Admitted => assert!(result.is_ok(), "{case:?}: {result:?}"),
+            Next::Concurrency => assert!(
+                matches!(
+                    result,
+                    Err(NodeStoreError::Refused(Refusal {
+                        why: Why::Limit(Meter::Requests, Window::Held, l),
+                        ..
+                    })) if l == u64::from(n)
+                ),
+                "{case:?}: {result:?}"
+            ),
+            Next::Unverified => assert!(
+                matches!(result, Err(NodeStoreError::Grant(GrantError::Unverified))),
+                "{case:?}: {result:?}"
+            ),
+        }
+    }
 }
 
 #[tokio::test]

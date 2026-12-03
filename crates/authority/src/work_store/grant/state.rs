@@ -48,9 +48,11 @@ pub struct State {
     unverified: BTreeMap<GrantId, (u64, u16)>,
 }
 /// Jobs a grant may settle without verified usage in one UTC day before it
-/// accepts no more until the day ends. A verified job does not reset it, and
-/// each job in flight holds a place, so at most this many unverified jobs
-/// exist per grant per day and at most this many run at once.
+/// accepts no more until the day ends; a verified job does not reset it.
+/// Until a grant's first such job today, its budget's `max_in_flight` alone
+/// bounds its jobs in flight; after it, each job in flight holds one of the
+/// remaining places. So a grant of concurrency N has at most max(N, this)
+/// unverified jobs per day: N in flight may all fail before the first settles.
 pub const MAX_UNVERIFIED_PER_DAY: u16 = 3;
 /// A verified overrun of the signed output cap quarantines a resource for
 /// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
@@ -645,22 +647,24 @@ impl State {
                 execution.replay(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
-                // Jobs in flight may each still end unverified, so they hold a
-                // place in the day's allowance, as each holds an input token.
+                // Once a job of this grant ended unverified today, each job in
+                // flight may too, so it holds one of the day's remaining places.
                 if !replay {
                     let settled = self
                         .unverified
                         .get(&a.grant_id)
                         .filter(|(day, _)| *day == Window::Day.id(now.0))
                         .map_or(0, |(_, count)| usize::from(*count));
-                    let in_flight: usize = self
-                        .channels
-                        .values()
-                        .filter(|c| c.funding.grant == a.grant_id)
-                        .map(|c| c.book.jobs().count())
-                        .sum();
-                    if settled + in_flight >= usize::from(MAX_UNVERIFIED_PER_DAY) {
-                        return Err(GrantError::Unverified.into());
+                    if settled > 0 {
+                        let in_flight: usize = self
+                            .channels
+                            .values()
+                            .filter(|c| c.funding.grant == a.grant_id)
+                            .map(|c| c.book.jobs().count())
+                            .sum();
+                        if settled + in_flight >= usize::from(MAX_UNVERIFIED_PER_DAY) {
+                            return Err(GrantError::Unverified.into());
+                        }
                     }
                 }
                 self.mount(a.grant_id, client)?;

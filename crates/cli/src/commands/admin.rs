@@ -90,6 +90,11 @@ pub struct ShareArgs {
     /// resource.
     #[arg(long)]
     pub input_tokens_per_day: Option<std::num::NonZeroU64>,
+    /// Jobs the contact may run at once, for example one per agent and
+    /// subagent. Each job in flight may end without verified usage before the
+    /// first such job settles, so this is the share's exposure to unpaid input.
+    #[arg(long, default_value_t = std::num::NonZeroU16::MIN)]
+    pub max_in_flight: std::num::NonZeroU16,
     /// The longest one job may run, e.g. `15m` (default: the resource's
     /// execution timeout).
     #[arg(long, value_parser = crate::commands::transact::duration)]

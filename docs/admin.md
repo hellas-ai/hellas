@@ -395,7 +395,8 @@ when more than one is paired. Each recipient gets one pool per upstream account,
 so sharing another resource on that account uses the same quota. The allowance
 and Auth grant identify the recipient and resource within the authority. The
 command creates the pool under the account, then a subject budget with the supplied limits
-and one job in flight. The allowance admits only that resource, including its
+and `--max-in-flight` jobs at once (default 1; a coding agent with subagents needs one
+per agent). The allowance admits only that resource, including its
 configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
 to apply.
@@ -627,8 +628,11 @@ still have had all its input processed, so it is charged its output reservation 
 at least its own request size in input tokens; a vendor refusal of the request (HTTP
 4xx) is the caller's error and is charged one request. A grant whose jobs end without
 verified usage three times in a UTC day accepts no more that day; a verified job does
-not reset the count, each job in flight holds one of the three places, and other grants
-of the resource are not affected. A job that fails before the upstream produced any
+not reset the count, and other grants of the resource are not affected. Until the first
+such job of the day, only the share's concurrency bounds its jobs in flight; after it,
+each job in flight holds one of the remaining places. A share of concurrency N therefore
+has at most max(N, 3) such jobs a day, each up to a context window of unpaid input:
+concurrency is the owner's exposure lever. A job that fails before the upstream produced any
 response (unreachable, or an HTTP 5xx) did no work and is charged one request. A metered
 HTTP request must use the resource's response cap, so it cannot cut usage off.
 

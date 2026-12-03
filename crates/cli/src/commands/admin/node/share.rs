@@ -38,7 +38,7 @@ where
                         "--requests-per-day and --input-tokens-per-day are given together"
                     ),
                 },
-                max_in_flight: std::num::NonZeroU16::MIN,
+                max_in_flight: request.max_in_flight,
                 max_job: request.max_job,
             }],
             allow_any_program: request.knowingly_unsafe,
