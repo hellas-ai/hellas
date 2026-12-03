@@ -24,7 +24,6 @@ pub(crate) use settlement::{recover_close, settle_attempt};
 type Result<T, E = PaidClientError> = std::result::Result<T, E>;
 use crate::client_owner::ClientOwner;
 use crate::work_link::WorkLink as ProviderDialer;
-use hellas_chain::LightClient as _;
 use hellas_chain::client::RemoteLightClient;
 use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
@@ -735,13 +734,11 @@ impl PaidWorkSession {
         // at that cursor before the readiness read: a source below it is
         // refused by the journal's own height guard, and waiting for the
         // same fast source to catch up would never mount.
-        // One unretried read: a source that cannot report its tip, or whose tip
-        // regressed below state it already proved, is reselected like one that is
-        // merely behind, rather than retried until the open deadline.
+        // Recheck the applied checkpoint on the selected source. Its archive
+        // can already contain blocks the executor has yet to apply.
         let channel_floor = mounted.state().cursor().0;
-        let tip = remote.get_latest_block().await;
-        let (mut remote, chain) = if !matches!(&tip, Ok(Some(block)) if block.height >= channel_floor)
-        {
+        let applied = crate::client_chain::applied_height(&remote).await;
+        let (mut remote, chain) = if !matches!(applied, Ok(height) if height >= channel_floor) {
             let remote =
                 crate::client_chain::connect_at(config, read_timeout, channel_floor).await?;
             let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);

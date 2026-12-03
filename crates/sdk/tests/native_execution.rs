@@ -1619,7 +1619,7 @@ async fn paid_finish(case: PaidScenario) {
             hellas_sdk::paid_client::PaidClientError::Query(
                 hellas_chain::QueryError::ReadUnavailableTimeout { timeout, reason }
             ) if *timeout == source_timeout
-                && reason.contains("chain is at height 2 but the journal requires ")
+                && reason.contains("applied state is at height 2 but the journal requires ")
         ),
         "expected a below-floor source timeout: {error}",
     );

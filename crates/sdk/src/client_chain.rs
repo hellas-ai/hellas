@@ -65,6 +65,14 @@ impl Deadline {
     }
 }
 
+pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, QueryError> {
+    client
+        .get_applied_finalized_block(hellas_chain::FinalizedBlockQuery::Latest)
+        .await?
+        .map(|block| block.snapshot.height)
+        .ok_or_else(|| QueryError::StateUnavailable("chain has no applied checkpoint".into()))
+}
+
 /// [`connect_at`] within a deadline that earlier stages may have partly spent.
 /// It returns `ReadUnavailableTimeout` only when that deadline expires.
 pub(crate) async fn connect_until(
@@ -94,13 +102,10 @@ pub(crate) async fn connect_until(
                         {
                             return Err(invalid(stale_reason(config)));
                         }
-                        let latest = client.get_latest_block().await?.ok_or_else(|| {
-                            QueryError::StateUnavailable("chain is catching up".into())
-                        })?;
-                        if latest.height < min_height {
+                        let height = applied_height(&client).await?;
+                        if height < min_height {
                             return Err(QueryError::StateUnavailable(format!(
-                                "chain is at height {} but the journal requires {min_height}",
-                                latest.height
+                                "applied state is at height {height} but the journal requires {min_height}"
                             )));
                         }
                         Ok(client)

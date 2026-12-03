@@ -11,7 +11,8 @@ pub(super) struct Source {
     pub tips_unavailable: Arc<AtomicBool>,
     tip_refusals: Arc<tokio::sync::Semaphore>,
     pub attempts: Arc<AtomicUsize>,
-    pub replay: Arc<AtomicU64>,
+    archive_replay: Arc<AtomicU64>,
+    applied_replay: Arc<AtomicU64>,
     pub forged: Arc<AtomicBool>,
     pub connections: Arc<AtomicUsize>,
     /// Latency injected into source selection only.
@@ -39,9 +40,11 @@ impl hellas_chain::LightClient for Source {
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
     forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
     forward!(get_validators() -> Vec<String>);
-    forward!(get_consensus_info() -> ConsensusInfo);
-    async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
+    async fn get_consensus_info(&self) -> Result<ConsensusInfo, QueryError> {
         tokio::time::sleep(self.delay).await;
+        self.local.get_consensus_info().await
+    }
+    async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
         Ok(self
             .get_finalized_block(FinalizedBlockQuery::Latest)
             .await?
@@ -55,7 +58,7 @@ impl hellas_chain::LightClient for Source {
             self.tip_refusals.add_permits(1);
             return Err(QueryError::Remote("injected RPC Unavailable".into()));
         }
-        let height = self.replay.load(Ordering::SeqCst);
+        let height = self.archive_replay.load(Ordering::SeqCst);
         let query = if height > 0 && query == FinalizedBlockQuery::Latest {
             FinalizedBlockQuery::Height(height)
         } else {
@@ -77,7 +80,7 @@ impl hellas_chain::LightClient for Source {
             self.tip_refusals.add_permits(1);
             return Err(QueryError::Remote("injected RPC Unavailable".into()));
         }
-        let height = self.replay.load(Ordering::SeqCst);
+        let height = self.applied_replay.load(Ordering::SeqCst);
         let query = if height > 0 && query == FinalizedBlockQuery::Latest {
             FinalizedBlockQuery::Height(height)
         } else {
@@ -141,7 +144,7 @@ impl Relays {
         Self::start_at(devnet, 0, std::time::Duration::ZERO).await
     }
 
-    /// A relay group that answers `Latest` at `replay` and takes `delay`
+    /// A relay group with its applied state at `replay` and complete archive. It takes `delay`
     /// before reporting its consensus identity, so a test can put a fast
     /// stale group beside a slower current one.
     pub async fn start_at(devnet: &Devnet, replay: u64, delay: std::time::Duration) -> Self {
@@ -151,7 +154,8 @@ impl Relays {
             tips_unavailable: Arc::new(AtomicBool::new(false)),
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
-            replay: Arc::new(AtomicU64::new(replay)),
+            archive_replay: Arc::new(AtomicU64::new(0)),
+            applied_replay: Arc::new(AtomicU64::new(replay)),
             forged: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(AtomicUsize::new(0)),
             delay,
@@ -245,8 +249,8 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     let tip = devnet.height();
     assert!(tip > 1, "the fixture finalizes more than one block");
     let behind = tip - 1;
-    // Every responsive relay now answers Latest with an older finalized block.
-    relays.source.replay.store(behind, Ordering::SeqCst);
+    // Each archive has the tip, but every executor is still a block behind.
+    relays.source.applied_replay.store(behind, Ordering::SeqCst);
     assert!(
         matches!(
             hellas_sdk::client_chain::connect_at(&config, Duration::from_millis(300), tip).await,
@@ -259,9 +263,19 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
         .expect("a source that serves the journal height is selected");
     assert_eq!(
         selected.get_latest_block().await.unwrap().unwrap().height,
+        tip
+    );
+    assert_eq!(
+        selected
+            .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .height,
         behind
     );
-    relays.source.replay.store(0, Ordering::SeqCst);
+    relays.source.applied_replay.store(0, Ordering::SeqCst);
     let current = hellas_sdk::client_chain::connect_at(&config, Duration::from_secs(5), tip)
         .await
         .expect("the same sources serve the current tip");
@@ -654,7 +668,14 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
         .unwrap();
     session.shutdown().await;
     drop(session);
-    case.relays.source.replay.store(height, Ordering::SeqCst);
+    case.relays
+        .source
+        .archive_replay
+        .store(height, Ordering::SeqCst);
+    case.relays
+        .source
+        .applied_replay
+        .store(height, Ordering::SeqCst);
     {
         let options = case.options.clone();
         let gate = ObservationGate {
@@ -715,7 +736,8 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
         drop(recovered);
         *case.relays.source.observation_gate.lock().unwrap() = None;
         gate.release.close();
-        case.relays.source.replay.store(0, Ordering::SeqCst);
+        case.relays.source.archive_replay.store(0, Ordering::SeqCst);
+        case.relays.source.applied_replay.store(0, Ordering::SeqCst);
         case.devnet.keep_certifying();
         let mut reopened = PaidWorkSession::open(
             case.options.clone(),
