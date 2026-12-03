@@ -308,12 +308,12 @@ async fn same_work_policy_uses_the_selected_resources_https_bounds() {
         admission.contract = hellas_rpc::FetchContract::http().unwrap();
     }
     large.responses = None;
-    large.https = Some(chat_resource("https://glm.test", 8));
+    large.http = Some(chat_resource("https://glm.test", 8));
     let mut small = large.clone();
     small.resource = ResourceId(Digest::hash(b"smaller output"));
     small.name = "small".into();
     small.revision = Revision(1);
-    small.https.as_mut().unwrap().max_output_tokens = 4;
+    small.http.as_mut().unwrap().max_output_tokens = 4;
     for resource in [&large, &small] {
         store
             .configure_resource(resource.clone(), now)

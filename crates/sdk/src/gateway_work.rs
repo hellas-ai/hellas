@@ -7,7 +7,7 @@ use crate::grant_client::GrantClientError;
 use crate::job::{Job, JobError, JobInput};
 use futures::{future::BoxFuture, stream::BoxStream};
 use hellas_authority::model::grant::records::GrantPolicy;
-use hellas_authority::model::grant::resource::HttpsResource;
+use hellas_authority::model::grant::resource::HttpResource;
 use hellas_gateway::{
     ComputeEvent, PaymentRequired, WorkEvent, WorkExecutionBackend, WorkFetchRequest,
     WorkGatewayBusy, WorkGatewayError, WorkOutputStream, WorkShutdownError,
@@ -357,13 +357,13 @@ impl WorkRequest {
     }
 
     /// The one input `policy` admits for this request. A Fetch tries each
-    /// Fetch contract of `policy`; an HTTPS body is first repaired under
-    /// `https`, a complete HTTPS job's body too. Two admitting contracts are
+    /// Fetch contract of `policy`; an HTTP body is first repaired under
+    /// `http`, a complete HTTP job's body too. Two admitting contracts are
     /// refused, never chosen between.
     pub fn admitted(
         &self,
         policy: &InvocationPolicy,
-        https: Option<&HttpsResource>,
+        http: Option<&HttpResource>,
         assurance: hellas_rpc::Assurance,
         retain: bool,
     ) -> Result<JobInput, JobError> {
@@ -371,14 +371,14 @@ impl WorkRequest {
             WorkRequest::Job(input, _) => {
                 let mut input = input.clone();
                 if let (
-                    Some(https),
+                    Some(http),
                     JobInput::Fetch {
                         contract, request, ..
                     },
-                ) = (https, &mut input)
+                ) = (http, &mut input)
                     && contract.schema() == hellas_rpc::FetchSchema::HttpV1
                 {
-                    *request = repair(https, request)?;
+                    *request = repair(http, request)?;
                 }
                 input.admits(policy, retain)?;
                 return Ok(input);
@@ -396,9 +396,9 @@ impl WorkRequest {
         let mut admitted = None;
         let mut refusal = None;
         for contract in contracts {
-            let body = match https {
-                Some(https) if contract.schema() == hellas_rpc::FetchSchema::HttpV1 => {
-                    repair(https, &request.body)?
+            let body = match http {
+                Some(http) if contract.schema() == hellas_rpc::FetchSchema::HttpV1 => {
+                    repair(http, &request.body)?
                 }
                 _ => request.body.clone(),
             };
@@ -425,13 +425,14 @@ impl WorkRequest {
     }
 }
 
-/// An HTTPS body completed under the granted resource's template.
-fn repair(https: &HttpsResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
-    let mut http = HttpFetchRequest::decode(body).map_err(|e| JobError::Invalid(e.to_string()))?;
-    https
-        .prepare(&mut http)
+/// An HTTP body completed under the granted resource's template.
+fn repair(resource: &HttpResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
+    let mut request =
+        HttpFetchRequest::decode(body).map_err(|e| JobError::Invalid(e.to_string()))?;
+    resource
+        .prepare(&mut request)
         .map_err(|e| JobError::Invalid(e.to_string()))?;
-    Ok(serde_json::to_vec(&http)?)
+    Ok(serde_json::to_vec(&request)?)
 }
 
 /// A runtime backend and its shared scheduling state.
@@ -723,7 +724,7 @@ impl Backend {
     fn job(&self, request: &WorkRequest) -> Result<Job, ExecutionError> {
         use hellas_rpc::Assurance::ProducerSigned;
         let local_policy;
-        let (policy, https, assurance, price, paid) = match &self.state {
+        let (policy, http, assurance, price, paid) = match &self.state {
             BackendState::Unavailable(error) => {
                 return Err(std::io::Error::other(error.clone()).into());
             }
@@ -739,7 +740,7 @@ impl Backend {
             BackendState::Fetch { policy, .. } => (policy, None, ProducerSigned, 0, false),
             BackendState::Grant(grant) => (
                 &grant.policy.invocation_policy,
-                grant.policy.https.as_ref(),
+                grant.policy.http.as_ref(),
                 grant.options.target.trust().required_assurance,
                 0,
                 false,
@@ -752,7 +753,7 @@ impl Backend {
                 true,
             ),
         };
-        let input = request.admitted(policy, https, assurance, paid)?;
+        let input = request.admitted(policy, http, assurance, paid)?;
         Ok(Job::from_input(price, input)?)
     }
 
@@ -779,7 +780,7 @@ pub fn grant_routes(
     id: &str,
     model: Option<&str>,
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
-    if policy.https.is_some() {
+    if policy.http.is_some() {
         let (service, method, routes) = policy_http_routes(policy)?;
         return Ok(routes
             .into_iter()
@@ -858,16 +859,16 @@ fn sealed_routes(
         })
 }
 
-/// A granted HTTPS resource as HTTP presentation routes on its one sealed route.
+/// A granted HTTP resource as HTTP presentation routes on its one sealed route.
 fn policy_http_routes(
     policy: &GrantPolicy,
 ) -> Result<(String, String, Vec<hellas_gateway::HttpRoute>), WorkGatewayError> {
     let unsealed = || {
         rejected(std::io::Error::other(
-            "the HTTPS resource seals no one route",
+            "the HTTP resource seals no one route",
         ))
     };
-    let template = policy.https.as_ref().ok_or_else(unsealed)?;
+    let template = policy.http.as_ref().ok_or_else(unsealed)?;
     let mut sealed = sealed_routes(policy, hellas_rpc::FetchSchema::HttpV1);
     let (service, method) = sealed.next().ok_or_else(unsealed)?;
     if sealed.any(|route| route != (service, method)) {
@@ -884,7 +885,7 @@ fn policy_http_routes(
                     path: http_route_path(path).into(),
                     method: verb.clone(),
                     url: format!("{}{}", template.origin, path),
-                    tls: Some(template.tls.clone()),
+                    tls: template.tls.clone(),
                     headers: vec![],
                     max_response_bytes: template.max_response_bytes,
                     models: template

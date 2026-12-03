@@ -191,11 +191,13 @@ pub enum TemplateError {
         "request asks for vendor storage, stored state or an unstreamed response, which no shared Responses resource allows"
     )]
     Fixed,
-    #[error("HTTPS origin mismatch")]
+    #[error("request origin (scheme, host and port) differs from the resource's")]
     Origin,
-    #[error("HTTPS path or method mismatch")]
+    #[error("request path, query or method is outside the resource")]
     PathMethod,
-    #[error("HTTPS trust roots or pins mismatch")]
+    #[error(
+        "request TLS terms differ from the resource's: HTTPS needs its exact trust roots and pins, plain HTTP has none"
+    )]
     Tls,
     #[error("invalid request headers")]
     Headers,

@@ -691,8 +691,8 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         initial.revision = Revision(2);
         let policy = &mut initial.policies[0];
         policy.revision.0 += 1;
-        use_https(policy, chat_resource("https://meter.test", 8));
-        policy.https.as_mut().unwrap().accounting =
+        use_http(policy, chat_resource("https://meter.test", 8));
+        policy.http.as_mut().unwrap().accounting =
             crate::model::grant::resource::AccountingProfile::None;
         store
             .configure_resource(policy.clone(), UnixMillis(1000))
@@ -712,7 +712,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         if revoke {
             def.enabled = false;
         } else {
-            def.policies[0].https.as_mut().unwrap().accounting =
+            def.policies[0].http.as_mut().unwrap().accounting =
                 crate::model::grant::resource::AccountingProfile::OpenaiChat;
         }
         if !revoke {

@@ -54,6 +54,16 @@ and credential headers on plaintext requests are rejected with
 Gateway routes resolve omitted TLS settings when validated: HTTPS uses public
 WebPKI and HTTP uses no TLS. Explicit TLS settings on an HTTP route are rejected.
 
+A shared or sold resource (`kind.http` in the daemon document) follows the same
+rule: its `tls` is present exactly when its origin is HTTPS, and a plain HTTP
+origin's host must be in its backend's `plain_http_hosts`, or the configuration
+is refused. A grant request must use the resource's origin, scheme included, and
+its exact TLS terms or none, so a recipient cannot steer the provider to another
+host or downgrade an HTTPS resource. A recipient of a plain HTTP resource can
+verify what it asked for and that the provider signed the transcript, but not
+that the bytes came from the upstream: the provider and its network path could
+change them.
+
 The operator configures credential scopes separately:
 
 ```json

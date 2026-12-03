@@ -268,7 +268,7 @@ port: 0, backends: vec!["missing".into()] });
 #[tokio::test]
 async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_one() {
     use crate::daemon_config::{Backend, BackendKind};
-    use hellas_authority::test_support::{Allowance, chat_resource, ids, use_https};
+    use hellas_authority::test_support::{Allowance, chat_resource, ids, use_http};
     use hellas_channel::test_support::{
         actors::{FRIEND, PROVIDER},
         backend::{Backend as Fake, Completion, Reply},
@@ -297,7 +297,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
             ("second", 6, Completion::Immediate),
         ] {
             let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-            use_https(&mut allowance.definition.policies[0], template.clone());
+            use_http(&mut allowance.definition.policies[0], template.clone());
             let host = crate::test_support::Host::builder()
                 .with_transport_key(key)
                 .with_allowance(allowance)
@@ -364,7 +364,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
                                     path: template.paths[0].clone(),
                                     method: "POST".into(),
                                     url: format!("{}{}", template.origin, template.paths[0]),
-                                    tls: Some(template.tls.clone()),
+                                    tls: template.tls.clone(),
                                     headers: vec![],
                                     max_response_bytes: template.max_response_bytes,
                                     models: None,
@@ -748,16 +748,16 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
         .add_upstream("api", "https://api.example", Some("key".into()))
         .unwrap();
     document.add_upstream_model("model", "api").unwrap();
-    let https = hellas_authority::model::grant::resource::HttpsResource {
+    let http = hellas_authority::model::grant::resource::HttpResource {
         queries: Default::default(),
         origin: "https://api.example".into(),
         paths: vec!["/v1/responses".into()],
         methods: vec!["POST".into()],
         account_backed: true,
-        tls: hellas_rpc::http_fetch::HttpTls {
+        tls: Some(hellas_rpc::http_fetch::HttpTls {
             roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
-        },
+        }),
         accounting: hellas_authority::model::grant::resource::AccountingProfile::None,
         max_output_tokens: 0,
         max_response_bytes: 1 << 20,
@@ -766,7 +766,7 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
     document.resources.push(crate::daemon_config::Resource::new(
         "model".into(),
         "api".into(),
-        crate::daemon_config::ResourceKind::Https { https },
+        crate::daemon_config::ResourceKind::Http { http },
     ));
     document.listeners.insert(
         "work".into(),

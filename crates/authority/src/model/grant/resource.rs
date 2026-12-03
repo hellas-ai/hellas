@@ -1,5 +1,6 @@
-//! An operator's HTTPS template. Repair belongs to the signing client; a
-//! provider only compares the already signed request with these terms.
+//! An operator's HTTP template, with TLS terms when its origin is HTTPS.
+//! Repair belongs to the signing client; a provider only compares the already
+//! signed request with these terms.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, MAX_HTTP_RESPONSE_BYTES};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 pub use crate::model::http_usage::AccountingProfile;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
 
-/// Exact model identifiers allowed on one existing HTTPS path.
+/// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathModelPolicy {
@@ -18,7 +19,7 @@ pub struct PathModelPolicy {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HttpsResource {
+pub struct HttpResource {
     pub origin: String,
     pub paths: Vec<String>,
     /// Exact serialized queries required on listed paths. Other paths are query-free.
@@ -27,7 +28,10 @@ pub struct HttpsResource {
     pub methods: Vec<String>,
     /// Consent metadata: at least one allowed request uses a provider credential.
     pub account_backed: bool,
-    pub tls: HttpTls,
+    /// Present exactly when the origin is HTTPS. A plain HTTP origin must be
+    /// one of its provider's `plain_http_hosts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<HttpTls>,
     pub accounting: AccountingProfile,
     pub max_output_tokens: u64,
     pub max_response_bytes: u32,
@@ -35,17 +39,22 @@ pub struct HttpsResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy: Option<Vec<PathModelPolicy>>,
 }
-impl HttpsResource {
+impl HttpResource {
     pub fn validate(&self) -> Result<(), TemplateError> {
         let url = url::Url::parse(&self.origin).map_err(|_| TemplateError::Origin)?;
-        if url.scheme() != "https"
+        if !matches!(url.scheme(), "https" | "http")
             || url.origin().ascii_serialization() != self.origin
             || !url.username().is_empty()
             || url.password().is_some()
         {
             return Err(TemplateError::Origin);
         }
-        self.tls.validate()?;
+        if (url.scheme() == "https") != self.tls.is_some() {
+            return Err(TemplateError::Tls);
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
+        }
         if self.paths.is_empty()
             || self.paths.len() > 32
             || self.methods.is_empty()
@@ -119,7 +128,7 @@ impl HttpsResource {
             method: self.methods[0].clone(),
             headers: vec![],
             body_base64: String::new(),
-            tls: Some(self.tls.clone()),
+            tls: self.tls.clone(),
             max_response_bytes: self.max_response_bytes,
         };
         sample.validate()?;
@@ -142,7 +151,7 @@ impl HttpsResource {
         {
             return Err(TemplateError::PathMethod);
         }
-        if request.tls.as_ref() != Some(&self.tls) {
+        if request.tls != self.tls {
             return Err(TemplateError::Tls);
         }
         if request

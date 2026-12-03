@@ -661,7 +661,7 @@ pub(super) fn resource_charge(
         {
             resource.matches(signed.body.as_bytes())?
         } else if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
-            && let Some(resource) = &policy.https
+            && let Some(resource) = &policy.http
         {
             let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
                 .map_err(|_| GrantError::Malformed)?;

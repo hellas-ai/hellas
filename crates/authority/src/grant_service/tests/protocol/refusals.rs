@@ -35,7 +35,7 @@ impl Case {
             }]);
         }
         let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-        use_https(&mut allowance.definition.policies[0], resource.clone());
+        use_http(&mut allowance.definition.policies[0], resource.clone());
         allowance.definition.enabled = self != Self::Paused;
         let mut node = Node::bootstrap(path)
             .with_allowance(allowance)
@@ -85,7 +85,7 @@ impl Case {
                     method: "POST".into(),
                     headers: vec![],
                     body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
-                    tls: Some(resource.tls),
+                    tls: resource.tls,
                     max_response_bytes: 4096,
                 };
                 match self {

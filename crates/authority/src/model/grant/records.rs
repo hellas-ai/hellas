@@ -114,7 +114,7 @@ pub struct GrantPolicy {
     pub backend_evaluator: Option<String>,
     #[serde(with = "policy_bytes")]
     pub invocation_policy: InvocationPolicy,
-    pub https: Option<super::resource::HttpsResource>,
+    pub http: Option<super::resource::HttpResource>,
     pub responses: Option<hellas_rpc::protocol::invocation::responses::ResponsesResource>,
     pub pricing: super::pricing::Pricing,
 }
@@ -207,16 +207,16 @@ impl GrantPolicy {
         let responses = fetch
             .iter()
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1);
-        let https = fetch
+        let http = fetch
             .iter()
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::HttpV1);
         if responses != self.responses.is_some()
-            || https != self.https.is_some()
+            || http != self.http.is_some()
             || fetch.iter().any(|a| a.responses.is_some())
         {
             return Err(GrantError::Malformed);
         }
-        if (self.responses.is_some() || self.https.is_some())
+        if (self.responses.is_some() || self.http.is_some())
             && fetch
                 .iter()
                 .any(|a| !matches!(a.route, FetchRoutePolicy::SealedRoute { .. }))
@@ -226,7 +226,7 @@ impl GrantPolicy {
         if let Some(resource) = &self.responses {
             resource.validate().map_err(|_| GrantError::Malformed)?;
         }
-        if let Some(resource) = &self.https {
+        if let Some(resource) = &self.http {
             resource.validate().map_err(|_| GrantError::Malformed)?;
         }
 
@@ -241,7 +241,7 @@ impl GrantPolicy {
             Meter::InputTokens | Meter::OutputTokens => {
                 self.responses.is_some()
                     || self
-                        .https
+                        .http
                         .as_ref()
                         .is_some_and(|r| r.accounting != super::resource::AccountingProfile::None)
             }
@@ -280,7 +280,7 @@ impl GrantDef {
                 Admission::Compute(_) => false,
                 Admission::Fetch { admission } => {
                     admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-                        || policy.https.as_ref().is_none_or(|r| r.account_backed)
+                        || policy.http.as_ref().is_none_or(|r| r.account_backed)
                 }
             });
             if !self.allow_account_backed && account_backed {

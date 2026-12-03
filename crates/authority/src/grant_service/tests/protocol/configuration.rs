@@ -62,7 +62,7 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
     let mut def = store.state().grant(GrantId([1; 16])).unwrap().clone();
     def.revision.0 += 1;
     def.policies[0].revision.0 += 1;
-    use_https(&mut def.policies[0], chat_resource("https://glm.test", 8));
+    use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
     let mut resource = def.policies[0].clone();
     store
         .configure_resource(resource.clone(), UnixMillis(1000))

@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
     hellas_authority::test_support::chat_resource, hellas_authority::test_support::ids,
-    hellas_authority::test_support::use_https, hellas_channel::test_support::actors::FRIEND,
+    hellas_authority::test_support::use_http, hellas_channel::test_support::actors::FRIEND,
     hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::assert_err,
 };
 
@@ -31,7 +31,7 @@ fn inspect_chat(request: &hellas_rpc::fetch::FetchInput) {
 struct Fixture {
     host: crate::test_support::Host,
     gateway: Arc<ExecutorGateway>,
-    template: HttpsResource,
+    template: HttpResource,
     remote: crate::test_support::RemoteHost,
 }
 #[derive(Clone, Copy)]
@@ -94,7 +94,7 @@ impl FixtureBuilder {
         let template = chat_resource("https://private.fixture", 6);
         let resource = &mut allowance.definition.policies[0];
         resource.name = "chat".into();
-        use_https(resource, template.clone());
+        use_http(resource, template.clone());
         if self.two_resources {
             let mut second = resource.clone();
             second.resource =
@@ -268,7 +268,7 @@ impl Fixture {
             method: "POST".into(),
             headers: vec![],
             body_base64: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
-            tls: Some(template.tls.clone()),
+            tls: template.tls.clone(),
             max_response_bytes: template.max_response_bytes,
         };
         WorkFetchRequest {
@@ -380,7 +380,7 @@ async fn resource_repair_precedes_client_signing() {
     };
     let route = &targets["test"].route;
     assert_eq!(route.max_response_bytes, 4096);
-    assert_eq!(route.tls, Some(fixture.template.tls.clone()));
+    assert_eq!(route.tls, fixture.template.tls.clone());
     fixture.result(None).await.unwrap();
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
     fixture.shutdown().await;
@@ -516,13 +516,13 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
         let fixture = Fixture::builder().build().await;
         let mut policy = fixture.host.allowance.policies[0].clone();
         policy.revision.0 += 1;
-        let https = policy.https.as_mut().unwrap();
+        let http = policy.http.as_mut().unwrap();
         match change {
-            0 => https.origin = "https://changed.fixture".into(),
-            1 => https.tls.spki_sha256.push("00".repeat(32)),
-            2 => https.max_output_tokens = 3,
-            3 => https.paths = vec!["/changed".into()],
-            _ => https.max_response_bytes = 128,
+            0 => http.origin = "https://changed.fixture".into(),
+            1 => http.tls.as_mut().unwrap().spki_sha256.push("00".repeat(32)),
+            2 => http.max_output_tokens = 3,
+            3 => http.paths = vec!["/changed".into()],
+            _ => http.max_response_bytes = 128,
         }
         let guard = fixture.backend().channel.session.lock().await;
         let mut stream = fixture
@@ -559,7 +559,7 @@ async fn https_policy_conversion_rejects_a_non_http_schema() {
 async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths() {
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
-    let template = policy.https.as_mut().unwrap();
+    let template = policy.http.as_mut().unwrap();
     template.paths.push("/health".into());
     template.model_policy = Some(vec![
         hellas_authority::model::grant::resource::PathModelPolicy {
@@ -584,7 +584,7 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
             .models
             .is_none()
     );
-    let template = policy.https.as_mut().unwrap();
+    let template = policy.http.as_mut().unwrap();
     template.paths = vec![
         "/a/v1/chat/completions".into(),
         "/b/v1/chat/completions".into(),
@@ -876,7 +876,7 @@ async fn single_signed_model_responses_route_tracks_continuation() {
         models: vec!["m".into()],
     }]);
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], template);
+    use_http(&mut allowance.definition.policies[0], template);
     let backend = Backend {
         finish: Completion::Immediate,
         reply: Reply::events(Reply::http(
@@ -951,7 +951,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     use crate::execution::{ExecutionAttempt, ExecutionTerms, Executor, stop_on};
     let template = chat_resource("https://private.fixture", 6);
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], template.clone());
+    use_http(&mut allowance.definition.policies[0], template.clone());
     let host = crate::test_support::Host::builder()
         .with_allowance(allowance)
         .with_backend(Backend {
@@ -972,7 +972,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         method: "POST".into(),
         headers: vec![],
         body_base64: STANDARD.encode(br#"{"messages":[],"max_tokens":6}"#),
-        tls: Some(template.tls.clone()),
+        tls: template.tls.clone(),
         max_response_bytes: template.max_response_bytes,
     };
     let input = WorkRequest::Fetch(WorkFetchRequest {
@@ -982,7 +982,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     })
     .admitted(
         &policy.invocation_policy,
-        policy.https.as_ref(),
+        policy.http.as_ref(),
         hellas_rpc::Assurance::ProducerSigned,
         false,
     )

@@ -126,7 +126,7 @@ impl OfferHost {
             "resource": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
             "account": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
             "revision": 1, "pricing": {"revision":1,"rates":null}, "name":"glm", "invocation_policy":invocation_policy.canonical_bytes().unwrap(),
-            "https":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
+            "http":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
                 "tls":{"roots":{"mode":"certificates","der_base64":[https.root_der]},"spki_sha256":[]},
                 "accounting":"openai-chat","max_output_tokens":8,"max_response_bytes":65536,
                 "model_policy":[{"path":"/v1/chat/completions","models":["m"]}]}
@@ -190,8 +190,8 @@ impl OfferHost {
                     .execution_timeout_ms
                     .try_into()
                     .unwrap(),
-                kind: hellas_sdk::daemon_config::ResourceKind::Https {
-                    https: resource.https.clone().unwrap(),
+                kind: hellas_sdk::daemon_config::ResourceKind::Http {
+                    http: resource.http.clone().unwrap(),
                 },
             }],
             machine: Some(ConfiguredBudget {

@@ -9,7 +9,7 @@ impl Compute {
         GrantPolicy {
             name: "compute".into(),
             responses: None,
-            https: None,
+            http: None,
             invocation_policy: hellas_channel::test_support::channel::work_policy(),
             ..policy()
         }

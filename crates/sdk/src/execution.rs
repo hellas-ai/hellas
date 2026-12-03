@@ -1022,7 +1022,7 @@ pub(crate) async fn run_grant(
     let input = request
         .admitted(
             &policy.invocation_policy,
-            policy.https.as_ref(),
+            policy.http.as_ref(),
             assurance,
             false,
         )

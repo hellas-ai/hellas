@@ -64,7 +64,7 @@ fn every_policy_term_changes_the_committed_identity() {
                 "http-0.0.2",
                 FetchSchema::HttpV1,
                 "driver",
-                FetchEgress::RequestHttps,
+                FetchEgress::RequestUrl,
             )
             .unwrap()
         },
@@ -73,7 +73,7 @@ fn every_policy_term_changes_the_committed_identity() {
                 "http-0.0.1",
                 FetchSchema::HttpV1,
                 "another-driver",
-                FetchEgress::RequestHttps,
+                FetchEgress::RequestUrl,
             )
             .unwrap()
         },
@@ -160,7 +160,7 @@ fn policy_is_bounded_canonical_and_has_no_compile_budget() {
     let bytes = p.canonical_bytes().unwrap();
     assert_eq!(
         p.content_id().unwrap().to_string(),
-        "737bd1662b216c6321dd20547af48d3f5f1540beec02da9f29f9b6799d9772fd"
+        "05feda82d6c95e5ee88cfcefd94fc06fbfbee5589241173b8d37d2693ed683cb"
     );
     assert_eq!(InvocationPolicy::from_canonical_bytes(&bytes).unwrap(), p);
     let mut trailing = bytes.clone();
@@ -398,7 +398,7 @@ fn fetch_inner_signature_and_outer_identity_are_both_required() {
                 "another-adaptor",
                 FetchSchema::HttpV1,
                 "driver",
-                FetchEgress::RequestHttps,
+                FetchEgress::RequestUrl,
             )
             .unwrap(),
         }

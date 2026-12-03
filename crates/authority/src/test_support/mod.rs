@@ -156,7 +156,7 @@ pub fn policy() -> GrantPolicy {
                 execution_timeout_ms: 10_000,
             },
         },
-        https: None,
+        http: None,
         pricing: crate::model::grant::pricing::Pricing {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
@@ -188,17 +188,19 @@ pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
     }
 }
 
-pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpsResource {
-    resource::HttpsResource {
+pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpResource {
+    resource::HttpResource {
         queries: Default::default(),
         origin: origin.into(),
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: false,
-        tls: hellas_rpc::http_fetch::HttpTls {
-            roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
-            spki_sha256: vec![],
-        },
+        tls: origin
+            .starts_with("https:")
+            .then(|| hellas_rpc::http_fetch::HttpTls {
+                roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
         accounting: resource::AccountingProfile::OpenaiChat,
         max_output_tokens,
         max_response_bytes: 4096,
@@ -206,14 +208,14 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpsRes
     }
 }
 
-pub fn use_https(policy: &mut GrantPolicy, resource: resource::HttpsResource) {
+pub fn use_http(policy: &mut GrantPolicy, resource: resource::HttpResource) {
     for admission in &mut policy.invocation_policy.admissions {
         if let Admission::Fetch { admission } = admission {
             admission.contract = hellas_rpc::FetchContract::http().unwrap();
         }
     }
     policy.responses = None;
-    policy.https = Some(resource);
+    policy.http = Some(resource);
 }
 pub const JOURNAL_AUTHORIZATION: hellas_auth::authority::GrantId = GrantId([237; 16]);
 pub async fn setup(
@@ -304,18 +306,18 @@ pub fn proposal_for(
     let def = store.state().grant(id).unwrap();
     let client = channel_client(subject_of(&key));
     let channel = store.state().channel_id(id, client).unwrap();
-    let environment = if def.policies[0].https.is_some() {
+    let environment = if def.policies[0].http.is_some() {
         hellas_rpc::FetchContract::http().unwrap()
     } else {
         test_responses_contract()
     };
-    let body = if let Some(resource) = &def.policies[0].https {
+    let body = if let Some(resource) = &def.policies[0].http {
         serde_json::to_vec(&hellas_rpc::http_fetch::HttpFetchRequest {
             url: format!("{}{}", resource.origin, resource.paths[0]),
             method: "POST".into(),
             headers: vec![],
             body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
-            tls: Some(resource.tls.clone()),
+            tls: resource.tls.clone(),
             max_response_bytes: resource.max_response_bytes,
         })
         .unwrap()

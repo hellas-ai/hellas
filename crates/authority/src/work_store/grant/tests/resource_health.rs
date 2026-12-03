@@ -9,7 +9,7 @@ enum Profile {
 async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
     if matches!(profile, Profile::Http) {
-        use_https(
+        use_http(
             &mut allowance.definition.policies[0],
             chat_resource("https://glm.test", 8),
         );

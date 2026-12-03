@@ -8,7 +8,7 @@ async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
     let mut def = store.state().grant(id).unwrap().clone();
     def.revision = Revision(2);
 
-    use_https(&mut def.policies[0], chat_resource("https://glm.test", 8));
+    use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
     let resource = def.policies[0].resource;
     def.policies[0].revision.0 += 1;
     store
@@ -124,11 +124,11 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
     use hellas_channel::test_support::actors::*;
     use hellas_channel::test_support::backend::Completion;
     let dir = tempfile::tempdir().unwrap();
-    let mut https = chat_resource("https://glm.test", 8);
-    https.paths.push("/health".into());
-    https.methods.push("GET".into());
+    let mut http = chat_resource("https://glm.test", 8);
+    http.paths.push("/health".into());
+    http.methods.push("GET".into());
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], https.clone());
+    use_http(&mut allowance.definition.policies[0], http.clone());
     let resource = allowance.definition.policies[0].resource;
     let node = Node::bootstrap(dir.path())
         .with_allowance(allowance)
@@ -205,8 +205,8 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 method: "GET".into(),
                 headers: vec![],
                 body_base64: String::new(),
-                tls: Some(https.tls.clone()),
-                max_response_bytes: https.max_response_bytes,
+                tls: http.tls.clone(),
+                max_response_bytes: http.max_response_bytes,
             };
             let contract = hellas_rpc::FetchContract::http().unwrap();
             let events = hellas_rpc::fetch::build_input_events_with_retention(

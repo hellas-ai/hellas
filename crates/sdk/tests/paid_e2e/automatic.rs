@@ -279,7 +279,7 @@ fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantP
     http.name = "http".into();
     let mut template = hellas_authority::test_support::chat_resource("https://provider.fixture", 4);
     template.accounting = hellas_authority::model::grant::resource::AccountingProfile::None;
-    hellas_authority::test_support::use_https(&mut http, template);
+    hellas_authority::test_support::use_http(&mut http, template);
     vec![compute, http]
 }
 

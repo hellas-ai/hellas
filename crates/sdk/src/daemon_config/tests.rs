@@ -361,7 +361,7 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     assert_eq!(configuration.resources().len(), 3);
     let model = configuration.resource("models").unwrap();
     assert_eq!(model.pricing.rates, Some(vec![]));
-    let paths = model.https.as_ref().unwrap().model_policy.as_ref().unwrap();
+    let paths = model.http.as_ref().unwrap().model_policy.as_ref().unwrap();
     assert_eq!(paths.len(), 3);
     assert!(paths.iter().all(|path| path.models == ["one", "two"]));
     assert_eq!(
@@ -387,8 +387,8 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     let mut explicit = Resource::new(
         "models".into(),
         "models".into(),
-        ResourceKind::Https {
-            https: model.https.clone().unwrap(),
+        ResourceKind::Http {
+            http: model.http.clone().unwrap(),
         },
     );
     explicit.max_job_millis = std::num::NonZeroU64::new(123_000).unwrap();
@@ -493,26 +493,26 @@ async fn scope_account_consent_mismatch_is_rejected() {
     document.resources.push(Resource::new(
         "account".into(),
         "api".into(),
-        ResourceKind::Https {
-            https: hellas_authority::test_support::chat_resource("https://example.com", 8),
+        ResourceKind::Http {
+            http: hellas_authority::test_support::chat_resource("https://example.com", 8),
         },
     ));
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = true;
-    https.paths.push("/health".into());
+    http.account_backed = true;
+    http.paths.push("/health".into());
     document.configuration_for_test(&[]).await.unwrap();
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.paths = vec!["/health".into()];
+    http.paths = vec!["/health".into()];
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = false;
+    http.account_backed = false;
     document.configuration_for_test(&[]).await.unwrap();
 }
 
@@ -588,19 +588,19 @@ async fn segment_templates_are_validated_and_require_account_backing_for_covered
         credentials[0].clone()
     };
     document.validate().unwrap();
-    let mut https = hellas_authority::test_support::chat_resource("https://example.com", 8);
-    https.paths = vec!["/v1/items/default".into()];
-    https.account_backed = false;
+    let mut http = hellas_authority::test_support::chat_resource("https://example.com", 8);
+    http.paths = vec!["/v1/items/default".into()];
+    http.account_backed = false;
     document.resources.push(Resource::new(
         "items".into(),
         "api".into(),
-        ResourceKind::Https { https },
+        ResourceKind::Http { http },
     ));
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = true;
+    http.account_backed = true;
     document.configuration_for_test(&[]).await.unwrap();
     let BackendKind::Fetch {
         upstream: Upstream::Http { credentials, .. },
@@ -660,4 +660,84 @@ async fn explicit_model_rules_preserve_their_shape_and_advertise_the_backend_ren
             .map(Admission::Compute)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
+    use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, HttpTrustRoots};
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    let public = || {
+        Some(HttpTls {
+            roots: HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        })
+    };
+    let request = |url: &str, tls: Option<HttpTls>| HttpFetchRequest {
+        url: format!("{url}/v1/chat/completions"),
+        method: "POST".into(),
+        headers: vec![],
+        body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
+        tls,
+        max_response_bytes: 4096,
+    };
+    // Resource origin, the backend's plain_http_hosts, then a request and what it gets.
+    for (origin, plain, admitted) in [
+        (
+            "https://api.example",
+            vec![],
+            vec![
+                (request("https://api.example", public()), Ok(8)),
+                (
+                    request("http://api.example", None),
+                    Err(TemplateError::Origin),
+                ),
+            ],
+        ),
+        (
+            "http://vllm.lan",
+            vec!["vllm.lan".to_string()],
+            vec![
+                (request("http://vllm.lan", None), Ok(8)),
+                (
+                    request("https://vllm.lan", public()),
+                    Err(TemplateError::Origin),
+                ),
+            ],
+        ),
+        ("http://vllm.lan", vec![], vec![]),
+    ] {
+        let resource = Resource::new(
+            "local".into(),
+            "local".into(),
+            ResourceKind::Http {
+                http: hellas_authority::test_support::chat_resource(origin, 8),
+            },
+        );
+        let configured = resource.fetch_policy(&backend(BackendKind::Fetch {
+            service: "local".into(),
+            method: "request".into(),
+            upstream: Upstream::Http {
+                allowed_hosts: vec!["api.example".into(), "vllm.lan".into()],
+                plain_http_hosts: plain.clone(),
+                allow_private_addresses: false,
+                credentials: vec![],
+            },
+        }));
+        if plain.is_empty() && origin.starts_with("http:") {
+            assert_eq!(
+                configured.err().unwrap().to_string(),
+                "plain HTTP resource host vllm.lan is not one of its backend's plain_http_hosts"
+            );
+            continue;
+        }
+        let http = configured.unwrap().http.unwrap();
+        for (request, expected) in admitted {
+            assert_eq!(
+                http.matches(&request),
+                expected,
+                "{} on {origin}",
+                request.url
+            );
+        }
+    }
 }

@@ -887,7 +887,7 @@ impl State {
                         admission.contract.manifest_id() == auth.environment_commitment
                             && (admission.contract.schema()
                                 == hellas_rpc::FetchSchema::StatelessResponsesV1
-                                || policy.https.as_ref().is_some_and(|r| {
+                                || policy.http.as_ref().is_some_and(|r| {
                                     r.accounting
                                         != crate::model::grant::resource::AccountingProfile::None
                                 }))

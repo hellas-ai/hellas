@@ -265,7 +265,7 @@ impl ModelContext {
                 .as_ref()
                 .is_some_and(|resource| resource.model == name)
                 || policy
-                    .https
+                    .http
                     .as_ref()
                     .and_then(|resource| resource.model_policy.as_ref())
                     .is_some_and(|paths| {

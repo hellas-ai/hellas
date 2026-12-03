@@ -214,7 +214,7 @@ schema and commits the adapter, driver and egress terms. For example, the curren
 Its manifest ID is `9ec0fa8abfe2ca7dd1eaae7e8463593ee24f3d6c29ec53af6d84a17ffcf631a8`.
 The supported schema names are `http_v1` and `stateless_responses_v1`;
 unsupported schemas deny. The HTTP contract uses
-`"egress":"request_https"` for the signed request's URL/TLS terms. A contract hash
+`"egress":"request_url"` for the signed request's URL and, for HTTPS, TLS terms. A contract hash
 never substitutes for independently configured provider/build trust. This Responses
 driver uses bundled public roots and disables proxy inheritance, redirects and automatic
 HTTP retries. Adapter 0.0.4 forces `stream`, `store` and unobfuscated streams and

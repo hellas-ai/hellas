@@ -4,7 +4,7 @@ use hellas_authority::model::grant::{
     configuration::{ConfiguredBudget, NodeConfiguration},
     pricing::{Pricing, UnitPrice},
     records::{ConfigChange, GrantPolicy},
-    resource::{AccountingProfile, HttpsResource, PathModelPolicy},
+    resource::{AccountingProfile, HttpResource, PathModelPolicy},
 };
 use hellas_client::model::ModelSpec;
 use hellas_gateway::Presentation;
@@ -37,8 +37,8 @@ pub enum ResourceKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rules: Option<Vec<Match>>,
     },
-    Https {
-        https: HttpsResource,
+    Http {
+        http: HttpResource,
     },
     Responses {
         responses: ResponsesResource,
@@ -62,19 +62,18 @@ impl Default for ResponsesLimits {
     }
 }
 
-fn account_backed(https: &HttpsResource, credentials: &[Credential]) -> bool {
+fn account_backed(http: &HttpResource, credentials: &[Credential]) -> bool {
     credentials.iter().any(|credential| {
-        credential.allowed_origins.contains(&https.origin)
+        credential.allowed_origins.contains(&http.origin)
             && credential.allowed_paths.iter().any(|scope| {
-                https
-                    .paths
+                http.paths
                     .iter()
                     .any(|path| hellas_rpc::http_fetch::path::matches(scope, path))
             })
             && credential
                 .allowed_methods
                 .iter()
-                .any(|method| https.methods.contains(method))
+                .any(|method| http.methods.contains(method))
     })
 }
 fn job_millis() -> std::num::NonZeroU64 {
@@ -178,7 +177,7 @@ impl Document {
                     upstream: Upstream::Http { credentials, .. },
                     ..
                 } => {
-                    let mut resource: Option<HttpsResource> = None;
+                    let mut resource: Option<HttpResource> = None;
                     for route in &self.routes {
                         let Presentation::Http { targets } = &route.presentation else {
                             continue;
@@ -190,12 +189,8 @@ impl Document {
                             continue;
                         };
                         let url = url::Url::parse(&target.route.url)?;
-                        let tls = target
-                            .route
-                            .validate()?
-                            .tls
-                            .ok_or("HTTPS model resources require TLS")?;
-                        let https = resource.get_or_insert_with(|| HttpsResource {
+                        let tls = target.route.validate()?.tls;
+                        let http = resource.get_or_insert_with(|| HttpResource {
                             queries: Default::default(),
                             origin: url.origin().ascii_serialization(),
                             paths: vec![],
@@ -207,13 +202,11 @@ impl Document {
                             max_response_bytes: target.route.max_response_bytes,
                             model_policy: Some(vec![]),
                         });
-                        if url.origin().ascii_serialization() != https.origin {
+                        if url.origin().ascii_serialization() != http.origin {
                             return Err("model upstream routes have different origins".into());
                         }
-                        let policies = https
-                            .model_policy
-                            .as_mut()
-                            .ok_or("missing model policies")?;
+                        let policies =
+                            http.model_policy.as_mut().ok_or("missing model policies")?;
                         if let Some(policy) = policies.iter_mut().find(|p| p.path == url.path()) {
                             for model in models {
                                 if !policy.models.contains(model) {
@@ -221,17 +214,17 @@ impl Document {
                                 }
                             }
                         } else {
-                            https.paths.push(url.path().into());
+                            http.paths.push(url.path().into());
                             policies.push(PathModelPolicy {
                                 path: url.path().into(),
                                 models: models.clone(),
                             });
                         }
                     }
-                    if let Some(mut https) = resource {
-                        https.account_backed = account_backed(&https, credentials);
+                    if let Some(mut http) = resource {
+                        http.account_backed = account_backed(&http, credentials);
                         let mut resource =
-                            Resource::new(id.clone(), id.clone(), ResourceKind::Https { https });
+                            Resource::new(id.clone(), id.clone(), ResourceKind::Http { http });
                         resource.rates = Some(vec![]);
                         resource.max_job_millis = std::num::NonZeroU64::new(86_400_000).unwrap();
                         inputs.push(resource);
@@ -288,120 +281,137 @@ impl Resource {
         models: &hellas_gateway::router::Models,
         model_route: bool,
     ) -> Result<GrantPolicy, crate::daemon::Error> {
-        let (invocation_policy, backend_evaluator, https, responses) =
-            match (&self.kind, &backend.kind) {
-                (ResourceKind::Model { package, rules }, BackendKind::Local { .. }) => {
-                    let evaluator =
-                        hellas_gateway::BackendInfo::evaluator_for(backends, &self.backend)
-                            .ok_or("local backend has no evaluator")?;
-                    let package = models
-                        .get(package)
-                        .ok_or("model was not prepared")?
-                        .as_ref()
-                        .map_err(|error| error.clone())?
-                        .get(evaluator)
-                        .ok_or("model evaluator was not prepared")?;
-                    let admissions = match rules {
-                        Some(rules) => {
-                            if rules.len()
-                                > hellas_rpc::protocol::invocation::policy::MAX_COMPUTE_PROGRAMS
-                            {
-                                return Err("too many model resource rules".into());
-                            }
-                            rules.iter().cloned().map(Admission::Compute).collect()
+        let (invocation_policy, backend_evaluator, http, responses) = match (
+            &self.kind,
+            &backend.kind,
+        ) {
+            (ResourceKind::Model { package, rules }, BackendKind::Local { .. }) => {
+                let evaluator = hellas_gateway::BackendInfo::evaluator_for(backends, &self.backend)
+                    .ok_or("local backend has no evaluator")?;
+                let package = models
+                    .get(package)
+                    .ok_or("model was not prepared")?
+                    .as_ref()
+                    .map_err(|error| error.clone())?
+                    .get(evaluator)
+                    .ok_or("model evaluator was not prepared")?;
+                let admissions = match rules {
+                    Some(rules) => {
+                        if rules.len()
+                            > hellas_rpc::protocol::invocation::policy::MAX_COMPUTE_PROGRAMS
+                        {
+                            return Err("too many model resource rules".into());
                         }
-                        None => package.compute_admissions()?,
-                    };
-                    (
-                        InvocationPolicy {
-                            admissions,
-                            limits: Limits {
-                                max_upload_bytes: 8 << 20,
-                                max_output_bytes: 4 << 20,
-                                max_steps: 4096,
-                                execution_timeout_ms: self.max_job_millis.get(),
-                            },
+                        rules.iter().cloned().map(Admission::Compute).collect()
+                    }
+                    None => package.compute_admissions()?,
+                };
+                (
+                    InvocationPolicy {
+                        admissions,
+                        limits: Limits {
+                            max_upload_bytes: 8 << 20,
+                            max_output_bytes: 4 << 20,
+                            max_steps: 4096,
+                            execution_timeout_ms: self.max_job_millis.get(),
                         },
-                        Some(evaluator.to_owned()),
-                        None,
-                        None,
-                    )
-                }
-                (kind, BackendKind::Fetch { upstream, .. }) => {
-                    let (https, responses) = match (kind, upstream) {
-                        (ResourceKind::Https { https }, Upstream::Http { credentials, .. }) => {
-                            if https.account_backed != account_backed(https, credentials) {
-                                return Err(
-                                    "HTTPS account_backed disagrees with backend credential scopes"
-                                        .into(),
-                                );
-                            }
-                            (Some(https.clone()), None)
-                        }
-                        (
-                            ResourceKind::Responses { responses, limits },
-                            Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. },
-                        ) => (None, Some((responses, limits))),
-                        _ => return Err("resource and backend protocols disagree".into()),
-                    };
-                    let mut policy = backend.fetch_policy()?;
-                    if !model_route {
-                        let limits = responses.map(|(_, limits)| *limits).unwrap_or_default();
-                        let body_bytes = limits.max_request_body_bytes.get();
-                        if body_bytes as usize > hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+                    },
+                    Some(evaluator.to_owned()),
+                    None,
+                    None,
+                )
+            }
+            (kind, BackendKind::Fetch { upstream, .. }) => {
+                let (http, responses) = match (kind, upstream) {
+                    (
+                        ResourceKind::Http { http },
+                        Upstream::Http {
+                            credentials,
+                            plain_http_hosts,
+                            ..
+                        },
+                    ) => {
+                        if http.account_backed != account_backed(http, credentials) {
                             return Err(
-                                "request body limit exceeds the Fetch protocol maximum".into()
+                                "HTTP account_backed disagrees with backend credential scopes"
+                                    .into(),
                             );
                         }
-                        if limits.max_output_events.get() as usize
-                            > hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS
-                        {
-                            return Err("event limit exceeds the Fetch protocol maximum".into());
+                        // Plain HTTP reaches only hosts the owner names.
+                        let host = url::Url::parse(&http.origin)?
+                            .host_str()
+                            .map(str::to_owned)
+                            .unwrap_or_default();
+                        if http.tls.is_none() && !plain_http_hosts.contains(&host) {
+                            return Err(format!(
+                                    "plain HTTP resource host {host} is not one of its backend's plain_http_hosts"
+                                )
+                                .into());
                         }
-                        // The signed request envelope encodes its payload as CBOR
-                        // integers (up to two bytes per octet), plus signatures,
-                        // route, manifest and canonical invocation policy.
-                        let prepared_bytes = if responses.is_some() {
-                            2 * body_bytes + (64 << 10)
-                        } else {
-                            128 << 10
-                        };
-                        policy.limits = Limits {
-                            max_upload_bytes: u64::from(prepared_bytes),
-                            max_output_bytes: if responses.is_some() {
-                                1 << 20
-                            } else {
-                                4 << 20
-                            },
-                            max_steps: 1,
-                            execution_timeout_ms: self.max_job_millis.get(),
-                        };
-                        for admission in &mut policy.admissions {
-                            if let Admission::Fetch { admission } = admission {
-                                admission.limits =
-                                    hellas_rpc::protocol::invocation::fetch::FetchLimits {
-                                        max_request_body_bytes: body_bytes,
-                                        max_output_events: limits.max_output_events.get(),
-                                        max_spool_bytes: if responses.is_some() {
-                                            4 << 20
-                                        } else {
-                                            8 << 20
-                                        },
-                                        max_encoded_result_frame: 4 << 20,
-                                        max_encoded_prepared_input: prepared_bytes,
-                                    };
-                            }
-                        }
+                        (Some(http.clone()), None)
                     }
                     (
-                        policy,
-                        None,
-                        https,
-                        responses.map(|(resource, _)| resource.clone()),
-                    )
+                        ResourceKind::Responses { responses, limits },
+                        Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. },
+                    ) => (None, Some((responses, limits))),
+                    _ => return Err("resource and backend protocols disagree".into()),
+                };
+                let mut policy = backend.fetch_policy()?;
+                if !model_route {
+                    let limits = responses.map(|(_, limits)| *limits).unwrap_or_default();
+                    let body_bytes = limits.max_request_body_bytes.get();
+                    if body_bytes as usize > hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+                        return Err("request body limit exceeds the Fetch protocol maximum".into());
+                    }
+                    if limits.max_output_events.get() as usize
+                        > hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS
+                    {
+                        return Err("event limit exceeds the Fetch protocol maximum".into());
+                    }
+                    // The signed request envelope encodes its payload as CBOR
+                    // integers (up to two bytes per octet), plus signatures,
+                    // route, manifest and canonical invocation policy.
+                    let prepared_bytes = if responses.is_some() {
+                        2 * body_bytes + (64 << 10)
+                    } else {
+                        128 << 10
+                    };
+                    policy.limits = Limits {
+                        max_upload_bytes: u64::from(prepared_bytes),
+                        max_output_bytes: if responses.is_some() {
+                            1 << 20
+                        } else {
+                            4 << 20
+                        },
+                        max_steps: 1,
+                        execution_timeout_ms: self.max_job_millis.get(),
+                    };
+                    for admission in &mut policy.admissions {
+                        if let Admission::Fetch { admission } = admission {
+                            admission.limits =
+                                hellas_rpc::protocol::invocation::fetch::FetchLimits {
+                                    max_request_body_bytes: body_bytes,
+                                    max_output_events: limits.max_output_events.get(),
+                                    max_spool_bytes: if responses.is_some() {
+                                        4 << 20
+                                    } else {
+                                        8 << 20
+                                    },
+                                    max_encoded_result_frame: 4 << 20,
+                                    max_encoded_prepared_input: prepared_bytes,
+                                };
+                        }
+                    }
                 }
-                _ => return Err("resource and backend protocols disagree".into()),
-            };
+                (
+                    policy,
+                    None,
+                    http,
+                    responses.map(|(resource, _)| resource.clone()),
+                )
+            }
+            _ => return Err("resource and backend protocols disagree".into()),
+        };
         let policy = GrantPolicy {
             resource: self.resource,
             account: self.account,
@@ -410,7 +420,7 @@ impl Resource {
             config_change: self.config_change,
             invocation_policy,
             backend_evaluator,
-            https,
+            http,
             responses,
             pricing: Pricing {
                 revision: Revision(1),

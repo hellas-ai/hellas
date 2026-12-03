@@ -42,7 +42,7 @@ pub(super) fn usage(
     ) else {
         return UsageObservation::Unknown;
     };
-    if policy.responses.is_none() && policy.https.is_none() {
+    if policy.responses.is_none() && policy.http.is_none() {
         return UsageObservation::Observed(charge);
     }
     if parameters.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1 {
@@ -74,7 +74,7 @@ pub(super) fn usage(
         charge.set(Meter::OutputTokens, output);
         return UsageObservation::Observed(charge);
     }
-    let Some(resource) = policy.https.as_ref() else {
+    let Some(resource) = policy.http.as_ref() else {
         return UsageObservation::Unknown;
     };
     if resource.accounting == AccountingProfile::None {
@@ -371,7 +371,7 @@ mod tests {
 
     fn http_policy() -> GrantPolicy {
         let mut policy = crate::test_support::policy();
-        crate::test_support::use_https(
+        crate::test_support::use_http(
             &mut policy,
             crate::test_support::chat_resource("https://glm.test", 8),
         );

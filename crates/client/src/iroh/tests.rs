@@ -538,7 +538,7 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
         revision: hellas_auth::authority::Revision(1),
         name: "responses".into(),
-        https: None,
+        http: None,
         pricing: hellas_authority::model::grant::pricing::Pricing {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
