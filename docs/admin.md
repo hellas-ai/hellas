@@ -556,20 +556,24 @@ and invocation limits. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
-OpenAI resources require a `responses` block. For example, this resource fragment permits text requests for one exact model:
+OpenAI resources require a `responses` block. For example, this resource fragment permits any request settings for one exact model:
 
 ```json
-{"responses":{"model":"configured-model","max_output_tokens":1024,"settings":{}}}
+{"responses":{"model":"configured-model","max_output_tokens":1024,"settings":"unrestricted"}}
 ```
 
 Each signed request must include that model and a positive integer `max_output_tokens`
 no larger than the ceiling. Missing or excessive caps are rejected before reservation;
-they are never silently inserted or reduced. Settings default to text output with
-sampling parameters, tools, parallel calls and automatic truncation disabled. Enable
-explicit fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
+they are never silently inserted or reduced. `"settings":"unrestricted"` admits any
+tools, built-in vendor tools included, any or no reasoning, any text format, parallel
+tool calls and earlier turns; `backend add-responses` uses it unless given
+`--settings restricted`. `{"restricted":{}}` admits text output only, with sampling
+parameters, tools, parallel calls and automatic truncation disabled. Enable explicit
+fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
 `automatic_truncation`. `output_formats` selects `text`, `json_object` or `json_schema`.
-Nonempty `reasoning_efforts` and `reasoning_summaries` sets require an explicit supported
-choice in every request; empty sets forbid explicit values. Configure revised limits
+A nonempty `reasoning_efforts` set requires an explicit supported effort in every
+request, since an omitted effort is the vendor's default; a request may omit the
+summary. Empty sets forbid explicit values. Configure revised limits
 through `Configure` with the next resource revision, then revise the allowance's selection.
 To change or remove a resource with an enabled paid offer, disable the standing
 policy first or provide matching resource and paid terms together at declarative

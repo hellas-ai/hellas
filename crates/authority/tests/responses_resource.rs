@@ -5,7 +5,7 @@ fn resource() -> ResponsesResource {
     ResponsesResource {
         model: "fixture".into(),
         max_output_tokens: 8,
-        settings: Default::default(),
+        settings: ResponsesSettings::Unrestricted,
     }
 }
 fn body() -> Value {
@@ -62,85 +62,86 @@ fn exact_model_and_explicit_integral_generation_bound_are_required() {
 }
 
 #[test]
-fn restricted_defaults_deny_optional_settings_and_tool_history() {
-    let policy = resource();
-    assert_eq!(check(&policy, body()), Ok(()));
-    for (key, value) in [
-        ("temperature", json!(0.5)),
-        ("top_p", json!(0.9)),
-        ("tools", json!([])),
-        ("tool_choice", json!("none")),
-        ("parallel_tool_calls", json!(false)),
-        ("truncation", json!("auto")),
-        ("reasoning", json!({"effort":"low"})),
-        ("reasoning", json!({"summary":"auto"})),
-        ("reasoning", json!(null)),
-        ("reasoning", json!({"unknown":true})),
-        ("text", json!({"format":{"type":"json_object"}})),
-        ("text", json!(null)),
+fn each_settings_value_admits_what_it_allows() {
+    let unrestricted = resource();
+    let plain = ResponsesResource {
+        settings: ResponsesSettings::Restricted(RestrictedSettings::default()),
+        ..resource()
+    };
+    let chosen = ResponsesResource {
+        settings: ResponsesSettings::Restricted(RestrictedSettings {
+            temperature: true,
+            top_p: true,
+            tools: true,
+            parallel_tool_calls: true,
+            automatic_truncation: true,
+            reasoning_efforts: [ReasoningEffort::Low].into(),
+            reasoning_summaries: [ReasoningSummary::Concise].into(),
+            output_formats: [ResponseFormat::Text, ResponseFormat::JsonSchema].into(),
+        }),
+        ..resource()
+    };
+    let ok = Ok(());
+    let no = Err(TemplateError::Settings);
+    let low = json!({"effort":"low"});
+    let function = json!({"type":"function","name":"f","parameters":{},"strict":true});
+    let history = json!([
+        {"type":"message","role":"user","content":"hi"},
+        {"type":"function_call","call_id":"a","name":"f","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"result"},
+    ]);
+    // Fields added to the base request; expected for unrestricted, plain, chosen.
+    for (fields, expected) in [
+        (json!({}), [ok, ok, no]),
+        (json!({"reasoning":low}), [ok, no, ok]),
         (
-            "input",
-            json!([{"type":"function_call","call_id":"a","name":"f","arguments":"{}"}]),
+            json!({"reasoning":{"effort":"low","summary":"concise"}}),
+            [ok, no, ok],
+        ),
+        (json!({"reasoning":{"effort":"high"}}), [ok, no, no]),
+        (json!({"reasoning":{"summary":"concise"}}), [ok, no, no]),
+        (json!({"reasoning":null}), [ok, no, no]),
+        (
+            json!({"reasoning":low,"temperature":0.5,"top_p":0.9}),
+            [ok, no, ok],
         ),
         (
-            "input",
-            json!([{"type":"function_call_output","call_id":"a","output":"result"}]),
+            json!({"reasoning":low,"tools":[function],"tool_choice":"auto","parallel_tool_calls":true}),
+            [ok, no, ok],
+        ),
+        (json!({"reasoning":low,"truncation":"auto"}), [ok, no, ok]),
+        (
+            json!({"reasoning":low,"text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"}}}}),
+            [ok, no, ok],
+        ),
+        (
+            json!({"reasoning":low,"text":{"format":{"type":"json_object"}}}),
+            [ok, no, no],
+        ),
+        (json!({"reasoning":low,"input":history}), [ok, no, ok]),
+        (json!({"model":"other"}), [Err(TemplateError::Model); 3]),
+        (
+            json!({"max_output_tokens":9}),
+            [Err(TemplateError::GenerationCap); 3],
+        ),
+        (
+            json!({"max_output_tokens":null}),
+            [Err(TemplateError::GenerationCap); 3],
         ),
     ] {
-        let mut request = body();
-        request[key] = value;
-        assert_eq!(
-            check(&policy, request),
-            Err(TemplateError::Settings),
-            "{key}"
-        );
-    }
-    for value in [json!(null), json!(1), json!("disabled-ish")] {
-        let mut request = body();
-        request["truncation"] = value;
-        assert_eq!(check(&policy, request), Err(TemplateError::Settings));
-    }
-    let mut request = body();
-    request["truncation"] = json!("disabled");
-    assert_eq!(check(&policy, request), Ok(()));
-}
-
-#[test]
-fn configured_choices_require_explicit_supported_values() {
-    let mut policy = resource();
-    policy.settings = ResponsesSettings {
-        temperature: true,
-        top_p: true,
-        tools: true,
-        parallel_tool_calls: true,
-        automatic_truncation: true,
-        reasoning_efforts: [ReasoningEffort::Low].into(),
-        reasoning_summaries: [ReasoningSummary::Concise].into(),
-        output_formats: [ResponseFormat::JsonSchema].into(),
-    };
-    let mut request = body();
-    request["reasoning"] = json!({"effort":"low","summary":"concise"});
-    request["text"] =
-        json!({"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}});
-    request["temperature"] = json!(0.5);
-    request["top_p"] = json!(0.9);
-    request["tools"] = json!([]);
-    request["tool_choice"] = json!("none");
-    request["parallel_tool_calls"] = json!(false);
-    request["truncation"] = json!("auto");
-    assert_eq!(check(&policy, request.clone()), Ok(()));
-    for field in ["effort", "summary"] {
-        let mut missing = request.clone();
-        missing["reasoning"].as_object_mut().unwrap().remove(field);
-        assert_eq!(check(&policy, missing), Err(TemplateError::Settings));
-        for wrong in [json!(null), json!("unknown"), json!("high"), json!("auto")] {
-            let mut changed = request.clone();
-            changed["reasoning"][field] = wrong;
-            assert_eq!(check(&policy, changed), Err(TemplateError::Settings));
+        for (policy, expected) in [&unrestricted, &plain, &chosen].into_iter().zip(expected) {
+            let mut request = body();
+            for (key, value) in fields.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            assert_eq!(
+                check(policy, request),
+                expected,
+                "{fields} under {:?}",
+                policy.settings
+            );
         }
     }
-    request.as_object_mut().unwrap().remove("text");
-    assert_eq!(check(&policy, request), Err(TemplateError::Settings));
 }
 
 #[test]
@@ -154,18 +155,42 @@ fn invalid_configuration_and_duplicate_or_oversized_json_fail_closed() {
     let mut invalid = policy.clone();
     invalid.max_output_tokens = 0;
     assert_eq!(invalid.validate(), Err(TemplateError::GenerationCap));
-    invalid = policy.clone();
-    invalid.settings.output_formats.clear();
-    assert_eq!(invalid.validate(), Err(TemplateError::Settings));
-    invalid = policy.clone();
-    invalid.settings.parallel_tool_calls = true;
-    assert_eq!(invalid.validate(), Err(TemplateError::Settings));
-    assert!(serde_json::from_value::<ResponsesResource>(json!({"model":"fixture","max_output_tokens":8,"settings":{"reasoning_efforts":["invented"]}})).is_err());
-    assert!(
+    for settings in [
+        RestrictedSettings {
+            output_formats: Default::default(),
+            ..Default::default()
+        },
+        RestrictedSettings {
+            parallel_tool_calls: true,
+            ..Default::default()
+        },
+    ] {
+        let invalid = ResponsesResource {
+            settings: ResponsesSettings::Restricted(settings),
+            ..policy.clone()
+        };
+        assert_eq!(invalid.validate(), Err(TemplateError::Settings));
+    }
+    for settings in [
+        json!(null),
+        json!({}),
+        json!("restricted"),
+        json!({"restricted":{"reasoning_efforts":["invented"]}}),
+        json!({"restricted":{"invented":true}}),
+    ] {
+        assert!(
+            serde_json::from_value::<ResponsesResource>(
+                json!({"model":"fixture","max_output_tokens":8,"settings":settings})
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
         serde_json::from_value::<ResponsesResource>(
-            json!({"model":"fixture","max_output_tokens":8,"settings":{"invented":true}})
+            json!({"model":"fixture","max_output_tokens":8,"settings":"unrestricted"})
         )
-        .is_err()
+        .unwrap(),
+        policy
     );
     for bytes in [
         br#"{"model":"fixture","model":"other","max_output_tokens":8}"#.as_slice(),

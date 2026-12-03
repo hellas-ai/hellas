@@ -6,7 +6,7 @@ use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
-use hellas_rpc::protocol::invocation::responses::ResponsesResource;
+use hellas_rpc::protocol::invocation::responses::{ResponsesResource, ResponsesSettings};
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -120,10 +120,19 @@ pub enum BackendCommand {
         max_request_body_bytes: NonZeroU32,
         #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
         max_output_events: NonZeroU32,
+        /// `unrestricted` admits any tools, reasoning, formats and earlier
+        /// turns; `restricted` admits plain text requests only.
+        #[arg(long, value_enum, default_value_t = Settings::Unrestricted)]
+        settings: Settings,
     },
     Rm {
         name: String,
     },
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Settings {
+    Unrestricted,
+    Restricted,
 }
 #[derive(clap::Subcommand)]
 pub enum RouteCommand {
@@ -500,6 +509,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             max_output_tokens,
             max_request_body_bytes,
             max_output_events,
+            settings,
         }) => {
             validate_name(&name)?;
             ensure!(
@@ -514,7 +524,12 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                     responses: ResponsesResource {
                         model,
                         max_output_tokens: max_output_tokens.get(),
-                        settings: Default::default(),
+                        settings: match settings {
+                            Settings::Unrestricted => ResponsesSettings::Unrestricted,
+                            Settings::Restricted => {
+                                ResponsesSettings::Restricted(Default::default())
+                            }
+                        },
                     },
                     limits: ResponsesLimits {
                         max_request_body_bytes,
@@ -1386,16 +1401,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
-        for (flags, expected) in [
-            (vec![], (65536, 4096)),
+        for (flags, expected, settings) in [
+            (vec![], (65536, 4096), ResponsesSettings::Unrestricted),
             (
                 vec![
                     "--max-request-body-bytes",
                     "262144",
                     "--max-output-events",
                     "6000",
+                    "--settings",
+                    "restricted",
                 ],
                 (262144, 6000),
+                ResponsesSettings::Restricted(Default::default()),
             ),
         ] {
             let args = [
@@ -1429,6 +1447,7 @@ mod tests {
                 (responses.model.as_str(), responses.max_output_tokens),
                 ("fixture", 17)
             );
+            assert_eq!(responses.settings, settings);
             assert_eq!(
                 (
                     limits.max_request_body_bytes.get(),

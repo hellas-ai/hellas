@@ -165,7 +165,10 @@ pub fn policy() -> GrantPolicy {
             hellas_rpc::protocol::invocation::responses::ResponsesResource {
                 model: "fixture".into(),
                 max_output_tokens: 8,
-                settings: Default::default(),
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Restricted(
+                        Default::default(),
+                    ),
             },
         ),
     }

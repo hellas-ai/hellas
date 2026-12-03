@@ -322,7 +322,8 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
             responses: ResponsesResource {
                 model: "one".into(),
                 max_output_tokens: 64,
-                settings: Default::default(),
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted,
             },
         },
     );

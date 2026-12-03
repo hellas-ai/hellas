@@ -37,26 +37,38 @@ mod resource_id {
 pub struct ResponsesResource {
     pub model: String,
     pub max_output_tokens: u32,
-    #[serde(default)]
     pub settings: ResponsesSettings,
+}
+
+/// What a request may set besides its model and output cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesSettings {
+    /// Any tools, built-in vendor tools included, any or no reasoning, any
+    /// text format, parallel tool calls and earlier turns.
+    Unrestricted,
+    /// Only the settings listed.
+    Restricted(RestrictedSettings),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ResponsesSettings {
+pub struct RestrictedSettings {
     pub temperature: bool,
     pub top_p: bool,
     pub tools: bool,
     pub parallel_tool_calls: bool,
     pub automatic_truncation: bool,
-    /// A nonempty set requires an explicit selection in each request.
+    /// A nonempty set requires an explicit effort in each request: an omitted
+    /// effort is the vendor's default, which the set does not bound.
     pub reasoning_efforts: BTreeSet<ReasoningEffort>,
-    /// A nonempty set requires an explicit selection in each request.
+    /// A request may omit the summary, which asks for none.
     pub reasoning_summaries: BTreeSet<ReasoningSummary>,
     pub output_formats: BTreeSet<ResponseFormat>,
 }
 
-impl Default for ResponsesSettings {
+/// Plain text requests: no sampling, tools, reasoning selection or formats.
+impl Default for RestrictedSettings {
     fn default() -> Self {
         Self {
             temperature: false,
@@ -113,8 +125,9 @@ impl ResponsesResource {
         if self.max_output_tokens == 0 {
             return Err(TemplateError::GenerationCap);
         }
-        if self.settings.output_formats.is_empty()
-            || self.settings.parallel_tool_calls && !self.settings.tools
+        if let ResponsesSettings::Restricted(settings) = &self.settings
+            && (settings.output_formats.is_empty()
+                || settings.parallel_tool_calls && !settings.tools)
         {
             return Err(TemplateError::Settings);
         }
@@ -140,18 +153,28 @@ impl ResponsesResource {
         if cap == 0 || cap > u64::from(self.max_output_tokens) {
             return Err(TemplateError::GenerationCap);
         }
+        if let ResponsesSettings::Restricted(settings) = &self.settings {
+            settings.check(object)?;
+        }
+        Ok(cap)
+    }
+}
+
+#[cfg(feature = "fetch")]
+impl RestrictedSettings {
+    fn check(&self, object: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
         for (name, allowed) in [
-            ("temperature", self.settings.temperature),
-            ("top_p", self.settings.top_p),
-            ("tools", self.settings.tools),
-            ("tool_choice", self.settings.tools),
-            ("parallel_tool_calls", self.settings.parallel_tool_calls),
+            ("temperature", self.temperature),
+            ("top_p", self.top_p),
+            ("tools", self.tools),
+            ("tool_choice", self.tools),
+            ("parallel_tool_calls", self.parallel_tool_calls),
         ] {
             if !allowed && object.contains_key(name) {
                 return Err(TemplateError::Settings);
             }
         }
-        if !self.settings.tools
+        if !self.tools
             && object
                 .get("input")
                 .and_then(Value::as_array)
@@ -169,7 +192,7 @@ impl ResponsesResource {
         if let Some(truncation) = object.get("truncation") {
             match truncation.as_str() {
                 Some("disabled") => {}
-                Some("auto") if self.settings.automatic_truncation => {}
+                Some("auto") if self.automatic_truncation => {}
                 _ => return Err(TemplateError::Settings),
             }
         }
@@ -186,13 +209,14 @@ impl ResponsesResource {
                 Ok(object)
             })
             .transpose()?;
-        choice(
-            reasoning.and_then(|v| v.get("effort")),
-            &self.settings.reasoning_efforts,
-        )?;
+        let effort = reasoning.and_then(|v| v.get("effort"));
+        if effort.is_none() && !self.reasoning_efforts.is_empty() {
+            return Err(TemplateError::Settings);
+        }
+        choice(effort, &self.reasoning_efforts)?;
         choice(
             reasoning.and_then(|v| v.get("summary")),
-            &self.settings.reasoning_summaries,
+            &self.reasoning_summaries,
         )?;
         let format = if let Some(text) = object.get("text") {
             let kind = text
@@ -202,29 +226,26 @@ impl ResponsesResource {
         } else {
             ResponseFormat::Text
         };
-        if !self.settings.output_formats.contains(&format) {
+        if !self.output_formats.contains(&format) {
             return Err(TemplateError::Settings);
         }
-        Ok(cap)
+        Ok(())
     }
 }
 
+/// An absent value is allowed; a present one must be in the set.
 #[cfg(feature = "fetch")]
 fn choice<T: serde::de::DeserializeOwned + Ord>(
     value: Option<&Value>,
     allowed: &BTreeSet<T>,
 ) -> Result<(), TemplateError> {
-    match value {
-        None if allowed.is_empty() => Ok(()),
-        Some(value) => {
-            let value =
-                serde_json::from_value(value.clone()).map_err(|_| TemplateError::Settings)?;
-            if allowed.contains(&value) {
-                Ok(())
-            } else {
-                Err(TemplateError::Settings)
-            }
-        }
-        _ => Err(TemplateError::Settings),
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let value = serde_json::from_value(value.clone()).map_err(|_| TemplateError::Settings)?;
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(TemplateError::Settings)
     }
 }
