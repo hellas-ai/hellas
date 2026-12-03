@@ -2,7 +2,7 @@ use futures::StreamExt;
 use hellas_adaptors::MAX_SSE_RESPONSE_BYTES;
 use hellas_executor::{FetchProviderError, FetchProviderResponse, FetchProviderResponseHead};
 use reqwest::Url;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -51,6 +51,7 @@ pub async fn execute_responses_request(
     let request = client
         .post(endpoint)
         .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
         .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
         .header("Idempotency-Key", idempotency_key)
         .body(body);
@@ -81,16 +82,17 @@ pub async fn execute_responses_request(
         )));
     }
 
-    let content_type = upstream
+    // The request asks for an event stream, so an undeclared body is read as one
+    // and the projector decides whether it is. Only a declared other type, such
+    // as an HTML or JSON error page sent with a success status, is refused.
+    if upstream
         .headers()
         .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
-    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream")) {
+        .is_some_and(|value| !is_event_stream(value))
+    {
         telemetry.fail("invalid_content_type");
         return Err(FetchProviderError::failed(format!(
-            "{label} returned successful HTTP {status} without text/event-stream content"
+            "{label} returned successful HTTP {status} with a non-event-stream content type"
         )));
     }
 
@@ -103,6 +105,14 @@ pub async fn execute_responses_request(
         head,
         stream: Box::pin(telemetry.stream(stream_response(upstream, label.to_string()))),
     })
+}
+
+fn is_event_stream(content_type: &HeaderValue) -> bool {
+    content_type
+        .to_str()
+        .ok()
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// Prefer the standard `openai-model` header. Repeated values of either

@@ -49,11 +49,12 @@ async fn sink(State(hits): State<Arc<AtomicUsize>>) {
     hits.fetch_add(1, Ordering::SeqCst);
 }
 
-async fn json_success() -> Response {
-    Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"ok":true}"#))
-        .unwrap()
+async fn typed_success(content_type: Option<&'static str>) -> Response {
+    let mut response = Response::builder();
+    if let Some(content_type) = content_type {
+        response = response.header(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    response.body(Body::from("data: {}\n\n")).unwrap()
 }
 
 async fn sensitive_error() -> Response {
@@ -125,18 +126,26 @@ async fn attested_fetch_client_never_follows_redirects() {
 }
 
 #[tokio::test]
-async fn successful_fetch_requires_event_stream_content_type() {
-    let endpoint = test_endpoint(
-        Router::new().route("/responses", post(json_success)),
-        "/responses",
-    )
-    .await;
-
-    let Err(error) = execute_test_request(endpoint).await else {
-        panic!("JSON success unexpectedly passed the SSE content-type check");
-    };
-
-    assert!(error.to_string().contains("without text/event-stream"));
+async fn successful_fetch_refuses_only_a_declared_non_stream_content_type() {
+    for (content_type, accepted) in [
+        (None, true),
+        (Some("text/event-stream; charset=utf-8"), true),
+        (Some("application/json"), false),
+        (Some("text/html"), false),
+    ] {
+        let endpoint = test_endpoint(
+            Router::new().route("/responses", post(move || typed_success(content_type))),
+            "/responses",
+        )
+        .await;
+        match execute_test_request(endpoint).await {
+            Ok(_) => assert!(accepted, "{content_type:?} was accepted"),
+            Err(error) => {
+                assert!(!accepted, "{content_type:?} was refused: {error}");
+                assert!(error.to_string().contains("non-event-stream content type"));
+            }
+        }
+    }
 }
 
 #[tokio::test]
