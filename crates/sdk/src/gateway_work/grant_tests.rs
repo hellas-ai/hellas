@@ -1011,7 +1011,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     })
     .admitted(
         &policy.invocation_policy,
-        policy.http.as_ref(),
+        RequestTerms::grant(&policy),
         hellas_rpc::Assurance::ProducerSigned,
         false,
     )
@@ -1505,4 +1505,41 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
         );
     }
     fixture.shutdown().await;
+}
+
+/// A Responses request without an output cap (the Codex CLI sends none) asks
+/// for the resource's signed cap; a cap the caller names is sent as written,
+/// and the provider's check refuses one above the resource's.
+#[test]
+fn a_missing_responses_output_cap_is_the_resources_cap() {
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_rpc::protocol::invocation::responses::ResponsesSettings;
+    let resource = ResponsesResource {
+        model: "model-a".into(),
+        max_output_tokens: 64,
+        settings: ResponsesSettings::Unrestricted(Default::default()),
+    };
+    let body = |cap: Option<u32>| {
+        let mut body = serde_json::json!({"model": "model-a", "input": "hi", "stream": true});
+        if let Some(cap) = cap {
+            body["max_output_tokens"] = cap.into();
+        }
+        serde_json::to_vec(&body).unwrap()
+    };
+    let filled = with_output_cap(&resource, &body(None)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&filled).unwrap()["max_output_tokens"],
+        64
+    );
+    assert_eq!(resource.matches(&filled), Ok(64));
+    for cap in [32, 65] {
+        assert_eq!(
+            with_output_cap(&resource, &body(Some(cap))).unwrap(),
+            body(Some(cap))
+        );
+    }
+    assert_eq!(
+        resource.matches(&body(Some(65))),
+        Err(TemplateError::GenerationCap)
+    );
 }

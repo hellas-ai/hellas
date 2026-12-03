@@ -15,6 +15,7 @@ use hellas_gateway::{
 use hellas_rpc::http_fetch::HttpFetchRequest;
 use hellas_rpc::output::OutputEvent;
 use hellas_rpc::protocol::invocation::output::{ArtifactChunk, ArtifactPrefix, InvocationOutput};
+use hellas_rpc::protocol::invocation::responses::ResponsesResource;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchRoutePolicy};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -357,13 +358,13 @@ impl WorkRequest {
     }
 
     /// The one input `policy` admits for this request. A Fetch tries each
-    /// Fetch contract of `policy`; an HTTP body is first repaired under
-    /// `http`, a complete HTTP job's body too. Two admitting contracts are
-    /// refused, never chosen between.
+    /// Fetch contract of `policy`, its body first completed under `terms`;
+    /// a complete HTTP job's body is repaired too. Two admitting contracts
+    /// are refused, never chosen between.
     pub fn admitted(
         &self,
         policy: &InvocationPolicy,
-        http: Option<&HttpResource>,
+        terms: RequestTerms<'_>,
         assurance: hellas_rpc::Assurance,
         retain: bool,
     ) -> Result<JobInput, JobError> {
@@ -375,7 +376,7 @@ impl WorkRequest {
                     JobInput::Fetch {
                         contract, request, ..
                     },
-                ) = (http, &mut input)
+                ) = (terms.http, &mut input)
                     && contract.schema() == hellas_rpc::FetchSchema::HttpV1
                 {
                     *request = repair(http, request)?;
@@ -396,10 +397,20 @@ impl WorkRequest {
         let mut admitted = None;
         let mut refusal = None;
         for contract in contracts {
-            let body = match http {
-                Some(http) if contract.schema() == hellas_rpc::FetchSchema::HttpV1 => {
-                    repair(http, &request.body)?
-                }
+            let body = match (contract.schema(), terms) {
+                (
+                    hellas_rpc::FetchSchema::HttpV1,
+                    RequestTerms {
+                        http: Some(http), ..
+                    },
+                ) => repair(http, &request.body)?,
+                (
+                    hellas_rpc::FetchSchema::StatelessResponsesV1,
+                    RequestTerms {
+                        responses: Some(responses),
+                        ..
+                    },
+                ) => with_output_cap(responses, &request.body)?,
                 _ => request.body.clone(),
             };
             let input = JobInput::Fetch {
@@ -423,6 +434,59 @@ impl WorkRequest {
             refusal.unwrap_or_else(|| JobError::Invalid("the policy admits no Fetch".into()))
         })
     }
+}
+
+/// The resource terms a recipient completes its request under before it
+/// signs it.
+#[derive(Clone, Copy, Default)]
+pub struct RequestTerms<'a> {
+    pub http: Option<&'a HttpResource>,
+    pub responses: Option<&'a ResponsesResource>,
+}
+impl<'a> RequestTerms<'a> {
+    pub fn grant(policy: &'a GrantPolicy) -> Self {
+        Self {
+            http: policy.http.as_ref(),
+            responses: policy.responses.as_ref(),
+        }
+    }
+    /// A paid offer signs its Responses resource's terms into its policy.
+    pub fn paid(policy: &'a InvocationPolicy) -> Self {
+        use hellas_rpc::protocol::invocation::fetch::{SharedResource, SharedTerms};
+        let responses = policy
+            .admissions
+            .iter()
+            .find_map(|admission| match admission {
+                Admission::Fetch { admission } => match admission.resource.as_deref() {
+                    Some(SharedResource {
+                        terms: SharedTerms::Responses(responses),
+                        ..
+                    }) => Some(responses),
+                    _ => None,
+                },
+                _ => None,
+            });
+        Self {
+            http: None,
+            responses,
+        }
+    }
+}
+
+/// A Responses body that names no output cap asks for the resource's signed
+/// cap. A body that names one is sent as written; the provider checks it
+/// against the same cap and refuses a larger one.
+fn with_output_cap(resource: &ResponsesResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
+    let mut request: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(body).map_err(|e| JobError::Invalid(e.to_string()))?;
+    if request.contains_key("max_output_tokens") {
+        return Ok(body.to_vec());
+    }
+    request.insert(
+        "max_output_tokens".into(),
+        resource.max_output_tokens.into(),
+    );
+    Ok(serde_json::to_vec(&request)?)
 }
 
 /// An HTTP body completed under the granted resource's template.
@@ -724,7 +788,7 @@ impl Backend {
     fn job(&self, request: &WorkRequest) -> Result<Job, ExecutionError> {
         use hellas_rpc::Assurance::ProducerSigned;
         let local_policy;
-        let (policy, http, assurance, price, paid) = match &self.state {
+        let (policy, terms, assurance, price, paid) = match &self.state {
             BackendState::Unavailable(error) => {
                 return Err(std::io::Error::other(error.clone()).into());
             }
@@ -735,25 +799,36 @@ impl Backend {
                     );
                 };
                 local_policy = crate::execution::local::policy(input, *timeout)?;
-                (&local_policy, None, ProducerSigned, 0, false)
+                (
+                    &local_policy,
+                    RequestTerms::default(),
+                    ProducerSigned,
+                    0,
+                    false,
+                )
             }
-            BackendState::Fetch { policy, .. } => (policy, None, ProducerSigned, 0, false),
+            BackendState::Fetch { policy, .. } => {
+                (policy, RequestTerms::default(), ProducerSigned, 0, false)
+            }
             BackendState::Grant(grant) => (
                 &grant.policy.invocation_policy,
-                grant.policy.http.as_ref(),
+                RequestTerms::grant(&grant.policy),
                 grant.options.target.trust().required_assurance,
                 0,
                 false,
             ),
-            BackendState::Paid(paid) => (
-                paid.policy.as_ref().ok_or(ExecutionError::Identity)?,
-                None,
-                paid.options.assurance,
-                paid.options.expected_price,
-                true,
-            ),
+            BackendState::Paid(paid) => {
+                let policy = paid.policy.as_ref().ok_or(ExecutionError::Identity)?;
+                (
+                    policy,
+                    RequestTerms::paid(policy),
+                    paid.options.assurance,
+                    paid.options.expected_price,
+                    true,
+                )
+            }
         };
-        let input = request.admitted(policy, http, assurance, paid)?;
+        let input = request.admitted(policy, terms, assurance, paid)?;
         Ok(Job::from_input(price, input)?)
     }
 
@@ -1394,7 +1469,12 @@ impl Backend {
                             Some(&quote),
                         )
                     };
-                    let input = request.admitted(policy, None, options.assurance, true)?;
+                    let input = request.admitted(
+                        policy,
+                        RequestTerms::paid(policy),
+                        options.assurance,
+                        true,
+                    )?;
                     let job = Job::from_input(rendered_price.unwrap_or(price), input)?;
                     let mut session = crate::paid_client::PaidWorkSession::open_inner(
                         options.clone(),
