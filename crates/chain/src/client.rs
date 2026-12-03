@@ -286,16 +286,6 @@ impl LightClient for RemoteLightClient {
         .await
     }
 
-    fn get_state_root(&self) -> impl Future<Output = Result<Option<Digest>, QueryError>> + Send {
-        let client = self.clone();
-        async move {
-            Ok(client
-                .get_latest_block()
-                .await?
-                .map(|snapshot| snapshot.state_root))
-        }
-    }
-
     fn get_finalization(
         &self,
         payload: Digest,

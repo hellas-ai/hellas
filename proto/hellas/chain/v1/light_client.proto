@@ -27,10 +27,11 @@ message GetOperationsResponse {
 service LightClient {
   rpc GetObjectProofs(GetObjectProofsRequest) returns (GetObjectProofsResponse);
   rpc SubscribeFinalized(GetLatestBlockRequest) returns (stream GetFinalizedBlockResponse);
-  rpc GetStateRoot(GetStateRootRequest) returns (GetStateRootResponse);
   rpc GetFinalization(GetFinalizationRequest) returns (GetFinalizationResponse);
   rpc GetLatestBlock(GetLatestBlockRequest) returns (GetLatestBlockResponse);
   rpc GetFinalizedBlock(GetFinalizedBlockRequest) returns (GetFinalizedBlockResponse);
+  // A certified block whose state this node has committed. Without a selector,
+  // returns its latest applied checkpoint; its archive can already be ahead.
   rpc GetAppliedFinalizedBlock(GetFinalizedBlockRequest) returns (GetFinalizedBlockResponse);
   rpc SubmitTx(SubmitTxRequest) returns (SubmitTxResponse);
   rpc SubmitWorkResponse(SubmitWorkResponseRequest) returns (SubmitTxResponse);
@@ -125,11 +126,6 @@ message OwnerPageProof {
   reserved 6;
   reserved "after_key";
   OwnerPathProof after_path = 7;
-}
-
-message GetStateRootRequest {}
-message GetStateRootResponse {
-  optional bytes state_root = 1;
 }
 
 message GetFinalizationRequest {

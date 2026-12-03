@@ -13,7 +13,9 @@ validator host's WireGuard IP before deploying this change.
 
 `chain query --rpc URL` supports `latest-block`, `state-root`, `finalization`,
 `finalized-block`, `coin`, `edge`, `validators`, `coins-by-owner`, and
-`edges-by-owner`. Coin and edge reads are proven at the latest applied root;
+`edges-by-owner`. `latest-block` describes the newest certified block in the
+server's archive. `state-root` prints the applied height and root from
+`GetAppliedFinalizedBlock`. Coin and edge reads are proven at this applied root;
 `--trusted-rpc URL` reads them without proofs from an endpoint you trust, such
 as your own node.
 

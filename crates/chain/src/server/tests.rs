@@ -42,10 +42,6 @@ struct MempoolClient {
 }
 
 impl LightClientApi for MempoolClient {
-    async fn get_state_root(&self) -> Result<Option<Digest>, QueryError> {
-        panic!("unused test method")
-    }
-
     async fn get_finalization(&self, _payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {
         panic!("unused test method")
     }

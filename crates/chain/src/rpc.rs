@@ -133,6 +133,11 @@ impl LocalLightClient {
         self
     }
 
+    #[cfg(all(feature = "full-node", any(test, feature = "test-support")))]
+    pub(crate) async fn committed_root_for_test(&self) -> Digest {
+        self.databases.read().await.root()
+    }
+
     fn require_ready(&self) -> Result<(), QueryError> {
         #[cfg(feature = "full-node")]
         if let Some(readiness) = &self.readiness {
@@ -769,11 +774,6 @@ impl LightClient for LocalLightClient {
             Some((owner, after.map(crate::domain::ObjectKey::id))),
         )
         .await
-    }
-
-    async fn get_state_root(&self) -> Result<Option<Digest>, QueryError> {
-        self.require_ready()?;
-        Ok(Some(self.databases.read().await.root()))
     }
 
     async fn get_finalization(&self, payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {

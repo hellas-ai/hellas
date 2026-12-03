@@ -485,8 +485,6 @@ pub trait LightClient: Clone + Send + Sync + 'static {
         }
     }
 
-    fn get_state_root(&self) -> impl Future<Output = Result<Option<Digest>, QueryError>> + Send;
-
     fn get_finalization(
         &self,
         payload: Digest,

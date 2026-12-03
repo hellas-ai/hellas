@@ -219,7 +219,7 @@ enum CloseKind {
 pub enum QueryCommand {
     /// Get the latest finalized block
     LatestBlock,
-    /// Get the current state root
+    /// Get the latest applied height and its certified state root
     StateRoot,
     /// Get the finalization certificate for a payload
     Finalization {
@@ -599,10 +599,18 @@ async fn run_query(
             }
             None => println!("none"),
         },
-        QueryCommand::StateRoot => match client.get_state_root().await? {
-            Some(root) => println!("{}", hex::encode(root)),
-            None => println!("none"),
-        },
+        QueryCommand::StateRoot => {
+            match client
+                .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+                .await?
+            {
+                Some(block) => {
+                    println!("height {}", block.snapshot.height);
+                    println!("state_root {}", hex::encode(block.snapshot.state_root));
+                }
+                None => println!("none"),
+            }
+        }
         QueryCommand::Finalization { payload } => {
             let payload = parse_hex_digest(&payload, "payload")?;
             match client.get_finalization(payload).await? {

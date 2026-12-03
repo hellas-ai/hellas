@@ -357,8 +357,8 @@ fn full_nodes_exchange_executed_state_without_a_validator() {
             .running()
             .unwrap();
         assert_eq!(
-            b.view().unwrap().client().get_state_root().await.unwrap(),
-            Some(block2.snapshot.state_root)
+            b.view().unwrap().client().committed_root_for_test().await,
+            block2.snapshot.state_root
         );
         assert!(!archived(&b, 1).await);
         let local = b.view().unwrap().client();
@@ -535,7 +535,12 @@ fn a_state_directory_has_one_writer_and_retained_views_stop_on_shutdown() {
         apply(&node, fixture.next().await).await.unwrap();
         let view = node.view().unwrap();
         node.shutdown().await.unwrap();
-        assert!(view.client().get_state_root().await.is_err());
+        assert!(
+            view.client()
+                .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+                .await
+                .is_err()
+        );
         drop(view);
         let node = FullNode::start(fixture.config).await.unwrap();
         node.shutdown().await.unwrap();
@@ -1227,8 +1232,8 @@ fn validator_archive_seeds_execution_over_iroh() {
         let node = FullNode::start(fixture.config).await.unwrap();
         let view = node.wait_ready().await.unwrap();
         assert_eq!(
-            view.client().get_state_root().await.unwrap(),
-            Some(block.snapshot.state_root)
+            view.client().committed_root_for_test().await,
+            block.snapshot.state_root
         );
         assert!(node.peer_ids().contains(&endpoint.id()));
         node.shutdown().await.unwrap();
@@ -1307,10 +1312,9 @@ fn current_state_root_and_operation_sync_target_survive_node_restart() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap(),
-            Some(block.state_root())
+                .committed_root_for_test()
+                .await,
+            block.state_root()
         );
         node.shutdown().await.unwrap();
     });
@@ -1364,10 +1368,8 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap()
-                .unwrap(),
+                .committed_root_for_test()
+                .await,
             block.snapshot.state_root
         );
         assert!(
@@ -1576,8 +1578,8 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     .running()
                     .unwrap();
                 assert_eq!(
-                    client.get_state_root().await.unwrap(),
-                    Some(next.snapshot.state_root)
+                    client.committed_root_for_test().await,
+                    next.snapshot.state_root
                 );
                 archive.abort();
                 execution.abort();
@@ -1592,8 +1594,8 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
         node.accept_finalized(&second).await.unwrap();
         let view = node.wait_ready().await.unwrap();
         assert_eq!(
-            view.client().get_state_root().await.unwrap(),
-            Some(second.snapshot.state_root)
+            view.client().committed_root_for_test().await,
+            second.snapshot.state_root
         );
         apply(&node, fixture.next().await).await.unwrap();
         node.shutdown().await.unwrap();
@@ -1670,10 +1672,8 @@ fn cancelled_bootstrap_releases_its_writer_and_resumes_the_certified_floor() {
             node.view()
                 .unwrap()
                 .client()
-                .get_state_root()
-                .await
-                .unwrap()
-                .unwrap(),
+                .committed_root_for_test()
+                .await,
             block.snapshot.state_root
         );
         node.shutdown().await.unwrap();

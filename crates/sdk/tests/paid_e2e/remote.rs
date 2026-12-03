@@ -36,7 +36,6 @@ macro_rules! forward {
     };
 }
 impl hellas_chain::LightClient for Source {
-    forward!(get_state_root() -> Option<hellas_chain::domain::Digest>);
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
     forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
     forward!(get_validators() -> Vec<String>);
