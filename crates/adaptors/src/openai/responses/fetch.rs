@@ -783,6 +783,27 @@ mod tests {
         );
     }
 
+    /// A Codex CLI turn, with the cap its recipient's gateway adds, reaches
+    /// the vendor with every field and input item unchanged.
+    #[test]
+    fn the_lens_forwards_a_codex_cli_turn_intact() {
+        let mut turn: JsonValue = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/agents/codex-cli-responses.json"
+        ))
+        .unwrap();
+        turn["max_output_tokens"] = json!(8);
+        let session = create(
+            responses_contract().unwrap(),
+            &serde_json::to_vec(&turn).unwrap(),
+        )
+        .unwrap();
+        let mut expected = turn;
+        expected["stream_options"] = json!({"include_obfuscation": false});
+        let forwarded: JsonValue =
+            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
+        assert_eq!(forwarded, expected);
+    }
+
     #[test]
     fn the_lens_refuses_what_every_request_has_fixed() {
         for fields in [

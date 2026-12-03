@@ -272,6 +272,69 @@ fn each_settings_value_admits_what_it_allows() {
     );
 }
 
+/// A Codex CLI turn (the structure of a captured request, text shortened):
+/// admitted by an unrestricted resource once the recipient's gateway adds the
+/// output cap, and a fee-bearing tool declared inside an `additional_tools`
+/// input item or a namespace is refused like one in `tools`.
+#[test]
+fn a_codex_cli_turn_is_admitted_and_the_tools_it_declares_are_checked() {
+    let fee = |tool| Err(TemplateError::FeeBearingTool(tool));
+    let mut turn: Value = serde_json::from_str(include_str!(
+        "../../adaptors/tests/fixtures/agents/codex-cli-responses.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        check(&resource(), turn.clone()),
+        Err(TemplateError::GenerationCap)
+    );
+    turn["max_output_tokens"] = 8.into();
+    assert_eq!(check(&resource(), turn.clone()), Ok(()));
+    let plain = ResponsesResource {
+        settings: ResponsesSettings::Restricted(RestrictedSettings::default()),
+        ..resource()
+    };
+    assert_eq!(check(&plain, turn.clone()), Err(TemplateError::Settings));
+    let allowed = ResponsesResource {
+        settings: ResponsesSettings::Unrestricted(UnrestrictedSettings {
+            fee_bearing_tools: FeeBearingTools::Allowed,
+        }),
+        ..resource()
+    };
+    let smuggled: [(fn(&mut Value), _); 3] = [
+        (
+            |turn| {
+                turn["input"][0]["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"code_interpreter","container":{"type":"auto"}}))
+            },
+            FeeBearingTool::CodeInterpreter,
+        ),
+        (
+            |turn| {
+                turn["input"][0]["tools"][0]["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"image_generation"}))
+            },
+            FeeBearingTool::ImageGeneration,
+        ),
+        (
+            |turn| {
+                turn["tools"] =
+                    json!([{"type":"namespace","name":"n","tools":[{"type":"a_future_tool"}]}])
+            },
+            FeeBearingTool::Unrecognised,
+        ),
+    ];
+    for (smuggle, tool) in smuggled {
+        let mut request = turn.clone();
+        smuggle(&mut request);
+        assert_eq!(check(&resource(), request.clone()), fee(tool));
+        assert_eq!(check(&allowed, request), Ok(()));
+    }
+}
+
 #[test]
 fn invalid_configuration_and_duplicate_or_oversized_json_fail_closed() {
     let policy = resource();

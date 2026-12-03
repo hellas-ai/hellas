@@ -269,29 +269,54 @@ pub enum Transport {
 
 #[cfg(feature = "fetch")]
 impl UnrestrictedSettings {
-    /// Refuses a fee-bearing built-in tool unless the resource allows them.
+    /// Refuses a fee-bearing built-in tool unless the resource allows them,
+    /// wherever the request declares tools: its `tools`, and the `tools` of
+    /// an `additional_tools` input item, with namespaces opened.
     fn check(&self, request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
         if self.fee_bearing_tools == FeeBearingTools::Allowed {
             return Ok(());
         }
-        let tools = request
+        let added = request
+            .get("input")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+            .filter_map(|item| item.get("tools").and_then(Value::as_array));
+        for tools in request
             .get("tools")
             .and_then(Value::as_array)
             .into_iter()
-            .flatten();
-        for tool in tools {
-            let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
-            if !TOKEN_PRICED_TOOLS.contains(&kind) {
-                return Err(TemplateError::FeeBearingTool(match kind {
-                    "image_generation" => FeeBearingTool::ImageGeneration,
-                    "code_interpreter" => FeeBearingTool::CodeInterpreter,
-                    "file_search" => FeeBearingTool::FileSearch,
-                    _ => FeeBearingTool::Unrecognised,
-                }));
-            }
+            .chain(added)
+        {
+            check_tools(tools)?;
         }
         Ok(())
     }
+}
+
+/// A `namespace` groups tools under a name and bills nothing itself; the
+/// tools inside it are checked like any others.
+#[cfg(feature = "fetch")]
+fn check_tools(tools: &[Value]) -> Result<(), TemplateError> {
+    for tool in tools {
+        let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+        if kind == "namespace" {
+            check_tools(
+                tool.get("tools")
+                    .and_then(Value::as_array)
+                    .map_or(&[], Vec::as_slice),
+            )?;
+        } else if !TOKEN_PRICED_TOOLS.contains(&kind) {
+            return Err(TemplateError::FeeBearingTool(match kind {
+                "image_generation" => FeeBearingTool::ImageGeneration,
+                "code_interpreter" => FeeBearingTool::CodeInterpreter,
+                "file_search" => FeeBearingTool::FileSearch,
+                _ => FeeBearingTool::Unrecognised,
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the fields every Responses-shaped request has fixed (see
@@ -341,6 +366,8 @@ pub fn check_fixed(
     {
         return Err(Fixed::ServiceTier);
     }
+    // A client's `client_metadata` describes the client itself (its name and
+    // installation) and names nothing the account holds; it passes.
     if ["metadata", "user", "safety_identifier"]
         .into_iter()
         .any(|key| request.get(key).is_some_and(|v| !v.is_null()))

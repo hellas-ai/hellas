@@ -1,0 +1,79 @@
+{
+  "model": "fixture",
+  "client_metadata": {"x-codex-installation-id": "00000000-0000-0000-0000-000000000000"},
+  "include": ["reasoning.encrypted_content"],
+  "input": [
+    {
+      "type": "additional_tools",
+      "id": "at_01",
+      "role": "developer",
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "functions",
+          "description": "",
+          "tools": [
+            {
+              "type": "custom",
+              "name": "exec",
+              "description": "Run JavaScript code to orchestrate tool calls.",
+              "format": {"type": "grammar", "syntax": "lark", "definition": "start: SOURCE\nSOURCE: /[\\s\\S]+/\n"}
+            },
+            {
+              "type": "function",
+              "name": "wait",
+              "description": "Waits on a yielded exec cell.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cell_id"],
+                "properties": {
+                  "cell_id": {"type": "string", "description": "The running cell."},
+                  "max_tokens": {"type": "number", "description": "Output limit."},
+                  "terminate": {"type": "boolean", "description": "Stop the cell."}
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "collaboration",
+          "description": "",
+          "tools": [
+            {
+              "type": "function",
+              "name": "spawn_agent",
+              "description": "Start a subagent.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["message"],
+                "properties": {
+                  "message": {"type": "string", "description": "The task.", "encrypted": true},
+                  "model": {"type": "string", "description": "The model."}
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {"type": "message", "id": "msg_01", "role": "developer", "content": [{"type": "input_text", "text": "Base instructions."}]},
+    {"type": "message", "id": "msg_02", "role": "developer", "content": [{"type": "input_text", "text": "Skills."}, {"type": "input_text", "text": "Permissions."}, {"type": "input_text", "text": "Collaboration mode."}]},
+    {"type": "message", "id": "msg_03", "role": "developer", "content": [{"type": "input_text", "text": "Role instructions."}]},
+    {"type": "message", "id": "msg_04", "role": "developer", "content": [{"type": "input_text", "text": "Mode instructions."}]},
+    {"type": "message", "id": "msg_05", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>cwd</environment_context>"}]},
+    {"type": "message", "id": "msg_06", "role": "user", "content": [{"type": "input_text", "text": "Say hi."}]}
+  ],
+  "parallel_tool_calls": false,
+  "prompt_cache_key": "01a23e11-e9b3-7962-a0db-2f2276cfc80e",
+  "reasoning": {"effort": "low", "context": "all_turns"},
+  "store": false,
+  "stream": true,
+  "text": {"verbosity": "low"},
+  "tool_choice": "auto",
+  "tools": []
+}
