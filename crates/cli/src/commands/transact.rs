@@ -1123,7 +1123,7 @@ impl FetchArgs {
             Some(value) => super::read_bounded_regular_file(
                 Path::new(value.strip_prefix('@').context("--data must name @FILE")?),
                 "request body",
-                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES,
+                hellas_rpc::http_fetch::MAX_HTTP_REQUEST_BODY_BYTES,
             )?,
             None => Vec::new(),
         };

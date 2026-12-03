@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const MAX_HTTP_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
+/// The largest raw HTTP body a signed request can carry: base64 inside the
+/// request's JSON, with room for its URL, headers and TLS terms.
+pub const MAX_HTTP_REQUEST_BODY_BYTES: usize =
+    (crate::fetch::MAX_FETCH_REQUEST_BODY_BYTES - 64 * 1024) / 4 * 3;
 
 /// Admission for the advertised raw response ceiling. Its event count is the
 /// largest that fits both the Fetch payload limit and the invocation spool.

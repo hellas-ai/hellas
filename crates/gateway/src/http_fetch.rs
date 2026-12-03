@@ -107,9 +107,9 @@ async fn handle(
     let mut observed =
         observation::Observation::new(&state.metrics, request.uri().path(), selected.job.jobs());
     let (parts, body) = request.into_parts();
-    // Reserve space for URL, headers and JSON around the base64 body.
-    let body_limit = (hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES - 64 * 1024) / 4 * 3;
-    let body = match axum::body::to_bytes(body, body_limit).await {
+    let body = match axum::body::to_bytes(body, hellas_rpc::http_fetch::MAX_HTTP_REQUEST_BODY_BYTES)
+        .await
+    {
         Ok(body) => body,
         Err(_) => {
             observed.status(413);

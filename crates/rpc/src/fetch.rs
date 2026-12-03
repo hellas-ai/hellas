@@ -36,8 +36,20 @@ pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// This is checked before callers allocate/sign a transcript and again after
 /// verifiers authenticate it, so every Fetch implementation shares the same
-/// v0.0.1 admission bound.
-pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// v0.0.1 admission bound. It fits a coding agent's request near a 272k-token
+/// context (history, encrypted reasoning and tool output); each resource signs
+/// its own lower limit. Every other request-size bound derives from it.
+pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a prepared Fetch invocation adds to its body: signatures, route,
+/// manifest, contract and the canonical invocation policy.
+const PREPARED_INPUT_OVERHEAD_BYTES: u32 = 64 * 1024;
+
+/// The encoded prepared invocation for a signed body of `body_bytes`: the
+/// input envelope encodes the body as CBOR integers, up to two bytes per octet.
+pub const fn prepared_input_bytes(body_bytes: u32) -> u32 {
+    2 * body_bytes + PREPARED_INPUT_OVERHEAD_BYTES
+}
 
 /// Maximum UTF-8 bytes in each signed Fetch route component (`service` and
 /// `method`).

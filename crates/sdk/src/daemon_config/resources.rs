@@ -368,14 +368,7 @@ impl Resource {
                     {
                         return Err("event limit exceeds the Fetch protocol maximum".into());
                     }
-                    // The signed request envelope encodes its payload as CBOR
-                    // integers (up to two bytes per octet), plus signatures,
-                    // route, manifest and canonical invocation policy.
-                    let prepared_bytes = if responses.is_some() {
-                        2 * body_bytes + (64 << 10)
-                    } else {
-                        128 << 10
-                    };
+                    let prepared_bytes = hellas_rpc::fetch::prepared_input_bytes(body_bytes);
                     policy.limits = Limits {
                         max_upload_bytes: u64::from(prepared_bytes),
                         max_output_bytes: if responses.is_some() {

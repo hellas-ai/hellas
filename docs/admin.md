@@ -558,7 +558,7 @@ hellas backend add-responses team --key-file ./platform.key --model configured-m
 ```
 
 The last two flags default to 65,536 body bytes and 4,096 streamed events. The
-protocol supports up to 2 MiB and 32,768 events, including the terminal event.
+protocol supports up to 8 MiB and 32,768 events, including the terminal event.
 The same fields are available as `limits.max_request_body_bytes` and
 `limits.max_output_events` on a Responses resource kind.
 

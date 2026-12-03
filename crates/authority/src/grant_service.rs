@@ -52,7 +52,18 @@ pub(crate) use cache::ResultCache;
 pub(crate) use delivery::Delivery;
 mod content;
 
-const MAX_RAM: usize = 64 << 20;
+/// The most RAM a Fetch job reserves: its prepared input at the request
+/// ceiling twice (staged and decoded) and the largest output spool.
+const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
+    hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+) as usize
+    + hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+/// RAM one live grant job may reserve; every Fetch job fits.
+const MAX_JOB_RAM: usize = 64 << 20;
+const _: () = assert!(FETCH_JOB_RAM <= MAX_JOB_RAM);
+/// RAM live grant jobs and their retained results may reserve together:
+/// sixteen Fetch jobs at the ceiling, as a coding agent with subagents runs.
+const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
     event.payload().len().saturating_mul(2).saturating_add(1024)
 }
@@ -550,6 +561,7 @@ impl GrantService {
                             || (l.authorization.delivery_deadline_ms >= now && l.cache.retained())
                     });
                     if held.live.len() >= 256
+                        || reserve > MAX_JOB_RAM
                         || held
                             .live
                             .values()

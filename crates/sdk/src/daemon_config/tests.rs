@@ -744,3 +744,78 @@ fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
         }
     }
 }
+
+/// A Responses resource configured at the protocol's request ceiling admits a
+/// signed body of exactly that size through every bound derived from it, and
+/// the signed-request codec refuses one byte more.
+#[test]
+fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
+    use hellas_rpc::fetch::{FetchProtocolError, MAX_FETCH_REQUEST_BODY_BYTES as CEILING};
+    let resource = Resource::new(
+        "codex".into(),
+        "codex".into(),
+        ResourceKind::Responses {
+            limits: ResponsesLimits {
+                max_request_body_bytes: std::num::NonZeroU32::new(CEILING as u32).unwrap(),
+                ..Default::default()
+            },
+            responses: hellas_rpc::protocol::invocation::responses::ResponsesResource {
+                model: "m".into(),
+                max_output_tokens: 8,
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+                        Default::default(),
+                    ),
+            },
+        },
+    );
+    let policy = resource
+        .fetch_policy(&backend(BackendKind::Fetch {
+            service: "openai".into(),
+            method: "responses".into(),
+            upstream: Upstream::OpenaiResponses { secret: None },
+        }))
+        .unwrap();
+    let body = |size: usize| {
+        let mut body = br#"{"model":"m","max_output_tokens":8,"input":""}"#.to_vec();
+        body.splice(
+            body.len() - 2..body.len() - 2,
+            vec![b'x'; size - body.len()],
+        );
+        body
+    };
+    let at_ceiling = body(CEILING);
+    assert_eq!(
+        policy.responses.as_ref().unwrap().matches(&at_ceiling),
+        Ok(8)
+    );
+    let job = crate::job::Job::fetch(
+        0,
+        hellas_adaptors::openai::responses::fetch::responses_contract().unwrap(),
+        "openai".into(),
+        "responses".into(),
+        at_ceiling,
+        hellas_rpc::Assurance::ProducerSigned,
+    )
+    .unwrap();
+    job.input().admits(&policy.invocation_policy, true).unwrap();
+    let error = hellas_rpc::fetch::build_input_events(
+        "openai",
+        "responses",
+        &body(CEILING + 1),
+        hellas_adaptors::openai::responses::fetch::responses_contract()
+            .unwrap()
+            .manifest_id(),
+        hellas_rpc::Assurance::ProducerSigned,
+        &hellas_auth::ProducerSigningKey::generate(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, FetchProtocolError::RequestBodyLimit { .. }));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "fetch request body contains {} bytes, over the {CEILING}-byte limit",
+            CEILING + 1
+        )
+    );
+}
