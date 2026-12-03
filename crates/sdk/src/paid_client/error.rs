@@ -11,6 +11,13 @@ pub enum PaidClientError {
     NoRetainedChannel,
     #[error("funded channel {0} is no longer admitting work; waiting for settlement")]
     AwaitingSettlement(hellas_auth::Digest),
+    #[error(
+        "funded channel {channel} is no longer observed: {reason}. Repair the payer journal and restart the daemon"
+    )]
+    ChannelUnobserved {
+        channel: hellas_auth::Digest,
+        reason: std::sync::Arc<str>,
+    },
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
     #[error(

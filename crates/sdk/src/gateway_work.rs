@@ -465,7 +465,7 @@ pub enum BackendState {
 
 #[derive(Clone)]
 pub struct PaidBackend {
-    channels: Arc<crate::paid_client::ProviderChannels>,
+    pub(crate) channels: Arc<crate::paid_client::ProviderChannels>,
     failure_generation: Arc<std::sync::atomic::AtomicU64>,
     standalone: bool,
     /// Absent until quoted; saved jobs already carry their policy.
@@ -1132,13 +1132,14 @@ impl Backend {
         use hellas_channel::work::{ProposeError, WorkRefusal};
         let waiting = matches!(
             error,
-            ExecutionError::Paid(PaidClientError::AwaitingSettlement(_))
-                | ExecutionError::Transaction(crate::transact::TransactError::Client(
-                    PaidClientError::Propose(ProposeError::Refused {
-                        refusal: WorkRefusal::NotReady,
-                        ..
-                    })
-                ))
+            ExecutionError::Paid(
+                PaidClientError::AwaitingSettlement(_) | PaidClientError::ChannelUnobserved { .. }
+            ) | ExecutionError::Transaction(crate::transact::TransactError::Client(
+                PaidClientError::Propose(ProposeError::Refused {
+                    refusal: WorkRefusal::NotReady,
+                    ..
+                })
+            ))
         );
         if waiting || backend_failed(error, pre_proposal) {
             if !waiting && let BackendState::Paid(paid) = &self.state {
@@ -1297,6 +1298,8 @@ impl Backend {
         ExecutionError,
     > {
         use std::sync::atomic::Ordering;
+        // The channel observer's refusal, including a stopped observer, comes first.
+        paid.channels.admitting()?;
         let mut cached = paid.session.lock().await;
         if cached.is_none() || paid.admitting(&cached).await?.is_some() {
             return Ok(cached);
@@ -1378,7 +1381,7 @@ impl Backend {
                     .await?;
                     let channel = session.managed_channel().expect("gateway opened an observed channel");
                     tokio::select! {
-                        _ = channel.ended() => return Err(crate::paid_client::PaidClientError::AwaitingSettlement(session.descriptor().channel().id()).into()),
+                        refusal = channel.stopped() => return Err(refusal.into()),
                         result = async {
                             let _recovering = channel.jobs.write().await;
                             session.run(None, &crate::paid_client::empty_content(), true, None).await

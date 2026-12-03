@@ -548,6 +548,65 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     endpoint.close().await;
 }
 
+#[tokio::test]
+async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason() {
+    use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
+    use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
+    let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
+    let crate::BackendState::Paid(paid) = &backend.state else {
+        unreachable!()
+    };
+    let client = paid.session.lock().await.take().unwrap().client.clone();
+    // A panic under the endpoint lock poisons the journal, as a failed write does.
+    let poisoned = client.clone();
+    tokio::spawn(async move {
+        poisoned
+            .with_state(|_| panic!("journal write failed"))
+            .await
+    })
+    .await
+    .unwrap_err();
+    let signed = SignedPaidOffer::sign(
+        PaidOffer {
+            provider: crate::test_support::enrollment(endpoint.id()).0,
+            proposal: fixture.proposal.clone(),
+            policy: fixture.policy.clone(),
+            addresses: vec![],
+        },
+        &crate::test_support::signer(2),
+    )
+    .unwrap();
+    let channel = paid.channels.start(
+        ChannelState::Funded(client, PaidChannelAdmission::Open, true),
+        fixture.descriptor.clone(),
+        signed,
+        &paid.options.config,
+        &crate::test_support::signer(1),
+        None,
+    );
+    let refusal = channel.stopped().await.to_string();
+    assert!(refusal.contains("no longer observed"), "{refusal}");
+    let gateway = gateway(backend);
+    let status = &gateway.backends()[0];
+    assert!(status.down);
+    assert_eq!(status.error.as_deref(), Some(refusal.as_str()));
+    let mut stream = request(&gateway);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(&error, WorkGatewayError::PreProposal(inner)
+            if matches!(&**inner, WorkGatewayError::Execution(cause)
+                if matches!(cause.downcast_ref::<crate::execution::ExecutionError>(),
+                    Some(crate::execution::ExecutionError::Paid(PaidClientError::ChannelUnobserved { .. }))))),
+        "{error:?}"
+    );
+    assert!(
+        matches!(gateway.backends()[0].error.as_deref(), Some(reason) if reason == refusal),
+        "the stopped channel keeps its place and its reason after a refused request"
+    );
+    gateway.drain().await.unwrap();
+    endpoint.close().await;
+}
+
 pub(crate) async fn cached_paid_backend() -> (
     PaidFixture,
     crate::Backend,

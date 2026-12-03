@@ -457,7 +457,7 @@ pub(crate) async fn run_observer<S, D, F>(
                         let client = match PaidEndpoint::recover(store, owner.signer.clone()) {
                             Ok(endpoint) => ClientService::new(endpoint),
                             Err(error) => {
-                                tracing::error!(%error, "cannot recover funded channel");
+                                owner.fail(&error);
                                 break;
                             }
                         };
@@ -469,8 +469,9 @@ pub(crate) async fn run_observer<S, D, F>(
                     }
                     Ok(None) => Ok(()),
                     Err(PaidClientError::SetupEnded(_)) => {
-                        if let Ok(floor) = journal.cursor().await {
-                            owner.finish(floor);
+                        match journal.cursor().await {
+                            Ok(floor) => owner.finish(floor),
+                            Err(error) => owner.fail(&error),
                         }
                         break;
                     }
@@ -513,8 +514,14 @@ pub(crate) async fn run_observer<S, D, F>(
             tracing::debug!(%error, "paid client observation unavailable");
         }
         if chain.is_none() || step.is_err() {
-            let Ok(cursor) = journal.cursor().await else {
-                break;
+            let cursor = match journal.cursor().await {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    if let Some(owner) = &daemon {
+                        owner.fail(&error);
+                    }
+                    break;
+                }
             };
             match dial(health.reconnect_floor(cursor)).await {
                 Ok((next, wake)) => {

@@ -157,6 +157,9 @@ pub(super) enum ChannelState {
     Armed(SetupService),
     Funded(ClientService, PaidChannelAdmission, bool),
     Ended,
+    /// The observer stopped on a journal error. The channel may still hold
+    /// funds, so it keeps its place and refuses work until the daemon restarts.
+    Failed(Arc<str>),
 }
 
 pub(crate) struct ObservedChannel {
@@ -168,11 +171,23 @@ pub(crate) struct ObservedChannel {
 }
 
 impl ObservedChannel {
-    pub(crate) async fn ended(&self) {
+    /// Waits until the observer stops and returns why the channel takes no more work.
+    pub(crate) async fn stopped(&self) -> PaidClientError {
         let mut state = self.state.clone();
         let _ = state
-            .wait_for(|state| matches!(state, ChannelState::Ended))
+            .wait_for(|state| matches!(state, ChannelState::Ended | ChannelState::Failed(_)))
             .await;
+        match &*state.borrow() {
+            ChannelState::Failed(reason) => self.unobserved(reason),
+            _ => PaidClientError::AwaitingSettlement(self.descriptor.channel().id()),
+        }
+    }
+
+    fn unobserved(&self, reason: &Arc<str>) -> PaidClientError {
+        PaidClientError::ChannelUnobserved {
+            channel: self.descriptor.channel().id(),
+            reason: reason.clone(),
+        }
     }
 
     pub(super) async fn attach(
@@ -205,6 +220,7 @@ impl ObservedChannel {
                             self.descriptor.channel().id(),
                         ));
                     }
+                    ChannelState::Failed(reason) => return Err(self.unobserved(&reason)),
                     ChannelState::Funded(client, PaidChannelAdmission::Open, true) => {
                         return Ok(client);
                     }
@@ -254,7 +270,7 @@ impl ProviderChannels {
                     }
                 }
                 ChannelState::Armed(setup) => setup.close().await,
-                ChannelState::Ended => {}
+                ChannelState::Ended | ChannelState::Failed(_) => {}
             }
         }
     }
@@ -308,15 +324,14 @@ impl ProviderChannels {
         let Some(entry) = self.current()? else {
             return Ok(None);
         };
-        if matches!(
-            *entry.state.borrow(),
-            ChannelState::Funded(_, PaidChannelAdmission::AwaitingSettlement, _)
-        ) {
-            return Err(PaidClientError::AwaitingSettlement(
-                entry.descriptor.channel().id(),
-            ));
-        }
-        Ok(Some(entry))
+        let refusal = match &*entry.state.borrow() {
+            ChannelState::Funded(_, PaidChannelAdmission::AwaitingSettlement, _) => Some(
+                PaidClientError::AwaitingSettlement(entry.descriptor.channel().id()),
+            ),
+            ChannelState::Failed(reason) => Some(entry.unobserved(reason)),
+            _ => None,
+        };
+        refusal.map_or(Ok(Some(entry)), Err)
     }
 
     pub(super) fn start(
@@ -332,7 +347,7 @@ impl ProviderChannels {
         let journal = match &initial {
             ChannelState::Armed(setup) => ObserverJournal::Setup(setup.clone()),
             ChannelState::Funded(client, _, _) => ObserverJournal::Channel(client.observer()),
-            ChannelState::Ended => unreachable!(),
+            ChannelState::Ended | ChannelState::Failed(_) => unreachable!(),
         };
         let (state, receiver) = watch::channel(initial);
         let entry = Arc::new(ObservedChannel {
@@ -398,6 +413,17 @@ impl DaemonObserver {
             pair.notify_routes();
         }
         self.state.send_replace(ChannelState::Ended);
+    }
+
+    /// Stop on a journal error. The entry stays so no second channel is funded
+    /// beside one that may still hold funds; routes report the reason.
+    pub(super) fn fail(&self, error: &impl std::fmt::Display) {
+        tracing::error!(%error, "paid channel observer stopped");
+        self.state
+            .send_replace(ChannelState::Failed(error.to_string().into()));
+        if let Some(pair) = self.pair.upgrade() {
+            pair.notify_routes();
+        }
     }
 }
 
