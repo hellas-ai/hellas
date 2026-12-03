@@ -165,17 +165,29 @@ pub(crate) async fn within<T>(
 struct Deadline {
     at: std::time::SystemTime,
     waiting: Option<PaidClientError>,
+    chain: Option<RemoteLightClient>,
 }
 
 impl Deadline {
     fn new(at: std::time::SystemTime) -> Self {
-        Self { at, waiting: None }
+        Self {
+            at,
+            waiting: None,
+            chain: None,
+        }
     }
 
     /// An expired operation reports what it was waiting for.
     fn finish<T>(self, result: Result<T>) -> Result<T> {
         match (result, self.waiting) {
-            (Err(PaidClientError::Timeout { .. }), Some(waiting)) => Err(waiting),
+            (Err(PaidClientError::Timeout { .. }), Some(waiting))
+                if !self
+                    .chain
+                    .as_ref()
+                    .is_some_and(RemoteLightClient::needs_finalized_source) =>
+            {
+                Err(waiting)
+            }
             (result, _) => result,
         }
     }
@@ -302,18 +314,13 @@ impl Drop for PaidWorkSession {
 /// A failed subscription leaves the poll and the source-health check in charge.
 async fn next_wake(
     context: &commonware_runtime::tokio::Context,
-    blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
+    blocks: &mut hellas_chain::client::FinalizedBlocks,
     poll: Duration,
     defence: impl Future<Output = ()>,
 ) {
     let wait = context.sleep(poll);
     tokio::select! {
-        Ok(()) = async {
-            match blocks {
-                Some(blocks) => blocks.next().await,
-                None => std::future::pending().await,
-            }
-        } => {},
+        Ok(()) = blocks.next() => {},
         () = defence => {},
         () = wait => {},
     }
@@ -332,7 +339,7 @@ async fn observe_client(
         &mut Option<hellas_chain::work_view::CloseHistory>,
         &mut Option<RemoteLightClient>,
     ),
-    validators: Option<&WorkConfig>,
+    validators: &WorkConfig,
     context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
@@ -354,7 +361,7 @@ async fn observe_client(
                     history,
                     chain,
                     history_source,
-                    validators,
+                    Some(validators),
                     context,
                     woke + OBSERVATION_SETUP_POLL,
                 )
@@ -390,61 +397,15 @@ async fn observe_client(
     .await
 }
 
-fn spawn_observer(
+async fn run_observer(
     context: commonware_runtime::tokio::Context,
     client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
-    config: WorkConfig,
+    mut config: WorkConfig,
     remote: RemoteLightClient,
-) -> tokio::task::JoinHandle<()> {
-    let blocks = remote.watch_finalized();
-    let validators = config.clone();
-    let mut sources = config;
-    let dialer = Arc::new(context.child("dial"));
-    tokio::spawn(run_observer(
-        context,
-        client,
-        descriptor,
-        WorkBlocks::new(remote),
-        Some(blocks),
-        Some(validators),
-        move |floor| {
-            sources.chain.rotate_validators();
-            let config = sources.clone();
-            let context = dialer.clone();
-            async move {
-                let deadline = context.current() + OBSERVATION_MAX_AGE;
-                let remote =
-                    crate::client_chain::connect_at(&config, &context, deadline, floor).await?;
-                let blocks = remote.watch_finalized();
-                Ok((WorkBlocks::new(remote).with_min_height(floor), Some(blocks)))
-            }
-        },
-    ))
-}
-
-/// Runs the payer observer over certified channel sources selected by minimum height.
-pub(crate) async fn run_observer<S, D, F>(
-    context: commonware_runtime::tokio::Context,
-    client: ChannelObserver,
-    descriptor: WorkChannelDescriptor,
-    mut chain: S,
-    mut blocks: Option<hellas_chain::client::FinalizedBlocks>,
-    validators: Option<WorkConfig>,
-    mut dial: D,
-) where
-    S: hellas_chain::FinalizedWorkView
-        + hellas_chain::work_view::ChannelHistory
-        + hellas_channel::work_close::TxSink
-        + Sync,
-    D: FnMut(u64) -> F,
-    F: Future<
-        Output = Result<
-            (S, Option<hellas_chain::client::FinalizedBlocks>),
-            hellas_chain::QueryError,
-        >,
-    >,
-{
+) {
+    let mut blocks = remote.watch_finalized();
+    let mut chain = WorkBlocks::new(remote);
     let mut health = SourceHealth::default();
     let mut history = None;
     let mut history_source = None;
@@ -462,7 +423,7 @@ pub(crate) async fn run_observer<S, D, F>(
             &chain,
             &mut health,
             (&mut history, &mut history_source),
-            validators.as_ref(),
+            &config,
             &context,
         )
         .await
@@ -472,10 +433,14 @@ pub(crate) async fn run_observer<S, D, F>(
             let Ok(cursor) = client.with_state(|state| state.cursor().0).await else {
                 break;
             };
-            match dial(health.reconnect_floor(cursor)).await {
-                Ok((next, wake)) => {
-                    blocks = wake;
-                    chain = next;
+            let deadline = context.current() + OBSERVATION_MAX_AGE;
+            let floor = health
+                .reconnect_floor(cursor)
+                .max(chain.client().verified_height());
+            match observation_source(&mut config, &context, deadline, floor).await {
+                Ok(next) => {
+                    blocks = next.watch_finalized();
+                    chain = WorkBlocks::new(next).with_min_height(floor);
                 }
                 Err(error) => {
                     tracing::debug!(%error, "waiting for a verified remote chain source");
@@ -485,8 +450,19 @@ pub(crate) async fn run_observer<S, D, F>(
         // Poll before the last locally observed advance ages out.
         let left = client.freshness().await.unwrap_or_default();
         let poll = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
-        next_wake(&context, blocks.as_mut(), poll, client.defense_requested()).await;
+        next_wake(&context, &mut blocks, poll, client.defense_requested()).await;
     }
+}
+
+/// A failed certified read or an aged tip requires a fresh source at the observer's floor.
+async fn observation_source(
+    config: &mut WorkConfig,
+    context: &commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
+    floor: u64,
+) -> std::result::Result<RemoteLightClient, hellas_chain::QueryError> {
+    config.chain.rotate_validators();
+    crate::client_chain::connect_at(config, context, deadline, floor).await
 }
 
 async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Digest) -> Result<()> {
@@ -665,6 +641,7 @@ impl PaidWorkSession {
         let floor = setups.floor();
         let remote =
             crate::client_chain::connect_at(config, context, deadline, floor.unwrap_or(0)).await?;
+        open.chain = Some(remote.clone());
         let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
         let retained = setups.select(&chain).await?;
         let (mut store, signed) = match retained {
@@ -821,13 +798,19 @@ impl PaidWorkSession {
         let tip = remote.get_latest_block().await;
         let (mut remote, chain) = if !matches!(&tip, Ok(Some(block)) if block.height >= channel_floor)
         {
-            let remote =
-                crate::client_chain::connect_at(config, context, deadline, channel_floor).await?;
+            let remote = crate::client_chain::connect_at(
+                config,
+                context,
+                deadline,
+                channel_floor.max(remote.verified_height()),
+            )
+            .await?;
             let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
             (remote, chain)
         } else {
             (remote, chain.with_min_height(channel_floor))
         };
+        open.chain = Some(remote.clone());
         let mut blocks = remote.watch_finalized();
         let snapshot = crate::client_chain::read_applied(&mut blocks, || {
             chain.work_channel_snapshot(WorkChannelQuery {
@@ -878,19 +861,19 @@ impl PaidWorkSession {
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), context).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), config, context).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
-                        next_wake(context, Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
+                        next_wake(context, &mut blocks, OBSERVATION_POLL, observer.defense_requested()).await;
                     }
                     if let Err(error) = observed {
                         observer.suspend().await?;
                         tracing::debug!(%error, "paid client observation unavailable");
-                        source_config.chain.rotate_validators();
-                        match crate::client_chain::connect_at(
-                            &source_config, context, deadline, health.reconnect_floor(cursor),
+                        match observation_source(
+                            &mut source_config, context, deadline, health.reconnect_floor(cursor).max(remote.verified_height()),
                         ).await {
                             Ok(next) => {
                                 blocks = next.watch_finalized();
+                                open.chain = Some(next.clone());
                                 remote = next;
                             }
                             Err(error) => tracing::debug!(%error, "waiting for a verified remote chain source"),
@@ -901,13 +884,13 @@ impl PaidWorkSession {
             }
             .await?;
         }
-        let observer = spawn_observer(
+        let observer = tokio::spawn(run_observer(
             args.context.child("paid_observer"),
             client.observer(),
             descriptor.clone(),
             config.clone(),
             remote,
-        );
+        ));
         // No suspension between giving the observer ownership and returning it.
         Ok(Self {
             provider_assurance,

@@ -456,6 +456,7 @@ pub async fn request_paid_quote(
         } else {
             None
         };
+        open.chain = chain.clone();
         Box::pin(quote(
             args,
             endpoint,
@@ -480,7 +481,7 @@ fn tips<'a>(
     async_stream::try_stream! {
         let mut blocks = chain.finalized_blocks().await?;
         loop {
-            yield crate::client_chain::certified_tip(chain, context).await?.ok_or(ChainNotReady::MissingBlocks);
+            yield blocks.read(|| crate::client_chain::certified_tip(chain, context)).await?.ok_or(ChainNotReady::MissingBlocks);
             blocks.next().await?;
         }
     }

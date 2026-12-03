@@ -103,7 +103,7 @@ async fn select_source(
                 // A later reply can report a higher tip simply because it took
                 // longer. Use the first authenticated source; channel reads
                 // enforce their own advancing-height and freshness bounds.
-                Some(Ok(client)) => return Ok(client),
+                Some(Ok(client)) => return Ok(client.with_validators(config.chain.validators())),
                 Some(Err(QueryError::Remote(error))) => {
                     reason = error.clone();
                     invalid_source = Some(error);
@@ -183,7 +183,7 @@ where
 {
     loop {
         // The open and gateway futures also hold the rest of the payment setup.
-        match Box::pin(read()).await {
+        match Box::pin(blocks.read(&mut read)).await {
             Ok(Some(value)) => return Ok(value),
             Err(error) if !waiting_for_state(&error) => return Err(error),
             _ => blocks.next().await?,

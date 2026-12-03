@@ -842,13 +842,19 @@ pub(super) async fn connect_with_verified_snapshots(
     rpc: Option<String>,
     profile: &ChainProfile,
 ) -> CliResult<RemoteLightClient> {
-    let rpc = rpc
-        .or_else(|| profile.validators().first().cloned())
-        .context("selected chain has no validator routes")?;
     let verifier = std::sync::Arc::new(hellas_chain::proof_verify::ProofVerifier::for_profile(
         profile,
     )?);
-    Ok(RemoteLightClient::connect(rpc, verifier).await?)
+    if let Some(rpc) = rpc {
+        return Ok(RemoteLightClient::connect(rpc, verifier).await?);
+    }
+    let validators = profile.validators();
+    let first = validators
+        .first()
+        .context("selected chain has no validator routes")?;
+    Ok(RemoteLightClient::connect(first.clone(), verifier)
+        .await?
+        .with_validators(validators))
 }
 
 /// Refuses if the node on the other end is not on `network`.
@@ -876,14 +882,17 @@ async fn get_live_edge(
 ) -> CliResult<hellas_chain::EdgeState> {
     const INDEX_WAIT: Duration = Duration::from_secs(10);
 
-    let mut blocks = client.finalized_blocks().await?;
     let read = async {
+        let mut blocks = client.finalized_blocks().await?;
         loop {
-            let latest = client
-                .get_latest_block()
+            let latest = blocks
+                .read(|| client.get_latest_block())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("chain has no finalized block"))?;
-            match client.get_objects(vec![ObjectKey::Edge(edge_id)]).await {
+            match blocks
+                .read(|| client.get_objects(vec![ObjectKey::Edge(edge_id)]))
+                .await
+            {
                 // The close is decided at state at least as new as the latest
                 // finalized block seen above.
                 Ok(Some(snapshot)) if snapshot.block.height >= latest.height => {
@@ -900,7 +909,10 @@ async fn get_live_edge(
     let deadline = context.current() + INDEX_WAIT;
     tokio::select! {
         edge = read => edge,
-        () = context.sleep_until(deadline) => Err(anyhow::anyhow!("edge state is not indexed yet")),
+        () = context.sleep_until(deadline) => Err(QueryError::ReadUnavailableTimeout {
+            timeout: INDEX_WAIT,
+            reason: if client.needs_finalized_source() { "no finalized source is available" } else { "edge state is not indexed yet" }.into(),
+        }.into()),
     }
 }
 

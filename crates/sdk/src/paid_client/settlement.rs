@@ -121,12 +121,15 @@ where
 {
     let mut source_config = config.clone();
     let mut source = None;
+    let mut verified_height = 0;
     let mut health = SourceHealth::default();
     let mut history: Option<hellas_chain::work_view::CloseHistory> = None;
     let mut history_source = None;
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
-            let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
+            let floor = health
+                .reconnect_floor(client.client().await?.state().cursor().0)
+                .max(verified_height);
             let deadline = context.current() + OBSERVATION_MAX_AGE;
             let connected =
                 match crate::client_chain::connect_at(&source_config, context, deadline, floor)
@@ -165,13 +168,14 @@ where
                 } else {
                     OBSERVATION_POLL
                 };
-                super::next_wake(context, Some(blocks), poll, std::future::pending()).await;
+                super::next_wake(context, blocks, poll, std::future::pending()).await;
             }
             Err(
                 PaidClientError::Query(_)
                 | PaidClientError::CloseHistory(_)
                 | PaidClientError::CatchUp(hellas_channel::work_close::CatchUpError::Source(_)),
             ) => {
+                verified_height = chain.client().verified_height();
                 source = None;
                 source_config.chain.rotate_validators();
             }
@@ -654,7 +658,12 @@ async fn observe_settlement(
                 Err(error @ (PaidClientError::Query(_) | PaidClientError::CloseHistory(_))) => {
                     tracing::debug!(%error, "settlement recovery is asking another source");
                     config.chain.rotate_validators();
-                    let floor = recovery.journal.state().cursor().0;
+                    let floor = recovery
+                        .journal
+                        .state()
+                        .cursor()
+                        .0
+                        .max(recovery.chain.client().verified_height());
                     let deadline = args.context.current() + OBSERVATION_MAX_AGE;
                     let remote =
                         crate::client_chain::connect_at(&config, &args.context, deadline, floor)

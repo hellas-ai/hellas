@@ -514,10 +514,13 @@ impl ClientOwner {
         let plan = {
             let mut blocks = chain.finalized_blocks().await?;
             loop {
-                match OwnerReshape::split_avoiding(
-                    chain, network, self.owner, need, delegation, &reserved,
-                )
-                .await
+                match blocks
+                    .read(|| {
+                        OwnerReshape::split_avoiding(
+                            chain, network, self.owner, need, delegation, &reserved,
+                        )
+                    })
+                    .await
                 {
                     Err(CoinOwnerError::NoSnapshot) => blocks.next().await?,
                     Err(CoinOwnerError::Query(error))

@@ -341,6 +341,99 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
 }
 
 #[test]
+fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
+    run(|runtime| async move {
+        let root = tempfile::tempdir().unwrap();
+        let mut devnet = Devnet::start(
+            runtime,
+            DevnetConfig {
+                name: "sdk_subscription",
+                owners: vec![],
+                full_nodes: 0,
+            },
+        )
+        .await;
+        devnet.seal().await;
+        let mut first = Relays::start(&devnet).await;
+        let mut behind = Relays::start(&devnet).await;
+        let mut current = Relays::start(&devnet).await;
+        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
+        current
+            .source
+            .tips_unavailable
+            .store(true, Ordering::SeqCst);
+        let mut config = work_config(&devnet, root.path().join("journal"));
+        config.chain = config
+            .chain
+            .with_validators(vec![
+                first.urls[0].clone(),
+                behind.urls[0].clone(),
+                current.urls[0].clone(),
+            ])
+            .unwrap();
+        let client = connect_within(&config, HANG_GUARD, 0).await.unwrap();
+        let reader = client.clone();
+        let mut blocks = client.finalized_blocks().await.unwrap();
+        let mut other = reader.finalized_blocks().await.unwrap();
+
+        let old_height = devnet.height();
+        devnet.seal().await;
+        blocks.next().await.unwrap();
+        other.next().await.unwrap();
+        let floor = reader.get_latest_block().await.unwrap().unwrap().height;
+        assert!(floor > old_height);
+        behind.source.replay.store(old_height, Ordering::SeqCst);
+        behind
+            .source
+            .tips_unavailable
+            .store(false, Ordering::SeqCst);
+        current
+            .source
+            .tips_unavailable
+            .store(false, Ordering::SeqCst);
+        first.shutdown().await;
+
+        let resumed = blocks
+            .read(|| reader.get_latest_block())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.height, floor);
+        other.next().await.unwrap();
+        devnet.seal().await;
+        blocks.next().await.unwrap();
+        other.next().await.unwrap();
+        assert_eq!(
+            reader.get_latest_block().await.unwrap().unwrap().height,
+            devnet.height()
+        );
+
+        current.shutdown().await;
+        behind.source.tip_refusals.forget_permits(usize::MAX);
+        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
+        let last = blocks.next();
+        tokio::pin!(last);
+        tokio::select! {
+            result = &mut last => panic!("dead sources woke the reader: {result:?}"),
+            refused = behind.source.tip_refusals.acquire() => refused.unwrap().forget(),
+        }
+        let stopped = hellas_sdk::execution::within(
+            &hellas_channel::test_support::context(),
+            Some(std::time::UNIX_EPOCH),
+            last,
+        )
+        .await;
+        assert!(matches!(
+            stopped,
+            Err(hellas_sdk::execution::RequestStopped::Deadline)
+        ));
+        assert!(client.needs_finalized_source());
+        behind.shutdown().await;
+        devnet.shutdown().await;
+    });
+}
+
+#[test]
 fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
     run(|runtime| async move {
         let mut case = paid_fixture_with_heartbeat(runtime, None, false).await;

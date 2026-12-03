@@ -3116,6 +3116,7 @@ dependencies = [
 name = "hellas-chain"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "axum",
  "base64ct",
  "bs58",
@@ -3134,6 +3135,7 @@ dependencies = [
  "commonware-utils",
  "dirs 7.0.0",
  "ed25519-dalek",
+ "event-listener",
  "futures",
  "futures-util",
  "hellas-auth",
