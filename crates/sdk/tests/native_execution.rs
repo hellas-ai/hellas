@@ -1137,14 +1137,11 @@ async fn paid_fixture_for(
         },
     )
     .await;
-    // Paid parties refuse certified state that falls behind the local
-    // clock, so the chain certifies while a test seals nothing.
-    devnet.keep_certifying();
     let provider_node = devnet.full_node(0).clone();
 
     // Each owner delegates its allocation to its node's settlement key,
     // submitted through a validator URL by a client with no node.
-    devnet.seal().await;
+    let first_timestamp = devnet.seal().await.timestamp();
     let (provider_funding, _) = delegate_allocation(
         devnet.allocations(),
         &PROVIDER_OWNER,
@@ -1163,7 +1160,11 @@ async fn paid_fixture_for(
             hellas_chain::SubmitTxOutcome::Enqueued
         );
     }
-    devnet.seal().await;
+    // A paid quote with a response wait needs two measured block intervals.
+    // Seed three certificates before the idle producer can race the fixture.
+    devnet.seal_at(first_timestamp + 100).await;
+    devnet.seal_at(first_timestamp + 200).await;
+    devnet.keep_certifying();
 
     // The owner stores standing policy once; no client route or channel exists.
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
