@@ -2,6 +2,7 @@ use crate::work_config::WorkConfig;
 use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_chain::{LightClient as _, QueryError, client::RemoteLightClient};
+use hellas_channel::model::acceptance::ChainNotReady;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime},
@@ -194,20 +195,24 @@ where
 /// itself is recent enough to judge offered terms by.
 pub(crate) struct CertifiedTip {
     pub(crate) height: u64,
-    pub(crate) rate: Option<BlockRate>,
+    pub(crate) rate: Result<BlockRate, ChainNotReady>,
 }
 
 pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
     chain: &C,
     context: &commonware_runtime::tokio::Context,
-) -> Option<CertifiedTip> {
-    let (height, stamp) = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
-    let rate = if hellas_channel::work::certified_recent(stamp, context.current()) {
-        rate_below(chain, height, stamp).await
-    } else {
-        None
+) -> Result<Option<CertifiedTip>, QueryError> {
+    let Some((height, stamp)) =
+        certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?
+    else {
+        return Ok(None);
     };
-    Some(CertifiedTip { height, rate })
+    let rate = if hellas_channel::work::certified_recent(stamp, context.current()) {
+        rate_below(chain, height, stamp).await?
+    } else {
+        Err(ChainNotReady::StaleTip)
+    };
+    Ok(Some(CertifiedTip { height, rate }))
 }
 
 /// The faster of two adjoining certified intervals sizes the offer. A single
@@ -215,9 +220,13 @@ pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
 pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
-) -> Option<u64> {
-    let (tip, end) = certified_stamp(chain, query).await?;
-    Some(rate_below(chain, tip, end).await?.planning_ms)
+) -> Result<Result<u64, ChainNotReady>, QueryError> {
+    let Some((tip, end)) = certified_stamp(chain, query).await? else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    Ok(rate_below(chain, tip, end)
+        .await?
+        .map(|rate| rate.planning_ms))
 }
 
 pub(crate) struct BlockRate {
@@ -247,16 +256,23 @@ async fn rate_below<C: hellas_chain::LightClient>(
     chain: &C,
     tip: u64,
     end: u64,
-) -> Option<BlockRate> {
+) -> Result<Result<BlockRate, ChainNotReady>, QueryError> {
     use hellas_chain::FinalizedBlockQuery;
     let half_span = (tip.saturating_sub(1) / 2).min(8);
     if half_span == 0 {
-        return None;
+        return Ok(Err(ChainNotReady::TooYoung { height: tip }));
     }
-    let (_, start) =
-        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?;
-    let (_, middle) = certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?;
-    BlockRate::measured(start, middle, end, half_span)
+    let Some((_, start)) =
+        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?
+    else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    let Some((_, middle)) =
+        certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?
+    else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    Ok(BlockRate::measured(start, middle, end, half_span).ok_or(ChainNotReady::Intervals))
 }
 
 // Each read decodes a full certified block. Keep only its height and timestamp
@@ -264,16 +280,21 @@ async fn rate_below<C: hellas_chain::LightClient>(
 fn certified_stamp<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
-) -> futures::future::BoxFuture<'_, Option<(u64, u64)>> {
+) -> futures::future::BoxFuture<'_, Result<Option<(u64, u64)>, QueryError>> {
     Box::pin(async move {
-        let block = chain.get_finalized_block(query).await.ok()??;
-        let view = hellas_chain::FinalizedBlockView::decode(&block).ok()?;
+        let block = match chain.get_finalized_block(query).await {
+            Ok(Some(block)) => block,
+            Ok(None) | Err(QueryError::FinalityProofUnavailable { .. }) => return Ok(None),
+            Err(error) if waiting_for_state(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let view = hellas_chain::FinalizedBlockView::decode(&block).map_err(invalid)?;
         if let hellas_chain::FinalizedBlockQuery::Height(height) = query
             && view.height() != height
         {
-            return None;
+            return Err(invalid("certified block differs from requested height"));
         }
-        Some((view.height(), view.timestamp()))
+        Ok(Some((view.height(), view.timestamp())))
     })
 }
 

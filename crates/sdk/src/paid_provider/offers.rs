@@ -13,7 +13,9 @@ use hellas_kernel::{
 
 use super::*;
 use hellas_chain::LightClient as _;
-use hellas_channel::model::acceptance::{Offered, TermsRefusal, TermsRefused, check_scope};
+use hellas_channel::model::acceptance::{
+    AcceptanceError, ChainNotReady, Offered, TermsRefusal, TermsRefused, check_scope,
+};
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{CoinId, Key, MAX_PARTY_INPUTS};
 use hellas_rpc::pb::work::{
@@ -337,7 +339,8 @@ impl OfferAllocator {
         let chain = self.chain.client().await.map_err(unavailable)?;
         let tip = crate::client_chain::certified_tip(&chain, &self.config.context)
             .await
-            .ok_or_else(|| unavailable("no finalized state"))?;
+            .map_err(unavailable)?
+            .ok_or_else(|| ChainNotReady::MissingBlocks.into_status())?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
         for service in registry.values() {
@@ -415,26 +418,25 @@ impl OfferAllocator {
         if horizon > latest_h || horizon <= now {
             return Err(invalid());
         }
-        // The signed horizon fixes the height whose observed block rate priced this offer.
+        // The signed horizon fixes the height whose block rate priced this offer.
         let quote_height = horizon
             .get()
             .checked_sub(offers.channel_lifetime_blocks)
             .ok_or_else(invalid)?;
-        let policy = if let Some(exact) = current.provider_policy(self.config.network(), None) {
+        let network = self.config.network();
+        let policy = if let Some(exact) = current.provider_policy(network, None) {
             exact
         } else {
+            let rate = crate::client_chain::observed_block_ms_at(
+                &chain,
+                hellas_chain::FinalizedBlockQuery::Height(quote_height),
+            )
+            .await
+            .map_err(unavailable)?
+            .map_err(ChainNotReady::into_status)?;
             current
-                .provider_policy(
-                    self.config.network(),
-                    crate::client_chain::observed_block_ms_at(
-                        &chain,
-                        hellas_chain::FinalizedBlockQuery::Height(quote_height),
-                    )
-                    .await,
-                )
-                .ok_or_else(|| {
-                    unavailable("default offer windows need three certified timestamps spanning two intervals of 10 ms to 60 s per block")
-                })?
+                .provider_policy(network, Some(rate))
+                .ok_or_else(|| unavailable("invalid offer timing"))?
         };
         let expiry = horizon
             .get()
@@ -538,21 +540,13 @@ impl OfferAllocator {
             terms: &terms,
             own: Side::B,
             now,
-            block_ms: tip.rate.as_ref().map(|rate| rate.planning_ms),
+            block_ms: tip.rate.map(|rate| rate.planning_ms),
             own_funding: b_required,
             price: policy.fixed_price,
         }) {
             Ok(_) => {}
-            Err(refusal @ TermsRefusal::BlockRateUnavailable) => {
-                return Err(unavailable(
-                    TermsRefused {
-                        by: Side::B,
-                        refusal,
-                    }
-                    .read_by(Side::B),
-                ));
-            }
-            Err(refusal) => return refused_terms(Side::B, refusal),
+            Err(AcceptanceError::ChainNotReady(reason)) => return Err(reason.into_status()),
+            Err(AcceptanceError::Refused(refusal)) => return refused_terms(Side::B, refusal),
         }
         if let Some(quoted) = quoted {
             if quoted != terms {

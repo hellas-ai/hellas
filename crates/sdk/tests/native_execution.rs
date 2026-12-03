@@ -1125,6 +1125,14 @@ async fn paid_fixture_for(
     runtime: commonware_runtime::tokio::Context,
     http: Option<hellas_sdk::daemon_config::Backend>,
 ) -> PaidScenario<()> {
+    paid_fixture_with_heartbeat(runtime, http, true).await
+}
+
+async fn paid_fixture_with_heartbeat(
+    runtime: commonware_runtime::tokio::Context,
+    http: Option<hellas_sdk::daemon_config::Backend>,
+    heartbeat: bool,
+) -> PaidScenario<()> {
     let mut policy = paid_policy();
     if let Some(http) = &http {
         policy.invocation_policy = http.fetch_policy().unwrap();
@@ -1151,12 +1159,14 @@ async fn paid_fixture_for(
     .await;
     // Paid parties refuse certified state that falls behind the local
     // clock, so the chain certifies while a test seals nothing.
-    devnet.keep_certifying();
+    if heartbeat {
+        devnet.keep_certifying();
+    }
     let provider_node = devnet.full_node(0).clone();
 
     // Each owner delegates its allocation to its node's settlement key,
     // submitted through a validator URL by a client with no node.
-    devnet.seal().await;
+    let first_stamp = devnet.seal().await.timestamp();
     let (provider_funding, _) = delegate_allocation(
         devnet.allocations(),
         &PROVIDER_OWNER,
@@ -1175,7 +1185,11 @@ async fn paid_fixture_for(
             hellas_chain::SubmitTxOutcome::Enqueued
         );
     }
-    devnet.seal().await;
+    if heartbeat {
+        devnet.seal().await;
+    } else {
+        devnet.seal_at(first_stamp + 100).await;
+    }
 
     // The owner stores standing policy once; no client route or channel exists.
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
@@ -1189,8 +1203,12 @@ async fn paid_fixture_for(
         .await
         .unwrap();
     drop(store);
-    let config = work_config(&devnet, root.path().join("provider-journal"));
+    let mut config = work_config(&devnet, root.path().join("provider-journal"));
     let relays = remote::Relays::start(&devnet).await;
+    if !heartbeat {
+        // A manually driven chain seals the provider's Open when it enters the mempool.
+        config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
+    }
     let (provider, _, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone()).await;
     let authority = provider.administration().unwrap().node();

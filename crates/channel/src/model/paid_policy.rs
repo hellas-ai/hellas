@@ -61,11 +61,13 @@ impl OfferTiming {
     }
 
     /// Fewest response blocks in which a watcher that sees a Start up to
-    /// `wait_ms` after its block can still answer it: the blocks finalized
+    /// `wait` after its block can still answer it: the blocks finalized
     /// meanwhile, then inclusion after the block it saw.
-    pub fn response_blocks_spanning(wait_ms: u64, measured_ms: u64) -> Option<u64> {
-        Self::planning_interval_ms(measured_ms)
-            .map(|interval| wait_ms.div_ceil(interval) + ChannelTiming::MIN_RESPONSE_BLOCKS)
+    pub fn response_blocks_spanning(wait: std::time::Duration, measured_ms: u64) -> Option<u64> {
+        let interval = Self::planning_interval_ms(measured_ms)?;
+        let blocks = wait.as_millis().div_ceil(u128::from(interval))
+            + u128::from(ChannelTiming::MIN_RESPONSE_BLOCKS);
+        Some(u64::try_from(blocks).unwrap_or(u64::MAX))
     }
 
     pub fn resolve(self, staked: bool, observed_block_ms: Option<u64>) -> Option<ChannelTiming> {

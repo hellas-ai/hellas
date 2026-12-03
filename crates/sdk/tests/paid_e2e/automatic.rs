@@ -5,6 +5,7 @@ use hellas_auth::test_support::{
 };
 use hellas_authority::node::NodeCoordinator;
 use hellas_authority::work_store::grant::NodeStore;
+use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
 use hellas_channel::work::{
     BackendFault, WorkBackend,
@@ -325,10 +326,7 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
             if self.funded_held.load(std::sync::atomic::Ordering::SeqCst) {
                 self.unavailable
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(WireStatus::new(
-                    hellas_wire::WireCode::Unavailable,
-                    "held funded-offer read",
-                ));
+                return Err(ChainNotReady::StaleTip.into_status());
             }
             let step = self
                 .funding_refusal
@@ -842,6 +840,10 @@ async fn compute_and_settle_inner(
     .await
     .unwrap_err();
     assert_eq!(error.code(), hellas_wire::WireCode::Unavailable);
+    assert_eq!(
+        ChainNotReady::from_status(&error),
+        Some(ChainNotReady::StaleTip)
+    );
     assert!(
         provider
             .unavailable

@@ -28,6 +28,7 @@ use crate::work_link::WorkLink as ProviderDialer;
 use hellas_chain::LightClient as _;
 use hellas_chain::client::RemoteLightClient;
 use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
+use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
 use hellas_channel::model::work::work_content;
 use hellas_channel::work::{
@@ -155,6 +156,28 @@ pub(crate) async fn within<T>(
             Err(PaidClientError::Timeout { stage })
         }
         result => result,
+    }
+}
+
+/// The one deadline of a quote or an open, with the temporary condition the
+/// operation is waiting out when it passes: a chain that cannot yet give a
+/// block rate, an unavailable provider, funding the provider cannot see yet.
+struct Deadline {
+    at: std::time::SystemTime,
+    waiting: Option<PaidClientError>,
+}
+
+impl Deadline {
+    fn new(at: std::time::SystemTime) -> Self {
+        Self { at, waiting: None }
+    }
+
+    /// An expired operation reports what it was waiting for.
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        match (result, self.waiting) {
+            (Err(PaidClientError::Timeout { .. }), Some(waiting)) => Err(waiting),
+            (result, _) => result,
+        }
     }
 }
 
@@ -566,8 +589,8 @@ impl PaidWorkSession {
     /// behind. The earlier of the caller's deadline and the session's
     /// `timeout` (or [`OPEN_TIMEOUT`] without one) is the one deadline of the
     /// whole open: every stage, from source selection to the initial
-    /// observation, shares it, and its expiry is [`PaidClientError::Timeout`]
-    /// wherever it lands.
+    /// observation, shares it. Its expiry is what the open was waiting for
+    /// when it passed, or [`PaidClientError::Timeout`].
     pub(crate) async fn open_inner(
         args: PaidWorkOptions,
         endpoint: Endpoint,
@@ -579,7 +602,8 @@ impl PaidWorkSession {
     ) -> Result<Self> {
         let context = args.context.clone();
         let deadline = args.deadline(caller_deadline, OPEN_TIMEOUT);
-        within(
+        let mut open = Deadline::new(deadline);
+        let result = within(
             &context,
             Some(deadline),
             "paid open",
@@ -591,10 +615,11 @@ impl PaidWorkSession {
                 owner,
                 intent,
                 funding,
-                deadline,
+                &mut open,
             )),
         )
-        .await
+        .await;
+        open.finish(result)
     }
 
     async fn open_stages(
@@ -604,8 +629,9 @@ impl PaidWorkSession {
         owner: Arc<ClientOwner>,
         mut intent: OpenIntent<'_>,
         funding: SessionFundingOptions,
-        deadline: std::time::SystemTime,
+        open: &mut Deadline,
     ) -> Result<Self> {
+        let deadline = open.at;
         if let Some(job) = intent.job.as_deref() {
             job.validate_content().await?;
         }
@@ -647,28 +673,32 @@ impl PaidWorkSession {
                 return Err(PaidClientError::NoRetainedChannel);
             }
             None => {
-                // Funding is decided at this tip. A quote the caller kept
-                // is used only if it can still fund a channel here; one of
-                // a setup that has since ended, or one past its horizon,
-                // gives way to a fresh quote.
-                let tip = crate::client_chain::certified_tip(&remote, &args.context)
-                    .await
-                    .ok_or(PaidClientError::MissingState("certified funding height"))?;
-                let fundable = |quote: PaidQuote| {
-                    quote.fundable_at(&args, &settlement_key, owner.principal(), &tip)
+                // A quote the caller kept is used only if it can still fund a
+                // channel; one of a setup that has since ended, or one past its
+                // horizon, gives way to a fresh quote.
+                let cached = match intent.quote.take() {
+                    Some(quote) => quote
+                        .fundable(&args, &settlement_key, owner.principal(), &remote, open)
+                        .await
+                        .ok(),
+                    None => None,
                 };
-                let quote = match intent.quote.take().and_then(|quote| fundable(quote).ok()) {
+                let quote = match cached {
                     Some(quote) => quote,
-                    None => fundable(
-                        Box::pin(offer::quote(
+                    None => {
+                        let quote = Box::pin(offer::quote(
                             &args,
                             &endpoint,
                             &settlement_key,
                             owner.principal(),
-                            deadline,
+                            Some(&remote),
+                            open,
                         ))
-                        .await?,
-                    )?,
+                        .await?;
+                        quote
+                            .fundable(&args, &settlement_key, owner.principal(), &remote, open)
+                            .await?
+                    }
                 };
                 if let Some(job) = intent.job.as_deref() {
                     job.check_policy(&quote.quote.policy)?;
@@ -687,7 +717,7 @@ impl PaidWorkSession {
                         approval: funding.approval.as_deref(),
                         before_sign: intent.before_open.take(),
                     },
-                    deadline,
+                    open,
                 ))
                 .await?;
                 check_client_party(&signed.offer().proposal, owner.principal(), &settlement_key)?;

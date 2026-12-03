@@ -1,4 +1,7 @@
 use super::*;
+use crate::client_chain::{BlockRate, CertifiedTip};
+use futures::{Stream, StreamExt as _};
+use hellas_channel::model::acceptance::AcceptanceError;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_private::StoreLocation;
@@ -10,6 +13,7 @@ use iroh::{EndpointAddr, TransportAddr};
 pub struct PaidQuote {
     pub policy: ProviderChannelPolicy,
     pub terms: ChannelTerms,
+    /// The certified height at which this client last checked the quote.
     pub observed_height: u64,
     /// Mean of the certified block intervals sampled when the quote was checked.
     pub observed_block_ms: Option<u64>,
@@ -37,19 +41,42 @@ impl PaidQuote {
         }
     }
 
-    /// This quote, once every check funding makes at `tip` passes. A quote
-    /// of a retained setup funds nothing, and one whose terms no longer fit
-    /// a job before their horizon is refused, so its holder asks again.
-    pub(super) fn fundable_at(
+    /// This quote, once every check funding makes passes at a certified tip
+    /// no older than the one it was checked at. A quote of a retained setup
+    /// funds nothing, and one whose terms no longer fit a job before their
+    /// horizon is refused, so its holder asks again.
+    pub(super) async fn fundable(
         self,
         args: &PaidWorkOptions,
         signer: &Secp256k1Signer,
         owner: hellas_auth::authority::PrincipalId,
-        tip: &crate::client_chain::CertifiedTip,
+        chain: &RemoteLightClient,
+        deadline: &mut Deadline,
     ) -> Result<FundableQuote> {
         let QuoteFunding::New(delegation) = self.funding else {
             return Err(PaidClientError::InputMismatch("quote of a retained setup"));
         };
+        at_tip(
+            tips(chain, &args.context),
+            self.observed_height,
+            deadline,
+            |tip| std::future::ready(self.fundable_at(args, signer, owner, delegation, &tip)),
+        )
+        .await?;
+        Ok(FundableQuote {
+            quote: self,
+            delegation,
+        })
+    }
+
+    fn fundable_at(
+        &self,
+        args: &PaidWorkOptions,
+        signer: &Secp256k1Signer,
+        owner: hellas_auth::authority::PrincipalId,
+        delegation: hellas_kernel::CoinDelegation,
+        tip: &CertifiedTip,
+    ) -> Result<()> {
         check_offer(args, &self.policy, &self.terms)?;
         let height = hellas_kernel::BlockHeight::new(tip.height);
         self.terms
@@ -79,16 +106,13 @@ impl PaidQuote {
             &self.policy,
             &self.terms,
             height,
-            tip.rate.as_ref(),
+            tip.rate.as_ref().map_err(|e| *e),
             self.funding_value,
         )?;
         if client.payout_delegation() != expected_delegation(self.funding_value, delegation) {
             return Err(PaidClientError::InputMismatch("quote delegation"));
         }
-        Ok(FundableQuote {
-            quote: self,
-            delegation,
-        })
+        Ok(())
     }
 }
 
@@ -129,7 +153,7 @@ impl OfferConnection {
         Ok(Self { transport })
     }
 
-    /// Asks until the provider answers, or until `deadline` with its last cause.
+    /// Asks until the provider answers; the open's deadline ends the asking.
     async fn request(
         &self,
         args: &PaidWorkOptions,
@@ -137,7 +161,7 @@ impl OfferConnection {
         owner: hellas_auth::authority::PrincipalId,
         delegation: hellas_kernel::CoinDelegation,
         accepted: Option<(&Funding, &ChannelTerms)>,
-        deadline: std::time::SystemTime,
+        deadline: &mut Deadline,
     ) -> Result<Outcome> {
         let mut request = RequestOfferRequest {
             client_principal: owner.as_bytes().to_vec(),
@@ -189,11 +213,11 @@ impl OfferConnection {
     }
 }
 
-/// Asks again every `poll` while the provider is unavailable. At `deadline`
-/// the last cause it gave is the error.
+/// Asks again every `poll` while the provider is unavailable, keeping its
+/// last cause for the deadline to report: typed when its chain is not ready.
 async fn retry_offer<F, R>(
     context: &commonware_runtime::tokio::Context,
-    deadline: std::time::SystemTime,
+    deadline: &mut Deadline,
     poll: Duration,
     mut request: F,
 ) -> Result<Outcome>
@@ -201,51 +225,38 @@ where
     F: FnMut() -> R,
     R: Future<Output = Result<hellas_rpc::pb::work::RequestOfferResponse, hellas_wire::WireStatus>>,
 {
-    let mut unavailable = None;
-    let retries = async {
-        loop {
-            let response = request().await;
-            match response {
-                // A block may advance between the provider's coherent proof
-                // reads. Retrying this signed request reuses its retained offer.
-                Err(status) if status.code() == hellas_wire::WireCode::Unavailable => {
-                    tracing::debug!(%status, "provider offer temporarily unavailable");
-                    unavailable = Some(status);
-                    context.sleep(poll).await;
-                }
-                response => {
-                    return response.map_err(|status| {
+    loop {
+        match request().await {
+            // A block may advance between the provider's coherent proof
+            // reads. Retrying this signed request reuses its retained offer.
+            Err(status) if status.code() == hellas_wire::WireCode::Unavailable => {
+                tracing::debug!(%status, "provider offer temporarily unavailable");
+                deadline.waiting = Some(match ChainNotReady::from_status(&status) {
+                    Some(reason) => reason.into(),
+                    None => PaidClientError::OfferUnavailable { source: status },
+                });
+                context.sleep(poll).await;
+            }
+            response => {
+                deadline.waiting = None;
+                return response
+                    .map_err(|status| {
                         hellas_client::ClientError::wire("offer request failed", status)
-                    });
-                }
+                    })?
+                    .outcome
+                    .ok_or(PaidClientError::MissingState("offer response"));
             }
         }
-    };
-    let response = tokio::select! {
-        biased;
-        response = retries => Some(response),
-        () = context.sleep_until(deadline) => None,
-    };
-    let Some(response) = response else {
-        return Err(match unavailable {
-            Some(source) => PaidClientError::OfferUnavailable { source },
-            None => PaidClientError::Timeout {
-                stage: "offer availability",
-            },
-        });
-    };
-    response?
-        .outcome
-        .ok_or(PaidClientError::MissingState("offer response"))
+    }
 }
 
 async fn check_quote(
     args: &PaidWorkOptions,
-    quote: Quote,
+    quote: &Quote,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
     delegation: hellas_kernel::CoinDelegation,
-    rate: Option<&crate::client_chain::BlockRate>,
+    tip: Option<&CertifiedTip>,
 ) -> Result<PaidQuote> {
     let policy: ProviderChannelPolicy = hellas_rpc::protocol::value::decode_canonical_bounded(
         &quote.provider_channel_policy,
@@ -275,10 +286,14 @@ async fn check_quote(
     if client.owner().as_bytes() != owner.as_bytes() || client.signer() != signer.party_key() {
         return Err(PaidClientError::InputMismatch("quote client party"));
     }
+    let rate = tip
+        .ok_or(ChainNotReady::MissingBlocks)
+        .and_then(|tip| tip.rate.as_ref().map_err(|e| *e));
+    let height = tip.map_or(observed, |tip| hellas_kernel::BlockHeight::new(tip.height));
     // Funding checks the same terms again at its own certified tip.
     let fresh =
         if client.payout_delegation() == expected_delegation(quote.funding_value, delegation) {
-            accept(args, &policy, &terms, observed, rate, quote.funding_value)
+            accept(args, &policy, &terms, height, rate, quote.funding_value)
         } else {
             Err(PaidClientError::InputMismatch("quote delegation"))
         };
@@ -306,8 +321,8 @@ async fn check_quote(
     Ok(PaidQuote {
         policy,
         terms,
-        observed_height: quote.observed_height,
-        observed_block_ms: rate.map(|rate| rate.mean_ms),
+        observed_height: height.get(),
+        observed_block_ms: rate.ok().map(|rate| rate.mean_ms),
         funding_value: quote.funding_value,
         input_count: quote.input_count as usize,
         funding,
@@ -339,7 +354,7 @@ fn accept(
     policy: &ProviderChannelPolicy,
     terms: &ChannelTerms,
     now: hellas_kernel::BlockHeight,
-    rate: Option<&crate::client_chain::BlockRate>,
+    rate: Result<&BlockRate, ChainNotReady>,
     funding_value: u64,
 ) -> Result<hellas_kernel::WorkJobDeadlines> {
     args.acceptance
@@ -351,7 +366,10 @@ fn accept(
             own_funding: funding_value,
             price: policy.fixed_price,
         })
-        .map_err(PaidClientError::TermsRefused)
+        .map_err(|error| match error {
+            AcceptanceError::Refused(refusal) => PaidClientError::TermsRefused(refusal),
+            AcceptanceError::ChainNotReady(reason) => reason.into(),
+        })
 }
 
 /// Offer integrity: the policy belongs to this network, prices within the
@@ -418,9 +436,8 @@ fn expected_delegation(
 
 /// Asks the provider for a quote. The earlier of the caller's deadline and
 /// the session's `timeout` (or the chain's recovery bound without one) is the
-/// one deadline of the quote: source selection and an unavailable provider
-/// are both asked until it, and the provider's last cause is the error when
-/// it passes.
+/// one deadline of the quote; when it passes, the error is what the quote was
+/// waiting for.
 pub async fn request_paid_quote(
     args: &PaidWorkOptions,
     endpoint: &Endpoint,
@@ -429,50 +446,122 @@ pub async fn request_paid_quote(
     caller_deadline: Option<std::time::SystemTime>,
 ) -> Result<PaidQuote> {
     let deadline = args.deadline(caller_deadline, OBSERVATION_MAX_AGE);
-    Box::pin(quote(args, endpoint, signer, owner, deadline)).await
+    let mut open = Deadline::new(deadline);
+    let result = within(&args.context, Some(deadline), "paid quote", async {
+        args.validate()?;
+        let chain = if args.acceptance.max_deposit > 0
+            || !args.acceptance.min_response_wait.is_zero()
+        {
+            Some(crate::client_chain::connect_at(&args.config, &args.context, deadline, 0).await?)
+        } else {
+            None
+        };
+        Box::pin(quote(
+            args,
+            endpoint,
+            signer,
+            owner,
+            chain.as_ref(),
+            &mut open,
+        ))
+        .await
+    })
+    .await;
+    open.finish(result)
 }
 
-/// A quote whose source selection and unavailable provider are asked until
-/// its caller's `deadline`.
+/// The certified tip now, then again after each finalized block. The
+/// subscription is taken before the first read, so a block finalized while
+/// a tip is being judged still wakes the next read.
+fn tips<'a>(
+    chain: &'a RemoteLightClient,
+    context: &'a commonware_runtime::tokio::Context,
+) -> impl Stream<Item = Result<CertifiedTip>> + 'a {
+    async_stream::try_stream! {
+        let mut blocks = chain.finalized_blocks().await?;
+        loop {
+            yield crate::client_chain::certified_tip(chain, context).await?.ok_or(ChainNotReady::MissingBlocks);
+            blocks.next().await?;
+        }
+    }
+    .map(|read: Result<_, hellas_chain::QueryError>| Ok(read??))
+}
+
+/// Judges each tip with `check` until it answers anything but a chain that is
+/// not ready yet; a tip below `required` is not ready either. The caller's
+/// deadline ends the wait, and reports the last reason through `deadline`.
+async fn at_tip<T, F: Future<Output = Result<T>>>(
+    tips: impl Stream<Item = Result<CertifiedTip>>,
+    required: u64,
+    deadline: &mut Deadline,
+    mut check: impl FnMut(CertifiedTip) -> F,
+) -> Result<T> {
+    futures::pin_mut!(tips);
+    while let Some(tip) = tips.next().await {
+        let result = match tip {
+            Ok(tip) if tip.height >= required => check(tip).await,
+            Ok(tip) => Err(ChainNotReady::BehindQuote {
+                height: tip.height,
+                required,
+            }
+            .into()),
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(PaidClientError::ChainNotReady(reason)) => deadline.waiting = Some(reason.into()),
+            result => {
+                deadline.waiting = None;
+                return result;
+            }
+        }
+    }
+    Err(hellas_chain::QueryError::ChannelClosed.into())
+}
+
 pub(super) async fn quote(
     args: &PaidWorkOptions,
     endpoint: &Endpoint,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
-    deadline: std::time::SystemTime,
+    chain: Option<&RemoteLightClient>,
+    deadline: &mut Deadline,
 ) -> Result<PaidQuote> {
-    args.validate()?;
-    let context = &*args.context;
-    // The chain supplies the height a deposit scope is bounded by and the
-    // block rate a minimum response wait is measured in; an acceptance that
-    // needs neither reads nothing. A source that cannot be reached by the
-    // deadline leaves no height, and the check that needed it refuses.
-    let acceptance = &args.acceptance;
-    let tip = if acceptance.max_deposit > 0 || !acceptance.min_response_wait.is_zero() {
-        match crate::client_chain::connect_at(&args.config, context, deadline, 0).await {
-            Ok(chain) => crate::client_chain::certified_tip(&chain, context).await,
-            Err(_) => None,
-        }
-    } else {
-        None
+    // A deposit scope is bounded by a certified height read before the quote.
+    let height = match chain {
+        Some(chain) if args.acceptance.max_deposit > 0 => Some(
+            at_tip(tips(chain, &args.context), 0, deadline, |tip| {
+                std::future::ready(Ok(hellas_kernel::BlockHeight::new(tip.height)))
+            })
+            .await?,
+        ),
+        _ => None,
     };
-    let delegation = acceptance
-        .funding_delegation(
-            signer.party_key(),
-            tip.as_ref()
-                .map(|tip| hellas_kernel::BlockHeight::new(tip.height)),
-        )
+    let delegation = args
+        .acceptance
+        .funding_delegation(signer.party_key(), height)
         .ok_or(PaidClientError::MissingState(
             "a certified height to bound the deposit scope",
         ))?;
-    let rate = tip.and_then(|tip| tip.rate);
     let connection = OfferConnection::open(args, endpoint).await?;
     match connection
         .request(args, signer, owner, delegation, None, deadline)
         .await?
     {
         Outcome::Quote(quote) => {
-            check_quote(args, quote, signer, owner, delegation, rate.as_ref()).await
+            if let Some(chain) = chain {
+                let quote = &quote;
+                at_tip(
+                    tips(chain, &args.context),
+                    quote.observed_height,
+                    deadline,
+                    |tip| async move {
+                        check_quote(args, quote, signer, owner, delegation, Some(&tip)).await
+                    },
+                )
+                .await
+            } else {
+                check_quote(args, &quote, signer, owner, delegation, None).await
+            }
         }
         Outcome::Refused(refused) => Err(refusal(&refused)),
         _ => Err(PaidClientError::InputMismatch("expected quote")),
@@ -488,10 +577,10 @@ pub(super) async fn fund_offer(
     chain: &RemoteLightClient,
     FundableQuote { quote, delegation }: FundableQuote,
     controls: crate::client_owner::FundingControls<'_>,
-    deadline: std::time::SystemTime,
+    deadline: &mut Deadline,
 ) -> Result<SignedPaidOffer> {
     let principal = owner.principal();
-    let funding = within(&args.context, Some(deadline), "owner funding", async {
+    let funding = within(&args.context, Some(deadline.at), "owner funding", async {
         Ok(Box::pin(owner.fund_scoped(
             chain,
             args.provider.node,
@@ -524,10 +613,10 @@ pub(super) async fn fund_offer(
             Outcome::Refused(refused) => match refusal(&refused) {
                 needs_funding @ PaidClientError::OfferRefused(OfferRefusal::NeedsFunding {
                     ..
-                }) => tokio::select! {
-                    next = blocks.next() => next?,
-                    () = args.context.sleep_until(deadline) => return Err(needs_funding),
-                },
+                }) => {
+                    deadline.waiting = Some(needs_funding);
+                    blocks.next().await?;
+                }
                 error => return Err(error),
             },
             _ => return Err(PaidClientError::InputMismatch("expected funded offer")),
@@ -687,24 +776,53 @@ mod retry_tests {
     use hellas_wire::{WireCode, WireStatus};
 
     #[tokio::test]
+    async fn a_paid_open_on_a_stalled_young_chain_reports_the_rate_at_its_deadline() {
+        let at = std::time::UNIX_EPOCH;
+        let mut open = Deadline::new(at);
+        let reason = ChainNotReady::TooYoung { height: 2 };
+        let tips = futures::stream::once(std::future::ready(Ok(CertifiedTip {
+            height: 2,
+            rate: Err(reason),
+        })))
+        .chain(futures::stream::pending());
+        let mut reads = 0;
+        let result = within(
+            &hellas_channel::test_support::context(),
+            Some(at),
+            "paid open",
+            at_tip(tips, 2, &mut open, |tip| {
+                reads += 1;
+                std::future::ready(tip.rate.map(|_| ()).map_err(Into::into))
+            }),
+        )
+        .await;
+        assert_eq!(reads, 1);
+        assert!(
+            matches!(open.finish(result), Err(PaidClientError::ChainNotReady(actual)) if actual == reason)
+        );
+    }
+
+    #[tokio::test]
     async fn unavailable_deadline_preserves_the_last_provider_cause() {
         let context = hellas_channel::test_support::context();
         let mut calls = 0;
         // Already past: the first refusal is followed only by the deadline.
-        let error = retry_offer(
+        let at = std::time::UNIX_EPOCH;
+        let mut open = Deadline::new(at);
+        let result = within(
             &context,
-            context.current(),
-            Duration::from_secs(3600),
-            || {
+            Some(at),
+            "paid quote",
+            retry_offer(&context, &mut open, Duration::from_secs(3600), || {
                 calls += 1;
                 std::future::ready(Err(WireStatus::new(
                     WireCode::Unavailable,
                     "chain node is catching up",
                 )))
-            },
+            }),
         )
-        .await
-        .unwrap_err();
+        .await;
+        let error = open.finish(result).unwrap_err();
         assert_eq!(calls, 1);
         let PaidClientError::OfferUnavailable { source } = error else {
             panic!("{error}")
@@ -719,7 +837,7 @@ mod retry_tests {
         let context = hellas_channel::test_support::context();
         let outcome = retry_offer(
             &context,
-            context.current() + Duration::from_secs(3600),
+            &mut Deadline::new(context.current() + Duration::from_secs(3600)),
             Duration::ZERO,
             || {
                 calls += 1;
@@ -750,7 +868,7 @@ mod retry_tests {
         let context = hellas_channel::test_support::context();
         let response = retry_offer(
             &context,
-            context.current() + Duration::from_secs(3600),
+            &mut Deadline::new(context.current() + Duration::from_secs(3600)),
             Duration::ZERO,
             || {
                 calls += 1;

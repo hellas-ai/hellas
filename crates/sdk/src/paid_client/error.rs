@@ -21,6 +21,8 @@ pub enum PaidClientError {
             .read_by(hellas_kernel::Side::A)
     )]
     TermsRefused(hellas_channel::model::acceptance::TermsRefusal),
+    #[error("chain not ready: {0}. Nothing was signed or paid.")]
+    ChainNotReady(#[from] hellas_channel::model::acceptance::ChainNotReady),
     #[error("{0}. Nothing was paid.")]
     OfferRefused(hellas_channel::model::offer::OfferRefusal),
     #[error(transparent)]

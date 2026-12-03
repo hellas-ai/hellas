@@ -1369,6 +1369,7 @@ fn backend_failed(error: &ExecutionError) -> bool {
             error,
             P::Connect { .. }
                 | P::OfferUnavailable { .. }
+                | P::Query(hellas_chain::QueryError::ReadUnavailableTimeout { .. })
                 | P::OfferRefused(_)
                 | P::SetupEnded(_)
                 | P::Endpoint(_)

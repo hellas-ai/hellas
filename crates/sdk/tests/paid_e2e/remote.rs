@@ -10,6 +10,8 @@ pub(super) struct Source {
     pub unavailable: Arc<AtomicBool>,
     pub tips_unavailable: Arc<AtomicBool>,
     tip_refusals: Arc<tokio::sync::Semaphore>,
+    certified_tip_reads: tokio::sync::watch::Sender<u64>,
+    submitted: Arc<tokio::sync::Notify>,
     pub attempts: Arc<AtomicUsize>,
     pub replay: Arc<AtomicU64>,
     pub forged: Arc<AtomicBool>,
@@ -17,6 +19,31 @@ pub(super) struct Source {
     /// Latency injected into source selection only.
     pub delay: std::time::Duration,
     observation_gate: Arc<std::sync::Mutex<Option<ObservationGate>>>,
+}
+
+impl Source {
+    async fn finalized(
+        &self,
+        query: FinalizedBlockQuery,
+    ) -> Result<Option<FinalizedBlock>, QueryError> {
+        if self.tips_unavailable.load(Ordering::SeqCst) {
+            self.tip_refusals.add_permits(1);
+            return Err(QueryError::Remote("injected RPC Unavailable".into()));
+        }
+        let height = self.replay.load(Ordering::SeqCst);
+        let query = if height > 0 && query == FinalizedBlockQuery::Latest {
+            FinalizedBlockQuery::Height(height)
+        } else {
+            query
+        };
+        let mut block = self.local.get_finalized_block(query).await?;
+        if self.forged.load(Ordering::SeqCst)
+            && let Some(block) = &mut block
+        {
+            block.snapshot.finalization[0] ^= 1;
+        }
+        Ok(block)
+    }
 }
 
 // A retained opener takes one proof read to select its channel, one for its
@@ -54,7 +81,16 @@ impl hellas_chain::LightClient for Source {
         ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
     );
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
-    forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
+    async fn submit_tx(
+        &self,
+        tx: Transaction,
+    ) -> Result<hellas_chain::SubmitTxOutcome, QueryError> {
+        let outcome = self.local.submit_tx(tx).await?;
+        if outcome == hellas_chain::SubmitTxOutcome::Enqueued {
+            self.submitted.notify_one();
+        }
+        Ok(outcome)
+    }
     forward!(get_validators() -> Vec<String>);
     forward!(get_consensus_info() -> ConsensusInfo);
     async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
@@ -62,7 +98,7 @@ impl hellas_chain::LightClient for Source {
             .sleep(self.delay)
             .await;
         Ok(self
-            .get_finalized_block(FinalizedBlockQuery::Latest)
+            .finalized(FinalizedBlockQuery::Latest)
             .await?
             .map(|block| block.snapshot))
     }
@@ -70,21 +106,11 @@ impl hellas_chain::LightClient for Source {
         &self,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
-        if self.tips_unavailable.load(Ordering::SeqCst) {
-            self.tip_refusals.add_permits(1);
-            return Err(QueryError::Remote("injected RPC Unavailable".into()));
-        }
-        let height = self.replay.load(Ordering::SeqCst);
-        let query = if height > 0 && query == FinalizedBlockQuery::Latest {
-            FinalizedBlockQuery::Height(height)
-        } else {
-            query
-        };
-        let mut block = self.local.get_finalized_block(query).await?;
-        if self.forged.load(Ordering::SeqCst)
-            && let Some(block) = &mut block
+        let block = self.finalized(query).await?;
+        if query == FinalizedBlockQuery::Latest
+            && let Some(block) = &block
         {
-            block.snapshot.finalization[0] ^= 1;
+            let _ = self.certified_tip_reads.send(block.snapshot.height);
         }
         Ok(block)
     }
@@ -186,6 +212,8 @@ impl Relays {
             unavailable: Arc::new(AtomicBool::new(false)),
             tips_unavailable: Arc::new(AtomicBool::new(false)),
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
+            certified_tip_reads: tokio::sync::watch::channel(0).0,
+            submitted: Default::default(),
             attempts: Arc::new(AtomicUsize::new(0)),
             replay: Arc::new(AtomicU64::new(replay)),
             forged: Arc::new(AtomicBool::new(false)),
@@ -310,6 +338,55 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     );
     relays.shutdown().await;
     devnet.shutdown().await;
+}
+
+#[test]
+fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
+    run(|runtime| async move {
+        let mut case = paid_fixture_with_heartbeat(runtime, None, false).await;
+        assert_eq!(case.devnet.height(), 2);
+        let mut buyer = Relays::start(&case.devnet).await;
+        case.options.config.chain = case
+            .options
+            .config
+            .chain
+            .with_validators(buyer.urls.clone())
+            .unwrap();
+        case.options.acceptance.min_response_wait = Duration::from_millis(1);
+        let mut reads = buyer.source.certified_tip_reads.subscribe();
+        let open = PaidWorkSession::open(
+            case.options,
+            case.endpoint.clone(),
+            client_settlement(),
+            case.owner,
+            SessionOpenMode::Any,
+            SessionFundingOptions::default(),
+        );
+        let produce = async {
+            // The relay has fixed its certified response. Even a block sealed before
+            // the buyer receives it cannot change the height of that first read.
+            reads.changed().await.unwrap();
+            assert_eq!(*reads.borrow(), 2);
+            case.devnet
+                .seal_at(case.devnet.head().timestamp() + 100)
+                .await;
+            case.devnet.keep_certifying();
+            buyer.source.submitted.notified().await;
+            case.devnet.seal().await;
+            case.relays.source.submitted.notified().await;
+            case.devnet.seal().await;
+            Ok(())
+        };
+        let (mut session, ()) = tokio::try_join!(open, produce).unwrap();
+        assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
+        session.shutdown().await;
+        case.endpoint.close().await;
+        case.provider.shutdown().await.unwrap();
+        case.provider_content.close().await;
+        buyer.shutdown().await;
+        case.relays.shutdown().await;
+        case.devnet.shutdown().await;
+    });
 }
 
 /// Paid startup establishes the retained journal's height floor before it
