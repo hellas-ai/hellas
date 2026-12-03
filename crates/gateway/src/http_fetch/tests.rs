@@ -870,3 +870,78 @@ fn work_refusal_reports_insufficient_buyer_funds() {
         "insufficient_buyer_funds"
     );
 }
+
+/// A refusal that follows the upstream head but precedes any body byte is
+/// the response: its status and sentence, not a committed 200 with a broken body.
+#[tokio::test]
+async fn a_refusal_before_the_first_body_byte_is_the_response() {
+    struct Refusing(fn() -> crate::WorkGatewayError);
+    impl WorkExecutionBackend for Refusing {
+        fn backends(&self) -> Vec<crate::BackendInfo> {
+            crate::test_support::backend(None)
+        }
+        fn run(
+            &self,
+            _backend: &str,
+            _request_job: Arc<crate::jobs::Job>,
+            _: hellas_client::model::ComputeJob,
+        ) -> Result<crate::WorkOutputStream<crate::ComputeEvent>, crate::WorkGatewayError> {
+            unreachable!("HTTP must use Fetch")
+        }
+        fn fetch(
+            &self,
+            _backend: &str,
+            _request_job: Arc<crate::jobs::Job>,
+            _request: WorkFetchRequest,
+        ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+            let refusal = self.0;
+            Ok(Box::pin(async_stream::try_stream! {
+                yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    status: 200, headers: vec![("content-type".into(), "text/event-stream".into())],
+                })));
+                Err::<(), _>(refusal())?;
+            }))
+        }
+        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let refusals: [(fn() -> crate::WorkGatewayError, StatusCode); 2] = [
+        (
+            || crate::WorkGatewayError::Denied("the resource is quarantined".into()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            || crate::WorkGatewayError::Quota("the daily request limit is used".into()),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+    ];
+    for (refusal, status) in refusals {
+        let archive = tempfile::tempdir().unwrap();
+        let fixture = crate::access::tests::Fixture::new().await;
+        let handle = crate::test_support::server::serve(
+            fixture.access.node(),
+            fixture.access.bearer(),
+            crate::ArchiveOptions {
+                directory: archive.path().into(),
+                zdr: true,
+            },
+            Arc::new(Refusing(refusal)),
+            crate::test_support::jobs(),
+            vec![http("/v1/responses", None)],
+        )
+        .await
+        .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/v1/responses", handle.address()))
+            .bearer_auth(handle.bearer())
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body = response.text().await.unwrap();
+        assert!(body.contains(&refusal().to_string()), "{body}");
+        handle.shutdown().await.unwrap();
+    }
+}

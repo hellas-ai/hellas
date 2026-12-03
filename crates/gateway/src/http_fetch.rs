@@ -52,10 +52,21 @@ struct HttpState {
 enum HttpOpenError {
     #[error("missing authenticated HTTP response head")]
     MissingHead,
+    #[error("unexpected HTTP Fetch event before the response body")]
+    UnexpectedEvent,
+    #[error("HTTP Fetch ended without verified completion")]
+    Ended,
     #[error(transparent)]
     Paid(#[from] super::WorkGatewayError),
     #[error(transparent)]
-    Headers(#[from] hellas_rpc::http_fetch::HttpRequestError),
+    Http(#[from] hellas_rpc::http_fetch::HttpRequestError),
+}
+
+/// What the response status waits for after the head: the first body bytes,
+/// or the verified end of a body that has none (with its transcript, if any).
+enum First {
+    Chunk(Vec<u8>),
+    End(Option<Vec<u8>>),
 }
 
 pub(super) fn router(
@@ -137,26 +148,25 @@ async fn handle(
     })
     .instrument(observed.span.clone())
     .await;
-    let (accepted, status, headers, mut events) = match result {
+    let (accepted, status, headers, first, mut events) = match result {
         Ok(value) => value,
         Err(failure) => {
             let error = match failure {
                 HttpOpenError::Paid(error) => BackendError::from(error),
                 failure => BackendError::Unavailable(chain(&failure)),
             };
+            // A refusal says why; a failure's cause stays in the log.
             let message = match error {
-                BackendError::Rejected(_) => "request exceeds or mismatches the granted resource",
-                BackendError::Denied(_) => "grant access refused",
-                BackendError::Quota(_) => "resource allowance exhausted",
-                BackendError::PaymentRequired(_) => {
-                    "paid channel capacity or buyer funds exhausted"
-                }
-                BackendError::Busy(_) => "Work Fetch is busy; retry later",
-                BackendError::Conflict(_) => "conflicting request",
-                BackendError::Timeout(_) => "authenticated Fetch timed out",
+                BackendError::Rejected(_)
+                | BackendError::Denied(_)
+                | BackendError::Quota(_)
+                | BackendError::PaymentRequired(_)
+                | BackendError::Busy(_)
+                | BackendError::Conflict(_) => error.to_string(),
+                BackendError::Timeout(_) => "authenticated Fetch timed out".into(),
                 BackendError::Unavailable(_)
                 | BackendError::Failed(_)
-                | BackendError::Output(_) => "authenticated Fetch failed",
+                | BackendError::Output(_) => "authenticated Fetch failed".into(),
             };
             if matches!(
                 error,
@@ -200,22 +210,10 @@ async fn handle(
     );
     selected.observe(status, &headers);
     if parts.method == axum::http::Method::HEAD || status == 204 || status == 304 {
-        let mut end = events.next().instrument(observed.span.clone()).await;
-        let mut transcript = None;
-        if let Some(Ok(WorkEvent::Transcript(signed))) = end {
-            transcript = Some(signed);
-            end = events.next().instrument(observed.span.clone()).await;
-        }
-        if !matches!(
-            end,
-            Some(Ok(WorkEvent::Output(OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None
-            })))
-        ) {
+        let First::End(transcript) = first else {
             observed.status(502);
             return json_error(StatusCode::BAD_GATEWAY, "invalid bodyless HTTP completion");
-        }
+        };
         observed.complete();
         // Without a body there is nowhere to trail it; the head waited for it.
         if let Some(transcript) = transcript {
@@ -227,10 +225,31 @@ async fn handle(
         *response.headers_mut() = std::mem::take(&mut headers);
         return provenanced(attributed(response, backend), accepted);
     }
+    let mut size = 0usize;
+    if let First::Chunk(bytes) = &first {
+        size = bytes.len();
+        if size > max_response_bytes as usize {
+            observed.status(502);
+            return json_error(StatusCode::BAD_GATEWAY, "HTTP response exceeds Fetch limit");
+        }
+    }
     let name = backend.to_owned();
     let stream = async_stream::try_stream! {
-        let mut size = 0usize;
         let mut transcript = None;
+        match first {
+            First::Chunk(bytes) => {
+                observed.chunk(&bytes);
+                yield Frame::data(Bytes::from(bytes));
+            }
+            First::End(signed) => {
+                observed.complete();
+                if let Some(signed) = signed {
+                    let (name, value) = transcript_header(&signed);
+                    yield Frame::trailers(HeaderMap::from_iter([(name, value)]));
+                }
+                return;
+            }
+        }
         while let Some(event) = events.next().instrument(observed.span.clone()).await {
             let event = event.map_err(|failure| {
                 tracing::warn!(backend = %name, error = %chain(&failure), "HTTP Fetch stream failed");
@@ -295,14 +314,18 @@ fn provenanced(mut response: Response, accepted: Option<ExecutionProvenance>) ->
     response
 }
 
-/// The provider's acceptance, if reported, and the upstream response head.
+/// The provider's acceptance, if reported, the upstream response head and
+/// what follows it up to the first body bytes.
 type Opened = (
     Option<ExecutionProvenance>,
     u16,
     Vec<(String, String)>,
+    First,
     super::WorkFetchStream,
 );
 
+/// Opens the job and reads it until its status can be committed: a refusal
+/// or failure that arrives before the first body byte is the response.
 async fn open(
     state: &HttpState,
     selection: &mut routing::Selection,
@@ -310,15 +333,36 @@ async fn open(
 ) -> Result<Opened, HttpOpenError> {
     let mut stream = state.paid.fetch(selection, request).await?;
     let accepted = super::accepted(&mut stream).await;
-    match stream.next().await.transpose()? {
+    let (status, headers) = match stream.next().await.transpose()? {
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head { status, headers },
         )))) if (200..=599).contains(&status) => {
             hellas_rpc::http_fetch::check_headers(&headers, false)?;
-            Ok((accepted, status, headers, stream))
+            (status, headers)
         }
-        _ => Err(HttpOpenError::MissingHead),
-    }
+        _ => return Err(HttpOpenError::MissingHead),
+    };
+    let mut transcript = None;
+    let first = loop {
+        match stream.next().await.transpose()? {
+            Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                HttpResponseEvent::Body { base64 },
+            )))) => {
+                let bytes = hellas_rpc::http_fetch::decode_base64(&base64)?;
+                if !bytes.is_empty() {
+                    break First::Chunk(bytes);
+                }
+            }
+            Some(WorkEvent::Transcript(signed)) => transcript = Some(signed),
+            Some(WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            })) => break First::End(transcript),
+            Some(_) => return Err(HttpOpenError::UnexpectedEvent),
+            None => return Err(HttpOpenError::Ended),
+        }
+    };
+    Ok((accepted, status, headers, first, stream))
 }
 
 fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
