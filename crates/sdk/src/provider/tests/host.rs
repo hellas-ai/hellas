@@ -1,7 +1,7 @@
 //! SDK transport worlds built on the shared, checked Work fixture.
 use crate::{grant_client::*, node_control::profile::ClientProfile};
 use hellas_auth::authority::*;
-use hellas_authority::model::grant::records::{GrantDef, Offer, SignedOffer};
+use hellas_authority::model::grant::records::{GrantDef, GrantPolicy, Offer, SignedOffer};
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use std::sync::Arc;
@@ -61,17 +61,48 @@ impl Host {
             },
         }
     }
+    pub async fn revise_policy(&self, policy: GrantPolicy) {
+        use hellas_authority::model::grant::admin::WorkControlCommand;
+        let admin = hellas_authority::test_support::common_node::WorkAdmin::new(
+            self.world.service.clone(),
+            self.world.secret(ROOT),
+            vec![policy],
+        )
+        .await;
+        let grant = &self.allowance;
+        admin
+            .command(WorkControlCommand::Revise {
+                id: grant.id,
+                expected_revision: grant.revision,
+                terms: hellas_authority::model::grant::admin::AllowanceTerms {
+                    policies: grant.policies.iter().map(|p| p.name.clone()).collect(),
+                    budget: grant.budget,
+                    max_job_millis: grant.max_job_millis,
+                    enabled: grant.enabled,
+                    allow_account_backed: grant.allow_account_backed,
+                },
+            })
+            .await
+            .unwrap();
+    }
     fn enrollment(&self) -> hellas_rpc::ProviderEnrollmentBundle {
         transport_enrollment(&self.transport_key)
     }
     pub fn options(&self, addresses: Vec<String>) -> GrantSessionOptions {
+        self.options_for_generation(addresses, 0)
+    }
+    pub fn options_for_generation(
+        &self,
+        addresses: Vec<String>,
+        generation: u64,
+    ) -> GrantSessionOptions {
         let provider = self.enrollment();
         let signed = SignedOffer::sign(
             Offer {
                 network: network(),
                 provider: provider.clone(),
                 grant: self.allowance.clone(),
-                generation: 0,
+                generation,
                 sequence: 1,
                 valid_until: UnixMillis(u64::MAX),
                 addresses,

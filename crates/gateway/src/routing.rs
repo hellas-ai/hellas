@@ -30,9 +30,9 @@ struct Binding {
 #[derive(Default)]
 struct State {
     bindings: HashMap<ContentId, Binding>,
-    /// A backend's last throttling answer: when it came, how long it asked
-    /// for, and its status.
-    cooldown: HashMap<String, (SystemTime, Duration, u16)>,
+    /// A backend instance's last throttling answer: when it came, how long it
+    /// asked for, and its status.
+    cooldown: HashMap<(String, u64), (SystemTime, Duration, u16)>,
     next: usize,
 }
 
@@ -130,7 +130,7 @@ impl Selection {
             let mut state = self.routing.memory.state.lock().unwrap();
             let previous = state
                 .cooldown
-                .entry(backend.clone())
+                .entry((backend.clone(), self.routing.instances[backend]))
                 .or_insert((now, delay, status));
             if delay
                 > previous
@@ -308,6 +308,9 @@ impl Routing {
         .collect();
         let mut state = self.memory.state.lock().unwrap();
         let now = job.now();
+        state
+            .cooldown
+            .retain(|_, (since, delay, _)| elapsed_since(since, now) < *delay);
         state.bindings.retain(|_, b| {
             elapsed_since(&mut b.touched, now) < SESSION_IDLE
                 && b.connection.as_ref().is_none_or(|c| c.strong_count() > 0)
@@ -378,7 +381,7 @@ impl Routing {
         candidates.retain(|(_, backend)| {
             let remaining = state
                 .cooldown
-                .get_mut(&backend.id)
+                .get_mut(&(backend.id.clone(), backend.instance))
                 .map(|(since, delay, status)| {
                     (*status, delay.saturating_sub(elapsed_since(since, now)))
                 });

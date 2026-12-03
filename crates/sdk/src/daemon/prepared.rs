@@ -175,8 +175,9 @@ impl WorkExecutionBackend for PreparedWork {
     fn max_steps<'a>(
         &'a self,
         backend: &'a str,
+        request_job: &'a hellas_gateway::jobs::Job,
     ) -> futures::future::BoxFuture<'a, std::result::Result<Option<u64>, WorkGatewayError>> {
-        self.active().max_steps(backend)
+        self.active().max_steps(backend, request_job)
     }
     fn fetch(
         &self,

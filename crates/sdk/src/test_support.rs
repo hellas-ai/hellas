@@ -130,6 +130,10 @@ impl PaidFixture {
     }
 
     pub fn on_network(network: NetworkId) -> Self {
+        Self::with_funding(network, [11, 12])
+    }
+
+    pub fn with_funding(network: NetworkId, coins: [u8; 2]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let channel_policy = PaidChannelPolicy::one_way(40, 40);
         let mut terms = hellas_channel::test_support::channel::payment_terms();
@@ -145,7 +149,7 @@ impl PaidFixture {
             + terms.timing.filing;
         terms.private_policy_commitment =
             private_policy_commitment(network, &[9; 32], &channel_policy);
-        let ids = [11, 12].map(|k| hellas_kernel::CoinId::from_bytes([k; 32]));
+        let ids = coins.map(|k| hellas_kernel::CoinId::from_bytes([k; 32]));
         let funding = hellas_kernel::Funding::new(
             List::take([ids[0]; hellas_kernel::MAX_PARTY_INPUTS], 1),
             List::take([ids[1]; hellas_kernel::MAX_PARTY_INPUTS], 1),

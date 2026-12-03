@@ -168,7 +168,7 @@ where
                 } else {
                     OBSERVATION_POLL
                 };
-                super::next_wake(context, blocks, poll, std::future::pending()).await;
+                super::next_wake(context, Some(blocks), poll, std::future::pending()).await;
             }
             Err(
                 PaidClientError::Query(_)

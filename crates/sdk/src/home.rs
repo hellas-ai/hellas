@@ -402,7 +402,6 @@ impl Target {
                 let crate::GrantBackend {
                     options, policy, ..
                 } = grant.as_ref();
-                job.input().admits(&policy.invocation_policy, false)?;
                 let offer = options.target.offer();
                 let provider = hellas_client::ProviderAddress::of(&offer.provider)?;
                 let grants = options

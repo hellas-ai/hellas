@@ -143,7 +143,7 @@ impl RouteExecution {
                 .get(evaluator)
                 .ok_or(WorkGatewayError::Unsupported)?;
             let steps = if needs_step_bound {
-                self.work.max_steps(&id).await?
+                self.work.max_steps(&id, &job).await?
             } else {
                 None
             };

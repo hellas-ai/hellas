@@ -207,6 +207,7 @@ pub trait WorkExecutionBackend: Send + Sync {
     fn max_steps<'a>(
         &'a self,
         _backend: &'a str,
+        _request_job: &'a jobs::Job,
     ) -> futures::future::BoxFuture<'a, Result<Option<u64>, WorkGatewayError>> {
         Box::pin(async { Ok(None) })
     }

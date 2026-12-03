@@ -189,6 +189,7 @@ impl Jobs {
                 stop: Cancellation::new(),
                 accepted: AtomicBool::new(false),
                 proposed: Arc::new(AtomicBool::new(false)),
+                backend_data: Default::default(),
                 binding: Default::default(),
                 reservation: Mutex::new(reservation.take()),
             });
@@ -300,6 +301,8 @@ pub struct Job {
     stop: Cancellation,
     accepted: AtomicBool,
     proposed: Arc<AtomicBool>,
+    /// Backend-owned state shared by rendering and admission for this request.
+    pub backend_data: Mutex<axum::http::Extensions>,
     pub(crate) binding: Mutex<Option<crate::routing::Pending>>,
     reservation: Mutex<Option<limits::Hold>>,
 }

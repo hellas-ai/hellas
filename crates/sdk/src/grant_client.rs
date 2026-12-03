@@ -269,6 +269,32 @@ pub struct GrantSessionOptions {
     pub context: Arc<commonware_runtime::tokio::Context>,
 }
 impl GrantSessionOptions {
+    pub(crate) async fn current_invocation_policy(
+        &self,
+        resource: hellas_auth::authority::ResourceId,
+        transport: &GrantTransport,
+    ) -> Result<InvocationPolicy> {
+        let offer = GrantTarget::from_offer(&self.target)?
+            .discover(
+                self.principal,
+                &self.signer,
+                transport,
+                self.target.trust(),
+                &self.application,
+                &self.context,
+                self.control_timeout,
+            )
+            .await?;
+        offer
+            .offer()
+            .grant
+            .policies
+            .iter()
+            .find(|policy| policy.resource == resource)
+            .map(|policy| policy.invocation_policy.clone())
+            .ok_or_else(|| GrantError::OutOfScope.into())
+    }
+
     /// Authenticate an existing access credential to read content in the credential's authorized closure.
     pub async fn model_content(
         &self,
@@ -721,7 +747,9 @@ impl GrantSession {
         let old = self.options.target.trust();
         let next = options.target.trust();
         let application = &self.options.application;
-        old.expected_genesis == next.expected_genesis
+        self.store.channel().generation >= options.target.offer().generation
+            && self.options.journal_root == options.journal_root
+            && old.expected_genesis == next.expected_genesis
             && old.required_assurance == next.required_assurance
             && old.policy() == next.policy()
             && application.authority == options.application.authority

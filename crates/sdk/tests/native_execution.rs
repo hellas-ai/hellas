@@ -418,7 +418,7 @@ async fn start_provider(
     PausedFetch,
     hellas_store::content::DiskStore,
 ) {
-    start_provider_for(root, config, identity, None).await
+    start_provider_for(root, config, identity, None, None).await
 }
 
 async fn start_provider_for(
@@ -426,6 +426,7 @@ async fn start_provider_for(
     config: WorkConfig,
     identity: &NodeIdentity,
     http: Option<hellas_sdk::daemon_config::Backend>,
+    endpoint: Option<iroh::Endpoint>,
 ) -> (
     hellas_sdk::daemon::testing::Daemon,
     PausedFetch,
@@ -502,7 +503,7 @@ async fn start_provider_for(
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
             discovery: false,
-            endpoint: None,
+            endpoint,
             remote_control: Default::default(),
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
@@ -1005,18 +1006,51 @@ fn setup_reports_a_typed_error_if_remote_proofs_stay_unavailable() {
     run(|runtime| paid_scenario(runtime, true));
 }
 
+async fn payer_daemon_options(case: &PaidScenario<()>) -> hellas_sdk::daemon::Options {
+    let now = UnixMillis(1);
+    let store = hellas_authority::test_support::common_node::bootstrap_node(
+        &case.client_home.join("authority"),
+        case.options.config.network(),
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+    let node = hellas_authority::node::NodeCoordinator::new(
+        store,
+        hellas_channel::test_support::context(),
+    );
+    hellas_sdk::daemon::Options {
+        discovery: false,
+        endpoint: None,
+        remote_control: Default::default(),
+        request_timeouts: Default::default(),
+        context: hellas_channel::test_support::context(),
+        prover: None,
+        home: StoreLocation::for_test(&case.client_home),
+        signer: Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+        transport: case.client_transport.clone(),
+        settlement: client_settlement(),
+        owner: Some(case.approvals.clone()),
+        chain: case.options.config.chain.clone(),
+        node,
+        content: case.options.content.clone(),
+    }
+}
+
 /// A paid backend's `acceptance` section survives the config round trip
 /// and refuses terms before any funding.
 #[test]
 fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
     use hellas_channel::model::acceptance::TermsRefusal;
-    use hellas_sdk::daemon::{Core, Options};
+    use hellas_sdk::daemon::Core;
     use hellas_sdk::daemon_config::Document;
     use hellas_sdk::paid_client::PaidClientError;
 
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
+            let options = payer_daemon_options(&case).await;
             // The daemon takes ownership of the fixture wallet.
             drop(case.owner);
             let document: Document = serde_json::from_value(serde_json::json!({
@@ -1032,40 +1066,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
                 serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
             assert!(document == restored);
 
-            let now = UnixMillis(1);
-            let store = hellas_authority::test_support::common_node::bootstrap_node(
-                &case.client_home.join("authority"),
-                case.options.config.network(),
-                None,
-                now,
-            )
-            .await
-            .unwrap();
-            let node = hellas_authority::node::NodeCoordinator::new(
-                store,
-                hellas_channel::test_support::context(),
-            );
-            let core = Core::open(
-                Options {
-                    discovery: false,
-                    endpoint: None,
-                    remote_control: Default::default(),
-                    request_timeouts: Default::default(),
-                    context: hellas_channel::test_support::context(),
-                    prover: None,
-                    home: StoreLocation::for_test(&case.client_home),
-                    signer: Arc::new(FRIEND.node_key()),
-                    transport: case.client_transport.clone(),
-                    settlement: client_settlement(),
-                    owner: Some(case.approvals.clone()),
-                    chain: case.options.config.chain.clone(),
-                    node,
-                    content: case.options.content.clone(),
-                },
-                restored,
-            )
-            .await
-            .unwrap();
+            let core = Core::open(options, restored).await.unwrap();
             let mut backend = core.execution().backend("buyer").unwrap().clone();
             let error = backend.quote(None).await.unwrap_err();
             assert!(
@@ -1209,7 +1210,7 @@ async fn paid_fixture_with_heartbeat(
         config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
     }
     let (provider, _, provider_content) =
-        start_provider_for(root.path(), config.clone(), &identity, http.clone()).await;
+        start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
     let authority = provider.administration().unwrap().node();
     let caller = hellas_authority::test_support::session(&authority, &secret).await;
     let command = || hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {

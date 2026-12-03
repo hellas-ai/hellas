@@ -26,6 +26,12 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     };
     let contact = crate::contact::Contact::decode(&contact.encode().unwrap()).unwrap();
     let mut allowance = Compute.allowance(ids::ALLOWANCE, FRIEND);
+    let mut revised = allowance.definition.policies[0].clone();
+    allowance.definition.policies[0]
+        .invocation_policy
+        .limits
+        .max_upload_bytes = 1;
+    revised.revision.0 += 1;
     if let BudgetNode::Subject { subject, .. } = &mut allowance.definition.budget {
         *subject = contact.card.principal();
     }
@@ -116,6 +122,8 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
         },
     )
     .unwrap();
+    assert!(job.input().admits(target.policy().unwrap(), false).is_err());
+    host.revise_policy(revised).await;
     let run = || {
         target.executor(&job, None, false).unwrap().run(
             &home.context,

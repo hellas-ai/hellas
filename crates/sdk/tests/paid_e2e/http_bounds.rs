@@ -54,9 +54,29 @@ fn audio(size: usize) -> Vec<u8> {
     (0..size).map(|n| (n % 256) as u8).collect()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpectedResponse {
+    Complete,
+    OversizedContentLength,
+    OversizedChunked,
+}
+
 #[test]
 fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
-    run(|runtime| {
+    let limit = hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+    for (size, expected) in [
+        (limit - 1, ExpectedResponse::Complete),
+        (limit, ExpectedResponse::Complete),
+        (limit + 1, ExpectedResponse::OversizedContentLength),
+        (limit + 1, ExpectedResponse::OversizedChunked),
+    ] {
+        // Time spent streaming an earlier body must not exhaust the next channel's admission window.
+        check_paid_http_response(size, expected);
+    }
+}
+
+fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
+    run(move |runtime| {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
             let mut case = paid_fixture_for(runtime, Some(mock.backend(&[PATH]))).await;
@@ -94,64 +114,63 @@ fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
             .await
             .unwrap();
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let send = |bytes, framing: &str| {
-                client
-                    .post(format!(
-                        "http://{}{PATH}?bytes={bytes}{framing}",
-                        server.address()
-                    ))
-                    .bearer_auth(server.bearer())
-                    .header("content-type", "application/json")
-                    .body(BODY_JSON)
+            let framing = if expected == ExpectedResponse::OversizedContentLength {
+                "&length"
+            } else {
+                ""
             };
-            let limit = hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
-            let complete_response = |response: reqwest::Response, size| async move {
-                assert_eq!(response.status(), 200);
-                assert_eq!(response.headers()["content-type"], "audio/mpeg");
-                let mut received = Vec::new();
-                let mut body = response.bytes_stream();
-                while let Some(chunk) = body.next().await {
-                    received.extend_from_slice(&chunk.unwrap_or_else(|e| {
-                        panic!("size={size} received={} error={e:?}", received.len())
-                    }));
+            let request = client
+                .post(format!(
+                    "http://{}{PATH}?bytes={size}{framing}",
+                    server.address()
+                ))
+                .bearer_auth(server.bearer())
+                .header("content-type", "application/json")
+                .body(BODY_JSON);
+            let response = sealing_while(&mut case.devnet, PAID_JOB_SEAL_PERIOD, request.send())
+                .await
+                .unwrap();
+            match expected {
+                ExpectedResponse::Complete => {
+                    assert_eq!(response.status(), 200, "size={size}");
+                    assert_eq!(response.headers()["content-type"], "audio/mpeg");
+                    let mut received = Vec::new();
+                    let mut body = response.bytes_stream();
+                    while let Some(chunk) = body.next().await {
+                        received.extend_from_slice(&chunk.unwrap_or_else(|e| {
+                            panic!("size={size} received={} error={e:?}", received.len())
+                        }));
+                    }
+                    assert_eq!(received, audio(size));
                 }
-                assert_eq!(received, audio(size));
-            };
-            // Only the first request can fund a channel. The natural heartbeat
-            // maintains certified observations while the large bodies stream.
-            let first = sealing_while(
-                &mut case.devnet,
-                PAID_JOB_SEAL_PERIOD,
-                send(limit - 1, "").send(),
-            )
-            .await
-            .unwrap();
-            complete_response(first, limit - 1).await;
-            complete_response(send(limit, "").send().await.unwrap(), limit).await;
-
-            let response = send(limit + 1, "&length").send().await.unwrap();
-            assert_eq!(
-                response.status(),
-                502,
-                "known oversize fails before a successful head"
-            );
-            assert!(!response.bytes().await.unwrap().is_empty());
-            let response = send(limit + 1, "").send().await.unwrap();
-            assert_eq!(
-                response.status(),
-                200,
-                "an unknown length cannot be refused before streaming"
-            );
-            assert!(
-                response.bytes().await.is_err(),
-                "the over-limit stream must not complete successfully"
-            );
+                ExpectedResponse::OversizedContentLength => {
+                    assert_eq!(
+                        response.status(),
+                        502,
+                        "known oversize fails before a successful head"
+                    );
+                    assert!(!response.bytes().await.unwrap().is_empty());
+                }
+                ExpectedResponse::OversizedChunked => {
+                    assert_eq!(
+                        response.status(),
+                        200,
+                        "an unknown length cannot be refused before streaming"
+                    );
+                    assert!(
+                        response.bytes().await.is_err(),
+                        "the over-limit stream must not complete successfully"
+                    );
+                }
+            }
             gateway.drain().await.unwrap();
-            let seen = mock.seen.lock().unwrap().clone();
-            assert_eq!(seen.len(), 4);
-            assert!(seen.iter().all(|request| {
-                String::from_utf8_lossy(request).contains(&format!("x-hosted-key: {SECRET}"))
-            }));
+            {
+                let seen = mock.seen.lock().unwrap();
+                assert_eq!(seen.len(), 1, "{expected:?} size={size}");
+                assert!(
+                    String::from_utf8_lossy(&seen[0]).contains(&format!("x-hosted-key: {SECRET}"))
+                );
+            }
             let endpoint = bind_paid_endpoint(case.client_transport.clone())
                 .await
                 .unwrap();
@@ -170,13 +189,14 @@ fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
                     use hellas_channel::model::work::WorkResultOutcome;
                     use hellas_channel::work_store::TerminalOutcome;
 
-                    assert_eq!(state.jobs().count() + state.terminals().count(), 4);
+                    let paid = expected == ExpectedResponse::Complete;
+                    assert_eq!(state.jobs().count() + state.terminals().count(), 1);
                     assert_eq!(
                         state
                             .terminals()
                             .filter(|job| matches!(job.outcome, TerminalOutcome::Certified { .. }))
                             .count(),
-                        2,
+                        usize::from(paid),
                     );
                     // A broken response body may leave a live reservation until
                     // the signed deadline. It cannot leave a successful result.
@@ -186,7 +206,7 @@ fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
                     }));
                     assert_eq!(
                         state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                        2 * PRICE
+                        if paid { PRICE } else { 0 }
                     );
                 })
                 .await

@@ -438,6 +438,23 @@ async fn requests_above_the_resource_cap_do_not_execute() {
 }
 
 #[tokio::test]
+async fn a_reset_grant_reopens_on_the_next_request() {
+    let fixture = Fixture::builder().with_budget(100).build().await;
+    fixture.result(None).await.unwrap();
+    fixture
+        .command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+
+    assert_err!(fixture.result(None).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Denied(_)));
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn paused_terms_are_denied_at_the_gateway() {
     let fixture = Fixture::builder().build().await;
     let WorkControlReply::Status { allowance, .. } = fixture
@@ -467,6 +484,33 @@ async fn paused_terms_are_denied_at_the_gateway() {
 }
 
 #[tokio::test]
+async fn grant_step_bound_tracks_the_provider_resource_revision() {
+    let fixture = Fixture::builder().build().await;
+    let mut policy = fixture.host.allowance.policies[0].clone();
+    let initial = policy.invocation_policy.limits.step_bound();
+    assert_eq!(
+        fixture
+            .gateway
+            .max_steps("test", &crate::test_support::job())
+            .await
+            .unwrap(),
+        Some(initial)
+    );
+    policy.revision.0 += 1;
+    policy.invocation_policy.limits.max_steps = initial - 1;
+    fixture.host.revise_policy(policy).await;
+    assert_eq!(
+        fixture
+            .gateway
+            .max_steps("test", &crate::test_support::job())
+            .await
+            .unwrap(),
+        Some(initial - 1)
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn refreshed_https_bounds_are_checked_before_proposal() {
     for change in 0..5 {
         let fixture = Fixture::builder().build().await;
@@ -489,27 +533,7 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
                 fixture.request(Some(6)),
             )
             .unwrap();
-        let admin = hellas_authority::test_support::common_node::WorkAdmin::new(
-            fixture.host.world.service.clone(),
-            fixture.host.world.secret(ROOT),
-            vec![policy.clone()],
-        )
-        .await;
-        let grant = &fixture.host.allowance;
-        admin
-            .command(WorkControlCommand::Revise {
-                id: ids::ALLOWANCE,
-                expected_revision: grant.revision,
-                terms: hellas_authority::model::grant::admin::AllowanceTerms {
-                    policies: grant.policies.iter().map(|p| p.name.clone()).collect(),
-                    budget: grant.budget,
-                    max_job_millis: grant.max_job_millis,
-                    enabled: true,
-                    allow_account_backed: grant.allow_account_backed,
-                },
-            })
-            .await
-            .unwrap();
+        fixture.host.revise_policy(policy).await;
         drop(guard);
         assert!(stream.next().await.unwrap().is_err());
         assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
@@ -1316,6 +1340,51 @@ async fn resources_from_one_grant(concurrent: bool) {
 }
 
 #[tokio::test]
+async fn resources_with_different_offer_generations_share_the_current_journal() {
+    let mut fixture = FixtureBuilder {
+        two_resources: true,
+        ..Fixture::builder().with_budget(100)
+    }
+    .build()
+    .await;
+    fixture
+        .command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+    fixture.result(None).await.unwrap();
+
+    let backend = crate::Backend::grant(
+        fixture.backend().policy.clone(),
+        fixture
+            .host
+            .options_for_generation(fixture.remote.addresses(), 1),
+        fixture.backend().transport.clone(),
+    );
+    let next = ExecutorGateway::prepare(
+        [(
+            "test".into(),
+            BackendEntry {
+                backend,
+                evaluator: None,
+                max_in_flight: std::num::NonZeroUsize::MIN,
+            },
+        )]
+        .into(),
+        fixture.gateway.signer.clone(),
+        fixture.gateway.jobs.clone(),
+        Some(&fixture.gateway),
+        &["second".into()].into(),
+    );
+    fixture.gateway.retire(&next).await.unwrap();
+    fixture.gateway = next;
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 3);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn sharing_a_channel_does_not_reuse_replaced_credentials() {
     let fixture = Fixture::builder().with_budget(100).build().await;
     fixture.result(None).await.unwrap();
@@ -1388,7 +1457,7 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
             .gateway
             .backend("test")
             .unwrap()
-            .health(down.then(|| "session failed".into()));
+            .health(down.then(|| "session failed".into()), 0);
         let mut ids = std::collections::BTreeSet::new();
         while let Ok(hellas_gateway::jobs::Event::Backend {
             id, down: observed, ..

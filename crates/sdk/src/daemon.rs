@@ -186,6 +186,7 @@ impl Core {
             &core.runtime.options.content,
         )
         .await?;
+        core.runtime.restore_payer_channels().await?;
         Ok(core)
     }
 

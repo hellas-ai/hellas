@@ -559,7 +559,7 @@ pub async fn open_paid_session(
             PaidOpen::Job(job, quote) => (Some(job), quote.cloned(), true),
             _ => (None, None, false),
         };
-        return Ok(Box::pin(PaidWorkSession::open_inner(
+        return Ok(PaidWorkSession::open_inner(
             options,
             endpoint,
             settlement_key,
@@ -568,11 +568,12 @@ pub async fn open_paid_session(
                 job: job.map(|job| Box::new(job.clone())),
                 allow_funding,
                 quote,
+                channels: None,
                 before_open: None,
             },
             funding,
             deadline,
-        ))
+        )
         .await?);
     };
     attempt.matches(
@@ -596,7 +597,7 @@ pub async fn open_paid_session(
     }
     let fresh = !purchase.has_target() || attempt.newly_bound;
     let newly_bound = &mut attempt.newly_bound;
-    let mut session = Box::pin(PaidWorkSession::open_inner(
+    let mut session = PaidWorkSession::open_inner(
         options,
         endpoint,
         settlement_key,
@@ -605,6 +606,7 @@ pub async fn open_paid_session(
             job: fresh.then(|| Box::new(job.clone())),
             allow_funding: fresh,
             quote: None,
+            channels: None,
             before_open: Some(Box::new(|| {
                 purchase.bind_target(target)?;
                 *newly_bound = false;
@@ -613,7 +615,7 @@ pub async fn open_paid_session(
         },
         funding,
         deadline,
-    ))
+    )
     .await?;
     let descriptor = session.descriptor();
     let AttemptRecord::Paid(purchase) = &mut attempt.record else {
@@ -792,17 +794,29 @@ impl ExecutionSession<'_> {
 /// collecting output, then takes it again for the accounting transition.
 pub(crate) enum SessionSource<'a, S> {
     Direct(&'a mut S),
-    Shared(&'a tokio::sync::Mutex<Option<S>>),
+    Shared(
+        &'a tokio::sync::Mutex<Option<S>>,
+        Option<&'a tokio::sync::Mutex<()>>,
+    ),
 }
 enum SessionBorrow<'a, S> {
     Direct(&'a mut S),
-    Shared(tokio::sync::MutexGuard<'a, Option<S>>),
+    Shared {
+        session: tokio::sync::MutexGuard<'a, Option<S>>,
+        _exchange: Option<tokio::sync::MutexGuard<'a, ()>>,
+    },
 }
 impl<S> SessionSource<'_, S> {
     async fn borrow(&mut self) -> SessionBorrow<'_, S> {
         match self {
             Self::Direct(session) => SessionBorrow::Direct(session),
-            Self::Shared(session) => SessionBorrow::Shared(session.lock().await),
+            Self::Shared(session, exchanges) => SessionBorrow::Shared {
+                session: session.lock().await,
+                _exchange: match exchanges {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                },
+            },
         }
     }
 }
@@ -810,7 +824,7 @@ impl<S> SessionBorrow<'_, S> {
     fn get(&mut self) -> Result<&mut S> {
         match self {
             Self::Direct(session) => Ok(session),
-            Self::Shared(session) => session.as_mut().ok_or(ExecutionError::Identity),
+            Self::Shared { session, .. } => session.as_mut().ok_or(ExecutionError::Identity),
         }
     }
 }
