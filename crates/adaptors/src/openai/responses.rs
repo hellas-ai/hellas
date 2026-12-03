@@ -294,6 +294,10 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             }
         }
     }
+
+    fn render_error(&self, status: u16, message: String) -> WireResponse {
+        super::render_error(status, message)
+    }
 }
 
 impl ParsedResponseRequest {

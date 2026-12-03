@@ -1,9 +1,10 @@
 use super::*;
+use commonware_runtime::Clock as _;
 use hellas_channel::model::work::PrivateRecord as _;
-use hellas_channel::test_support::HANG_GUARD;
-use hellas_channel::test_support::channel::accept_uploaded_client;
+use hellas_channel::test_support::channel::{self as fixture, accept_uploaded_client};
+use hellas_channel::test_support::{context, current};
 use hellas_channel::work::{
-    Admitted, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, fetch_result_stream,
+    Admitted, ClientChannel as _, ClientService, JobProposal, fetch_result_stream,
 };
 use hellas_private::StoreLocation;
 use hellas_rpc::fetch::{
@@ -39,6 +40,14 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         {
             let domain = backend.domain();
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
+        }
+
+        async fn execute(
+            &self,
+            _input: Admitted,
+        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
+        {
+            unreachable!("paid fetch streams")
         }
 
         async fn execute_stream(
@@ -95,7 +104,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         let mut prefixes = 0;
         let prefix_seen = tokio::sync::Notify::new();
         let ready = fetch_ready();
-        let (delivery, ()) = tokio::time::timeout(HANG_GUARD, async {
+        let (delivery, ()) = async {
             tokio::join!(
                 fetch_result_stream(transport.clone(), &mut client, &ready, id, |event| {
                     assert!(!worker.is_finished());
@@ -119,9 +128,8 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
                     release.notify_one();
                 }
             )
-        })
-        .await
-        .unwrap();
+        }
+        .await;
         delivery.unwrap();
         assert_eq!(prefixes, 1);
         assert!(matches!(
@@ -368,14 +376,15 @@ async fn store_for(
 
 async fn service(root: &std::path::Path) -> WorkService {
     WorkService::new(
-        PaidEndpoint::new(fetch_ready(), metadata_store(root).await, provider()).unwrap(),
+        context(),
+        fixture::endpoint(fetch_ready(), metadata_store(root).await, provider()).unwrap(),
     )
 }
 
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
     let store = store_for(root, &fetch_ready(), hellas_kernel::Side::A).await;
     hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(fetch_ready(), store, client()).unwrap(),
+        fixture::endpoint(fetch_ready(), store, client()).unwrap(),
         fetch_ready(),
     )
     .await
@@ -429,7 +438,7 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     let client_dir = temp();
     let provider_dir = temp();
     let mut client = hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(
+        fixture::endpoint(
             ready.clone(),
             store_for(client_dir.path(), &ready, hellas_kernel::Side::A).await,
             super::client(),
@@ -439,7 +448,8 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     )
     .await;
     let service = WorkService::new(
-        PaidEndpoint::new(
+        context(),
+        fixture::endpoint(
             ready.clone(),
             store_for(provider_dir.path(), &ready, hellas_kernel::Side::B).await,
             provider(),
@@ -476,11 +486,10 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     let mut received = 0;
     let mut height = CURSOR;
     let watching = client.clone();
-    let delivered = tokio::time::timeout(HANG_GUARD, async {
+    let delivered = async {
         let progress = async {
             loop {
-                let expires = tokio::time::Instant::now() + service.freshness().await.unwrap();
-                tokio::time::sleep_until(expires).await;
+                context().sleep(service.freshness().await.unwrap()).await;
                 height += 1;
                 let fresh = ready_of(descriptor_with(profile.clone()), height);
                 hellas_channel::test_support::channel::refresh(&watching, &service, &fresh, height)
@@ -494,14 +503,8 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
             }) => delivery,
             () = progress => unreachable!(),
         }
-    })
+    }
     .await
-    .unwrap_or_else(|error| {
-        panic!(
-            "{error}: received {received} prefixes, server finished={}",
-            serving.is_finished()
-        )
-    })
     .unwrap();
     assert_eq!(received, 256);
     client
@@ -650,11 +653,13 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
                 .verified(id, &proposal.prepared_input)
                 .await
                 .unwrap();
-            assert!(client.client().await.unwrap().pay(id).await.is_ok());
+            let now = current();
+            assert!(client.client().await.unwrap().pay(id, now).await.is_ok());
         } else {
             assert!(result.is_err(), "{fault}");
+            let now = current();
             assert!(
-                client.client().await.unwrap().pay(id).await.is_err(),
+                client.client().await.unwrap().pay(id, now).await.is_err(),
                 "{fault} must not create payable evidence"
             );
             assert_eq!(
@@ -770,7 +775,8 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     .await;
     assert_no_bodies(provider_dir.path());
     assert_no_bodies(client_dir.path());
-    let payment = client.client().await.unwrap().pay(id).await.unwrap();
+    let now = current();
+    let payment = client.client().await.unwrap().pay(id, now).await.unwrap();
     {
         use hellas_channel::work_close::CloseChannel as _;
         client
@@ -786,8 +792,9 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     }
     drop(client);
     let mut client = client_endpoint(client_dir.path()).await;
+    let now = current();
     assert_eq!(
-        client.client().await.unwrap().pay(id).await.unwrap(),
+        client.client().await.unwrap().pay(id, now).await.unwrap(),
         payment
     );
     assert_no_bodies(client_dir.path());
@@ -805,7 +812,10 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
             .is_empty()
     );
     assert!(store.state().job_by_id(id).unwrap().transcript().is_empty());
-    let recovered = WorkService::new(PaidEndpoint::new(fetch_ready(), store, provider()).unwrap());
+    let recovered = WorkService::new(
+        context(),
+        fixture::endpoint(fetch_ready(), store, provider()).unwrap(),
+    );
     use futures::StreamExt as _;
     use hellas_rpc::services::work::WorkHandler as _;
     let mut frames = recovered
@@ -818,11 +828,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
         )
         .await
         .unwrap();
-    let first = tokio::time::timeout(HANG_GUARD, frames.next())
-        .await
-        .expect("a restarted ephemeral result promptly refuses missing bodies")
-        .unwrap()
-        .unwrap();
+    let first = frames.next().await.unwrap().unwrap();
     assert!(matches!(
         first.outcome,
         Some(hellas_rpc::pb::work::work_stream_event::Outcome::Refused(_))
@@ -830,14 +836,14 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     drop(frames);
     close_content(&recovered).await;
     drop(recovered);
-    let mut recovered = PaidEndpoint::new(
+    let mut recovered = fixture::endpoint(
         fetch_ready(),
         metadata_store(provider_dir.path()).await,
         provider(),
     )
     .unwrap();
-    assert_eq!(recovered.admit(&payment).await.unwrap(), PRICE);
-    assert_eq!(recovered.admit(&payment).await.unwrap(), PRICE);
+    assert_eq!(recovered.admit(&payment, current()).await.unwrap(), PRICE);
+    assert_eq!(recovered.admit(&payment, current()).await.unwrap(), PRICE);
     assert_eq!(backend.0.load(Ordering::SeqCst), 1);
     assert_no_bodies(provider_dir.path());
 }
@@ -935,7 +941,7 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     };
     let service = service(provider_dir.path()).await;
     assert!(matches!(
-        service.accept(&request, None).await.outcome,
+        service.accept(&request, None).await.unwrap().outcome,
         Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(_))
     ));
     assert_no_bodies(provider_dir.path());
@@ -1026,7 +1032,8 @@ async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable(
             .await
             .is_err()
     );
-    assert!(client.client().await.unwrap().pay(id).await.is_err());
+    let now = current();
+    assert!(client.client().await.unwrap().pay(id, now).await.is_err());
     assert_no_bodies(provider_dir.path());
 }
 
@@ -1067,7 +1074,8 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
         &proposal.prepared_input,
     )
     .await;
-    let payment = client.client().await.unwrap().pay(id).await.unwrap();
+    let now = current();
+    let payment = client.client().await.unwrap().pay(id, now).await.unwrap();
     use hellas_rpc::services::work::WorkHandler;
     let response: hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::AdmitCertificateResponse> =
         service

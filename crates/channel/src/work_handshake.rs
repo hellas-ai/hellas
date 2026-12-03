@@ -408,11 +408,12 @@ impl SetupDriver<'_> {
         &mut self,
         read: &FinalizedSetup,
         sink: &T,
+        now: std::time::SystemTime,
     ) -> Result<SetupAdvance, SetupDriveError>
     where
         T: TxSink + ?Sized,
     {
-        advance_setup(read, sink, self, &Secp256k1Verifier::new()).await
+        advance_setup(read, sink, self, &Secp256k1Verifier::new(), now).await
     }
 }
 
@@ -469,11 +470,12 @@ impl SetupService {
         &self,
         read: &FinalizedSetup,
         sink: &T,
+        now: std::time::SystemTime,
     ) -> Result<SetupAdvance, SetupDriveError>
     where
         T: TxSink + ?Sized,
     {
-        self.drive()?.advance(read, sink).await
+        self.drive()?.advance(read, sink, now).await
     }
 
     async fn store(&self) -> Result<SetupGuard<'_>, SetupDriveError> {

@@ -504,7 +504,8 @@ fn lookup_prefixes(terms: &hellas_kernel::Terms) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edge_index::{EdgeIndex, ListEdgesRequest};
+    use crate::edge_index::{EdgeIndex, ListEdgesRequest, QUERY_BUDGET};
+    use commonware_runtime::Clock as _;
 
     #[tokio::test]
     async fn locator_uses_admission_and_preserves_storage_failures() {
@@ -517,12 +518,12 @@ mod tests {
         )
         .unwrap();
         let digest = "03".repeat(32);
-        assert_eq!(
-            index.transaction_height(digest.clone()).await.unwrap(),
-            None
-        );
+        let context = hellas_channel::test_support::context();
+        let height =
+            |digest| index.transaction_height(&context, context.current() + QUERY_BUDGET, digest);
+        assert_eq!(height(digest.clone()).await.unwrap(), None);
         let permit = index.permits.clone().try_acquire_many_owned(16).unwrap();
-        let error = index.transaction_height(digest.clone()).await.unwrap_err();
+        let error = height(digest.clone()).await.unwrap_err();
         assert_eq!((error.status, error.code), (503, "index_not_ready"));
         drop(permit);
 
@@ -530,13 +531,14 @@ mod tests {
         let write = index.store.db.begin_write().unwrap();
         write.delete_table(TRANSACTIONS).unwrap();
         write.commit().unwrap();
-        let error = index.transaction_height(digest).await.unwrap_err();
+        let error = height(digest).await.unwrap_err();
         assert_eq!((error.status, error.code), (500, "index_storage_error"));
     }
 
     #[tokio::test]
     async fn corrupt_storage_has_matching_http_and_rpc_errors() {
         use hellas_rpc::pb::services::edge_index::EdgeIndexHandler;
+        let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
         let index = EdgeIndex::open(
             &hellas_private::StoreLocation::for_test(&directory.path().join("index.redb")),
@@ -549,7 +551,13 @@ mod tests {
             schema_version: super::super::SCHEMA_VERSION,
             ..Default::default()
         };
-        assert_eq!(index.list_edges(request.clone()).unwrap_err().status, 503);
+        assert_eq!(
+            index
+                .list_edges(request.clone(), &tokio_util::sync::CancellationToken::new())
+                .unwrap_err()
+                .status,
+            503
+        );
         let write = index.store.db.begin_write().unwrap();
         write
             .open_table(META)
@@ -568,6 +576,8 @@ mod tests {
             }
             let response = super::super::http::handle(
                 index.clone(),
+                &context,
+                context.current() + QUERY_BUDGET,
                 "/api/v1/edges".parse().unwrap(),
                 headers,
             )
@@ -586,7 +596,11 @@ mod tests {
             };
             assert_eq!(error.code, "index_storage_error");
         }
-        let error = EdgeIndexHandler::list_edges(&index, request)
+        let service = crate::edge_index::rpc::Service {
+            index: index.clone(),
+            context: std::sync::Arc::new(context),
+        };
+        let error = EdgeIndexHandler::list_edges(&service, request)
             .await
             .unwrap_err();
         assert_eq!(error.code(), hellas_wire::WireCode::Internal);
@@ -643,21 +657,27 @@ mod tests {
         }
         write.commit().unwrap();
         let page = index
-            .list_edges(ListEdgesRequest {
-                schema_version: super::super::SCHEMA_VERSION,
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: super::super::SCHEMA_VERSION,
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         assert!(page.data.as_ref().unwrap().items.is_empty());
         assert!(page.data.as_ref().unwrap().next_cursor.is_none());
         // All-state lookup crosses the visit cap without invoking the visitor:
         // these synthetic history rows deliberately have no corresponding edge.
         let error = index
-            .list_edges(ListEdgesRequest {
-                schema_version: super::super::SCHEMA_VERSION,
-                state: Some("all".into()),
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: super::super::SCHEMA_VERSION,
+                    state: Some("all".into()),
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap_err();
         assert_eq!((error.status, error.code), (503, "index_not_ready"));
         assert_eq!(error.message, "query budget exceeded");

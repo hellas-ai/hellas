@@ -213,7 +213,10 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                     (
                         "local".into(),
                         hellas_sdk::BackendEntry {
-                            backend: upstream.open_fetch(signer.clone()).await.unwrap(),
+                            backend: upstream
+                                .open_fetch(signer.clone(), hellas_channel::test_support::context())
+                                .await
+                                .unwrap(),
                             evaluator: None,
                             max_in_flight: std::num::NonZeroUsize::MIN,
                         },
@@ -221,6 +224,7 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 ]
                 .into(),
                 signer,
+                hellas_channel::test_support::context(),
             );
             let native_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let gateway = Arc::new(SpeechBackend {

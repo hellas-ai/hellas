@@ -104,9 +104,7 @@ pub fn payload_at(height: u64) -> [u8; 32] {
 
 /// The local clock, as a fixture block's certified timestamp.
 pub fn now_ms() -> u64 {
-    hellas_auth::authority::UnixMillis::now()
-        .expect("the local clock reads")
-        .0
+    super::now().0
 }
 
 /// A proof-checked read of one edge and its optional contest at the given height.
@@ -203,8 +201,13 @@ pub async fn advance(store: &mut crate::work_store::ChannelStore, height: u64) {
     }
     let payment = payment_object();
     let observed = observed_at(height, &payment, None);
-    if let Err(error) =
-        crate::work_close::observe(store, &observed, &hellas_kernel::Secp256k1Verifier::new()).await
+    if let Err(error) = crate::work_close::observe(
+        store,
+        &observed,
+        &hellas_kernel::Secp256k1Verifier::new(),
+        super::current(),
+    )
+    .await
     {
         panic!("the fixture read applies: {error}");
     }
@@ -488,7 +491,7 @@ pub async fn accept_uploaded_service(
     request: &hellas_rpc::pb::work::AcceptWorkRequest,
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     let Ok(channel) = service.with_state(|state| state.channel().clone()).await else {
-        return service.accept(request, None).await;
+        return service.accept(request, None).await.unwrap();
     };
     let (wire, frames) = fixture_uploads(&channel, request);
     send_frames(service, &wire, frames).await
@@ -526,15 +529,15 @@ async fn send_frames(
         .accept_with_anchor(wire, None, |anchor| async move {
             certified(anchor == anchor_at(anchor.height.get()))
         })
-        .await;
+        .await
+        .unwrap();
     connection.cancel();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the fixture upload carrier releases its claims");
+    }
+    .await;
     response
 }
 
@@ -621,13 +624,39 @@ pub fn transcript_for(request: &InvocationRequest, answer: &[u32]) -> Vec<Output
     )
 }
 
+/// An endpoint whose readiness arrived now, as a fixture's certified reads do.
+pub fn endpoint(
+    ready: ReadyChannel,
+    store: ChannelStore,
+    signer: Secp256k1Signer,
+) -> Result<PaidEndpoint, crate::work::EndpointError> {
+    PaidEndpoint::new(ready, store, signer, super::current())
+}
+
+/// Pays from a standalone client endpoint at the fixture's wall time: the
+/// certificate is committed, sent, and its answer recorded.
+pub async fn admit_payment<T>(
+    wire: &hellas_rpc::services::work::WorkClientImpl<T>,
+    client: &mut PaidEndpoint,
+    work_id: Digest,
+) -> Result<u64, crate::work::PaymentError>
+where
+    T: hellas_wire::StreamTransport + Clone + Send + Sync,
+    T::Error: std::error::Error + Send + Sync + 'static,
+    T::Stream: 'static,
+{
+    let request = client.pay(work_id, super::current()).await?;
+    let response = wire.admit_certificate(request).await?;
+    client.acknowledged(work_id, &response)
+}
+
 /// Observe the fixture's fixed finalized snapshot through the real shared client.
 /// Expiry tests supply their own bounded observation instead.
 pub async fn client_service(
     endpoint: crate::work::PaidEndpoint,
     ready: ReadyChannel,
 ) -> crate::work::ClientService {
-    let service = crate::work::ClientService::new(endpoint);
+    let service = crate::work::ClientService::new(super::context(), endpoint);
     service.observer().observe_ready(ready).await.unwrap();
     service
 }
@@ -728,7 +757,7 @@ pub async fn accept_uploaded_client(
 ) -> hellas_rpc::pb::work::AcceptWorkResponse {
     use crate::model::work::{WorkAuthorization, work_id};
     let Ok(a) = WorkAuthorization::decode_exact(&request.authorization) else {
-        return service.accept(request, None).await;
+        return service.accept(request, None).await.unwrap();
     };
     let frames = client
         .with_state(|state| {
@@ -741,7 +770,7 @@ pub async fn accept_uploaded_client(
         .unwrap();
     match frames {
         Some((wire, frames)) => send_frames(service, &wire, frames).await,
-        None => service.accept(request, None).await,
+        None => service.accept(request, None).await.unwrap(),
     }
 }
 
@@ -940,11 +969,11 @@ pub async fn delivered_job() -> Checked {
     let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
 
-    let Ok(provider_endpoint) = PaidEndpoint::new(ready.clone(), provider_store, provider()) else {
+    let Ok(provider_endpoint) = endpoint(ready.clone(), provider_store, provider()) else {
         panic!("the provider endpoint binds");
     };
-    let service = WorkService::new(provider_endpoint);
-    let Ok(mut client) = PaidEndpoint::new(ready.clone(), client_store, client()) else {
+    let service = WorkService::new(super::context(), provider_endpoint);
+    let Ok(mut client) = endpoint(ready.clone(), client_store, client()) else {
         panic!("the client endpoint binds");
     };
     run_to_result(&service, &ready, id).await;

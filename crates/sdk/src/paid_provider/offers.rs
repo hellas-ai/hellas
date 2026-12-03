@@ -13,13 +13,16 @@ use hellas_kernel::{
 
 use super::*;
 use hellas_chain::LightClient as _;
-use hellas_channel::model::acceptance::{Offered, TermsRefusal, TermsRefused, check_scope};
+use hellas_channel::model::acceptance::{
+    AcceptanceError, ChainNotReady, Offered, TermsRefusal, TermsRefused, check_scope,
+};
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
 use hellas_kernel::{CoinId, Key, MAX_PARTY_INPUTS};
 use hellas_rpc::pb::work::{
     OfferGranted, Quote, RequestOfferRequest, RequestOfferResponse, request_offer_response::Outcome,
 };
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The chain an offer allocator reads: dialled when first needed and kept
 /// while it answers.
@@ -28,12 +31,21 @@ pub(super) struct OfferChain {
         tokio::sync::watch::Receiver<WorkSettings>,
         Option<RemoteLightClient>,
     )>,
+    /// The highest provider journal cursor used by an offer request.
+    min_height: AtomicU64,
+    /// Bounds dialling and each anchor read.
+    context: commonware_runtime::tokio::Context,
 }
 
 impl OfferChain {
-    pub(super) fn new(settings: tokio::sync::watch::Receiver<WorkSettings>) -> Self {
+    pub(super) fn new(
+        settings: tokio::sync::watch::Receiver<WorkSettings>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
         Self {
             client: tokio::sync::Mutex::new((settings, None)),
+            min_height: AtomicU64::new(0),
+            context,
         }
     }
 
@@ -46,9 +58,10 @@ impl OfferChain {
         if let Some(client) = held.1.as_ref() {
             return Ok(client.clone());
         }
+        let deadline = self.context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
+        let min_height = self.min_height.load(Ordering::Relaxed);
         let client =
-            crate::client_chain::connect_at(&config, hellas_channel::work::OBSERVATION_MAX_AGE, 0)
-                .await?;
+            crate::client_chain::connect_at(&config, &self.context, deadline, min_height).await?;
         held.1 = Some(client.clone());
         Ok(client)
     }
@@ -62,29 +75,24 @@ impl OfferChain {
     ) -> hellas_channel::work::AnchorCertification {
         use hellas_channel::work::AnchorCertification;
         let read = async {
-            let chain = self.client().await.ok()?;
+            let chain = self.client().await?;
             chain
                 .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(
                     anchor.height.get(),
                 ))
                 .await
-                .ok()
-                .flatten()
         };
-        let block = tokio::time::timeout(hellas_channel::work::OBSERVATION_MAX_AGE, read)
-            .await
-            .ok()
-            .flatten();
-        match block {
-            Some(block) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => {
-                AnchorCertification::Certified
-            }
-            Some(_) => AnchorCertification::NotCertified,
-            None => {
-                self.forget().await;
-                AnchorCertification::Unavailable
-            }
-        }
+        let failure = tokio::select! {
+            result = read => match result {
+                Ok(Some(block)) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => return AnchorCertification::Certified,
+                Ok(Some(_)) => return AnchorCertification::NotCertified,
+                Err(hellas_chain::QueryError::ReadUnavailableTimeout { .. }) => AnchorCertification::TimedOut,
+                _ => AnchorCertification::Unavailable,
+            },
+            () = self.context.sleep(hellas_channel::work::OBSERVATION_MAX_AGE) => AnchorCertification::TimedOut,
+        };
+        self.forget().await;
+        failure
     }
 
     /// Drops a client whose read failed, so the next offer dials afresh.
@@ -94,6 +102,7 @@ impl OfferChain {
 }
 
 pub(super) struct OfferAllocator {
+    pub channels: Arc<Mutex<MountedChannels>>,
     pub needs_restart: std::sync::atomic::AtomicBool,
     pub config: WorkRunnerConfig,
     pub chain: Arc<OfferChain>,
@@ -239,7 +248,17 @@ fn quote(
 fn offer_is_live(
     state: &SetupState,
     snapshot: &hellas_chain::WorkChannelSnapshot,
+    tip_height: u64,
+    min_height: u64,
 ) -> Result<bool, WireStatus> {
+    let height = tip_height.min(snapshot.block().height);
+    if height < min_height {
+        return Err(ChainNotReady::BehindJournal {
+            height,
+            required: min_height,
+        }
+        .into_status());
+    }
     let bundle = state
         .bundle()
         .ok_or_else(|| unavailable("offer journal has no proposal"))?;
@@ -252,6 +271,33 @@ fn offer_is_live(
         || (!released
             && snapshot.block().height < bundle.terms().horizon.get()
             && live_funding == &funding))
+}
+
+/// A completed setup stops at its origin. Its channel journal keeps advancing
+/// and can have recorded the consumed edge just before a crash.
+async fn journal_height(
+    channels: &Mutex<MountedChannels>,
+    setup: &SetupState,
+) -> Result<u64, WireStatus> {
+    if let Some(descriptor) = setup.close_descriptor() {
+        let channel = channels
+            .lock()
+            .map_err(|_| MountError::Poisoned)?
+            .get(&descriptor.channel().id())
+            .map(|(_, mount)| mount.service.clone());
+        if let Some(channel) = channel {
+            return channel
+                .with_state(|state| {
+                    let cursor = state.cursor().0;
+                    state
+                        .edge_consumed()
+                        .map_or(cursor, |read| cursor.max(read.height))
+                })
+                .await
+                .map_err(unavailable);
+        }
+    }
+    Ok(setup.observed_height().unwrap_or(0))
 }
 
 impl OfferAllocator {
@@ -330,26 +376,33 @@ impl OfferAllocator {
             return Err(unavailable("offer lifetime exceeds chain maximum"));
         }
         let chain = self.chain.client().await.map_err(unavailable)?;
-        let tip = crate::client_chain::certified_tip(&chain)
+        let tip = crate::client_chain::certified_tip(&chain, &self.config.context)
             .await
-            .ok_or_else(|| unavailable("no finalized state"))?;
+            .map_err(unavailable)?
+            .ok_or_else(|| ChainNotReady::MissingBlocks.into_status())?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
         for service in registry.values() {
-            let state = service.state().await.map_err(unavailable)?;
-            let bundle = state
-                .bundle()
+            let query = service
+                .query()
+                .await
+                .map_err(unavailable)?
                 .ok_or_else(|| unavailable("offer journal has no proposal"))?;
             let snapshot = chain
                 .work_channel_snapshot(WorkChannelQuery {
-                    edge: bundle.edge(),
-                    funding: state.funding_coins(),
+                    edge: query.edge,
+                    funding: query.funding,
                 })
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| unavailable("finalized offer snapshot unavailable"))?;
-            let live = offer_is_live(&state, &snapshot)?;
-            if live {
+            let state = service.state().await.map_err(unavailable)?;
+            let required = journal_height(&self.channels, &state).await?;
+            let previous = self.chain.min_height.fetch_max(required, Ordering::Relaxed);
+            if offer_is_live(&state, &snapshot, tip.height, required.max(previous))? {
+                let bundle = state
+                    .bundle()
+                    .ok_or_else(|| unavailable("offer journal has no proposal"))?;
                 open += 1;
                 let payer = bundle.parties().get(Side::A);
                 if payer.owner().to_bytes() == principal || payer.signer().to_bytes() == key {
@@ -407,29 +460,36 @@ impl OfferAllocator {
             .map(BlockHeight::new)
             .ok_or_else(invalid)?;
         let horizon = quoted.map_or(latest_h, |q| q.horizon);
-        if horizon > latest_h || horizon <= now {
+        if horizon <= now {
             return Err(invalid());
         }
-        // The signed horizon fixes the height whose observed block rate priced this offer.
+        // The signed horizon fixes the height whose block rate priced this offer.
         let quote_height = horizon
             .get()
             .checked_sub(offers.channel_lifetime_blocks)
             .ok_or_else(invalid)?;
-        let policy = if let Some(exact) = current.provider_policy(self.config.network(), None) {
+        // A source behind the buyer's quote catches up; it does not refuse it.
+        if quote_height > tip.height {
+            return Err(ChainNotReady::BehindQuote {
+                height: tip.height,
+                required: quote_height,
+            }
+            .into_status());
+        }
+        let network = self.config.network();
+        let policy = if let Some(exact) = current.provider_policy(network, None) {
             exact
         } else {
+            let rate = crate::client_chain::observed_block_ms_at(
+                &chain,
+                hellas_chain::FinalizedBlockQuery::Height(quote_height),
+            )
+            .await
+            .map_err(unavailable)?
+            .map_err(ChainNotReady::into_status)?;
             current
-                .provider_policy(
-                    self.config.network(),
-                    crate::client_chain::observed_block_ms_at(
-                        &chain,
-                        hellas_chain::FinalizedBlockQuery::Height(quote_height),
-                    )
-                    .await,
-                )
-                .ok_or_else(|| {
-                    unavailable("default offer windows need three certified timestamps spanning two intervals of 10 ms to 60 s per block")
-                })?
+                .provider_policy(network, Some(rate))
+                .ok_or_else(|| unavailable("invalid offer timing"))?
         };
         let expiry = horizon
             .get()
@@ -533,21 +593,13 @@ impl OfferAllocator {
             terms: &terms,
             own: Side::B,
             now,
-            block_ms: tip.rate.as_ref().map(|rate| rate.planning_ms),
+            block_ms: tip.rate.map(|rate| rate.planning_ms),
             own_funding: b_required,
             price: policy.fixed_price,
         }) {
             Ok(_) => {}
-            Err(refusal @ TermsRefusal::BlockRateUnavailable) => {
-                return Err(unavailable(
-                    TermsRefused {
-                        by: Side::B,
-                        refusal,
-                    }
-                    .read_by(Side::B),
-                ));
-            }
-            Err(refusal) => return refused_terms(Side::B, refusal),
+            Err(AcceptanceError::ChainNotReady(reason)) => return Err(reason.into_status()),
+            Err(AcceptanceError::Refused(refusal)) => return refused_terms(Side::B, refusal),
         }
         if let Some(quoted) = quoted {
             if quoted != terms {

@@ -1,7 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 //! One paid Fetch job through the SDK, against the six-validator devnet.
 //!
 //! The provider creates its offer over RPC under its owner-approved policy; the client runs `transact`, then settles
@@ -42,6 +38,7 @@ mod speech;
 #[path = "paid_e2e/tracked.rs"]
 mod tracked;
 
+use commonware_runtime::Clock as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -256,6 +253,7 @@ async fn check_other_enrollment_refused(
             endpoint,
             &client_settlement(),
             FRIEND.principal(),
+            None,
         )
         .await
         .expect_err("quote from another enrollment")
@@ -370,6 +368,20 @@ fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig 
 }
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
+    use hellas_channel::model::paid_policy::{OneWayTerms, Stake};
+    let [a, b] = OneWayTerms {
+        price: PRICE,
+        jobs: (CLIENT_FUNDING - CLIENT_DEPOSIT) / PRICE,
+        buyer: Stake {
+            deposit: CLIENT_DEPOSIT,
+            understate: CLIENT_DEPOSIT,
+            miss: 0,
+        },
+        provider: Stake::default(),
+        violation: 0,
+    }
+    .sides()
+    .unwrap();
     hellas_channel::model::paid_policy::PaidPolicy {
         timing: hellas_kernel::ChannelTiming {
             admission: 16,
@@ -385,35 +397,9 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
         invocation_policy: work_policy(),
         fixed_price: PRICE,
         offers: hellas_channel::model::paid_policy::OfferPolicy {
-            fee_payer: hellas_kernel::Side::A,
-            a: hellas_kernel::SideTerms {
-                cap: CLIENT_FUNDING - CLIENT_DEPOSIT,
-                deposit: CLIENT_DEPOSIT,
-                penalty: hellas_kernel::Penalty {
-                    understate: CLIENT_DEPOSIT,
-                    miss: 0,
-                    violation: 0,
-                },
-                route: hellas_kernel::PenaltyRoute {
-                    award: CLIENT_DEPOSIT,
-                    remainder: None,
-                },
-                job_price_max: 0,
-            },
-            b: hellas_kernel::SideTerms {
-                cap: 0,
-                deposit: 0,
-                penalty: hellas_kernel::Penalty {
-                    understate: 0,
-                    miss: 0,
-                    violation: 0,
-                },
-                route: hellas_kernel::PenaltyRoute {
-                    award: 0,
-                    remainder: None,
-                },
-                job_price_max: PRICE,
-            },
+            fee_payer: OneWayTerms::FEE_PAYER,
+            a,
+            b,
             channel_lifetime_blocks: CHANNEL_LIFETIME,
             max_open_offers: 2,
             // The fixture chain seals far faster than a watcher polls.
@@ -456,20 +442,23 @@ async fn start_provider_for(
         &location.child("provider").child("authority"),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
-        UnixMillis::now().unwrap(),
+        hellas_channel::test_support::now(),
     )
     .await
     .unwrap();
     let node = hellas_authority::node::NodeCoordinator::new(
         store,
-        Arc::new(|| UnixMillis::now().unwrap()),
+        hellas_channel::test_support::context(),
     );
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), routes);
     executor.fetch_max_in_flight = 1;
     executor.fetch_queue_capacity = 1;
-    let execution = hellas_executor::Executor::spawn_configured(executor)
-        .await
-        .unwrap();
+    let execution = hellas_executor::Executor::spawn_configured(
+        executor,
+        hellas_channel::test_support::context(),
+    )
+    .await
+    .unwrap();
     let mut document = Document {
         listeners: [(
             "work".into(),
@@ -499,7 +488,9 @@ async fn start_provider_for(
     let native = if let Some(http) = http {
         document.backends.insert("fetch".into(), http.clone());
         drop(execution);
-        http.open_fetch(signer.clone()).await.unwrap()
+        http.open_fetch(signer.clone(), hellas_channel::test_support::context())
+            .await
+            .unwrap()
     } else {
         hellas_sdk::Backend::fetch(execution, work_policy())
     };
@@ -513,6 +504,8 @@ async fn start_provider_for(
             discovery: false,
             endpoint: None,
             remote_control: Default::default(),
+            request_timeouts: Default::default(),
+            context: hellas_channel::test_support::context(),
             prover: Some(Arc::new(SoftwareRoot)),
             home: location,
             signer,
@@ -687,7 +680,7 @@ async fn sealing_while<T>(
         loop {
             tokio::select! {
                 output = &mut work => return output,
-                () = tokio::time::sleep(period) => {},
+                () = hellas_channel::test_support::context().sleep(period) => {},
             }
             let seal = devnet.seal();
             tokio::pin!(seal);
@@ -716,11 +709,23 @@ async fn include_submissions<T>(
             result = &mut work => return result,
             () = async {
                 while !devnet.has_pending_transactions().await {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    hellas_channel::test_support::context().sleep(Duration::from_millis(100)).await;
                 }
             } => {}
         }
-        devnet.seal().await;
+        // Keep driving `work` while the block seals. A call it has already
+        // opened must still send its request: a validator ends a request
+        // whose body has not arrived within its receive budget.
+        let seal = devnet.seal();
+        tokio::pin!(seal);
+        tokio::select! {
+            result = &mut work => {
+                // Finish the commit before handing back a stable tip.
+                seal.await;
+                return result;
+            },
+            _ = &mut seal => {},
+        }
     }
 }
 
@@ -889,6 +894,7 @@ async fn check_gateway_quote(
         &endpoint,
         &settlement,
         owner.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -909,6 +915,7 @@ async fn check_gateway_quote(
         )]
         .into(),
         Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+        hellas_channel::test_support::context(),
     );
     let setups = async || {
         hellas_channel::work_store::discover_setups(
@@ -1034,12 +1041,17 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
             )
             .await
             .unwrap();
-            let node = hellas_authority::node::NodeCoordinator::new(store, Arc::new(move || now));
+            let node = hellas_authority::node::NodeCoordinator::new(
+                store,
+                hellas_channel::test_support::context(),
+            );
             let core = Core::open(
                 Options {
                     discovery: false,
                     endpoint: None,
                     remote_control: Default::default(),
+                    request_timeouts: Default::default(),
+                    context: hellas_channel::test_support::context(),
                     prover: None,
                     home: StoreLocation::for_test(&case.client_home),
                     signer: Arc::new(FRIEND.node_key()),
@@ -1055,7 +1067,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
             .await
             .unwrap();
             let mut backend = core.execution().backend("buyer").unwrap().clone();
-            let error = backend.quote().await.unwrap_err();
+            let error = backend.quote(None).await.unwrap_err();
             assert!(
                 matches!(
                     error,
@@ -1113,6 +1125,14 @@ async fn paid_fixture_for(
     runtime: commonware_runtime::tokio::Context,
     http: Option<hellas_sdk::daemon_config::Backend>,
 ) -> PaidScenario<()> {
+    paid_fixture_with_heartbeat(runtime, http, true).await
+}
+
+async fn paid_fixture_with_heartbeat(
+    runtime: commonware_runtime::tokio::Context,
+    http: Option<hellas_sdk::daemon_config::Backend>,
+    heartbeat: bool,
+) -> PaidScenario<()> {
     let mut policy = paid_policy();
     if let Some(http) = &http {
         policy.invocation_policy = http.fetch_policy().unwrap();
@@ -1160,11 +1180,15 @@ async fn paid_fixture_for(
             hellas_chain::SubmitTxOutcome::Enqueued
         );
     }
-    // A paid quote with a response wait needs two measured block intervals.
-    // Seed three certificates before the idle producer can race the fixture.
-    devnet.seal_at(first_timestamp + 100).await;
-    devnet.seal_at(first_timestamp + 200).await;
-    devnet.keep_certifying();
+    if heartbeat {
+        // A paid quote with a response wait needs two measured block intervals.
+        // Seed three certificates before the idle producer can race the fixture.
+        devnet.seal_at(first_timestamp + 100).await;
+        devnet.seal_at(first_timestamp + 200).await;
+        devnet.keep_certifying();
+    } else {
+        devnet.seal_at(first_timestamp + 100).await;
+    }
 
     // The owner stores standing policy once; no client route or channel exists.
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
@@ -1178,8 +1202,12 @@ async fn paid_fixture_for(
         .await
         .unwrap();
     drop(store);
-    let config = work_config(&devnet, root.path().join("provider-journal"));
+    let mut config = work_config(&devnet, root.path().join("provider-journal"));
     let relays = remote::Relays::start(&devnet).await;
+    if !heartbeat {
+        // A manually driven chain seals the provider's Open when it enters the mempool.
+        config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
+    }
     let (provider, _, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone()).await;
     let authority = provider.administration().unwrap().node();
@@ -1286,6 +1314,7 @@ async fn paid_fixture_for(
             ..Default::default()
         },
         timeout: Some(Duration::from_secs(120)),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let approvals = Arc::new(Approvals::default());
     let owner = Arc::new(
@@ -1318,6 +1347,7 @@ async fn paid_fixture_for(
         &endpoint,
         &client_settlement(),
         FRIEND.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -1384,11 +1414,6 @@ async fn paid_setup(
     let mut options = options;
     if never_catches_up {
         options.timeout = Some(Duration::from_millis(250));
-        // Fresh funding first selects a source with a certified applied block.
-        relays
-            .source
-            .tips_unavailable
-            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     relays
         .source
@@ -1407,16 +1432,17 @@ async fn paid_setup(
         SessionFundingOptions::default(),
     );
     tokio::pin!(open);
+    // Certified tips need no object proof, so the payer is quoted; funding
+    // then cannot read its owner's coins, and the open ends at its one
+    // deadline with the same typed error whichever stage it reached.
     if never_catches_up {
         let error = (&mut open).await.err().expect("proof reads remain bounded");
         assert!(
             matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::Owner(
-                    hellas_sdk::client_owner::ClientOwnerError::Timeout(budget)
-                ) if Some(budget) == options.timeout
+                hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
             ),
-            "expected source selection to exhaust the funding deadline: {error}"
+            "the open's deadline: {error}"
         );
         assert!(
             approvals.0.lock().unwrap().is_empty(),
@@ -1531,16 +1557,12 @@ async fn paid_finish(case: PaidScenario) {
     devnet.seal().await;
     devnet.seal().await;
     let resumed_height = devnet.height();
-    tokio::time::timeout(options.timeout.unwrap(), async {
-        loop {
-            if session.with_state(|state| state.cursor().0).await.unwrap() >= resumed_height {
-                break;
-            }
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
-        }
-    })
-    .await
-    .expect("a dropped remote transport reconnects and catches up");
+    // A dropped remote transport reconnects and catches up.
+    while session.with_state(|state| state.cursor().0).await.unwrap() < resumed_height {
+        hellas_channel::test_support::context()
+            .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+            .await;
+    }
     assert!(resumed_height > before);
     assert!(
         relays
@@ -1558,6 +1580,7 @@ async fn paid_finish(case: PaidScenario) {
         &endpoint,
         &client_settlement(),
         owner.principal(),
+        None,
     )
     .await
     .unwrap();
@@ -1594,8 +1617,9 @@ async fn paid_finish(case: PaidScenario) {
     // polling its original source without contaminating the proof-read count.
     let mut stale_relays = remote::Relays::start_at(&devnet, 2, Duration::ZERO).await;
     // Selection refuses a source below the retained floor before requesting
-    // object proofs. With every relay stale, recovery must return its typed
-    // bounded error rather than wait for a proof read that cannot occur.
+    // object proofs. With every relay stale, the open ends at its one
+    // deadline rather than waiting for a proof read that cannot occur; the
+    // refusal's reason is `stale_source_selection`'s to prove.
     let source_timeout = Duration::from_secs(1);
     let mut stale_options = options.clone();
     stale_options.config.chain = stale_options
@@ -1618,12 +1642,9 @@ async fn paid_finish(case: PaidScenario) {
     assert!(
         matches!(
             &error,
-            hellas_sdk::paid_client::PaidClientError::Query(
-                hellas_chain::QueryError::ReadUnavailableTimeout { timeout, reason }
-            ) if *timeout == source_timeout
-                && reason.contains("applied state is at height 2 but the journal requires ")
+            hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
         ),
-        "expected a below-floor source timeout: {error}",
+        "expected the open's deadline: {error}",
     );
     assert_eq!(
         stale_relays
@@ -1914,16 +1935,45 @@ async fn paid_finish(case: PaidScenario) {
     assert_eq!(earnings.len(), 2);
     assert!(earnings.contains(&principal[0]));
     eprintln!("H4 settlement complete; opening second channel");
+    // Neither kept quote can fund now: the retained one names the channel
+    // just settled, and no job fits before the first quote's horizon. A
+    // session opened with either asks for a fresh quote instead, which a
+    // zero funding limit refuses and the real limits fund.
+    let refused = hellas_sdk::execution::open_paid_session(
+        capped(&options, 0),
+        endpoint.clone(),
+        client_settlement(),
+        owner.clone(),
+        SessionFundingOptions::default(),
+        hellas_sdk::execution::PaidOpen::Job(&job, Some(&retained_quote)),
+        None,
+    )
+    .await
+    .err()
+    .expect("the fresh quote exceeds a zero funding limit");
+    assert!(
+        matches!(
+            refused,
+            hellas_sdk::execution::ExecutionError::Paid(
+                hellas_sdk::paid_client::PaidClientError::TermsRefused(
+                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
+                )
+            )
+        ),
+        "{refused}"
+    );
+    devnet.seal_through(quote.terms.horizon.get()).await;
     let mut second = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
-        PaidWorkSession::open(
+        hellas_sdk::execution::open_paid_session(
             options.clone(),
             endpoint.clone(),
             client_settlement(),
             owner.clone(),
-            SessionOpenMode::Any,
             SessionFundingOptions::default(),
+            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
+            None,
         ),
     )
     .await

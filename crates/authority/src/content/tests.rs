@@ -25,7 +25,6 @@ struct Fixture {
     _directory: tempfile::TempDir,
     service: GrantService,
     backend: Backend,
-    clock: common::TestClock,
     admin: AuthenticatedCaller,
     secret: CredentialSecret,
 }
@@ -33,14 +32,13 @@ impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (store, secret) = common::setup_with_credential(directory.path()).await;
-        let clock = common::TestClock::default();
         let backend = Backend::default();
         let service = GrantService::new(
             store,
             Arc::new(common::principal(2).1),
             backend.clone(),
             vec![],
-            clock.source(),
+            hellas_channel::test_support::context(),
             crate::test_support::content_store(directory.path()).await,
         )
         .unwrap();
@@ -49,7 +47,6 @@ impl Fixture {
             _directory: directory,
             service,
             backend,
-            clock,
             admin,
             secret,
         }
@@ -156,7 +153,7 @@ async fn grant_remains_bound_to_its_content_id_across_pin_changes() {
     let selected = PinName::object(id);
     let a = put(&store, selected.as_str(), b"first", PinPolicy::Granted).await;
     let b = put(&store, "another", b"second", PinPolicy::Granted).await;
-    let reader = f.reader(id, UnixMillis(2000)).await;
+    let reader = f.reader(id, UnixMillis(u64::MAX)).await;
     let (scope, _) = reader.content_read().await.unwrap();
     let path = Path::object(id);
     assert!(store.stat(&scope, &at("another")).await.unwrap().is_none());
@@ -216,7 +213,7 @@ async fn revocation_between_read_chunks_checks_the_existing_authority() {
     let id = ContentRef::for_bytes(&data).id();
     let selected = PinName::object(id);
     put(&store, selected.as_str(), &data, PinPolicy::Granted).await;
-    let reader = f.reader(id, UnixMillis(2000)).await;
+    let reader = f.reader(id, UnixMillis(u64::MAX)).await;
     let (scope, _) = reader.content_read().await.unwrap();
     let mut read = store
         .read(&scope, &Path::object(id), 0..data.len() as u64)
@@ -235,7 +232,7 @@ async fn revocation_between_read_chunks_checks_the_existing_authority() {
 async fn cancelling_a_content_monitor_releases_its_queued_authority_writer() {
     let f = Fixture::new().await;
     let id = ContentRef::for_bytes(b"selected").id();
-    let reader = f.reader(id, UnixMillis(2000)).await;
+    let reader = f.reader(id, UnixMillis(u64::MAX)).await;
     let (scope, carrier) = reader.content_read().await.unwrap();
     let node = f.service.node();
     let held = node.writer().await.unwrap();
@@ -244,15 +241,15 @@ async fn cancelling_a_content_monitor_releases_its_queued_authority_writer() {
     drop(ended);
     drop(held);
     assert_eq!(
-        common::within(futures::future::poll_fn(|cx| {
+        futures::future::poll_fn(|cx| {
             carrier.poll_write(cx, &mut |_| std::task::Poll::Ready(Ok(1)))
-        }))
+        })
         .await
         .unwrap(),
         1
     );
     f.revoke().await;
-    common::within(scope.ended()).await;
+    scope.ended().await;
     assert!(
         futures::future::poll_fn(|cx| {
             carrier.poll_write(cx, &mut |_| std::task::Poll::Ready(Ok(1)))
@@ -280,7 +277,7 @@ async fn owner_upload_rechecks_after_declaration_and_rejects_revoked_payload() {
             .unwrap()]
         .into(),
         not_before: UnixMillis(1000),
-        expires: UnixMillis(2000),
+        expires: UnixMillis(u64::MAX),
         delegation_depth: 0,
         issuance: None,
     };
@@ -347,7 +344,8 @@ async fn blocked_rpc_carrier_stops_on_revocation_or_expiry_without_another_write
             PinPolicy::Granted,
         )
         .await;
-        let reader = f.reader(id, UnixMillis(1050)).await;
+        let expires = UnixMillis(hellas_channel::test_support::now().0 + 60_000);
+        let reader = f.reader(id, expires).await;
         let (scope, writer) = reader.content_read().await.unwrap();
         let gate = Arc::new(CarrierGate {
             remaining: AtomicUsize::new(0),
@@ -379,13 +377,19 @@ async fn blocked_rpc_carrier_stops_on_revocation_or_expiry_without_another_write
                 })
                 .await
         });
-        common::within(gate.blocked.notified()).await;
+        gate.blocked.notified().await;
         if expire {
-            f.clock.set(UnixMillis(1050));
+            // The registry's refresh at the reader's expiry, as its timer runs it.
+            f.service
+                .node()
+                .writer()
+                .await
+                .unwrap()
+                .refresh_deliveries(expires);
         } else {
             f.revoke().await;
         }
-        assert!(common::within(request).await.unwrap().is_err());
+        assert!(request.await.unwrap().is_err());
         assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
         serving.abort();
     }
@@ -398,7 +402,9 @@ async fn idle_work_upload_ends_on_its_proposal_cancellation_or_deadline() {
         let node = f.service.node();
         let authorization = {
             let (store, _) = node.lock().await.unwrap();
-            common::proposal(&store, 1).0
+            let (mut authorization, ..) = common::proposal(&store, 1);
+            common::live(&mut authorization, &common::principal(1).1);
+            authorization
         };
         let (work, _) = common::common_node::execution(
             &f.service,
@@ -452,15 +458,18 @@ async fn idle_work_upload_ends_on_its_proposal_cancellation_or_deadline() {
         })
         .await
         .unwrap();
-        assert!(!common::within(call.next()).await.unwrap().unwrap().complete);
+        assert!(!call.next().await.unwrap().unwrap().complete);
         if expire {
-            f.clock.set(authorization.acceptance_deadline_ms);
+            node.writer()
+                .await
+                .unwrap()
+                .refresh_deliveries(authorization.acceptance_deadline_ms);
         } else {
             cancellation.cancel();
         }
-        assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
+        assert!(!matches!(call.next().await, Some(Ok(_))));
         assert!(call.finish().is_err());
-        common::within(serving).await.unwrap();
+        serving.await.unwrap();
         store.end_work(&local).await.unwrap();
     }
 }
@@ -472,7 +481,7 @@ async fn idle_watch_ends_on_revocation_without_a_pin_event() {
     let id = ContentRef::for_bytes(b"held bytes").id();
     let selected = PinName::object(id);
     put(&store, selected.as_str(), b"held bytes", PinPolicy::Granted).await;
-    let reader = f.reader(id, UnixMillis(2000)).await;
+    let reader = f.reader(id, UnixMillis(u64::MAX)).await;
     let (scope, writer) = reader.content_read().await.unwrap();
     let cursor = store
         .pins(&scope, "", Default::default())
@@ -503,9 +512,9 @@ async fn idle_watch_ends_on_revocation_without_a_pin_event() {
         .unwrap();
     assert!(futures::poll!(call.next()).is_pending());
     f.revoke().await;
-    assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
+    assert!(!matches!(call.next().await, Some(Ok(_))));
     assert!(call.finish().is_err());
-    common::within(serving).await.unwrap();
+    serving.await.unwrap();
 }
 
 #[derive(Clone, Default)]
@@ -631,7 +640,7 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
             )
             .await
     });
-    common::within(gate.blocked.notified()).await;
+    gate.blocked.notified().await;
     let node = f.service.node();
     let revision = {
         let (store, _) = node.lock().await.unwrap();
@@ -643,12 +652,12 @@ async fn revoked_owner_cannot_publish_an_acquisition_that_finishes_after_revocat
             .revision()
     };
     // This must complete while the network is blocked: staging holds no writer.
-    common::within(node.revoke_credential(&f.admin, GrantId([0; 16]), f.secret.id(), revision))
+    node.revoke_credential(&f.admin, GrantId([0; 16]), f.secret.id(), revision)
         .await
         .unwrap();
     gate.open.store(true, Ordering::SeqCst);
     gate.ready.wake();
-    assert!(common::within(task).await.unwrap().is_err());
+    assert!(task.await.unwrap().is_err());
     assert!(
         store
             .stat(&Scope::Owner, &at("acquired"))
@@ -671,7 +680,9 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
     let node = f.service.node();
     let (authorization, signature, input) = {
         let (store, _) = node.lock().await.unwrap();
-        common::proposal(&store, 1)
+        let (mut authorization, _, input) = common::proposal(&store, 1);
+        let signature = common::live(&mut authorization, &common::principal(1).1);
+        (authorization, signature, input)
     };
     let (work, _) = common::common_node::execution(
         &f.service,
@@ -719,9 +730,11 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
         accepted.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    common::within(f.backend.started.notified()).await;
-    f.clock
-        .set(UnixMillis(authorization.acceptance_deadline_ms.0 + 1));
+    f.backend.started.notified().await;
+    node.writer()
+        .await
+        .unwrap()
+        .refresh_deliveries(UnixMillis(authorization.acceptance_deadline_ms.0 + 1));
     assert!(store.stat(&scope, &at("input")).await.unwrap().is_some());
     let mut read = store
         .read(&scope, &at("input"), 0..input_bytes.len() as u64)
@@ -732,7 +745,7 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
         input_bytes
     );
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     assert!(store.stat(&scope, &at("input")).await.is_err());
     store.end_work(&local).await.unwrap();
 }

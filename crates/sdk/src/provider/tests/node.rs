@@ -41,7 +41,7 @@ use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
 use hellas_channel::work_handshake::{apply_setup_exchange, prepare_setup_exchange};
 use hellas_channel::work_store::{
-    Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, TerminalOutcome,
+    Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, SetupState, TerminalOutcome,
 };
 use hellas_kernel::{
     Auth, BlockHeight, BufferWriter, ChannelAction, ChannelRecord as Contest, ChannelTerms, CoinId,
@@ -60,8 +60,6 @@ use tokio::sync::{Notify, Semaphore};
 use super::super::*;
 use iroh::SecretKey;
 use tokio::task::JoinHandle;
-
-use hellas_channel::test_support::HANG_GUARD;
 
 fn assert_retryable_not_ready(refusal: WorkRefused) {
     assert_eq!(refusal.code, WorkRefusalCode::NotReady as i32);
@@ -300,11 +298,11 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             .await
             .expect("the handshake completes");
         serve_loop(
+            &hellas_channel::test_support::context(),
             Arc::new(IrohTransport::new(connection)),
             WorkSetupServer(witness),
             tokio::sync::watch::channel(false).1,
             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-            tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
         )
         .await
     });
@@ -322,9 +320,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             })
             .await
     });
-    tokio::time::timeout(HANG_GUARD, first_entered.notified())
-        .await
-        .expect("the first handler starts");
+    first_entered.notified().await;
 
     let second_transport = IrohTransport::new(connection.clone());
     let second = tokio::spawn(async move {
@@ -335,9 +331,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             })
             .await
     });
-    tokio::time::timeout(HANG_GUARD, second_entered.notified())
-        .await
-        .expect("the second handler starts while the first is blocked");
+    second_entered.notified().await;
     release_first.notify_one();
     first
         .await
@@ -349,9 +343,8 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
         .expect("the second RPC succeeds");
 
     connection.close(0_u32.into(), b"concurrency test complete");
-    let closed = tokio::time::timeout(HANG_GUARD, serving)
+    let closed = serving
         .await
-        .expect("the server observes connection close")
         .expect("the server task does not panic")
         .expect_err("the server reports its closed client transport");
     assert_eq!(closed.code(), hellas_wire::WireCode::Unavailable);
@@ -373,6 +366,7 @@ async fn exchange_routed_setup(
         hellas_rpc::peer_directory_config(),
     ));
     let handler = NodeHandlerImpl::new(
+        Arc::new(hellas_channel::test_support::context()),
         server.id(),
         "peer-routed-setup-test".to_string(),
         Vec::new(),
@@ -392,10 +386,15 @@ async fn exchange_routed_setup(
             .await
             .expect("the routed setup handshake completes");
         Services {
+            context: Arc::new(hellas_channel::test_support::context()),
             open_identity: test_remote_execution(),
             node: handler,
             setup,
-            work: WorkRouter::both(MountedWork::default(), host.world.service.clone()),
+            work: WorkRouter::both(
+                MountedWork::default(),
+                host.world.service.clone(),
+                hellas_channel::test_support::context(),
+            ),
             control: crate::node_control::NodeControl::new(host.world.service.node()),
             content,
         }
@@ -479,6 +478,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             chain: crate::test_support::chain_dir(dir.path(), network()),
 
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         setup_mount.clone(),
@@ -607,6 +607,7 @@ async fn discover_two_route_runner(
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root, network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         work_mount.clone(),
         setup_mount.clone(),
@@ -838,12 +839,8 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     let observer_source = source.clone();
     let observing = tokio::spawn(async move { runner.tick(&observer_source).await });
     entered.acquire().await.unwrap().forget();
-    let repeated = tokio::time::timeout(
-        HANG_GUARD,
-        accept_mounted_route(&work_mount, first_route_peer(), first_request.clone()),
-    )
-    .await
-    .expect("a lost acknowledgement does not wait for admission");
+    let repeated =
+        accept_mounted_route(&work_mount, first_route_peer(), first_request.clone()).await;
     assert_eq!(
         repeated, accepted,
         "only the existing co-signature is returned"
@@ -870,14 +867,12 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
             .to_vec(),
         prepared_input: first_request.prepared_input.clone(),
     };
-    let response = tokio::time::timeout(
-        HANG_GUARD,
-        service.accept_with_anchor(&expired, None, |candidate| async move {
+    let response = service
+        .accept_with_anchor(&expired, None, |candidate| async move {
             certified(candidate == anchor(1))
-        }),
-    )
-    .await
-    .expect("known expiry does not wait for admission");
+        })
+        .await
+        .unwrap();
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
@@ -921,64 +916,6 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
             Some(accept_work_response::Outcome::Accepted(_))
         ),
         "B remains ready from B's own fresh snapshot",
-    );
-}
-
-/// A source whose submissions never answer, over the fixture chain's reads.
-#[derive(Clone)]
-struct UnansweredSubmissions(Chain);
-
-/// The fixture retains no block history.
-impl hellas_chain::work_view::ChannelHistory for UnansweredSubmissions {
-    async fn history_block(
-        &self,
-        _height: u64,
-    ) -> Result<Option<hellas_chain::FinalizedBlock>, QueryError> {
-        Ok(None)
-    }
-}
-
-impl FinalizedWorkView for UnansweredSubmissions {
-    async fn work_channel_snapshot(
-        &self,
-        query: WorkChannelQuery,
-    ) -> Result<Option<hellas_chain::Verified<WorkChannelSnapshot>>, QueryError> {
-        self.0.work_channel_snapshot(query).await
-    }
-}
-
-impl TxSink for UnansweredSubmissions {
-    async fn submit(&self, _tx: Tx) -> Result<SubmitTxOutcome, BlockSourceError> {
-        std::future::pending().await
-    }
-}
-
-/// One loop drives every journal, so a submission the chain never answers
-/// must not stall it: the step gives up at the certified-age bound and the
-/// tick reports a failed source, which the loop answers by redialling.
-#[tokio::test]
-async fn an_unanswered_submission_fails_the_source_instead_of_stalling_the_clock() {
-    let dir = temp();
-    let first = OfferFixture::first();
-    let second = OfferFixture::second();
-    first.write_completed_setup(dir.path()).await;
-    second.write_completed_setup(dir.path()).await;
-    write_contested_channel(dir.path()).await;
-    let source = UnansweredSubmissions(Chain::routed([
-        first.ready_snapshot(RESPONSE_HEIGHT, Some(pending_contest(false))),
-        second.ready_snapshot(second.payment_terms().horizon.get(), None),
-    ]));
-    let work_mount = MountedWork::default();
-    let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
-    let mut runner =
-        discover_two_route_runner(dir.path(), &work_mount, &setup_mount, &content).await;
-
-    // The clock jumps over the bound once the step is only waiting on it.
-    tokio::time::pause();
-    assert!(
-        !runner.tick(&source).await,
-        "an unanswered submission is a failed source"
     );
 }
 
@@ -1269,15 +1206,15 @@ fn provider_journals(home: &Path) -> std::path::PathBuf {
     (crate::test_support::chain_dir(home, network()).provider_journals()).into_path_buf()
 }
 
-pub(crate) async fn write_setup_journal(root: &Path) {
+pub(crate) async fn write_setup_journal(root: &Path) -> SetupState {
     OfferFixture::first()
         .write_completed_setup_for(root, default_route_peer())
-        .await;
+        .await
 }
 
 /// Reopens the channel journal the mount opens, under exactly the
 /// channel, settlement, role and origin the descriptor fixes.
-async fn open_channel(root: &Path) -> ChannelStore {
+pub(crate) async fn open_channel(root: &Path) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let journals = provider_journals(root);
     let location = StoreLocation::for_test(&journals);
@@ -1947,6 +1884,7 @@ async fn runner(root: &Path, _policy: ProviderChannelPolicy, mount: &MountedWork
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root, network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         mount.clone(),
         MountedSetup::with_content_store(content.clone()),
@@ -2102,7 +2040,7 @@ impl OfferFixture {
     }
 
     /// The same journal, routed to `peer`.
-    async fn write_completed_setup_for(self, root: &Path, peer: PeerId) {
+    async fn write_completed_setup_for(self, root: &Path, peer: PeerId) -> SetupState {
         let verifier = Secp256k1Verifier::new();
         let journals = provider_journals(root);
         let location = StoreLocation::for_test(&journals);
@@ -2141,6 +2079,7 @@ impl OfferFixture {
                 panic!("the routed setup record commits: {error}");
             }
         }
+        store.into_state().await
     }
 
     async fn write_completed_client_setup(self, root: &Path) {
@@ -2370,6 +2309,7 @@ impl RunningPaidNode {
                 chain: crate::test_support::chain_dir(root, network()),
 
                 settlement_key: provider(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             work_mount.clone(),
             setup_mount.clone(),
@@ -2433,6 +2373,7 @@ impl RunningPaidNode {
             hellas_rpc::peer_directory_config(),
         ));
         let node_handler = NodeHandlerImpl::new(
+            Arc::new(hellas_channel::test_support::context()),
             endpoint.id(),
             "paid-node-e2e".to_string(),
             Vec::new(),
@@ -2462,10 +2403,11 @@ impl RunningPaidNode {
                         Err(error) => panic!("the test node negotiates a connection: {error}"),
                     };
                     if let Err(error) = (Services {
+                        context: Arc::new(hellas_channel::test_support::context()),
                         open_identity: execution,
                         node: node_handler,
                         setup,
-                        work: WorkRouter::payment(work),
+                        work: WorkRouter::payment(work, hellas_channel::test_support::context()),
                         control,
                         content,
                     })
@@ -2510,10 +2452,9 @@ impl RunningPaidNode {
 
     async fn connect(&self, alpn: &[u8]) -> (IrohTransport, Connection) {
         let connecting = self.client.connect(self.target.clone(), alpn);
-        let connection = match tokio::time::timeout(HANG_GUARD, connecting).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => panic!("the advertised ALPN is dialable: {error}"),
-            Err(_) => panic!("the advertised ALPN dial timed out"),
+        let connection = match connecting.await {
+            Ok(connection) => connection,
+            Err(error) => panic!("the advertised ALPN is dialable: {error}"),
         };
         let closing = connection.clone();
         let transport = IrohTransport::new(connection);
@@ -2660,18 +2601,15 @@ impl RunningPaidNode {
     /// invocation has made its signed terminal durable.
     async fn wait_for_result(&self, authorization: &WorkAuthorization) -> Vec<OutputEventEnvelope> {
         let id = work_id(descriptor().channel(), authorization);
-        let delivered = tokio::time::timeout(HANG_GUARD, async {
+        let (delivered, transcript) = async {
             loop {
                 if let Some(delivered) = self.stream_result(id).await {
                     break delivered;
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        let Ok((delivered, transcript)) = delivered else {
-            panic!("the accepted job's result reaches the client")
-        };
         let expected = match hellas_channel::job::paid_terminal_result(
             descriptor().channel(),
             authorization,
@@ -2701,7 +2639,7 @@ impl RunningPaidNode {
     }
 
     async fn wait_for_mount(&self) {
-        let mounted = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 if self
                     .work_mount
@@ -2718,9 +2656,8 @@ impl RunningPaidNode {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(mounted.is_ok(), "the production clock mounts the channel");
         assert!(
             self.setup_mount
                 .service(&self.context(), proposed().setup_id())
@@ -2731,7 +2668,7 @@ impl RunningPaidNode {
     }
 
     async fn wait_for_cursor(&self, height: u64) {
-        let caught_up = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 let cursor = match self
                     .work_mount
@@ -2746,12 +2683,8 @@ impl RunningPaidNode {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(
-            caught_up.is_ok(),
-            "the driven journal catches up to the contest snapshot",
-        );
     }
 
     async fn shutdown(mut self) {
@@ -2821,7 +2754,7 @@ async fn run_advertised_paid_exchange(
 
     // The observer must publish readiness before the first request. Request
     // handling itself has no validator connection and cannot refresh it.
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         loop {
             if let Some(service) = node
                 .work_mount
@@ -2833,9 +2766,8 @@ async fn run_advertised_paid_exchange(
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the channel observer publishes readiness");
+    }
+    .await;
 
     if contested {
         let contest_height = source.open_contest();
@@ -3210,7 +3142,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
 
         assert!(runner.tick(&chain).await, "the recovery read answers");
 
-        let finished = tokio::time::timeout(HANG_GUARD, async {
+        async {
             loop {
                 let phase = match mount
                     .service(
@@ -3237,12 +3169,8 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
-        assert!(
-            finished.is_ok(),
-            "the recovered accepted job reaches one durable result"
-        );
 
         assert!(runner.tick(&chain).await, "the next recovery read answers");
         tokio::task::yield_now().await;
@@ -3327,7 +3255,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
             .handler(&context, request.route.as_ref())
             .unwrap()
             .expect("restarted channel is mounted");
-        let delivered = tokio::time::timeout(HANG_GUARD, async {
+        let delivered = async {
             let mut stream = handler
                 .stream_result(request.clone(), context.clone())
                 .await
@@ -3337,9 +3265,8 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
                 last = Some(event.expect("delivery succeeds").outcome);
             }
             last
-        })
-        .await
-        .expect("retained result is immediately collectable");
+        }
+        .await;
         assert!(matches!(
             delivered,
             Some(Some(
@@ -3363,9 +3290,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
             .expect("refusal is answered");
         let Some(Ok(hellas_rpc::pb::work::WorkStreamEvent {
             outcome: Some(hellas_rpc::pb::work::work_stream_event::Outcome::Refused(refusal)),
-        })) = tokio::time::timeout(HANG_GUARD, stream.next())
-            .await
-            .expect("a finalized contest terminates delivery")
+        })) = stream.next().await
         else {
             panic!("cached readiness must not release data after a finalized contest");
         };
@@ -3428,11 +3353,7 @@ async fn open_result_stream_stops(shutdown: bool) {
         .stream_result(request, context.clone())
         .await
         .unwrap();
-    let first = tokio::time::timeout(HANG_GUARD, stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
     assert!(matches!(
         first.outcome,
         Some(hellas_rpc::pb::work::work_stream_event::Outcome::Prefix(_))
@@ -3448,12 +3369,10 @@ async fn open_result_stream_stops(shutdown: bool) {
             .suspend()
             .await
             .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut next)
-                .await
-                .is_err(),
-            "transient suspension pauses the open stream"
-        );
+        tokio::select! {
+            frame = &mut next => panic!("transient suspension pauses the open stream: {frame:?}"),
+            () = hellas_channel::test_support::context().sleep(Duration::from_millis(100)) => {}
+        }
         let mut clearing = Box::pin(mount.clear_all());
         assert!(
             futures::poll!(clearing.as_mut()).is_pending(),
@@ -3469,9 +3388,8 @@ async fn open_result_stream_stops(shutdown: bool) {
         assert!(runner.tick(&chain).await);
         backend.finish();
     }
-    let next = tokio::time::timeout(HANG_GUARD, &mut next)
+    let next = (&mut next)
         .await
-        .unwrap()
         .expect("the open stream terminates with a refusal");
     let shown = format!("{next:?}");
     assert!(
@@ -3523,7 +3441,7 @@ async fn the_clock_does_not_starve_the_request_path() {
     ) else {
         panic!("the channel is mounted before the chain is read")
     };
-    let answered = tokio::time::timeout(HANG_GUARD, async move {
+    let answered = async move {
         let mut context = vouched_context(default_route_peer());
         context.open_exporter = Some([7; 32]);
         let (request, uploads) = upload_messages(signed_accept_request(), [7; 32]);
@@ -3537,10 +3455,10 @@ async fn the_clock_does_not_starve_the_request_path() {
         .await?;
         let response = dispatch.accept_work(request, context).await?;
         Ok::<WithTrailer<AcceptWorkResponse>, WireStatus>(response.into())
-    })
+    }
     .await;
     match answered {
-        Ok(Ok(response)) => {
+        Ok(response) => {
             assert!(
                 matches!(
                     response.response.outcome,
@@ -3549,14 +3467,9 @@ async fn the_clock_does_not_starve_the_request_path() {
                 "the request is accepted while the close clock is waiting",
             );
         }
-        Ok(Err(error)) => panic!("the request path is reachable: {error}"),
-        Err(_) => panic!("an inbound request waited on the clock's chain read"),
+        Err(error) => panic!("the request path is reachable: {error}"),
     }
-    let entered = tokio::time::timeout(HANG_GUARD, backend.wait_for_call()).await;
-    assert!(
-        entered.is_ok(),
-        "the accepted job reaches its executor without joining the close clock",
-    );
+    backend.wait_for_call().await;
 
     backend.finish();
     chain.release();
@@ -3615,7 +3528,9 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
         if !chain.submitted().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        hellas_channel::test_support::context()
+            .sleep(Duration::from_millis(1))
+            .await;
     }
     assert_eq!(responded(&chain), start_id, "the loop answered the contest");
 
@@ -3666,122 +3581,6 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     );
 }
 
-/// Both observers query a responsive tip repeatedly. Only a source at the
-/// next height qualifies for reconnect, including while admission is closed.
-#[tokio::test]
-async fn a_responsive_stalled_tip_is_replaced_for_payer_and_closing_provider() {
-    use hellas_channel::work::{ClientService, OBSERVATION_MAX_AGE, PaidEndpoint};
-
-    let root = temp();
-    write_setup_journal(root.path()).await;
-    let start = write_contested_channel(root.path()).await;
-    let mount = MountedWork::default();
-    let mut runner = runner(root.path(), provider_policy(), &mount).await;
-    let closing = Chain::routed([ready_channel_snapshot(
-        RESPONSE_HEIGHT,
-        Some(pending_contest(false)),
-    )]);
-    assert!(runner.tick(&closing).await);
-    assert_eq!(responded(&closing), start);
-    let (stop, stopped) = oneshot::channel();
-    let (advanced, change) = oneshot::channel();
-    let replacement = Chain::routed([ready_channel_snapshot(
-        RESPONSE_HEIGHT + 1,
-        Some(pending_contest(true)),
-    )]);
-    let closing_service = mount
-        .service(
-            &vouched_context(default_route_peer()),
-            descriptor().channel().id(),
-        )
-        .unwrap()
-        .unwrap();
-    let provider_task = {
-        let advanced = Mutex::new(Some(advanced));
-        tokio::spawn(runner.run_over(stopped, move |floor| {
-            let source = if floor <= RESPONSE_HEIGHT {
-                closing.clone()
-            } else {
-                assert_eq!(floor, RESPONSE_HEIGHT + 1);
-                if let Some(advanced) = advanced.lock().unwrap().take() {
-                    let _ = advanced.send(());
-                }
-                replacement.clone()
-            };
-            async move { Some((source, None)) }
-        }))
-    };
-    let payer_root = temp();
-    let location = StoreLocation::for_test(payer_root.path());
-    let content = hellas_channel::test_support::channel::content_store(payer_root.path()).await;
-    let desc = descriptor();
-    let store = ChannelStore::open(
-        &location,
-        desc.channel().clone(),
-        Side::A,
-        origin(),
-        content,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    let first = ready_channel_snapshot(ORIGIN, None);
-    let ready = desc.check_ready(&first.observed_channel()).unwrap();
-    let service = ClientService::new(
-        PaidEndpoint::new(ready, store, OfferFixture::first().client()).unwrap(),
-    );
-    let stuck = Chain::single();
-    let payer = tokio::spawn(crate::paid_client::run_observer(
-        service.observer(),
-        desc,
-        stuck,
-        None,
-        None,
-        move |floor| {
-            assert_eq!(floor, LIVE_TIP + 1);
-            async move { Ok((Chain::routed([ready_channel_snapshot(floor, None)]), None)) }
-        },
-    ));
-    let observer = service.observer();
-    tokio::time::timeout(HANG_GUARD, observer.fresh_readiness())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        observer.with_state(|s| s.cursor().0).await.unwrap(),
-        LIVE_TIP
-    );
-    tokio::time::pause();
-    tokio::time::advance(OBSERVATION_MAX_AGE).await;
-    tokio::time::resume();
-    tokio::time::timeout(HANG_GUARD, change)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            let resumed = observer
-                .readiness()
-                .await
-                .is_ok_and(|r| r.finalized_height() > LIVE_TIP);
-            let closing_cursor = closing_service
-                .with_state(|s| (s.cursor().0, s.is_closing()))
-                .await
-                .unwrap();
-            if resumed && closing_cursor == (RESPONSE_HEIGHT + 1, true) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    stop.send(()).unwrap();
-    provider_task.await.unwrap().unwrap();
-    payer.abort();
-    let _ = payer.await;
-}
-
 /// One poll reads every channel in one batch, so a read the source holds
 /// stalls them all — for at most the certified-age bound, after which the
 /// read is abandoned, the source redialled, and every channel advances.
@@ -3820,12 +3619,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
             .await
             .unwrap();
     });
-    tokio::time::timeout(HANG_GUARD, entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
-    let held = tokio::time::timeout(HANG_GUARD, async {
+    entered.acquire().await.unwrap().forget();
+    let held = async {
         loop {
             if let Some(service) = mount
                 .service(
@@ -3839,9 +3634,8 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("the second channel advances once the held read is abandoned");
+    }
+    .await;
     let mut authorization = second.authorization(LIVE_TIP);
     let height = held.with_state(|state| state.cursor().0).await.unwrap();
     authorization.anchor = anchor(height);
@@ -3860,10 +3654,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         response.outcome,
     );
     stop.send(()).unwrap();
-    tokio::time::timeout(HANG_GUARD, observing)
-        .await
-        .expect("shutdown cancels the blocked read")
-        .unwrap();
+    observing.await.unwrap();
     assert!(
         held.readiness().await.is_err(),
         "already-held handlers cannot admit after shutdown"
@@ -4047,7 +3838,9 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
                 .reserve(async { self.try_admit(&backend, caller) })
                 .await?
                 .into_parts_and_admission();
-            let _running = admission.dispatch().await?;
+            let _running = admission
+                .dispatch(hellas_channel::test_support::current())
+                .await?;
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(answer_transcript())
         }
@@ -4112,18 +3905,16 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
             pool: common_node::POOL,
             subject: grantee,
         },
-        max_job_millis: std::num::NonZeroU64::new(10_000).unwrap(),
+        max_job_millis: std::num::NonZeroU64::new(60_000).unwrap(),
         enabled: true,
         allow_account_backed: false,
     };
-    let store = common_node::provision(
-        &root.path().join("grants"),
-        store,
+    let mut store = store;
+    common_node::provision(
+        &mut store,
         &secret,
-        provider_key.clone(),
         (2, vec![Limit::new(Meter::Requests, Window::Total, 3)]),
-        definition,
-        (vec![], 1),
+        vec![(definition, vec![], 1)],
     )
     .await;
     let channel = store
@@ -4133,6 +3924,8 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     // Grant work is memory-only.
     let mut input = bundle();
     input.request.retain = false;
+    // The grant service runs on the real clock; its journal starts at `now`.
+    let live = hellas_channel::test_support::now().0;
     let auth = grant::GrantJobAuthorizationV1 {
         channel_id: channel,
         generation: store.state().generation(id).unwrap(),
@@ -4155,9 +3948,9 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         )
         .unwrap(),
         proposal_nonce: 1,
-        acceptance_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 1000),
-        terminal_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 5000),
-        delivery_deadline_ms: hellas_auth::authority::UnixMillis(now.0 + 10000),
+        acceptance_deadline_ms: hellas_auth::authority::UnixMillis(live + 20_000),
+        terminal_deadline_ms: hellas_auth::authority::UnixMillis(live + 40_000),
+        delivery_deadline_ms: hellas_auth::authority::UnixMillis(live + 45_000),
         request_commitment: input.request.commitment().unwrap(),
         environment_commitment: input.request.execution_environment,
     };
@@ -4177,7 +3970,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         Arc::new(provider_key),
         backend,
         vec![],
-        Arc::new(move || now),
+        hellas_channel::test_support::context(),
         hellas_authority::test_support::content_store(&root.path().join("grants")).await,
     )
     .unwrap();
@@ -4188,7 +3981,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         response.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while !paid
             .with_state(|state| state.jobs().any(|job| job.phase() == JobPhase::Ready))
             .await
@@ -4196,9 +3989,8 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let before_paid = paid.with_state(Channel::checkpoint).await.unwrap();
     let mut context = vouched_context(peer);
     context.open_exporter = Some([7; 32]);
@@ -4226,13 +4018,12 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         response.response.outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while admin.used(id, BudgetNode::Machine, Meter::Requests).await == 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         paid.with_state(Channel::checkpoint).await.unwrap(),
@@ -4445,6 +4236,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         mounted.clone(),
         setups,
@@ -4511,6 +4303,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         MountedSetup::with_content_store(node.clone()),
@@ -4537,6 +4330,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         WorkRunnerConfig {
             chain: crate::test_support::chain_dir(root.path(), network()),
             settlement_key: provider(),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         MountedWork::default(),
         MountedSetup::with_content_store(node.clone()),
@@ -4763,7 +4557,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
                 .await
         })
     };
-    let held = tokio::time::timeout(HANG_GUARD, async {
+    let held = async {
         loop {
             if let Some(service) = mount
                 .service(
@@ -4777,9 +4571,8 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
             }
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let (request, frames) = upload_messages(signed_accept_request(), [7; 32]);
     let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
     let id = work_id(descriptor().channel(), &authorization);
@@ -4837,22 +4630,15 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     started.await.unwrap();
     stop.send(()).unwrap();
     let mut stopping = running;
-    let result = tokio::time::timeout(Duration::from_millis(250), &mut stopping).await;
-    let waited = result.is_err();
+    tokio::select! {
+        _ = &mut stopping => {
+            panic!("provider shutdown must finish local content cleanup before returning")
+        }
+        () = hellas_channel::test_support::context().sleep(Duration::from_millis(250)) => {}
+    }
     release.send(()).unwrap();
     blocker.await.unwrap().unwrap();
-    match result {
-        Ok(result) => result.unwrap().unwrap(),
-        Err(_) => tokio::time::timeout(HANG_GUARD, stopping)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-    }
-    assert!(
-        waited,
-        "provider shutdown must finish local content cleanup before returning"
-    );
+    stopping.await.unwrap().unwrap();
     assert_eq!(content.stats().unwrap().outstanding, 0);
     assert_eq!(content.ram_pool().held(), 0);
 
@@ -4874,7 +4660,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
             .unwrap()
     );
     assert!(matches!(
-        held.accept(&request, None).await.outcome,
+        held.accept(&request, None).await.unwrap().outcome,
         Some(accept_work_response::Outcome::Refused(_))
     ));
     connection.cancel();

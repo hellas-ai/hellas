@@ -10,7 +10,6 @@
 //! the same kernel paths as the equivalent test replay.
 
 #![allow(clippy::alloc_instead_of_core)]
-#![allow(clippy::disallowed_methods)]
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::expect_used)]
 #![allow(clippy::print_stderr)]

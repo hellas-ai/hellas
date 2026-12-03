@@ -205,7 +205,7 @@ impl NodeStore {
         provider: Option<ProviderEnrollmentBundle>,
         now: UnixMillis,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new();
+        let clock = super::super::clock::ClockBound::new()?;
         clock.check(now)?;
         let authority = AuthorityState::bootstrap(
             root_grant,
@@ -271,10 +271,8 @@ impl NodeStore {
         appended?;
         drop(journal);
         hellas_private::sync_directory(staging.path())?;
-        #[cfg(test)]
-        bootstrap_crash_point("staged");
         #[cfg(any(test, feature = "test-support"))]
-        crate::test_support::pause_bootstrap_commit().await;
+        crate::test_support::bootstrap_crash_point("staged");
         // Windows cannot rename over even an empty directory. Removing only an
         // empty destination is safe: no authority exists there, and a concurrent
         // committed initialization makes remove_dir fail rather than replacing it.
@@ -292,8 +290,8 @@ impl NodeStore {
             }
         })?;
         hellas_private::sync_directory(parent)?;
-        #[cfg(test)]
-        bootstrap_crash_point("published");
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::bootstrap_crash_point("published");
         let (journal, _) = Journal::open_existing(directory, "grants", marker.journal_id()).await?;
         Ok(Self {
             clock,
@@ -327,7 +325,7 @@ impl NodeStore {
         directory: &StoreLocation,
         network: NetworkId,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new();
+        let clock = super::super::clock::ClockBound::new()?;
         let (identity_lock, marker) = read_marker(directory, network)?;
         let (mut journal, replay) =
             Journal::open_existing(directory, "grants", marker.journal_id()).await?;
@@ -548,10 +546,3 @@ fn lock(file: File, path: &Path) -> Result<IdentityLock, NodeStoreError> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-fn bootstrap_crash_point(phase: &str) {
-    if std::env::var("HELLAS_TEST_BOOTSTRAP_CRASH").ok().as_deref() == Some(phase) {
-        std::process::exit(73);
-    }
-}

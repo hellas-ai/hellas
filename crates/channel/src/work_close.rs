@@ -370,10 +370,12 @@ pub async fn observe_absence<V: SigVerifier>(
     Ok(consumed)
 }
 
+/// Applies one certified read, received at `now`.
 pub async fn observe<V: SigVerifier>(
     store: &mut ChannelStore,
     observed: &ObservedChannel<'_>,
     verifier: &V,
+    now: std::time::SystemTime,
 ) -> Result<(), WorkStoreError> {
     let (height, payload) = (observed.height, observed.payload);
     let state = store.state();
@@ -410,7 +412,7 @@ pub async fn observe<V: SigVerifier>(
         store
             .commit(
                 ChannelRecord::Anchored {
-                    recent: crate::work::certified_recent(observed.certified_at_ms),
+                    recent: crate::work::certified_recent(observed.certified_at_ms, now),
                     height,
                     payload,
                     pending,
@@ -439,7 +441,7 @@ pub async fn observe<V: SigVerifier>(
     store
         .commit(
             ChannelRecord::Anchored {
-                recent: crate::work::certified_recent(observed.certified_at_ms),
+                recent: crate::work::certified_recent(observed.certified_at_ms, now),
                 height,
                 payload,
                 pending,
@@ -610,6 +612,7 @@ pub fn advance_close<'a, C, T, V>(
     sink: &'a T,
     channel: &'a mut C,
     verifier: &'a V,
+    now: std::time::SystemTime,
 ) -> impl Future<Output = Result<CloseProgress, CatchUpError>> + 'a
 where
     C: CloseChannel + 'a,
@@ -618,7 +621,7 @@ where
 {
     // Construct the driver outside its caller's poll frame. Its journal
     // futures are too large to compose inline at every call site.
-    Box::pin(advance_close_inner(observed, sink, channel, verifier))
+    Box::pin(advance_close_inner(observed, sink, channel, verifier, now))
 }
 
 async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier>(
@@ -626,10 +629,11 @@ async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier
     sink: &T,
     channel: &mut C,
     verifier: &V,
+    now: std::time::SystemTime,
 ) -> Result<CloseProgress, CatchUpError> {
     let (descriptor, start, evidence) = {
         let mut store = channel.store().await?;
-        observe(&mut store, observed, verifier).await?;
+        observe(&mut store, observed, verifier, now).await?;
         let state = store.state();
         if state.edge_consumed().is_some() {
             return Ok(CloseProgress::Settled);

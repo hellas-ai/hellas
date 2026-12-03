@@ -3,6 +3,7 @@ use crate::domain::{SettlementKey, TEST_NETWORK, genesis_object_id};
 use hellas_channel::{
     model::{
         bundle::ChannelSetup,
+        paid_policy::{OneWayTerms, Stake},
         setup::{ProviderChannelPolicy, WorkChannelDescriptor},
         work::PaidChannelPolicy,
     },
@@ -11,8 +12,7 @@ use hellas_channel::{
 };
 use hellas_kernel::{
     Authority, BlockHeight, ChannelTiming, CoinId, Funding, List, MAX_PARTY_INPUTS, Parties,
-    PartyAuth, PartyKeys, Penalty, PenaltyRoute, Secp256k1Signer, Secp256k1Verifier, Side,
-    SideTerms,
+    PartyAuth, PartyKeys, Secp256k1Signer, Secp256k1Verifier, Side,
 };
 use std::path::Path;
 
@@ -49,25 +49,25 @@ pub(crate) fn offer(coins: &[(SettlementKey, u64)]) -> (ChannelSetup, WorkChanne
         },
     };
     let parties = Side::ALL.map(|side| PartyKeys::sole(signer(side).party_key()));
-    let side = [(90, 10, 0), (0, 12, PRICE)].map(|(cap, deposit, job_price_max)| SideTerms {
-        cap,
+    let stake = |deposit| Stake {
         deposit,
-        job_price_max,
-        penalty: Penalty {
-            understate: 3,
-            violation: 0,
-            miss: 2,
-        },
-        route: PenaltyRoute {
-            award: deposit,
-            remainder: None,
-        },
-    });
+        understate: 3,
+        miss: 2,
+    };
+    let side = OneWayTerms {
+        price: PRICE,
+        jobs: 9,
+        buyer: stake(10),
+        provider: stake(12),
+        violation: 0,
+    }
+    .sides()
+    .unwrap();
     let terms = policy.payment_terms(
         Parties::new(parties[0], parties[1]),
         BlockHeight::new(32),
         side,
-        Side::A,
+        OneWayTerms::FEE_PAYER,
     );
     let [a, b] = Side::ALL.map(|side| {
         let owner = SettlementKey::from(signer(side).party_key());

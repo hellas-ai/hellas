@@ -1,8 +1,18 @@
 //! Separate read-only EdgeIndex RPC service, exposed by the native indexer.
-use super::{EdgeIndex, EdgeIndexError, types};
+use super::{EdgeIndex, EdgeIndexError, QUERY_BUDGET, types};
+use commonware_runtime::Clock as _;
 use hellas_rpc::pb::services::edge_index::{EdgeIndexHandler, EdgeIndexServer};
 use hellas_wire::{WireCode, WireStatus};
 use prost::Message;
+use std::sync::Arc;
+
+/// The RPC face of the index. Each call's deadline is read from the indexer
+/// API's runtime when the call arrives; the index itself holds no clock.
+#[derive(Clone)]
+pub(crate) struct Service {
+    pub index: EdgeIndex,
+    pub context: Arc<commonware_runtime::tokio::Context>,
+}
 
 fn failure(error: EdgeIndexError) -> WireStatus {
     let (mut status, mut details) = error.into_details();
@@ -28,9 +38,14 @@ fn failure(error: EdgeIndexError) -> WireStatus {
 }
 macro_rules! method {
     ($name:ident,$req:ident,$res:ident) => {
-        async fn $name(&self, request: types::$req) -> Result<types::$res, WireStatus> {
+        method!($name, $req, $res, |index, request, _| index.$name(request));
+    };
+    ($name:ident,$req:ident,$res:ident, |$index:ident, $request:ident, $expired:pat_param| $query:expr) => {
+        async fn $name(&self, $request: types::$req) -> Result<types::$res, WireStatus> {
+            let deadline = self.context.current() + QUERY_BUDGET;
             let result = self
-                .execute(move |index| index.$name(request))
+                .index
+                .execute(&self.context, deadline, move |$index, $expired| $query)
                 .await
                 .map_err(failure)?;
             if result.encoded_len() > types::MAX_RESPONSE_BYTES {
@@ -46,8 +61,13 @@ macro_rules! method {
     };
 }
 #[allow(refining_impl_trait)]
-impl EdgeIndexHandler for EdgeIndex {
-    method!(list_edges, ListEdgesRequest, ListEdgesResponse);
+impl EdgeIndexHandler for Service {
+    method!(
+        list_edges,
+        ListEdgesRequest,
+        ListEdgesResponse,
+        |index, request, expired| index.list_edges(request, expired)
+    );
     method!(get_edge_detail, GetEdgeDetailRequest, GetEdgeDetailResponse);
     method!(
         list_edge_events,
@@ -81,10 +101,9 @@ impl hellas_wire::mux::MessagePipe for Pipe {
 /// Concurrent dispatches allowed per EdgeIndex connection.
 const MAX_IN_FLIGHT: usize = 16;
 
-pub(crate) async fn serve_socket(socket: axum::extract::ws::WebSocket, index: EdgeIndex) {
-    let transport = hellas_wire::mux::MuxTransport::spawn::<32, hellas_wire::clock::DefaultClock, _>(
+pub(crate) async fn serve_socket(socket: axum::extract::ws::WebSocket, service: Service) {
+    let transport = hellas_wire::mux::MuxTransport::spawn::<32, _>(
         hellas_wire::mux::Role::Server,
-        hellas_wire::clock::DefaultClock,
         hellas_wire::mux::MuxConfig::default(),
         Pipe(socket),
         hellas_wire::TransportContext::default(),
@@ -94,7 +113,7 @@ pub(crate) async fn serve_socket(socket: axum::extract::ws::WebSocket, index: Ed
     // index. Unlike the light-client service, nothing here holds a stream open.
     let served =
         hellas_wire::serve_dispatched(transport, "edge-index", Some(MAX_IN_FLIGHT), || {
-            EdgeIndexServer(index.clone())
+            EdgeIndexServer(service.clone())
         })
         .await;
     if let Err(error) = served {
@@ -115,15 +134,21 @@ mod tests {
             "cd".repeat(32),
         )
         .unwrap();
+        let context = hellas_channel::test_support::context();
         let permit = index.permits.clone().try_acquire_many_owned(16).unwrap();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::ACCEPT,
             axum::http::HeaderValue::from_static("application/x-protobuf"),
         );
-        let response =
-            super::super::http::handle(index.clone(), "/api/v1/edges".parse().unwrap(), headers)
-                .await;
+        let response = super::super::http::handle(
+            index.clone(),
+            &context,
+            context.current() + QUERY_BUDGET,
+            "/api/v1/edges".parse().unwrap(),
+            headers,
+        )
+        .await;
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -134,8 +159,12 @@ mod tests {
         let error = types::IndexError::decode(bytes).unwrap();
         assert_eq!(error.code, "index_not_ready");
         assert!(error.message.contains("capacity"));
+        let service = Service {
+            index: index.clone(),
+            context: Arc::new(context),
+        };
         let status = EdgeIndexHandler::get_edge_detail(
-            &index,
+            &service,
             types::GetEdgeDetailRequest {
                 edge_id: "01".repeat(32),
                 payload: None,

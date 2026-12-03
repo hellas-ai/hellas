@@ -33,8 +33,9 @@ pub(super) async fn read(
     owner: OwnerCursor,
 ) -> Result<Option<Verified<ObjectSnapshot>>, QueryError> {
     let keys = key_set(keys)?;
-    let response = client
-        .rpc()
+    let source = client.sources.connection();
+    let response = source
+        .client()
         .await?
         .get_object_proofs(request(&keys, owner))
         .await
@@ -59,7 +60,11 @@ pub(super) async fn read(
     #[cfg(any(not(feature = "client"), target_family = "wasm"))]
     let checked = verify();
     let verified = checked.map_err(|error| QueryError::Remote(error.to_string()))?;
-    record_progress(&client.applied_progress, verified.block.height, true)?;
+    record_progress(
+        &mut client.sources.verified(&source)?.applied,
+        verified.block.height,
+        true,
+    )?;
     Ok(Some(verified))
 }
 

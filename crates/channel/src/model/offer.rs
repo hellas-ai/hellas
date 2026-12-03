@@ -1,5 +1,5 @@
 //! A signed paid-channel offer with two independently funded sides.
-use crate::model::acceptance::TermsRefused;
+use crate::model::acceptance::{ChainNotReady, TermsRefused};
 use crate::model::grant::records::check_grant_provider;
 use crate::model::{
     bundle::ChannelSetup,
@@ -42,6 +42,28 @@ pub fn request_digest(
 
 /// Largest canonical [`TermsRefused`] an offer refusal carries.
 pub const MAX_TERMS_REFUSED_BYTES: usize = 256;
+
+impl ChainNotReady {
+    const TRAILER: &str = "hellas-chain-not-ready-bin";
+
+    /// A provider answers Unavailable while its chain is not ready, with the
+    /// typed reason beside the sentence so the buyer reports the same cause.
+    pub fn into_status(self) -> hellas_wire::WireStatus {
+        let details = match encode_bounded(&self, MAX_TERMS_REFUSED_BYTES) {
+            Ok(details) => details,
+            Err(error) => return hellas_wire::WireStatus::internal(error.to_string()),
+        };
+        let mut status =
+            hellas_wire::WireStatus::new(hellas_wire::WireCode::Unavailable, self.to_string());
+        status.metadata.insert_bytes(Self::TRAILER, details);
+        status
+    }
+
+    pub fn from_status(status: &hellas_wire::WireStatus) -> Option<Self> {
+        let details = status.metadata().get(Self::TRAILER)?.as_bytes()?;
+        decode_canonical_bounded(details, MAX_TERMS_REFUSED_BYTES).ok()
+    }
+}
 
 /// Why a provider answered an offer request with neither a quote nor an
 /// offer. Read by the client it refuses.

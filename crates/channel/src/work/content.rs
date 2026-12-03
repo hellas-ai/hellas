@@ -55,8 +55,8 @@ impl ContentWrite {
             denied: false,
             work: job.id,
             reservation,
-            changes: host.changed.clone(),
-            changed: Box::pin(host.changed.clone().notified_owned()),
+            changes: host.endpoint.changed().clone(),
+            changed: Box::pin(host.endpoint.changed().clone().notified_owned()),
             cancelled: Box::pin(async move { cancellation.cancelled().await }),
             waiting: None,
         }
@@ -323,9 +323,13 @@ where
 }
 
 impl PaidEndpoint {
-    fn check_content_authority(&self, authorization: &WorkAuthorization) -> Result<(), Error> {
+    fn check_content_authority(
+        &self,
+        authorization: &WorkAuthorization,
+        now: SystemTime,
+    ) -> Result<(), Error> {
         self.check_upload_authority(authorization)?;
-        self.observation.check().map_err(|_| Error::Denied)
+        self.observation.check(now).map_err(|_| Error::Denied)
     }
 
     // Staging signed input grants no execution or result access. Its only wire
@@ -340,7 +344,7 @@ impl PaidEndpoint {
         if self.state().terminal_by_id(work).is_some() || self.state().edge_consumed().is_some() {
             return Err(Error::Denied);
         }
-        if matches!(self.observation.check(), Err(EndpointError::NotAdmitting)) {
+        if self.observation.unavailable() {
             return Err(Error::Denied);
         }
         if let Some(job) = self
@@ -421,9 +425,11 @@ impl WorkService {
         };
         let endpoint = self.endpoint.clone();
         let service = self.clone();
+        let check_context = self.context.clone();
         let check_connection = connection.clone();
         scope.bind(move || {
             let endpoint = endpoint.clone();
+            let context = check_context.clone();
             let connection = check_connection.clone();
             async move {
                 let held = endpoint.lock_owned().await.map_err(|_| Error::Denied)?;
@@ -433,7 +439,7 @@ impl WorkService {
                     if connection.is_some() {
                         held.check_upload_authority(&authorization)
                     } else {
-                        held.check_content_authority(&authorization)
+                        held.check_content_authority(&authorization, context.current())
                     }
                 })
             }
@@ -444,20 +450,20 @@ impl WorkService {
             let cancelled = async { match &connection { Some(connection) => connection.cancelled().await, None => std::future::pending().await } };
             tokio::pin!(cancelled);
             loop {
-                let changed = service.changed.notified();
+                let changed = service.endpoint.changed().notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let remaining = {
+                let expires = {
                     let Ok(endpoint) = service.endpoint().await else { return; };
                     let work = work_id(endpoint.state().channel(), &authorization);
                     if !endpoint.store.has_content_scope(work, reservation) || endpoint.check_upload_authority(&authorization).is_err() { return; }
                     if connection.is_some() { None } else {
-                        if endpoint.check_content_authority(&authorization).is_err() { return; }
-                        Some(endpoint.observation.remaining())
+                        let now = service.context.current();
+                        if endpoint.check_content_authority(&authorization, now).is_err() { return; }
+                        Some(now + endpoint.observation.remaining(now))
                     }
                 };
-                #[expect(clippy::disallowed_methods, reason = "inventory class C: observation expiry")]
-                let expiry = async { match remaining { Some(remaining) => tokio::time::sleep(remaining).await, None => std::future::pending().await } };
+                let expiry = async { match expires { Some(deadline) => service.context.sleep_until(deadline).await, None => std::future::pending().await } };
                 tokio::select! { biased; _ = &mut cancelled => return, _ = changed => {}, _ = expiry => {} }
             }
             }
@@ -480,17 +486,20 @@ impl WorkService {
         })])
     }
     async fn discard_pending_content(&self, work: Digest, reservation: u64) {
-        if let Ok(mut endpoint) = self.endpoint().await {
-            let store = &mut endpoint.store;
-            let cleaned = store.discard_unaccepted_content(work, reservation).await;
-            if (cleaned.is_ok() || store.check_authority().is_err())
-                && store.has_content_scope(work, reservation)
-                && let Some(content) = store.contents.get_mut(&work)
-            {
-                content.2 = None;
+        let _changed = self.endpoint.announce();
+        match self.endpoint().await {
+            Err(error) => tracing::warn!(%error, "unaccepted content could not be discarded"),
+            Ok(mut endpoint) => {
+                let store = &mut endpoint.store;
+                let cleaned = store.discard_unaccepted_content(work, reservation).await;
+                if (cleaned.is_ok() || store.check_authority().is_err())
+                    && store.has_content_scope(work, reservation)
+                    && let Some(content) = store.contents.get_mut(&work)
+                {
+                    content.2 = None;
+                }
             }
         }
-        self.changed.notify_waiters();
     }
 
     pub async fn upload_stream(
@@ -561,6 +570,7 @@ impl WorkService {
                 result = async {
                     match verify_anchor(anchor).await {
                         super::AnchorCertification::Certified => {}
+                        super::AnchorCertification::TimedOut => return Err(super::anchor_timeout()),
                         super::AnchorCertification::NotCertified => {
                             return Err(status(Error::Denied));
                         }
@@ -571,7 +581,10 @@ impl WorkService {
                             ));
                         }
                     }
-                    self.wait_for_anchor(anchor).await.map_err(status)
+                    if !self.wait_for_anchor(anchor).await.map_err(status)? {
+                        return Err(super::anchor_timeout());
+                    }
+                    Ok(())
                 } => result?,
             }
             endpoint = self
@@ -691,6 +704,7 @@ impl WorkService {
                 let reply = reply?;
                 if !widened && reply.complete {
                     let closure = crate::content::stage_work(&service, &policy, &manifest, crate::model::work::rpc_content(authorization.input_content), &hints, hellas_store::content::HintCaller::Paid).await?;
+                    let _changed = host.endpoint.announce();
                     let mut endpoint = host.endpoint().await.map_err(status)?;
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
                     if !endpoint.store.has_content_scope(id,reservation) {Err(status(Error::Denied))?;}
@@ -702,6 +716,7 @@ impl WorkService {
                 yield reply;
             }
             {
+                let _changed = host.endpoint.announce();
                 let mut endpoint = host.endpoint().await.map_err(status)?;
                 let (local, scope) = endpoint.store.invocation_content(id).map_err(status)?;
                 local.require_complete(&scope, None).await.map_err(status)?;
@@ -724,13 +739,13 @@ mod carrier_tests {
     async fn a_successful_carrier_write_leaves_no_dormant_authority_waiter() {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let endpoint = PaidEndpoint::new(
+        let endpoint = fixture::endpoint(
             ready.clone(),
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
             fixture::provider(),
         )
         .unwrap();
-        let service = WorkService::new(endpoint);
+        let service = WorkService::new(crate::test_support::context(), endpoint);
         let authorization = fixture::authorization();
         let work = work_id(ready.channel(), &authorization);
         let scope = service
@@ -762,7 +777,7 @@ mod carrier_tests {
                 .poll_write(&mut cx, &mut |_| panic!("writer held"))
                 .is_pending()
         );
-        service.changed.notify_waiters();
+        service.endpoint.changed().notify_waiters();
         assert!(
             writer
                 .poll_write(&mut cx, &mut |_| panic!("writer still held"))
@@ -775,8 +790,7 @@ mod carrier_tests {
         ));
         // A native carrier need not poll this callback again until its next ACK.
         // Producing that ACK must be able to acquire the same actual writer.
-        let next = tokio::time::timeout(crate::test_support::HANG_GUARD, service.endpoint()).await;
-        assert!(next.is_ok(), "a dormant callback owns the endpoint permit");
+        drop(service.endpoint().await);
         drop(writer);
     }
 }

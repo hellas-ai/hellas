@@ -40,7 +40,6 @@ use ::iroh::{Endpoint, EndpointId};
 // mutex-fallback so embedded targets still compile.
 use portable_atomic::{AtomicU64, Ordering};
 use tracing::Instrument;
-use web_time::Instant;
 
 use crate::iroh::transport::IrohTransport;
 use crate::transport::ServiceMarker;
@@ -96,8 +95,8 @@ impl From<::iroh::endpoint::ConnectError> for PoolError {
 #[derive(Clone)]
 struct CachedConn {
     connection: Connection,
-    /// Monotonic on native and browsers.
-    last_used: Instant,
+    /// The pool's use count when this connection was last handed out.
+    last_used: u64,
 }
 
 struct Inner {
@@ -105,7 +104,10 @@ struct Inner {
     alpn: Vec<u8>,
     options: PoolOptions,
     cache: Mutex<HashMap<EndpointId, CachedConn>>,
-    next_generation: AtomicU64,
+    /// Counts hand-outs. It orders connections by recency without a clock.
+    uses: AtomicU64,
+    /// `uses` at the previous idle sweep.
+    previous_sweep: AtomicU64,
     closed: AtomicBoolFlag,
 }
 
@@ -155,7 +157,8 @@ impl Pool {
             alpn: alpn.to_vec(),
             options,
             cache: Mutex::new(HashMap::new()),
-            next_generation: AtomicU64::new(1),
+            uses: AtomicU64::new(0),
+            previous_sweep: AtomicU64::new(0),
             closed: AtomicBoolFlag::default(),
         });
 
@@ -174,7 +177,7 @@ impl Pool {
                 drop(inner);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "inventory class C: idle connection sweep"
+                    reason = "the idle sweep period; wire is wasm-portable and holds no runtime clock"
                 )]
                 n0_future::time::sleep(idle_timeout).await;
                 let Some(inner) = weak.upgrade() else {
@@ -249,15 +252,15 @@ impl Pool {
             .endpoint
             .connect(target, self.inner.alpn.as_slice())
             .instrument(span);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one connect budget per dial; wire is wasm-portable and holds no runtime clock"
+        )]
         let conn = n0_future::time::timeout(self.inner.options.connect_timeout, connect)
             .await
             .map_err(|_| PoolError::Timeout)?
             .map_err(PoolError::from)?;
 
-        // Bump the generation counter so that future debug/introspection
-        // hooks can distinguish reinserts; the value itself isn't read by
-        // the cache fast path yet.
-        let _ = self.inner.next_generation.fetch_add(1, Ordering::SeqCst);
         let mut cache = self
             .inner
             .cache
@@ -295,7 +298,7 @@ impl Pool {
             peer_id,
             CachedConn {
                 connection: conn.clone(),
-                last_used: Instant::now(),
+                last_used: self.inner.uses.fetch_add(1, Ordering::SeqCst),
             },
         );
         Ok(conn)
@@ -321,18 +324,24 @@ impl Pool {
     /// Force-remove the cached connection for a peer (if any). The
     /// caller can immediately re-dial via [`Pool::connection`].
     pub fn invalidate(&self, peer_id: EndpointId) {
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            cache.remove(&peer_id);
-        }
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.remove(&peer_id);
     }
 
     /// Mark the pool as closed; cached connections are dropped and no
     /// new dials are accepted.
     pub fn shutdown(&self) {
         self.inner.closed.set();
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            cache.clear();
-        }
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clear();
     }
 }
 
@@ -344,22 +353,21 @@ impl Inner {
             cache.remove(&peer_id);
             return None;
         }
-        entry.last_used = Instant::now();
+        entry.last_used = self.uses.fetch_add(1, Ordering::SeqCst);
         Some(entry.connection.clone())
     }
 
+    /// Runs every `idle_timeout`. A connection not handed out since the
+    /// previous sweep has been idle for at least one period, so it is
+    /// dropped between one and two periods after its last use.
     fn sweep_idle(&self) {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
-        let now = Instant::now();
-        let idle_timeout = self.options.idle_timeout;
-        cache.retain(|_, c| {
-            if c.connection.close_reason().is_some() {
-                return false;
-            }
-            now.duration_since(c.last_used) < idle_timeout
-        });
+        let previous = self
+            .previous_sweep
+            .swap(self.uses.load(Ordering::SeqCst), Ordering::SeqCst);
+        cache.retain(|_, c| c.connection.close_reason().is_none() && c.last_used >= previous);
     }
 }
 

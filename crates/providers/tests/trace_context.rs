@@ -1,6 +1,6 @@
 #![cfg(feature = "otel")]
 
-// Exercise the application's single SDK/subscriber setup in its own process.
+// Exercise the SDK/subscriber setup under a scoped dispatcher.
 use axum::{
     Router,
     body::Body,
@@ -27,6 +27,7 @@ async fn execute_test_request(endpoint: Url) -> Result<FetchProviderResponse, Fe
         br#"{"model":"m","input":"hi","stream":true}"#.to_vec(),
         "idempotency",
         "test",
+        std::sync::Arc::new(hellas_channel::test_support::context()),
     )
     .await
 }
@@ -54,7 +55,8 @@ async fn fetch_http_propagates_parent_and_keeps_span_until_stream_is_consumed() 
                         || metadata.name() == "test.fetch.request")
             })),
     );
-    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let dispatch = hellas_rpc::observe::scoped_dispatch(subscriber);
+    let _scope = tracing::dispatcher::set_default(&dispatch);
     let (headers_tx, mut headers_rx) = tokio::sync::mpsc::channel(1);
     let endpoint = test_endpoint(
         Router::new().route(

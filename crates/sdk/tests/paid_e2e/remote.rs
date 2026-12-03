@@ -10,6 +10,8 @@ pub(super) struct Source {
     pub unavailable: Arc<AtomicBool>,
     pub tips_unavailable: Arc<AtomicBool>,
     tip_refusals: Arc<tokio::sync::Semaphore>,
+    certified_tip_reads: tokio::sync::watch::Sender<u64>,
+    submitted: Arc<tokio::sync::Notify>,
     pub attempts: Arc<AtomicUsize>,
     archive_replay: Arc<AtomicU64>,
     applied_replay: Arc<AtomicU64>,
@@ -20,37 +22,8 @@ pub(super) struct Source {
     observation_gate: Arc<std::sync::Mutex<Option<ObservationGate>>>,
 }
 
-// A retained opener takes one proof read to select its channel, one for its
-// completed setup, then one for the channel's initial observation; the gate
-// holds every read from the third on.
-#[derive(Clone)]
-struct ObservationGate {
-    reads: Arc<AtomicUsize>,
-    first_blocked: Arc<AtomicUsize>,
-    entered: Arc<tokio::sync::Semaphore>,
-    release: Arc<tokio::sync::Semaphore>,
-}
-
-macro_rules! forward {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
-        async fn $name(&self, $($arg: $ty),*) -> Result<$out, QueryError> { self.local.$name($($arg),*).await }
-    };
-}
-impl hellas_chain::LightClient for Source {
-    forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
-    forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
-    forward!(get_validators() -> Vec<String>);
-    async fn get_consensus_info(&self) -> Result<ConsensusInfo, QueryError> {
-        tokio::time::sleep(self.delay).await;
-        self.local.get_consensus_info().await
-    }
-    async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
-        Ok(self
-            .get_finalized_block(FinalizedBlockQuery::Latest)
-            .await?
-            .map(|block| block.snapshot))
-    }
-    async fn get_finalized_block(
+impl Source {
+    async fn finalized(
         &self,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
@@ -69,6 +42,77 @@ impl hellas_chain::LightClient for Source {
             && let Some(block) = &mut block
         {
             block.snapshot.finalization[0] ^= 1;
+        }
+        Ok(block)
+    }
+}
+
+// A retained opener takes one proof read to select its channel, one for its
+// completed setup, then one for the channel's initial observation; the gate
+// holds every read from the third on.
+#[derive(Clone)]
+struct ObservationGate {
+    reads: Arc<AtomicUsize>,
+    first_blocked: Arc<AtomicUsize>,
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+macro_rules! forward {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
+        async fn $name(&self, $($arg: $ty),*) -> Result<$out, QueryError> { self.local.$name($($arg),*).await }
+    };
+}
+impl hellas_chain::LightClient for Source {
+    forward!(
+        get_plain_objects(
+            request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> hellas_rpc::pb::chain::GetObjectsResponse
+    );
+    forward!(
+        get_objects(
+            keys: Vec<hellas_chain::domain::ObjectKey>,
+        ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
+    );
+    forward!(
+        get_holdings(
+            owner: hellas_chain::domain::SettlementKey,
+            after: Option<hellas_chain::domain::ObjectKey>,
+        ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
+    );
+    forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
+    async fn submit_tx(
+        &self,
+        tx: Transaction,
+    ) -> Result<hellas_chain::SubmitTxOutcome, QueryError> {
+        let outcome = self.local.submit_tx(tx).await?;
+        if outcome == hellas_chain::SubmitTxOutcome::Enqueued {
+            self.submitted.notify_one();
+        }
+        Ok(outcome)
+    }
+    forward!(get_validators() -> Vec<String>);
+    async fn get_consensus_info(&self) -> Result<ConsensusInfo, QueryError> {
+        hellas_channel::test_support::context()
+            .sleep(self.delay)
+            .await;
+        self.local.get_consensus_info().await
+    }
+    async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
+        Ok(self
+            .finalized(FinalizedBlockQuery::Latest)
+            .await?
+            .map(|block| block.snapshot))
+    }
+    async fn get_finalized_block(
+        &self,
+        query: FinalizedBlockQuery,
+    ) -> Result<Option<FinalizedBlock>, QueryError> {
+        let block = self.finalized(query).await?;
+        if query == FinalizedBlockQuery::Latest
+            && let Some(block) = &block
+        {
+            let _ = self.certified_tip_reads.send(block.snapshot.height);
         }
         Ok(block)
     }
@@ -114,6 +158,11 @@ impl hellas_chain::LightClient for Source {
             }
         }
         if self.unavailable.load(Ordering::SeqCst) {
+            // Before the owner index has applied its first block, a holdings
+            // request succeeds with no snapshot.
+            if request.owner.is_some() {
+                return Ok(Default::default());
+            }
             return Err(QueryError::StateUnavailable(
                 "injected transient proof read".into(),
             ));
@@ -131,6 +180,18 @@ impl hellas_chain::LightClient for Source {
         }
         Ok(response)
     }
+}
+
+/// Source selection that gives up `budget` from now.
+pub(super) async fn connect_within(
+    config: &WorkConfig,
+    budget: std::time::Duration,
+    min_height: u64,
+) -> Result<hellas_chain::client::RemoteLightClient, QueryError> {
+    use commonware_runtime::Clock as _;
+    let context = hellas_channel::test_support::context();
+    hellas_sdk::client_chain::connect_at(config, &context, context.current() + budget, min_height)
+        .await
 }
 
 pub(super) struct Relays {
@@ -153,6 +214,8 @@ impl Relays {
             unavailable: Arc::new(AtomicBool::new(false)),
             tips_unavailable: Arc::new(AtomicBool::new(false)),
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
+            certified_tip_reads: tokio::sync::watch::channel(0).0,
+            submitted: Default::default(),
             attempts: Arc::new(AtomicUsize::new(0)),
             archive_replay: Arc::new(AtomicU64::new(0)),
             applied_replay: Arc::new(AtomicU64::new(replay)),
@@ -167,8 +230,11 @@ impl Relays {
         for _ in 0..6 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             urls.push(format!("ws://{}", listener.local_addr().unwrap()));
-            let service =
-                hellas_chain::LightClientRpc::new(source.clone(), devnet.validator_activity(0));
+            let service = hellas_chain::LightClientRpc::new(
+                source.clone(),
+                devnet.validator_activity(0),
+                hellas_channel::test_support::context(),
+            );
             let source = source.clone();
             let disconnect = disconnect.clone();
             let mut stop = disconnect.subscribe();
@@ -253,12 +319,12 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     relays.source.applied_replay.store(behind, Ordering::SeqCst);
     assert!(
         matches!(
-            hellas_sdk::client_chain::connect_at(&config, Duration::from_millis(300), tip).await,
+            connect_within(&config, Duration::from_millis(300), tip).await,
             Err(QueryError::ReadUnavailableTimeout { .. })
         ),
         "a responsive source below the journal height is not selected"
     );
-    let selected = hellas_sdk::client_chain::connect_at(&config, Duration::from_secs(5), behind)
+    let selected = connect_within(&config, Duration::from_secs(5), behind)
         .await
         .expect("a source that serves the journal height is selected");
     assert_eq!(
@@ -276,7 +342,7 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
         behind
     );
     relays.source.applied_replay.store(0, Ordering::SeqCst);
-    let current = hellas_sdk::client_chain::connect_at(&config, Duration::from_secs(5), tip)
+    let current = connect_within(&config, Duration::from_secs(5), tip)
         .await
         .expect("the same sources serve the current tip");
     assert_eq!(
@@ -285,6 +351,155 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     );
     relays.shutdown().await;
     devnet.shutdown().await;
+}
+
+#[test]
+fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
+    run(|runtime| async move {
+        let root = tempfile::tempdir().unwrap();
+        let mut devnet = Devnet::start(
+            runtime,
+            DevnetConfig {
+                name: "sdk_subscription",
+                owners: vec![],
+                full_nodes: 0,
+            },
+        )
+        .await;
+        devnet.seal().await;
+        let mut first = Relays::start(&devnet).await;
+        let mut behind = Relays::start(&devnet).await;
+        let mut current = Relays::start(&devnet).await;
+        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
+        current
+            .source
+            .tips_unavailable
+            .store(true, Ordering::SeqCst);
+        let mut config = work_config(&devnet, root.path().join("journal"));
+        config.chain = config
+            .chain
+            .with_validators(vec![
+                first.urls[0].clone(),
+                behind.urls[0].clone(),
+                current.urls[0].clone(),
+            ])
+            .unwrap();
+        let client = connect_within(&config, HANG_GUARD, 0).await.unwrap();
+        let reader = client.clone();
+        let mut blocks = client.finalized_blocks().await.unwrap();
+        let mut other = reader.finalized_blocks().await.unwrap();
+
+        let old_height = devnet.height();
+        devnet.seal().await;
+        blocks.next().await.unwrap();
+        other.next().await.unwrap();
+        let floor = reader.get_latest_block().await.unwrap().unwrap().height;
+        assert!(floor > old_height);
+        behind
+            .source
+            .archive_replay
+            .store(old_height, Ordering::SeqCst);
+        behind
+            .source
+            .applied_replay
+            .store(old_height, Ordering::SeqCst);
+        behind
+            .source
+            .tips_unavailable
+            .store(false, Ordering::SeqCst);
+        current
+            .source
+            .tips_unavailable
+            .store(false, Ordering::SeqCst);
+        first.shutdown().await;
+
+        let resumed = blocks
+            .read(|| reader.get_latest_block())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.height, floor);
+        other.next().await.unwrap();
+        devnet.seal().await;
+        blocks.next().await.unwrap();
+        other.next().await.unwrap();
+        assert_eq!(
+            reader.get_latest_block().await.unwrap().unwrap().height,
+            devnet.height()
+        );
+
+        current.shutdown().await;
+        behind.source.tip_refusals.forget_permits(usize::MAX);
+        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
+        let last = blocks.next();
+        tokio::pin!(last);
+        tokio::select! {
+            result = &mut last => panic!("dead sources woke the reader: {result:?}"),
+            refused = behind.source.tip_refusals.acquire() => refused.unwrap().forget(),
+        }
+        let stopped = hellas_sdk::execution::within(
+            &hellas_channel::test_support::context(),
+            Some(std::time::UNIX_EPOCH),
+            last,
+        )
+        .await;
+        assert!(matches!(
+            stopped,
+            Err(hellas_sdk::execution::RequestStopped::Deadline)
+        ));
+        assert!(client.needs_finalized_source());
+        behind.shutdown().await;
+        devnet.shutdown().await;
+    });
+}
+
+#[test]
+fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
+    run(|runtime| async move {
+        let mut case = paid_fixture_with_heartbeat(runtime, None, false).await;
+        assert_eq!(case.devnet.height(), 2);
+        let mut buyer = Relays::start(&case.devnet).await;
+        case.options.config.chain = case
+            .options
+            .config
+            .chain
+            .with_validators(buyer.urls.clone())
+            .unwrap();
+        case.options.acceptance.min_response_wait = Duration::from_millis(1);
+        let mut reads = buyer.source.certified_tip_reads.subscribe();
+        let open = PaidWorkSession::open(
+            case.options,
+            case.endpoint.clone(),
+            client_settlement(),
+            case.owner,
+            SessionOpenMode::Any,
+            SessionFundingOptions::default(),
+        );
+        let produce = async {
+            // The relay has fixed its certified response. Even a block sealed before
+            // the buyer receives it cannot change the height of that first read.
+            reads.changed().await.unwrap();
+            assert_eq!(*reads.borrow(), 2);
+            case.devnet
+                .seal_at(case.devnet.head().timestamp() + 100)
+                .await;
+            case.devnet.keep_certifying();
+            buyer.source.submitted.notified().await;
+            case.devnet.seal().await;
+            case.relays.source.submitted.notified().await;
+            case.devnet.seal().await;
+            Ok(())
+        };
+        let (mut session, ()) = tokio::try_join!(open, produce).unwrap();
+        assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
+        session.shutdown().await;
+        case.endpoint.close().await;
+        case.provider.shutdown().await.unwrap();
+        case.provider_content.close().await;
+        buyer.shutdown().await;
+        case.relays.shutdown().await;
+        case.devnet.shutdown().await;
+    });
 }
 
 /// Paid startup establishes the retained journal's height floor before it
@@ -326,20 +541,16 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
         "the setup floor stays below the stale relay's replay height",
     );
     case.devnet.seal_through(100).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let cursor = session
-            .with_state(|state| state.cursor().0)
-            .await
-            .expect("the session journal is readable");
-        if cursor >= 80 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the retained channel journal observes the sealed blocks",
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // The retained channel journal observes the sealed blocks.
+    while session
+        .with_state(|state| state.cursor().0)
+        .await
+        .expect("the session journal is readable")
+        < 80
+    {
+        hellas_channel::test_support::context()
+            .sleep(Duration::from_millis(20))
+            .await;
     }
     session.shutdown().await;
     drop(session);
@@ -410,7 +621,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     let mut relays = Relays::start(&devnet).await;
     let mut config = work_config(&devnet, root.path().join("journal"));
     config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
-    let client = hellas_sdk::client_chain::connect(&config, Duration::from_secs(5))
+    let client = connect_within(&config, Duration::from_secs(5), 0)
         .await
         .unwrap();
     let genesis =
@@ -555,7 +766,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     routes[0] = format!("ws://{}", hanging.local_addr().unwrap());
     config.chain = config.chain.with_validators(routes).unwrap();
     assert!(
-        hellas_sdk::client_chain::connect(&config, Duration::from_millis(500))
+        connect_within(&config, Duration::from_millis(500), 0)
             .await
             .is_ok()
     );
@@ -569,7 +780,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     // Retrying is observed through the refusals below, so this deadline only
     // guards a hang; expiry is asserted separately with a 100 ms deadline.
     relays.source.tips_unavailable.store(true, Ordering::SeqCst);
-    let connecting = hellas_sdk::client_chain::connect(&config, HANG_GUARD);
+    let connecting = connect_within(&config, HANG_GUARD, 0);
     tokio::pin!(connecting);
     tokio::select! {
         result = &mut connecting => panic!("source selection ended before retrying unavailable tips: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
@@ -582,7 +793,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     connecting.await.unwrap();
     relays.source.tips_unavailable.store(true, Ordering::SeqCst);
     assert!(matches!(
-        hellas_sdk::client_chain::connect(&config, Duration::from_millis(100)).await,
+        connect_within(&config, Duration::from_millis(100), 0).await,
         Err(QueryError::ReadUnavailableTimeout { .. })
     ));
     relays
@@ -655,13 +866,14 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     // retained journal has to stop at that tip: halt the chain for this part.
     case.devnet.stop_certifying().await;
     let height = case.devnet.height();
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
+            hellas_channel::test_support::context()
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let expected = session
         .with_state(|state| state.checkpoint())
         .await
@@ -693,12 +905,12 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
             SessionOpenMode::Retained,
             SessionFundingOptions::default(),
         ));
-        tokio::time::timeout(HANG_GUARD, async {
+        async {
             tokio::select! {
                 result = &mut opening => panic!("opening ended before initial observation: {:?}; applied reads {}, first blocked {}", result.err(), gate.reads.load(Ordering::SeqCst), gate.first_blocked.load(Ordering::SeqCst)),
                 permit = gate.entered.acquire() => permit.unwrap().forget(),
             }
-        }).await.unwrap();
+        }.await;
         assert_eq!(
             gate.first_blocked.load(Ordering::SeqCst),
             3,

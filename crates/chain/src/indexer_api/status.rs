@@ -148,16 +148,21 @@ pub(super) fn register_metrics(meter: opentelemetry::metrics::Meter, node: crate
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests {
     use super::*;
+    use commonware_runtime::Supervisor as _;
     use prost::Message as _;
     use tower::ServiceExt as _;
 
-    async fn read(node: &crate::node::FullNode, protobuf: bool) -> IndexerStatus {
+    async fn read(
+        context: &commonware_runtime::tokio::Context,
+        node: &crate::node::FullNode,
+        protobuf: bool,
+    ) -> IndexerStatus {
         let accept = if protobuf {
             "application/x-protobuf"
         } else {
             "application/json"
         };
-        let response = router(OriginState::new(node.clone()).unwrap())
+        let response = router(OriginState::new(node.clone(), context.child("api")).unwrap())
             .oneshot(
                 axum::http::Request::get("/api/v1/status")
                     .header(header::ACCEPT, accept)
@@ -184,7 +189,6 @@ mod tests {
     fn status_reports_execution_behind_the_archive() {
         crate::execution::test_support::run_qmdb(|context| async move {
             use crate::edge_index::IndexedNodeHarness as Harness;
-            use commonware_runtime::Supervisor as _;
             let mut source = Harness::new(context.child("source"), vec![], "status-source").await;
             let local = Harness::new(context.child("local"), vec![], "status-local").await;
             let tip = READY_LAG + 2;
@@ -203,7 +207,7 @@ mod tests {
                 archive.get_latest_block().await.unwrap().unwrap().height,
                 tip
             );
-            let behind = read(&local.node, true).await;
+            let behind = read(&context, &local.node, true).await;
             assert_eq!(behind.state(), ExecutionState::CatchingUp);
             assert_eq!(
                 behind.archive,
@@ -223,7 +227,7 @@ mod tests {
             assert_eq!(behind.executed.as_ref().unwrap().height, 0);
             assert_eq!(behind.edge_index_height, None);
             assert_eq!(behind.trust_sha256, local.verifier.trust_sha256());
-            assert_eq!(read(&local.node, false).await, behind);
+            assert_eq!(read(&context, &local.node, false).await, behind);
 
             for height in 1..tip {
                 local
@@ -233,7 +237,7 @@ mod tests {
                     .unwrap();
             }
             local.node.wait_ready().await.unwrap();
-            let mut caught_up = read(&local.node, false).await;
+            let mut caught_up = read(&context, &local.node, false).await;
             assert_eq!(caught_up.state(), ExecutionState::Ready);
             assert_eq!(caught_up.executed, caught_up.archive);
             assert_eq!(caught_up.edge_index_height, Some(tip));
@@ -241,7 +245,7 @@ mod tests {
             let config = local.node.config().clone();
             local.node.clone().shutdown().await.unwrap();
             assert_eq!(
-                read(&local.node, true).await.state(),
+                read(&context, &local.node, true).await.state(),
                 ExecutionState::Halted
             );
             drop(local.node);
@@ -251,7 +255,7 @@ mod tests {
                 .unwrap();
             // Nothing has been seen since the restart, so it is not ready yet.
             caught_up.state = ExecutionState::CatchingUp as i32;
-            assert_eq!(read(&reopened, true).await, caught_up);
+            assert_eq!(read(&context, &reopened, true).await, caught_up);
             reopened.shutdown().await.unwrap();
         });
     }

@@ -1,8 +1,24 @@
 future-size-threshold = 131072
 stack-size-threshold = 262144
 
+# Time is read and waited on through `commonware_runtime::Clock`, or passed in
+# as a `now` value or a deadline. The few sites that must read the host clock
+# say why at the statement.
 disallowed-methods = [
-    "tokio::time::sleep",
-    "tokio::time::interval",
-    "std::thread::sleep",
+    { path = "std::time::SystemTime::now", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "std::time::Instant::now", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "std::time::Instant::elapsed", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "std::time::SystemTime::elapsed", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "tokio::time::Instant::now", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "tokio::time::Instant::elapsed", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "web_time::Instant::now", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "web_time::Instant::elapsed", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "web_time::SystemTime::now", reason = "read the time from a commonware_runtime::Clock, or take `now` as a parameter" },
+    { path = "tokio::time::sleep", reason = "wait with commonware_runtime::Clock::sleep" },
+    { path = "tokio::time::sleep_until", reason = "wait with commonware_runtime::Clock::sleep_until" },
+    { path = "tokio::time::timeout", reason = "bound work with select! on commonware_runtime::Clock::sleep_until" },
+    { path = "tokio::time::timeout_at", reason = "bound work with select! on commonware_runtime::Clock::sleep_until" },
+    { path = "tokio::time::interval", reason = "wait with commonware_runtime::Clock::sleep_until" },
+    { path = "tokio::time::interval_at", reason = "wait with commonware_runtime::Clock::sleep_until" },
+    { path = "std::thread::sleep", reason = "wait with commonware_runtime::Clock::sleep" },
 ]

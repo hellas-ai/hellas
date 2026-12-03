@@ -153,6 +153,7 @@ pub(super) async fn share<T>(
     authorization: GrantId,
     generation: u64,
     mut request: ShareRequest,
+    now: UnixMillis,
 ) -> Result<()>
 where
     T: StreamTransport + Send + Sync,
@@ -222,7 +223,7 @@ where
         authority,
         subject,
         allowance,
-        UnixMillis::now()?,
+        now,
         request.expires,
         old_grant.as_ref(),
     )?;

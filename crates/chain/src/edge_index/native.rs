@@ -8,7 +8,7 @@ use crate::domain::{Object, Transaction};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use commonware_codec::Encode as _;
 use hellas_kernel::{TermsProfile, Tx};
-use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -90,9 +90,16 @@ impl EdgeIndex {
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
         })
     }
-    pub(crate) async fn transaction_height(&self, digest: String) -> Result<Option<u64>> {
-        self.execute(move |index| index.store.transaction_height(&digest).map_err(storage))
-            .await
+    pub(crate) async fn transaction_height(
+        &self,
+        context: &commonware_runtime::tokio::Context,
+        deadline: std::time::SystemTime,
+        digest: String,
+    ) -> Result<Option<u64>> {
+        self.execute(context, deadline, move |index, _| {
+            index.store.transaction_height(&digest).map_err(storage)
+        })
+        .await
     }
     fn scope(&self) -> String {
         let i = &self.store.identity;
@@ -204,7 +211,12 @@ impl EdgeIndex {
         envelope.evidence.sort_by(|a, b| a.payload.cmp(&b.payload));
         Ok(envelope)
     }
-    pub fn list_edges(&self, mut request: ListEdgesRequest) -> Result<ListEdgesResponse> {
+    /// Scans until the page is full or the query's deadline `expired`.
+    pub fn list_edges(
+        &self,
+        mut request: ListEdgesRequest,
+        expired: &CancellationToken,
+    ) -> Result<ListEdgesResponse> {
         request = super::query::normalize_list_request(
             request,
             &self.store.identity.network_id,
@@ -240,10 +252,9 @@ impl EdgeIndex {
             "a/".into()
         };
         let mut items = Vec::new();
-        let started = Instant::now();
         let prefix = format!("{}/{prefix}", filters.s);
         read.scan_edges(&prefix, cursor.as_ref().map(|v| v.a.as_str()), |edge| {
-            if started.elapsed() > Duration::from_millis(250) {
+            if expired.is_cancelled() {
                 return Err(ScanLimit::Deadline.into());
             }
             if (filters.s == "open" && edge.closed.is_some())

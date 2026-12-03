@@ -439,7 +439,8 @@ fn repair(https: &HttpsResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
 pub struct Backend {
     id: String,
     instance: u64,
-    jobs: Arc<hellas_gateway::jobs::Jobs>,
+    /// The job table of the gateway that prepared this backend.
+    jobs: Option<Arc<hellas_gateway::jobs::Jobs>>,
     evaluator: Option<String>,
     slots: Arc<Semaphore>,
     capacity: usize,
@@ -467,7 +468,8 @@ pub enum BackendState {
 pub struct PaidBackend {
     /// Absent until quoted; saved jobs already carry their policy.
     pub(crate) policy: Option<InvocationPolicy>,
-    quote: Arc<tokio::sync::OnceCell<crate::paid_client::PaidQuote>>,
+    /// The last quote, replaced by each quote a session open funds under.
+    quote: Arc<std::sync::Mutex<Option<crate::paid_client::PaidQuote>>>,
     pub options: crate::paid_client::PaidWorkOptions,
     pub endpoint: iroh::Endpoint,
     pub settlement_key: hellas_kernel::Secp256k1Signer,
@@ -478,24 +480,32 @@ pub struct PaidBackend {
 impl PaidBackend {
     async fn quote(
         &self,
-    ) -> Result<&crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
-        self.quote
-            .get_or_try_init(|| {
-                crate::paid_client::request_paid_quote(
-                    &self.options,
-                    &self.endpoint,
-                    &self.settlement_key,
-                    self.owner.principal(),
-                )
-            })
-            .await
+        deadline: Option<std::time::SystemTime>,
+    ) -> Result<crate::paid_client::PaidQuote, crate::paid_client::PaidClientError> {
+        if let Some(quote) = self.cached_quote() {
+            return Ok(quote);
+        }
+        let quote = crate::paid_client::request_paid_quote(
+            &self.options,
+            &self.endpoint,
+            &self.settlement_key,
+            self.owner.principal(),
+            deadline,
+        )
+        .await?;
+        *self.quote.lock().unwrap() = Some(quote.clone());
+        Ok(quote)
+    }
+
+    fn cached_quote(&self) -> Option<crate::paid_client::PaidQuote> {
+        self.quote.lock().unwrap().clone()
     }
 
     async fn terms(&self) -> Result<(InvocationPolicy, u64), crate::paid_client::PaidClientError> {
         match &self.policy {
             Some(policy) => Ok((policy.clone(), self.options.expected_price)),
             None => {
-                let quote = self.quote().await?;
+                let quote = self.quote(None).await?;
                 Ok((
                     quote.policy.invocation_policy.clone(),
                     quote.policy.fixed_price,
@@ -550,7 +560,7 @@ impl Backend {
         Self {
             id: String::new(),
             instance: 0,
-            jobs: Default::default(),
+            jobs: None,
             evaluator: None,
             slots: Arc::new(Semaphore::new(1)),
             capacity: 1,
@@ -635,11 +645,12 @@ impl Backend {
     /// price and can execute without requesting another quote.
     pub async fn quote(
         &mut self,
+        deadline: Option<std::time::SystemTime>,
     ) -> Result<Option<crate::paid_client::PaidQuote>, crate::paid_client::PaidClientError> {
         let BackendState::Paid(paid) = &mut self.state else {
             return Ok(None);
         };
-        let quote = paid.quote().await?.clone();
+        let quote = paid.quote(deadline).await?;
         paid.options.expected_price = quote.policy.fixed_price;
         paid.policy = Some(quote.policy.invocation_policy.clone());
         Ok(Some(quote))
@@ -845,11 +856,12 @@ impl ExecutorGateway {
     pub fn new(
         backends: std::collections::BTreeMap<String, BackendEntry>,
         signer: Arc<hellas_auth::ProducerSigningKey>,
+        context: commonware_runtime::tokio::Context,
     ) -> Arc<Self> {
         Self::prepare(
             backends,
             signer,
-            Arc::new(hellas_gateway::jobs::Jobs::default()),
+            Arc::new(hellas_gateway::jobs::Jobs::new(Default::default(), context)),
             None,
             &Default::default(),
         )
@@ -890,7 +902,7 @@ impl ExecutorGateway {
                 .iter()
                 .find(|info| info.id == id)
                 .map_or_else(rand::random, |info| info.instance);
-            backend.jobs = jobs.clone();
+            backend.jobs = Some(jobs.clone());
             backend.evaluator = entry.evaluator;
             backend.capacity = entry.max_in_flight.get();
             backend.slots = match previous
@@ -988,11 +1000,18 @@ impl ExecutorGateway {
         let session_use = inner.use_session();
         let (requester, stream) = Requester::<E, WorkGatewayError>::new(request_job.clone());
         let signer = self.signer.clone();
+        let jobs = self.jobs.clone();
         request_job
             .spawn(id, async move {
                 let _permit = permit;
                 if let Err(error) = inner
-                    .run(request, requester.clone(), &signer, session_use)
+                    .run(
+                        request,
+                        requester.clone(),
+                        &signer,
+                        session_use,
+                        jobs.context(),
+                    )
                     .await
                 {
                     requester.emit(Err(error));
@@ -1051,7 +1070,11 @@ impl Backend {
     }
 
     fn health(&self, error: Option<String>) {
-        self.jobs.change(|| {
+        let jobs = self
+            .jobs
+            .as_ref()
+            .expect("a backend reports health only after its gateway prepared it");
+        jobs.change(|| {
             let down = error.is_some();
             let mut stored = self.error.lock().unwrap();
             if *stored == error {
@@ -1080,12 +1103,14 @@ impl Backend {
         });
     }
 
+    /// Runs one request on the gateway's `context`.
     async fn run<E: GatewayEvent>(
         &self,
         request: WorkRequest,
         requester: Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
         session_use: Option<SessionUse>,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<(), WorkGatewayError> {
         use crate::execution::AttemptError;
         let stop = requester.stop();
@@ -1094,14 +1119,15 @@ impl Backend {
                 ExecutionError::Local(error.clone()),
             ))),
             BackendState::Paid(target) => {
-                self.run_paid(target, &request, &stop, &requester, signer)
+                self.run_paid(target, &request, &stop, &requester, signer, context)
                     .await
             }
             BackendState::Grant(target) => {
-                self.run_grant(target, &request, &stop, &requester).await
+                self.run_grant(target, &request, &stop, &requester, context)
+                    .await
             }
             BackendState::Fetch { .. } | BackendState::Local { .. } => match self.job(&request) {
-                Ok(job) => self.run_here(&job, stop, &requester, signer).await,
+                Ok(job) => self.run_here(&job, stop, &requester, signer, context).await,
                 Err(error) => Err(AttemptError::PreProposal(Box::new(error))),
             },
         };
@@ -1144,10 +1170,12 @@ impl Backend {
         stop: crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
         use crate::execution::AttemptError;
         let result = Executor::new(self.clone())
             .run(
+                context,
                 job,
                 signer,
                 None,
@@ -1169,8 +1197,9 @@ impl Backend {
         stop: &crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
-        use crate::execution::{AttemptError, PaidOpen, before_proposal, open_paid_session};
+        use crate::execution::{AttemptError, PaidOpen, open_paid_session, unless_stopped};
         use std::sync::atomic::Ordering;
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
         let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
@@ -1181,13 +1210,12 @@ impl Backend {
             owner,
             ..
         } = target;
-        let mut guard = before_proposal(None, stop, None, target.session.lock()).await?;
+        let mut guard = unless_stopped(stop, None, target.session.lock()).await?;
         if self.down.load(Ordering::Acquire) && guard.is_some() {
             return Err(pre(ExecutionError::RecoveryRequired));
         }
         if guard.is_none() {
-            let opened = before_proposal(
-                None,
+            let opened = unless_stopped(
                 stop,
                 None,
                 Box::pin(async {
@@ -1196,13 +1224,20 @@ impl Backend {
                     let job = Job::from_input(price, input)?;
                     let mut options = options.clone();
                     options.expected_price = price;
+                    let cached = target.cached_quote();
+                    let replace = target.quote.clone();
                     let mut session = open_paid_session(
                         options,
                         endpoint.clone(),
                         settlement_key.clone(),
                         owner.clone(),
-                        Default::default(),
-                        PaidOpen::Job(&job, target.quote.get()),
+                        crate::paid_client::SessionFundingOptions {
+                            approval: None,
+                            on_quote: Some(Arc::new(move |quote| {
+                                *replace.lock().unwrap() = Some(quote.clone());
+                            })),
+                        },
+                        PaidOpen::Job(&job, cached.as_ref()),
                         None,
                     )
                     .await?;
@@ -1228,7 +1263,7 @@ impl Backend {
             request,
             price,
             signer,
-            (None, stop, requester.observers(), &proposed),
+            (context, None, stop, requester.observers(), &proposed),
             None,
         )
         .await?;
@@ -1243,8 +1278,9 @@ impl Backend {
         request: &WorkRequest,
         stop: &crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
+        context: &commonware_runtime::tokio::Context,
     ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
-        use crate::execution::{AttemptError, before_proposal};
+        use crate::execution::{AttemptError, unless_stopped};
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
         let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
         let GrantBackend {
@@ -1253,7 +1289,7 @@ impl Backend {
             policy,
             ..
         } = target;
-        let mut guard = before_proposal(None, stop, None, target.channel.session.lock()).await?;
+        let mut guard = unless_stopped(stop, None, target.channel.session.lock()).await?;
         if guard
             .as_ref()
             .is_some_and(|session| !session.reusable_with(options))
@@ -1277,7 +1313,7 @@ impl Backend {
             return Err(pre(ExecutionError::RecoveryRequired));
         }
         if guard.is_none() {
-            let opened = before_proposal(None, stop, None, async {
+            let opened = unless_stopped(stop, None, async {
                 let mut session =
                     crate::grant_client::GrantSession::open(options.clone(), transport.clone())
                         .await?;
@@ -1295,7 +1331,7 @@ impl Backend {
             crate::execution::SessionSource::Shared(&target.channel.session),
             request,
             policy.resource,
-            (None, stop, requester.observers(), &proposed),
+            (context, None, stop, requester.observers(), &proposed),
             None,
         )
         .await?;
@@ -1333,7 +1369,9 @@ fn backend_failed(error: &ExecutionError) -> bool {
             error,
             P::Connect { .. }
                 | P::OfferUnavailable { .. }
+                | P::Query(hellas_chain::QueryError::ReadUnavailableTimeout { .. })
                 | P::OfferRefused(_)
+                | P::FundingTimeout { .. }
                 | P::SetupEnded(_)
                 | P::Endpoint(_)
                 | P::ProviderIdentityPoisoned
@@ -1540,6 +1578,12 @@ fn only_funding_exhaustion_is_payment_required_before_proposal() {
 fn gateway_error(error: ExecutionError) -> WorkGatewayError {
     match error {
         ExecutionError::Grant(error) => grant_error(error),
+        ExecutionError::Paid(ref e)
+        | ExecutionError::Transaction(crate::transact::TransactError::Client(ref e))
+            if e.timed_out() =>
+        {
+            WorkGatewayError::Timeout(Box::new(error))
+        }
         #[cfg(feature = "compute")]
         ExecutionError::LocalAdmission(_) => WorkGatewayBusy.into(),
         ExecutionError::Job(error) => rejected(error),
@@ -1553,6 +1597,12 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
     use hellas_rpc::pb::work::{GrantRefusalCode as C, WorkRefused};
     let code = match &e {
         GrantClientError::Refused { code, .. } => Some(*code),
+        GrantClientError::Wire(status)
+        | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. })
+            if status.code() == hellas_wire::WireCode::DeadlineExceeded =>
+        {
+            return WorkGatewayError::Timeout(Box::new(e));
+        }
         GrantClientError::Wire(status)
         | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. })
             if matches!(
@@ -1618,10 +1668,6 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
     }
 }
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 mod grant_tests;
 
 #[cfg(test)]
@@ -1761,6 +1807,7 @@ mod output_tests {
         let gateway = ExecutorGateway::new(
             [("local".into(), entry())].into(),
             Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         let first = gateway.backends["local"]
             .slots
@@ -1792,7 +1839,7 @@ mod output_tests {
 
     #[tokio::test]
     async fn close_failure_preserves_a_delivered_result_and_finishes_the_job() {
-        let jobs = Arc::new(hellas_gateway::jobs::Jobs::default());
+        let jobs = crate::test_support::jobs();
         let job = crate::test_support::request_job(&jobs);
         job.accepted();
         let (_, mut events) = jobs.watch(|_| ());
@@ -1819,6 +1866,7 @@ mod output_tests {
             )]
             .into(),
             Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         let backend = gateway.backend("paid").unwrap();
         let first = backend.slots.clone().acquire_owned().await.unwrap();

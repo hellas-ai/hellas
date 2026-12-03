@@ -102,6 +102,7 @@ async fn execute_test_request(endpoint: Url) -> Result<FetchProviderResponse, Fe
         br#"{"model":"m","input":"hi","stream":true}"#.to_vec(),
         "idempotency",
         "test",
+        Arc::new(hellas_channel::test_support::context()),
     )
     .await
 }
@@ -181,12 +182,7 @@ async fn an_unsuccessful_fetch_does_not_wait_for_an_error_body() {
         "/responses",
     )
     .await;
-    let result = tokio::time::timeout(
-        crate::test_support::HANG_GUARD,
-        execute_test_request(endpoint),
-    )
-    .await
-    .expect("the response body must not be polled");
+    let result = execute_test_request(endpoint).await;
     let Err(error) = result else {
         panic!("HTTP error unexpectedly passed");
     };
@@ -217,8 +213,12 @@ async fn stalled_sse_body_hits_the_idle_deadline() {
         .send()
         .await
         .unwrap();
-    let stream =
-        stream_response_with_idle_timeout(response, "test".to_string(), Duration::from_millis(10));
+    let stream = stream_response_with_idle_timeout(
+        response,
+        "test".to_string(),
+        Arc::new(hellas_channel::test_support::context()),
+        Duration::from_millis(10),
+    );
     futures::pin_mut!(stream);
 
     assert_eq!(stream.next().await.unwrap().unwrap(), b"data: first\n\n");

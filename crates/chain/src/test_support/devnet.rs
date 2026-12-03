@@ -18,7 +18,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
-use commonware_runtime::{Handle, Supervisor as _};
+use commonware_runtime::{Clock as _, Handle, Supervisor as _};
 use hellas_kernel::{Auth, BlockHash, BlockHeight, CoinId, Context as KernelContext, PayloadHash};
 
 use crate::HellasBlock;
@@ -373,6 +373,7 @@ impl Devnet {
                     endpoint,
                     database.clone(),
                     fixture.verifier.clone(),
+                    context.child("chain_sync"),
                 ));
 
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -386,7 +387,7 @@ impl Devnet {
                         consensus_info.clone(),
                     ),
                     events,
-                    crate::LightClientRpcState::default(),
+                    crate::LightClientRpcState::new(context.child("light_client")),
                 );
                 rpc.spawn(serve_light_client(listener, service));
 
@@ -619,6 +620,35 @@ impl Devnet {
             .client()
     }
 
+    /// `owner`'s holdings at the finalized tip, read through full node
+    /// `node`. No heartbeat seal lands during the read.
+    pub async fn holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        let _tip = self.sealer.tip.lock().await;
+        self.settled_holdings(node, owner).await
+    }
+
+    /// Holdings once full node `node` has executed the tip; a heartbeat seal
+    /// that landed just before the caller took the tip may still be executing.
+    async fn settled_holdings(
+        &self,
+        node: usize,
+        owner: SettlementKey,
+    ) -> crate::light_client::Verified<crate::light_client::ObjectSnapshot> {
+        self.full_nodes[node]
+            .wait_ready()
+            .await
+            .expect("the full node is running")
+            .client()
+            .get_holdings(owner, None)
+            .await
+            .expect("the owner index answers")
+            .expect("the owner index has a finalized cursor")
+    }
+
     /// The last sealed block.
     pub fn head(&self) -> HellasBlock {
         self.sealer.head.lock().unwrap().clone()
@@ -635,23 +665,19 @@ impl Devnet {
     /// heartbeat stops between seals at shutdown.
     pub fn keep_certifying(&mut self) {
         let sealer = self.sealer.clone();
+        let context = self.context().child("heartbeat");
         let (stop, mut stopped) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
             loop {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "test fixture: the heartbeat is a wall-clock idle check"
-                )]
-                let idle = tokio::time::sleep(HEARTBEAT);
                 tokio::select! {
                     _ = stopped.changed() => return,
-                    () = idle => {},
+                    () = context.sleep(HEARTBEAT) => {},
                 }
                 let mut tip = sealer.tip.lock().await;
-                let now = hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0);
+                let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
-                    sealer.seal(&mut tip, false, now).await;
+                    sealer.seal(&context, &mut tip, false, now).await;
                 }
             }
         });
@@ -677,7 +703,19 @@ impl Devnet {
     /// asserts can rest on one validator's private opinion of the state.
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
-        self.seal_at(hellas_auth::authority::UnixMillis::now().map_or(0, |now| now.0))
+        Box::pin(async move {
+            let mut tip = self.sealer.tip.lock().await;
+            let context = self.context();
+            let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
+            self.sealer.seal(context, &mut tip, true, now).await
+        })
+    }
+
+    /// The devnet's runtime, which proposer clocks read; teardown takes it.
+    fn context(&self) -> &Runtime {
+        self.runtime_guard
+            .as_ref()
+            .expect("a running devnet holds its runtime")
     }
 
     /// Finalizes the next block using the supplied proposer clock.
@@ -687,7 +725,9 @@ impl Devnet {
     ) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
             let mut tip = self.sealer.tip.lock().await;
-            self.sealer.seal(&mut tip, true, timestamp).await
+            self.sealer
+                .seal(self.context(), &mut tip, true, timestamp)
+                .await
         })
     }
 
@@ -734,14 +774,7 @@ impl Devnet {
         // The projection and the executed reads must name one block, so no
         // heartbeat seal may land between them.
         let _tip = self.sealer.tip.lock().await;
-        let Some(held) = self
-            .light_client(node)
-            .get_holdings(owner, None)
-            .await
-            .expect("the owner index answers")
-        else {
-            panic!("the owner index has a finalized cursor");
-        };
+        let held = self.settled_holdings(node, owner).await;
         assert!(
             held.holdings().is_some_and(|page| page.next.is_none()),
             "a devnet owner fits one holdings page"
@@ -807,7 +840,13 @@ impl Devnet {
 impl Sealer {
     /// Seals the next block on `tip`; with `include_mempool`, everything
     /// the validators' mempools have taken since the last block goes in.
-    async fn seal(&self, tip: &mut Tip, include_mempool: bool, now: u64) -> HellasBlock {
+    async fn seal(
+        &self,
+        context: &Runtime,
+        tip: &mut Tip,
+        include_mempool: bool,
+        now: u64,
+    ) -> HellasBlock {
         let mut fresh = Vec::new();
         let mut proposed = BTreeSet::new();
         for validator in self.validators.iter().filter(|_| include_mempool) {
@@ -942,21 +981,21 @@ impl Sealer {
         }
         for node in &self.full_nodes {
             let mut progress = node.finalized();
-            tokio::time::timeout(crate::node::RECOVERY_TIMEOUT, async {
+            let caught_up = async {
                 while progress.borrow_and_update().executed_height() < tip.height {
                     progress.changed().await.unwrap();
                 }
                 node.wait_ready().await.unwrap();
-            })
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "full node at {:?} did not reach {}: {error}; {:?}",
+            };
+            tokio::select! {
+                () = caught_up => {}
+                () = context.sleep(crate::node::RECOVERY_TIMEOUT) => panic!(
+                    "full node at {:?} did not reach {} within one recovery cycle; {:?}",
                     *node.finalized().borrow(),
                     tip.height,
                     node.peer_registry()
-                )
-            });
+                ),
+            }
             assert_eq!(
                 node.view()
                     .unwrap()

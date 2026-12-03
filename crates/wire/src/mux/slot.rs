@@ -1,7 +1,5 @@
 //! Per-slot stream state.
 
-use web_time::Instant;
-
 use crate::frame::Frame;
 
 /// Slot index = wire stream_id. u16 on the wire.
@@ -54,8 +52,6 @@ pub enum SlotState {
 pub struct StreamSlot {
     pub generation: u16,
     pub method_id: u32,
-    pub opened_at: Instant,
-    pub deadline: Option<Instant>,
     /// Bytes the peer is willing to receive from us. Decremented on
     /// outbound Body; replenished on inbound Credit.
     pub peer_recv_credit: u32,
@@ -85,12 +81,10 @@ impl StreamSlot {
     /// A freshly-opened slot. Local vs remote origin is not tracked — it
     /// drives no logic and never survived hibernation. `generation` is
     /// bumped by the allocator before the slot is published.
-    pub fn open(method_id: u32, opened_at: Instant, stream_window: u32) -> Self {
+    pub fn open(method_id: u32, stream_window: u32) -> Self {
         Self {
             generation: 0,
             method_id,
-            opened_at,
-            deadline: None,
             peer_recv_credit: stream_window,
             local_recv_credit: stream_window,
             local_credit_high_water: stream_window,

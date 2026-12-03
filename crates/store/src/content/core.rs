@@ -1,11 +1,11 @@
 use super::{reservation::Reservation, *};
 use bytes::Bytes;
-use hellas_auth::authority::UnixMillis;
 use hellas_rpc::{ContentId, ContentRef};
 use hellas_xet::Chunk;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 #[derive(Clone)]
@@ -460,11 +460,13 @@ impl Core {
         Ok(())
     }
     pub(crate) fn abandon(&self, reservation: ReservationId, object: ContentId, output: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state.active.remove(&(reservation, object));
-            if let Some(work) = state.work.get_mut(&reservation) {
-                work.output_remaining += output;
-            }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active.remove(&(reservation, object));
+        if let Some(work) = state.work.get_mut(&reservation) {
+            work.output_remaining += output;
         }
     }
 }
@@ -498,9 +500,13 @@ impl Stored {
         Ok(self.data.available())
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pin expiry is checked inside every store read; the store holds no clock and a `Scope` carries no time"
+)]
 fn live(pin: &PinValue) -> bool {
     pin.expires
-        .is_none_or(|expires| UnixMillis::now().is_ok_and(|now| now < expires))
+        .is_none_or(|expires| SystemTime::now() < SystemTime::from(expires))
 }
 fn readable(scope: &Scope, name: &PinName, pin: &PinValue) -> bool {
     if !live(pin) {

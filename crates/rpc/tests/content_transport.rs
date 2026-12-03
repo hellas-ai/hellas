@@ -9,7 +9,6 @@ use hellas_rpc::{
 };
 use hellas_wire::{
     AuthLevel, Dispatcher, PeerIdentity, StreamTransport, TransportContext, WireCode, WireStatus,
-    clock::DefaultClock,
     mux::{MessagePipe, MuxConfig, MuxTransport, Role},
 };
 use std::pin::Pin;
@@ -92,16 +91,14 @@ impl ContentHandler for Handler {
 async fn generated_upload_dispatch_delivers_context_and_streams_both_directions() {
     let (a_tx, a_rx) = mpsc::unbounded_channel();
     let (b_tx, b_rx) = mpsc::unbounded_channel();
-    let client = MuxTransport::spawn::<8, _, _>(
+    let client = MuxTransport::spawn::<8, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(a_tx, b_rx),
         TransportContext::default(),
     );
-    let server = MuxTransport::spawn::<8, _, _>(
+    let server = MuxTransport::spawn::<8, _>(
         Role::Server,
-        DefaultClock,
         MuxConfig::default(),
         Pipe(b_tx, a_rx),
         TransportContext {

@@ -42,9 +42,14 @@ pub async fn trace_request(request: Request, next: Next) -> Response {
         }
     }
     super::set_remote_parent(&span, &metadata);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tracing latency only; rpc is wasm-portable and holds no runtime clock"
+    )]
+    let started = Instant::now();
     let mut trace = ResponseTrace {
         span,
-        started: Instant::now(),
+        started,
         bytes: 0,
         first: true,
         complete: false,
@@ -125,9 +130,14 @@ impl HttpBody for TracedBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if this.trace.first && !data.is_empty() {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "tracing latency only; rpc is wasm-portable and holds no runtime clock"
+                        )]
+                        let elapsed = this.trace.started.elapsed();
                         this.trace.span.record(
                             "hellas.first_response_body_ms",
-                            this.trace.started.elapsed().as_secs_f64() * 1_000.0,
+                            elapsed.as_secs_f64() * 1_000.0,
                         );
                         this.trace.first = false;
                     }

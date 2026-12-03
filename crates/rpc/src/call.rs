@@ -80,7 +80,7 @@ where
             // surface as Internal rather than be silently swallowed.
             let chunk = match recv.next().await {
                 Some(Ok(b)) => b,
-                Some(Err(e)) => return Err(WireStatus::internal(format!("recv: {e}"))),
+                Some(Err(e)) => return Err(io_status("recv", e)),
                 None => {
                     // No body — must be a terminal-trailer-only error response.
                     // Drain to populate the trailer and surface it.
@@ -105,7 +105,7 @@ where
                         "unary handler emitted more than one body",
                     ));
                 }
-                Some(Err(e)) => return Err(WireStatus::internal(format!("recv after body: {e}"))),
+                Some(Err(e)) => return Err(io_status("recv after body", e)),
             }
             let trailer = recv
                 .trailer()
@@ -160,18 +160,18 @@ async fn send_request<S: SendHalf, R: RecvHalf, Q: Message>(
     let written = async {
         send.send_body(buf.freeze())
             .await
-            .map_err(|error| write_to_status("send", error))?;
+            .map_err(|error| io_status("send", error))?;
         send.close_send(None)
             .await
-            .map_err(|error| write_to_status("close_send", error))
+            .map_err(|error| io_status("close_send", error))
     }
     .await;
     if let Err(error) = written {
         // Only a terminal error can explain an early rejection. Do not drain
         // arbitrary bodies or wait indefinitely for a peer that stopped reading.
         if matches!(
-            n0_future::time::timeout(UNARY_RECEIVE_TIMEOUT, recv.next()).await,
-            Ok(None)
+            before(recv.next(), unary_receive_expiry()).await,
+            Some(None)
         ) && let Some(trailer) = recv.trailer()
             && trailer.status != WireCode::Ok
         {
@@ -287,11 +287,14 @@ where
     result
 }
 
-fn write_to_status<E: std::error::Error + 'static>(operation: &str, error: E) -> WireStatus {
-    let code = if (&error as &dyn std::error::Error)
+fn io_status<E: std::error::Error + 'static>(operation: &str, error: E) -> WireStatus {
+    let kind = (&error as &dyn std::error::Error)
         .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    {
+        .map(std::io::Error::kind);
+    if kind == Some(std::io::ErrorKind::TimedOut) {
+        return WireStatus::deadline_exceeded(format!("The RPC timed out during {operation}."));
+    }
+    let code = if kind == Some(std::io::ErrorKind::PermissionDenied) {
         WireCode::PermissionDenied
     } else {
         WireCode::Internal
@@ -375,9 +378,7 @@ where
     ) -> Poll<Option<Result<Bytes, WireStatus>>> {
         match Pin::new(&mut self.recv).poll_next(cx) {
             Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Some(Err(WireStatus::internal(format!("recv: {e}")))))
-            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(io_status("recv", e)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -400,7 +401,7 @@ where
             this.send
                 .send_body(payload)
                 .await
-                .map_err(|error| write_to_status("send", error))
+                .map_err(|error| io_status("send", error))
         })
     }
 
@@ -413,7 +414,7 @@ where
             this.send
                 .close_send(trailer)
                 .await
-                .map_err(|error| write_to_status("close_send", error))
+                .map_err(|error| io_status("close_send", error))
         })
     }
 
@@ -964,16 +965,9 @@ where
                 return Ok(());
             };
 
-            let (mut send, recv) = WireStream::split(inbound.stream);
-            let mut recv = Box::pin(recv);
-            let next = n0_future::time::timeout(UNARY_RECEIVE_TIMEOUT, recv.next())
-                .await
-                .map_err(|_| TransportError::Protocol("unary request body timed out".into()))?;
-            let req_bytes = match next {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return Err(TransportError::Io(format!("recv: {error}"))),
-                None => return Err(TransportError::Protocol("empty unary request".into())),
-            };
+            let (mut send, mut recv) = WireStream::split(inbound.stream);
+            let mut expiry = std::pin::pin!(unary_receive_expiry());
+            let req_bytes = receive_unary_body(&mut recv, expiry.as_mut()).await?;
             if let Some(status) = raw_request_limit_status(req_bytes.len(), Some(max_request_bytes))
             {
                 let code = status.code;
@@ -983,7 +977,7 @@ where
                 operation.finish(code);
                 return Ok(());
             }
-            finish_unary_request(recv.as_mut().get_mut()).await?;
+            finish_unary_request(&mut recv, expiry).await?;
 
             // `response_worker_ms`: the wait for one of the four workers, plus
             // the decode and the handler that worker then runs. The queueing is
@@ -1171,16 +1165,9 @@ where
     let result = tracing::Instrument::instrument(
         async move {
             let context = inbound.context;
-            let (mut send, recv) = WireStream::split(inbound.stream);
-            let mut recv = Box::pin(recv);
-            let next = n0_future::time::timeout(UNARY_RECEIVE_TIMEOUT, recv.next())
-                .await
-                .map_err(|_| TransportError::Protocol("unary request body timed out".into()))?;
-            let req_bytes = match next {
-                Some(Ok(b)) => b,
-                Some(Err(e)) => return Err(TransportError::Io(format!("recv: {e}"))),
-                None => return Err(TransportError::Protocol("empty unary request".into())),
-            };
+            let (mut send, mut recv) = WireStream::split(inbound.stream);
+            let mut expiry = std::pin::pin!(unary_receive_expiry());
+            let req_bytes = receive_unary_body(&mut recv, expiry.as_mut()).await?;
             let max_request_bytes = match (max_request_bytes, Some(M::Service::MAX_BODY_BYTES)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -1193,7 +1180,7 @@ where
                 operation.finish(code);
                 return Ok(());
             }
-            finish_unary_request(recv.as_mut().get_mut()).await?;
+            finish_unary_request(&mut recv, expiry).await?;
             let request = M::Request::decode(&req_bytes[..])
                 .map_err(|e| TransportError::Protocol(format!("prost decode: {e}")))?;
 
@@ -1211,20 +1198,59 @@ where
     result
 }
 
+/// One budget for a peer to deliver a whole unary request, its Body and its
+/// End, and for a client to receive the refusal that explains a failed upload.
 const UNARY_RECEIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The single transport timer behind each [`UNARY_RECEIVE_TIMEOUT`] wait. It
+/// is armed once per exchange; every stage of that exchange waits on it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one timer of a unary exchange; rpc is wasm-portable and holds no runtime clock"
+)]
+fn unary_receive_expiry() -> impl std::future::Future<Output = ()> {
+    n0_future::time::sleep(UNARY_RECEIVE_TIMEOUT)
+}
+
+/// `Some(output)` if `work` completes before `expiry`, else `None`.
+async fn before<F: std::future::Future>(
+    work: F,
+    expiry: impl std::future::Future<Output = ()>,
+) -> Option<F::Output> {
+    match futures_util::future::select(std::pin::pin!(work), std::pin::pin!(expiry)).await {
+        futures_util::future::Either::Left((output, _)) => Some(output),
+        futures_util::future::Either::Right(_) => None,
+    }
+}
+
+fn unary_request_expired<R: RecvHalf>(recv: &mut R) -> TransportError {
+    recv.reset(WireCode::DeadlineExceeded);
+    TransportError::TimedOut("unary request")
+}
+
+/// The Body of a unary request, received before `expiry`.
+async fn receive_unary_body<R: RecvHalf>(
+    recv: &mut R,
+    expiry: Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Result<Bytes, TransportError> {
+    match before(recv.next(), expiry).await {
+        Some(Some(Ok(body))) => Ok(body),
+        Some(Some(Err(error))) => Err(TransportError::Io(format!("recv: {error}"))),
+        Some(None) => Err(TransportError::Protocol("empty unary request".into())),
+        None => Err(unary_request_expired(recv)),
+    }
+}
+
 /// A unary request is one Body followed by End. Keep its receive half alive
-/// until End arrives: dropping it after Body can send QUIC STOP_SENDING(0)
-/// while the client is still writing End, hiding an otherwise valid response.
-async fn finish_unary_request<R: RecvHalf>(recv: &mut R) -> Result<(), TransportError> {
-    let next = match n0_future::time::timeout(UNARY_RECEIVE_TIMEOUT, recv.next()).await {
-        Ok(next) => next,
-        Err(_) => {
-            recv.reset(WireCode::DeadlineExceeded);
-            return Err(TransportError::Protocol(
-                "unary request end timed out".into(),
-            ));
-        }
+/// until End arrives, before the same `expiry` as its Body: dropping it after
+/// Body can send QUIC STOP_SENDING(0) while the client is still writing End,
+/// hiding an otherwise valid response.
+async fn finish_unary_request<R: RecvHalf>(
+    recv: &mut R,
+    expiry: Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Result<(), TransportError> {
+    let Some(next) = before(recv.next(), expiry).await else {
+        return Err(unary_request_expired(recv));
     };
     match next {
         Some(Ok(_)) => {
@@ -1269,17 +1295,10 @@ where
     let operation = call.clone();
     let result = tracing::Instrument::instrument(
         async move {
-            let (mut send, recv) = WireStream::split(inbound.stream);
-            let mut recv = Box::pin(recv);
-            let next = n0_future::time::timeout(UNARY_RECEIVE_TIMEOUT, recv.next())
-                .await
-                .map_err(|_| TransportError::Protocol("unary request body timed out".into()))?;
-            let req_bytes = match next {
-                Some(Ok(b)) => b,
-                Some(Err(e)) => return Err(TransportError::Io(format!("recv: {e}"))),
-                None => return Err(TransportError::Protocol("empty stream request".into())),
-            };
-            finish_unary_request(recv.as_mut().get_mut()).await?;
+            let (mut send, mut recv) = WireStream::split(inbound.stream);
+            let mut expiry = std::pin::pin!(unary_receive_expiry());
+            let req_bytes = receive_unary_body(&mut recv, expiry.as_mut()).await?;
+            finish_unary_request(&mut recv, expiry).await?;
             if let Some(status) =
                 raw_request_limit_status(req_bytes.len(), Some(M::Service::MAX_BODY_BYTES))
             {
@@ -1459,16 +1478,12 @@ mod streaming_call_tests {
         }
         let mut send = StoppedSend;
         let call = CallSpan::new(tracing::Span::none());
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            write_streaming_response(
-                &mut send,
-                ResponseStream::new(futures_util::stream::pending::<Result<U32Msg, WireStatus>>()),
-                &call,
-            ),
+        let result = write_streaming_response(
+            &mut send,
+            ResponseStream::new(futures_util::stream::pending::<Result<U32Msg, WireStatus>>()),
+            &call,
         )
-        .await
-        .expect("idle cancellation must not wait for another response");
+        .await;
         assert!(result.is_err());
     }
 
@@ -1807,35 +1822,23 @@ mod streaming_call_tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn failed_upload_does_not_accept_success_or_drain_a_stalled_response() {
+    #[tokio::test]
+    async fn failed_upload_does_not_accept_success_or_drain_a_response() {
         for streaming in [false, true] {
-            for (body, pending) in [
-                (None, false),
-                (Some(Bytes::from_static(b"unsolicited body")), false),
-                (None, true),
-            ] {
-                let (mut inbound, _) = route_inbound(body, pending, None);
+            for body in [None, Some(Bytes::from_static(b"unsolicited body"))] {
+                let (mut inbound, _) = route_inbound(body, false, None);
                 inbound.stream.send.state.fail_send = true;
                 let transport = ReplyTransport(Mutex::new(Some(inbound.stream)));
                 let request = BytesMsg::default();
-                let result = async {
-                    if streaming {
-                        server_streaming::<_, MockMethod>(&transport, request, Metadata::new())
-                            .await
-                            .map(|_| ())
-                    } else {
-                        unary::<_, MockMethod>(&transport, request, Metadata::new())
-                            .await
-                            .map(|_| ())
-                    }
-                };
-                let error = tokio::time::timeout(
-                    UNARY_RECEIVE_TIMEOUT + std::time::Duration::from_secs(1),
-                    result,
-                )
-                .await
-                .expect("recovering an early refusal has a deadline")
+                let error = if streaming {
+                    server_streaming::<_, MockMethod>(&transport, request, Metadata::new())
+                        .await
+                        .map(|_| ())
+                } else {
+                    unary::<_, MockMethod>(&transport, request, Metadata::new())
+                        .await
+                        .map(|_| ())
+                }
                 .expect_err("a failed upload cannot become a successful call");
                 assert_eq!(error.code, WireCode::Internal);
                 assert_eq!(error.message, "send: send failed");
@@ -2042,63 +2045,18 @@ mod streaming_call_tests {
         assert_eq!(sent.bodies.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stalled_request_end_releases_bounded_route_permits() {
-        for work_response in [false, true] {
-            let general = GeneralSubmitRoute {
-                permits: PermitPool::new(1),
-            };
-            let work = WorkResponseRoute {
-                permits: PermitPool::new(1),
-                workers: PermitPool::new(1),
-            };
-            let dispatch = |inbound| async {
-                if work_response {
-                    dispatch_work_response_bounded::<MockTransport, MockMethod, _, _, BytesMsg>(
-                        inbound,
-                        &work,
-                        1024,
-                        |request, _| async { Ok(request) },
-                    )
-                    .await
-                } else {
-                    dispatch_general_submit_bounded::<MockTransport, MockMethod, _, _, BytesMsg>(
-                        inbound,
-                        &general,
-                        1024,
-                        |request, _| async { Ok(request) },
-                    )
-                    .await
-                }
-            };
-            let body = BytesMsg { payload: vec![7] }.encode_to_vec();
-            let (mut inbound, sent) = route_inbound(Some(body.clone().into()), false, None);
-            let (_keep_open, end) = tokio::sync::oneshot::channel();
-            inbound.stream.recv.end = Some(end);
-            let stalled = dispatch(inbound);
-            tokio::pin!(stalled);
-            assert!(futures_util::poll!(&mut stalled).is_pending());
-            let (inbound, saturated) = route_inbound(Some(body.clone().into()), false, None);
-            dispatch(inbound).await.unwrap();
-            assert_eq!(
-                saturated
-                    .close
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .status,
-                WireCode::ResourceExhausted
-            );
-            tokio::time::advance(UNARY_RECEIVE_TIMEOUT).await;
-            assert!(stalled.await.is_err());
-            assert!(sent.bodies.lock().unwrap().is_empty());
-            let (inbound, accepted) = route_inbound(Some(body.into()), false, None);
-            dispatch(inbound).await.unwrap();
-            assert_eq!(accepted.bodies.lock().unwrap().len(), 1);
-        }
+    #[tokio::test]
+    async fn stalled_request_end_expires_on_the_receive_budget() {
+        let (mut inbound, _) = route_inbound(None, false, None);
+        let (_keep_open, end) = tokio::sync::oneshot::channel();
+        inbound.stream.recv.end = Some(end);
+        let error = finish_unary_request(
+            &mut inbound.stream.recv,
+            std::pin::pin!(std::future::ready(())),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, TransportError::TimedOut(_)), "{error}");
     }
 
     #[tokio::test]

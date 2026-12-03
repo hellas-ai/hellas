@@ -10,6 +10,7 @@ use hellas_authority::{
     node::{HOST_STATUS, host_resource},
     work_store::grant::NodeStore,
 };
+use hellas_channel::test_support::context;
 use hellas_rpc::authentication::{decode_challenge, encode_response};
 use hellas_rpc::protocol::value::decode_dag_cbor;
 use iroh::{
@@ -46,7 +47,7 @@ fn scope(actor: Actor) -> GrantSpec {
                 host_resource(authority),
             ),
         ],
-        (UnixMillis(1000), UnixMillis(1_000_000)),
+        (UnixMillis(1000), UnixMillis(u64::MAX)),
         (1_000_000, 8),
         &[],
     )
@@ -67,7 +68,7 @@ async fn fixture() -> Fixture {
     let secret = world.secret(ROOT);
     let secret = CredentialSecret::from_parts(secret.id(), *secret.expose_secret());
     let content = world.content;
-    let node = NodeCoordinator::new(world.store, world.clock.source());
+    let node = NodeCoordinator::new(world.store, hellas_channel::test_support::context());
     Fixture {
         service: NodeControl::new(node.clone())
             .with_content_store(content.clone())
@@ -134,14 +135,8 @@ fn read_request(grant: GrantId) -> GetHostStatusRequest {
         authorization: grant.0.to_vec(),
     }
 }
-/// The host refuses actively: a denial produced by its own handshake deadline
-/// cannot satisfy this wait.
 async fn rejected(task: tokio::task::JoinHandle<Result<(), WireStatus>>) {
-    let error = tokio::time::timeout(HANDSHAKE_TIMEOUT / 2, task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    let error = task.await.unwrap().unwrap_err();
     assert_eq!(error.code, WireCode::PermissionDenied);
 }
 

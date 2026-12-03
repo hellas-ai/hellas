@@ -2,6 +2,7 @@
 //! exposing RPC dispatch; every effect still checks current node authority.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, authority::*};
 use hellas_authority::{
     node::{NodeCoordinator, SessionKey},
@@ -22,9 +23,9 @@ use iroh::endpoint::Connection;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::sync::Semaphore;
 
 use crate::application_handshake as handshake;
 mod admission;
@@ -35,6 +36,7 @@ pub use admission::RemoteControlAdmission;
 pub mod profile;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const HANDSHAKE_EXPIRED: &str = "The node control handshake timed out.";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -170,13 +172,13 @@ impl NodeControl {
         };
         let transport = checked_transport(connection)?;
         let binding = binding(&transport)?;
-        let (session, deadline, _slot) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let authenticating = async {
             let (mut send, mut recv) = transport
                 .connection()
                 .accept_bi()
                 .await
                 .map_err(|_| denied())?;
-            let authenticated = handshake::accept(
+            let session = handshake::accept(
                 &self.node,
                 binding,
                 &mut recv,
@@ -189,20 +191,20 @@ impl NodeControl {
                 WireStatus::new(WireCode::ResourceExhausted, "node control is at capacity")
             })?;
             handshake::acknowledge(&mut send, handshake::Framing::Substream).await?;
-            Ok::<_, WireStatus>((authenticated.0, authenticated.1, slot))
-        })
+            Ok::<_, WireStatus>((session, slot))
+        };
+        let (session, _slot) = handshake::bounded(
+            authenticating,
+            self.node.context().sleep(HANDSHAKE_TIMEOUT),
+            HANDSHAKE_EXPIRED,
+        )
         .await
-        .map_err(|_| {
-            tracing::warn!("remote control authentication timed out");
-            denied()
-        })?
-        .inspect_err(|_| {
-            tracing::warn!("remote control authentication refused");
-        })?;
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
+        .inspect_err(|status| tracing::warn!(%status, "remote control handshake failed"))?;
         drop(peer_slot);
         drop(handshake_slot);
         tracing::info!("remote control application session admitted");
-        serve(transport, self.session(session, binding), deadline).await
+        serve(transport, self.session(session, binding)).await
     }
 
     /// Host an admitted native byte stream with caller-configured TLS trust.
@@ -218,38 +220,43 @@ impl NodeControl {
         let _slot = self.local_slots.try_acquire().map_err(|_| {
             WireStatus::new(WireCode::ResourceExhausted, "node control is at capacity")
         })?;
-        let (stream, context, session, binding, deadline) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                let (stream, context) =
-                    hellas_wire::tls::accept(stream, config, HostControl::ALPN.as_bytes())
-                        .await
-                        .map_err(|_| denied())?;
-                let binding = session_binding(&context, HostControl::ALPN.as_bytes())
+        let authenticating = async {
+            let (stream, context) =
+                hellas_wire::tls::accept(stream, config, HostControl::ALPN.as_bytes())
+                    .await
                     .map_err(|_| denied())?;
-                let (mut recv, mut send) = tokio::io::split(stream);
-                let (session, deadline) = handshake::accept(
-                    &self.node,
-                    binding,
-                    &mut recv,
-                    &mut send,
-                    handshake::Framing::ByteStream,
-                )
-                .await?;
-                handshake::acknowledge(&mut send, handshake::Framing::ByteStream).await?;
-                Ok::<_, WireStatus>((recv.unsplit(send), context, session, binding, deadline))
-            })
-            .await
-            .map_err(|_| denied())??;
+            let binding =
+                session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
+            let (mut recv, mut send) = tokio::io::split(stream);
+            let session = handshake::accept(
+                &self.node,
+                binding,
+                &mut recv,
+                &mut send,
+                handshake::Framing::ByteStream,
+            )
+            .await?;
+            handshake::acknowledge(&mut send, handshake::Framing::ByteStream).await?;
+            Ok::<_, WireStatus>((recv.unsplit(send), context, session, binding))
+        };
+        let (stream, context, session, binding) = handshake::bounded(
+            authenticating,
+            self.node.context().sleep(HANDSHAKE_TIMEOUT),
+            HANDSHAKE_EXPIRED,
+        )
+        .await?;
         let transport =
             hellas_wire::local::transport(stream, hellas_wire::mux::Role::Server, context)
                 .map_err(|_| unavailable())?;
-        serve(transport, self.session(session, binding), deadline).await
+        serve(transport, self.session(session, binding)).await
     }
 }
 
 /// Connect to a native socket/pipe with explicit server trust and an application
 /// credential. Same-UID admission is never substituted for either proof.
+/// Connecting and authenticating share one handshake deadline on `context`.
 pub async fn connect_local(
+    context: &commonware_runtime::tokio::Context,
     path: impl AsRef<std::path::Path>,
     config: Arc<hellas_wire::tls::ClientConfig>,
     server: hellas_wire::tls::ServerName<'static>,
@@ -263,21 +270,27 @@ pub async fn connect_local(
     ),
     WireStatus,
 > {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let connecting = async {
         let stream = hellas_wire::local::connect_stream(path)
             .await
             .map_err(|_| unavailable())?;
         connect_tls(stream, config, server, authority, credential, key).await
-    })
+    };
+    handshake::bounded(
+        connecting,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
     .await
-    .map_err(|_| denied())?
 }
 
 /// Authenticate a connection dialed to the caller's independently trusted server
 /// identity. Neither authority nor transport binding is learned from the challenge.
 /// Reconnect after expiry or any handshake failure; this function never retries.
 /// Keep the returned transport with its client; no credential is retained in it.
+/// The handshake ends at its deadline on `context`.
 pub async fn connect_iroh(
+    context: &commonware_runtime::tokio::Context,
     connection: Connection,
     authority: AuthorityId,
     credential: &CredentialSecret,
@@ -286,7 +299,7 @@ pub async fn connect_iroh(
     let mut close = CloseConnection(Some(connection.clone()));
     let transport = checked_transport(connection)?;
     let binding = binding(&transport)?;
-    let (_, challenge) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let authenticating = async {
         let (mut send, mut recv) = transport
             .connection()
             .open_bi()
@@ -302,15 +315,21 @@ pub async fn connect_iroh(
             handshake::Framing::Substream,
         )
         .await
-    })
+    };
+    let (_, challenge) = handshake::bounded(
+        authenticating,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
     .await
-    .map_err(|_| denied())??;
+    .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))?;
     close.0 = None;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
 
 /// Connect local TLS before sending any application credential. The supplied trust
 /// store, server name and authority must be independently configured by the caller.
+/// Unbounded: the caller bounds the handshake once.
 pub async fn connect_tls<S>(
     stream: S,
     config: Arc<hellas_wire::tls::ClientConfig>,
@@ -328,34 +347,31 @@ pub async fn connect_tls<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (stream, context, challenge) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let (stream, context) =
-            hellas_wire::tls::connect(stream, config, server, HostControl::ALPN.as_bytes())
-                .await
-                .map_err(|_| denied())?;
-        let binding =
-            session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
-        let (mut recv, mut send) = tokio::io::split(stream);
-        let (_, challenge) = handshake::connect(
-            authority,
-            binding,
-            credential,
-            key,
-            &mut recv,
-            &mut send,
-            handshake::Framing::ByteStream,
-        )
-        .await?;
-        Ok::<_, WireStatus>((recv.unsplit(send), context, challenge))
-    })
-    .await
-    .map_err(|_| denied())??;
-    let transport = hellas_wire::local::transport(stream, hellas_wire::mux::Role::Client, context)
-        .map_err(|_| unavailable())?;
+    let (stream, context) =
+        hellas_wire::tls::connect(stream, config, server, HostControl::ALPN.as_bytes())
+            .await
+            .map_err(|_| denied())?;
+    let binding = session_binding(&context, HostControl::ALPN.as_bytes()).map_err(|_| denied())?;
+    let (mut recv, mut send) = tokio::io::split(stream);
+    let (_, challenge) = handshake::connect(
+        authority,
+        binding,
+        credential,
+        key,
+        &mut recv,
+        &mut send,
+        handshake::Framing::ByteStream,
+    )
+    .await?;
+    let transport =
+        hellas_wire::local::transport(recv.unsplit(send), hellas_wire::mux::Role::Client, context)
+            .map_err(|_| unavailable())?;
     Ok((HostControlClientImpl::new(transport), challenge))
 }
 
-async fn serve<T>(transport: T, server: ControlSession, deadline: Instant) -> Result<(), WireStatus>
+/// Serves an authenticated session until it fails, idles or reaches its expiry
+/// on the node's clock.
+async fn serve<T>(transport: T, server: ControlSession) -> Result<(), WireStatus>
 where
     T: StreamTransport + Send + Sync + 'static,
     T::Stream: Send,
@@ -364,21 +380,21 @@ where
 {
     let (_quiesce, quiescing) = tokio::sync::watch::channel(false);
     let mut failed = server.failed.subscribe();
+    let context = server.node.context();
+    let expired = context.sleep_until(SystemTime::from(server.session.expires()));
     tokio::select! {
         biased;
         failure = failed.wait_for(Option::is_some) => {
             Err(failure.ok().and_then(|status| status.clone()).unwrap_or_else(denied))
         }
-        result = tokio::time::timeout_at(
-            deadline,
-            crate::provider::serve_loop(
-                Arc::new(transport),
-                server,
-                quiescing,
-                IDLE_TIMEOUT,
-                deadline,
-            ),
-        ) => result.map_err(|_| denied())?,
+        () = expired => Err(WireStatus::deadline_exceeded("The node control session expired.")),
+        result = crate::provider::serve_loop(
+            &context,
+            Arc::new(transport),
+            server,
+            quiescing,
+            IDLE_TIMEOUT,
+        ) => result,
     }
 }
 

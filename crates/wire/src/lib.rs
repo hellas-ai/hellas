@@ -3,7 +3,6 @@
 #[cfg(not(target_family = "wasm"))]
 pub mod admission;
 pub mod canonical;
-pub mod clock;
 pub mod error;
 pub mod frame;
 pub mod latency;
@@ -41,7 +40,6 @@ pub mod pipe;
 pub mod local;
 
 pub use crate::canonical::{Encode, Writer};
-pub use crate::clock::{Clock, DefaultClock};
 pub use crate::error::TransportError;
 pub use crate::frame::{
     CreditFrame, EndFrame, Frame, FrameError, FrameKind, OpenFrame, ResetFrame,

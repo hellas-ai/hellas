@@ -1,7 +1,12 @@
 use crate::work_config::WorkConfig;
+use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_chain::{LightClient as _, QueryError, client::RemoteLightClient};
-use std::{sync::Arc, time::Duration};
+use hellas_channel::model::acceptance::ChainNotReady;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 fn invalid(error: impl std::fmt::Display) -> QueryError {
     QueryError::Remote(error.to_string())
@@ -17,13 +22,6 @@ fn stale_reason(config: &WorkConfig) -> String {
     }
 }
 
-pub async fn connect(
-    config: &WorkConfig,
-    timeout: Duration,
-) -> Result<RemoteLightClient, QueryError> {
-    connect_at(config, timeout, 0).await
-}
-
 /// Connects to a verified source that can serve state at or above `min_height`.
 ///
 /// Authentication alone does not make a source usable. A peer that answers
@@ -32,37 +30,17 @@ pub async fn connect(
 /// choosing it never recovers while healthy peers sit configured beside it.
 /// Requiring the height here makes the selection agree with that guard instead
 /// of racing against it.
+///
+/// Sources are asked again until `deadline`, the caller's own, which returns
+/// `ReadUnavailableTimeout` with the last reason a source gave.
 pub async fn connect_at(
     config: &WorkConfig,
-    timeout: Duration,
+    context: &commonware_runtime::tokio::Context,
+    deadline: SystemTime,
     min_height: u64,
 ) -> Result<RemoteLightClient, QueryError> {
-    connect_until(config, Deadline::after(timeout), min_height).await
-}
-
-/// A bound shared by consecutive stages. Each stage gets what the earlier ones
-/// left, and every stage reports the same budget when it expires.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Deadline {
-    at: tokio::time::Instant,
-    budget: Duration,
-}
-
-impl Deadline {
-    pub(crate) fn after(budget: Duration) -> Self {
-        Self {
-            at: tokio::time::Instant::now() + budget,
-            budget,
-        }
-    }
-
-    pub(crate) fn at(self) -> tokio::time::Instant {
-        self.at
-    }
-
-    pub(crate) fn budget(self) -> Duration {
-        self.budget
-    }
+    // Boxed: selection is reached from deep inside session and watcher futures.
+    Box::pin(select_source(config, context, deadline, min_height)).await
 }
 
 pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, QueryError> {
@@ -73,44 +51,47 @@ pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, Qu
         .ok_or_else(|| QueryError::StateUnavailable("chain has no applied checkpoint".into()))
 }
 
-/// [`connect_at`] within a deadline that earlier stages may have partly spent.
-/// It returns `ReadUnavailableTimeout` only when that deadline expires.
-pub(crate) async fn connect_until(
+async fn select_source(
     config: &WorkConfig,
-    deadline: Deadline,
+    context: &commonware_runtime::tokio::Context,
+    deadline: SystemTime,
     min_height: u64,
 ) -> Result<RemoteLightClient, QueryError> {
-    let (deadline, timeout) = (deadline.at, deadline.budget);
     let verifier = Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&config.chain).map_err(invalid)?,
     );
+    let timeout = deadline
+        .duration_since(context.current())
+        .unwrap_or(Duration::ZERO);
+    let expired = context.sleep_until(deadline);
+    futures::pin_mut!(expired);
     let mut reason = "no finalized remote snapshot is available".to_owned();
     loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(QueryError::ReadUnavailableTimeout { timeout, reason });
-        }
         let attempts = futures::stream::iter(config.chain.validators().iter().cloned())
             .map(|url| {
                 let verifier = Arc::clone(&verifier);
+                let attempt = async move {
+                    let client = RemoteLightClient::connect(url, verifier).await?;
+                    // Unauthenticated, used only to explain a mismatch: proofs
+                    // remain the sole source of accepted state.
+                    if client.get_consensus_info().await?.network_id != config.chain.network_id() {
+                        return Err(invalid(stale_reason(config)));
+                    }
+                    let height = applied_height(&client).await?;
+                    if height < min_height {
+                        return Err(QueryError::StateUnavailable(format!(
+                            "applied state is at height {height} but the journal requires {min_height}"
+                        )));
+                    }
+                    Ok(client)
+                };
                 async move {
-                    tokio::time::timeout(timeout.min(Duration::from_secs(5)), async {
-                        let client = RemoteLightClient::connect(url, verifier).await?;
-                        // Unauthenticated, used only to explain a mismatch: proofs
-                        // remain the sole source of accepted state.
-                        if client.get_consensus_info().await?.network_id
-                            != config.chain.network_id()
-                        {
-                            return Err(invalid(stale_reason(config)));
-                        }
-                        let height = applied_height(&client).await?;
-                        if height < min_height {
-                            return Err(QueryError::StateUnavailable(format!(
-                                "applied state is at height {height} but the journal requires {min_height}"
-                            )));
-                        }
-                        Ok(client)
-                    })
-                    .await
+                    tokio::select! {
+                        attempt = attempt => attempt,
+                        () = context.sleep(ATTEMPT_BOUND) => Err(QueryError::StateUnavailable(
+                            "remote connection did not answer".into(),
+                        )),
+                    }
                 }
             })
             .buffer_unordered(6);
@@ -118,29 +99,22 @@ pub(crate) async fn connect_until(
         let mut transient = false;
         let mut invalid_source = None;
         loop {
-            let attempt = match tokio::time::timeout_at(deadline, attempts.next()).await {
-                Ok(Some(attempt)) => attempt,
-                Ok(None) => break,
-                Err(_) => {
-                    transient = true;
-                    break;
-                }
+            let attempt = tokio::select! {
+                attempt = attempts.next() => attempt,
+                () = &mut expired => return Err(QueryError::ReadUnavailableTimeout { timeout, reason }),
             };
             match attempt {
+                None => break,
                 // A later reply can report a higher tip simply because it took
                 // longer. Use the first authenticated source; channel reads
                 // enforce their own advancing-height and freshness bounds.
-                Ok(Ok(client)) => return Ok(client),
-                Ok(Err(QueryError::Remote(error))) => {
+                Some(Ok(client)) => return Ok(client.with_validators(config.chain.validators())),
+                Some(Err(QueryError::Remote(error))) => {
                     reason = error.clone();
                     invalid_source = Some(error);
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     reason = error.to_string();
-                    transient = true;
-                }
-                Err(_) => {
-                    reason = "remote connection did not answer".into();
                     transient = true;
                 }
             }
@@ -148,19 +122,25 @@ pub(crate) async fn connect_until(
         if !transient && let Some(error) = invalid_source {
             return Err(invalid(error));
         }
-        tokio::time::sleep_until(
-            deadline
-                .min(tokio::time::Instant::now() + hellas_channel::work::OBSERVATION_SETUP_POLL),
-        )
-        .await;
+        tokio::select! {
+            () = context.sleep(hellas_channel::work::OBSERVATION_SETUP_POLL) => {}
+            () = &mut expired => return Err(QueryError::ReadUnavailableTimeout { timeout, reason }),
+        }
     }
 }
+
+/// How long one validator may take to authenticate and report its tip
+/// before selection counts it as not answering. A failover cutoff between
+/// validators inside the caller's deadline, not a deadline of its own: a
+/// silent validator must not hold selection while others can answer.
+const ATTEMPT_BOUND: Duration = Duration::from_secs(5);
 
 /// A configured validator that still retains the finalized block at
 /// `height`, asking each in turn. `None` only when every one answered that
 /// it does not: one that fails to answer proves nothing.
 pub(crate) async fn history_source(
     config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
     height: u64,
 ) -> Result<Option<RemoteLightClient>, QueryError> {
     let verifier = Arc::new(
@@ -168,19 +148,19 @@ pub(crate) async fn history_source(
     );
     let mut failed = None;
     for url in config.chain.validators().iter().cloned() {
-        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        let ask = async {
             let client = RemoteLightClient::connect(url, Arc::clone(&verifier)).await?;
             let block = client
                 .get_finalized_block(hellas_chain::FinalizedBlockQuery::Height(height))
                 .await?;
             Ok::<_, QueryError>(block.map(|_| client))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(QueryError::StateUnavailable(
+        };
+        let answer = tokio::select! {
+            answer = ask => answer,
+            () = context.sleep(ATTEMPT_BOUND) => Err(QueryError::StateUnavailable(
                 "a validator did not answer for channel history".into(),
-            ))
-        });
+            )),
+        };
         match answer {
             Ok(Some(client)) => return Ok(Some(client)),
             Ok(None) => {}
@@ -190,21 +170,54 @@ pub(crate) async fn history_source(
     failed.map_or(Ok(None), Err)
 }
 
+pub(crate) fn waiting_for_state(error: &QueryError) -> bool {
+    matches!(
+        error,
+        QueryError::StateUnavailable(_) | QueryError::NotYetApplied | QueryError::ChannelClosed
+    )
+}
+
+/// Waits for the source to apply finalized state. A verified read, including
+/// one that proves an object absent, is final for the caller.
+pub(crate) async fn read_applied<T, F>(
+    blocks: &mut hellas_chain::client::FinalizedBlocks,
+    mut read: impl FnMut() -> F,
+) -> Result<T, QueryError>
+where
+    F: Future<Output = Result<Option<T>, QueryError>>,
+{
+    loop {
+        // The open and gateway futures also hold the rest of the payment setup.
+        match Box::pin(blocks.read(&mut read)).await {
+            Ok(Some(value)) => return Ok(value),
+            Err(error) if !waiting_for_state(&error) => return Err(error),
+            _ => blocks.next().await?,
+        }
+    }
+}
+
 /// The latest certified tip, and the block interval below it when the tip
 /// itself is recent enough to judge offered terms by.
 pub(crate) struct CertifiedTip {
     pub(crate) height: u64,
-    pub(crate) rate: Option<BlockRate>,
+    pub(crate) rate: Result<BlockRate, ChainNotReady>,
 }
 
-pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(chain: &C) -> Option<CertifiedTip> {
-    let (height, stamp) = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
-    let rate = if hellas_channel::work::certified_recent(stamp) {
-        rate_below(chain, height, stamp).await
-    } else {
-        None
+pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
+    chain: &C,
+    context: &commonware_runtime::tokio::Context,
+) -> Result<Option<CertifiedTip>, QueryError> {
+    let Some((height, stamp)) =
+        certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?
+    else {
+        return Ok(None);
     };
-    Some(CertifiedTip { height, rate })
+    let rate = if hellas_channel::work::certified_recent(stamp, context.current()) {
+        rate_below(chain, height, stamp).await?
+    } else {
+        Err(ChainNotReady::StaleTip)
+    };
+    Ok(Some(CertifiedTip { height, rate }))
 }
 
 /// The faster of two adjoining certified intervals sizes the offer. A single
@@ -212,9 +225,13 @@ pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(chain: &C) -> Op
 pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
-) -> Option<u64> {
-    let (tip, end) = certified_stamp(chain, query).await?;
-    Some(rate_below(chain, tip, end).await?.planning_ms)
+) -> Result<Result<u64, ChainNotReady>, QueryError> {
+    let Some((tip, end)) = certified_stamp(chain, query).await? else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    Ok(rate_below(chain, tip, end)
+        .await?
+        .map(|rate| rate.planning_ms))
 }
 
 pub(crate) struct BlockRate {
@@ -244,16 +261,23 @@ async fn rate_below<C: hellas_chain::LightClient>(
     chain: &C,
     tip: u64,
     end: u64,
-) -> Option<BlockRate> {
+) -> Result<Result<BlockRate, ChainNotReady>, QueryError> {
     use hellas_chain::FinalizedBlockQuery;
     let half_span = (tip.saturating_sub(1) / 2).min(8);
     if half_span == 0 {
-        return None;
+        return Ok(Err(ChainNotReady::TooYoung { height: tip }));
     }
-    let (_, start) =
-        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?;
-    let (_, middle) = certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?;
-    BlockRate::measured(start, middle, end, half_span)
+    let Some((_, start)) =
+        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?
+    else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    let Some((_, middle)) =
+        certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?
+    else {
+        return Ok(Err(ChainNotReady::MissingBlocks));
+    };
+    Ok(BlockRate::measured(start, middle, end, half_span).ok_or(ChainNotReady::Intervals))
 }
 
 // Each read decodes a full certified block. Keep only its height and timestamp
@@ -261,16 +285,21 @@ async fn rate_below<C: hellas_chain::LightClient>(
 fn certified_stamp<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
-) -> futures::future::BoxFuture<'_, Option<(u64, u64)>> {
+) -> futures::future::BoxFuture<'_, Result<Option<(u64, u64)>, QueryError>> {
     Box::pin(async move {
-        let block = chain.get_finalized_block(query).await.ok()??;
-        let view = hellas_chain::FinalizedBlockView::decode(&block).ok()?;
+        let block = match chain.get_finalized_block(query).await {
+            Ok(Some(block)) => block,
+            Ok(None) | Err(QueryError::FinalityProofUnavailable { .. }) => return Ok(None),
+            Err(error) if waiting_for_state(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let view = hellas_chain::FinalizedBlockView::decode(&block).map_err(invalid)?;
         if let hellas_chain::FinalizedBlockQuery::Height(height) = query
             && view.height() != height
         {
-            return None;
+            return Err(invalid("certified block differs from requested height"));
         }
-        Some((view.height(), view.timestamp()))
+        Ok(Some((view.height(), view.timestamp())))
     })
 }
 

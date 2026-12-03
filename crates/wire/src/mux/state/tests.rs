@@ -1,18 +1,14 @@
 use super::*;
-use crate::clock::DefaultClock;
 
-fn pair<const N: usize>() -> (Multiplexer<N, DefaultClock>, Multiplexer<N, DefaultClock>) {
+fn pair<const N: usize>() -> (Multiplexer<N>, Multiplexer<N>) {
     let cfg = MuxConfig::default();
     (
-        Multiplexer::<N, _>::new(Role::Client, DefaultClock, cfg),
-        Multiplexer::<N, _>::new(Role::Server, DefaultClock, cfg),
+        Multiplexer::<N>::new(Role::Client, cfg),
+        Multiplexer::<N>::new(Role::Server, cfg),
     )
 }
 
-fn drain<const N: usize>(
-    from: &mut Multiplexer<N, DefaultClock>,
-    to: &mut Multiplexer<N, DefaultClock>,
-) -> Vec<Event> {
+fn drain<const N: usize>(from: &mut Multiplexer<N>, to: &mut Multiplexer<N>) -> Vec<Event> {
     let mut all_events = Vec::new();
     while let Some(bytes) = from.next_outbound() {
         let events = to.recv(&bytes).unwrap();
@@ -21,11 +17,7 @@ fn drain<const N: usize>(
     all_events
 }
 
-fn queue_body<const N: usize>(
-    mux: &mut Multiplexer<N, DefaultClock>,
-    slot: SlotIndex,
-    payload: Bytes,
-) {
+fn queue_body<const N: usize>(mux: &mut Multiplexer<N>, slot: SlotIndex, payload: Bytes) {
     assert!(matches!(
         mux.try_send_body(slot, payload),
         Ok(SendBodyOutcome::Accepted)
@@ -122,8 +114,7 @@ fn reset_after_close_send_emit_still_ships_reset() {
 
 #[test]
 fn parity_ownership() {
-    let mut server: Multiplexer<32, _> =
-        Multiplexer::new(Role::Server, DefaultClock, MuxConfig::default());
+    let mut server: Multiplexer<32> = Multiplexer::new(Role::Server, MuxConfig::default());
     let slot = server.open(0x1, Metadata::new()).unwrap();
     assert_eq!(slot & 1, 1); // server owns odd
     assert_eq!(slot, 1);
@@ -132,8 +123,8 @@ fn parity_ownership() {
 #[test]
 fn credit_returns_only_after_application_consumption() {
     let cfg = MuxConfig { stream_window: 8 };
-    let mut client: Multiplexer<32, _> = Multiplexer::new(Role::Client, DefaultClock, cfg);
-    let mut server: Multiplexer<32, _> = Multiplexer::new(Role::Server, DefaultClock, cfg);
+    let mut client: Multiplexer<32> = Multiplexer::new(Role::Client, cfg);
+    let mut server: Multiplexer<32> = Multiplexer::new(Role::Server, cfg);
     let s = client.open(0x1, Metadata::new()).unwrap();
     drain(&mut client, &mut server);
 
@@ -171,8 +162,8 @@ fn credit_returns_only_after_application_consumption() {
 #[test]
 fn request_end_still_allows_response_credit_and_cancellation() {
     let cfg = MuxConfig { stream_window: 8 };
-    let mut client: Multiplexer<8, _> = Multiplexer::new(Role::Client, DefaultClock, cfg);
-    let mut server: Multiplexer<8, _> = Multiplexer::new(Role::Server, DefaultClock, cfg);
+    let mut client: Multiplexer<8> = Multiplexer::new(Role::Client, cfg);
+    let mut server: Multiplexer<8> = Multiplexer::new(Role::Server, cfg);
     let slot = client.open(7, Metadata::new()).unwrap();
     drain(&mut client, &mut server);
     client.close_send(slot, None).unwrap();

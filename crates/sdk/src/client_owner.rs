@@ -20,7 +20,6 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -41,8 +40,6 @@ pub enum ClientOwnerError {
     Record(&'static str),
     #[error("client funding wallet is already open: {0}")]
     Locked(String),
-    #[error("owner funding timed out after {0:?}")]
-    Timeout(Duration),
     #[error("owner funding inputs changed; retry to approve a fresh exact split")]
     InputsSpent,
 }
@@ -93,8 +90,8 @@ pub(crate) struct FundingIntent {
 pub(crate) type FundingBinding<'a> =
     Box<dyn FnOnce() -> Result<(), crate::transact::PurchaseError> + Send + 'a>;
 
+/// Funding waits for its transaction to finalize; its caller bounds it.
 pub(crate) struct FundingControls<'a> {
-    pub deadline: crate::client_chain::Deadline,
     pub approval: Option<&'a dyn crate::paid_client::FundingApproval>,
     /// Runs after application reservation, before owner signing or replay submission.
     pub before_sign: Option<FundingBinding<'a>>,
@@ -120,49 +117,42 @@ impl ClientOwner {
     ) -> Result<Funding, ClientOwnerError> {
         let network = self.chain.network();
         let FundingControls {
-            deadline,
             approval,
             mut before_sign,
         } = controls;
-        tokio::time::timeout_at(deadline.at(), async {
-            let _serial = self.serial.lock().await;
-            let path = self
-                .root
-                .join("funding-intents")
-                .join(format!("{}.json", hex::encode(reservation)));
-            let bytes = hellas_private::read_bounded_regular_file(
-                &path,
-                Reshape::MAX_ENCODED_SIZE * 2 + 1024,
-            )?;
-            let record: Record = serde_json::from_slice(&bytes)?;
-            let (record_network, record_provider, reshape) = self.decode(&record)?;
-            if record_network != network
-                || record_provider != provider
-                || record.reservation != Some(reservation)
-            {
-                return Err(ClientOwnerError::Record("funding archive identity"));
+        let _serial = self.serial.lock().await;
+        let path = self
+            .root
+            .join("funding-intents")
+            .join(format!("{}.json", hex::encode(reservation)));
+        let bytes =
+            hellas_private::read_bounded_regular_file(&path, Reshape::MAX_ENCODED_SIZE * 2 + 1024)?;
+        let record: Record = serde_json::from_slice(&bytes)?;
+        let (record_network, record_provider, reshape) = self.decode(&record)?;
+        if record_network != network
+            || record_provider != provider
+            || record.reservation != Some(reservation)
+        {
+            return Err(ClientOwnerError::Record("funding archive identity"));
+        }
+        if let Some(gate) = approval {
+            if gate.reservation(network, provider) != reservation {
+                return Err(ClientOwnerError::Record("funding reservation mismatch"));
             }
-            if let Some(gate) = approval {
-                if gate.reservation(network, provider) != reservation {
-                    return Err(ClientOwnerError::Record("funding reservation mismatch"));
-                }
-                gate.recover(reservation, record.need)
-                    .await
-                    .map_err(|_| ClientOwnerError::Record("funding approval recovery denied"))?;
-            }
-            if let Some(bind) = before_sign.take() {
-                bind()?;
-            }
-            self.finish(
-                chain,
-                network,
-                &reshape,
-                (record.floor_height, record.floor_payload),
-            )
-            .await
-        })
+            gate.recover(reservation, record.need)
+                .await
+                .map_err(|_| ClientOwnerError::Record("funding approval recovery denied"))?;
+        }
+        if let Some(bind) = before_sign.take() {
+            bind()?;
+        }
+        self.finish(
+            chain,
+            network,
+            &reshape,
+            (record.floor_height, record.floor_payload),
+        )
         .await
-        .map_err(|_| ClientOwnerError::Timeout(deadline.budget()))?
     }
 
     pub(crate) async fn funding_intents(&self) -> Result<Vec<FundingIntent>, ClientOwnerError> {
@@ -352,14 +342,12 @@ impl ClientOwner {
         chain: &RemoteLightClient,
         provider: iroh::EndpointId,
         need: u64,
-        timeout: Duration,
     ) -> Result<Funding, ClientOwnerError> {
         self.fund_with_approval(
             chain,
             provider,
             need,
             FundingControls {
-                deadline: crate::client_chain::Deadline::after(timeout),
                 approval: None,
                 before_sign: None,
             },
@@ -401,207 +389,204 @@ impl ClientOwner {
         }
         let network = self.chain.network();
         let FundingControls {
-            deadline,
             approval,
             mut before_sign,
         } = controls;
-        tokio::time::timeout_at(deadline.at(), async {
-            let _serial = self.serial.lock().await;
-            let path = self.path(provider);
-            if let Some(gate) = approval {
-                let reservation = gate.reservation(network, provider);
-                let archive = self
-                    .root
-                    .join("funding-intents")
-                    .join(format!("{}.json", hex::encode(reservation)));
-                if archive.try_exists()? {
-                    let bytes = hellas_private::read_bounded_regular_file(
-                        &archive,
-                        Reshape::MAX_ENCODED_SIZE * 2 + 1024,
-                    )?;
-                    let record: Record = serde_json::from_slice(&bytes)?;
-                    let (record_network, record_provider, archived) = self.decode(&record)?;
-                    if record_network != network
-                        || record_provider != provider
-                        || archived.outputs().as_slice()[0].delegation() != delegation
+        let _serial = self.serial.lock().await;
+        let path = self.path(provider);
+        if let Some(gate) = approval {
+            let reservation = gate.reservation(network, provider);
+            let archive = self
+                .root
+                .join("funding-intents")
+                .join(format!("{}.json", hex::encode(reservation)));
+            if archive.try_exists()? {
+                let bytes = hellas_private::read_bounded_regular_file(
+                    &archive,
+                    Reshape::MAX_ENCODED_SIZE * 2 + 1024,
+                )?;
+                let record: Record = serde_json::from_slice(&bytes)?;
+                let (record_network, record_provider, archived) = self.decode(&record)?;
+                if record_network != network
+                    || record_provider != provider
+                    || archived.outputs().as_slice()[0].delegation() != delegation
+                    || record.need != need
+                    || record.reservation != Some(reservation)
+                    || record.state != FundingState::Pending
+                {
+                    return Err(ClientOwnerError::Record("funding archive identity"));
+                }
+                let active: Option<Record> = match hellas_private::read_bounded_regular_file(
+                    &path,
+                    Reshape::MAX_ENCODED_SIZE * 2 + 1024,
+                ) {
+                    Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                if active.as_ref().is_some_and(|active| {
+                    active.state == FundingState::Pending && active.reservation != Some(reservation)
+                }) {
+                    return Err(ClientOwnerError::Record(
+                        "another funding intent is pending",
+                    ));
+                }
+                if active.as_ref().is_some_and(|active| {
+                    active.reservation == Some(reservation) && active.state != FundingState::Pending
+                }) {
+                    return Err(ClientOwnerError::Record(
+                        "funding reservation is already consumed",
+                    ));
+                }
+                if active.as_ref().is_some_and(|active| {
+                    active.reservation == Some(reservation)
+                        && (active.reshape != record.reshape
+                            || active.need != record.need
+                            || active.network != record.network
+                            || active.provider != record.provider)
+                }) {
+                    return Err(ClientOwnerError::Record(
+                        "funding archive differs from active intent",
+                    ));
+                }
+                if active
+                    .as_ref()
+                    .is_none_or(|active| active.reservation != Some(reservation))
+                {
+                    self.write(&path, &record)?;
+                }
+            }
+        }
+        let mut reserved = BTreeSet::new();
+        for (found, mut record, reshape) in self.records()? {
+            let record_network =
+                NetworkId::new(&record.network).ok_or(ClientOwnerError::Record("network"))?;
+            let coin = Reshape::output_ids(record_network, reshape.inputs(), reshape.outputs())
+                .as_slice()[0];
+            if found == path {
+                if record.state == FundingState::Pending {
+                    if reshape.outputs().as_slice()[0].delegation() != delegation
                         || record.need != need
-                        || record.reservation != Some(reservation)
-                        || record.state != FundingState::Pending
                     {
-                        return Err(ClientOwnerError::Record("funding archive identity"));
+                        return Err(ClientOwnerError::Record(
+                            "pending funding differs from quote",
+                        ));
                     }
-                    let active: Option<Record> = match hellas_private::read_bounded_regular_file(
-                        &path,
-                        Reshape::MAX_ENCODED_SIZE * 2 + 1024,
-                    ) {
-                        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(error.into()),
+                    if let Some(gate) = approval {
+                        let reservation = record
+                            .reservation
+                            .ok_or(ClientOwnerError::Record("untagged pending funding"))?;
+                        if reservation != gate.reservation(network, provider) {
+                            return Err(ClientOwnerError::Record("funding reservation mismatch"));
+                        }
+                        gate.recover(reservation, record.need).await.map_err(|_| {
+                            ClientOwnerError::Record("funding approval recovery denied")
+                        })?;
+                    }
+                    if let Some(bind) = before_sign.take() {
+                        bind()?;
+                    }
+                    let funding = match self
+                        .finish(
+                            chain,
+                            network,
+                            &reshape,
+                            (record.floor_height, record.floor_payload),
+                        )
+                        .await
+                    {
+                        Err(ClientOwnerError::InputsSpent) => {
+                            record.state = FundingState::Conflicted;
+                            self.write(&path, &record)?;
+                            return Err(ClientOwnerError::InputsSpent);
+                        }
+                        result => result?,
                     };
-                    if active.as_ref().is_some_and(|active| {
-                        active.state == FundingState::Pending
-                            && active.reservation != Some(reservation)
-                    }) {
-                        return Err(ClientOwnerError::Record(
-                            "another funding intent is pending",
-                        ));
-                    }
-                    if active.as_ref().is_some_and(|active| {
-                        active.reservation == Some(reservation)
-                            && active.state != FundingState::Pending
-                    }) {
-                        return Err(ClientOwnerError::Record(
-                            "funding reservation is already consumed",
-                        ));
-                    }
-                    if active.as_ref().is_some_and(|active| {
-                        active.reservation == Some(reservation)
-                            && (active.reshape != record.reshape
-                                || active.need != record.need
-                                || active.network != record.network
-                                || active.provider != record.provider)
-                    }) {
-                        return Err(ClientOwnerError::Record(
-                            "funding archive differs from active intent",
-                        ));
-                    }
-                    if active
-                        .as_ref()
-                        .is_none_or(|active| active.reservation != Some(reservation))
-                    {
-                        self.write(&path, &record)?;
+                    if record.need == need {
+                        return Ok(funding);
                     }
                 }
+            } else if record_network == network && record.state != FundingState::Conflicted {
+                reserved.extend(reshape.inputs().iter().copied());
+                reserved.insert(coin);
             }
-            let mut reserved = BTreeSet::new();
-            for (found, mut record, reshape) in self.records()? {
-                let record_network =
-                    NetworkId::new(&record.network).ok_or(ClientOwnerError::Record("network"))?;
-                let coin = Reshape::output_ids(record_network, reshape.inputs(), reshape.outputs())
-                    .as_slice()[0];
+        }
+        let plan = {
+            let mut blocks = chain.finalized_blocks().await?;
+            loop {
+                match blocks
+                    .read(|| {
+                        OwnerReshape::split_avoiding(
+                            chain, network, self.owner, need, delegation, &reserved,
+                        )
+                    })
+                    .await
+                {
+                    Err(CoinOwnerError::NoSnapshot) => blocks.next().await?,
+                    Err(CoinOwnerError::Query(error))
+                        if crate::client_chain::waiting_for_state(&error) =>
+                    {
+                        blocks.next().await?;
+                    }
+                    result => break result?,
+                }
+            }
+        };
+        let floor = plan
+            .floor()
+            .ok_or(ClientOwnerError::Record("missing finalized planning root"))?;
+        let reservation = if let Some(gate) = approval {
+            let reservation = gate.reservation(network, provider);
+            gate.reserve(reservation, need)
+                .await
+                .map_err(|_| ClientOwnerError::Record("application funding denied"))?;
+            Some(reservation)
+        } else {
+            None
+        };
+        if let Some(bind) = before_sign.take() {
+            bind()?;
+        }
+        let assertion = self
+            .authenticator
+            .assert(Digest::from(*plan.payload_hash().as_bytes()))
+            .await?;
+        let Tx::Owner(reshape) = plan.authorize(kernel_auth(&self.public, &assertion)?)? else {
+            return Err(ClientOwnerError::Record("owner reshape"));
+        };
+        let mut bytes = vec![0; Reshape::MAX_ENCODED_SIZE];
+        let written = reshape.write_to(&mut bytes);
+        bytes.truncate(written);
+        let record = Record {
+            network: network.as_str().into(),
+            provider: provider.to_string(),
+            need,
+            reservation,
+            reshape: hex::encode(bytes),
+            state: FundingState::Pending,
+            floor_height: floor.0,
+            floor_payload: floor.1,
+        };
+        if let Some(reservation) = reservation {
+            let history = self.root.join("funding-intents");
+            self.root.durability().create_dir_all(&history)?;
+            let archive = history.join(format!("{}.json", hex::encode(reservation)));
+            if archive.try_exists()? {
+                return Err(ClientOwnerError::Record("reservation identity reused"));
+            }
+            self.write(&archive, &record)?;
+        }
+        self.write(&path, &record)?;
+        let result = self.finish(chain, network, &reshape, floor).await;
+        if matches!(result, Err(ClientOwnerError::InputsSpent)) {
+            for (found, mut record, _) in self.records()? {
                 if found == path {
-                    if record.state == FundingState::Pending {
-                        if reshape.outputs().as_slice()[0].delegation() != delegation
-                            || record.need != need
-                        {
-                            return Err(ClientOwnerError::Record(
-                                "pending funding differs from quote",
-                            ));
-                        }
-                        if let Some(gate) = approval {
-                            let reservation = record
-                                .reservation
-                                .ok_or(ClientOwnerError::Record("untagged pending funding"))?;
-                            if reservation != gate.reservation(network, provider) {
-                                return Err(ClientOwnerError::Record(
-                                    "funding reservation mismatch",
-                                ));
-                            }
-                            gate.recover(reservation, record.need).await.map_err(|_| {
-                                ClientOwnerError::Record("funding approval recovery denied")
-                            })?;
-                        }
-                        if let Some(bind) = before_sign.take() {
-                            bind()?;
-                        }
-                        let funding = match self
-                            .finish(
-                                chain,
-                                network,
-                                &reshape,
-                                (record.floor_height, record.floor_payload),
-                            )
-                            .await
-                        {
-                            Err(ClientOwnerError::InputsSpent) => {
-                                record.state = FundingState::Conflicted;
-                                self.write(&path, &record)?;
-                                return Err(ClientOwnerError::InputsSpent);
-                            }
-                            result => result?,
-                        };
-                        if record.need == need {
-                            return Ok(funding);
-                        }
-                    }
-                } else if record_network == network && record.state != FundingState::Conflicted {
-                    reserved.extend(reshape.inputs().iter().copied());
-                    reserved.insert(coin);
+                    record.state = FundingState::Conflicted;
+                    self.write(&path, &record)?;
                 }
             }
-            let plan = {
-                let mut blocks = chain.finalized_blocks().await?;
-                loop {
-                    match OwnerReshape::split_avoiding(
-                        chain, network, self.owner, need, delegation, &reserved,
-                    )
-                    .await
-                    {
-                        Err(CoinOwnerError::Query(
-                            QueryError::StateUnavailable(_) | QueryError::ChannelClosed,
-                        )) => blocks.next().await?,
-                        result => break result?,
-                    }
-                }
-            };
-            let floor = plan
-                .floor()
-                .ok_or(ClientOwnerError::Record("missing finalized planning root"))?;
-            let reservation = if let Some(gate) = approval {
-                let reservation = gate.reservation(network, provider);
-                gate.reserve(reservation, need)
-                    .await
-                    .map_err(|_| ClientOwnerError::Record("application funding denied"))?;
-                Some(reservation)
-            } else {
-                None
-            };
-            if let Some(bind) = before_sign.take() {
-                bind()?;
-            }
-            let assertion = self
-                .authenticator
-                .assert(Digest::from(*plan.payload_hash().as_bytes()))
-                .await?;
-            let Tx::Owner(reshape) = plan.authorize(kernel_auth(&self.public, &assertion)?)? else {
-                return Err(ClientOwnerError::Record("owner reshape"));
-            };
-            let mut bytes = vec![0; Reshape::MAX_ENCODED_SIZE];
-            let written = reshape.write_to(&mut bytes);
-            bytes.truncate(written);
-            let record = Record {
-                network: network.as_str().into(),
-                provider: provider.to_string(),
-                need,
-                reservation,
-                reshape: hex::encode(bytes),
-                state: FundingState::Pending,
-                floor_height: floor.0,
-                floor_payload: floor.1,
-            };
-            if let Some(reservation) = reservation {
-                let history = self.root.join("funding-intents");
-                self.root.durability().create_dir_all(&history)?;
-                let archive = history.join(format!("{}.json", hex::encode(reservation)));
-                if archive.try_exists()? {
-                    return Err(ClientOwnerError::Record("reservation identity reused"));
-                }
-                self.write(&archive, &record)?;
-            }
-            self.write(&path, &record)?;
-            let result = self.finish(chain, network, &reshape, floor).await;
-            if matches!(result, Err(ClientOwnerError::InputsSpent)) {
-                for (found, mut record, _) in self.records()? {
-                    if found == path {
-                        record.state = FundingState::Conflicted;
-                        self.write(&path, &record)?;
-                    }
-                }
-            }
-            result
-        })
-        .await
-        .map_err(|_| ClientOwnerError::Timeout(deadline.budget()))?
+        }
+        result
     }
 
     async fn finish(
@@ -615,17 +600,14 @@ impl ClientOwner {
         let mut submitted = false;
         let mut blocks = chain.finalized_blocks().await?;
         loop {
-            let keys = std::iter::once(coin)
-                .chain(reshape.inputs().iter().copied())
-                .map(ObjectKey::Coin)
-                .collect();
-            let snapshot = match chain.get_objects(keys).await {
-                Err(QueryError::StateUnavailable(_) | QueryError::ChannelClosed) => {
-                    blocks.next().await?;
-                    continue;
-                }
-                result => result?.ok_or(CoinOwnerError::NoSnapshot)?,
-            };
+            let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+                let keys = std::iter::once(coin)
+                    .chain(reshape.inputs().iter().copied())
+                    .map(ObjectKey::Coin)
+                    .collect();
+                chain.get_objects(keys)
+            })
+            .await?;
             if snapshot.network != network {
                 return Err(CoinOwnerError::Network.into());
             }
@@ -678,8 +660,4 @@ fn one_coin(coin: CoinId) -> Funding {
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "inventory class A/B/C: test timing fixtures pending their rollout"
-)]
 mod tests;

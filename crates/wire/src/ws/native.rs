@@ -14,7 +14,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::Request};
 
-use crate::clock::DefaultClock;
 use crate::mux::{MessagePipe, MuxConfig, MuxTransport, Role};
 use crate::transport::{AuthLevel, PeerIdentity, TransportContext};
 
@@ -217,9 +216,8 @@ where
     let pipe = WsPipe::new(ws)?;
     // HTTPS certificate validation does not establish a Hellas principal.
     // WebSocket connections carry no protocol service binding or exporter.
-    let transport = MuxTransport::spawn::<N, DefaultClock, _>(
+    let transport = MuxTransport::spawn::<N, _>(
         role,
-        DefaultClock,
         MuxConfig::default(),
         pipe,
         TransportContext::default(),
@@ -263,9 +261,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let pipe = WsPipe::new(ws)?;
-    Ok(MuxTransport::spawn::<NATIVE_MUX_N, DefaultClock, _>(
+    Ok(MuxTransport::spawn::<NATIVE_MUX_N, _>(
         Role::Server,
-        DefaultClock,
         MuxConfig::default(),
         pipe,
         TransportContext {
@@ -300,9 +297,8 @@ mod tests {
         let mut header = vec![0x82, 0x7f];
         header.extend_from_slice(&((crate::mux::MAX_KEYED_FRAME_BYTES + 1) as u64).to_be_bytes());
         remote.write_all(&header).await.unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), pipe.recv_message())
-            .await
-            .expect("the frame length is refused without waiting for any payload");
+        // The payload never arrives: the header alone must be refused.
+        let result = pipe.recv_message().await;
         assert!(matches!(result, Err(WsError::Ws(Error::Capacity(_)))));
     }
 
@@ -460,9 +456,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let transport = MuxTransport::spawn::<NATIVE_MUX_N, DefaultClock, _>(
+            let transport = MuxTransport::spawn::<NATIVE_MUX_N, _>(
                 Role::Client,
-                DefaultClock,
                 MuxConfig::default(),
                 WsPipe::new(ws).unwrap(),
                 TransportContext::default(),
@@ -627,9 +622,8 @@ mod tests {
             let ws = tokio_tungstenite::accept_async_with_config(stream, Some(websocket_config()))
                 .await
                 .unwrap();
-            let transport = MuxTransport::spawn::<NATIVE_MUX_N, DefaultClock, _>(
+            let transport = MuxTransport::spawn::<NATIVE_MUX_N, _>(
                 Role::Client,
-                DefaultClock,
                 MuxConfig::default(),
                 WsPipe::new(ws).unwrap(),
                 TransportContext::default(),

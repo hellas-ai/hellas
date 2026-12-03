@@ -50,7 +50,7 @@ impl Household {
             .build()
             .await;
         let root = node.caller(ROOT);
-        let now = node.clock.now();
+        let now = node.now;
         let [credential] = credentials::issue(
             credentials::Issuer::Store(&mut node.store, now),
             &root,
@@ -88,7 +88,7 @@ async fn submit(
             request.signature,
             &request.input,
             &PROVIDER.node_key(),
-            node.clock.now(),
+            node.now,
         )
         .await
 }
@@ -98,7 +98,7 @@ async fn run(node: &mut TestNode, caller: &AuthenticatedCaller, request: &Propos
             (caller, ids::FRIEND_GRANT),
             request.authorization.channel_id,
             request.work(),
-            node.clock.now(),
+            node.now,
         )
         .await
         .unwrap();
@@ -162,13 +162,13 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
     house
         .node
         .store
-        .configure_budget(budget, house.node.clock.now())
+        .configure_budget(budget, house.node.now)
         .await
         .unwrap();
     run(&mut house.node, &house.desktop, &desktop).await;
     run(&mut house.node, &house.laptop, &laptop).await;
     house.node.store.rotate().await.unwrap();
-    house.node.clock.set(UnixMillis(1001));
+    house.node.now = UnixMillis(1001);
     house.node = house.node.reopen().await;
     for node in ledger::path(house.node.store.state().ledger(), shared_budget()).unwrap() {
         assert_eq!(house.node.used(node, Meter::Requests), 2);
@@ -185,7 +185,7 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
             house.node.store.state().ledger().occupied(
                 node.key(),
                 Meter::Requests,
-                house.node.clock.now().0
+                house.node.now.0
             ),
             2
         );
@@ -213,7 +213,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
         .store
         .define(
             definition(ids::NEW_ALLOWANCE, FRIEND.principal()),
-            house.node.clock.now(),
+            house.node.now,
         )
         .await
         .unwrap();
@@ -234,7 +234,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
             resource: crate::grant_service::allowance_resource(authority(), ids::NEW_ALLOWANCE),
         });
     let root = house.node.caller(ROOT);
-    let now = house.node.clock.now();
+    let now = house.node.now;
     let expected = house
         .node
         .store
@@ -286,7 +286,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
     house
         .node
         .store
-        .configure_budget(budget, house.node.clock.now())
+        .configure_budget(budget, house.node.now)
         .await
         .unwrap();
     submit(&mut house.node, &house.desktop, &request)

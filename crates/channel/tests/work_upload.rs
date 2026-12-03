@@ -6,9 +6,9 @@ use hellas_channel::{
         setup::ReadyChannel,
         work::{PrivateRecord as _, WorkAuthorization, signing_hash, work_id},
     },
-    test_support::{channel::*, drive_upload, upload_frames},
+    test_support::{channel::*, context, drive_upload, upload_frames},
     work::{
-        ClientChannel as _, ClientService, JobProposal, PaidEndpoint, RunAdmission, WorkService,
+        ClientChannel as _, ClientService, JobProposal, RunAdmission, WorkService,
         admission::Cancellation,
     },
     work_store::{ChannelRecord, ChannelStore},
@@ -29,7 +29,10 @@ async fn service(root: &std::path::Path, ready: &ReadyChannel) -> (WorkService, 
     let journal = store_at(root, ready, hellas_kernel::Side::B, CURSOR).await;
     let node = journal.content_store();
     (
-        WorkService::new(PaidEndpoint::new(ready.clone(), journal, provider()).unwrap()),
+        WorkService::new(
+            context(),
+            endpoint(ready.clone(), journal, provider()).unwrap(),
+        ),
         node,
     )
 }
@@ -39,7 +42,7 @@ async fn proposal(
     mut input: PreparedInvocation,
     source: &(LocalStore, Scope),
 ) -> (ClientService, AcceptWorkRequest, Vec<u8>) {
-    let endpoint = PaidEndpoint::new(
+    let endpoint = hellas_channel::test_support::channel::endpoint(
         ready.clone(),
         store_at(root, ready, hellas_kernel::Side::A, CURSOR).await,
         client(),
@@ -104,13 +107,12 @@ async fn upload(
     }
 }
 async fn claims_released(service: &WorkService) {
-    tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+    async {
         while service.content_upload_count().await.unwrap() != 0 {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 async fn shutdown(service: WorkService, node: DiskStore) {
     assert_eq!(service.content_upload_count().await.unwrap(), 0);
@@ -285,7 +287,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
         panic!("work scope")
     };
     assert!(matches!(
-        service.accept(&request, None).await.outcome,
+        service.accept(&request, None).await.unwrap().outcome,
         Some(accept_work_response::Outcome::Refused(_))
     ));
     assert!(
@@ -382,7 +384,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
     }
     let connection = Cancellation::new();
     upload(&service, frames, &connection).await.unwrap();
-    let response = service.accept(&request, None).await;
+    let response = service.accept(&request, None).await.unwrap();
     caller
         .client()
         .await
@@ -468,7 +470,7 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
             .pins
             .is_empty()
     );
-    let response = service.accept(&request, None).await;
+    let response = service.accept(&request, None).await.unwrap();
     let work = caller
         .client()
         .await
@@ -540,7 +542,7 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
         "cached root and input complete on Open, without any payload transfer"
     );
     assert!(matches!(
-        service.accept(&next, None).await.outcome,
+        service.accept(&next, None).await.unwrap().outcome,
         Some(accept_work_response::Outcome::Accepted(_))
     ));
     connection.cancel();
@@ -643,7 +645,7 @@ async fn unseen_program_requires_complete_verified_source_and_asset_closure() {
             matches!(fault, "missing" | "corrupt"),
             "{fault}: {uploaded:?}"
         );
-        let response = service.accept(&request, None).await;
+        let response = service.accept(&request, None).await.unwrap();
         if matches!(fault, "missing" | "corrupt") {
             assert!(
                 matches!(
@@ -877,7 +879,7 @@ async fn a_valid_second_proposal_cannot_replace_the_first_completed_unaccepted_s
         .client()
         .await
         .unwrap()
-        .accepted(&service.accept(&first, None).await)
+        .accepted(&service.accept(&first, None).await.unwrap())
         .await
         .unwrap();
     assert!(
@@ -922,7 +924,7 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
         atomic::{AtomicUsize, Ordering},
     };
     for end in ["close", "cancel", "deadline"] {
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+        async {
             let root = tempfile::tempdir().unwrap();
             let ready = ready_of(&descriptor_with(fetch_policy()), CURSOR);
             let (service, node) = service(&root.path().join("provider"), &ready).await;
@@ -998,8 +1000,7 @@ async fn paid_upload_termination_cancels_a_blocked_ack_and_releases_its_ram() {
             assert_eq!(node.ram_pool().held(), 0);
             assert_eq!(node.stats().unwrap().outstanding, 0);
             assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
-        })
-        .await
-        .unwrap();
+        }
+        .await;
     }
 }

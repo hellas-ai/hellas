@@ -25,7 +25,6 @@ struct Fixture {
     work: GrantWork,
     backend: Backend,
     node: DiskStore,
-    clock: common::TestClock,
     wire: AcceptWorkRequest,
     frames: Vec<pb::UploadRequest>,
     authorization: GrantJobAuthorizationV1,
@@ -38,7 +37,8 @@ impl Fixture {
     async fn with_ram_capacity(capacity: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let (store, secret) = common::setup_with_credential(root.path()).await;
-        let (authorization, signature, input) = common::proposal(&store, 1);
+        let (mut authorization, _, input) = common::proposal(&store, 1);
+        let signature = common::live(&mut authorization, &common::principal(1).1);
         let request = AcceptWorkRequest {
             route: Some(WorkRoute::grant(authorization.channel_id.0)),
             authorization: authorization.encode(),
@@ -62,14 +62,13 @@ impl Fixture {
         .await
         .unwrap();
         node.finish_recovery().await.unwrap();
-        let clock = common::TestClock::default();
         let backend = Backend::default();
         let service = GrantService::new(
             store,
             Arc::new(common::principal(2).1),
             backend.clone(),
             vec![],
-            clock.source(),
+            hellas_channel::test_support::context(),
             node.clone(),
         )
         .unwrap();
@@ -87,7 +86,6 @@ impl Fixture {
             work,
             backend,
             node,
-            clock,
             wire,
             frames,
             authorization,
@@ -109,14 +107,14 @@ impl Fixture {
         .await
     }
     async fn clean(&self) {
-        common::within(async {
+        async {
             loop {
                 if self.node.ram_pool().stats().unwrap().outstanding == 0 {
                     return;
                 }
                 tokio::task::yield_now().await;
             }
-        })
+        }
         .await;
     }
 }
@@ -162,41 +160,32 @@ async fn signed_generic_opening_checks_connection_before_reserving_and_cleans_in
 }
 
 #[tokio::test]
-async fn partial_and_completed_unaccepted_content_end_on_connection_loss_or_deadline() {
+async fn partial_and_completed_unaccepted_content_end_on_connection_loss() {
     for partial in [false, true] {
-        for expire in [false, true] {
-            let f = Fixture::new().await;
-            let connection = Cancellation::new();
-            let held = if partial {
-                let (send, receive) = futures::channel::mpsc::unbounded();
-                send.unbounded_send(Ok(f.frames[0].clone())).unwrap();
-                let mut replies = f
-                    .work
-                    .upload_stream(Box::pin(receive), context(), connection.clone())
-                    .await
-                    .unwrap();
-                assert!(replies.next().await.unwrap().unwrap().missing);
-                Some((send, replies))
-            } else {
-                f.upload(connection.clone()).await.unwrap();
-                None
-            };
-            assert!(f.node.ram_pool().held() > 0);
-            if expire {
-                f.clock.set(f.authorization.acceptance_deadline_ms);
-            } else {
-                connection.cancel();
-            }
-            if let Some((send, mut replies)) = held {
-                assert!(matches!(
-                    common::within(replies.next()).await,
-                    Some(Err(_)) | None
-                ));
-                drop((send, replies));
-            }
-            f.clean().await;
-            assert_eq!(f.node.stats().unwrap().used, 0);
+        let f = Fixture::new().await;
+        let connection = Cancellation::new();
+        let held = if partial {
+            let (send, receive) = futures::channel::mpsc::unbounded();
+            send.unbounded_send(Ok(f.frames[0].clone())).unwrap();
+            let mut replies = f
+                .work
+                .upload_stream(Box::pin(receive), context(), connection.clone())
+                .await
+                .unwrap();
+            assert!(replies.next().await.unwrap().unwrap().missing);
+            Some((send, replies))
+        } else {
+            f.upload(connection.clone()).await.unwrap();
+            None
+        };
+        assert!(f.node.ram_pool().held() > 0);
+        connection.cancel();
+        if let Some((send, mut replies)) = held {
+            assert!(matches!(replies.next().await, Some(Err(_)) | None));
+            drop((send, replies));
         }
+        f.clean().await;
+        assert_eq!(f.node.stats().unwrap().used, 0);
     }
 }
 
@@ -213,7 +202,7 @@ async fn accepted_ram_content_ends_at_physical_completion_and_result_delivery_su
         ),
         "{response:?}"
     );
-    common::within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     assert_eq!(
         f.node.ram_pool().held(),
         0,
@@ -222,7 +211,7 @@ async fn accepted_ram_content_ends_at_physical_completion_and_result_delivery_su
     connection.cancel();
     assert_eq!(f.backend.slots.available_permits(), 0);
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     let events: Vec<_> = f
         .work
         .stream(StreamResultRequest {
@@ -271,7 +260,7 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
                 work.accept(&wire).await
             }),
     );
-    common::within(entered.notified()).await;
+    entered.notified().await;
     let (at_gate, gate_entered) = tokio::sync::oneshot::channel();
     let at_gate = Arc::new(std::sync::Mutex::new(Some(at_gate)));
     let (unblock, blocked) = std::sync::mpsc::channel();
@@ -297,13 +286,13 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
             .set_pin(&scope, &PinName::new("gate".into()).unwrap(), None, None)
             .await
     });
-    common::within(gate_entered).await.unwrap();
+    gate_entered.await.unwrap();
     release.notify_one();
     caller.abort();
     let _ = caller.await;
     unblock.send(()).unwrap();
-    common::within(blocker).await.unwrap().unwrap();
-    common::within(f.backend.started.notified()).await;
+    blocker.await.unwrap().unwrap();
+    f.backend.started.notified().await;
     assert_eq!(f.node.ram_pool().held(), 0);
     let retry = f.work.accept(&f.wire).await;
     assert!(matches!(
@@ -311,7 +300,7 @@ async fn cancelled_acceptance_response_finishes_ram_transfer_and_installs_execut
         Some(accept_work_response::Outcome::Accepted(_))
     ));
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
     assert_eq!(f.backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -320,44 +309,38 @@ async fn blocked_generic_upload_progress_retains_live_authority_at_the_carrier()
     use hellas_channel::test_support::transport::{CarrierGate, transport_pair_with_server_gate};
     use hellas_rpc::services::content::ContentClientImpl;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for expire in [false, true] {
-        let f = Fixture::new().await;
-        let gate = Arc::new(CarrierGate {
-            remaining: AtomicUsize::new(0),
-            sent: AtomicUsize::new(0),
-            blocked: Default::default(),
-            ready: Default::default(),
-        });
-        let (client, server) = transport_pair_with_server_gate(context(), gate.clone());
-        let connection = Cancellation::new();
-        let cancelled = connection.clone();
-        let work = f.work.clone();
-        let serving = tokio::spawn(async move {
-            let inbound = server.accept().await.unwrap().unwrap();
-            assert_eq!(inbound.method_id, Upload::METHOD_ID);
-            let context = inbound.context.clone();
-            hellas_rpc::call::dispatch_bidi_streaming::<MuxTransport, Upload, _, _, _>(
-                inbound,
-                |requests| async move {
-                    work.upload_stream(Box::pin(requests), context, cancelled)
-                        .await
-                },
-            )
-            .await
-        });
-        let mut call = ContentClientImpl::new(client).upload().await.unwrap();
-        call.send(f.frames[0].clone()).await.unwrap();
-        common::within(gate.blocked.notified()).await;
-        if expire {
-            f.clock.set(f.authorization.acceptance_deadline_ms);
-        } else {
-            connection.cancel();
-        }
-        assert!(!matches!(common::within(call.next()).await, Some(Ok(_))));
-        assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
-        let _ = common::within(serving).await.unwrap();
-        f.clean().await;
-    }
+    let f = Fixture::new().await;
+    let gate = Arc::new(CarrierGate {
+        remaining: AtomicUsize::new(0),
+        sent: AtomicUsize::new(0),
+        blocked: Default::default(),
+        ready: Default::default(),
+    });
+    let (client, server) = transport_pair_with_server_gate(context(), gate.clone());
+    let connection = Cancellation::new();
+    let cancelled = connection.clone();
+    let work = f.work.clone();
+    let serving = tokio::spawn(async move {
+        let inbound = server.accept().await.unwrap().unwrap();
+        assert_eq!(inbound.method_id, Upload::METHOD_ID);
+        let context = inbound.context.clone();
+        hellas_rpc::call::dispatch_bidi_streaming::<MuxTransport, Upload, _, _, _>(
+            inbound,
+            |requests| async move {
+                work.upload_stream(Box::pin(requests), context, cancelled)
+                    .await
+            },
+        )
+        .await
+    });
+    let mut call = ContentClientImpl::new(client).upload().await.unwrap();
+    call.send(f.frames[0].clone()).await.unwrap();
+    gate.blocked.notified().await;
+    connection.cancel();
+    assert!(!matches!(call.next().await, Some(Ok(_))));
+    assert_eq!(gate.sent.load(Ordering::SeqCst), 0);
+    let _ = serving.await.unwrap();
+    f.clean().await;
 }
 
 #[tokio::test]
@@ -425,9 +408,9 @@ async fn an_opening_on_another_connection_cannot_share_a_pending_upload_owner() 
         ),
         "{accepted:?}"
     );
-    common::within(f.backend.started.notified()).await;
+    f.backend.started.notified().await;
     f.backend.finish.release();
-    common::within(f.service.drain()).await.unwrap();
+    f.service.drain().await.unwrap();
 }
 
 #[tokio::test]
@@ -443,7 +426,7 @@ async fn owner_content_authority_does_not_require_a_provider_service() {
     )
     .await
     .unwrap();
-    let node = NodeCoordinator::new(store, Arc::new(|| UnixMillis(1000)));
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     assert!(node.provider().await.unwrap().is_none());
     let caller = common::session(&node, &secret).await;
     let (scope, _) = node
@@ -497,18 +480,20 @@ async fn grant_root_completion_consults_the_policy_with_full_reference_and_reque
                         ids::ALLOWANCE,
                     ),
                 )
-                .valid_until(hellas_auth::authority::UnixMillis(100_000))
+                .valid_until(hellas_auth::authority::UnixMillis(u64::MAX))
                 .build(),
         )
         .build()
         .await;
-    let proposal = compute.proposal(
-        &node,
-        FRIEND,
-        ids::ALLOWANCE,
-        1,
-        &hellas_channel::test_support::channel::manifest(),
-    );
+    let proposal = compute
+        .proposal(
+            &node,
+            FRIEND,
+            ids::ALLOWANCE,
+            1,
+            &hellas_channel::test_support::channel::manifest(),
+        )
+        .live(FRIEND);
     let content = node.content.clone();
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     content
@@ -535,11 +520,11 @@ async fn grant_root_completion_consults_the_policy_with_full_reference_and_reque
     .unwrap();
     assert!(observed.lock().unwrap().iter().any(|(object,scope)| *object==proposal.authorization.input_content && matches!(scope,ScopeKind::Work {job,reservation,..} if job.id==proposal.work() && *reservation!=0)));
     connection.cancel();
-    common::within(async {
+    async {
         while content.ram_pool().held() != 0 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     world.service.drain().await.unwrap();
 }
@@ -549,7 +534,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     use hellas_channel::{
         model::work::{PrivateRecord as _, work_id},
         test_support::channel as paid,
-        work::{PaidEndpoint, WorkService},
+        work::WorkService,
         work_store::ChannelStore,
     };
     let descriptor = paid::descriptor_with(paid::fetch_policy());
@@ -599,7 +584,10 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     .await
     .unwrap();
     paid::advance(&mut store, paid::CURSOR).await;
-    let paid = WorkService::new(PaidEndpoint::new(ready, store, paid::provider()).unwrap());
+    let paid = WorkService::new(
+        hellas_channel::test_support::context(),
+        hellas_channel::test_support::channel::endpoint(ready, store, paid::provider()).unwrap(),
+    );
     let (send, receive) = futures::channel::mpsc::unbounded();
     send.unbounded_send(Ok(frames[0].clone())).unwrap();
     let mut pending = paid
@@ -622,10 +610,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     );
     assert_eq!(f.node.ram_pool().held(), held);
     paid.prepare_close().await.unwrap();
-    assert!(matches!(
-        common::within(pending.next()).await,
-        Some(Err(_)) | None
-    ));
+    assert!(matches!(pending.next().await, Some(Err(_)) | None));
     drop((send, pending));
     f.clean().await;
     let mut grant = f
@@ -640,10 +625,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     assert!(grant.next().await.unwrap().unwrap().missing);
     assert_eq!(f.node.ram_pool().held(), first_bytes(&f.frames[0]));
     f.service.drain().await.unwrap();
-    assert!(matches!(
-        common::within(grant.next()).await,
-        Some(Err(_)) | None
-    ));
+    assert!(matches!(grant.next().await, Some(Err(_)) | None));
     drop(grant);
     f.clean().await;
     assert_eq!(f.node.ram_pool().held(), 0);

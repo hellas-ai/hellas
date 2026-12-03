@@ -187,6 +187,7 @@ pub fn advance_setup<'a, C, T, V>(
     sink: &'a T,
     channel: &'a mut C,
     verifier: &'a V,
+    now: std::time::SystemTime,
 ) -> impl std::future::Future<Output = Result<SetupAdvance, SetupDriveError>> + 'a
 where
     C: SetupChannel,
@@ -195,7 +196,7 @@ where
 {
     // Construct the driver outside its caller's poll frame. Its bounded
     // kernel witnesses and journal futures are too large to compose inline.
-    Box::pin(advance_setup_inner(read, sink, channel, verifier))
+    Box::pin(advance_setup_inner(read, sink, channel, verifier, now))
 }
 
 async fn advance_setup_inner<C, T, V>(
@@ -203,6 +204,7 @@ async fn advance_setup_inner<C, T, V>(
     sink: &T,
     channel: &mut C,
     verifier: &V,
+    now: std::time::SystemTime,
 ) -> Result<SetupAdvance, SetupDriveError>
 where
     C: SetupChannel,
@@ -242,7 +244,7 @@ where
         // A restart reaches a completed setup here. The origin is on the
         // disk; what the edge is worth is read now, because it is
         // the one number every close this mount builds has to distribute.
-        let channel = mount(&store, verifier, origin, read).await?;
+        let channel = mount(&store, verifier, origin, read, now).await?;
         return Ok(SetupAdvance {
             progress: SetupProgress::Complete(origin),
             mounted: Some(channel),
@@ -284,7 +286,7 @@ where
                     verifier,
                 )
                 .await?;
-            let channel = mount(&store, verifier, origin, read).await?;
+            let channel = mount(&store, verifier, origin, read, now).await?;
             Ok(SetupAdvance {
                 progress: SetupProgress::Complete(origin),
                 mounted: Some(channel),
@@ -332,6 +334,7 @@ fn mount<'a, V: SigVerifier>(
     verifier: &'a V,
     origin: SetupOrigin,
     read: &'a FinalizedSetup,
+    now: std::time::SystemTime,
 ) -> impl std::future::Future<Output = Result<ChannelStore, SetupDriveError>> + 'a {
     Box::pin(async move {
         let descriptor = store
@@ -351,7 +354,7 @@ fn mount<'a, V: SigVerifier>(
         // A channel consumed while this endpoint was away mounts frozen; its
         // watcher then recovers the Close from the blocks it missed.
         if observed.payment.is_some() {
-            observe(&mut channel, &observed, verifier).await?;
+            observe(&mut channel, &observed, verifier, now).await?;
         } else {
             crate::work_close::observe_absence(&mut channel, origin.edge, &observed, verifier)
                 .await?;

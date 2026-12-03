@@ -35,7 +35,9 @@ impl WorkBackend for Controlled {
                 .reserve(async { self.try_admit(&backend, caller) })
                 .await?
                 .into_parts_and_admission();
-            let _running = admission.dispatch().await?;
+            let _running = admission
+                .dispatch(hellas_channel::test_support::current())
+                .await?;
             return Ok(
                 OutputStream::new(&prepared.request, &self.backend.signer, 65536)
                     .unwrap()
@@ -59,7 +61,7 @@ async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
 }
 
 async fn paid_concurrency(cancel: bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    async {
         let fixture = PaidFixture::new();
         let provider = fixture.provider().await;
         let (started, mut starts) = mpsc::unbounded_channel();
@@ -91,7 +93,8 @@ async fn paid_concurrency(cancel: bool) {
             )
             .await
             .unwrap();
-        let mount = crate::work_router::WorkRouter::payment(mount);
+        let mount =
+            crate::work_router::WorkRouter::payment(mount, hellas_channel::test_support::context());
         let (bundle, producer) = enrollment(server.id());
         let trust = hellas_client::ProviderTrustAnchor::new(
             bundle.content_id(),
@@ -146,6 +149,7 @@ async fn paid_concurrency(cancel: bool) {
                 expected_price: PRICE,
                 acceptance: Default::default(),
                 timeout: None,
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             descriptor: fixture.descriptor.clone(),
             policy: fixture.policy.clone(),
@@ -154,6 +158,7 @@ async fn paid_concurrency(cancel: bool) {
                 server.bound_sockets(),
                 endpoint.clone(),
                 trust,
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )),
             client,
             observer: None,
@@ -169,7 +174,7 @@ async fn paid_concurrency(cancel: bool) {
         )
         .unwrap();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
-        let jobs = Arc::new(hellas_gateway::jobs::Jobs::default());
+        let jobs = crate::test_support::jobs();
         let mut request_jobs = Vec::new();
         let mut tasks = Vec::new();
         let mut streams = Vec::new();
@@ -299,9 +304,8 @@ async fn paid_concurrency(cancel: bool) {
         server.close().await;
         serving.abort();
         let _ = serving.await;
-    })
-    .await
-    .unwrap();
+    }
+    .await;
 }
 
 #[tokio::test]
@@ -396,7 +400,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
 
 #[tokio::test]
 async fn gateway_retires_an_idle_paid_channel_after_close() {
-    hellas_authority::test_support::within(retire_closed_paid_channel()).await;
+    retire_closed_paid_channel().await;
 }
 
 async fn retire_closed_paid_channel() {
@@ -418,6 +422,7 @@ async fn retire_closed_paid_channel() {
         )]
         .into(),
         Arc::new(ProducerSigningKey::from_secret_bytes([1; 32]).unwrap()),
+        hellas_channel::test_support::context(),
     );
     // Close the idle retained channel through its real journal and endpoint.
     cached
@@ -503,6 +508,7 @@ pub(crate) async fn cached_paid_backend() -> (
         expected_price: PRICE,
         acceptance: Default::default(),
         timeout: None,
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     let owner = Arc::new(
         crate::client_owner::ClientOwner::new(
@@ -531,6 +537,7 @@ pub(crate) async fn cached_paid_backend() -> (
             vec![],
             endpoint.clone(),
             options.trust(),
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         )),
         args: options,
         descriptor: fixture.descriptor.clone(),

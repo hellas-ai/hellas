@@ -5,6 +5,7 @@ use hellas_auth::test_support::{
 };
 use hellas_authority::node::NodeCoordinator;
 use hellas_authority::work_store::grant::NodeStore;
+use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
 use hellas_channel::work::{
     BackendFault, WorkBackend,
@@ -106,7 +107,7 @@ impl WorkBackend for HostCompute {
                 )
             })
             .await?
-            .dispatch()
+            .dispatch(hellas_channel::test_support::current())
             .await?;
         self.0
             .calls
@@ -325,10 +326,7 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
             if self.funded_held.load(std::sync::atomic::Ordering::SeqCst) {
                 self.unavailable
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(WireStatus::new(
-                    hellas_wire::WireCode::Unavailable,
-                    "held funded-offer read",
-                ));
+                return Err(ChainNotReady::StaleTip.into_status());
             }
             let step = self
                 .funding_refusal
@@ -405,8 +403,7 @@ impl Provider {
         )
         .await
         .unwrap();
-        let authority =
-            NodeCoordinator::new(store, Arc::new(|| UnixMillis::now().unwrap_or_default()));
+        let authority = NodeCoordinator::new(store, hellas_channel::test_support::context());
         let key = Arc::new(ProducerSigningKey::from_secret_bytes([2; 32]).unwrap());
         let content = hellas_channel::test_support::channel::content_store(root).await;
         let grants = hellas_authority::grant_service::GrantService::from_node(
@@ -455,6 +452,7 @@ impl Provider {
             WorkRunnerConfig {
                 chain: config.chain.clone(),
                 settlement_key: provider_settlement(),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             work.clone(),
             setup.clone(),
@@ -486,7 +484,11 @@ impl Provider {
             funding_refusal: funding_refusal.clone(),
             funding_requests: funding_requests.clone(),
         };
-        let router = WorkRouter::both(work, grants.clone());
+        let router = WorkRouter::both(
+            work,
+            grants.clone(),
+            hellas_channel::test_support::context(),
+        );
         let open = Arc::new(hellas_sdk::ProviderOpen::new(key, enrollment.clone(), None).unwrap());
         let server = endpoint.clone();
         let serving = tokio::spawn(async move {
@@ -579,10 +581,7 @@ impl Provider {
     }
     async fn shutdown(mut self) {
         self.endpoint.close().await;
-        tokio::time::timeout(Duration::from_secs(30), self.clock.shutdown())
-            .await
-            .unwrap()
-            .unwrap();
+        self.clock.shutdown().await.unwrap();
         self.serving.await.unwrap();
         self.content.close().await;
     }
@@ -795,20 +794,17 @@ async fn compute_and_settle_inner(
     provider
         .offer_held
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut unavailable_args = options.clone();
-    unavailable_args.timeout = Some(Duration::from_millis(100));
-    let started = tokio::time::Instant::now();
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        hellas_sdk::paid_client::request_paid_quote(
-            &unavailable_args,
-            endpoint,
-            key,
-            FRIEND.principal(),
-        ),
+    let budget = Duration::from_millis(100);
+    let context = hellas_channel::test_support::context();
+    let started = context.current();
+    let error = hellas_sdk::paid_client::request_paid_quote(
+        &options,
+        endpoint,
+        key,
+        FRIEND.principal(),
+        Some(started + budget),
     )
     .await
-    .unwrap()
     .unwrap_err();
     assert!(
         matches!(
@@ -819,7 +815,8 @@ async fn compute_and_settle_inner(
         ),
         "bounded quote expiry: {error}"
     );
-    assert!(started.elapsed() >= unavailable_args.timeout.unwrap());
+    let elapsed = context.current().duration_since(started).unwrap();
+    assert!(elapsed >= budget);
     provider
         .offer_held
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -843,6 +840,10 @@ async fn compute_and_settle_inner(
     .await
     .unwrap_err();
     assert_eq!(error.code(), hellas_wire::WireCode::Unavailable);
+    assert_eq!(
+        ChainNotReady::from_status(&error),
+        Some(ChainNotReady::StaleTip)
+    );
     assert!(
         provider
             .unavailable
@@ -1747,14 +1748,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         OfferRefusalCode::NeedsFunding,
     );
     let delegate = keys[0].party_key().into();
-    let stake = devnet
-        .light_client(0)
-        .get_holdings(delegate, None)
-        .await
-        .unwrap()
-        .unwrap()
-        .delegated_coins(delegate)[0]
-        .0;
+    let stake = devnet.holdings(0, delegate).await.delegated_coins(delegate)[0].0;
     // The provider's own settlement key cannot buy from it, so its stake
     // never funds a client side.
     refused(
@@ -2162,7 +2156,7 @@ fn grant_composition<'a>(
         let credential =
             common_node::execution_credential(&node, secret, subject, definition.id).await;
         let caller = hellas_authority::test_support::session(&node, secret).await;
-        let now = UnixMillis::now().unwrap();
+        let now = hellas_channel::test_support::now();
         let signed = SignedOffer::sign(
             Offer {
                 network: hellas_authority::model::grant::grant_network(),
@@ -2203,6 +2197,7 @@ fn grant_composition<'a>(
             }),
             journal_root: location.clone(),
             control_timeout: Duration::from_secs(10),
+            context: std::sync::Arc::new(hellas_channel::test_support::context()),
         };
         let transport = bind_paid_endpoint(iroh::SecretKey::generate())
             .await
@@ -2279,6 +2274,7 @@ async fn finish(case: Box<Case>) {
             ..Default::default()
         },
         timeout: Some(Duration::from_secs(120)),
+        context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
     compute_and_settle(
         &mut devnet,
@@ -2310,15 +2306,15 @@ async fn finish(case: Box<Case>) {
     assert_eq!(held.iter().filter(|(_, v)| *v == 12).count(), 3);
     assert_eq!(held.iter().filter(|(_, v)| *v == CREDITED).count(), 1);
     let transport = connect_offer(&endpoint, &provider).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    async {
         loop {
             let response = hellas_rpc::call::unary::<_,hellas_rpc::services::work_setup::ExchangeSetup>(
                 &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
             ).await.unwrap();
             if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
-            tokio::time::sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
+            hellas_channel::test_support::context().sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
-    }).await.expect("the unanswered offer durably expires at its horizon");
+    }.await;
     drop(transport);
     let port = provider.port();
     provider.shutdown().await;
@@ -2374,12 +2370,11 @@ async fn finish(case: Box<Case>) {
     );
     let mut fresh = include_submissions(&mut devnet, async {
         tokio::pin!(open);
-        tokio::time::timeout(hellas_chain::node::RECOVERY_TIMEOUT, async {
-            tokio::select! {
-                result = &mut open => panic!("session ended before funded offer recovery: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
-                () = async { while provider.unavailable.load(std::sync::atomic::Ordering::SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
-            }
-        }).await.expect("one session retries its funded offer while the provider source is unavailable");
+        // One session retries its funded offer while the provider source is unavailable.
+        tokio::select! {
+            result = &mut open => panic!("session ended before funded offer recovery: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
+            () = async { while provider.unavailable.load(std::sync::atomic::Ordering::SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
+        }
         provider.funding_refusal.store(1, std::sync::atomic::Ordering::SeqCst);
         provider.funded_held.store(false, std::sync::atomic::Ordering::SeqCst);
         open.await

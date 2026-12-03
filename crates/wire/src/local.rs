@@ -11,9 +11,9 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::{sync::oneshot, task::JoinHandle};
 
+use crate::TransportContext;
 use crate::framed::{DEFAULT_MAX_MESSAGE_BYTES, LengthDelimitedMessagePipe};
 use crate::mux::{MuxConfig, MuxTransport, Role};
-use crate::{DefaultClock, TransportContext};
 
 #[cfg(windows)]
 pub use crate::pipe::{LocalControlServer, connect, connect_stream, pipe_name};
@@ -35,9 +35,8 @@ pub fn transport<S>(stream: S, role: Role, context: TransportContext) -> io::Res
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    Ok(MuxTransport::spawn::<LOCAL_MUX_SLOTS, _, _>(
+    Ok(MuxTransport::spawn::<LOCAL_MUX_SLOTS, _>(
         role,
-        DefaultClock,
         MuxConfig::default(),
         LengthDelimitedMessagePipe::new(stream, DEFAULT_MAX_MESSAGE_BYTES)?,
         context,

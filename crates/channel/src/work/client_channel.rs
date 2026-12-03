@@ -12,37 +12,17 @@ pub trait ClientChannel: Send {
     ) -> impl core::future::Future<
         Output = Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError>,
     > + Send;
-
-    /// Commits one payment before its certificate leaves the endpoint.
-    /// Shared clients wait for fresh observation before signing new money.
-    fn payment(
-        &mut self,
-        work_id: Digest,
-    ) -> impl core::future::Future<Output = Result<AdmitCertificateRequest, PaymentError>> + Send
-    {
-        async move { self.client().await?.pay(work_id).await }
-    }
-
-    /// Applies one certified read under the channel's driver.
-    fn observe(
-        &mut self,
-        observed: &ObservedChannel<'_>,
-    ) -> impl core::future::Future<Output = Result<u64, CatchUpError>> + Send;
 }
 
 impl ClientChannel for PaidEndpoint {
     async fn client(&mut self) -> Result<impl DerefMut<Target = Self> + Send, EndpointError> {
         Ok(self)
     }
-
-    async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
-        Ok(PaidEndpoint::observe(self, observed).await?.cursor().0)
-    }
 }
 
 /// Shared journal access. The session owner serializes proposal and payment
 /// exchanges; result collectors and the observer take only short journal locks.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientService {
     pub(super) worker: WorkService,
 }
@@ -55,9 +35,9 @@ impl ClientService {
 
     /// Starts sharing an already opened journal with its observer.
     #[must_use]
-    pub fn new(mut endpoint: PaidEndpoint) -> Self {
+    pub fn new(context: commonware_runtime::tokio::Context, mut endpoint: PaidEndpoint) -> Self {
         endpoint.require_observer();
-        WorkService::new(endpoint).payer()
+        WorkService::new(context, endpoint).payer()
     }
 
     /// Serve jobs for the opposite payment lane using this session's journal.
@@ -85,9 +65,10 @@ impl ClientService {
         let mut guard = admission::CancelOnFailure(vec![cancellation.clone()]);
         let proposal = proposal.clone();
         let content = content.clone();
+        let now = self.worker.context.current();
         let result = tokio::spawn(async move {
             endpoint
-                .propose_owned(&proposal, &content, &cancellation, proposed.as_deref())
+                .propose_owned(&proposal, &content, &cancellation, proposed.as_deref(), now)
                 .await
         })
         .await
@@ -142,29 +123,29 @@ impl ClientService {
     pub async fn readiness(&self) -> Result<ReadyChannel, EndpointError> {
         self.worker.readiness().await
     }
-}
 
-impl ClientChannel for ClientService {
-    async fn client(
+    /// Commits one payment before its certificate leaves the endpoint,
+    /// after waiting for a fresh observation before signing new money.
+    pub async fn payment(
         &mut self,
-    ) -> Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError> {
-        self.worker.endpoint().await
-    }
-
-    async fn payment(&mut self, work_id: Digest) -> Result<AdmitCertificateRequest, PaymentError> {
+        work_id: Digest,
+    ) -> Result<AdmitCertificateRequest, PaymentError> {
+        // Announced when the call ends, so its own wait never wakes it.
+        let _changed = self.worker.endpoint.announce();
         loop {
-            let changed = self.worker.changed.notified();
+            let changed = self.worker.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = self.worker.endpoint().await?;
+            let now = self.worker.context.current();
             let waiting = endpoint.state().payment(work_id).is_none()
                 && !endpoint.state().is_closing()
                 && matches!(
-                    endpoint.observation.check(),
+                    endpoint.observation.check(now),
                     Err(EndpointError::ObservationStale)
                 );
             if !waiting {
-                return endpoint.pay(work_id).await;
+                return endpoint.pay(work_id, now).await;
             }
             // Result verification can outlast a confirmation. Let the observer
             // renew it before signing, without holding its journal lock.
@@ -173,12 +154,45 @@ impl ClientChannel for ClientService {
         }
     }
 
-    async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
+    /// Applies one certified read under the channel's driver.
+    pub async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
         self.worker
             .drive()
             .map_err(|_| CatchUpError::Busy)?
             .observe(observed)
             .await
+    }
+}
+
+impl ClientChannel for ClientService {
+    async fn client(
+        &mut self,
+    ) -> Result<impl DerefMut<Target = PaidEndpoint> + Send, EndpointError> {
+        let changed = self.worker.endpoint.announce();
+        Ok(Announced {
+            endpoint: self.worker.endpoint().await?,
+            _changed: changed,
+        })
+    }
+}
+
+/// Raw journal access that wakes the channel's waiters when released.
+/// Fields drop in order: the lock is released before the wake.
+struct Announced<'a> {
+    endpoint: crate::endpoint_lock::EndpointGuard<'a, PaidEndpoint>,
+    _changed: crate::endpoint_lock::ChangeNotification,
+}
+
+impl Deref for Announced<'_> {
+    type Target = PaidEndpoint;
+    fn deref(&self) -> &PaidEndpoint {
+        &self.endpoint
+    }
+}
+
+impl DerefMut for Announced<'_> {
+    fn deref_mut(&mut self) -> &mut PaidEndpoint {
+        &mut self.endpoint
     }
 }
 
@@ -250,8 +264,10 @@ mod proposal_tests {
         .unwrap();
         content.finish_recovery().await.unwrap();
         fixture::advance(&mut store, fixture::CURSOR).await;
-        let service =
-            ClientService::new(PaidEndpoint::new(ready.clone(), store, fixture::client()).unwrap());
+        let service = ClientService::new(
+            crate::test_support::context(),
+            fixture::endpoint(ready.clone(), store, fixture::client()).unwrap(),
+        );
         (service, content, capacity)
     }
 
@@ -370,9 +386,7 @@ mod proposal_tests {
         let hold = tokio::spawn(async move {
             holding.pins(&bound, "", Cursor::default()).await.unwrap();
         });
-        waiting
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
+        waiting.recv().unwrap();
         let observer = client.observer();
         let proposal = JobProposal {
             prepared_input: fixture::bundle(1),
@@ -387,13 +401,7 @@ mod proposal_tests {
         );
         release.send(()).unwrap();
         hold.await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(crate::test_support::HANG_GUARD, observed)
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        assert_eq!(observed.await.unwrap(), 0);
         assert_eq!(node.stats().unwrap().used, 0);
         assert_eq!(node.stats().unwrap().outstanding, 0);
         assert_eq!(node.ram_pool().held(), 0);

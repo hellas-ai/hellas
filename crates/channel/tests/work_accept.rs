@@ -7,7 +7,6 @@
 //! transport, so the request is framed, routed by method id, decoded,
 //! and answered rather than handed to a function.
 
-use hellas_channel::test_support::HANG_GUARD;
 use hellas_private::StoreLocation;
 use std::sync::Arc;
 use support::temp;
@@ -22,9 +21,11 @@ use hellas_channel::model::work::{
 use hellas_channel::test_support::channel::accept_uploaded_service;
 use hellas_channel::test_support::channel::{
     CURSOR, PRICE, SALT, advance, bundle, bundle_bytes, channel_policy, client, deadlines,
-    descriptor, descriptor_with as descriptor_with_policy, fixed_price, invocation_request,
-    manifest, network, origin, payload_at, payment_terms, provider, signer, work_policy,
+    descriptor, descriptor_with as descriptor_with_policy, endpoint, fixed_price,
+    invocation_request, manifest, network, origin, payload_at, payment_terms, provider, signer,
+    work_policy,
 };
+use hellas_channel::test_support::context;
 use hellas_channel::work::{
     ClientChannel as _, ClientService, CloseEndpoint, EndpointError, JobProposal, PaidEndpoint,
     ProposeError, WorkRefusal, WorkService, propose_work,
@@ -94,7 +95,7 @@ async fn at_height(mut store: ChannelStore, height: u64) -> ChannelStore {
 }
 
 async fn raw_client_endpoint(root: &std::path::Path) -> PaidEndpoint {
-    match PaidEndpoint::new(
+    match endpoint(
         ready(),
         store_at_cursor(root, hellas_kernel::Side::A).await,
         client(),
@@ -110,12 +111,12 @@ async fn client_endpoint(root: &std::path::Path) -> ClientService {
 }
 
 async fn provider_service(root: &std::path::Path) -> WorkService {
-    match PaidEndpoint::new(
+    match endpoint(
         ready(),
         store_at_cursor(root, hellas_kernel::Side::B).await,
         provider(),
     ) {
-        Ok(endpoint) => WorkService::new(endpoint),
+        Ok(endpoint) => WorkService::new(context(), endpoint),
         Err(error) => panic!("the fixture provider endpoint binds: {error}"),
     }
 }
@@ -176,7 +177,7 @@ async fn accept_seeded(service: &WorkService, request: &AcceptWorkRequest) -> Ac
         )
         .await;
     }
-    service.accept(&wire, None).await
+    service.accept(&wire, None).await.unwrap()
 }
 
 // ── The prepared inputs a job executes from ───────────────────────────
@@ -318,7 +319,7 @@ async fn serve_waiting_accept(
             tokio::pin!(accept);
             assert!(futures::poll!(&mut accept).is_pending());
             waiting.wait().await;
-            Ok(accept.await)
+            accept.await
         },
     )
     .await
@@ -370,9 +371,9 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
     let b_root = temp();
     let a = fixture::store_at(a_root.path(), &ready, Side::A, 0).await;
     let b = fixture::store_at(b_root.path(), &ready, Side::B, 0).await;
-    let mut payer_a = ClientService::new(PaidEndpoint::new(ready.clone(), a, client()).unwrap());
+    let mut payer_a = ClientService::new(context(), endpoint(ready.clone(), a, client()).unwrap());
     let worker_a = payer_a.worker();
-    let worker_b = WorkService::new(PaidEndpoint::new(ready.clone(), b, provider()).unwrap());
+    let worker_b = WorkService::new(context(), endpoint(ready.clone(), b, provider()).unwrap());
     let mut payer_b = worker_b.payer();
     let observers = [payer_a.observer(), payer_b.observer()];
     let mut drivers = [observers[0].drive().unwrap(), observers[1].drive().unwrap()];
@@ -401,10 +402,8 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
         )
         .await;
     }
-    tokio::time::pause();
-    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE).await;
-    tokio::time::resume();
     for observer in &observers {
+        observer.suspend().await.unwrap();
         assert!(matches!(
             observer.observe_ready(ready.clone()).await,
             Err(EndpointError::ObservationStale)
@@ -424,7 +423,7 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
                 .unwrap();
         }
     };
-    let (ab, ba, (), (), ()) = tokio::time::timeout(HANG_GUARD, async {
+    let (ab, ba, (), (), ()) = async {
         tokio::join!(
             send_accept(a.clone(), &mut payer_a, from_a),
             send_accept(b.clone(), &mut payer_b, from_b),
@@ -432,9 +431,8 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
             serve_waiting_accept(b, worker_b, &waiting),
             advance
         )
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     assert_ne!(ab, ba);
     for observer in &observers {
         observer
@@ -541,12 +539,12 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
             None,
         );
         tokio::pin!(sending);
-        tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+        async {
             tokio::select! {
                 result = &mut sending => panic!("request completed before interruption: {result:?}"),
                 _ = entered.notified() => {},
             }
-        }).await.unwrap();
+        }.await;
     }
     serving.abort();
     let _ = serving.await;
@@ -587,7 +585,8 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
 
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service);
-    let mut endpoint = PaidEndpoint::new(ready(), store, client()).unwrap();
+    let mut endpoint =
+        hellas_channel::test_support::channel::endpoint(ready(), store, client()).unwrap();
     let resumed = hellas_channel::work::resume_work_proposal(
         client_transport,
         &mut endpoint,
@@ -687,7 +686,7 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
         hellas_channel::test_support::channel::fetch_policy(),
     ));
     let mut endpoint = hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(
+        endpoint(
             ready.clone(),
             hellas_channel::test_support::channel::store_at(
                 root.path(),
@@ -753,7 +752,7 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
     );
 
     let mut endpoint = hellas_channel::test_support::channel::client_service(
-        PaidEndpoint::new(ready.clone(), store, client()).unwrap(),
+        hellas_channel::test_support::channel::endpoint(ready.clone(), store, client()).unwrap(),
         ready.clone(),
     )
     .await;
@@ -785,7 +784,7 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
 async fn the_service_answers_a_refusal_over_the_same_wire() {
     let provider_root = temp();
     // A provider that has processed no block cannot measure a deadline.
-    let endpoint = match PaidEndpoint::new(
+    let endpoint = match endpoint(
         ready(),
         store(provider_root.path(), hellas_kernel::Side::B).await,
         provider(),
@@ -793,7 +792,7 @@ async fn the_service_answers_a_refusal_over_the_same_wire() {
         Ok(endpoint) => endpoint,
         Err(error) => panic!("the endpoint binds: {error}"),
     };
-    let service = WorkService::new(endpoint);
+    let service = WorkService::new(context(), endpoint);
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service);
 
@@ -1003,7 +1002,8 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
         deadlines().acceptance.get() + 1,
     )
     .await;
-    let mut endpoint = PaidEndpoint::new(changed, reopened, client()).unwrap();
+    let mut endpoint =
+        hellas_channel::test_support::channel::endpoint(changed, reopened, client()).unwrap();
     let resumed = endpoint
         .client()
         .await
@@ -1676,7 +1676,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         deadlines().acceptance.get() + 1,
     )
     .await;
-    let service = WorkService::close_only(CloseEndpoint::new(late, provider()).unwrap());
+    let service = WorkService::close_only(context(), CloseEndpoint::new(late, provider()).unwrap());
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     let mut caller = client_endpoint(client_root.path()).await;
     assert_eq!(
@@ -1700,11 +1700,11 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .as_bytes()
         .to_vec();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid,
         "a retained signature is returned only to an authenticated proposal",
     );
-    let again = service.accept(&resumed, None).await;
+    let again = service.accept(&resumed, None).await.unwrap();
     assert_eq!(
         accepted_signature(&again),
         first,
@@ -1752,14 +1752,15 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         )
         .await
         .unwrap();
-    let service = WorkService::close_only(CloseEndpoint::new(ended, provider()).unwrap());
+    let service =
+        WorkService::close_only(context(), CloseEndpoint::new(ended, provider()).unwrap());
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
     );
     assert_eq!(
-        refusal_code(&service.accept(&resumed, None).await),
+        refusal_code(&service.accept(&resumed, None).await.unwrap()),
         WorkRefusalCode::Conflict
     );
     assert_eq!(
@@ -1811,14 +1812,14 @@ async fn a_crash_between_the_two_commits_co_signs_on_retry() {
 #[tokio::test]
 async fn a_provider_with_no_finalized_block_is_not_ready() {
     let root = temp();
-    let Ok(endpoint) = PaidEndpoint::new(
+    let Ok(endpoint) = endpoint(
         ready(),
         store(root.path(), hellas_kernel::Side::B).await,
         provider(),
     ) else {
         panic!("the endpoint binds");
     };
-    let endpoint = WorkService::new(endpoint);
+    let endpoint = WorkService::new(context(), endpoint);
     let response = accept_seeded(&endpoint, &signed_request(1, 1)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::NotReady);
     assert!(WorkRefusal::NotReady.is_retryable());
@@ -1835,7 +1836,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         deadlines().acceptance.get() + 1,
     )
     .await;
-    let service = WorkService::new(PaidEndpoint::new(ready(), late, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready(), late, provider()).unwrap());
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
     let mut endpoint = client_endpoint(client_root.path()).await;
@@ -1912,7 +1913,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
     );
     // Clear the resumed exchange through the same real expired provider, then
     // reopen the journal to prove the refusal was durable without abandonment.
-    let response = service.accept(&signed, None).await;
+    let response = service.accept(&signed, None).await.unwrap();
     assert!(matches!(
         endpoint.client().await.unwrap().accepted(&response).await,
         Err(ProposeError::Refused {
@@ -1966,22 +1967,23 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         deadlines().acceptance.get() + 1,
     )
     .await;
-    let Ok(endpoint) = PaidEndpoint::new(ready(), late, provider()) else {
+    let Ok(endpoint) = endpoint(ready(), late, provider()) else {
         panic!("the endpoint binds");
     };
-    let endpoint = WorkService::new(endpoint);
+    let endpoint = WorkService::new(context(), endpoint);
     let response = accept_seeded(&endpoint, &signed_request(1, 1)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Expired);
     assert!(!WorkRefusal::Expired.is_retryable());
     close_provider(endpoint).await;
 
     let service = WorkService::close_only(
+        context(),
         CloseEndpoint::new(store(root.path(), hellas_kernel::Side::B).await, provider()).unwrap(),
     );
     let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
     let expired = signed_request(1, 1);
     assert_eq!(
-        refusal_code(&service.accept(&expired, None).await),
+        refusal_code(&service.accept(&expired, None).await.unwrap()),
         WorkRefusalCode::Expired,
         "the persisted cursor proves expiry without any new readiness",
     );
@@ -1998,7 +2000,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         .as_bytes()
         .to_vec();
     assert_eq!(
-        refusal_code(&service.accept(&forged, None).await),
+        refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
     );
     let fresh = signed_request_with(
@@ -2233,7 +2235,7 @@ async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding
     .unwrap()
     .unwrap();
     content.finish_recovery().await.unwrap();
-    let worker = WorkService::new(PaidEndpoint::new(ready(), recovered, provider()).unwrap());
+    let worker = WorkService::new(context(), endpoint(ready(), recovered, provider()).unwrap());
     let before = signed_request_with(1, 1, anchor_at(opened - 1));
     let at_open = signed_request_with(1, 1, anchor_at(opened));
     let denied = accept_uploaded_service(&worker, &before).await;
@@ -2305,7 +2307,7 @@ async fn a_poisoned_endpoint_is_unavailable() {
     // And the refusal that answer becomes on the wire is unavailability,
     // not an accusation about the proposal.
     assert_eq!(
-        refusal_code(&service.accept(&signed_request(1, 1), None).await),
+        refusal_code(&service.accept(&signed_request(1, 1), None).await.unwrap()),
         WorkRefusalCode::Unavailable,
     );
 }
@@ -2315,7 +2317,7 @@ async fn a_poisoned_endpoint_is_unavailable() {
 #[tokio::test]
 async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     let root = temp();
-    let wrong_role = PaidEndpoint::new(
+    let wrong_role = endpoint(
         ready(),
         store(root.path(), hellas_kernel::Side::A).await,
         provider(),
@@ -2326,7 +2328,7 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     );
 
     let other = temp();
-    let wrong_key = PaidEndpoint::new(
+    let wrong_key = endpoint(
         ready(),
         store(other.path(), hellas_kernel::Side::B).await,
         client(),
@@ -2363,14 +2365,14 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     else {
         panic!("the other channel's store opens");
     };
-    let wrong_channel = PaidEndpoint::new(ready(), other_store, provider());
+    let wrong_channel = endpoint(ready(), other_store, provider());
     assert!(
         matches!(wrong_channel, Err(EndpointError::WrongChannel)),
         "another channel's journal is not this channel's, got {wrong_channel:?}",
     );
 
     let fifth = temp();
-    let ok = PaidEndpoint::new(
+    let ok = endpoint(
         ready(),
         store(fifth.path(), hellas_kernel::Side::A).await,
         client(),
@@ -2475,7 +2477,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     use hellas_channel::work::ClientService;
     let client_root = temp();
     let provider_root = temp();
-    let mut client = ClientService::new(raw_client_endpoint(client_root.path()).await);
+    let mut client = ClientService::new(context(), raw_client_endpoint(client_root.path()).await);
     client.observer().observe_ready(ready()).await.unwrap();
     let observer = client.observer();
     let (client_transport, server_transport) = transport_pair();
@@ -2491,7 +2493,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
         .await
     });
     // No server is running yet, so the request must wait for its response.
-    tokio::time::timeout(HANG_GUARD, async {
+    async {
         while observer
             .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
             .await
@@ -2500,9 +2502,8 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
         {
             tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
+    }
+    .await;
     let payment = hellas_channel::test_support::channel::payment_object();
     observer
         .drive()
@@ -2527,44 +2528,13 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
 }
 
 #[tokio::test]
-async fn both_public_capabilities_age_the_initial_ready_height() {
-    let root = temp();
-    let ready = ready();
-    let service = WorkService::new(
-        PaidEndpoint::new(
-            ready.clone(),
-            store_at_cursor(root.path(), hellas_kernel::Side::B).await,
-            provider(),
-        )
-        .unwrap(),
-    );
-    let payer = service.payer();
-    let worker = payer.worker();
-    assert_eq!(payer.readiness().await.unwrap(), ready);
-    tokio::time::pause();
-    tokio::time::advance(hellas_channel::work::OBSERVATION_MAX_AGE).await;
-    assert_eq!(
-        worker.readiness().await,
-        Err(EndpointError::ObservationStale)
-    );
-    assert_eq!(
-        payer.observer().observe_ready(ready).await,
-        Err(EndpointError::ObservationStale)
-    );
-    let height = CURSOR + 1;
-    let advanced = hellas_channel::test_support::channel::ready_of(&descriptor(), height);
-    hellas_channel::test_support::channel::observe_service(&worker, height, None).await;
-    worker.observe_ready(advanced.clone()).await.unwrap();
-    assert_eq!(payer.readiness().await.unwrap(), advanced);
-}
-
-#[tokio::test]
 async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspended_admission() {
     let client_root = temp();
     let provider_root = temp();
     // The journals are caught up, but neither managed source has published readiness yet.
     let mut client = ClientService::new(
-        PaidEndpoint::new(
+        context(),
+        endpoint(
             ready(),
             store_at_cursor(client_root.path(), hellas_kernel::Side::A).await,
             client(),
@@ -2572,7 +2542,8 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         .unwrap(),
     );
     let provider = WorkService::new(
-        PaidEndpoint::new(
+        context(),
+        endpoint(
             ready(),
             store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await,
             provider(),
@@ -2585,15 +2556,26 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         Err(EndpointError::ObservationStale)
     ));
     let request = signed_request(1, 1);
-    let mut acceptance =
-        Box::pin(
-            provider.accept_with_anchor(&request, None, |anchor| async move {
-                hellas_channel::test_support::channel::certified(
-                    anchor == hellas_channel::test_support::channel::anchor_at(anchor.height.get()),
-                )
-            }),
-        );
-    assert!(futures::poll!(&mut acceptance).is_pending());
+    // A task, so a lock the endpoint hands it is always taken up; a future
+    // polled once by hand would hold its place in the lock's queue.
+    let acceptance = tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            provider
+                .accept_with_anchor(&request, None, |anchor| async move {
+                    hellas_channel::test_support::channel::certified(
+                        anchor
+                            == hellas_channel::test_support::channel::anchor_at(
+                                anchor.height.get(),
+                            ),
+                    )
+                })
+                .await
+                .unwrap()
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(!acceptance.is_finished());
     // Once the source is suspended, another read at the same height cannot renew admission.
     let payment = hellas_channel::test_support::channel::payment_object();
     let mut observed = hellas_channel::test_support::channel::observed_at(CURSOR, &payment, None);
@@ -2642,7 +2624,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
             .await,
         Err(ProposeError::Endpoint(EndpointError::ObservationStale))
     ));
-    assert!(futures::poll!(&mut acceptance).is_pending());
+    assert!(!acceptance.is_finished());
     // A fresh read restores admission.
     observed.height = CURSOR + 1;
     observed.payload = payload_at(CURSOR + 1);
@@ -2676,11 +2658,14 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
 #[tokio::test]
 async fn an_older_readiness_decision_cannot_displace_the_current_height() {
     use hellas_channel::test_support::channel as f;
-    use hellas_channel::work::{EndpointError, PaidEndpoint, WorkService};
+    use hellas_channel::work::{EndpointError, WorkService};
     let root = tempfile::tempdir().unwrap();
     let ready = f::ready();
     let store = f::store_at(root.path(), &ready, hellas_kernel::Side::B, f::CURSOR).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), store, f::provider()).unwrap());
+    let service = WorkService::new(
+        context(),
+        endpoint(ready.clone(), store, f::provider()).unwrap(),
+    );
     service.require_observer().await.unwrap();
     let height = f::CURSOR + 1;
     f::observe_service(&service, height, None).await;

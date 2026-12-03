@@ -5,8 +5,9 @@
 //! including routing, inference and the payment acknowledgement.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::SystemTime;
 
 use futures::Stream;
 use hellas_adaptors::{BackendError, BackendEvent, BackendRequest, Input, OutputEvent, StopReason};
@@ -56,7 +57,8 @@ impl InferenceMetrics {
 
 pub(crate) struct Inference {
     pub(crate) span: Span,
-    started: Instant,
+    jobs: Arc<crate::jobs::Jobs>,
+    started: SystemTime,
     terminal: bool,
     first_chunk: bool,
     streaming: bool,
@@ -65,7 +67,11 @@ pub(crate) struct Inference {
 }
 
 impl Inference {
-    pub(crate) fn new(request: &BackendRequest, metrics: &InferenceMetrics) -> Self {
+    pub(crate) fn new(
+        request: &BackendRequest,
+        metrics: &InferenceMetrics,
+        jobs: Arc<crate::jobs::Jobs>,
+    ) -> Self {
         let canonical = &request.execution.canonical;
         let operation = match canonical.input {
             Input::Text(_) => "text_completion",
@@ -101,7 +107,8 @@ impl Inference {
         );
         Self {
             span,
-            started: Instant::now(),
+            started: jobs.now(),
+            jobs,
             terminal: false,
             first_chunk: true,
             streaming,
@@ -164,7 +171,7 @@ impl Inference {
         if self.first_chunk {
             self.first_chunk = false;
             if self.streaming {
-                let seconds = self.started.elapsed().as_secs_f64();
+                let seconds = self.jobs.elapsed(self.started).as_secs_f64();
                 self.span
                     .record("gen_ai.response.time_to_first_chunk", seconds);
                 self.metrics
@@ -232,9 +239,10 @@ impl Inference {
             self.span.record("otel.status_code", "ERROR");
             self.attributes.push(KeyValue::new("error.type", error));
         }
-        self.metrics
-            .duration
-            .record(self.started.elapsed().as_secs_f64(), &self.attributes);
+        self.metrics.duration.record(
+            self.jobs.elapsed(self.started).as_secs_f64(),
+            &self.attributes,
+        );
     }
 }
 

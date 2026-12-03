@@ -25,8 +25,12 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, secret) = setup_with_credential(dir.path()).await;
+        // The recovered service reads the real clock, so record the job on it.
+        let now = hellas_channel::test_support::now();
+        store.tick(now).await.unwrap();
         let application = execution_caller(&mut store, &secret, GrantId([0; 16])).await;
-        let (a, sig, input) = proposal(&store, 1);
+        let (mut a, _, input) = proposal(&store, 1);
+        let sig = live(&mut a, &principal(1).1);
         let work = grant_work_id(network(), &a);
         store
             .accept(
@@ -35,7 +39,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                 sig,
                 &input,
                 &principal(2).1,
-                UnixMillis(1000),
+                now,
             )
             .await
             .unwrap();
@@ -45,7 +49,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                     (&application, JOURNAL_AUTHORIZATION),
                     a.channel_id,
                     work,
-                    UnixMillis(1001),
+                    UnixMillis(now.0 + 1),
                 )
                 .await
                 .unwrap();
@@ -101,7 +105,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                     },
                     signed.clone(),
                     crate::model::grant::budget::UsageObservation::BackendFault,
-                    UnixMillis(1002),
+                    UnixMillis(now.0 + 2),
                 )
                 .await
                 .unwrap();
@@ -114,7 +118,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
             Some(hellas_channel::test_support::software_enrollment(
                 2, [2; 32],
             )),
-            UnixMillis(1003),
+            UnixMillis(now.0 + 3),
         )
         .await
         .unwrap();
@@ -166,6 +170,6 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
         );
         assert!(stream.next().await.is_none());
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
     }
 }

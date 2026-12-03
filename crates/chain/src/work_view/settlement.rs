@@ -212,33 +212,39 @@ impl CloseHistory {
 }
 
 impl WorkChannelSnapshot {
-    /// Walks the blocks below this read of a consumed edge for at most
-    /// `budget` and attaches its Close once found. Call after the journal
-    /// recorded the absence as `consumed`; `history` resumes the walk across
-    /// wakes and sources. A source that answers no block within the budget
-    /// has failed.
+    /// Walks the blocks below this read of a consumed edge until `deadline`
+    /// and attaches its Close once found. Call after the journal recorded
+    /// the absence as `consumed`; `history` resumes the walk across wakes
+    /// and sources. A source that answers no block before the deadline has
+    /// failed.
     pub async fn recover_close(
         &mut self,
         consumed: &EdgeConsumed,
         history: &mut Option<CloseHistory>,
         source: &impl ChannelHistory,
-        budget: std::time::Duration,
+        context: &commonware_runtime::tokio::Context,
+        deadline: std::time::SystemTime,
     ) -> Result<CloseRecovery, CloseHistoryError> {
+        use commonware_runtime::Clock as _;
         let walk = history.get_or_insert_with(|| CloseHistory::new(self.query.edge, consumed));
         let start = walk.height;
-        match tokio::time::timeout(budget, walk.walk(source)).await {
-            Ok(Ok(Some(evidence))) => {
+        let walked = tokio::select! {
+            walked = walk.walk(source) => Some(walked),
+            () = context.sleep_until(deadline) => None,
+        };
+        match walked {
+            Some(Ok(Some(evidence))) => {
                 *history = None;
                 self.settlement = Some(Settlement::Verified(evidence));
                 Ok(CloseRecovery::Recovered)
             }
-            Ok(Ok(None)) => Ok(CloseRecovery::Pruned {
+            Some(Ok(None)) => Ok(CloseRecovery::Pruned {
                 height: walk.height,
             }),
-            Ok(Err(error)) => Err(error),
-            Err(_) if walk.height != start => Ok(CloseRecovery::Walking),
-            Err(_) => Err(QueryError::StateUnavailable(format!(
-                "no channel history block at height {start} within {budget:?}"
+            Some(Err(error)) => Err(error),
+            None if walk.height != start => Ok(CloseRecovery::Walking),
+            None => Err(QueryError::StateUnavailable(format!(
+                "no channel history block at height {start} before the walk's deadline"
             ))
             .into()),
         }

@@ -125,6 +125,7 @@ mod tests {
     use commonware_cryptography::Digestible as _;
     use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
     use commonware_runtime::{Handle, Supervisor as _};
+    use hellas_channel::test_support::current;
     use hellas_channel::work_open::{SetupDriveError, SetupProgress, advance_setup, setup_query};
     use hellas_kernel::{
         BlockHash, BlockHeight, Context as KernelContext, Secp256k1Verifier, Side,
@@ -299,7 +300,7 @@ mod tests {
                 .unwrap();
             assert_eq!(before.live_funding, query.funding);
             assert!(matches!(
-                advance_setup(&before, &RefusingSink, &mut worker, &verifier).await,
+                advance_setup(&before, &RefusingSink, &mut worker, &verifier, current()).await,
                 Err(SetupDriveError::Source(_))
             ));
             assert!(worker.state().open_submission_pending());
@@ -307,7 +308,7 @@ mod tests {
             drop(worker);
             let mut worker = test_channel::reopen(b.path(), Side::B, &setup).await;
             assert_eq!(
-                advance_setup(&before, &blocks, &mut worker, &verifier)
+                advance_setup(&before, &blocks, &mut worker, &verifier, current())
                     .await
                     .unwrap()
                     .progress,
@@ -331,7 +332,7 @@ mod tests {
                 payload: opened.digest().into(),
             };
             for store in [&mut payer, &mut worker] {
-                let result = advance_setup(&read, &blocks, store, &verifier)
+                let result = advance_setup(&read, &blocks, store, &verifier, current())
                     .await
                     .unwrap();
                 assert_eq!(result.progress, SetupProgress::Complete(expected));

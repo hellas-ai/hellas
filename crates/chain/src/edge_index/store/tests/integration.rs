@@ -13,10 +13,13 @@ fn inconsistent_persisted_edge_is_corruption_not_catch_up() {
         h.append(vec![Transaction::Kernel(tx)]).await;
         let page = h
             .index
-            .list_edges(ListEdgesRequest {
-                schema_version: crate::edge_index::SCHEMA_VERSION,
-                ..Default::default()
-            })
+            .list_edges(
+                ListEdgesRequest {
+                    schema_version: crate::edge_index::SCHEMA_VERSION,
+                    ..Default::default()
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .unwrap();
         let id = &page.data.unwrap().items[0].edge_id;
         let write = h.index.store.db.begin_write().unwrap();

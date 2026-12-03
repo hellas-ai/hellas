@@ -67,13 +67,14 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
         tracing::dispatcher::set_default(&hellas_rpc::observe::scoped_dispatch(events.clone()));
     let directory = tempfile::tempdir().unwrap();
     let (store, secret) = common::setup_with_credential(directory.path()).await;
-    let (authorization, signature, input) = common::proposal(&store, 1);
+    let (mut authorization, _, input) = common::proposal(&store, 1);
+    let signature = common::live(&mut authorization, &common::principal(1).1);
     let service = GrantService::new(
         store,
         Arc::new(common::principal(2).1),
         common::common_node::NoBackend,
         vec![],
-        Arc::new(|| UnixMillis(1000)),
+        hellas_channel::test_support::context(),
         crate::test_support::content_store(directory.path()).await,
     )
     .unwrap();
@@ -229,7 +230,7 @@ async fn unverified_foreign_revoked_and_wrongly_bound_evidence_cannot_name_an_ac
         .credential(secret.id())
         .unwrap()
         .revision();
-    let node = NodeCoordinator::new(store, Arc::new(|| UnixMillis(1000)));
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let caller = crate::test_support::session(&node, &secret).await;
     let foreign_directory = tempfile::tempdir().unwrap();
     let (foreign, foreign_secret) = common::setup_with_credential(foreign_directory.path()).await;

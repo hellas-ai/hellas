@@ -21,6 +21,8 @@ pub enum PaidClientError {
             .read_by(hellas_kernel::Side::A)
     )]
     TermsRefused(hellas_channel::model::acceptance::TermsRefusal),
+    #[error("chain not ready: {0}. Nothing was signed or paid.")]
+    ChainNotReady(#[from] hellas_channel::model::acceptance::ChainNotReady),
     #[error("{0}. Nothing was paid.")]
     OfferRefused(hellas_channel::model::offer::OfferRefusal),
     #[error(transparent)]
@@ -49,6 +51,10 @@ pub enum PaidClientError {
     },
     #[error("{stage} timed out; journals retain payment state")]
     Timeout { stage: &'static str },
+    #[error(
+        "The open timed out waiting for the provider to see the required funding of {required}."
+    )]
+    FundingTimeout { required: u64 },
     #[error("offer availability timed out: {source}; journals retain payment state")]
     OfferUnavailable {
         #[source]
@@ -112,4 +118,19 @@ pub enum PaidClientError {
     CloseHistory(#[from] hellas_chain::work_view::CloseHistoryError),
     #[error(transparent)]
     Fetch(#[from] hellas_rpc::fetch::FetchProtocolError),
+}
+
+impl PaidClientError {
+    pub(crate) fn timed_out(&self) -> bool {
+        match self {
+            Self::Timeout { .. } | Self::OfferUnavailable { .. } | Self::FundingTimeout { .. } => {
+                true
+            }
+            Self::Client(hellas_client::ClientError::Wire { source: status, .. })
+            | Self::Propose(hellas_channel::work::ProposeError::Transport(status)) => {
+                status.code() == hellas_wire::WireCode::DeadlineExceeded
+            }
+            _ => false,
+        }
+    }
 }

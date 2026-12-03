@@ -1,11 +1,12 @@
 //! Connection-bound authentication shared by both Work fundings.
 use crate::node_control::profile::ClientProfile;
+use commonware_runtime::Clock as _;
 use hellas_client::{ClientError, ClientResult};
 use hellas_wire::{ServiceMarker, iroh::IrohTransport};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub(crate) struct WorkLink {
     pub(crate) endpoint: Endpoint,
@@ -17,10 +18,12 @@ pub(crate) struct WorkLink {
     setup_connection: tokio::sync::Mutex<Option<Session>>,
     work_connection: tokio::sync::Mutex<Option<Session>>,
     application: Option<(Arc<ClientProfile>, Arc<hellas_auth::ProducerSigningKey>)>,
+    /// Times the Work authentication handshake and dates grant sessions.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 
-/// A connection and the instant its grant session expires, if it has one.
-type Session = (iroh::endpoint::Connection, Option<tokio::time::Instant>);
+/// A connection and the time its grant session expires, if it has one.
+type Session = (iroh::endpoint::Connection, Option<SystemTime>);
 
 struct PendingConnection(Option<iroh::endpoint::Connection>);
 impl Drop for PendingConnection {
@@ -37,6 +40,7 @@ impl WorkLink {
         addresses: Vec<SocketAddr>,
         endpoint: Endpoint,
         trust: hellas_client::ProviderTrustAnchor,
+        context: Arc<commonware_runtime::tokio::Context>,
     ) -> Self {
         Self {
             trust,
@@ -44,6 +48,7 @@ impl WorkLink {
             setup_connection: tokio::sync::Mutex::new(None),
             work_connection: tokio::sync::Mutex::new(None),
             application: None,
+            context,
             endpoint,
             provider: EndpointAddr::from_parts(
                 provider,
@@ -78,42 +83,49 @@ impl WorkLink {
     pub(crate) async fn setup(&self) -> ClientResult<IrohTransport> {
         self.connect(
             hellas_rpc::services::work_setup::WorkSetup::ALPN.as_bytes(),
-            Duration::ZERO,
+            None,
         )
         .await
         .map(|(transport, _)| transport)
     }
 
+    /// A Work connection of a payment link, whose sessions do not expire.
     pub(crate) async fn work(&self) -> ClientResult<IrohTransport> {
-        self.work_for(Duration::ZERO)
+        self.connect(hellas_rpc::services::work::Work::ALPN.as_bytes(), None)
             .await
             .map(|(transport, _)| transport)
     }
 
-    /// A Work connection whose session lasts at least `need`, if a fresh one
-    /// can; otherwise a fresh connection. Returns when its session expires.
+    /// A Work connection whose grant session lasts at least `need` from now,
+    /// if a fresh one can; otherwise a fresh connection. Returns when its
+    /// session expires.
     pub(crate) async fn work_for(
         &self,
         need: Duration,
-    ) -> ClientResult<(IrohTransport, Option<tokio::time::Instant>)> {
-        self.connect(hellas_rpc::services::work::Work::ALPN.as_bytes(), need)
-            .await
+    ) -> ClientResult<(IrohTransport, Option<SystemTime>)> {
+        self.connect(
+            hellas_rpc::services::work::Work::ALPN.as_bytes(),
+            Some(need),
+        )
+        .await
     }
 
     async fn connect(
         &self,
         alpn: &[u8],
-        need: Duration,
-    ) -> ClientResult<(IrohTransport, Option<tokio::time::Instant>)> {
+        need: Option<Duration>,
+    ) -> ClientResult<(IrohTransport, Option<SystemTime>)> {
         let cache = if alpn == hellas_rpc::services::work::Work::ALPN.as_bytes() {
             &self.work_connection
         } else {
             &self.setup_connection
         };
         let mut cached = cache.lock().await;
-        let usable_until = tokio::time::Instant::now() + need;
+        let now = self.context.current();
+        let usable_until = need.map(|need| now + need);
         if let Some((connection, expires)) = cached.as_ref().filter(|(c, expires)| {
-            c.close_reason().is_none() && expires.is_none_or(|e| e > usable_until)
+            c.close_reason().is_none()
+                && expires.zip(usable_until).is_none_or(|(e, until)| e > until)
         }) {
             return Ok((IrohTransport::new(connection.clone()), *expires));
         }
@@ -132,7 +144,7 @@ impl WorkLink {
             })?;
         let mut pending = PendingConnection(Some(connection.clone()));
         let transport = IrohTransport::new(connection);
-        let authenticated: ClientResult<Option<tokio::time::Instant>> = async {
+        let authenticated: ClientResult<Option<SystemTime>> = async {
             let trust = &self.trust;
             let producer = if alpn == hellas_rpc::services::work::Work::ALPN.as_bytes() {
                 hellas_client::confidential_open::<hellas_rpc::services::work::Open>(
@@ -149,14 +161,17 @@ impl WorkLink {
             if alpn != hellas_rpc::services::work::Work::ALPN.as_bytes() {
                 return Ok(None);
             }
-            crate::work_router::connect_work(
+            let lifetime = crate::work_router::connect_work(
                 &transport,
                 self.application
                     .as_ref()
                     .map(|(profile, signer)| (profile.as_ref(), signer.as_ref())),
+                &self.context,
             )
             .await
-            .map_err(|error| ClientError::wire("Work authentication failed", error))
+            .map_err(|error| ClientError::wire("Work handshake failed", error))?;
+            // Measured from before the dial, so the session never outlasts it.
+            Ok(lifetime.map(|lifetime| now + lifetime))
         }
         .await;
         let expires = authenticated?;

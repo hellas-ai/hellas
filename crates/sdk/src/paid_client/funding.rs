@@ -11,24 +11,10 @@ pub struct RecoveredFundingChannel {
     pub funding_value: u64,
 }
 
-/// Select a source as the first stage of funding. Its expiry is the funding
-/// deadline's, so it reports the owner funding timeout.
-pub(super) async fn connect(
-    config: &crate::work_config::WorkConfig,
-    deadline: crate::client_chain::Deadline,
-) -> Result<RemoteLightClient> {
-    crate::client_chain::connect_until(config, deadline, 0)
-        .await
-        .map_err(|error| match error {
-            hellas_chain::QueryError::ReadUnavailableTimeout { .. } => {
-                crate::client_owner::ClientOwnerError::Timeout(deadline.budget()).into()
-            }
-            error => error.into(),
-        })
-}
-
 /// Finish a previously signed funding intent by reservation identity. This
 /// cannot obtain a quote, allocate an intent, or request an owner signature.
+/// Funding waits for blocks, not one read: the caller's timeout bounds the
+/// whole recovery, and without one it keeps the read bound.
 pub async fn recover_funding_intent(
     args: &PaidWorkOptions,
     owner: &ClientOwner,
@@ -36,21 +22,23 @@ pub async fn recover_funding_intent(
     approval: Option<&dyn FundingApproval>,
 ) -> Result<Funding> {
     args.validate()?;
-    let deadline = crate::client_chain::Deadline::after(super::funding_timeout(args.timeout));
-    let chain = connect(&args.config, deadline).await?;
-    owner
-        .recover_funding_intent(
-            &chain,
-            args.provider.node,
-            reservation,
-            crate::client_owner::FundingControls {
-                deadline,
-                approval,
-                before_sign: None,
-            },
-        )
-        .await
-        .map_err(Into::into)
+    let context = &*args.context;
+    let deadline = context.current() + args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
+    within(context, Some(deadline), "owner funding", async {
+        let chain = crate::client_chain::connect_at(&args.config, context, deadline, 0).await?;
+        Ok(owner
+            .recover_funding_intent(
+                &chain,
+                args.provider.node,
+                reservation,
+                crate::client_owner::FundingControls {
+                    approval,
+                    before_sign: None,
+                },
+            )
+            .await?)
+    })
+    .await
 }
 
 /// Metadata-only recovery, including closed historical channels. The exact

@@ -1,7 +1,9 @@
 use super::*;
+use crate::grant_service::{Access, Delivery};
+use hellas_auth::authority::{AdministrationCommand, GrantCommand};
 use hellas_channel::test_support::transport::{CarrierGate, transport_pair_with_server_gate};
 use hellas_private::StoreLocation;
-use std::{future::Future, io, task::Poll, time::Duration};
+use std::{future::Future, io, task::Poll};
 
 pub(super) fn delivery_request(a: &GrantJobAuthorizationV1, id: Digest) -> StreamResultRequest {
     StreamResultRequest {
@@ -16,7 +18,7 @@ async fn revise_and_restore(
     secret: &hellas_auth::authority::CredentialSecret,
     remove_right: bool,
 ) {
-    use hellas_auth::authority::{AdministrationCommand, GrantCommand, OperationId, Permission};
+    use hellas_auth::authority::{OperationId, Permission};
     let admin = crate::test_support::session(&service.node(), secret).await;
     // Keep the writer across both distinct commits. Delivery can never observe
     // the intermediate state by polling; the writer must invalidate it itself.
@@ -83,9 +85,9 @@ async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_bin
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
         let request = delivery_request(&a, id);
         let mut stream = work.stream(request.clone());
         assert!(matches!(
@@ -133,82 +135,104 @@ async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_bin
     }
 }
 
+/// One accepted job in a store at 1000 whose delivery access expires at 1100,
+/// by its credential or by its grant; the second access never expires.
+async fn expiring_access(
+    path: &std::path::Path,
+    target: AccessTarget,
+) -> (
+    NodeStore,
+    hellas_auth::authority::AuthenticatedCaller,
+    Access,
+    Access,
+    StreamResultRequest,
+) {
+    let now = UnixMillis(1000);
+    let (mut store, secret) = setup_with_credential(path).await;
+    let admin = passkey_caller(store.state().authority(), &secret, now);
+    let lasting = execution_credential(&mut store, &secret, GrantId([0; 16])).await;
+    let grant = store
+        .state()
+        .authority()
+        .grant(JOURNAL_AUTHORIZATION)
+        .unwrap()
+        .clone();
+    let mut scope = grant.spec().clone();
+    scope.expires = UnixMillis(1100);
+    let expiring = match target {
+        AccessTarget::Credential => {
+            let [credential] = credentials::issue(
+                credentials::Issuer::Store(&mut store, now),
+                &admin,
+                GrantId([0; 16]),
+                None,
+                scope,
+            )
+            .await;
+            credential
+        }
+        AccessTarget::Grant => {
+            store
+                .administer_authority(
+                    &admin,
+                    AdministrationCommand::Grant(GrantCommand::Revise {
+                        authorization: GrantId([0; 16]),
+                        id: JOURNAL_AUTHORIZATION,
+                        expected: grant.revision(),
+                        spec: scope,
+                    }),
+                    now,
+                )
+                .await
+                .unwrap();
+            hellas_auth::authority::CredentialSecret::from_parts(
+                lasting.id(),
+                *lasting.expose_secret(),
+            )
+        }
+    };
+    let caller =
+        |credential| signed_caller(store.state().authority(), credential, &principal(1).1, now);
+    let (expiring, lasting) = (caller(&expiring), caller(&lasting));
+    let (a, signature, input) = proposal(&store, 1);
+    accept(&mut store, &lasting, (a, signature, &input), now.0)
+        .await
+        .unwrap();
+    let request = delivery_request(&a, grant_work_id(network(), &a));
+    (
+        store,
+        admin,
+        Access::for_caller(expiring, JOURNAL_AUTHORIZATION),
+        Access::for_caller(lasting, JOURNAL_AUTHORIZATION),
+        request,
+    )
+}
+
 #[tokio::test]
 async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, secret) = setup_with_credential(dir.path()).await;
-    let request = request(&store, 1);
-    let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
-    let backend = Backend::default();
-    let clock = TestClock::default();
-    let service = GrantService::new(
-        store,
-        Arc::new(principal(2).1),
-        backend.clone(),
-        vec![],
-        clock.source(),
-        crate::test_support::content_store(dir.path()).await,
-    )
-    .unwrap();
-    let (work, _) = common_node::execution(&service, &secret, &principal(1).1, a.grant_id).await;
-    let id = accepted_id(
-        crate::test_support::accept_grant(
-            &work,
-            &request,
-            &hellas_channel::test_support::principal(1).1,
-        )
-        .await,
-    );
-    within(backend.started.notified()).await;
-    backend.finish.release();
-    within(service.drain()).await.unwrap();
-    let node = service.node();
-    let admin = crate::test_support::session(&node, &secret).await;
-    let mut scope = snapshot(&service)
-        .await
-        .authority()
-        .grant(common_node::EXECUTION_AUTHORIZATION)
-        .unwrap()
-        .spec()
-        .clone();
-    scope.expires = UnixMillis(1100);
-    let (_, short) = crate::test_support::credentials::issue_one(
-        &node,
-        &admin,
-        GrantId([0; 16]),
-        scope,
-        hellas_channel::test_support::holder(principal(1).0),
-    )
-    .await
-    .unwrap();
-    let expiring = service.for_caller(
-        node.authenticate_session(&short, crate::node::SessionKey::Node(&principal(1).1))
-            .await
-            .unwrap(),
-        common_node::EXECUTION_AUTHORIZATION,
-    );
-    let request = delivery_request(&a, id);
-    let mut responses = Vec::new();
-    for _ in 0..1024 {
-        responses.push(
-            service
-                .bind_delivery(&expiring.access, &request)
-                .await
-                .unwrap(),
-        );
-    }
-    let refused = match service.bind_delivery(&work.access, &request).await {
-        Ok(_) => panic!("response registry exceeded its bound"),
-        Err(refused) => refused,
+    let (mut store, _, expiring, lasting, request) =
+        expiring_access(dir.path(), AccessTarget::Credential).await;
+    let bind = |store: &mut NodeStore, access, now| {
+        let delivery = Delivery::verify(store, access, &request, now)?;
+        store
+            .register_delivery(delivery, now)
+            .map_err(WorkRefused::from)
+    };
+    let now = UnixMillis(1000);
+    let responses: Vec<_> = (0..1024)
+        .map(|_| bind(&mut store, &expiring, now).unwrap())
+        .collect();
+    let Err(refused) = bind(&mut store, &lasting, now) else {
+        panic!("response registry exceeded its bound")
     };
     assert_eq!(
         refused.grant.unwrap().code,
         GrantRefusalCode::StateCapacity as i32
     );
-    // No response poll or authority mutation occurs as these credentials expire.
-    // A fresh valid request must reclaim their registry slots on admission.
-    clock.set(UnixMillis(1100));
-    let replacement = service.bind_delivery(&work.access, &request).await.unwrap();
+    // Without a poll or an authority mutation, admitting a fresh request after
+    // these credentials expire must reclaim their registry slots.
+    let replacement = bind(&mut store, &lasting, UnixMillis(1100)).unwrap();
     assert!(
         responses
             .iter()
@@ -218,72 +242,53 @@ async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() 
     let abandoned = Arc::downgrade(responses.last().unwrap());
     drop(responses);
     assert!(abandoned.upgrade().is_none());
-    service.bind_delivery(&work.access, &request).await.unwrap();
+    bind(&mut store, &lasting, UnixMillis(1100)).unwrap();
 }
 
 #[tokio::test]
 async fn extending_expired_authority_does_not_revive_an_unpolled_response() {
-    for completed in [false, true] {
+    for target in [AccessTarget::Credential, AccessTarget::Grant] {
         let dir = tempfile::tempdir().unwrap();
-        let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
-        let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
-        let backend = Backend::default();
-        let clock = TestClock::default();
-        let service = GrantService::new(
-            store,
-            Arc::new(principal(2).1),
-            backend.clone(),
-            vec![],
-            clock.source(),
-            crate::test_support::content_store(dir.path()).await,
-        )
-        .unwrap();
-        let (work, _) =
-            common_node::execution(&service, &secret, &principal(1).1, a.grant_id).await;
-        set_execution_expiry(&service, &secret, UnixMillis(1100)).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
+        let (mut store, admin, expiring, _, request) = expiring_access(dir.path(), target).await;
+        let delivery = Delivery::verify(&store, &expiring, &request, UnixMillis(1000)).unwrap();
+        assert_eq!(
+            delivery.refresh(&store, UnixMillis(1099)).unwrap(),
+            UnixMillis(1100)
         );
-        within(backend.started.notified()).await;
-        if completed {
-            backend.finish.release();
-            within(service.drain()).await.unwrap();
-        }
-        let binding = service
-            .bind_delivery(&work.access, &delivery_request(&a, id))
-            .await
-            .unwrap();
-        let writer = service.delivery_authority(binding.clone());
-        clock.set(UnixMillis(1100));
-        set_execution_expiry(&service, &secret, UnixMillis(2200)).await;
-        assert!(
-            binding.cancellation().is_cancelled(),
-            "expiry must be observed before replacing the old state"
+        let refused = delivery.refresh(&store, UnixMillis(1100)).unwrap_err();
+        assert_eq!(
+            refused.grant.unwrap().code,
+            match target {
+                AccessTarget::Credential => GrantRefusalCode::Unauthorized,
+                AccessTarget::Grant => GrantRefusalCode::Expired,
+            } as i32,
+            "{target:?}"
         );
-        let error = futures::future::poll_fn(|cx| {
-            writer.poll_write(cx, &mut |_| panic!("expired response cannot revive"))
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        service
-            .bind_delivery(&work.access, &delivery_request(&a, id))
-            .await
-            .unwrap();
-        if !completed {
-            tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
+        assert!(delivery.cancellation().is_cancelled(), "{target:?}");
+        if target == AccessTarget::Grant {
+            let grant = store
+                .state()
+                .authority()
+                .grant(JOURNAL_AUTHORIZATION)
+                .unwrap()
+                .clone();
+            let mut spec = grant.spec().clone();
+            spec.expires = UnixMillis(2200);
+            store
+                .administer_authority(
+                    &admin,
+                    AdministrationCommand::Grant(GrantCommand::Revise {
+                        authorization: GrantId([0; 16]),
+                        id: JOURNAL_AUTHORIZATION,
+                        expected: grant.revision(),
+                        spec,
+                    }),
+                    UnixMillis(1100),
+                )
                 .await
-                .expect("the expired execution cannot revive after extension");
-            assert_eq!(backend.slots.available_permits(), 0);
-            backend.finish.release();
-            within(service.drain()).await.unwrap();
-            assert_eq!(backend.slots.available_permits(), 1);
+                .unwrap();
+            assert!(delivery.refresh(&store, UnixMillis(1100)).is_err());
+            Delivery::verify(&store, &expiring, &request, UnixMillis(1100)).unwrap();
         }
     }
 }
@@ -306,7 +311,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         let delivery = service
             .bind_delivery(&work.access, &delivery_request(&a, id))
             .await
@@ -338,18 +343,9 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         attempted.notified().await;
         // This must commit while the carrier is blocked, and wake that carrier
         // without another producer event or transport-ready notification.
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            revoke_access(&service, &secret, &credential, target),
-        )
-        .await
-        .unwrap();
+        revoke_access(&service, &secret, &credential, target).await;
         let count = calls.load(Ordering::SeqCst);
-        let error = tokio::time::timeout(HANG_GUARD, waiting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
+        let error = waiting.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(calls.load(Ordering::SeqCst), count);
         let error = futures::future::poll_fn(|cx| {
@@ -359,7 +355,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         backend.finish.release();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
     }
 }
 
@@ -368,7 +364,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
     use hellas_rpc::services::work::{WorkClientImpl, WorkServer};
     for target in [AccessTarget::Credential, AccessTarget::Grant] {
         for (allowed, recovered) in [(0, false), (1, false), (0, true)] {
-            tokio::time::timeout(Duration::from_secs(30), async {
+            async {
                 let dir = tempfile::tempdir().unwrap();
                 let (store, secret) = setup_with_credential(dir.path()).await;
                 let request = request(&store, 1);
@@ -384,9 +380,9 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                     )
                     .await,
                 );
-                within(backend.started.notified()).await;
+                backend.started.notified().await;
                 backend.finish.release();
-                within(service.drain()).await.unwrap();
+                service.drain().await.unwrap();
                 let (service, work) = if recovered {
                     service.content.close().await;
                     drop(work);
@@ -407,7 +403,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                         Arc::new(principal(2).1),
                         backend.clone(),
                         vec![],
-                        Arc::new(|| UnixMillis(1000)),
+                        hellas_channel::test_support::context(),
                         crate::test_support::content_store(dir.path()).await,
                     )
                     .unwrap();
@@ -454,7 +450,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                 gate.blocked.notified().await;
                 assert_eq!(gate.sent.load(Ordering::SeqCst), allowed);
                 revoke_access(&service, &secret, &credential, target).await;
-                assert_err!(within(reading).await.unwrap(),
+                assert_err!(reading.await.unwrap(),
                     error if error.code == hellas_wire::WireCode::Internal);
                 let _ = serving.await.unwrap();
                 assert_eq!(
@@ -462,9 +458,8 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                     allowed,
                     "revocation cannot release another frame"
                 );
-            })
-            .await
-            .unwrap();
+            }
+            .await;
         }
     }
 }

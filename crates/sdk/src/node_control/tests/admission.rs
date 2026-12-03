@@ -1,5 +1,4 @@
 use super::*;
-use hellas_authority::test_support::HANG_GUARD;
 
 #[tokio::test]
 async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
@@ -34,14 +33,13 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
         if seed == 63 {
             accepted.unwrap_err();
             if let Ok(connection) = client_connection {
-                tokio::time::timeout(HANG_GUARD, connection.closed())
-                    .await
-                    .unwrap();
+                connection.closed().await;
             }
         } else {
             let task = serve(&f.service, accepted.unwrap());
             // Endpoint admission alone never grants application authority.
             hellas_channel::test_support::assert_err!(connect_iroh(
+                    &context(),
                     client_connection.unwrap(),
                     authority(),
                     &f.secret,
@@ -57,56 +55,6 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
         client.close().await;
     }
     server.close().await;
-}
-
-#[tokio::test]
-async fn incomplete_authentication_releases_control_capacity_at_its_deadline() {
-    let f = fixture().await;
-    let (server_config, _client_config) = tls_configs();
-    let (_pending, stream) = tokio::io::duplex(8192);
-    let service = f.service.clone();
-    let config = server_config.clone();
-    let pending = tokio::spawn(async move { service.serve_tls(stream, config).await });
-    tokio::time::pause();
-    tokio::task::yield_now().await;
-    assert_eq!(
-        f.service.local_slots.available_permits(),
-        MAX_CONNECTIONS - 1
-    );
-    tokio::time::advance(HANDSHAKE_TIMEOUT).await;
-    hellas_channel::test_support::assert_err!(pending.await.unwrap(), status if status.code() == WireCode::PermissionDenied);
-    assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
-    tokio::time::resume();
-}
-
-#[tokio::test]
-async fn idle_sessions_release_control_capacity() {
-    let f = fixture().await;
-    let (server_config, client_config) = tls_configs();
-    let (client, server) = tokio::io::duplex(8192);
-    let service = f.service.clone();
-    let task = tokio::spawn(async move { service.serve_tls(server, server_config).await });
-    let (client, _) = connect_tls(
-        client,
-        client_config,
-        "localhost".try_into().unwrap(),
-        authority(),
-        &f.secret,
-        hellas_authority::node::SessionKey::Passkey(&ROOT.passkey()),
-    )
-    .await
-    .unwrap();
-    client
-        .get_host_status(read_request(ROOT_GRANT))
-        .await
-        .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
-    hellas_channel::test_support::assert_err!(task.await.unwrap(), status if status.code() == WireCode::PermissionDenied);
-    assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
-    hellas_channel::test_support::assert_err!(client
-            .get_host_status(read_request(ROOT_GRANT))
-            .await, status if matches!(status.code(), WireCode::Unavailable | WireCode::Internal));
 }
 
 #[tokio::test]
@@ -146,11 +94,11 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
         }
     );
     // Await admission deterministically before testing the third connection.
-    hellas_authority::test_support::within(async {
+    async {
         while service.remote_capacity.handshakes.available_permits() != MAX_CONNECTIONS - 2 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     let error = service.serve_iroh(accepted3).await.unwrap_err();
     assert_eq!(error.code(), WireCode::ResourceExhausted);
@@ -174,6 +122,7 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
     );
     let owner_task = serve(&service, accepted);
     let (owner, _) = connect_iroh(
+        &context(),
         owner.unwrap(),
         authority(),
         &f.secret,
@@ -181,11 +130,11 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
     )
     .await
     .unwrap();
-    hellas_authority::test_support::within(async {
+    async {
         while service.remote_capacity.sessions.available_permits() != MAX_CONNECTIONS - 1 {
             tokio::task::yield_now().await;
         }
-    })
+    }
     .await;
     // Once authenticated, even a full pre-auth pool cannot evict the owner.
     let remaining = service

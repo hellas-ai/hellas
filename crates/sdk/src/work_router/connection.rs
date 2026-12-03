@@ -1,6 +1,7 @@
 //! Provider proof precedes application secrets. One connection then has one funding.
 use super::*;
 use crate::{application_handshake as handshake, node_control::profile::ClientProfile};
+use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::GrantId};
 use hellas_rpc::{
     open::OpenHandler,
@@ -11,12 +12,16 @@ use hellas_wire::{
     iroh::IrohTransport,
 };
 use iroh::endpoint::Connection;
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::OwnedSemaphorePermit,
 };
 
+const HANDSHAKE_EXPIRED: &str = "The Work handshake timed out.";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PAYMENT: u8 = FundingKind::Payment as u8;
 const GRANT: u8 = FundingKind::Grant as u8;
@@ -77,17 +82,22 @@ impl WorkRouter {
         let exporter = transport.open_exporter().map_err(|_| denied())?;
         let mut unverified = Some(
             self.unverified
-                .admit(lease.connection.remote_id(), tokio::time::Instant::now())?,
+                .admit(lease.connection.remote_id(), self.context.current())?,
         );
         let pending = self
             .pending
             .try_acquire()
             .map_err(|_| admission::capacity())?;
-        let (funding, deadline) = tokio::time::timeout(TIMEOUT, async {
+        let handshake = async {
             let inbound = transport
                 .accept()
                 .await
-                .map_err(|_| denied())?
+                .map_err(|error| match error {
+                    hellas_wire::iroh::IrohTransportError::OpenFrameTimeout => {
+                        WireStatus::deadline_exceeded("The Work Open frame timed out.")
+                    }
+                    _ => denied(),
+                })?
                 .ok_or_else(denied)?;
             if inbound.method_id != Open::METHOD_ID {
                 return Err(denied());
@@ -97,7 +107,12 @@ impl WorkRouter {
                 |request, context| open.open(request, context, Work::ALPN.as_bytes()),
             )
             .await
-            .map_err(|_| denied())?;
+            .map_err(|error| match error {
+                TransportError::TimedOut(_) => {
+                    WireStatus::deadline_exceeded("The Work Open request timed out.")
+                }
+                _ => denied(),
+            })?;
             let (mut send, mut recv) = transport
                 .connection()
                 .accept_bi()
@@ -131,7 +146,7 @@ impl WorkRouter {
                         .map_err(|_| denied())?;
                     let authorization = GrantId(authorization);
                     let binding = binding(&transport.context(), authorization)?;
-                    let (session, deadline) = handshake::accept(
+                    let session = handshake::accept(
                         &grants.node(),
                         binding,
                         &mut recv,
@@ -149,23 +164,30 @@ impl WorkRouter {
                             .map_err(|_| admission::capacity())?,
                     );
                     handshake::acknowledge(&mut send, handshake::Framing::Substream).await?;
+                    // The session ends at its expiry on the node's clock.
+                    let expiry = SystemTime::from(session.expires());
                     Ok((
                         Funding::Grants(grants.for_session(session, binding, authorization)),
-                        Some(deadline),
+                        Some(expiry),
                     ))
                 }
                 _ => Err(denied()),
             }
-        })
-        .await
-        .map_err(|_| denied())??;
+        };
+        let (funding, expiry) =
+            handshake::bounded(handshake, self.context.sleep(TIMEOUT), HANDSHAKE_EXPIRED)
+                .await
+                .map_err(|s| {
+                    handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED)
+                })?;
         drop(pending);
         let connection = lease.connection.clone();
         let cancellation = lease.cancellation.clone();
+        let context = self.context.clone();
         lease.expiry = Some(tokio::spawn(async move {
             let expiry = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                match expiry {
+                    Some(deadline) => context.sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
             };
@@ -276,12 +298,14 @@ impl ConnectionWork {
 }
 
 /// Called only after independently pinned confidential_open succeeded.
-/// Returns when a grant session expires; payment connections have none.
+/// Returns a grant session's lifetime on the host's clock; payment connections
+/// have none. The caller places it on its own clock, from before this call.
 pub(crate) async fn connect_work(
     transport: &IrohTransport,
     application: Option<(&ClientProfile, &ProducerSigningKey)>,
-) -> Result<Option<tokio::time::Instant>, WireStatus> {
-    tokio::time::timeout(TIMEOUT, async {
+    context: &commonware_runtime::tokio::Context,
+) -> Result<Option<Duration>, WireStatus> {
+    let handshake = async {
         let (mut send, mut recv) = transport
             .connection()
             .open_bi()
@@ -302,7 +326,7 @@ pub(crate) async fn connect_work(
                 handshake::Framing::Substream,
             )
             .await
-            .map(|(deadline, _)| Some(deadline))
+            .map(|(lifetime, _)| Some(lifetime))
         } else {
             send.write_all(&[PAYMENT]).await.map_err(|_| denied())?;
             send.shutdown().await.map_err(|_| denied())?;
@@ -311,9 +335,10 @@ pub(crate) async fn connect_work(
             }
             eof(&mut recv).await.map(|()| None)
         }
-    })
-    .await
-    .map_err(|_| denied())?
+    };
+    handshake::bounded(handshake, context.sleep(TIMEOUT), HANDSHAKE_EXPIRED)
+        .await
+        .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
 }
 
 fn binding(context: &TransportContext, authorization: GrantId) -> Result<Digest, WireStatus> {

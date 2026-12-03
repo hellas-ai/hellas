@@ -1,9 +1,10 @@
 use super::{AdminArgs, AdminCommand, OfflineArgs};
 use crate::commands::contributions::offer_fingerprints;
 use anyhow::{Context, Result, ensure};
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{
     AdministrationCommand, AdministrationRecord, Credential, CredentialCommand, CredentialHolder,
-    CredentialId, GrantCommand, GrantId, GrantSpec, NodeKey, Ownership, Revision,
+    CredentialId, GrantCommand, GrantId, GrantSpec, NodeKey, Ownership, Revision, UnixMillis,
 };
 use hellas_authority::model::grant::admin::{
     MAX_ADMIN_BYTES, WorkControlCommand, WorkControlReply,
@@ -62,7 +63,9 @@ pub async fn run(
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     match &args.command {
         AdminCommand::Bootstrap { .. }
         | AdminCommand::Recover { .. }
@@ -82,10 +85,11 @@ pub async fn run(
                         identity,
                         passkey,
                         Revision(expected_revision),
+                        now,
                     )
                     .await
                 }
-                command => offline(command, identity, passkey, home).await,
+                command => offline(command, identity, passkey, home, now, context).await,
             };
         }
         _ => {}
@@ -101,18 +105,21 @@ pub async fn run(
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
 
 /// Share with the contact on the paired node: one access file, bound to the
-/// contact's device.
+/// contact's device, valid from the time read from `context`.
 pub async fn share(
     args: super::ShareArgs,
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     let contact = hellas_sdk::contact::Contact::decode(&args.to)?;
     let request = ShareRequest {
         knowingly_unsafe: args.knowingly_unsafe,
@@ -132,10 +139,11 @@ pub async fn share(
             node_enrollment: None,
             addresses: vec![],
         },
-        Operation::Share(request),
+        Operation::Share(request, now),
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
@@ -146,8 +154,9 @@ pub async fn daemon(
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
-    let context = super::super::daemon::ModelContext::new(home, identity, passkey)?;
+    let models = super::super::daemon::ModelContext::new(home, identity, passkey)?;
     connected(
         Connection {
             profile: args.profile,
@@ -155,10 +164,11 @@ pub async fn daemon(
             node_enrollment: None,
             addresses: vec![],
         },
-        Operation::Daemon(edit, context),
+        Operation::Daemon(edit, models),
         identity,
         passkey,
         home,
+        context,
     )
     .await
 }
@@ -176,7 +186,7 @@ enum Operation {
         super::super::daemon::ModelContext,
     ),
     Admin(AdminCommand),
-    Share(ShareRequest),
+    Share(ShareRequest, UnixMillis),
 }
 
 async fn connected(
@@ -185,6 +195,7 @@ async fn connected(
     identity: &LocalIdentity,
     passkey: Option<&dyn Authenticator>,
     home: &StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let key = passkey.map_or(SessionKey::Node(&identity.node_key), SessionKey::Passkey);
     let profile_path = match args.profile {
@@ -221,7 +232,7 @@ async fn connected(
     );
     if let Some(node) = remote {
         let (endpoint, client, challenge) =
-            connect_remote(identity, node, addresses, &profile, key).await?;
+            connect_remote(identity, node, addresses, &profile, key, context).await?;
         let result = command(
             operation,
             client,
@@ -233,7 +244,8 @@ async fn connected(
         result
     } else {
         let authorization = profile.authorization;
-        let (client, challenge) = connect_local(profile, args.control_socket, home, key).await?;
+        let (client, challenge) =
+            connect_local(profile, args.control_socket, home, key, context).await?;
         command(operation, client, authorization, challenge.generation).await
     }
 }
@@ -244,28 +256,39 @@ pub(in crate::commands) async fn connect_remote(
     addresses: Vec<std::net::SocketAddr>,
     profile: &profile::ClientProfile,
     key: SessionKey<'_>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     iroh::Endpoint,
     HostControlClientImpl<hellas_wire::iroh::IrohTransport>,
     hellas_auth::authority::SessionChallenge,
 )> {
     let endpoint = control_endpoint(identity, node).await?;
+    let deadline = context.current() + super::CONTROL_CONNECT_TIMEOUT;
     let (client, challenge) = hellas_wire::iroh::close_on_error(&endpoint, async {
         let address = iroh::EndpointAddr::from_parts(
             node,
             addresses.into_iter().map(iroh::TransportAddr::Ip),
         );
-        let connection = tokio::time::timeout(
-            super::CONTROL_CONNECT_TIMEOUT,
-            endpoint.connect(
-                address,
-                hellas_rpc::services::host_control::HostControl::ALPN.as_bytes(),
+        let connect = endpoint.connect(
+            address,
+            hellas_rpc::services::host_control::HostControl::ALPN.as_bytes(),
+        );
+        let connection = tokio::select! {
+            connection = connect => connection?,
+            () = context.sleep_until(deadline) => anyhow::bail!(
+                "the node did not answer within {:?}",
+                super::CONTROL_CONNECT_TIMEOUT
             ),
-        )
-        .await??;
+        };
         Ok::<_, anyhow::Error>(
-            node_control::connect_iroh(connection, profile.authority, &profile.credential, key)
-                .await?,
+            node_control::connect_iroh(
+                context,
+                connection,
+                profile.authority,
+                &profile.credential,
+                key,
+            )
+            .await?,
         )
     })
     .await?;
@@ -289,6 +312,7 @@ pub(in crate::commands) async fn connect_local(
     socket: Option<std::path::PathBuf>,
     home: &StoreLocation,
     key: SessionKey<'_>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     HostControlClientImpl<hellas_wire::mux::MuxTransport>,
     hellas_auth::authority::SessionChallenge,
@@ -301,6 +325,7 @@ pub(in crate::commands) async fn connect_local(
         None => home.child("provider").join("control.sock"),
     };
     Ok(node_control::connect_local(
+        context,
         socket,
         tls,
         server,
@@ -325,8 +350,8 @@ where
         Operation::Daemon(edit, context) => {
             return super::super::daemon::control(&client, authorization, edit, context).await;
         }
-        Operation::Share(request) => {
-            return share::share(&client, authorization, generation, request).await;
+        Operation::Share(request, now) => {
+            return share::share(&client, authorization, generation, request, now).await;
         }
         Operation::Admin(command) => command,
     };
@@ -523,6 +548,8 @@ async fn offline(
     identity: &LocalIdentity,
     passkey: &dyn Authenticator,
     home: &StoreLocation,
+    now: UnixMillis,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let (state, root, revision, bearer) = match command {
         AdminCommand::Bootstrap {
@@ -565,7 +592,6 @@ async fn offline(
     let subject = scope.subject;
     let authority = scope.authority;
     let output = credential_output(&credential_out)?;
-    let now = hellas_auth::authority::UnixMillis::now().unwrap_or_default();
     let network = hellas_authority::model::grant::grant_network();
     let approve = |ownership| {
         super::super::owner::approve(passkey, ownership, &administrator, &scope, holder)
@@ -583,12 +609,8 @@ async fn offline(
             .await?;
             let mut revision = store.state().authority().revision();
             if let Some((scope, output, out)) = bearer {
-                let node = hellas_authority::node::NodeCoordinator::new(
-                    store,
-                    std::sync::Arc::new(|| {
-                        hellas_auth::authority::UnixMillis::now().unwrap_or_default()
-                    }),
-                );
+                let node =
+                    hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
                 let caller = node
                     .authenticate_session(&secret, SessionKey::Passkey(passkey))
                     .await?;
@@ -644,15 +666,18 @@ fn credential_output(path: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 /// A foreground gateway has an ephemeral HTTP authority and keeps its bearer in memory.
+/// The authority lives as long as the gateway and reads time from `context`.
 pub async fn gateway_authority(
     journal: &StoreLocation,
     identity: &LocalIdentity,
     passkey: &dyn Authenticator,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     hellas_authority::node::NodeCoordinator,
     hellas_gateway::GatewayAccess,
 )> {
-    let administrator = super::super::owner::administrator(passkey.public_key()?)?;
+    let now = UnixMillis::from(context.current());
+    let administrator = super::super::owner::administrator(passkey.public_key()?, now)?;
     let authority = administrator.authority;
     let root = super::super::owner::ROOT_GRANT;
     let holder = NodeKey::from_public_key(identity.node_key.public_key())?;
@@ -664,7 +689,6 @@ pub async fn gateway_authority(
         holder,
     )
     .await?;
-    let now = hellas_auth::authority::UnixMillis::now()?;
     let (store, secret) = NodeStore::bootstrap(
         journal,
         hellas_authority::model::grant::grant_network(),
@@ -674,10 +698,7 @@ pub async fn gateway_authority(
         now,
     )
     .await?;
-    let node = hellas_authority::node::NodeCoordinator::new(
-        store,
-        std::sync::Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
-    );
+    let node = hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
     let caller = node
         .authenticate_session(&secret, SessionKey::Passkey(passkey))
         .await?;
@@ -718,7 +739,9 @@ pub async fn pair(
     identity: &LocalIdentity,
     passkey: &dyn Authenticator,
     home: &Path,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
+    let now = UnixMillis::from(context.current());
     super::super::daemon::validate_name(name)?;
     if !invite.starts_with("hellas-invite:") {
         let principal = hellas_auth::authority::PrincipalId::from_public_key(
@@ -748,7 +771,7 @@ pub async fn pair(
     }
     let invitation = node_control::bootstrap::Invitation::decode(invite)?;
     let root = super::super::owner::ROOT_GRANT;
-    let scope = super::super::owner::administrator(passkey.public_key()?)?;
+    let scope = super::super::owner::administrator(passkey.public_key()?, now)?;
     let holder = hellas_auth::authority::NodeKey::from_public_key(identity.node_key.public_key())?;
     let approval = super::super::owner::approve(
         passkey,
@@ -770,7 +793,8 @@ pub async fn pair(
     )?;
     profile::pin_remote(&profile, invitation.node, &invitation.addresses)?;
     let endpoint = control_endpoint(identity, invitation.node).await?;
-    let result = node_control::bootstrap::connect(&endpoint, &invitation, root, approval).await;
+    let result =
+        node_control::bootstrap::connect(context, &endpoint, &invitation, root, approval).await;
     endpoint.close().await;
     result.with_context(|| format!("credential {} retained in {}; authenticate and inspect its exact ID after a lost reply", secret.id(), profile.display()))?;
     println!(

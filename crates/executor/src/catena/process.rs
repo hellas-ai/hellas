@@ -1,25 +1,45 @@
+use super::driver::Interruption;
 use std::{
     io,
     pin::pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll, Wake, Waker},
     thread,
-    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+/// Stops one execution. Synchronous Catena threads never read a clock: the
+/// executor's timer cancels with [`Interruption::TimedOut`], and they read the
+/// reason here.
 #[derive(Clone, Default, Debug)]
 pub struct Cancellation {
     token: CancellationToken,
-    deadline: Arc<OnceLock<Instant>>,
+    reason: Arc<OnceLock<Interruption>>,
 }
 impl Cancellation {
     pub fn cancel(&self) {
+        self.interrupt(Interruption::Cancelled);
+    }
+    /// The execution deadline passed.
+    pub(crate) fn time_out(&self) {
+        self.interrupt(Interruption::TimedOut);
+    }
+    fn interrupt(&self, reason: Interruption) {
+        let _ = self.reason.set(reason);
         self.token.cancel();
     }
     pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled() || self.timed_out()
+        self.token.is_cancelled()
+    }
+    /// Why the execution stopped; a dropped guard counts as cancellation.
+    pub(crate) fn interruption(&self) -> Option<Interruption> {
+        self.is_cancelled().then(|| {
+            self.reason
+                .get()
+                .copied()
+                .unwrap_or(Interruption::Cancelled)
+        })
     }
     pub(crate) async fn cancelled(&self) {
         self.token.cancelled().await;
@@ -27,26 +47,9 @@ impl Cancellation {
     pub(crate) fn drop_guard(&self) -> DropGuard {
         self.token.clone().drop_guard()
     }
-    pub(crate) fn timed_out(&self) -> bool {
-        self.deadline
-            .get()
-            .is_some_and(|deadline| Instant::now() >= *deadline)
-    }
-    pub(crate) fn set_deadline(&self, timeout: Duration) {
-        match Instant::now().checked_add(timeout) {
-            Some(deadline) => {
-                let _ = self.deadline.set(deadline);
-            }
-            None => self.cancel(),
-        }
-    }
-    /// Blocks this std thread until `work` completes. `None` means cancellation,
-    /// this cancellation's deadline, or `deadline` came first; each wakes it directly.
-    pub(crate) fn block_on<T>(
-        &self,
-        deadline: Option<Instant>,
-        work: impl Future<Output = T>,
-    ) -> Option<T> {
+    /// Blocks this std thread until `work` completes or the execution is
+    /// interrupted; each wakes it directly.
+    pub(crate) fn block_on<T>(&self, work: impl Future<Output = T>) -> Result<T, Interruption> {
         struct Unpark(thread::Thread);
         impl Wake for Unpark {
             fn wake(self: Arc<Self>) {
@@ -55,24 +58,16 @@ impl Cancellation {
         }
         let waker = Waker::from(Arc::new(Unpark(thread::current())));
         let mut context = Context::from_waker(&waker);
-        let deadline = deadline
-            .into_iter()
-            .chain(self.deadline.get().copied())
-            .min();
         let mut cancelled = pin!(self.token.cancelled());
         let mut work = pin!(work);
         loop {
             if cancelled.as_mut().poll(&mut context).is_ready() {
-                return None;
+                return Err(self.interruption().unwrap_or(Interruption::Cancelled));
             }
             if let Poll::Ready(value) = work.as_mut().poll(&mut context) {
-                return Some(value);
+                return Ok(value);
             }
-            match deadline.map(|end| end.saturating_duration_since(Instant::now())) {
-                None => thread::park(),
-                Some(left) if left.is_zero() => return None,
-                Some(left) => thread::park_timeout(left),
-            }
+            thread::park();
         }
     }
 }
@@ -114,16 +109,14 @@ pub(crate) struct Watchdog {
     task: Option<thread::JoinHandle<bool>>,
 }
 impl Watchdog {
-    /// Kills `pid`'s group on cancellation, at `timeout`, or when dropped
-    /// without `finish`. The thread wakes once for whichever comes first.
-    pub(crate) fn with_cancel(pid: i32, timeout: Option<Duration>, cancel: Cancellation) -> Self {
+    /// Kills `pid`'s group on cancellation (the execution deadline included),
+    /// or when dropped without `finish`. The thread wakes once for whichever
+    /// comes first.
+    pub(crate) fn with_cancel(pid: i32, cancel: Cancellation) -> Self {
         let (done, finished) = oneshot::channel();
-        let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
         let task = thread::spawn(move || {
-            match cancel.block_on(deadline, finished) {
-                Some(Ok(())) => return false,
-                Some(Err(_)) => {}
-                None => cancel.cancel(),
+            if let Ok(Ok(())) = cancel.block_on(finished) {
+                return false;
             }
             kill_group(pid);
             true
@@ -157,10 +150,13 @@ mod tests {
         let cancel = Cancellation::default();
         let canceller = thread::spawn({
             let cancel = cancel.clone();
-            move || cancel.cancel()
+            move || cancel.time_out()
         });
         // The work never completes: only the token can end this wait.
-        assert_eq!(cancel.block_on(None, std::future::pending::<()>()), None);
+        assert_eq!(
+            cancel.block_on(std::future::pending::<()>()),
+            Err(Interruption::TimedOut)
+        );
         canceller.join().unwrap();
     }
 
@@ -169,21 +165,23 @@ mod tests {
         let (send, receive) = oneshot::channel();
         let sender = thread::spawn(move || send.send(7).unwrap());
         let cancel = Cancellation::default();
-        assert_eq!(cancel.block_on(None, receive), Some(Ok(7)));
+        assert_eq!(cancel.block_on(receive), Ok(Ok(7)));
         sender.join().unwrap();
         cancel.cancel();
         let (_send, receive) = oneshot::channel::<()>();
-        assert_eq!(cancel.block_on(None, receive), None);
+        assert_eq!(cancel.block_on(receive), Err(Interruption::Cancelled));
     }
 
     #[test]
-    fn deadlines_end_a_wait_without_cancelling() {
+    fn the_first_interruption_is_the_reason() {
         let cancel = Cancellation::default();
-        let past = Some(Instant::now());
-        assert_eq!(cancel.block_on(past, std::future::pending::<()>()), None);
-        assert!(!cancel.is_cancelled());
-        cancel.set_deadline(Duration::ZERO);
-        assert_eq!(cancel.block_on(None, std::future::pending::<()>()), None);
+        assert_eq!(cancel.interruption(), None);
+        cancel.time_out();
+        cancel.cancel();
+        assert_eq!(cancel.interruption(), Some(Interruption::TimedOut));
+        let cancel = Cancellation::default();
+        drop(cancel.drop_guard());
+        assert_eq!(cancel.interruption(), Some(Interruption::Cancelled));
     }
 
     #[cfg(unix)]
@@ -201,22 +199,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn watchdog_kills_on_cancellation_or_timeout_and_spares_finished_work() {
+    fn watchdog_kills_on_cancellation_and_spares_finished_work() {
         use std::os::unix::process::ExitStatusExt;
-        for timeout in [None, Some(Duration::ZERO)] {
-            let (mut child, _stdin) = blocked_child();
-            let cancel = Cancellation::default();
-            let watchdog = Watchdog::with_cancel(child.id() as i32, timeout, cancel.clone());
-            if timeout.is_none() {
-                cancel.cancel();
-            }
-            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-            assert!(watchdog.finish());
-            assert!(cancel.is_cancelled());
-        }
         let (mut child, _stdin) = blocked_child();
         let cancel = Cancellation::default();
-        let watchdog = Watchdog::with_cancel(child.id() as i32, None, cancel.clone());
+        let watchdog = Watchdog::with_cancel(child.id() as i32, cancel.clone());
+        cancel.time_out();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(watchdog.finish());
+        let (mut child, _stdin) = blocked_child();
+        let cancel = Cancellation::default();
+        let watchdog = Watchdog::with_cancel(child.id() as i32, cancel.clone());
         assert!(!watchdog.finish());
         assert!(!cancel.is_cancelled());
         child.kill().unwrap();

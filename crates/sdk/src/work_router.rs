@@ -30,20 +30,31 @@ pub struct WorkRouter {
     pending: Arc<Semaphore>,
     public: Arc<Semaphore>,
     unverified: admission::UnverifiedAdmission,
+    /// Times each connection's handshake and its admission.
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 impl WorkRouter {
-    pub fn grants(grants: GrantService) -> Self {
-        Self::new(Some(grants), None)
+    pub fn grants(grants: GrantService, context: commonware_runtime::tokio::Context) -> Self {
+        Self::new(Some(grants), None, context)
     }
-    pub fn payment(payment: MountedWork) -> Self {
-        Self::new(None, Some(payment))
+    pub fn payment(payment: MountedWork, context: commonware_runtime::tokio::Context) -> Self {
+        Self::new(None, Some(payment), context)
     }
-    pub fn both(payment: MountedWork, grants: GrantService) -> Self {
-        Self::new(Some(grants), Some(payment))
+    pub fn both(
+        payment: MountedWork,
+        grants: GrantService,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
+        Self::new(Some(grants), Some(payment), context)
     }
-    fn new(grants: Option<GrantService>, payment: Option<MountedWork>) -> Self {
+    fn new(
+        grants: Option<GrantService>,
+        payment: Option<MountedWork>,
+        context: commonware_runtime::tokio::Context,
+    ) -> Self {
         let public_slots = if grants.is_some() { 64 } else { 128 };
         Self {
+            context: Arc::new(context),
             grants,
             payment,
             slots: Arc::new(Semaphore::new(128)),

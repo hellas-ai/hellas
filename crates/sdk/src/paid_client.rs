@@ -1,5 +1,6 @@
 //! Reusable paid-work sessions: provider authentication, admission, verified delivery,
 //! journal recovery, payment, and finalized settlement. Journals are client-owned.
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_private::StoreLocation;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -26,6 +27,7 @@ use crate::client_owner::ClientOwner;
 use crate::work_link::WorkLink as ProviderDialer;
 use hellas_chain::client::RemoteLightClient;
 use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
+use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
 use hellas_channel::model::work::work_content;
 use hellas_channel::work::{
@@ -74,6 +76,8 @@ pub struct PaidWorkOptions {
     /// Bounds retries while a provider is not ready; `None` waits until done.
     /// A session's overall lifetime is controlled by its caller.
     pub timeout: Option<Duration>,
+    /// The runtime the session's channel, setup and settlement are timed on.
+    pub context: std::sync::Arc<commonware_runtime::tokio::Context>,
 }
 
 /// Application approval of the actual channel funding. Implementations must
@@ -112,47 +116,94 @@ pub struct SessionFundingOptions {
     pub on_quote: Option<QuoteObserver>,
 }
 
-/// Chain reads keep their recovery bound even when the caller sets none.
-pub(crate) fn read_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.map_or(OBSERVATION_MAX_AGE, |timeout| {
-        timeout.min(OBSERVATION_MAX_AGE)
-    })
-}
-
-/// How long owner funding may wait for its transaction to finalize. That
-/// spans blocks, not one read, so the caller's deadline bounds it; without
-/// one it keeps the read bound.
-pub(crate) fn funding_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.unwrap_or(OBSERVATION_MAX_AGE)
-}
-
-/// The channel's readiness from a confirmation that has not lapsed, within
-/// the caller's deadline. See [`ChannelObserver::fresh_readiness`].
+/// The channel's readiness from a confirmation that has not lapsed, waiting
+/// at most the session's `timeout` for one. See
+/// [`ChannelObserver::fresh_readiness`].
 async fn fresh_readiness(
+    args: &PaidWorkOptions,
     client: &ClientService,
-    timeout: Option<Duration>,
 ) -> Result<hellas_channel::model::setup::ReadyChannel> {
-    within(timeout, "channel readiness", async {
+    let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
+    within(&args.context, deadline, "channel readiness", async {
         Ok(client.observer().fresh_readiness().await?)
     })
     .await
 }
 
-/// Bounds `work` by the caller's timeout; without one it waits until done.
-async fn within<T>(
-    timeout: Option<Duration>,
+/// An open without a caller's timeout: the chain's recovery bound for each
+/// of its five block-waiting stages (source selection, quote, funding, the
+/// funded offer and the first observation).
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * OBSERVATION_MAX_AGE.as_secs());
+
+/// Runs `work` until `deadline`, the one deadline of the operation it
+/// belongs to; without one it waits until done.
+pub(crate) async fn within<T>(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<std::time::SystemTime>,
     stage: &'static str,
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, work)
-            .await
-            .map_err(|_| PaidClientError::Timeout { stage })?,
-        None => work.await,
+    // Boxed: callers bound whole stages, whose state must not be copied
+    // through this frame.
+    let result = crate::execution::within(context, deadline, Box::pin(work))
+        .await
+        .map_err(|_| PaidClientError::Timeout { stage })?;
+    // A stage that gave up at this same deadline, such as source selection,
+    // reports the operation's expiry rather than its own.
+    match result {
+        Err(_) if deadline.is_some_and(|deadline| context.current() >= deadline) => {
+            Err(PaidClientError::Timeout { stage })
+        }
+        result => result,
+    }
+}
+
+/// The one deadline of a quote or an open, with the temporary condition the
+/// operation is waiting out when it passes: a chain that cannot yet give a
+/// block rate, an unavailable provider, funding the provider cannot see yet.
+struct Deadline {
+    at: std::time::SystemTime,
+    waiting: Option<PaidClientError>,
+    chain: Option<RemoteLightClient>,
+}
+
+impl Deadline {
+    fn new(at: std::time::SystemTime) -> Self {
+        Self {
+            at,
+            waiting: None,
+            chain: None,
+        }
+    }
+
+    /// An expired operation reports what it was waiting for.
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        match (result, self.waiting) {
+            (Err(PaidClientError::Timeout { .. }), Some(waiting))
+                if !self
+                    .chain
+                    .as_ref()
+                    .is_some_and(RemoteLightClient::needs_finalized_source) =>
+            {
+                Err(waiting)
+            }
+            (result, _) => result,
+        }
     }
 }
 
 impl PaidWorkOptions {
+    /// The earlier of the caller's deadline and this session's `timeout`
+    /// (or `default` without one), read once per operation.
+    fn deadline(
+        &self,
+        caller: Option<std::time::SystemTime>,
+        default: Duration,
+    ) -> std::time::SystemTime {
+        let own = self.context.current() + self.timeout.unwrap_or(default);
+        caller.map_or(own, |at| at.min(own))
+    }
+
     pub fn journal_root(&self) -> StoreLocation {
         self.config
             .chain
@@ -261,22 +312,14 @@ impl Drop for PaidWorkSession {
 /// Waits for the subscribed source's next block, a defence request or `poll`.
 /// A failed subscription leaves the poll and the source-health check in charge.
 async fn next_wake(
-    blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
+    context: &commonware_runtime::tokio::Context,
+    blocks: &mut hellas_chain::client::FinalizedBlocks,
     poll: Duration,
     defence: impl Future<Output = ()>,
 ) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inventory class B/C: the certified-read poll the response window is sized for"
-    )]
-    let wait = tokio::time::sleep(poll);
+    let wait = context.sleep(poll);
     tokio::select! {
-        Ok(()) = async {
-            match blocks {
-                Some(blocks) => blocks.next().await,
-                None => std::future::pending().await,
-            }
-        } => {},
+        Ok(()) = blocks.next() => {},
         () = defence => {},
         () = wait => {},
     }
@@ -295,11 +338,16 @@ async fn observe_client(
         &mut Option<hellas_chain::work_view::CloseHistory>,
         &mut Option<RemoteLightClient>,
     ),
-    validators: Option<&WorkConfig>,
+    validators: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()> {
     let span = hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "client");
-    tokio::time::timeout(
-        OBSERVATION_MAX_AGE,
+    // One wake: a read no older than the age it is judged by.
+    let woke = context.current();
+    within(
+        context,
+        Some(woke + OBSERVATION_MAX_AGE),
+        "channel observer",
         async {
             let mut snapshot = settlement::channel_read(chain, descriptor.channel()).await?;
             let complete = if snapshot.edge().is_none() {
@@ -312,7 +360,9 @@ async fn observe_client(
                     history,
                     chain,
                     history_source,
-                    validators,
+                    Some(validators),
+                    context,
+                    woke + OBSERVATION_SETUP_POLL,
                 )
                 .await?
             } else {
@@ -329,7 +379,11 @@ async fn observe_client(
                     Err(_) => client.observe_unavailable(observed.height).await?,
                 }
             }
-            if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
+            if !health.record(
+                snapshot.block().height,
+                snapshot.certified_at_ms(),
+                context.current(),
+            ) {
                 return Err(hellas_chain::QueryError::StateUnavailable(
                     "the finalized source has not advanced to a recent block".into(),
                 )
@@ -340,60 +394,17 @@ async fn observe_client(
         .instrument(span),
     )
     .await
-    .unwrap_or(Err(PaidClientError::Timeout {
-        stage: "channel observer",
-    }))
 }
 
-fn spawn_observer(
+async fn run_observer(
+    context: commonware_runtime::tokio::Context,
     client: ChannelObserver,
     descriptor: WorkChannelDescriptor,
-    config: WorkConfig,
+    mut config: WorkConfig,
     remote: RemoteLightClient,
-) -> tokio::task::JoinHandle<()> {
-    let blocks = remote.watch_finalized();
-    let validators = config.clone();
-    let mut sources = config;
-    tokio::spawn(run_observer(
-        client,
-        descriptor,
-        WorkBlocks::new(remote),
-        Some(blocks),
-        Some(validators),
-        move |floor| {
-            sources.chain.rotate_validators();
-            let config = sources.clone();
-            async move {
-                let remote =
-                    crate::client_chain::connect_at(&config, OBSERVATION_MAX_AGE, floor).await?;
-                let blocks = remote.watch_finalized();
-                Ok((WorkBlocks::new(remote).with_min_height(floor), Some(blocks)))
-            }
-        },
-    ))
-}
-
-/// Runs the payer observer over certified channel sources selected by minimum height.
-pub(crate) async fn run_observer<S, D, F>(
-    client: ChannelObserver,
-    descriptor: WorkChannelDescriptor,
-    mut chain: S,
-    mut blocks: Option<hellas_chain::client::FinalizedBlocks>,
-    validators: Option<WorkConfig>,
-    mut dial: D,
-) where
-    S: hellas_chain::FinalizedWorkView
-        + hellas_chain::work_view::ChannelHistory
-        + hellas_channel::work_close::TxSink
-        + Sync,
-    D: FnMut(u64) -> F,
-    F: Future<
-        Output = Result<
-            (S, Option<hellas_chain::client::FinalizedBlocks>),
-            hellas_chain::QueryError,
-        >,
-    >,
-{
+) {
+    let mut blocks = remote.watch_finalized();
+    let mut chain = WorkBlocks::new(remote);
     let mut health = SourceHealth::default();
     let mut history = None;
     let mut history_source = None;
@@ -411,7 +422,8 @@ pub(crate) async fn run_observer<S, D, F>(
             &chain,
             &mut health,
             (&mut history, &mut history_source),
-            validators.as_ref(),
+            &config,
+            &context,
         )
         .await
         {
@@ -420,10 +432,14 @@ pub(crate) async fn run_observer<S, D, F>(
             let Ok(cursor) = client.with_state(|state| state.cursor().0).await else {
                 break;
             };
-            match dial(health.reconnect_floor(cursor)).await {
-                Ok((next, wake)) => {
-                    blocks = wake;
-                    chain = next;
+            let deadline = context.current() + OBSERVATION_MAX_AGE;
+            let floor = health
+                .reconnect_floor(cursor)
+                .max(chain.client().verified_height());
+            match observation_source(&mut config, &context, deadline, floor).await {
+                Ok(next) => {
+                    blocks = next.watch_finalized();
+                    chain = WorkBlocks::new(next).with_min_height(floor);
                 }
                 Err(error) => {
                     tracing::debug!(%error, "waiting for a verified remote chain source");
@@ -433,8 +449,19 @@ pub(crate) async fn run_observer<S, D, F>(
         // Poll before the last locally observed advance ages out.
         let left = client.freshness().await.unwrap_or_default();
         let poll = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
-        next_wake(blocks.as_mut(), poll, client.defense_requested()).await;
+        next_wake(&context, &mut blocks, poll, client.defense_requested()).await;
     }
+}
+
+/// A failed certified read or an aged tip requires a fresh source at the observer's floor.
+async fn observation_source(
+    config: &mut WorkConfig,
+    context: &commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
+    floor: u64,
+) -> std::result::Result<RemoteLightClient, hellas_chain::QueryError> {
+    config.chain.rotate_validators();
+    crate::client_chain::connect_at(config, context, deadline, floor).await
 }
 
 async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Digest) -> Result<()> {
@@ -527,28 +554,65 @@ impl PaidWorkSession {
                 quote: None,
                 before_open: None,
             },
-            None,
             funding,
+            None,
         ))
     }
 
     /// `before_open` runs after selected-policy admission and application
     /// reservation, so a refusal there leaves no signature and no reservation
-    /// behind. `connection_timeout` bounds reaching the provider only.
+    /// behind. The earlier of the caller's deadline and the session's
+    /// `timeout` (or [`OPEN_TIMEOUT`] without one) is the one deadline of the
+    /// whole open: every stage, from source selection to the initial
+    /// observation, shares it. Its expiry is what the open was waiting for
+    /// when it passed, or [`PaidClientError::Timeout`].
     pub(crate) async fn open_inner(
         args: PaidWorkOptions,
         endpoint: Endpoint,
         settlement_key: Secp256k1Signer,
         owner: Arc<ClientOwner>,
-        mut intent: OpenIntent<'_>,
-        connection_timeout: Option<Duration>,
+        intent: OpenIntent<'_>,
         funding: SessionFundingOptions,
+        caller_deadline: Option<std::time::SystemTime>,
     ) -> Result<Self> {
+        let context = args.context.clone();
+        let deadline = args.deadline(caller_deadline, OPEN_TIMEOUT);
+        let mut open = Deadline::new(deadline);
+        let result = within(
+            &context,
+            Some(deadline),
+            "paid open",
+            // Boxed: the stages' state is far larger than the wait around it.
+            Box::pin(Self::open_stages(
+                args,
+                endpoint,
+                settlement_key,
+                owner,
+                intent,
+                funding,
+                &mut open,
+            )),
+        )
+        .await;
+        open.finish(result)
+    }
+
+    async fn open_stages(
+        args: PaidWorkOptions,
+        endpoint: Endpoint,
+        settlement_key: Secp256k1Signer,
+        owner: Arc<ClientOwner>,
+        mut intent: OpenIntent<'_>,
+        funding: SessionFundingOptions,
+        open: &mut Deadline,
+    ) -> Result<Self> {
+        let deadline = open.at;
         if let Some(job) = intent.job.as_deref() {
             job.validate_content().await?;
         }
 
         args.validate()?;
+        let context = &*args.context;
         let config = &args.config;
         if owner.chain().as_path() != config.chain.as_path() {
             return Err(PaidClientError::InvalidOptions(
@@ -560,7 +624,6 @@ impl PaidWorkSession {
                 "funding delegate differs from the settlement key",
             ));
         }
-        let read_timeout = read_timeout(args.timeout);
         let journal_root = args.journal_root();
         journal_root
             .durability()
@@ -575,50 +638,51 @@ impl PaidWorkSession {
         let setups =
             offer::RetainedSetups::discover(&journal_root, config.network(), args.provider).await?;
         let floor = setups.floor();
-        // Source selection for new funding is the first stage of that funding.
-        let funding_deadline = crate::client_chain::Deadline::after(funding_timeout(args.timeout));
-        let remote = match floor {
-            None if intent.allow_funding => funding::connect(config, funding_deadline).await?,
-            _ => crate::client_chain::connect_at(config, read_timeout, floor.unwrap_or(0)).await?,
-        };
+        let remote =
+            crate::client_chain::connect_at(config, context, deadline, floor.unwrap_or(0)).await?;
+        open.chain = Some(remote.clone());
         let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
         let retained = setups.select(&chain).await?;
-        let reconnect = retained.is_some();
         let (mut store, signed) = match retained {
             Some(retained) => retained,
             None if !intent.allow_funding => {
                 return Err(PaidClientError::NoRetainedChannel);
             }
             None => {
-                // A quote of a retained setup funds nothing; once that
-                // channel is gone, new funding needs a quote of its own.
-                let quote = match intent
-                    .quote
-                    .take()
-                    .filter(|quote| quote.retained_setup().is_none())
-                {
+                // A quote the caller kept is used only if it can still fund a
+                // channel; one of a setup that has since ended, or one past its
+                // horizon, gives way to a fresh quote.
+                let cached = match intent.quote.take() {
+                    Some(quote) => quote
+                        .fundable(&args, &settlement_key, owner.principal(), &remote, open)
+                        .await
+                        .ok(),
+                    None => None,
+                };
+                let quote = match cached {
                     Some(quote) => quote,
                     None => {
-                        within(
-                            connection_timeout,
-                            "paid provider connection",
-                            request_paid_quote(
-                                &args,
-                                &endpoint,
-                                &settlement_key,
-                                owner.principal(),
-                            ),
-                        )
-                        .await?
+                        let quote = Box::pin(offer::quote(
+                            &args,
+                            &endpoint,
+                            &settlement_key,
+                            owner.principal(),
+                            Some(&remote),
+                            open,
+                        ))
+                        .await?;
+                        quote
+                            .fundable(&args, &settlement_key, owner.principal(), &remote, open)
+                            .await?
                     }
                 };
                 if let Some(job) = intent.job.as_deref() {
-                    job.check_policy(&quote.policy)?;
+                    job.check_policy(&quote.quote.policy)?;
                 }
                 if let Some(observe) = &funding.on_quote {
-                    observe(&quote);
+                    observe(&quote.quote);
                 }
-                let signed = offer::fund_offer(
+                let signed = Box::pin(offer::fund_offer(
                     &args,
                     &endpoint,
                     &settlement_key,
@@ -626,11 +690,11 @@ impl PaidWorkSession {
                     &remote,
                     quote,
                     crate::client_owner::FundingControls {
-                        deadline: funding_deadline,
                         approval: funding.approval.as_deref(),
                         before_sign: intent.before_open.take(),
                     },
-                )
+                    open,
+                ))
                 .await?;
                 check_client_party(&signed.offer().proposal, owner.principal(), &settlement_key)?;
                 let store = SetupStore::open(
@@ -671,6 +735,7 @@ impl PaidWorkSession {
             args.provider_addrs.clone(),
             endpoint,
             trust,
+            args.context.clone(),
         ));
         let mut setup = SetupEndpoint::new(
             store,
@@ -700,22 +765,13 @@ impl PaidWorkSession {
                 .signer()
                 .to_bytes(),
         ))?;
-        // A retained gateway route must be reachable before it occupies the
-        // request. Direct journal recovery/settlement can remain offline.
-        if reconnect && let Some(timeout) = connection_timeout {
-            within(Some(timeout), "paid provider connection", async {
-                dialer.setup().await?;
-                Ok(())
-            })
-            .await?;
-        }
         if setup.state().revision() == Some(1) {
             propose_client_payment(&mut setup, owner.principal(), &settlement_key).await?;
         } else {
             check_client_party(&bundle, owner.principal(), &settlement_key)?;
         }
         if setup.state().revision() == Some(2) {
-            exchange_setup(&dialer, &mut setup, args.timeout).await?;
+            exchange_setup(context, &dialer, &mut setup).await?;
         }
         if setup.state().revision() != Some(3) {
             return Err(PaidClientError::MissingState(
@@ -724,7 +780,7 @@ impl PaidWorkSession {
         }
 
         let setup_service = SetupService::new(setup);
-        let result = drive_setup(&setup_service, &policy, &chain).await;
+        let result = drive_setup(&setup_service, &policy, &chain, &args.context).await;
         setup_service.close().await;
         let (mounted, descriptor) = result?;
         // A completed setup journal stops at the height that finished the
@@ -739,17 +795,33 @@ impl PaidWorkSession {
         let channel_floor = mounted.state().cursor().0;
         let applied = crate::client_chain::applied_height(&remote).await;
         let (mut remote, chain) = if !matches!(applied, Ok(height) if height >= channel_floor) {
-            let remote =
-                crate::client_chain::connect_at(config, read_timeout, channel_floor).await?;
+            let remote = crate::client_chain::connect_at(
+                config,
+                context,
+                deadline,
+                channel_floor.max(remote.verified_height()),
+            )
+            .await?;
             let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
             (remote, chain)
         } else {
             (remote, chain.with_min_height(channel_floor))
         };
-        let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
+        open.chain = Some(remote.clone());
+        let mut blocks = remote.watch_finalized();
+        let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+            chain.work_channel_snapshot(WorkChannelQuery {
+                edge: descriptor.channel().edge(),
+                funding: Default::default(),
+            })
+        })
+        .await?;
         let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
         let initially_ready = ready.is_some();
-        let client = ClientService::new(PaidEndpoint::recover(mounted, settlement_key)?);
+        let client = ClientService::new(
+            args.context.child("paid_channel"),
+            PaidEndpoint::recover(mounted, settlement_key)?,
+        );
         if snapshot.edge().is_some() {
             client
                 .observer()
@@ -774,10 +846,9 @@ impl PaidWorkSession {
             // Keep initial observation in the opening future. Cancellation must
             // release this journal before a caller can immediately reopen it.
             let mut source_config = config.clone();
-            within(args.timeout, "initial channel observation", async {
+            async {
                 // Readiness changes only with a read of a newer block, so a
                 // read that leaves the channel unready waits for one.
-                let mut blocks = remote.watch_finalized();
                 let mut health = SourceHealth::default();
                 let mut history = None;
                 let mut history_source = None;
@@ -787,34 +858,36 @@ impl PaidWorkSession {
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config)).await;
+                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), config, context).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
-                        next_wake(Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
+                        next_wake(context, &mut blocks, OBSERVATION_POLL, observer.defense_requested()).await;
                     }
                     if let Err(error) = observed {
                         observer.suspend().await?;
                         tracing::debug!(%error, "paid client observation unavailable");
-                        source_config.chain.rotate_validators();
-                        match crate::client_chain::connect_at(
-                            &source_config, OBSERVATION_MAX_AGE, health.reconnect_floor(cursor),
+                        match observation_source(
+                            &mut source_config, context, deadline, health.reconnect_floor(cursor).max(remote.verified_height()),
                         ).await {
                             Ok(next) => {
                                 blocks = next.watch_finalized();
+                                open.chain = Some(next.clone());
                                 remote = next;
                             }
                             Err(error) => tracing::debug!(%error, "waiting for a verified remote chain source"),
                         }
                     }
                 }
-                Ok(())
-            }).await?;
+                Ok::<_, PaidClientError>(())
+            }
+            .await?;
         }
-        let observer = spawn_observer(
+        let observer = tokio::spawn(run_observer(
+            args.context.child("paid_observer"),
             client.observer(),
             descriptor.clone(),
             config.clone(),
             remote,
-        );
+        ));
         // No suspension between giving the observer ownership and returning it.
         Ok(Self {
             provider_assurance,
@@ -827,6 +900,10 @@ impl PaidWorkSession {
             observer: Some(observer),
             needs_recovery: true,
         })
+    }
+
+    pub(crate) fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
+        &self.args.context
     }
 
     /// Identifies this channel's retained setup for settlement recovery.
@@ -852,15 +929,18 @@ impl PaidWorkSession {
     /// Sign and submit a cooperative close after both journals have drained their payer jobs.
     pub async fn agree_close(&mut self) -> Result<hellas_rpc::SubmitTxOutcome> {
         use hellas_channel::work_close::{AgreedConsent, TxSink};
-        let timeout = read_timeout(self.args.timeout);
         let channel = self.descriptor.channel().clone();
         let floor = self.client.with_state(|s| s.cursor().0).await?;
-        let remote = crate::client_chain::connect_at(&self.args.config, timeout, floor).await?;
+        let deadline = self.args.context.current() + OBSERVATION_MAX_AGE;
+        let remote =
+            crate::client_chain::connect_at(&self.args.config, &self.args.context, deadline, floor)
+                .await?;
         let chain = WorkBlocks::new(remote).with_min_height(floor);
         let read = settlement::channel_read(&chain, &channel).await?;
         let local = {
             let mut endpoint = self.client.client().await?;
-            endpoint.observe(&read.observed_channel()).await?;
+            let now = self.args.context.current();
+            endpoint.observe(&read.observed_channel(), now).await?;
             endpoint.agree_close(None).await?
         };
         let request = hellas_rpc::pb::work::AgreeCloseRequest {
@@ -968,14 +1048,14 @@ impl PaidWorkSession {
                     .to_bytes(),
             ),
         )?;
-        let ready = fresh_readiness(&self.client, self.args.timeout).await?;
+        let ready = fresh_readiness(&self.args, &self.client).await?;
         self.needs_recovery = true;
         Ok(propose_paid_job(
             self.setup_id,
             prepared,
             &job.content(),
             &self.dialer,
-            &self.args.config,
+            &self.args,
             &mut self.client,
             &ready,
             JobLookup::New,
@@ -1091,7 +1171,7 @@ impl PaidWorkSession {
             // exact certificate bytes are already durable on the client.
             pay_on(dialer, client, work_id).await?;
         }
-        let ready = fresh_readiness(client, args.timeout).await?;
+        let ready = fresh_readiness(args, client).await?;
         if recover && *needs_recovery {
             enum RecoveredJob {
                 /// The result was delivered, verified and committed before the
@@ -1257,7 +1337,7 @@ impl PaidWorkSession {
                     &job_content,
                     &Default::default(),
                     dialer,
-                    &args.config,
+                    args,
                     client,
                     &ready,
                     None,
@@ -1296,14 +1376,14 @@ impl PaidWorkSession {
         }
         let result = match prepared {
             Some((prepared, hints)) => {
-                let ready = fresh_readiness(client, args.timeout).await?;
+                let ready = fresh_readiness(args, client).await?;
                 execute_paid_job(
                     *setup_id,
                     prepared,
                     content,
                     hints,
                     dialer,
-                    &args.config,
+                    args,
                     client,
                     &ready,
                     progress.as_ref(),
@@ -1412,7 +1492,7 @@ async fn execute_paid_job(
     content: &(LocalStore, Scope),
     hints: &hellas_store::content::SourceHints,
     dialer: &Arc<ProviderDialer>,
-    chain_config: &WorkConfig,
+    args: &PaidWorkOptions,
     client: &mut ClientService,
     ready: &hellas_channel::model::setup::ReadyChannel,
     progress: Option<&hellas_channel::work::PaidProgress>,
@@ -1422,16 +1502,7 @@ async fn execute_paid_job(
     purchase: Option<&mut crate::transact::Purchase>,
 ) -> Result<PaidWorkResult> {
     let delivery = propose_paid_job(
-        setup_id,
-        prepared,
-        content,
-        dialer,
-        chain_config,
-        client,
-        ready,
-        lookup,
-        proposed,
-        hints,
+        setup_id, prepared, content, dialer, args, client, ready, lookup, proposed, hints,
     )
     .await?;
     let mut purchase = purchase;
@@ -1451,7 +1522,7 @@ async fn propose_paid_job(
     prepared: PreparedInvocation,
     content: &(LocalStore, Scope),
     dialer: &Arc<ProviderDialer>,
-    chain_config: &WorkConfig,
+    args: &PaidWorkOptions,
     client: &mut ClientService,
     ready: &hellas_channel::model::setup::ReadyChannel,
     lookup: JobLookup,
@@ -1547,7 +1618,8 @@ async fn propose_paid_job(
         setup_id,
         client: client.clone(),
         dialer: dialer.clone(),
-        chain_config: chain_config.clone(),
+        chain_config: args.config.clone(),
+        context: args.context.clone(),
         ready: ready.clone(),
         prepared: proposal.prepared_input,
         work_id,
@@ -1561,6 +1633,8 @@ pub(crate) struct PaidDelivery {
     client: ClientService,
     dialer: Arc<ProviderDialer>,
     chain_config: WorkConfig,
+    /// Times the violation filing that can follow a refused delivery.
+    context: Arc<commonware_runtime::tokio::Context>,
     ready: hellas_channel::model::setup::ReadyChannel,
     prepared: PreparedInvocation,
     work_id: hellas_auth::Digest,
@@ -1579,6 +1653,7 @@ impl PaidDelivery {
             mut client,
             dialer,
             chain_config,
+            context,
             ready,
             prepared,
             work_id,
@@ -1624,8 +1699,14 @@ impl PaidDelivery {
                 .penalty
                 .violation
                 > 0
-                && let Err(error) =
-                    file_retained_violation(client, &chain_config, ready.channel(), work_id).await
+                && let Err(error) = file_retained_violation(
+                    &context,
+                    client,
+                    &chain_config,
+                    ready.channel(),
+                    work_id,
+                )
+                .await
             {
                 tracing::warn!(%work_id, %error, "paid violation evidence remains available for filing");
             }
@@ -1684,6 +1765,7 @@ impl PaidDelivery {
 }
 
 async fn file_retained_violation(
+    context: &commonware_runtime::tokio::Context,
     client: &ClientService,
     config: &WorkConfig,
     channel: &hellas_channel::model::work::PaidChannel,
@@ -1701,17 +1783,14 @@ async fn file_retained_violation(
     let Some(floor) = floor else {
         return Ok(());
     };
-    let bound = OBSERVATION_MAX_AGE;
-    tokio::time::timeout(bound, async {
-        let remote = crate::client_chain::connect_at(config, bound, floor).await?;
+    let deadline = context.current() + OBSERVATION_MAX_AGE;
+    within(context, Some(deadline), "violation filing", async {
+        let remote = crate::client_chain::connect_at(config, context, deadline, floor).await?;
         let chain = WorkBlocks::new(remote).with_min_height(floor);
         let snapshot = settlement::channel_read(&chain, channel).await?;
         submit_retained_violation(client, &snapshot.observed_channel(), &chain).await
     })
     .await
-    .unwrap_or(Err(PaidClientError::Timeout {
-        stage: "violation filing",
-    }))
 }
 
 async fn submit_retained_violation(
@@ -1774,6 +1853,7 @@ async fn drive_setup(
     setup: &SetupService,
     policy: &ProviderChannelPolicy,
     chain: &WorkBlocks<RemoteLightClient>,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(
     hellas_channel::work_store::ChannelStore,
     WorkChannelDescriptor,
@@ -1784,21 +1864,20 @@ async fn drive_setup(
             .query()
             .await?
             .ok_or(PaidClientError::MissingState("setup names no edge"))?;
-        let snapshot = chain
-            .work_channel_snapshot(WorkChannelQuery {
+        let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+            chain.work_channel_snapshot(WorkChannelQuery {
                 edge: query.edge,
                 funding: query.funding.clone(),
             })
-            .await?
-            .ok_or(PaidClientError::MissingState(
-                "no certified setup state is available",
-            ))?;
+        })
+        .await?;
         let read = snapshot
             .finalized_setup(&query)
             .ok_or(PaidClientError::MissingState(
                 "setup read answers another query",
             ))?;
-        let SetupAdvance { progress, mounted } = setup.advance_setup(&read, chain).await?;
+        let SetupAdvance { progress, mounted } =
+            setup.advance_setup(&read, chain, context.current()).await?;
         if let Some(store) = mounted {
             let channel = store.state().channel();
             let descriptor = policy.admit(channel.edge(), *channel.payment_terms())?;
@@ -1827,31 +1906,25 @@ pub async fn bind_paid_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
         .map_err(PaidClientError::from)
 }
 
+/// Asks until the provider countersigns or refuses for good; the open's
+/// deadline bounds it.
 async fn exchange_setup(
+    context: &commonware_runtime::tokio::Context,
     dialer: &ProviderDialer,
     setup: &mut SetupEndpoint,
-    timeout: Option<Duration>,
 ) -> Result<()> {
     let request = prepare_setup_exchange(setup);
-    within(timeout, "setup exchange", async {
-        loop {
-            let response = send_setup_exchange(dialer.setup().await?, request.clone()).await?;
-            match apply_setup_exchange(setup, response).await {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "inventory class C: retryable setup refusal"
-                )]
-                Err(hellas_channel::work_handshake::SetupExchangeError::Refused {
-                    refusal,
-                    ..
-                }) if refusal.is_retryable() => {
-                    tokio::time::sleep(OBSERVATION_SETUP_POLL).await;
-                }
-                result => return Ok(result?),
+    loop {
+        let response = send_setup_exchange(dialer.setup().await?, request.clone()).await?;
+        match apply_setup_exchange(setup, response).await {
+            Err(hellas_channel::work_handshake::SetupExchangeError::Refused {
+                refusal, ..
+            }) if refusal.is_retryable() => {
+                context.sleep(OBSERVATION_SETUP_POLL).await;
             }
+            result => return Ok(result?),
         }
-    })
-    .await
+    }
 }
 
 #[cfg(test)]

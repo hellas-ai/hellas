@@ -1,5 +1,4 @@
 use super::*;
-use crate::clock::DefaultClock;
 use crate::frame::{CreditFrame, EndFrame, Frame, OpenFrame};
 use crate::metadata::Trailer;
 use crate::mux::{SendBodyOutcome, StreamKey, decode_keyed_frame, encode_keyed_frame};
@@ -92,8 +91,8 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
     let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-    let mut driver = MuxDriver::<8, _, _> {
-        mux: Multiplexer::new(Role::Server, DefaultClock, MuxConfig::default()),
+    let mut driver = MuxDriver::<8, _> {
+        mux: Multiplexer::new(Role::Server, MuxConfig::default()),
         pipe: RecordingPipe {
             recv_rx: wire_rx,
             sent: sent_tx,
@@ -179,8 +178,8 @@ async fn blocked_send_resumes_when_peer_credit_arrives() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (inbound_tx, _inbound_rx) = mpsc::channel(4);
     let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
-    let mut driver = MuxDriver::<8, _, _> {
-        mux: Multiplexer::new(Role::Client, DefaultClock, MuxConfig { stream_window: 8 }),
+    let mut driver = MuxDriver::<8, _> {
+        mux: Multiplexer::new(Role::Client, MuxConfig { stream_window: 8 }),
         pipe: IdlePipe {
             recv_rx: wire_rx,
             dropped: None,
@@ -225,9 +224,8 @@ async fn blocked_send_resumes_when_peer_credit_arrives() {
 async fn dropping_last_transport_owner_drops_the_pipe() {
     let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
-    let transport = MuxTransport::spawn::<8, _, _>(
+    let transport = MuxTransport::spawn::<8, _>(
         Role::Client,
-        DefaultClock,
         MuxConfig::default(),
         IdlePipe {
             recv_rx: wire_rx,
@@ -248,8 +246,8 @@ async fn recycled_peer_slots_cannot_overflow_the_inbound_queue() {
     let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
     let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-    let mut driver = MuxDriver::<8, _, _> {
-        mux: Multiplexer::new(Role::Server, DefaultClock, MuxConfig::default()),
+    let mut driver = MuxDriver::<8, _> {
+        mux: Multiplexer::new(Role::Server, MuxConfig::default()),
         pipe: RecordingPipe {
             recv_rx: wire_rx,
             sent: sent_tx,

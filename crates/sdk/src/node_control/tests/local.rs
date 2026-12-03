@@ -1,5 +1,4 @@
 use super::*;
-use hellas_authority::test_support::HANG_GUARD;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -48,6 +47,7 @@ async fn local_tls_requires_pinned_application_authentication() {
             ROOT.passkey()
         };
         hellas_channel::test_support::assert_err!(connect_local(
+                &context(),
                 &socket,
                 client_config.clone(),
                 "localhost".try_into().unwrap(),
@@ -70,6 +70,7 @@ async fn local_control_matches_remote_authority_decisions() {
     let socket = f.directory.path().join("control.sock");
     let listener = f.service.bind_local(&socket, server_config).unwrap();
     let (local, _) = connect_local(
+        &context(),
         &socket,
         client_config,
         "localhost".try_into().unwrap(),
@@ -83,6 +84,7 @@ async fn local_control_matches_remote_authority_decisions() {
     let closer = cc.clone();
     let remote_task = serve(&f.service, sc);
     let (remote, _) = connect_iroh(
+        &context(),
         cc,
         authority(),
         &f.secret,
@@ -149,18 +151,13 @@ async fn local_control_matches_remote_authority_decisions() {
         NodeStoreError::Authority(AuthorityError::Credential)
     );
 
-    tokio::time::timeout(HANG_GUARD, listener.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
+    listener.shutdown().await.unwrap();
     assert!(!socket.exists());
     hellas_channel::test_support::assert_err!(local
             .get_host_status(read_request(ROOT_GRANT))
             .await, status if matches!(status.code(), WireCode::Unavailable | WireCode::Internal));
     closer.close(0u32.into(), b"test completed");
-    hellas_channel::test_support::assert_err!(tokio::time::timeout(HANG_GUARD, remote_task)
-            .await
-            .unwrap()
+    hellas_channel::test_support::assert_err!(remote_task.await
             .unwrap(), status if status.code() == WireCode::Unavailable);
     assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
 }
@@ -223,13 +220,12 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     hellas_channel::test_support::assert_err!(f.service
             .bind_local(&socket, server_config.clone()), error if error.kind() == std::io::ErrorKind::AddrInUse);
     let wait_slots = async |expected| {
-        tokio::time::timeout(HANG_GUARD, async {
+        async {
             while f.service.local_slots.available_permits() != expected {
                 tokio::task::yield_now().await;
             }
-        })
-        .await
-        .unwrap();
+        }
+        .await;
     };
     // Raw peers consume admission while TLS is unfinished. They do not reach
     // RPC or create authority; remote QUIC retains independent capacity.
@@ -240,17 +236,14 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     wait_slots(0).await;
     let mut extra = hellas_wire::local::connect_stream(&socket).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(HANG_GUARD, extra.read_u8())
-            .await
-            .unwrap()
-            .unwrap_err()
-            .kind(),
+        extra.read_u8().await.unwrap_err().kind(),
         std::io::ErrorKind::UnexpectedEof
     );
     let (_ce, _se, cc, sc) = pair().await;
     let remote_task = serve(&f.service, sc);
     let closer = cc.clone();
     let (remote, _) = connect_iroh(
+        &context(),
         cc,
         authority(),
         &f.secret,
@@ -272,6 +265,7 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     drop(pending.pop());
     wait_slots(1).await;
     let (local, _) = connect_local(
+        &context(),
         &socket,
         client_config,
         "localhost".try_into().unwrap(),
@@ -294,10 +288,7 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     // If someone replaced the socket path, cleanup must preserve their file.
     std::fs::remove_file(&socket).unwrap();
     std::fs::write(&socket, b"replacement").unwrap();
-    tokio::time::timeout(HANG_GUARD, listener.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
+    listener.shutdown().await.unwrap();
     assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
     hellas_channel::test_support::assert_err!(local
             .get_host_status(read_request(ROOT_GRANT))
@@ -314,10 +305,7 @@ async fn local_listener_bounds_authentication_and_joins_connections_without_remo
     let mut pending = hellas_wire::local::connect_stream(&socket).await.unwrap();
     wait_slots(MAX_CONNECTIONS - 1).await;
     drop(listener);
-    tokio::time::timeout(HANG_GUARD, pending.read_u8())
-        .await
-        .unwrap()
-        .unwrap_err();
+    pending.read_u8().await.unwrap_err();
     wait_slots(MAX_CONNECTIONS).await;
     assert!(!socket.exists());
 }
@@ -339,20 +327,16 @@ async fn tls_twelve_is_refused_before_application_authentication() {
     );
     // A TLS-only refusal closes before even allocating an application challenge.
     // Without this read, the authentication timeout could satisfy the same error assertion.
-    let challenge = hellas_authority::test_support::within(async {
+    let challenge = async {
         client.write_all(&[1]).await?;
         client.flush().await?;
         client.read_u8().await
-    })
+    }
     .await;
     hellas_channel::test_support::assert_err!(challenge,
         error if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe));
     assert_eq!(
-        hellas_authority::test_support::within(task)
-            .await
-            .unwrap()
-            .unwrap_err()
-            .code(),
+        task.await.unwrap().unwrap_err().code(),
         WireCode::PermissionDenied
     );
     assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
@@ -380,7 +364,8 @@ async fn same_uid_with_pinned_tls_but_no_credential_cannot_dispatch_an_operation
         hellas_wire::local::transport(stream, hellas_wire::mux::Role::Client, context).unwrap();
     let client = HostControlClientImpl::new(transport);
     assert!(
-        hellas_authority::test_support::within(client.get_host_status(read_request(ROOT_GRANT)))
+        client
+            .get_host_status(read_request(ROOT_GRANT))
             .await
             .is_err()
     );

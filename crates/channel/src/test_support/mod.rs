@@ -11,6 +11,41 @@ use hellas_rpc::*;
 /// awaited event happening at all. A guard costs time only on a real hang.
 pub const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// A context of the real commonware tokio runtime, for tests of services that
+/// hold one. It does not simulate time. The runtime starts once per test
+/// process on its own thread and is never dropped, so no context outlives it;
+/// timers armed through a context run on the caller's tokio runtime.
+pub fn context() -> commonware_runtime::tokio::Context {
+    use commonware_runtime::{Runner as _, Supervisor as _};
+    static ROOT: std::sync::OnceLock<commonware_runtime::tokio::Context> =
+        std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            commonware_runtime::tokio::Runner::default().start(|context| async move {
+                sender
+                    .send(context)
+                    .expect("the test is waiting for its context");
+                std::future::pending::<()>().await;
+            });
+        });
+        received.recv().expect("the test runtime started")
+    })
+    .child("test")
+}
+
+/// The current time of [`context`]'s clock, for fixtures whose certified
+/// reads are stamped with the real clock.
+pub fn current() -> std::time::SystemTime {
+    use commonware_runtime::Clock as _;
+    context().current()
+}
+
+/// Wall time from [`context`], for fixtures that meet a real-clock check.
+pub fn now() -> hellas_auth::authority::UnixMillis {
+    hellas_auth::authority::UnixMillis::from(current())
+}
+
 pub fn network() -> NetworkId {
     NetworkId::new("grants-fixture").unwrap()
 }

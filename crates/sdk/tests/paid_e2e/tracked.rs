@@ -499,9 +499,11 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     Ok(())
                 })
             };
+            let context = hellas_channel::test_support::context();
             let attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE).unwrap();
             let refused = executor(attempt, capped(&case.options, 0), false)
                 .run(
+                    &context,
                     &job,
                     &signer,
                     None,
@@ -522,6 +524,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 &mut case.devnet,
                 PAID_JOB_SEAL_PERIOD,
                 Box::pin(executor(attempt, case.options.clone(), false).run(
+                    &context,
                     &job,
                     &signer,
                     None,
@@ -537,9 +540,10 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
             assert!(attempt.inspect().unwrap().reported);
             // Nothing is sealed while settling: finality never arrives.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let deadline = context.current() + Duration::from_secs(3);
             let replayed = executor(attempt, case.options.clone(), true)
                 .run(
+                    &context,
                     &job,
                     &signer,
                     Some(deadline),
@@ -554,7 +558,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     hellas_sdk::execution::RequestStopped::Deadline
                 ))
             ));
-            assert!(tokio::time::Instant::now() < deadline + Duration::from_secs(1));
+            assert!(context.current() < deadline + Duration::from_secs(1));
             assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
             let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             assert_eq!(attempt.inspect().unwrap().work, Some(completed.work_id));
@@ -801,23 +805,19 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
             case.provider_content.close().await;
             let mut attempt =
                 ExecutionAttempt::open_paid(&offline_path, job.input(), PRICE).unwrap();
-            let mut session = tokio::time::timeout(
-                Duration::from_secs(30),
-                open_attempt(
-                    &mut attempt,
-                    job.input(),
-                    capped(&case.options, 0),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: None,
-                    },
-                ),
+            let mut session = open_attempt(
+                &mut attempt,
+                job.input(),
+                capped(&case.options, 0),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionFundingOptions {
+                    on_quote: None,
+                    approval: None,
+                },
             )
             .await
-            .expect("retained opening does not contact provider")
             .unwrap();
             assert_eq!(Some(session.setup_id()), setup_id);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);

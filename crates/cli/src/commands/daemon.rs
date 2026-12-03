@@ -1,5 +1,6 @@
 //! Both command forms translate into the SDK's single daemon document.
 use anyhow::{Context, Result, ensure};
+use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
@@ -24,6 +25,35 @@ pub struct ServeArgs {
     config_file: Option<PathBuf>,
     #[arg(long)]
     port: Option<u16>,
+    #[command(flatten)]
+    request_timeouts: RequestTimeoutArgs,
+}
+
+/// How long an HTTP client may take to send each part of a request.
+#[derive(clap::Args)]
+pub struct RequestTimeoutArgs {
+    /// How long a connection may wait for the next request's headers, from
+    /// accept or from the end of its previous response; an idle keep-alive
+    /// connection is then closed. Default 30s: far beyond what a client that
+    /// is sending needs, and short enough to free idle and stalled sockets
+    /// within half a minute.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    header_timeout: Option<std::time::Duration>,
+    /// How long a request's body may take to arrive once its headers have.
+    /// Default 120s: carries the largest upload, a 32 MiB audio file, at
+    /// about 2.2 Mbit/s. Raise it for slower uplinks.
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::transact::duration)]
+    body_timeout: Option<std::time::Duration>,
+}
+
+impl RequestTimeoutArgs {
+    fn timeouts(&self) -> hellas_gateway::RequestTimeouts {
+        let default = hellas_gateway::RequestTimeouts::default();
+        hellas_gateway::RequestTimeouts {
+            headers: self.header_timeout.unwrap_or(default.headers),
+            body: self.body_timeout.unwrap_or(default.body),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -53,6 +83,8 @@ pub struct GatewayArgs {
     pub require_auth: bool,
     #[arg(last = true, allow_hyphen_values = true, requires = "wrap")]
     pub wrap_args: Vec<String>,
+    #[command(flatten)]
+    pub request_timeouts: RequestTimeoutArgs,
 }
 
 #[derive(clap::Args)]
@@ -646,7 +678,7 @@ async fn options(
     owner: Option<&hellas_kernel::SoftPasskey>,
     profile: &hellas_chain::genesis::ChainProfile,
     node: hellas_authority::node::NodeCoordinator,
-    endpoint: Option<iroh::Endpoint>,
+    context: commonware_runtime::tokio::Context,
 ) -> Result<hellas_sdk::daemon::Options> {
     let settlement = hellas_sdk::identity::settlement_signer(identity)?;
     let content = hellas_store::content::DiskStore::open(
@@ -672,9 +704,11 @@ async fn options(
             .cloned()
             .map(|owner| Arc::new(owner) as Arc<dyn Authenticator>),
         node,
+        context,
         content,
-        endpoint,
+        endpoint: None,
         remote_control: Default::default(),
+        request_timeouts: Default::default(),
     })
 }
 
@@ -684,6 +718,7 @@ pub async fn gateway(
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: Option<&hellas_kernel::SoftPasskey>,
     chain: &hellas_chain::genesis::ChainProfile,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let configured = match args.config {
@@ -732,19 +767,24 @@ pub async fn gateway(
         .tempdir_in(home)?;
     let ephemeral = hellas_kernel::SoftPasskey::from_secret_scalar(rand::random())
         .map_err(|_| anyhow::anyhow!("invalid ephemeral key"))?;
-    let (node, access) =
-        super::admin::gateway_authority(&home.child(temporary.path()), identity, &ephemeral)
-            .await?;
-    let options = options(
+    let (node, access) = super::admin::gateway_authority(
+        &home.child(temporary.path()),
+        identity,
+        &ephemeral,
+        runtime,
+    )
+    .await?;
+    let mut options = options(
         home.clone(),
         home.child("content"),
         identity,
         owner,
         chain,
         node.clone(),
-        None,
+        runtime.child("daemon"),
     )
     .await?;
+    options.request_timeouts = args.request_timeouts.timeouts();
     context.content = Some(options.content.clone());
     run_daemon(
         options,
@@ -804,6 +844,7 @@ pub async fn gateway(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     home: &StoreLocation,
     identity: &hellas_sdk::identity::LocalIdentity,
@@ -811,10 +852,14 @@ pub async fn serve(
     chain: &hellas_chain::genesis::ChainProfile,
     args: ServeArgs,
     content_dir: StoreLocation,
+    runtime: &commonware_runtime::tokio::Context,
     #[cfg(feature = "otel")] metrics: Option<(std::net::SocketAddr, crate::metrics::MetricsBundle)>,
 ) -> Result<()> {
     let ServeArgs {
-        port, config_file, ..
+        port,
+        config_file,
+        request_timeouts,
+        ..
     } = args;
     let declarative = config_file.is_some();
     let desired = if let Some(path) = config_file {
@@ -839,21 +884,19 @@ pub async fn serve(
             identity,
             owner.context("--config requires --passkey")?,
             &ownership,
+            hellas_auth::authority::UnixMillis::from(runtime.current()),
         )
         .await?;
         let authorization = store.state().authority().root_grant();
         (None, store, Some((state, credential, authorization)))
     } else {
         let (endpoint, store) = tokio::select! {
-            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership) => result?,
+            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership, runtime) => result?,
             signal = &mut shutdown => return Ok(signal?),
         };
         (endpoint, store, None)
     };
-    let node = hellas_authority::node::NodeCoordinator::new(
-        store,
-        Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
-    );
+    let node = hellas_authority::node::NodeCoordinator::new(store, runtime.child("authority"));
     let mut options = options(
         home.clone(),
         content_dir,
@@ -861,9 +904,11 @@ pub async fn serve(
         owner,
         chain,
         node,
-        endpoint,
+        runtime.child("daemon"),
     )
     .await?;
+    options.endpoint = endpoint;
+    options.request_timeouts = request_timeouts.timeouts();
     options.remote_control = hellas_sdk::node_control::RemoteControlAdmission::credential_gated();
     run_daemon(
         options,

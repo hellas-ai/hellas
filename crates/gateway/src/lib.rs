@@ -22,6 +22,7 @@ pub use error::{GatewayConfigError, GatewayError, GatewayResult};
 pub use speech::SpeechTarget;
 mod http_fetch;
 mod image;
+mod listener;
 mod pipeline;
 mod provenance_layer;
 mod responses_fetch;
@@ -32,7 +33,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::Stream;
 use hellas_adaptors::BackendError;
-use hellas_auth::authority::UnixMillis;
 use serde::Serialize;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub use archive::ArchiveOptions;
 pub use hellas_adaptors::PaymentRequired;
 pub use hellas_rpc::compute_event::ComputeEvent;
 pub use http_fetch::{HttpRoute, RoutingError};
+pub use listener::{RequestTimeouts, serve_listener};
 
 /// A Fetch run under the selected backend's policy.
 #[derive(Clone)]
@@ -187,24 +188,20 @@ pub trait WorkExecutionBackend: Send + Sync {
     /// collection and funding obligations across disconnects.
     fn fetch(
         &self,
-        _backend: &str,
-        _request_job: Arc<jobs::Job>,
-        _request: WorkFetchRequest,
-    ) -> Result<WorkFetchStream, WorkGatewayError> {
-        Err(WorkGatewayError::Unsupported)
-    }
+        backend: &str,
+        request_job: Arc<jobs::Job>,
+        request: WorkFetchRequest,
+    ) -> Result<WorkFetchStream, WorkGatewayError>;
 
     /// Run a rendered Compute job: acceptance, authenticated artifact chunks,
     /// the signed transcript, then durable completion. The backend owns
     /// proposed work across requester disconnects.
     fn run(
         &self,
-        _backend: &str,
-        _request_job: Arc<jobs::Job>,
-        _job: hellas_client::model::ComputeJob,
-    ) -> Result<WorkOutputStream<ComputeEvent>, WorkGatewayError> {
-        Err(WorkGatewayError::Unsupported)
-    }
+        backend: &str,
+        request_job: Arc<jobs::Job>,
+        job: hellas_client::model::ComputeJob,
+    ) -> Result<WorkOutputStream<ComputeEvent>, WorkGatewayError>;
 
     /// The selected backend's Compute step bound, resolved before rendering.
     fn max_steps<'a>(
@@ -226,11 +223,8 @@ struct ConnectionId {
     alive: Arc<()>,
 }
 
-impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
-    for ConnectionId
-{
-    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+impl ConnectionId {
+    fn next() -> Self {
         static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
@@ -239,30 +233,14 @@ impl
     }
 }
 
-/// Listener tasks belong to the daemon; accepted jobs belong to its job table.
-pub async fn serve_listener(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> GatewayResult<()> {
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<ConnectionId>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = shutdown.wait_for(|stop| *stop).await;
-    })
-    .await
-    .map_err(Into::into)
-}
-
 pub async fn listener_router(
     app: axum::Router,
     node: hellas_authority::node::NodeCoordinator,
     archive: ArchiveOptions,
+    jobs: Arc<jobs::Jobs>,
     require_auth: bool,
 ) -> GatewayResult<axum::Router> {
-    let policy = archive::Policy::new(archive);
+    let policy = archive::Policy::new(archive, jobs);
     let app =
         app.layer(provenance_layer::ProvenanceLayer)
             .layer(axum::middleware::from_fn_with_state(
@@ -327,8 +305,9 @@ fn next_id(prefix: &str) -> String {
     format!("{prefix}-{n}")
 }
 
-fn now_unix() -> i64 {
-    (UnixMillis::now().unwrap_or_default().0 / 1_000) as i64
+/// Whole seconds since the Unix epoch, as response `created` fields carry them.
+fn unix_seconds(now: std::time::SystemTime) -> u64 {
+    hellas_auth::authority::UnixMillis::from(now).0 / 1_000
 }
 
 fn work_error(error: WorkGatewayError) -> Response {

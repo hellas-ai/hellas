@@ -15,7 +15,11 @@ pub(crate) struct Inference {
 }
 
 impl Inference {
-    pub(crate) fn new(_: &BackendRequest, _: &InferenceMetrics) -> Self {
+    pub(crate) fn new(
+        _: &BackendRequest,
+        _: &InferenceMetrics,
+        _: std::sync::Arc<crate::jobs::Jobs>,
+    ) -> Self {
         Self { span: Span::none() }
     }
 

@@ -1,5 +1,6 @@
 //! Pairing and local owner startup share exclusive authority ownership.
 use anyhow::{Context, Result, ensure};
+use commonware_runtime::Clock as _;
 use hellas_auth::authority::{
     AuthorityId, CredentialSecret, NodeKey, Ownership, PrincipalId, Revision, UnixMillis,
 };
@@ -13,16 +14,19 @@ use serde::{Deserialize, Serialize};
 
 const CREDENTIAL: &str = "provider/startup-profile/credential";
 
+/// Waits for the owner to pair, which can take longer than any one reading
+/// of the clock stays current; `context` supplies the time throughout.
 pub async fn prepare(
     home: &StoreLocation,
     transport_key: &iroh::SecretKey,
     enrollment: &hellas_rpc::ProviderEnrollmentBundle,
     port: Option<u16>,
     _ownership: &StartupLock,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<(Option<iroh::Endpoint>, NodeStore)> {
     let journal = home.child("provider/authority");
-    let now = UnixMillis::now()?;
-    if let Some(store) = open(home, enrollment).await? {
+    let now = UnixMillis::from(context.current());
+    if let Some(store) = open(home, enrollment, now).await? {
         return Ok((None, store));
     }
     if let Some(startup) = Startup::load(home)? {
@@ -55,6 +59,7 @@ pub async fn prepare(
             &journal,
             hellas_authority::model::grant::grant_network(),
             Some(enrollment.clone()),
+            context,
         ),
     )
     .await
@@ -67,12 +72,13 @@ pub async fn prepare(
 async fn open(
     home: &StoreLocation,
     enrollment: &hellas_rpc::ProviderEnrollmentBundle,
+    now: UnixMillis,
 ) -> Result<Option<NodeStore>> {
     match NodeStore::open(
         &home.child("provider/authority"),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
-        UnixMillis::now()?,
+        now,
     )
     .await
     {
@@ -133,8 +139,9 @@ async fn pending(
     home: &StoreLocation,
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: &dyn Authenticator,
+    now: UnixMillis,
 ) -> Result<Startup> {
-    let administrator = super::owner::administrator(owner.public_key()?)?;
+    let administrator = super::owner::administrator(owner.public_key()?, now)?;
     let authorization = super::owner::ROOT_GRANT;
     let holder = NodeKey::from_public_key(identity.node_key.public_key())?;
     let (approval, secret) = super::owner::approve(
@@ -165,10 +172,11 @@ pub(super) async fn prepare_local(
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: &dyn Authenticator,
     _ownership: &StartupLock,
+    now: UnixMillis,
 ) -> Result<(NodeStore, CredentialSecret)> {
     let root = home.child("provider");
     let journal = root.child("authority");
-    let existing = open(home, &identity.enrollment).await?;
+    let existing = open(home, &identity.enrollment, now).await?;
     let startup = if let Some(startup) = Startup::load(home)? {
         startup
     } else {
@@ -176,7 +184,7 @@ pub(super) async fn prepare_local(
             existing.is_none(),
             "authority exists without a local startup credential; refusing to replace it"
         );
-        pending(home, identity, owner).await?
+        pending(home, identity, owner, now).await?
     };
     let principal = PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
         owner.public_key()?.to_compressed(),
@@ -202,7 +210,7 @@ pub(super) async fn prepare_local(
                     super::owner::ROOT_GRANT,
                     *approval,
                     Some(identity.enrollment.clone()),
-                    UnixMillis::now()?,
+                    now,
                 )
                 .await?
             };
@@ -245,12 +253,13 @@ pub(super) async fn rebind_local(
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: &dyn Authenticator,
     expected: Revision,
+    now: UnixMillis,
 ) -> Result<()> {
     let _ownership = StartupLock::acquire(&home.child("provider/authority"))?;
     let Some(Startup::Initialized { authority }) = Startup::load(home)? else {
         anyhow::bail!("rebind-local requires initialized local startup metadata");
     };
-    let scope = super::owner::administrator_for(owner.public_key()?, authority)?;
+    let scope = super::owner::administrator_for(owner.public_key()?, authority, now)?;
     let holder = NodeKey::from_public_key(identity.node_key.public_key())?;
     let approval = super::owner::approve(
         owner,
@@ -265,7 +274,7 @@ pub(super) async fn rebind_local(
         hellas_authority::model::grant::grant_network(),
         expected,
         approval,
-        UnixMillis::now()?,
+        now,
     )
     .await?;
     profile::replace_credential(&home.join(CREDENTIAL), &secret)
@@ -281,6 +290,8 @@ pub(super) async fn rebind_local(
 mod tests {
     use super::*;
 
+    const NOW: UnixMillis = UnixMillis(1_700_000_000_000);
+
     #[tokio::test]
     async fn startup_ownership_covers_pending_tls_and_open_store() {
         let directory = tempfile::tempdir().unwrap();
@@ -290,9 +301,9 @@ mod tests {
         let lock = StartupLock::acquire(&home.child("provider/authority")).unwrap();
         assert!(StartupLock::acquire(&home.child("provider/authority")).is_err());
         // This is the durable interrupted-init checkpoint, before any authority.
-        pending(&home, &identity, &owner).await.unwrap();
+        pending(&home, &identity, &owner, NOW).await.unwrap();
         let credential = std::fs::read(home.join("provider/startup-profile/credential")).unwrap();
-        let (mut store, secret) = prepare_local(&home, &identity, &owner, &lock)
+        let (mut store, secret) = prepare_local(&home, &identity, &owner, &lock, NOW)
             .await
             .unwrap();
         let certificate = std::fs::read(home.join("provider/control.cert.der")).unwrap();
@@ -307,7 +318,7 @@ mod tests {
         assert_eq!(profile.credential.id(), secret.id());
         store.close().await;
         std::fs::remove_dir_all(home.join("provider/authority")).unwrap();
-        let error = prepare_local(&home, &identity, &owner, &lock)
+        let error = prepare_local(&home, &identity, &owner, &lock, NOW)
             .await
             .err()
             .unwrap();
@@ -318,6 +329,7 @@ mod tests {
             &identity.enrollment,
             Some(0),
             &lock,
+            &hellas_channel::test_support::context(),
         )
         .await
         .err()
@@ -336,8 +348,11 @@ mod tests {
         let identity = hellas_sdk::identity::load_or_create(&home.join("identity")).unwrap();
         let owner = hellas_kernel::SoftPasskey::from_secret_scalar([17; 32]).unwrap();
         let lock = StartupLock::acquire(&home.child("provider/authority")).unwrap();
-        let mut scope = super::super::owner::administrator(owner.public_key().unwrap()).unwrap();
-        let now = UnixMillis::now().unwrap();
+        let context = hellas_channel::test_support::context();
+        // The renewed root is checked against the authority's real clock.
+        let now = hellas_channel::test_support::now();
+        let mut scope =
+            super::super::owner::administrator(owner.public_key().unwrap(), now).unwrap();
         scope.not_before = UnixMillis(now.0 - 3 * 86400000);
         scope.expires = UnixMillis(now.0 - 86400000);
         let authorization = super::super::owner::ROOT_GRANT;
@@ -398,7 +413,7 @@ mod tests {
             let crate::Commands::Admin(args) = cli.command else {
                 unreachable!()
             };
-            let error = super::super::admin::run(args, &identity, Some(&owner), &home)
+            let error = super::super::admin::run(args, &identity, Some(&owner), &home, &context)
                 .await
                 .unwrap_err();
             assert!(
@@ -406,16 +421,19 @@ mod tests {
                 "{error:#}"
             );
         }
-        let mut unchanged = open(&home, &identity.enrollment).await.unwrap().unwrap();
+        let mut unchanged = open(&home, &identity.enrollment, now)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(unchanged.state().authority().revision(), expected);
         unchanged.close().await;
         assert_eq!(std::fs::read(home.join(CREDENTIAL)).unwrap(), credential);
-        rebind_local(&home, &identity, &owner, expected)
+        rebind_local(&home, &identity, &owner, expected, now)
             .await
             .unwrap();
         let replacement = std::fs::read(home.join("provider/startup-profile/credential")).unwrap();
         assert!(
-            rebind_local(&home, &identity, &owner, expected)
+            rebind_local(&home, &identity, &owner, expected, now)
                 .await
                 .is_err()
         );
@@ -429,26 +447,28 @@ mod tests {
         std::fs::remove_file(&credential_path).unwrap();
         std::fs::create_dir(&credential_path).unwrap();
         let committed = expected.next().unwrap();
-        let failure = rebind_local(&home, &identity, &owner, committed)
+        let failure = rebind_local(&home, &identity, &owner, committed, now)
             .await
             .unwrap_err();
         assert!(failure.to_string().contains("recovery committed"));
         std::fs::remove_dir(&credential_path).unwrap();
-        let mut inspection = open(&home, &identity.enrollment).await.unwrap().unwrap();
+        let mut inspection = open(&home, &identity.enrollment, now)
+            .await
+            .unwrap()
+            .unwrap();
         let inspected = inspection.state().authority().revision();
         inspection.close().await;
         assert_eq!(inspected, committed.next().unwrap());
-        rebind_local(&home, &identity, &owner, inspected)
+        rebind_local(&home, &identity, &owner, inspected, now)
             .await
             .unwrap();
         let lock = StartupLock::acquire(&home.child("provider/authority")).unwrap();
-        let (store, credential) = prepare_local(&home, &identity, &owner, &lock)
+        let (store, credential) = prepare_local(&home, &identity, &owner, &lock, now)
             .await
             .unwrap();
         assert_ne!(credential.id(), secret.id());
         assert_eq!(store.state().authority().authority(), scope.authority);
-        let node =
-            hellas_authority::node::NodeCoordinator::new(store, std::sync::Arc::new(move || now));
+        let node = hellas_authority::node::NodeCoordinator::new(store, context);
         let retained_profile =
             profile::ClientProfile::load(&home.join("provider/startup-profile/profile.json"))
                 .unwrap();

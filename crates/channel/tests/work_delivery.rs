@@ -1,8 +1,9 @@
 //! Streaming delivery authenticates the caller and the full terminal before payment.
+use commonware_runtime::Clock as _;
 use fixture::serve_work as serve;
 use futures::StreamExt as _;
 use hellas_auth::Digest;
-use hellas_channel::test_support::HANG_GUARD;
+use hellas_channel::test_support::{context, current};
 use hellas_channel::{
     job,
     model::{
@@ -134,10 +135,7 @@ async fn collect(
         .await
         .unwrap();
     let mut frames = Vec::new();
-    while let Some(frame) = tokio::time::timeout(HANG_GUARD, stream.next())
-        .await
-        .unwrap()
-    {
+    while let Some(frame) = stream.next().await {
         frames.push(frame.unwrap());
     }
     frames
@@ -201,9 +199,9 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
     let mut cs = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(provider_root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, a) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
     let delivered = fetch_result_stream(transport.clone(), &mut endpoint, &ready, id, |_| Ok(()))
@@ -237,7 +235,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         "retry does not debit again"
     );
     assert!(
-        endpoint.pay(id).await.is_err(),
+        endpoint.pay(id, current()).await.is_err(),
         "authenticated verification must be journaled before payment"
     );
     serving.abort();
@@ -259,7 +257,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
     assert_eq!(job.phase(), JobPhase::Ready);
     assert_eq!(job.result().map(|(r, _)| *r), Some(delivered.result));
     assert_eq!(job.transcript(), delivered.transcript);
-    let mut endpoint = PaidEndpoint::new(ready.clone(), recovered, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), recovered, client()).unwrap();
     endpoint.verified(id, &bundle(1)).await.unwrap();
     close_client(endpoint).await;
     let recovered = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
@@ -267,8 +265,8 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         recovered.state().job_by_id(id).unwrap().phase(),
         JobPhase::Verified
     );
-    let mut endpoint = PaidEndpoint::new(ready, recovered, client()).unwrap();
-    assert!(endpoint.pay(id).await.is_ok());
+    let mut endpoint = fixture::endpoint(ready, recovered, client()).unwrap();
+    assert!(endpoint.pay(id, current()).await.is_ok());
 }
 
 #[tokio::test]
@@ -278,14 +276,14 @@ async fn the_last_height_the_delivery_margin_fits_is_the_last_that_may_release()
         let early = ready();
         let mut ps = store_at(root.path(), &early, hellas_kernel::Side::B, CURSOR).await;
         let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-        let service = WorkService::new(PaidEndpoint::new(early.clone(), ps, provider()).unwrap());
+        let service = WorkService::new(context(), endpoint(early.clone(), ps, provider()).unwrap());
         run_to_result(&service, &early, id).await;
         close_service(&service).await;
         drop(service);
         let ready = ready_at(height);
         let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, height).await;
         advance(&mut ps, height).await;
-        let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+        let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
         let request = delivery_request(ready.channel(), id);
         if may_release {
             let mut stream = service
@@ -338,7 +336,7 @@ async fn a_job_with_no_result_releases_nothing_yet() {
     let ready = ready();
     let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     let mut stream = service
         .stream_result(
             delivery_request(ready.channel(), id),
@@ -349,11 +347,10 @@ async fn a_job_with_no_result_releases_nothing_yet() {
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), stream.next())
-            .await
-            .is_err()
-    );
+    tokio::select! {
+        frame = stream.next() => panic!("a job with no result released {frame:?}"),
+        () = context().sleep(Duration::from_millis(100)) => {}
+    }
     assert_eq!(
         service
             .with_state(|s| s.job_by_id(id).unwrap().phase())
@@ -363,12 +360,7 @@ async fn a_job_with_no_result_releases_nothing_yet() {
     );
     run_to_result(&service, &ready, id).await;
     assert!(matches!(
-        tokio::time::timeout(HANG_GUARD, stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .outcome,
+        stream.next().await.unwrap().unwrap().outcome,
         Some(Outcome::Prefix(_))
     ));
     assert!(matches!(
@@ -399,7 +391,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
     let ready = ready();
     let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     assert!(matches!(
         run_accepted_work(&service, &ready, &FailingBackend, id, None).await,
         Err(RunError::Backend(_))
@@ -412,7 +404,10 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         recovered.state().terminal_by_id(id).map(|t| &t.outcome),
         Some(&TerminalOutcome::Failed { code: 1 })
     );
-    let service = WorkService::close_only(CloseEndpoint::new(recovered, provider()).unwrap());
+    let service = WorkService::close_only(
+        context(),
+        CloseEndpoint::new(recovered, provider()).unwrap(),
+    );
     let checkpoint = service.with_state(|s| s.checkpoint()).await.unwrap();
     for authenticated in [false, true] {
         let mut request = delivery_request(ready.channel(), id);
@@ -470,7 +465,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
     let mut cs = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(provider_root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     let backend = AnsweringBackend::with_transcript(timed_out);
     assert!(matches!(
         run_accepted_work(&service, &ready, &backend, id, None).await,
@@ -481,7 +476,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
         1,
         "an unreleased failure is still owed its delivery"
     );
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
     let delivered = fetch_result_stream(transport, &mut endpoint, &ready, id, |_| Ok(()))
@@ -516,7 +511,7 @@ async fn a_work_id_alone_releases_nothing() {
     let ready = ready();
     let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
     for fault in ["bare", "provider", "connection", "job", "route"] {
         let mut request = delivery_request(ready.channel(), id);
@@ -579,7 +574,7 @@ async fn a_delivery_named_for_another_job_finds_nothing() {
     let ready = ready();
     let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
     let other = Digest::hash(b"another work id");
     assert_eq!(
@@ -611,14 +606,14 @@ async fn a_transport_without_an_exporter_delivers_nothing() {
     let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
     let (t, s) = hellas_channel::test_support::transport::transport_pair_without_write_authority(
         Default::default(),
         Default::default(),
     );
     let serving = serve(s, service.clone());
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(matches!(
         fetch_result_stream(t, &mut endpoint, &ready, id, |_| Ok(())).await,
         Err(DeliverError::Unbindable)
@@ -642,7 +637,7 @@ async fn a_transcript_swapped_in_transit_is_not_recorded() {
     let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
     let honest = collect(
         &service,
@@ -655,7 +650,7 @@ async fn a_transcript_swapped_in_transit_is_not_recorded() {
     bad[0].outcome = Some(Outcome::Prefix(
         encode_transcript(&other[..other.len() - 1]).unwrap(),
     ));
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(
         scripted(bad.into_iter().map(Ok).collect(), &mut endpoint, &ready, id)
             .await
@@ -689,11 +684,11 @@ async fn a_client_behind_its_readiness_records_no_receipt() {
     let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
     let (t, s) = transport_pair();
     let serving = serve(s, service.clone());
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(matches!(
         fetch_result_stream(t.clone(), &mut endpoint, &ready_at(CURSOR + 1), id, |_| Ok(
             ()
@@ -729,7 +724,7 @@ async fn a_client_refuses_a_frame_over_the_bound_it_signed() {
         outcome: Some(Outcome::Prefix(vec![0; cap as usize])),
     };
     let actual = frame.encoded_len() as u64;
-    let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(
         matches!(scripted(vec![Ok(frame)],&mut endpoint,&ready,id).await,Err(DeliverError::OverFrame{actual:a,limit}) if a==actual && limit==u64::from(cap))
     );
@@ -764,7 +759,8 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
     let ready = ready_of(&descriptor_with(policy.clone()), CURSOR);
     let cr = temp();
     let service = WorkService::new(
-        PaidEndpoint::new(
+        context(),
+        fixture::endpoint(
             ready.clone(),
             store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await,
             provider(),
@@ -772,7 +768,7 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
         .unwrap(),
     );
     let mut endpoint = fixture::client_service(
-        PaidEndpoint::new(
+        fixture::endpoint(
             ready.clone(),
             store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await,
             client(),
@@ -829,7 +825,7 @@ async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery(
         let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
         let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
         let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-        let service = WorkService::new(PaidEndpoint::new(ready.clone(), ps, provider()).unwrap());
+        let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
         run_to_result(&service, &ready, id).await;
         let honest = collect(
             &service,
@@ -843,7 +839,7 @@ async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery(
         if status != WireCode::Ok {
             frames.push(Err(WireStatus::new(status, "interrupted")));
         }
-        let mut endpoint = PaidEndpoint::new(ready.clone(), cs, client()).unwrap();
+        let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
         let result = scripted(frames, &mut endpoint, &ready, id).await;
         if count == 1 && status == WireCode::Ok {
             assert!(result.is_ok());
@@ -858,7 +854,7 @@ async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery(
             endpoint.state().job_by_id(id).unwrap().phase(),
             JobPhase::Accepted
         );
-        assert!(endpoint.pay(id).await.is_err());
+        assert!(endpoint.pay(id, current()).await.is_err());
         assert!(
             scripted(
                 honest.into_iter().map(Ok).collect(),
@@ -921,8 +917,10 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
         1,
     )
     .await;
-    let service =
-        WorkService::new(PaidEndpoint::new(ready.clone(), provider_store, provider()).unwrap());
+    let service = WorkService::new(
+        context(),
+        fixture::endpoint(ready.clone(), provider_store, provider()).unwrap(),
+    );
     let release = Arc::new(tokio::sync::Notify::new());
     let backend = PausedBackend {
         release: release.clone(),
@@ -934,10 +932,10 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
     });
     let (transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
-    let mut endpoint = PaidEndpoint::new(ready.clone(), client_store, client()).unwrap();
+    let mut endpoint = fixture::endpoint(ready.clone(), client_store, client()).unwrap();
     let mut prefixes = 0;
     let prefix_seen = tokio::sync::Notify::new();
-    let (delivery, ()) = tokio::time::timeout(HANG_GUARD, async {
+    let (delivery, ()) = async {
         tokio::join!(
             fetch_result_stream(transport, &mut endpoint, &ready, id, |_| {
                 assert!(
@@ -960,9 +958,8 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
                 release.notify_one();
             }
         )
-    })
-    .await
-    .expect("stream must make progress");
+    }
+    .await;
     let delivered = delivery.expect("signed delivery succeeds");
     assert_eq!(prefixes, 1);
     assert!(matches!(
@@ -1053,7 +1050,7 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
     policy.admissions.extend(fetch_policy().admissions);
     let ready = ready_of(&descriptor_with(policy.clone()), CURSOR);
     let mut client_endpoint = fixture::client_service(
-        PaidEndpoint::new(
+        fixture::endpoint(
             ready.clone(),
             store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await,
             client(),
@@ -1063,7 +1060,8 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
     )
     .await;
     let service = WorkService::new(
-        PaidEndpoint::new(
+        context(),
+        fixture::endpoint(
             ready.clone(),
             store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await,
             provider(),
@@ -1112,7 +1110,7 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
                 .client()
                 .await
                 .unwrap()
-                .pay(id)
+                .pay(id, current())
                 .await
                 .is_err()
         );
@@ -1190,7 +1188,10 @@ async fn disconnect_before_the_terminal_can_charge_only_the_workers_local_credit
     let mut client = store_at(a.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut worker = store_at(b.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
     let (id, authorization) = accept(&work_policy(), &mut [&mut client, &mut worker], 1).await;
-    let service = WorkService::new(PaidEndpoint::new(ready.clone(), worker, provider()).unwrap());
+    let service = WorkService::new(
+        context(),
+        fixture::endpoint(ready.clone(), worker, provider()).unwrap(),
+    );
     run_to_result(&service, &ready, id).await;
     let (transport, peer) = transport_pair();
     let serving = serve(peer, service.clone());

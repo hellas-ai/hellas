@@ -27,13 +27,12 @@ pub trait WireAdaptor {
         context: RenderContext,
     ) -> AdaptorResult<WireResponse>;
 
+    /// Events a stream opens with before the first output, if the format has any.
     fn render_stream_start(
         &self,
-        _request: &Self::ParsedRequest,
-        _state: &mut Self::StreamState,
-    ) -> AdaptorResult<Vec<WireStreamEvent>> {
-        Ok(Vec::new())
-    }
+        request: &Self::ParsedRequest,
+        state: &mut Self::StreamState,
+    ) -> AdaptorResult<Vec<WireStreamEvent>>;
 
     fn render_stream_event(
         &self,
@@ -48,14 +47,10 @@ pub trait WireAdaptor {
 
     /// A refusal or failure with HTTP `status`, in this wire format. Streams
     /// carry the same body as their `error` event.
-    fn render_error(&self, status: u16, message: String) -> WireResponse {
-        crate::openai::render_error(status, message)
-    }
+    fn render_error(&self, status: u16, message: String) -> WireResponse;
 
     /// The code a stream's error event carries for a failure that would
     /// have had HTTP `status` before the stream began, if the format names
     /// one, so that a client classifies both alike.
-    fn error_code(&self, _status: u16) -> Option<String> {
-        None
-    }
+    fn error_code(&self, status: u16) -> Option<String>;
 }

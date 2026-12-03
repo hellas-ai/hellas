@@ -62,7 +62,9 @@ fn an_operator_closes_a_paid_channel_from_the_provider_side() {
                     {
                         break receipt;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    hellas_channel::test_support::context()
+                        .sleep(Duration::from_millis(200))
+                        .await;
                 }
             })
             .await;
@@ -605,19 +607,16 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .chain
                 .with_validators(case.relays.urls.clone())
                 .unwrap();
-            assert!(
-                tokio::time::timeout(
-                    SETTLE_CANCEL_AFTER,
-                    hellas_sdk::paid_client::settle_channel(
-                        &case.options,
-                        setup_id,
-                        case.owner.principal(),
-                        &client_settlement(),
-                    )
-                )
-                .await
-                .is_err()
-            );
+            let settlement = client_settlement();
+            tokio::select! {
+                result = hellas_sdk::paid_client::settle_channel(
+                    &case.options,
+                    setup_id,
+                    case.owner.principal(),
+                    &settlement,
+                ) => panic!("settlement ended before its cancellation: {result:?}"),
+                () = hellas_channel::test_support::context().sleep(SETTLE_CANCEL_AFTER) => {}
+            }
             let stem = journal.file_stem().unwrap().to_str().unwrap();
             let (_, replay) = hellas_channel::work_store::journal::Journal::inspect(
                 &case.options.journal_root(),
@@ -920,19 +919,16 @@ fn cli_settles_paid_channel_without_provider() {
                 .chain
                 .with_validators(case.relays.urls.clone())
                 .unwrap();
-            assert!(
-                tokio::time::timeout(
-                    SETTLE_CANCEL_AFTER,
-                    hellas_sdk::paid_client::settle_channel(
-                        &case.options,
-                        setup_id,
-                        case.owner.principal(),
-                        &client_settlement(),
-                    ),
-                )
-                .await
-                .is_err()
-            );
+            let settlement = client_settlement();
+            tokio::select! {
+                result = hellas_sdk::paid_client::settle_channel(
+                    &case.options,
+                    setup_id,
+                    case.owner.principal(),
+                    &settlement,
+                ) => panic!("settlement ended before its cancellation: {result:?}"),
+                () = hellas_channel::test_support::context().sleep(SETTLE_CANCEL_AFTER) => {}
+            }
             let journal = std::fs::read_dir(case.options.journal_root().join("journals"))
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -1354,7 +1350,9 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
                     {
                         return (*pending, snapshot.block().height);
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    hellas_channel::test_support::context()
+                        .sleep(Duration::from_millis(100))
+                        .await;
                 }
             })
             .await;

@@ -38,7 +38,7 @@ async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reser
         );
         revoke_access(&service, &secret, &_credential, target).await;
         backend.queued.as_ref().unwrap().notify_one();
-        within(service.drain()).await.unwrap();
+        service.drain().await.unwrap();
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.slots.available_permits(), 1);
         let state = snapshot(&service).await;
@@ -75,7 +75,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         let reserved = snapshot(&service)
             .await
             .admission(authorization.channel_id, id)
@@ -139,9 +139,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         } else {
             revoke_access(&service, &secret, &credential, target).await;
         }
-        tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-            .await
-            .expect("revocation must signal idle execution without delivery polling");
+        backend.cancelled.notified().await;
         assert_eq!(backend.slots.available_permits(), 0);
         let state = snapshot(&service).await;
         assert_eq!(
@@ -214,7 +212,7 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
             };
             let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
             let id = accepted_id(crate::test_support::accept_grant(&work, &request, &hellas_channel::test_support::principal(1).1).await);
-            within(backend.started.notified()).await;
+            backend.started.notified().await;
             let cache = cache::cached(&service, id);
             let node = service.node();
             let delivery = service
@@ -239,9 +237,7 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
                 delivery.cancellation().is_cancelled(),
                 "interrupted persistence invalidates delivery before another poll"
             );
-            tokio::time::timeout(HANG_GUARD, backend.cancelled.notified())
-                .await
-                .expect("an uncertain append must invalidate execution");
+            backend.cancelled.notified().await;
             assert_eq!(backend.slots.available_permits(), 0);
             backend.finish.release();
             assert_err!(service.drain().await, NodeStoreError::Completion(source) if matches!(source.as_ref(), NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)));
@@ -303,7 +299,7 @@ async fn auth_revocation_stops_open_result_delivery_without_dropping_running_acc
             )
             .await,
         );
-        within(backend.started.notified()).await;
+        backend.started.notified().await;
         let mut stream = work_service.stream(delivery::delivery_request(&auth, id));
         assert!(matches!(
             stream.next().await.unwrap().unwrap().outcome,
@@ -316,12 +312,7 @@ async fn auth_revocation_stops_open_result_delivery_without_dropping_running_acc
         }
         revoke_access(&service, &secret, &_credential, target).await;
         let Some(work_stream_event::Outcome::Refused(refusal)) =
-            tokio::time::timeout(HANG_GUARD, next)
-                .await
-                .expect("committed revocation wakes delivery")
-                .unwrap()
-                .unwrap()
-                .outcome
+            next.await.unwrap().unwrap().outcome
         else {
             panic!("revoked stream must refuse");
         };
@@ -345,10 +336,7 @@ async fn auth_revocation_stops_open_result_delivery_without_dropping_running_acc
             Some(accept_work_response::Outcome::Refused(_))
         ));
         backend.finish.release();
-        tokio::time::timeout(HANG_GUARD, service.drain())
-            .await
-            .unwrap()
-            .unwrap();
+        service.drain().await.unwrap();
         let state = snapshot(&service).await;
         assert_eq!(
             state

@@ -119,6 +119,8 @@ impl LightClient for ObservedClient {
 
     forward! {
         get_plain_objects(request: GetObjectProofsRequest) -> hellas_rpc::pb::chain::GetObjectsResponse;
+        get_objects(keys: Vec<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
+        get_holdings(owner: crate::domain::SettlementKey, after: Option<crate::domain::ObjectKey>) -> Option<crate::light_client::Verified<crate::ObjectSnapshot>>;
         get_finalization(payload: Digest) -> Option<Vec<u8>>;
         get_latest_block() -> Option<LatestBlock>;
         get_applied_finalized_block(query: FinalizedBlockQuery) -> Option<FinalizedBlock>;
@@ -296,20 +298,17 @@ async fn fixture_with_allocations(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let (activity, _) = tokio::sync::broadcast::channel(8);
     let operations = Arc::new(Mutex::new(Operations::default()));
-    let server = crate::server::spawn_light_client_server(
-        address,
+    let server = crate::server::spawn_listener(
+        listener,
         ObservedClient {
             local,
             operations: operations.clone(),
         },
         activity,
-        crate::server::LightClientRpcState::default(),
-    )
-    .await
-    .unwrap();
+        crate::server::LightClientRpcState::new(hellas_channel::test_support::context()),
+    );
     let remote = RemoteLightClient::connect(format!("ws://{address}"), proof_verifier.clone())
         .await
         .unwrap();

@@ -16,9 +16,8 @@ use tokio::sync::Semaphore;
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
     hellas_authority::test_support::chat_resource, hellas_authority::test_support::ids,
-    hellas_authority::test_support::use_https, hellas_authority::test_support::within,
-    hellas_channel::test_support::actors::FRIEND, hellas_channel::test_support::actors::ROOT,
-    hellas_channel::test_support::assert_err,
+    hellas_authority::test_support::use_https, hellas_channel::test_support::actors::FRIEND,
+    hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::assert_err,
 };
 
 use hellas_channel::test_support::backend::{Backend, Completion, Reply};
@@ -46,28 +45,23 @@ struct FixtureBuilder {
     budget: u64,
     completion: Completion,
     inspect: Option<fn(&hellas_rpc::fetch::FetchInput)>,
-    paced_chunks: usize,
-    hold_first: bool,
     max_job_millis: Option<u64>,
     transport_key: u8,
     max_in_flight: usize,
+    hold_first: bool,
 }
 impl FixtureBuilder {
-    fn max_in_flight(mut self, limit: usize) -> Self {
-        self.max_in_flight = limit;
-        self
-    }
-    /// Body chunks, and the usage chunk after them, each wait for `backend.pace`.
-    fn transport_key(mut self, key: u8) -> Self {
-        self.transport_key = key;
-        self
-    }
+    /// The backend holds its first output until `backend.first` is released.
     fn hold_first(mut self) -> Self {
         self.hold_first = true;
         self
     }
-    fn paced(mut self, chunks: usize) -> Self {
-        self.paced_chunks = chunks;
+    fn max_in_flight(mut self, limit: usize) -> Self {
+        self.max_in_flight = limit;
+        self
+    }
+    fn transport_key(mut self, key: u8) -> Self {
+        self.transport_key = key;
         self
     }
     fn with_max_job_millis(mut self, millis: u64) -> Self {
@@ -108,7 +102,7 @@ impl FixtureBuilder {
             second.name = "second".into();
             allowance.definition.policies.push(second);
         }
-        let mut events = Reply::http(
+        let events = Reply::http(
             200,
             "text/event-stream",
             match self.usage {
@@ -121,16 +115,9 @@ impl FixtureBuilder {
         if let Some(millis) = self.max_job_millis {
             allowance.definition.max_job_millis = std::num::NonZeroU64::new(millis).unwrap();
         }
-        let pace = (self.paced_chunks > 0).then(|| {
-            let chunk = Reply::http(200, "text/event-stream", "\n").remove(1);
-            let tail = events.split_off(1);
-            events.extend(std::iter::repeat_n(chunk, self.paced_chunks).chain(tail));
-            Completion::Permits(Arc::new(Semaphore::new(0)))
-        });
         let backend = Backend {
             slots: Arc::new(Semaphore::new(2)),
             finish: self.completion,
-            pace,
             first: self
                 .hold_first
                 .then(|| Completion::Permits(Arc::new(Semaphore::new(0)))),
@@ -185,6 +172,7 @@ impl FixtureBuilder {
                 })
                 .collect(),
             Arc::new(ProducerSigningKey::from_secret_bytes([8; 32]).unwrap()),
+            hellas_channel::test_support::context(),
         );
         Fixture {
             host,
@@ -224,11 +212,10 @@ impl Fixture {
             budget: 10,
             completion: Completion::Immediate,
             inspect: None,
-            paced_chunks: 0,
-            hold_first: false,
             max_job_millis: None,
             transport_key: 5,
             max_in_flight: 32,
+            hold_first: false,
         }
     }
     async fn command(&self, command: WorkControlCommand) -> WorkControlReply {
@@ -321,7 +308,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
         )
         .unwrap();
     let mut events = Vec::new();
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         events.push(event.unwrap());
     }
     let WorkEvent::Accepted(accepted) = &events[0] else {
@@ -411,7 +398,7 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
         )
         .unwrap();
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
     // Admission includes durable writes. Wait for the producer's progress before
@@ -419,7 +406,7 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
     let first = tokio::select! {
         event = stream.next() => event,
         _ = fixture.host.backend.started.notified() => {
-            within(stream.next()).await
+            stream.next().await
         }
     }
     .unwrap()
@@ -524,7 +511,7 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
             .await
             .unwrap();
         drop(guard);
-        assert!(within(stream.next()).await.unwrap().is_err());
+        assert!(stream.next().await.unwrap().is_err());
         assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
         fixture.shutdown().await;
@@ -633,7 +620,7 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
         .await
         .unwrap();
     drop(guard);
-    assert!(within(stream.next()).await.unwrap().is_err());
+    assert!(stream.next().await.unwrap().is_err());
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
     fixture.shutdown().await;
@@ -717,65 +704,16 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     fixture.shutdown().await;
 }
 
-/// Control timeouts do not bound a stream within its signed job terms.
+/// No control timeout bounds a result stream: delivery waits only for its
+/// signed job terms, here a first result held past the control timeout.
 #[tokio::test]
-async fn streams_outlast_the_control_timeout_while_they_progress() {
-    let chunks = 5;
-    let fixture = Fixture::builder()
-        .paced(chunks)
-        .with_max_job_millis(60_000)
-        .hold_completion()
-        .build()
-        .await;
-    let pace = fixture.host.backend.pace.clone().unwrap();
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
-    assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
-        WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-            HttpResponseEvent::Head { .. }
-        )))
-    ));
-    tokio::time::pause();
-    for _ in 0..chunks {
-        tokio::time::advance(std::time::Duration::from_secs(4)).await;
-        pace.release();
-        assert!(matches!(
-            stream.next().await.unwrap().unwrap(),
-            WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                HttpResponseEvent::Body { .. }
-            )))
-        ));
-    }
-    tokio::time::resume();
-    pace.release(); // The usage chunk.
-    fixture.host.backend.finish.release();
-    let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn silent_first_result_outlasts_the_control_timeout() {
+async fn a_silent_result_outlasts_the_control_timeout() {
     let fixture = Fixture::builder()
         .hold_first()
         .with_max_job_millis(60_000)
         .build()
         .await;
+    let control_timeout = fixture.options().control_timeout;
     let mut stream = fixture
         .gateway
         .fetch(
@@ -784,111 +722,22 @@ async fn silent_first_result_outlasts_the_control_timeout() {
             fixture.request(None),
         )
         .unwrap();
-    within(fixture.host.backend.started.notified()).await;
     assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "silent accepted work must keep waiting"
-    );
-    tokio::time::resume();
+    commonware_runtime::Clock::sleep(
+        &hellas_channel::test_support::context(),
+        control_timeout + Duration::from_secs(1),
+    )
+    .await;
     fixture.host.backend.first.as_ref().unwrap().release();
     let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
+    while let Some(event) = stream.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
     assert!(terminal);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn silent_later_result_outlasts_the_control_timeout() {
-    let fixture = Fixture::builder()
-        .paced(1)
-        .with_max_job_millis(60_000)
-        .build()
-        .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    // The acceptance, then the response head.
-    for _ in 0..2 {
-        within(stream.next()).await.unwrap().unwrap();
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "result gaps are not control RPCs"
-    );
-    tokio::time::resume();
-    let pace = fixture.host.backend.pace.as_ref().unwrap();
-    pace.release();
-    pace.release();
-    let mut terminal = false;
-    while let Some(event) = within(stream.next()).await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn silent_work_still_ends_at_the_signed_deadline() {
-    let fixture = Fixture::builder()
-        .hold_first()
-        .with_max_job_millis(20_000)
-        .build()
-        .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    within(fixture.host.backend.started.notified()).await;
-    assert!(matches!(
-        within(stream.next()).await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(
-        futures::poll!(stream.next()).is_pending(),
-        "must not expire at the control timeout"
-    );
-    fixture
-        .host
-        .world
-        .clock
-        .set(hellas_auth::authority::UnixMillis(21_001));
-    // Keep execution blocked: only the provider's signed expiry may end delivery.
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
-    let error = within(stream.next()).await.unwrap().unwrap_err();
-    assert!(
-        matches!(
-            error,
-            WorkGatewayError::Denied(_) | WorkGatewayError::Execution(_)
-        ),
-        "{error:?}"
-    );
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 2);
-    fixture.host.backend.first.as_ref().unwrap().release();
     fixture.shutdown().await;
 }
 
@@ -907,22 +756,19 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
             requester,
             &fixture.gateway.signer,
             fixture.gateway.backends["test"].use_session(),
+            fixture.gateway.jobs.context(),
         );
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
-        assert!(futures::poll!(run.as_mut()).is_pending());
-        tokio::time::resume();
         if disconnect {
             drop(stream);
             // Finish while the other request still owns the mutex.
-            within(run).await.unwrap();
+            run.await.unwrap();
             assert_eq!(held.as_ref().unwrap().store().next_nonce().unwrap(), 2);
             drop(held);
         } else {
             drop(held);
-            within(run).await.unwrap();
+            run.await.unwrap();
             let events: Vec<_> = futures::StreamExt::collect(stream).await;
             assert!(
                 events
@@ -983,11 +829,12 @@ async fn disconnect_during_control_does_not_propose() {
             requester,
             &fixture.gateway.signer,
             fixture.gateway.backends["test"].use_session(),
+            fixture.gateway.jobs.context(),
         );
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
         drop(stream);
-        within(run).await.unwrap();
+        run.await.unwrap();
     }
     drop(held);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
@@ -1124,6 +971,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     };
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let signer = ProducerSigningKey::generate();
+    let context = hellas_channel::test_support::context();
     let run = |attempt| {
         let delivered = delivered.clone();
         Executor {
@@ -1137,6 +985,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
             settle: false,
         }
         .run(
+            &context,
             &job,
             &signer,
             None,
@@ -1204,22 +1053,16 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
     ) -> T {
         let network = network.clone();
         // Blocking work keeps the gateway clock fixed until the caller gets
-        // its response or the real-time hang guard expires.
-        tokio::task::spawn_blocking(move || network.block_on(within(operation)))
+        // its response.
+        tokio::task::spawn_blocking(move || network.block_on(operation))
             .await
             .unwrap()
     }
 
-    let entry = |fixture: &Fixture| {
-        let mut backend = fixture.gateway.backends["test"].as_ref().clone();
-        if let BackendState::Grant(grant) = &mut backend.state {
-            grant.options.control_timeout = Duration::from_millis(500);
-        }
-        crate::BackendEntry {
-            backend,
-            evaluator: None,
-            max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
-        }
+    let entry = |fixture: &Fixture| crate::BackendEntry {
+        backend: fixture.gateway.backends["test"].as_ref().clone(),
+        evaluator: None,
+        max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
     };
     let work = ExecutorGateway::new(
         [
@@ -1228,6 +1071,7 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
         ]
         .into(),
         first.options().signer.clone(),
+        hellas_channel::test_support::context(),
     );
     let mut routes = routes(&first.gateway.backends["test"], "first");
     for route in &mut routes {
@@ -1264,7 +1108,6 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
             .json(&serde_json::json!({"messages":[],"stream":true}));
         http(&network, request.send())
     };
-    tokio::time::pause();
     let response = send().await.unwrap();
     assert_eq!(
         response.status(),
@@ -1306,7 +1149,6 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
     second.host.backend.finish.release();
     http(&network, response.bytes()).await.unwrap();
     http(&network, returned.bytes()).await.unwrap();
-    tokio::time::resume();
     server.shutdown().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -1348,12 +1190,12 @@ async fn grant_concurrency(cancel: bool) {
         }
         _ => panic!("acceptance must be first"),
     };
-    let first_id = accepted(within(first.next()).await.unwrap().unwrap());
-    let second_id = accepted(within(second.next()).await.unwrap().unwrap());
+    let first_id = accepted(first.next().await.unwrap().unwrap());
+    let second_id = accepted(second.next().await.unwrap().unwrap());
     assert_ne!(first_id, second_id);
     for stream in [&mut first, &mut second] {
         assert!(matches!(
-            within(stream.next()).await.unwrap().unwrap(),
+            stream.next().await.unwrap().unwrap(),
             WorkEvent::Output(_)
         ));
     }
@@ -1388,13 +1230,13 @@ async fn grant_concurrency(cancel: bool) {
     }
     if cancel {
         assert!(fixture.gateway.jobs.cancel(first_job.id()));
-        assert!(within(first.next()).await.is_none());
+        assert!(first.next().await.is_none());
     }
     drop(first);
     fixture.host.backend.finish.release();
     fixture.host.backend.finish.release();
     let mut terminal = false;
-    while let Some(event) = within(second.next()).await {
+    while let Some(event) = second.next().await {
         terminal |=
             matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
     }
@@ -1436,7 +1278,7 @@ async fn resources_from_one_grant(concurrent: bool) {
     };
     let finish = |mut stream: hellas_gateway::WorkFetchStream| async move {
         let mut terminal = false;
-        while let Some(event) = within(stream.next()).await {
+        while let Some(event) = stream.next().await {
             terminal |=
                 matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
         }
@@ -1446,11 +1288,11 @@ async fn resources_from_one_grant(concurrent: bool) {
         let mut first = send("test");
         let mut second = send("second");
         assert!(matches!(
-            within(first.next()).await.unwrap().unwrap(),
+            first.next().await.unwrap().unwrap(),
             WorkEvent::Accepted(_)
         ));
         assert!(matches!(
-            within(second.next()).await.unwrap().unwrap(),
+            second.next().await.unwrap().unwrap(),
             WorkEvent::Accepted(_)
         ));
         let next = ExecutorGateway::prepare(

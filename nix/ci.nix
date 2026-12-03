@@ -83,6 +83,12 @@ let
 
   mkCargo = mkCargoConfigured cargoConfig true;
 
+  # Every test gate runs under nextest, so the one slow-timeout in
+  # .config/nextest.toml bounds every test. Nix builds run on a
+  # pseudo-terminal, where nextest would draw a progress bar rather than log
+  # each test.
+  nextest = "cargo nextest run --show-progress counter";
+
   cargoEnv = toolchain: {
     inherit toolchain;
     inputs = [
@@ -92,6 +98,7 @@ let
       pkgs.coreutils
       # Release builds export CC=clang through the shared clang stdenv.
       pkgs.clangStdenv.cc
+      pkgs.cargo-nextest
     ]
     # Native build scripts run in this deliberately minimal wrapper too.
     # Catena's libffi-sys configure step needs the ordinary stdenv shell and
@@ -119,19 +126,13 @@ let
         ];
     # `checks.<system>.unit`, which package.nix instruments for coverage on
     # x86_64-linux.
-    unit =
-      let
-        env = cargoEnv rustToolchain;
-      in
-      mkCargo "check-unit" ''
-        # Nix builds run on a pseudo-terminal, where nextest would draw a
-        # progress bar rather than log each test.
-        cargo nextest run --locked --workspace --show-progress counter
-        # nextest does not run doctests; the compile_fail ones pin type safety.
-        cargo test --locked --workspace --doc
-      '' (env // { inputs = env.inputs ++ [ pkgs.cargo-nextest ]; });
+    unit = mkCargo "check-unit" ''
+      ${nextest} --locked --workspace
+      # nextest does not run doctests.
+      cargo test --locked --workspace --doc
+    '' (cargoEnv rustToolchain);
     regressions = mkCargo "check-regressions" ''
-      cargo test --locked ${s.workspace}
+      ${nextest} --locked ${s.workspace}
     '' (cargoEnv rustToolchain);
     # Resolve the entire locked graph with an empty Cargo home before compiling.
     # This catches source replacement regressions without runner credentials.
@@ -164,17 +165,17 @@ let
     '' (cargoEnv rustToolchain);
     # Run command tests locally as well as in the release package builds.
     cli = mkCargo "check-cli" ''
-      cargo test ${s.cli-integration}
+      ${nextest} ${s.cli-integration}
       cargo build ${s.cli} --bin hellas
       HELLAS_CLI_TEST_BINARY="$(realpath "''${CARGO_TARGET_DIR:-target}/debug/hellas")"
       export HELLAS_CLI_TEST_BINARY
-      cargo test ${s.sdk-integration} --test native_execution cli_settles_paid_channel_without_provider -- --ignored
-      cargo test ${s.sdk-integration} --test native_execution cli_buys_a_paid_job_end_to_end -- --ignored
-      cargo test ${s.cli-otel-integration} --test grant_http metrics_scrape_observes_gateway_and_serve_work
+      ${nextest} ${s.sdk-integration} --test native_execution cli_settles_paid_channel_without_provider --run-ignored only
+      ${nextest} ${s.sdk-integration} --test native_execution cli_buys_a_paid_job_end_to_end --run-ignored only
+      ${nextest} ${s.cli-otel-integration} --test grant_http metrics_scrape_observes_gateway_and_serve_work
     '' (cargoEnv rustToolchain);
     cloud = mkCargo "check-cloud" ''
-      cargo test ${s.cloud}
-      cargo test ${s.cli}
+      ${nextest} ${s.cloud}
+      ${nextest} ${s.cli}
       cargo build ${s.cli}
     '' (cargoEnv rustToolchain);
     # The kernel's whole suite, including `tests/itf.rs` — the Quint↔Rust
@@ -183,8 +184,8 @@ let
     # bearing: `secp256k1`, `webauthn`, and `test-support` gate whole test
     # files, and a bare `cargo test -p hellas-kernel` compiles them away
     # to empty binaries.
-    kernel = mkCargo "check-kernel" "cargo test ${s.kernel}" (cargoEnv rustToolchain);
-    executor = mkCargo "check-executor" "cargo test ${s.executor}" (cargoEnv rustToolchain);
+    kernel = mkCargo "check-kernel" "${nextest} ${s.kernel}" (cargoEnv rustToolchain);
+    executor = mkCargo "check-executor" "${nextest} ${s.executor}" (cargoEnv rustToolchain);
     # Money-only consumers keep node authority, attestation and compression out
     # of their production dependency graph. Grant-aware dev fixtures are separate.
     channel-dependencies = mkCargo "check-channel-dependencies" ''
@@ -247,8 +248,8 @@ let
     # Test each complete package so service/method identity pins stay covered.
     rpc-work = mkCargo "check-rpc-work" ''
       cargo check ${s.rpc}
-      cargo test ${s.rpc-work}
-      cargo test ${s.channel-authority}
+      ${nextest} ${s.rpc-work}
+      ${nextest} ${s.channel-authority}
       cargo clippy ${s.rpc-work} --all-targets -- -D warnings
       cargo clippy ${s.channel-authority} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
@@ -258,14 +259,14 @@ let
     # oracle's own suite — the one that says what a failed independent
     # check does. All three run only here.
     client-work = mkCargo "check-client-work" ''
-      cargo test ${s.client-work}
+      ${nextest} ${s.client-work}
       cargo clippy ${s.client-work} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
     # HTTP boundaries and the bounded file primitives shared by hosts.
-    http-fetch = mkCargo "check-http-fetch" "cargo test ${s.http}" (cargoEnv rustToolchain);
+    http-fetch = mkCargo "check-http-fetch" "${nextest} ${s.http}" (cargoEnv rustToolchain);
     # Native host composition has one implementation for both funding modes.
     sdk-paid-work = mkCargo "check-sdk-paid-work" ''
-      cargo test ${s.sdk-integration}
+      ${nextest} ${s.sdk-integration}
       cargo clippy ${s.sdk-integration} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
     # The chain service's wire-id pins compile only under `chain`, which
@@ -275,10 +276,10 @@ let
     # were pinned by a test no gate ran. A rotated chain id would have
     # reached deployed nodes with every check green.
     rpc-chain = mkCargo "check-rpc-chain" ''
-      cargo test ${s.rpc-chain}
+      ${nextest} ${s.rpc-chain}
       cargo clippy ${s.rpc-chain} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
-    validator = mkCargo "check-validator" "cargo test ${s.chain-validator-integration}" (
+    validator = mkCargo "check-validator" "${nextest} ${s.chain-validator-integration}" (
       cargoEnv rustToolchain
     );
     # `check-validator` above runs tests, where `dead_code` is only a
@@ -318,7 +319,7 @@ let
     # two dimensions above runs a test with the other's code compiled
     # in. This is the only line that runs a paid channel being opened
     # against real finalized blocks.
-    chain-setup = mkCargo "check-chain-setup" "cargo test ${s.chain-setup}" (cargoEnv rustToolchain);
+    chain-setup = mkCargo "check-chain-setup" "${nextest} ${s.chain-setup}" (cargoEnv rustToolchain);
     sort = mk "check-sort" "cargo-sort --workspace --check --no-format" [ pkgs.cargo-sort ];
     taplo =
       mk "check-taplo" "taplo fmt --option 'indent_string=    ' --check '*.toml' 'crates/**/Cargo.toml'"
@@ -344,9 +345,6 @@ let
       shopt -s globstar
       nixfmt --check flake.nix nix/**/*.nix
     '' [ pkgs.nixfmt ];
-    flake-check = mk "check-flake-check" "nix flake check --accept-flake-config --no-build" [
-      pkgs.nix
-    ];
     wasm-rpc =
       mkCargo "check-wasm-rpc"
         "cargo check -p hellas-rpc --no-default-features --target wasm32-unknown-unknown"

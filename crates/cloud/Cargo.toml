@@ -9,6 +9,7 @@ documentation.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+commonware-runtime.workspace = true
 hellas-providers.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
 serde.workspace = true
@@ -16,6 +17,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-private.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

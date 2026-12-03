@@ -28,7 +28,11 @@ impl GatewayBackend {
 impl ExecutionBackend for GatewayBackend {
     fn stream<'a>(&'a self, request: BackendRequest) -> BackendFuture<'a, BackendStream> {
         Box::pin(async move {
-            let mut inference = telemetry::Inference::new(&request, &self.state.inference_metrics);
+            let mut inference = telemetry::Inference::new(
+                &request,
+                &self.state.inference_metrics,
+                self.selection.job.jobs(),
+            );
             let prepared = match stateless(request.raw.value()) {
                 Ok(()) => {
                     use tracing::Instrument;

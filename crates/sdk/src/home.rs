@@ -33,6 +33,8 @@ pub struct Home {
     grant_endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
     #[cfg(feature = "compute")]
     pub local_content: tokio::sync::OnceCell<hellas_store::content::DiskStore>,
+    /// The command's runtime; paid work takes children of it.
+    pub context: commonware_runtime::tokio::Context,
 }
 
 impl Home {
@@ -41,6 +43,7 @@ impl Home {
         owner: Option<&hellas_kernel::SoftPasskey>,
         home: &StoreLocation,
         chain: &hellas_chain::genesis::ChainProfile,
+        context: commonware_runtime::tokio::Context,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             transport: identity.transport_key.clone(),
@@ -55,6 +58,7 @@ impl Home {
             grant_endpoint: tokio::sync::OnceCell::new(),
             #[cfg(feature = "compute")]
             local_content: tokio::sync::OnceCell::new(),
+            context,
         })
     }
 
@@ -204,10 +208,11 @@ impl Home {
     pub fn open(
         location: &StoreLocation,
         chain: &hellas_chain::genesis::ChainProfile,
+        context: commonware_runtime::tokio::Context,
     ) -> anyhow::Result<Self> {
         let identity = crate::identity::load_or_create(&location.join("identity"))?;
         let principal = crate::identity::principal(location)?;
-        Self::new(&identity, Some(&principal), location, chain)
+        Self::new(&identity, Some(&principal), location, chain, context)
     }
     pub fn principal(&self) -> anyhow::Result<PrincipalId> {
         Ok(PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
@@ -253,6 +258,7 @@ impl Home {
                     Arc::new(self.producer.clone()),
                     &self.home,
                     self.grant_endpoint().await?,
+                    commonware_runtime::Supervisor::child(&self.context, "grant_work"),
                 )
             }
             TargetSpec::Paid(options) => {
@@ -283,6 +289,7 @@ impl Home {
                     Arc::new(self.producer.clone()),
                     gpu,
                     &Default::default(),
+                    commonware_runtime::Supervisor::child(&self.context, "executor"),
                 )
                 .await;
                 match backend {
@@ -311,6 +318,7 @@ pub(crate) fn access_target(
     signer: Arc<ProducerSigningKey>,
     home: &StoreLocation,
     endpoint: iroh::Endpoint,
+    context: commonware_runtime::tokio::Context,
 ) -> anyhow::Result<Target> {
     let principal = bundle.subject;
     let (offers, application) = bundle.into_parts();
@@ -351,6 +359,7 @@ pub(crate) fn access_target(
             application: Arc::new(application),
             journal_root: home.child(data_root(home, &principal)?).child("channels"),
             control_timeout: Duration::from_secs(90),
+            context: Arc::new(context),
         },
         crate::grant_client::GrantTransport::Remote(endpoint),
     ))

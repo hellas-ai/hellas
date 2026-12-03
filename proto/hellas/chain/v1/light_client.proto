@@ -26,6 +26,8 @@ message GetOperationsResponse {
 
 service LightClient {
   rpc GetObjectProofs(GetObjectProofsRequest) returns (GetObjectProofsResponse);
+  // The first response has no block and acknowledges that the subscription is
+  // installed. Later responses follow finalized-block events.
   rpc SubscribeFinalized(GetLatestBlockRequest) returns (stream GetFinalizedBlockResponse);
   rpc GetFinalization(GetFinalizationRequest) returns (GetFinalizationResponse);
   rpc GetLatestBlock(GetLatestBlockRequest) returns (GetLatestBlockResponse);

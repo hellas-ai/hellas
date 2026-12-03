@@ -46,7 +46,9 @@ impl WorkBackend for Backend {
             .reserve(async { self.try_admit(&backend, caller) })
             .await?
             .into_parts_and_admission();
-        let _running = admission.dispatch().await?;
+        let _running = admission
+            .dispatch(hellas_channel::test_support::current())
+            .await?;
         let key = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
         Ok(hellas_rpc::protocol::invocation::fetch::output(
             &[encode_fetch_event_payload(&OutputEvent::TextDelta {
@@ -96,7 +98,7 @@ async fn accept_uploaded_fetch(
 
 #[tokio::test]
 async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    async {
         let fixture = PaidFixture::new();
         let provider = fixture.provider().await;
         let mut client = fixture.client().await;
@@ -257,7 +259,10 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 );
             }
             let content = store.content_store();
-            let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
+            let client = ClientService::new(
+                hellas_channel::test_support::context(),
+                PaidEndpoint::recover(store, signer(1)).unwrap(),
+            );
             fixture
                 .advance_observer(&client.observer(), 2 + restart)
                 .await;
@@ -278,6 +283,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     expected_price: PRICE,
                     acceptance: Default::default(),
                     timeout: Some(Duration::from_secs(5)),
+                    context: std::sync::Arc::new(hellas_channel::test_support::context()),
                 },
                 descriptor: fixture.descriptor.clone(),
                 policy: fixture.policy.clone(),
@@ -286,6 +292,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     server.bound_sockets(),
                     endpoint.clone(),
                     trust.clone(),
+                    std::sync::Arc::new(hellas_channel::test_support::context()),
                 )),
                 client,
                 observer: None,
@@ -356,7 +363,6 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         assert_eq!(backend.0.load(Ordering::SeqCst), 1);
         server.close().await;
         serving.await.unwrap();
-    })
-    .await
-    .expect("recovery completes without a validator or payload replay");
+    }
+    .await;
 }

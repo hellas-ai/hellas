@@ -1,5 +1,6 @@
 use super::Result;
 use crate::{Backend, BackendEntry, BackendState, daemon_config::BackendKind};
+use commonware_runtime::Supervisor as _;
 use hellas_attestation::ApplePolicy;
 use hellas_auth::authority::{NodeKey, PrincipalId};
 use hellas_store::content::DiskStore;
@@ -28,8 +29,12 @@ pub struct Options {
     pub owner: Option<Arc<dyn hellas_authority::authenticator::Authenticator>>,
     pub chain: hellas_chain::chain_dir::ChainDir,
     pub node: hellas_authority::node::NodeCoordinator,
+    /// The daemon's runtime context; its gateway and fetch providers take children.
+    pub context: commonware_runtime::tokio::Context,
     /// Provider content; the core restores all retained chains before cleanup.
     pub content: DiskStore,
+    /// Bounds on how long an HTTP client may take to send a request.
+    pub request_timeouts: hellas_gateway::RequestTimeouts,
 }
 
 pub(super) struct Runtime {
@@ -234,7 +239,12 @@ impl Runtime {
         let _ = execution;
         let (backend, evaluator) = match &configured.kind {
             BackendKind::Fetch { .. } => (
-                configured.open_fetch(self.options.signer.clone()).await?,
+                configured
+                    .open_fetch(
+                        self.options.signer.clone(),
+                        self.options.context.child("fetch"),
+                    )
+                    .await?,
                 None,
             ),
             BackendKind::Grant {
@@ -267,6 +277,7 @@ impl Runtime {
                     self.options.signer.clone(),
                     &self.options.home,
                     self.consumer_endpoint().await?,
+                    self.options.context.child("grant_work"),
                 )?;
                 let advertised = match &backend.state {
                     BackendState::Grant(grant) => grant.policy.backend_evaluator.as_ref(),
@@ -312,6 +323,7 @@ impl Runtime {
                     expected_price: *max_price,
                     acceptance: (**acceptance).into(),
                     timeout: timeout_seconds.map(std::time::Duration::from_secs),
+                    context: std::sync::Arc::new(self.options.context.child("paid_work")),
                 };
                 return Ok(PreparedBackend::Paid {
                     options: Box::new(options),
@@ -338,6 +350,7 @@ impl Runtime {
                             self.options.signer.clone(),
                             hellas_executor::GpuConfig::new(gpu),
                             execution,
+                            self.options.context.child("executor"),
                         )
                         .await?;
                         executors.insert(evaluator.clone(), backend.clone());

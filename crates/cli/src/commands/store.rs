@@ -131,6 +131,7 @@ pub async fn run(
     home: &StoreLocation,
     identity: Option<&LocalIdentity>,
     passkey: Option<&dyn Authenticator>,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult<()> {
     if args.profile.is_none() {
         ensure!(
@@ -186,9 +187,10 @@ pub async fn run(
             args.control_socket.is_none(),
             "a paired remote profile cannot use --control-socket"
         );
-        let (endpoint, client, _) =
-            crate::commands::admin::connect_remote(identity, node, addresses, &profile, key)
-                .await?;
+        let (endpoint, client, _) = crate::commands::admin::connect_remote(
+            identity, node, addresses, &profile, key, context,
+        )
+        .await?;
         let result = remote(client.transport().clone(), args.command).await;
         endpoint.close().await;
         result
@@ -198,7 +200,8 @@ pub async fn run(
             "--address requires a profile paired with a remote node"
         );
         let (client, _) =
-            crate::commands::admin::connect_local(profile, args.control_socket, home, key).await?;
+            crate::commands::admin::connect_local(profile, args.control_socket, home, key, context)
+                .await?;
         // A failed connection or authentication never falls back to local Owner.
         remote(client.transport().clone(), args.command).await
     }
@@ -420,6 +423,7 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap();
@@ -438,6 +442,7 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap();
@@ -456,6 +461,7 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap();
@@ -477,6 +483,7 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap();
@@ -492,12 +499,19 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap();
-        run(args(&config, StoreCommand::Collect), &home, None, None)
-            .await
-            .unwrap();
+        run(
+            args(&config, StoreCommand::Collect),
+            &home,
+            None,
+            None,
+            &hellas_channel::test_support::context(),
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(lower.join("weights")).unwrap(), body);
         let node = DiskStore::open(
             home.child("upper"),
@@ -538,6 +552,7 @@ mod tests {
             &home,
             None,
             None,
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap_err();

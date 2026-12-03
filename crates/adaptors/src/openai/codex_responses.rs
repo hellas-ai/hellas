@@ -134,6 +134,22 @@ impl WireAdaptor for CodexResponsesAdaptor {
             ))),
         }
     }
+
+    fn render_stream_start(
+        &self,
+        _request: &Self::ParsedRequest,
+        _state: &mut Self::StreamState,
+    ) -> AdaptorResult<Vec<WireStreamEvent>> {
+        Ok(Vec::new())
+    }
+
+    fn render_error(&self, status: u16, message: String) -> WireResponse {
+        super::render_error(status, message)
+    }
+
+    fn error_code(&self, _status: u16) -> Option<String> {
+        None
+    }
 }
 
 fn render_codex_event(event: CodexResponsesEvent) -> AdaptorResult<WireStreamEvent> {

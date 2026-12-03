@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// Open, acceptance, execution, streamed delivery and payment use real SDK/RPC.
 #[tokio::test]
 async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_refuse() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    async {
         let fixture = PaidFixture::new();
         let service = fixture.provider().await;
         let server = Endpoint::builder(presets::Minimal)
@@ -64,7 +64,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             records::{Offer, SignedOffer},
         };
         use {hellas_authority::test_support::definition, hellas_channel::test_support::network};
-        let now = hellas_auth::authority::UnixMillis::now().unwrap_or_default();
+        let now = hellas_channel::test_support::now();
         let grant = definition(GrantId([1; 16]), principal(1).0);
         let grant_policy = grant.policies[0].invocation_policy.clone();
         let grant_runner = hellas_auth::PublicKey::Secp256k1(
@@ -85,7 +85,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             Arc::new(producer.clone()),
             super::recovery::Backend::default(),
             vec![],
-            Arc::new(|| hellas_auth::authority::UnixMillis::now().unwrap_or_default()),
+            hellas_channel::test_support::context(),
             hellas_authority::test_support::content_store(&fixture.root.path().join("grants")).await,
         )
         .unwrap();
@@ -109,7 +109,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         )
         .await;
         let payment = mount.clone();
-        let mount = crate::work_router::WorkRouter::both(mount, grants.clone());
+        let mount = crate::work_router::WorkRouter::both(mount, grants.clone(), hellas_channel::test_support::context());
         let offer = SignedOffer::sign(
             Offer {
                 network: network(),
@@ -211,7 +211,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         });
         let client_store = fixture.store(hellas_channel::work_store::Role::Client).await;
         let content = client_store.content_store();
-        let client = ClientService::new(hellas_channel::work::PaidEndpoint::new(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
+        let client = ClientService::new(hellas_channel::test_support::context(), hellas_channel::test_support::channel::endpoint(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
         client
             .observer()
             .observe_ready(fixture.ready.clone())
@@ -230,6 +230,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 expected_price: crate::test_support::PRICE,
                 acceptance: Default::default(),
                 timeout: Some(Duration::from_secs(5)),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             descriptor: fixture.descriptor.clone(),
             policy: fixture.policy.clone(),
@@ -238,6 +239,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 server.bound_sockets(),
                 client_endpoint.clone(),
                 trust.clone(),
+                std::sync::Arc::new(hellas_channel::test_support::context()),
             )),
             client,
             observer: None,
@@ -256,11 +258,11 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let mut args = session.args.clone();
         let descriptor = session.descriptor.clone();
         let policy = session.policy.clone();
-        let dialer = std::mem::replace(&mut session.dialer, Arc::new(ProviderDialer::new(server.id(), server.bound_sockets(), client_endpoint.clone(), trust.clone())));
+        let dialer = std::mem::replace(&mut session.dialer, Arc::new(ProviderDialer::new(server.id(), server.bound_sockets(), client_endpoint.clone(), trust.clone(), std::sync::Arc::new(hellas_channel::test_support::context()))));
         drop(session);
         let store = fixture.store(Role::Client).await;
         args.content = store.content_store();
-        let client = ClientService::new(PaidEndpoint::recover(store, signer(1)).unwrap());
+        let client = ClientService::new(hellas_channel::test_support::context(), PaidEndpoint::recover(store, signer(1)).unwrap());
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
         let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
@@ -316,6 +318,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 application,
                 journal_root: location,
                 control_timeout: Duration::from_secs(5),
+                context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },
             GrantTransport::Remote(client_endpoint.clone()),
         )
@@ -374,6 +377,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             server.bound_sockets(),
             client_endpoint.clone(),
             wrong,
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         ));
         assert!(dialer.work().await.is_err());
         let dialer = Arc::new(ProviderDialer::new(
@@ -381,6 +385,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             server.bound_sockets(),
             client_endpoint.clone(),
             trust,
+            std::sync::Arc::new(hellas_channel::test_support::context()),
         ));
         assert!(dialer.work().await.is_err());
         assert_eq!(
@@ -393,7 +398,5 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         client_endpoint.close().await;
         server.close().await;
         serving.await.unwrap();
-    })
-    .await
-    .unwrap();
+    }.await;
 }

@@ -29,6 +29,8 @@ domain-consensus = ["domain", "dep:commonware-consensus"]
 chain-dir = ["domain", "dep:hellas-private", "dep:hex", "dep:tracing"]
 client = ["client-core", "hellas-wire/ws-rustls", "dep:tokio"]
 client-core = [
+    "dep:async-stream",
+    "dep:event-listener",
     "proof-verify",
     "dep:futures-util",
     "dep:hellas-rpc",
@@ -123,6 +125,7 @@ indexer = [
     "domain-consensus",
 ]
 server = [
+    "dep:commonware-runtime",
     "dep:hellas-rpc",
     "hellas-rpc/chain",
     "dep:futures-util",
@@ -160,9 +163,15 @@ wasm-client = ["client-core", "hellas-wire/ws-wasm"]
 # own feature because a paid endpoint needs both the block codec and the
 # durable work driver, while a chain client that only serves coins has no
 # use for either.
-work-watcher = ["block-view", "dep:hellas-channel", "dep:tokio"]
+work-watcher = [
+    "block-view",
+    "dep:commonware-runtime",
+    "dep:hellas-channel",
+    "dep:tokio",
+]
 
 [dependencies]
+async-stream = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 base64ct = { version = "1", optional = true, features = ["alloc"] }
 bs58 = { version = "0.5", optional = true }
@@ -182,6 +191,7 @@ commonware-runtime = { workspace = true, optional = true }
 commonware-storage = { workspace = true, optional = true }
 commonware-utils = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
+event-listener = { version = "5", optional = true }
 futures = { workspace = true, optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = [
     "sink",
@@ -248,5 +258,5 @@ hellas-store.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 tower = { version = "0.5", features = ["util"] }

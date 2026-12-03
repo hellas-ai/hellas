@@ -1,11 +1,12 @@
 //! Watchers use a durable payer certificate and the finalized height to settle a channel.
 use hellas_auth::Digest;
 use hellas_channel::{
+    test_support::channel::admit_payment,
     test_support::{
         channel::{self as fixture, Checked, checked_job, serve_work as serve, stop},
         transport::transport_pair,
     },
-    work::{PaidEndpoint, PaymentError, WorkService, admit_payment},
+    work::{PaidEndpoint, PaymentError, WorkService},
     work_close::{BlockSourceError, CloseProgress, TxSink, contested_close},
 };
 use hellas_kernel::{ChannelAction, ChannelRecord, Side, StartId, StartKind, Tx};

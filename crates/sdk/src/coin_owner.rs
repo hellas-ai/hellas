@@ -374,6 +374,21 @@ mod tests {
     }
 
     impl hellas_chain::LightClient for PagedFunding {
+        async fn get_object_proofs(
+            &self,
+            _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> Result<hellas_rpc::pb::chain::GetObjectProofsResponse, hellas_chain::QueryError>
+        {
+            unreachable!("funding reads holdings and objects, never raw proofs")
+        }
+
+        async fn get_plain_objects(
+            &self,
+            _request: hellas_rpc::pb::chain::GetObjectProofsRequest,
+        ) -> Result<hellas_rpc::pb::chain::GetObjectsResponse, hellas_chain::QueryError> {
+            unreachable!("funding reads holdings and objects, never raw proofs")
+        }
+
         async fn get_holdings(
             &self,
             owner: hellas_chain::domain::SettlementKey,

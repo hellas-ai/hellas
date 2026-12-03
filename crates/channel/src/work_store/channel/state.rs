@@ -2378,8 +2378,9 @@ mod tests {
             )
             .is_err()
         );
-        let mut endpoint = crate::work::PaidEndpoint::new(ready, store, fixture::client()).unwrap();
-        assert!(endpoint.pay(id).await.is_err());
+        let mut endpoint = fixture::endpoint(ready, store, fixture::client()).unwrap();
+        let now = crate::test_support::current();
+        assert!(endpoint.pay(id, now).await.is_err());
         assert_eq!(
             endpoint
                 .state()
@@ -2417,7 +2418,8 @@ mod tests {
     async fn certified_checkpoint_rechecks_the_provider_signed_success_receipt() {
         let checked = fixture::checked_job().await;
         let mut endpoint = checked.client;
-        endpoint.pay(checked.id).await.unwrap();
+        let now = crate::test_support::current();
+        endpoint.pay(checked.id, now).await.unwrap();
         let ready = checked.ready;
         let mut state = endpoint.state().clone();
         let input = fixture::bundle(1);

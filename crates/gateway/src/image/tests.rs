@@ -19,10 +19,10 @@ struct Fake {
     calls: AtomicUsize,
     fail: bool,
     missing: bool,
-    delay: Option<std::time::Duration>,
     started: tokio::sync::Notify,
 }
 impl WorkExecutionBackend for Fake {
+    crate::test_support::no_fetch!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend({
             Some(hellas_client::model::evaluator(
@@ -77,7 +77,6 @@ impl WorkExecutionBackend for Fake {
                     .public_key(),
             })));
         }
-        let delay = self.delay;
         Ok(Box::pin(async_stream::stream! {
             let source = job.environment.sources[0];
             let reader = job.content.0.open_verified(&job.content.1, source, None).await.unwrap().unwrap();
@@ -87,7 +86,6 @@ impl WorkExecutionBackend for Fake {
                 commitment_id:[0xab;32],
                 provider:hellas_auth::ProducerSigningKey::from_secret_bytes([9;32]).unwrap().public_key(),
             }));
-            if let Some(delay)=delay { tokio::time::sleep(delay).await; }
             for event in events { yield event; }
         }))
     }
@@ -117,7 +115,7 @@ async fn app(work: Arc<Fake>) -> Router {
             max_tokens: 128,
         })],
         work,
-        Arc::new(crate::jobs::Jobs::default()),
+        crate::test_support::jobs(),
         Default::default(),
         &models,
     )

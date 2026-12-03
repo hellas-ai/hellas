@@ -2,6 +2,7 @@
 //! payment handshake, collateral, certificate or settlement is constructed.
 use crate::node_control::profile::ClientProfile;
 use crate::work_link::WorkLink;
+use commonware_runtime::Clock as _;
 use futures::{StreamExt, stream::BoxStream};
 use hellas_auth::{
     Digest, ProducerSigningKey, PublicKey, Signature,
@@ -33,7 +34,7 @@ use hellas_wire::iroh::IrohTransport;
 use iroh::{Endpoint, EndpointId};
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 use {
     hellas_authority::grant_service::GrantService, hellas_authority::grant_service::GrantWork,
@@ -95,11 +96,8 @@ pub enum GrantClientError {
     Stream(#[from] hellas_rpc::StreamVerifyError),
     #[error(transparent)]
     Content(#[from] hellas_store::content::Error),
-    #[error("grant {operation} timed out after {duration:?}")]
-    Timeout {
-        operation: &'static str,
-        duration: Duration,
-    },
+    #[error("grant {operation} passed its deadline")]
+    Timeout { operation: &'static str },
     /// No proposal was sent, or a fresh proposal was conclusively refused and
     /// that refusal is durable. Never produced by recovery or result delivery.
     #[error("grant admission deadline expired before acceptance")]
@@ -188,6 +186,7 @@ impl GrantTarget {
         trust: &ProviderTrustAnchor,
         application: &Arc<ClientProfile>,
         signer: &Arc<ProducerSigningKey>,
+        context: &Arc<commonware_runtime::tokio::Context>,
     ) -> Result<SessionTransport> {
         trust
             .verify_enrollment(&self.provider)
@@ -206,6 +205,7 @@ impl GrantTarget {
                     self.addresses.clone(),
                     endpoint.clone(),
                     trust.clone(),
+                    context.clone(),
                 )
                 .with_application(application.clone(), signer.clone());
                 link.require_producer(self.provider.genesis.statement.producer_public_key)
@@ -218,6 +218,10 @@ impl GrantTarget {
     /// Open authenticates the provider before the stable locator is disclosed.
     /// `client` is the principal the application credential acts for; `signer`
     /// is the node key that credential is bound to.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "discovery before any session exists"
+    )]
     pub async fn discover(
         &self,
         client: PrincipalId,
@@ -225,6 +229,7 @@ impl GrantTarget {
         transport: &GrantTransport,
         trust: &ProviderTrustAnchor,
         application: &Arc<ClientProfile>,
+        context: &commonware_runtime::tokio::Context,
         timeout: Duration,
     ) -> Result<PinnedOffer> {
         let client = ChannelClient {
@@ -232,10 +237,17 @@ impl GrantTarget {
             node: NodeKey::from_public_key(signer.public_key())
                 .map_err(|_| GrantError::UnsupportedKey)?,
         };
-        let transport =
-            self.resolve_transport(transport, trust, application, &Arc::new(signer.clone()))?;
-        let link = transport.connect(timeout, timeout).await?;
-        let (standing, _) = GrantSession::query_standing(self, client, timeout, &link).await?;
+        let transport = self.resolve_transport(
+            transport,
+            trust,
+            application,
+            &Arc::new(signer.clone()),
+            &Arc::new(commonware_runtime::Supervisor::child(context, "work_link")),
+        )?;
+        let deadline = context.current() + timeout;
+        let link = transport.connect(context, deadline, timeout).await?;
+        let (standing, _) =
+            GrantSession::query_standing(self, client, context, deadline, &link).await?;
         UnpinnedOffer::decode(&standing.offer.encode()?, standing.now)
             .and_then(|offer| offer.pin(trust))
             .map_err(GrantClientError::from)
@@ -253,6 +265,8 @@ pub struct GrantSessionOptions {
     /// Bounds connection/control calls and terminal-delivery grace.
     /// Compilation and result waits are bounded only by signed job terms.
     pub control_timeout: Duration,
+    /// The runtime the session's calls and deliveries are timed on.
+    pub context: Arc<commonware_runtime::tokio::Context>,
 }
 impl GrantSessionOptions {
     /// Authenticate an existing access credential to read content in the credential's authorized closure.
@@ -271,11 +285,19 @@ impl GrantSessionOptions {
             self.target.trust(),
             &self.application,
             &self.signer,
+            &self.context,
         )?;
         let SessionTransport::Remote(link) = session else {
             anyhow::bail!("model content requires a remote provider")
         };
-        let connection = control_call("Work/Open", self.control_timeout, link.work()).await??;
+        let connection = control_call(
+            &self.context,
+            "Work/Open",
+            self.context.current() + self.control_timeout,
+            link.work_for(Duration::ZERO),
+        )
+        .await??
+        .0;
         Ok(hellas_store::content::RemoteStore::new(
             connection,
             hellas_store::content::Reservations::ram(
@@ -312,23 +334,28 @@ enum SessionTransport {
     },
     Closed,
 }
+/// One control call, bounded by the `deadline` of the operation it serves.
 async fn control_call<T>(
+    context: &commonware_runtime::tokio::Context,
     operation: &'static str,
-    duration: Duration,
+    deadline: SystemTime,
     call: impl Future<Output = T>,
 ) -> Result<T> {
-    tokio::time::timeout(duration, call)
-        .await
-        .map_err(|_| GrantClientError::Timeout {
-            operation,
-            duration,
-        })
+    tokio::select! {
+        result = call => Ok(result),
+        () = context.sleep_until(deadline) => Err(GrantClientError::Timeout { operation }),
+    }
 }
 
 impl SessionTransport {
     /// The remote session lasts at least `need` unless a fresh one cannot.
-    async fn connect(&self, timeout: Duration, need: Duration) -> Result<Link> {
-        control_call("Work/Open", timeout, async {
+    async fn connect(
+        &self,
+        context: &commonware_runtime::tokio::Context,
+        deadline: SystemTime,
+        need: Duration,
+    ) -> Result<Link> {
+        control_call(context, "Work/Open", deadline, async {
             match self {
                 Self::Remote(link) => {
                     let (transport, expires) =
@@ -468,7 +495,7 @@ impl PreparedUpload {
 enum Link {
     /// The host closes the connection, and cancels its work, when the
     /// authenticated session expires.
-    Remote(IrohTransport, Option<tokio::time::Instant>),
+    Remote(IrohTransport, Option<SystemTime>),
     Local(
         Box<GrantWork>,
         [u8; 32],
@@ -484,7 +511,7 @@ impl Drop for Link {
     }
 }
 impl Link {
-    fn expires(&self) -> Option<tokio::time::Instant> {
+    fn expires(&self) -> Option<SystemTime> {
         match self {
             Self::Remote(_, expires) => *expires,
             Self::Local(_, _, _, _) => None,
@@ -685,7 +712,8 @@ pub struct GrantSession {
     store: GrantClientStore,
     observed: UnixMillis,
     standing_now: UnixMillis,
-    observed_at: Instant,
+    /// When `observed` arrived, on the session's clock.
+    observed_at: SystemTime,
     pending_body: std::collections::BTreeMap<Digest, PendingUpload>,
 }
 impl GrantSession {
@@ -718,17 +746,20 @@ impl GrantSession {
                 .map_err(|_| GrantError::UnsupportedKey)?,
         };
         let target = GrantTarget::from_offer(&options.target)?;
+        let context = &options.context;
+        let deadline = context.current() + options.control_timeout;
         let transport = target.resolve_transport(
             &transport,
             options.target.trust(),
             &options.application,
             &options.signer,
+            context,
         )?;
         let link = transport
-            .connect(options.control_timeout, options.control_timeout)
+            .connect(context, deadline, options.control_timeout)
             .await?;
         let (standing, observed_at) =
-            Self::query_standing(&target, client, options.control_timeout, &link).await?;
+            Self::query_standing(&target, client, context, deadline, &link).await?;
         let offer = standing.offer;
         let channel = offer.offer().channel(client);
         let path = options
@@ -762,31 +793,44 @@ impl GrantSession {
     pub fn offer(&self) -> &SignedOffer {
         &self.offer
     }
+    pub(crate) fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
+        &self.options.context
+    }
     pub fn store(&self) -> &GrantClientStore {
         &self.store
     }
+    /// The provider's time: its last standing plus what has passed since on
+    /// this session's clock. A clock set back adds nothing.
     fn now(&self) -> UnixMillis {
+        let elapsed = self
+            .options
+            .context
+            .current()
+            .duration_since(self.observed_at)
+            .unwrap_or(Duration::ZERO);
         UnixMillis(
-            self.observed.0.saturating_add(
-                self.observed_at
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            ),
+            self.observed
+                .0
+                .saturating_add(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
         )
         .max(self.store.now())
     }
-    async fn link(&self) -> Result<Link> {
+    async fn link(&self, deadline: SystemTime) -> Result<Link> {
         self.transport
-            .connect(self.options.control_timeout, self.options.control_timeout)
+            .connect(
+                &self.options.context,
+                deadline,
+                self.options.control_timeout,
+            )
             .await
     }
     async fn query_standing(
         target: &GrantTarget,
         client: ChannelClient,
-        timeout: Duration,
+        context: &commonware_runtime::tokio::Context,
+        deadline: SystemTime,
         link: &Link,
-    ) -> Result<(Standing, Instant)> {
+    ) -> Result<(Standing, SystemTime)> {
         let locator = StandingLocator {
             provider: target.provider.content_id(),
             grant: target.grant,
@@ -797,8 +841,14 @@ impl GrantSession {
             route: Some(WorkRoute::grant(locator.channel(target.network).0)),
             locator: locator.encode().to_vec(),
         };
-        let response = control_call("Work/GetStanding", timeout, link.standing(request)).await??;
-        let observed_at = Instant::now();
+        let response = control_call(
+            context,
+            "Work/GetStanding",
+            deadline,
+            link.standing(request),
+        )
+        .await??;
+        let observed_at = context.current();
         let bytes = match response.outcome {
             Some(get_standing_response::Outcome::Standing(bytes)) => bytes,
             Some(get_standing_response::Outcome::Refused(refusal)) => {
@@ -821,14 +871,16 @@ impl GrantSession {
         Ok((standing, observed_at))
     }
     pub async fn refresh(&mut self) -> Result<Standing> {
-        let link = self.link().await?;
-        self.refresh_on(&link).await
+        let deadline = self.options.context.current() + self.options.control_timeout;
+        let link = self.link(deadline).await?;
+        self.refresh_on(&link, deadline).await
     }
-    async fn refresh_on(&mut self, link: &Link) -> Result<Standing> {
+    async fn refresh_on(&mut self, link: &Link, deadline: SystemTime) -> Result<Standing> {
         let (standing, observed_at) = Self::query_standing(
             &self.target,
             self.store.channel().client,
-            self.options.control_timeout,
+            &self.options.context,
+            deadline,
             link,
         )
         .await?;
@@ -874,8 +926,10 @@ impl GrantSession {
             None => None,
         };
         let probe = prepared.is_none();
+        let deadline = self.options.context.current() + self.options.control_timeout;
+        let link = self.link(deadline).await?;
         if probe {
-            self.refresh().await?;
+            self.refresh_on(&link, deadline).await?;
             if self.now() <= a.acceptance_deadline_ms {
                 return Err(GrantClientError::RecoveryTooEarly);
             }
@@ -889,10 +943,10 @@ impl GrantSession {
                 .map(|_| encode_reference(a.input_content))
                 .unwrap_or_default(),
         };
-        let link = self.link().await?;
         let response = control_call(
+            &self.options.context,
             "Work/AcceptWork recovery",
-            self.options.control_timeout,
+            self.options.context.current() + self.options.control_timeout,
             link.accept(
                 request,
                 id,
@@ -1007,29 +1061,6 @@ impl GrantSession {
         .await
     }
 
-    /// Run a prepared resource with fresh admission standing.
-    #[cfg(test)]
-    pub(crate) async fn run_resource(
-        &mut self,
-        resource: hellas_auth::authority::ResourceId,
-        input: PreparedInvocation,
-        content: &(LocalStore, Scope),
-        observers: crate::execution::ExecutionObservers,
-        proposed: Option<&std::sync::atomic::AtomicBool>,
-        tracker: Option<&mut crate::execution::GrantAttempt>,
-    ) -> Result<GrantWorkResult> {
-        self.run_selected(
-            GrantSelection::Resource(resource),
-            input,
-            content,
-            observers.progress,
-            observers.accepted,
-            proposed,
-            tracker,
-        )
-        .await
-    }
-
     pub(crate) fn assurance(&self) -> hellas_rpc::Assurance {
         self.options
             .target
@@ -1118,7 +1149,7 @@ impl GrantSession {
             channel: self.store.channel().id,
             target: self.target.clone(),
             signer: self.options.signer.clone(),
-            control_timeout: self.options.control_timeout,
+            context: self.options.context.clone(),
         })
     }
 
@@ -1155,7 +1186,7 @@ impl GrantSession {
         hints: &hellas_store::content::SourceHints,
         proposed: Option<&std::sync::atomic::AtomicBool>,
         mut tracker: Option<&mut crate::execution::GrantAttempt>,
-    ) -> Result<(GrantPolicy, Digest, Link, tokio::time::Instant)> {
+    ) -> Result<(GrantPolicy, Digest, Link, SystemTime)> {
         if self.store.book().pending_proposal().is_some() {
             return Err(GrantClientError::RecoveryRequired);
         }
@@ -1171,16 +1202,19 @@ impl GrantSession {
         )?;
         let request_commitment = input.request.commitment()?;
         let grace = self.options.control_timeout;
+        // Connection and standing are one setup with one deadline.
+        let deadline = self.options.context.current() + self.options.control_timeout;
         let link = self
             .transport
             .connect(
-                self.options.control_timeout,
+                &self.options.context,
+                deadline,
                 Duration::from_millis(self.offer.offer().grant.max_job_millis.get()) + grace,
             )
             .await?;
         // Preparation and connection setup must not spend an old standing's
         // admission window. Its clock includes every wait after response arrival.
-        self.refresh_on(&link).await?;
+        self.refresh_on(&link, deadline).await?;
         let policy = self
             .offer
             .offer()
@@ -1206,9 +1240,11 @@ impl GrantSession {
             .ok_or(GrantError::Malformed)?;
         // Work must end, and report its terminal state, before the session
         // that delivers it expires; the host would cancel it at that instant.
+        let local = self.options.context.current();
         let terminal = link.expires().map_or(terminal, |expires| {
             let carried = expires
-                .saturating_duration_since(tokio::time::Instant::now())
+                .duration_since(local)
+                .unwrap_or(Duration::ZERO)
                 .saturating_sub(grace)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
@@ -1219,9 +1255,7 @@ impl GrantSession {
         if span < 2 {
             return Err(GrantClientError::AdmissionExpired);
         }
-        let finish_by = tokio::time::Instant::now()
-            + Duration::from_millis(span)
-            + self.options.control_timeout;
+        let finish_by = local + Duration::from_millis(span) + self.options.control_timeout;
         let a = GrantJobAuthorizationV1 {
             channel_id: channel,
             generation: self.store.channel().generation,
@@ -1275,9 +1309,12 @@ impl GrantSession {
             client_signature: signature.bytes().to_vec(),
             prepared_input: encode_reference(prepared.reference),
         };
+        // The answer, acceptance or a conclusive refusal, gets the whole
+        // control timeout from sending, even if setup was slow.
         let response = control_call(
+            &self.options.context,
             "Work/AcceptWork proposal",
-            self.options.control_timeout,
+            self.options.context.current() + self.options.control_timeout,
             link.accept(
                 request,
                 id,
@@ -1320,13 +1357,15 @@ pub(crate) struct GrantDelivery {
     policy: GrantPolicy,
     id: Digest,
     link: Link,
-    finish_by: tokio::time::Instant,
+    /// The delivery's one deadline: the signed terminal deadline plus grace
+    /// for the provider to report it.
+    finish_by: SystemTime,
     acceptance_signature: Signature,
     input: PreparedInvocation,
     channel: ChannelId,
     target: GrantTarget,
     signer: Arc<ProducerSigningKey>,
-    control_timeout: Duration,
+    context: Arc<commonware_runtime::tokio::Context>,
 }
 pub(crate) struct GrantCollected {
     policy: GrantPolicy,
@@ -1349,7 +1388,7 @@ impl GrantDelivery {
             channel,
             target,
             signer,
-            control_timeout,
+            context,
         } = self;
         let delivery = StreamResultRequest {
             route: Some(WorkRoute::grant(channel.0)),
@@ -1360,28 +1399,22 @@ impl GrantDelivery {
             .invocation_policy
             .admit(&input, &signer.public_key())?;
         let producer = PublicKey::Secp256k1(grant_producer(&target.provider)?.to_bytes());
-        let mut stream = control_call(
-            "Work/StreamResult open",
-            control_timeout,
-            link.stream(delivery),
-        )
-        .await??;
-        if let Some(accepted) = &accepted {
-            accepted(hellas_rpc::provenance::ExecutionProvenance {
-                commitment_id: *id.as_bytes(),
-                provider: producer,
-            });
-        }
-        let mut verifier = StreamVerifier::new(
-            input.request.clone(),
-            producer,
-            facts.max_transcript_payload_bytes as usize,
-        )?;
-        let mut seen = 0u64;
-        let mut captured_bytes = 9u64;
-        let mut captured_heap = 0u64;
-        let remaining = finish_by.saturating_duration_since(tokio::time::Instant::now());
-        let (signed, events, output) = tokio::time::timeout_at(finish_by, async {
+        let delivered = async {
+            let mut stream = link.stream(delivery).await?;
+            if let Some(accepted) = &accepted {
+                accepted(hellas_rpc::provenance::ExecutionProvenance {
+                    commitment_id: *id.as_bytes(),
+                    provider: producer,
+                });
+            }
+            let mut verifier = StreamVerifier::new(
+                input.request.clone(),
+                producer,
+                facts.max_transcript_payload_bytes as usize,
+            )?;
+            let mut seen = 0u64;
+            let mut captured_bytes = 9u64;
+            let mut captured_heap = 0u64;
             // Compute may remain silent throughout compilation and execution.
             while let Some(event) = stream.next().await {
                 let event = event?;
@@ -1450,11 +1483,7 @@ impl GrantDelivery {
                                     .map_err(GrantClientError::from)?,
                             ),
                         };
-                        if control_call("Work/StreamResult trailer", control_timeout, stream.next())
-                            .await?
-                            .transpose()?
-                            .is_some()
-                        {
+                        if stream.next().await.transpose()?.is_some() {
                             return Err(GrantProtocolError::AfterTerminal.into());
                         }
                         let (_, events) = verifier.finish()?;
@@ -1475,12 +1504,15 @@ impl GrantDelivery {
                 }
             }
             Err(GrantProtocolError::MissingResult.into())
-        })
-        .await
-        .map_err(|_| GrantClientError::Timeout {
-            operation: "Work/StreamResult terminal",
-            duration: remaining,
-        })??;
+        };
+        let (signed, events, output) = tokio::select! {
+            delivered = delivered => delivered?,
+            () = context.sleep_until(finish_by) => {
+                return Err(GrantClientError::Timeout {
+                    operation: "Work/StreamResult",
+                });
+            }
+        };
         Ok(GrantCollected {
             policy,
             input,

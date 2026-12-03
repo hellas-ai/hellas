@@ -6,7 +6,6 @@ use std::task::{Context, Poll};
 use crate::peers::{DiscoverySource, PeerEvent, PeerId, PeerRegistry, TransportSecurity};
 use ::iroh::EndpointId;
 use futures::stream::{SelectAll, Stream};
-use web_time::Instant;
 
 use super::discovery::Peer;
 use super::peers::{FeedError, FeedResult, PeerFeed, PeerFeedSpec, scope_matches};
@@ -45,7 +44,9 @@ type TaggedPeerFeed = Pin<Box<dyn Stream<Item = FeedResult<Peer>>>>;
 pub struct SwarmEngine {
     inner: SelectAll<TaggedPeerFeed>,
     seen: PeerRegistry,
-    started: Instant,
+    /// Peers yielded by the feeds so far. The dedup registry only orders
+    /// identities by recency, so this count stands in for its clock.
+    discovered: u64,
     local_id: EndpointId,
 }
 
@@ -74,7 +75,7 @@ impl SwarmEngine {
         Self {
             inner,
             seen: PeerRegistry::default(),
-            started: Instant::now(),
+            discovered: 0,
             local_id,
         }
     }
@@ -92,8 +93,9 @@ impl Stream for SwarmEngine {
                         if peer.id() == this.local_id {
                             continue;
                         }
+                        this.discovered += 1;
                         let change = this.seen.apply(
-                            u64::try_from(this.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            this.discovered,
                             PeerId::from(*peer.id().as_bytes()),
                             PeerEvent::Discovered {
                                 source: DiscoverySource::Transport("discovery"),

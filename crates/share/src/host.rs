@@ -21,7 +21,7 @@ pub struct OpenAiShareOptions {
 /// The embedder supplies its enrollment and App Attest prover to the daemon's iroh listener.
 pub fn openai_document(options: OpenAiShareOptions) -> Result<Document, hellas_sdk::daemon::Error> {
     // Reject an empty or malformed key before constructing a configuration candidate.
-    hellas_providers::OpenAiResponsesFetchProvider::with_bearer(options.bearer_token.clone())?;
+    hellas_providers::openai_bearer(options.bearer_token.as_str())?;
     let id = options.service.clone();
     let document = Document {
         listeners: [(

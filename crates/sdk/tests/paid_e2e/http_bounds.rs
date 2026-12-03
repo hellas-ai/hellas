@@ -77,6 +77,7 @@ fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
                 )]
                 .into(),
                 Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+                hellas_channel::test_support::context(),
             );
             let (node, access) = access(&case.root.path().join("http-authority")).await;
             let server = hellas_gateway::test_server::serve(

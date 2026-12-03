@@ -126,12 +126,14 @@ use admission::{AdmissionError, WorkAdmission, WorkPermit};
 pub use stream::{PaidProgress, PaidResultStream, ProgressError, fetch_result_stream};
 
 mod content;
+use commonware_runtime::Clock as _;
 use content::content_refusal;
 use hellas_rpc::protocol::content::{decode_reference, encode_reference};
 use hellas_rpc::{ContentId, ContentRef};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::endpoint_lock::{EndpointGuard, EndpointLock};
 
@@ -503,12 +505,14 @@ impl PaidEndpoint {
         ready: ReadyChannel,
         store: ChannelStore,
         signer: Secp256k1Signer,
+        now: SystemTime,
     ) -> Result<Self, EndpointError> {
         bind(&ready, &store, &signer)?;
         let observation = Observation::initially_ready(
             ready.finalized_height(),
             ready.certified_at_ms(),
             store.state().cursor().0,
+            now,
         );
         Ok(Self {
             store,
@@ -541,12 +545,12 @@ impl PaidEndpoint {
         self.observation.reject(height);
     }
 
-    fn admitting(&self) -> Result<&ReadyChannel, EndpointError> {
+    fn admitting(&self, now: SystemTime) -> Result<&ReadyChannel, EndpointError> {
         let ready = self.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
         ready
             .check_caught_up(self.state().cursor().0)
             .map_err(|_| EndpointError::CatchingUp)?;
-        self.observation.check()?;
+        self.observation.check(now)?;
         Ok(ready)
     }
 
@@ -814,6 +818,7 @@ impl PaidEndpoint {
         &mut self,
         work_id: Digest,
         ready: &ReadyChannel,
+        now: SystemTime,
     ) -> Result<RunAdmission, RunError> {
         let job = self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
         // A signed result exists in exactly the three phases past it, so
@@ -836,8 +841,9 @@ impl PaidEndpoint {
         }
 
         bind(ready, &self.store, &self.signer)?;
-        if ready.invocation_policy() != self.admitting()?.invocation_policy()
-            || ready.fixed_price() != self.admitting()?.fixed_price()
+        let admitting = self.admitting(now)?;
+        if ready.invocation_policy() != admitting.invocation_policy()
+            || ready.fixed_price() != admitting.fixed_price()
         {
             return Err(RunError::Policy);
         }
@@ -994,6 +1000,7 @@ impl PaidEndpoint {
         request: &StreamResultRequest,
         exporter: &[u8; 32],
         frame: StreamFrame,
+        now: SystemTime,
     ) -> Result<Digest, DeliverError> {
         if !request
             .route
@@ -1029,7 +1036,7 @@ impl PaidEndpoint {
         if self.state().is_closing() {
             return Err(EndpointError::NotAdmitting.into());
         }
-        let ready = self.admitting()?.clone();
+        let ready = self.admitting(now)?.clone();
         if job.result().is_none() {
             return Err(DeliverError::NoResult { phase: job.phase() });
         }
@@ -1077,7 +1084,11 @@ impl PaidEndpoint {
     /// every rule the journal applies — the client's two signatures, the
     /// binding and certificate against the ledger, and the phase this
     /// job is in.
-    pub async fn admit(&mut self, request: &AdmitCertificateRequest) -> Result<u64, PaymentError> {
+    pub async fn admit(
+        &mut self,
+        request: &AdmitCertificateRequest,
+        now: SystemTime,
+    ) -> Result<u64, PaymentError> {
         if !request
             .route
             .as_ref()
@@ -1095,9 +1106,9 @@ impl PaidEndpoint {
             .ok_or(PaymentError::Malformed("certificate signature"))?;
 
         let defer = if self.state().pending().is_some() {
-            !self.observation.recent_at(self.state().cursor().0)
+            !self.observation.recent_at(self.state().cursor().0, now)
         } else {
-            self.observation.check().is_err()
+            self.observation.check(now).is_err()
         };
 
         let signed_result = self
@@ -1242,7 +1253,7 @@ impl PaidEndpoint {
 // ── Settling on chain ─────────────────────────────────────────────────
 
 impl CloseEndpoint {
-    /// Applies one certified read of this channel.
+    /// Applies one certified read of this channel, received at `now`.
     ///
     /// # Errors
     ///
@@ -1251,8 +1262,9 @@ impl CloseEndpoint {
     pub async fn observe(
         &mut self,
         observed: &ObservedChannel<'_>,
+        now: SystemTime,
     ) -> Result<&Channel, WorkStoreError> {
-        observe(&mut self.store, observed, &Secp256k1Verifier::new()).await?;
+        observe(&mut self.store, observed, &Secp256k1Verifier::new(), now).await?;
         Ok(self.store.state())
     }
 
@@ -1279,11 +1291,12 @@ impl CloseEndpoint {
         &mut self,
         observed: &ObservedChannel<'_>,
         sink: &T,
+        now: SystemTime,
     ) -> Result<CloseProgress, CatchUpError>
     where
         T: TxSink + ?Sized,
     {
-        advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
+        advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 
     /// Fixes this endpoint's answer to `start_id` on the disk and
@@ -1307,8 +1320,9 @@ impl CloseEndpoint {
     pub async fn respond_to_close(
         &mut self,
         observed: &ObservedChannel<'_>,
+        now: SystemTime,
     ) -> Result<Tx, CloseError> {
-        self.observe(observed).await?;
+        self.observe(observed, now).await?;
         self.fix_close_answer(observed.record.ok_or(CloseError::NoContest)?.start_id)
             .await?
             .ok_or(CloseError::NoContest)
@@ -1334,8 +1348,9 @@ impl PaidEndpoint {
     pub async fn respond_to_close(
         &mut self,
         observed: &ObservedChannel<'_>,
+        now: SystemTime,
     ) -> Result<Tx, CloseError> {
-        self.observe(observed).await?;
+        self.observe(observed, now).await?;
         crate::work_close::answer(
             &mut self.store,
             &self.signer,
@@ -1372,14 +1387,14 @@ impl PaidEndpoint {
         self.store.close().await
     }
 
-    fn note_advance(&mut self, observed: &ObservedChannel<'_>) {
+    fn note_advance(&mut self, observed: &ObservedChannel<'_>, now: SystemTime) {
         if observed.height > self.state().cursor().0 {
             self.observation
-                .saw_height(observed.height, observed.certified_at_ms);
+                .saw_height(observed.height, observed.certified_at_ms, now);
         }
     }
 
-    /// Applies one certified read of this channel.
+    /// Applies one certified read of this channel, received at `now`.
     ///
     /// # Errors
     ///
@@ -1388,9 +1403,10 @@ impl PaidEndpoint {
     pub async fn observe(
         &mut self,
         observed: &ObservedChannel<'_>,
+        now: SystemTime,
     ) -> Result<&Channel, WorkStoreError> {
-        self.note_advance(observed);
-        observe(&mut self.store, observed, &Secp256k1Verifier::new()).await?;
+        self.note_advance(observed, now);
+        observe(&mut self.store, observed, &Secp256k1Verifier::new(), now).await?;
         Ok(self.store.state())
     }
 
@@ -1439,10 +1455,9 @@ pub trait WorkBackend: Sync {
     fn execute(
         &self,
         input: Admitted<PreparedInvocation>,
-    ) -> impl core::future::Future<Output = Result<Vec<OutputEventEnvelope>, BackendFault>> + Send
-    {
-        async move { Err(AdmissionError::Unsupported(input.capacity_domain()).into()) }
-    }
+    ) -> impl core::future::Future<Output = Result<Vec<OutputEventEnvelope>, BackendFault>> + Send;
+    /// Publishes every event but the terminal one as progress. Backends that
+    /// produce events as they run publish each as it arrives instead.
     fn execute_stream(
         &self,
         input: Admitted<PreparedInvocation>,
@@ -1798,7 +1813,9 @@ impl From<DeliverError> for Refusal {
             DeliverError::Endpoint(EndpointError::CatchingUp | EndpointError::ObservationStale) => {
                 WorkRefusal::NotReady
             }
-            DeliverError::Endpoint(EndpointError::NotAdmitting) => WorkRefusal::Unavailable,
+            DeliverError::Endpoint(EndpointError::NotAdmitting | EndpointError::Poisoned) => {
+                WorkRefusal::Unavailable
+            }
             DeliverError::Unbound => WorkRefusal::Invalid,
             DeliverError::Setup(setup) => return Refusal::from(setup),
             DeliverError::Store(store) => return Refusal::from(store),
@@ -1951,7 +1968,7 @@ async fn end_failed(service: &WorkService, work_id: Digest, fault: RunError) -> 
 /// on it answers [`EndpointError::NotAdmitting`] until
 /// [`ChannelObserver::observe_ready`] is given a fresh readiness decision. Nothing
 /// about a close consults that option.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WorkService {
     observer: ChannelObserver,
     progress: Arc<Mutex<std::collections::BTreeMap<Digest, stream::Progress>>>,
@@ -1967,14 +1984,13 @@ impl Deref for WorkService {
 
 /// Shares finalized-history and readiness updates with the request owner.
 /// Cloning this handle cannot create another payer. Driving remains exclusive.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ChannelObserver {
     pub(super) endpoint: Arc<EndpointLock<PaidEndpoint>>,
     pub(super) driving: Arc<AtomicBool>,
-    /// Marks every change to readiness: a confirmation, a suspension, or a
-    /// certified read applied by the driver.
-    pub(super) changed: Arc<tokio::sync::Notify>,
     defense: Arc<tokio::sync::Notify>,
+    /// Ages reads and bounds this channel's waits.
+    pub(super) context: Arc<commonware_runtime::tokio::Context>,
 }
 
 impl ChannelObserver {
@@ -2001,7 +2017,8 @@ impl ChannelObserver {
     /// How much longer the last confirmed read keeps admitting; zero once
     /// it no longer does. Never contacts a validator.
     pub async fn freshness(&self) -> Result<std::time::Duration, EndpointError> {
-        Ok(self.endpoint().await?.observation.remaining())
+        let endpoint = self.endpoint().await?;
+        Ok(endpoint.observation.remaining(self.context.current()))
     }
 
     /// Readiness from a confirmation that has not lapsed. A lapsed one waits
@@ -2013,7 +2030,7 @@ impl ChannelObserver {
     /// [`EndpointError::ObservationStale`].
     pub async fn fresh_readiness(&self) -> Result<ReadyChannel, EndpointError> {
         loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             match self.readiness().await {
@@ -2044,7 +2061,6 @@ impl ChannelObserver {
 /// answers [`EndpointError::CatchingUp`]. That is a local denial of
 /// service a caller can only do to itself, and it fails closed — no
 /// cursor moves, and no second driver of this channel appears.
-#[derive(Debug)]
 pub struct ChannelDriver<'a> {
     service: &'a ChannelObserver,
 }
@@ -2062,19 +2078,19 @@ impl ChannelDriver<'_> {
             .endpoint()
             .await
             .map_err(|_| CatchUpError::Busy)?;
-        endpoint.note_advance(observed);
+        endpoint.note_advance(observed, self.service.context.current());
         Ok(())
     }
 
     /// Applies one certified read under the same lock used by payments.
     pub async fn observe(&mut self, observed: &ObservedChannel<'_>) -> Result<u64, CatchUpError> {
+        let _changed = self.service.endpoint.announce();
         self.note_height(observed).await?;
+        let service = self.service;
         let mut store = self.store().await?;
-        observe(&mut store, observed, &Secp256k1Verifier::new()).await?;
-        let cursor = store.state().cursor().0;
-        drop(store);
-        self.service.changed.notify_waiters();
-        Ok(cursor)
+        let now = service.context.current();
+        observe(&mut store, observed, &Secp256k1Verifier::new(), now).await?;
+        Ok(store.state().cursor().0)
     }
 
     /// Applies one certified read, resubmits this channel's retained
@@ -2099,10 +2115,10 @@ impl ChannelDriver<'_> {
     where
         T: TxSink + ?Sized,
     {
+        let _changed = self.service.endpoint.announce();
         self.note_height(observed).await?;
-        let progress = advance_close(observed, sink, self, &Secp256k1Verifier::new()).await;
-        self.service.changed.notify_waiters();
-        progress
+        let now = self.service.context.current();
+        advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 }
 
@@ -2145,6 +2161,7 @@ impl CloseChannel for ChannelDriver<'_> {
 impl ChannelObserver {
     /// Requires a live background observer before accepting or releasing work.
     pub async fn require_observer(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         endpoint.require_observer();
         Ok(())
@@ -2159,32 +2176,32 @@ impl ChannelObserver {
     /// cursor, [`EndpointError::ObservationStale`] when the cursor's read
     /// is older than the channel's freshness bound, and the binding errors.
     pub async fn observe_ready(&self, ready: ReadyChannel) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         if ready.finalized_height() != endpoint.state().cursor().0 {
             return Err(EndpointError::CatchingUp);
         }
         let height = ready.finalized_height();
         bind(&ready, &endpoint.store, &endpoint.signer)?;
-        let confirmed = endpoint
-            .observation
-            .confirm(height, ready.certified_at_ms());
+        let confirmed =
+            endpoint
+                .observation
+                .confirm(height, ready.certified_at_ms(), self.context.current());
         if matches!(confirmed, Ok(()) | Err(EndpointError::ObservationStale)) {
             endpoint.ready = Some(ready);
         }
-        drop(endpoint);
-        self.changed.notify_waiters();
         confirmed
     }
 
     /// Withdraws release permission after a coherent finalized readiness denial.
     /// The last policy remains available for recording completed upstream work.
     pub async fn observe_unavailable(&self, height: u64) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         if height < endpoint.state().cursor().0 {
             return Ok(());
         }
         endpoint.observation.reject(height);
-        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -2194,15 +2211,15 @@ impl ChannelObserver {
         if !endpoint.accepting || endpoint.state().is_closing() {
             return Err(EndpointError::NotAdmitting);
         }
-        endpoint.admitting().cloned()
+        endpoint.admitting(self.context.current()).cloned()
     }
 
     /// Revokes observer freshness without discarding results or close duties.
     pub async fn suspend(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
         let cursor = endpoint.state().cursor().0;
         endpoint.observation.suspend(cursor);
-        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -2232,6 +2249,7 @@ impl ChannelObserver {
         edge: hellas_kernel::EdgeId,
         read: &ObservedChannel<'_>,
     ) -> Result<crate::work_store::EdgeConsumed, CatchUpError> {
+        let _changed = self.endpoint.announce();
         let mut driver = self.drive().map_err(|_| CatchUpError::Busy)?;
         let mut store = driver.store().await?;
         let consumed =
@@ -2272,13 +2290,13 @@ impl ChannelObserver {
 impl WorkService {
     /// Wraps one provider endpoint as a dispatchable service.
     #[must_use]
-    pub fn new(endpoint: PaidEndpoint) -> Self {
+    pub fn new(context: commonware_runtime::tokio::Context, endpoint: PaidEndpoint) -> Self {
         Self {
             observer: ChannelObserver {
                 endpoint: Arc::new(EndpointLock::new(endpoint)),
                 driving: Arc::new(AtomicBool::new(false)),
-                changed: Arc::new(tokio::sync::Notify::new()),
                 defense: Arc::new(tokio::sync::Notify::new()),
+                context: Arc::new(context),
             },
             progress: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
@@ -2301,32 +2319,31 @@ impl WorkService {
     /// close driver exists for, and none of them is a readiness
     /// decision, so there is none to pass.
     #[must_use]
-    pub fn close_only(endpoint: CloseEndpoint) -> Self {
-        Self::new(PaidEndpoint::close_only(endpoint))
+    pub fn close_only(
+        context: commonware_runtime::tokio::Context,
+        endpoint: CloseEndpoint,
+    ) -> Self {
+        Self::new(context, PaidEndpoint::close_only(endpoint))
     }
 
     /// Finish provider unaccepted content cleanup and release the journal
     /// after request execution and observation have drained.
     pub async fn close(&self) -> Result<(), WorkStoreError> {
-        let mut endpoint = self.endpoint.lock_for_shutdown().await;
-        let result = endpoint.close().await;
-        self.changed.notify_waiters();
-        result
+        let _changed = self.endpoint.announce();
+        self.endpoint.lock_for_shutdown().await.close().await
     }
 
     /// Stop new acceptances while admitted execution and delivery retain their policy.
     pub async fn quiesce(&self) -> Result<(), EndpointError> {
+        let _changed = self.endpoint.announce();
         self.endpoint().await?.accepting = false;
-        self.changed.notify_waiters();
         Ok(())
     }
 
     /// Ends admission and delivery while retaining the journal and close duties.
     pub async fn stop(&self) -> Result<(), EndpointError> {
-        let mut endpoint = self.endpoint().await?;
-        endpoint.stop_work();
-        drop(endpoint);
-        self.changed.notify_waiters();
+        let _changed = self.endpoint.announce();
+        self.endpoint().await?.stop_work();
         Ok(())
     }
 
@@ -2353,9 +2370,8 @@ impl WorkService {
     /// [`CloseError::Endpoint`] when the endpoint is unreachable, and
     /// whatever [`PaidEndpoint::prepare_close`] raises otherwise.
     pub async fn prepare_close(&self) -> Result<Move, CloseError> {
-        let result = self.endpoint().await?.prepare_close().await;
-        self.changed.notify_waiters();
-        result
+        let _changed = self.endpoint.announce();
+        self.endpoint().await?.prepare_close().await
     }
 
     /// Builds the close that ends this endpoint's contest, from one
@@ -2386,25 +2402,27 @@ impl WorkService {
     // answer, only a driver that offers one and then records what
     // became of it.
 
-    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<(), EndpointError> {
-        tokio::time::timeout(OBSERVATION_MAX_AGE, async {
-            loop {
-                let changed = self.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                let endpoint = self.endpoint().await?;
-                if !endpoint.accepting || endpoint.state().is_closing() {
-                    return Err(EndpointError::NotAdmitting);
-                }
-                if endpoint.state().cursor().0 >= anchor.height.get() {
-                    return Ok(());
-                }
-                drop(endpoint);
-                changed.await;
+    /// Whether the endpoint reached the certified anchor before its deadline.
+    async fn wait_for_anchor(&self, anchor: WorkAnchor) -> Result<bool, EndpointError> {
+        let deadline = self.context.current() + OBSERVATION_MAX_AGE;
+        loop {
+            let changed = self.endpoint.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let endpoint = self.endpoint().await?;
+            if !endpoint.accepting || endpoint.state().is_closing() {
+                return Err(EndpointError::NotAdmitting);
             }
-        })
-        .await
-        .map_err(|_| EndpointError::CatchingUp)?
+            if endpoint.state().cursor().0 >= anchor.height.get() {
+                return Ok(true);
+            }
+            drop(endpoint);
+            tokio::select! {
+                biased;
+                () = self.context.sleep_until(deadline) => return Ok(false),
+                () = &mut changed => {}
+            }
+        }
     }
 
     /// Keep the authenticated proposal pending while certified progress is
@@ -2413,7 +2431,7 @@ impl WorkService {
         &self,
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
-    ) -> AcceptWorkResponse {
+    ) -> Result<AcceptWorkResponse, WireStatus> {
         self.accept_with_anchor(request, execution, |_| {
             core::future::ready(AnchorCertification::NotCertified)
         })
@@ -2426,7 +2444,7 @@ impl WorkService {
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
         verify_anchor: F,
-    ) -> AcceptWorkResponse
+    ) -> Result<AcceptWorkResponse, WireStatus>
     where
         F: Fn(WorkAnchor) -> Fut + Send + Sync,
         Fut: Future<Output = AnchorCertification> + Send,
@@ -2437,18 +2455,18 @@ impl WorkService {
         };
         let proposal = match proposal {
             Ok(proposal) => proposal,
-            Err(refusal) => return acceptance_response(Err(refusal)),
+            Err(refusal) => return Ok(acceptance_response(Err(refusal))),
         };
         let mut verified = false;
         let (endpoint, ready) = loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let endpoint = self.endpoint.lock_owned().await;
             let ready = endpoint
                 .as_ref()
                 .map_err(|_| EndpointError::Poisoned)
-                .and_then(|endpoint| endpoint.admitting().cloned());
+                .and_then(|endpoint| endpoint.admitting(self.context.current()).cloned());
             let waiting = matches!(ready, Err(EndpointError::ObservationStale))
                 && endpoint.as_ref().is_ok_and(|endpoint| {
                     endpoint.accepting
@@ -2472,25 +2490,30 @@ impl WorkService {
                     drop(endpoint);
                     match verify_anchor(anchor).await {
                         AnchorCertification::Certified => {}
+                        AnchorCertification::TimedOut => return Err(anchor_timeout()),
                         AnchorCertification::NotCertified => {
-                            return acceptance_response(Err(Refusal::invalid(
+                            return Ok(acceptance_response(Err(Refusal::invalid(
                                 "proposal anchor is not a certified block",
-                            )));
+                            ))));
                         }
                         AnchorCertification::Unavailable => {
-                            return acceptance_response(Err(Refusal::new(
+                            return Ok(acceptance_response(Err(Refusal::new(
                                 endpoint_refusal(EndpointError::ObservationStale),
                                 "no certified source could check the proposal anchor",
-                            )));
+                            ))));
                         }
                     }
-                    if anchor.height.get() > height
-                        && let Err(error) = self.wait_for_anchor(anchor).await
-                    {
-                        return acceptance_response(Err(Refusal::new(
-                            endpoint_refusal(error),
-                            error.to_string(),
-                        )));
+                    if anchor.height.get() > height {
+                        match self.wait_for_anchor(anchor).await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(anchor_timeout()),
+                            Err(error) => {
+                                return Ok(acceptance_response(Err(Refusal::new(
+                                    endpoint_refusal(error),
+                                    error.to_string(),
+                                ))));
+                            }
+                        }
                     }
                     verified = true;
                     continue;
@@ -2500,31 +2523,28 @@ impl WorkService {
         };
         let result = match endpoint {
             Ok(mut endpoint) => {
-                let (request, changed) = (request.clone(), self.changed.clone());
+                let (request, changed) = (request.clone(), self.endpoint.announce());
                 // Acceptance, publication and RAM transfer retain the writer even
                 // when the RPC drops its response after a journal append started.
                 tokio::spawn(async move {
+                    let _changed = changed;
                     // Use the readiness captured under this same writer; neither
                     // observer suspension nor task scheduling can split admission.
-                    let response = acceptance_response(
-                        endpoint.decide(&request, execution, ready, proposal).await,
-                    );
-                    changed.notify_waiters();
-                    response
+                    acceptance_response(endpoint.decide(&request, execution, ready, proposal).await)
                 })
                 .await
                 .map_err(|_| EndpointError::Poisoned)
             }
             Err(_) => Err(EndpointError::Poisoned),
         };
-        match result {
+        Ok(match result {
             Ok(response) => response,
             Err(error) => AcceptWorkResponse::refused(WorkRefused {
                 grant: None,
                 code: endpoint_refusal(error).code() as i32,
                 reason: error.to_string(),
             }),
-        }
+        })
     }
 
     /// Admits one accepted job for a real invocation, and journals the
@@ -2539,8 +2559,11 @@ impl WorkService {
         work_id: Digest,
         ready: &ReadyChannel,
     ) -> Result<RunAdmission, RunError> {
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await?;
-        let mut result = endpoint.begin_run(work_id, ready).await;
+        let mut result = endpoint
+            .begin_run(work_id, ready, self.context.current())
+            .await;
         if let Ok(RunAdmission::Invoke(input)) = &mut result {
             let authorization = *endpoint
                 .state()
@@ -2549,7 +2572,6 @@ impl WorkService {
                 .authorization();
             input.bind_scope(self.content_scope(input.content().1.clone(), authorization));
         }
-        self.changed.notify_waiters();
         result
     }
 
@@ -2564,20 +2586,17 @@ impl WorkService {
         work_id: Digest,
         transcript: &[OutputEventEnvelope],
     ) -> Result<(WorkResult, Sig), RunError> {
-        let result = self
+        let _changed = self.endpoint.announce();
+        let completed = self
             .endpoint()
             .await?
             .record_result(work_id, transcript)
-            .await;
-        let result = result.and_then(|completed| {
-            self.progress
-                .lock()
-                .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)))?
-                .remove(&work_id);
-            Ok(completed)
-        });
-        self.changed.notify_waiters();
-        result
+            .await?;
+        self.progress
+            .lock()
+            .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)))?
+            .remove(&work_id);
+        Ok(completed)
     }
 
     /// Ends the open job as this provider's own failure.
@@ -2587,6 +2606,7 @@ impl WorkService {
     /// [`RunError::Endpoint`] when the endpoint is unreachable, and
     /// whatever [`PaidEndpoint::end_run`] raises otherwise.
     pub async fn end_run(&self, work_id: Digest) -> Result<(), RunError> {
+        let _changed = self.endpoint.announce();
         let result = self.endpoint().await?.end_run(work_id).await;
         let cleanup = self
             .progress
@@ -2595,12 +2615,12 @@ impl WorkService {
                 progress.remove(&work_id);
             })
             .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)));
-        self.changed.notify_waiters();
         result.and(cleanup)
     }
 
     /// Ends a job once its released result is a signed failure.
     pub(super) async fn end_failed_delivery(&self, work_id: Digest) -> Result<(), RunError> {
+        let _changed = self.endpoint.announce();
         self.endpoint()
             .await?
             .end_failed_delivery(work_id)
@@ -2634,8 +2654,9 @@ impl WorkService {
             .endpoint()
             .await
             .map_err(|e| Refusal::new(endpoint_refusal(e), e.to_string()))?;
+        let now = self.context.current();
         let work_id = endpoint
-            .reserve_ready_release(request, &exporter, frame)
+            .reserve_ready_release(request, &exporter, frame, now)
             .await
             .map_err(Refusal::from)?;
         endpoint
@@ -2643,7 +2664,7 @@ impl WorkService {
             .load_retained_input(work_id)
             .await
             .map_err(|e| Refusal::from(DeliverError::from(e)))?;
-        let facts = endpoint.job_facts(work_id).map_err(Refusal::from)?;
+        let facts = endpoint.job_facts(work_id, now).map_err(Refusal::from)?;
         endpoint
             .store
             .load_retained_transcript(work_id, facts.max_spool_bytes, false)
@@ -2670,19 +2691,23 @@ impl WorkService {
     /// which is after its record is committed. Nothing on this path can
     /// acknowledge a payment the disk does not hold.
     async fn credit(&self, request: &AdmitCertificateRequest) -> AdmitCertificateResponse {
-        let started = tokio::time::Instant::now();
+        // Announced when the call ends, so its own wait never wakes it.
+        let _changed = self.endpoint.announce();
+        // One bound across every notification. A journal append that has
+        // already started is outside it.
+        let deadline = self.context.current() + OBSERVATION_MAX_AGE;
         let outcome = loop {
-            let changed = self.changed.notified();
+            let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = match self.endpoint().await {
                 Ok(endpoint) => endpoint,
                 Err(error) => break Err(PaymentError::from(error)),
             };
-            let deadline = started + OBSERVATION_MAX_AGE;
             let payer = endpoint.state().side().other();
             let previous = endpoint.state().highest_signed_cumulative(payer);
-            let result = endpoint.admit(request).await;
+            let now = self.context.current();
+            let result = endpoint.admit(request, now).await;
             if matches!(result, Err(PaymentError::AwaitingConfirmation { .. }))
                 && endpoint.state().highest_signed_cumulative(payer) > previous
             {
@@ -2692,7 +2717,7 @@ impl WorkService {
             // briefly for an advancing read to establish unilateral coverage.
             if !matches!(result, Err(PaymentError::AwaitingConfirmation { .. }))
                 || !matches!(
-                    endpoint.observation.check(),
+                    endpoint.observation.check(now),
                     Err(EndpointError::ObservationStale)
                 )
                 || !endpoint.accepting
@@ -2701,12 +2726,10 @@ impl WorkService {
                 break result;
             }
             drop(endpoint);
-            // Bound observation waits across all notifications. A journal append
-            // that has already started is outside this timeout.
-            if tokio::time::Instant::now() >= deadline
-                || tokio::time::timeout_at(deadline, changed).await.is_err()
-            {
-                break result;
+            tokio::select! {
+                biased;
+                () = self.context.sleep_until(deadline) => break result,
+                () = &mut changed => {}
             }
         };
         AdmitCertificateResponse {
@@ -2751,6 +2774,12 @@ pub enum AnchorCertification {
     NotCertified,
     /// No source answered for this height; the proposal may be retried.
     Unavailable,
+    /// The source lookup exceeded its deadline.
+    TimedOut,
+}
+
+fn anchor_timeout() -> WireStatus {
+    WireStatus::deadline_exceeded("The provider timed out waiting for the proposal anchor.")
 }
 
 /// `NotAdmitting` is retryable for [`EndpointError::CatchingUp`]'s
@@ -2784,6 +2813,7 @@ impl WorkHandler for WorkService {
         };
         let other =
             crate::work_close::AgreedConsent::decode(&request.consent).ok_or_else(denied)?;
+        let _changed = self.endpoint.announce();
         let mut endpoint = self.endpoint().await.map_err(|_| denied())?;
         if !request
             .route
@@ -2822,7 +2852,7 @@ impl WorkHandler for WorkService {
         _context: TransportContext,
     ) -> Result<impl Into<hellas_rpc::call::WithTrailer<AcceptWorkResponse>> + Send, WireStatus>
     {
-        Ok(self.accept(&request, None).await)
+        self.accept(&request, None).await
     }
 
     async fn stream_result(
@@ -2971,9 +3001,10 @@ impl PaidEndpoint {
         ),
         cancellation: &admission::Cancellation,
         proposed: Option<&AtomicBool>,
+        now: SystemTime,
     ) -> Result<AcceptWorkRequest, ProposeError> {
         self.store.check_authority()?;
-        self.observation.check()?;
+        self.observation.check(now)?;
         let (cursor_height, payload) = self.state().cursor();
         let ready = self.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
         let policy = ready.invocation_policy();
@@ -3108,8 +3139,14 @@ impl PaidEndpoint {
             hellas_store::content::Scope,
         ),
     ) -> Result<AcceptWorkRequest, ProposeError> {
-        self.propose_owned(proposal, content, &admission::Cancellation::new(), None)
-            .await
+        self.propose_owned(
+            proposal,
+            content,
+            &admission::Cancellation::new(),
+            None,
+            crate::test_support::current(),
+        )
+        .await
     }
 
     /// Load a retained input without retaining its encoded transcript as well.
@@ -3312,12 +3349,13 @@ impl PaidEndpoint {
         &mut self,
         observed: &ObservedChannel<'_>,
         sink: &T,
+        now: SystemTime,
     ) -> Result<CloseProgress, CatchUpError>
     where
         T: TxSink + ?Sized,
     {
-        self.note_advance(observed);
-        advance_close(observed, sink, self, &Secp256k1Verifier::new()).await
+        self.note_advance(observed, now);
+        advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 
     async fn witness_result(
@@ -3509,14 +3547,18 @@ impl PaidEndpoint {
     /// [`PaymentError::Record`] when the payment would exceed what this
     /// edge can settle, and [`PaymentError::Store`] for every rule the
     /// journal applies — including a payment signed past its deadline.
-    pub async fn pay(&mut self, work_id: Digest) -> Result<AdmitCertificateRequest, PaymentError> {
+    pub async fn pay(
+        &mut self,
+        work_id: Digest,
+        now: SystemTime,
+    ) -> Result<AdmitCertificateRequest, PaymentError> {
         if let Some(retained) = self.state().payment(work_id) {
             return Ok(admit_request(self.state().channel().id(), &retained));
         }
         if self.state().signatures_frozen() {
             return Err(EndpointError::NotAdmitting.into());
         }
-        self.observation.check()?;
+        self.observation.check(now)?;
         let job = self
             .state()
             .job_by_id(work_id)
@@ -3675,7 +3717,7 @@ impl PaidEndpoint {
 /// raises.
 pub async fn admit_payment<T>(
     client: &WorkClientImpl<T>,
-    endpoint: &mut impl ClientChannel,
+    endpoint: &mut ClientService,
     work_id: Digest,
 ) -> Result<u64, PaymentError>
 where

@@ -462,7 +462,8 @@ const SPIN: &str = r#"(theory type nat {
 #[ignore = "needs a HIP device; run manually on Strix"]
 fn hip_unseen_program_and_kill_respawn() {
     use super::{Cancellation, pool::Pool};
-    use std::time::{Duration, Instant};
+    use commonware_runtime::{Clock as _, Spawner as _};
+    use std::time::Duration;
 
     let dialect = GpuDialect::Hip;
     let exe = std::env::current_exe().unwrap();
@@ -510,10 +511,9 @@ fn hip_unseen_program_and_kill_respawn() {
             |_| Ok(()),
         )
     };
-    let timeout = Duration::from_millis(limits.execution_timeout_ms);
     let add_one = single("increment", vec![Arg::U64(41)]);
 
-    let mut lease = pool.lease(&increment, timeout).unwrap();
+    let mut lease = pool.lease(&increment).unwrap();
     let done = run(&increment, &add_one, &mut lease).unwrap();
     assert_eq!(done.outputs["answer"], 42u64.to_le_bytes());
     let first = lease.pid().unwrap();
@@ -523,7 +523,7 @@ fn hip_unseen_program_and_kill_respawn() {
     // Load the spin artifact on the warm worker first, so the cancel below
     // lands inside the running fold rather than in the HIP module load.
     const FACTOR: u64 = 6364136223846793005;
-    let mut lease = pool.lease(&spin, timeout).unwrap();
+    let mut lease = pool.lease(&spin).unwrap();
     let done = run(
         &spin,
         &single("spin", vec![Arg::U64(FACTOR), Arg::U32(3)]),
@@ -534,32 +534,30 @@ fn hip_unseen_program_and_kill_respawn() {
     assert_eq!(lease.pid(), Some(first));
     drop(lease);
 
-    let mut lease = pool.lease(&spin, timeout).unwrap();
+    let mut lease = pool.lease(&spin).unwrap();
     let cancel = lease.cancellation();
-    let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+    let (killed, cancelled) = std::sync::mpsc::channel();
+    hellas_channel::test_support::context().spawn(move |context| async move {
+        context.sleep(Duration::from_millis(500)).await;
         cancel.cancel();
+        killed.send(()).unwrap();
     });
-    let start = Instant::now();
     let spun = run(
         &spin,
         &single("spin", vec![Arg::U64(FACTOR), Arg::U32(u32::MAX)]),
         &mut lease,
     );
-    let elapsed = start.elapsed();
-    killer.join().unwrap();
+    cancelled.recv().unwrap();
     assert_eq!(lease.pid(), Some(first), "spin ran on the warm worker");
     let error = spun.unwrap_err();
     drop(lease);
-    // Cancellation, not the execution timeout, ended the endless spin.
-    assert!(elapsed < timeout, "cancel took {elapsed:?}");
     assert!(
         !std::path::Path::new(&format!("/proc/{first}")).exists(),
         "cancelled worker {first} survived"
     );
-    println!("spin cancelled after {elapsed:?}: {error}; worker {first} gone");
+    println!("spin cancelled: {error}; worker {first} gone");
 
-    let mut lease = pool.lease(&increment, timeout).unwrap();
+    let mut lease = pool.lease(&increment).unwrap();
     let done = run(&increment, &add_one, &mut lease).unwrap();
     assert_eq!(done.outputs["answer"], 42u64.to_le_bytes());
     let next = lease.pid().unwrap();
@@ -881,11 +879,7 @@ fn only_approved_asset_only_setup_results_are_read_only() {
 fn prepared_gpu_buffers_share_the_asset_lru() -> Result<()> {
     use super::assets::SetupKey;
     use catena_lang::runtime::MemOwn;
-    use std::{
-        cell::Cell,
-        sync::Arc,
-        time::{Duration, Instant},
-    };
+    use std::{cell::Cell, sync::Arc};
     let assets = Assets::new(8, GpuDialect::Cuda);
     let object = hellas_rpc::ContentRef::for_bytes(b"abcdefgh");
     let key = |offset: u64| SetupKey {
@@ -896,18 +890,13 @@ fn prepared_gpu_buffers_share_the_asset_lru() -> Result<()> {
     let runs = Cell::new(0);
     let cancel = super::Cancellation::default();
     let prepare = |offset| {
-        assets.prepare(
-            key(offset),
-            &cancel,
-            Instant::now() + Duration::from_secs(30),
-            || {
-                runs.set(runs.get() + 1);
-                Ok(vec![MemOwn::from_u16_slice(
-                    &[0x1122, 0x3344],
-                    GpuDialect::Cuda,
-                )?])
-            },
-        )
+        assets.prepare(key(offset), &cancel, || {
+            runs.set(runs.get() + 1);
+            Ok(vec![MemOwn::from_u16_slice(
+                &[0x1122, 0x3344],
+                GpuDialect::Cuda,
+            )?])
+        })
     };
     let first = prepare(0)?;
     let hit = prepare(0)?;

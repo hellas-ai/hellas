@@ -78,12 +78,39 @@ pub struct Offered<'a> {
     pub own: Side,
     /// Height of the fresh certified tip the terms are judged at.
     pub now: BlockHeight,
-    /// Certified block interval sampled at that tip, when one was plausible.
-    pub block_ms: Option<u64>,
+    /// Certified block interval sampled at that tip, or why the chain cannot
+    /// give one yet.
+    pub block_ms: Result<u64, ChainNotReady>,
     /// What this side funds at `now`.
     pub own_funding: u64,
     /// The quoted price of one job.
     pub price: u64,
+}
+
+/// Why the chain cannot yet give the block rate a response window is sized
+/// by. Temporary: a later finalized block can end it, so it is waited out
+/// rather than read as refused terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum ChainNotReady {
+    #[error("the chain is at height {height}, and a block rate needs three finalized blocks")]
+    TooYoung { height: u64 },
+    #[error("the certified tip is too old to measure a block rate from")]
+    StaleTip,
+    #[error("no two adjoining certified block intervals are within 10 ms to 60 s, as after a halt")]
+    Intervals,
+    #[error("the source cannot yet serve the certified blocks a block rate is measured from")]
+    MissingBlocks,
+    #[error("the source is at height {height}, behind the quote's height {required}")]
+    BehindQuote { height: u64, required: u64 },
+    #[error("the source is at height {height}, behind the provider's journal at height {required}")]
+    BehindJournal { height: u64, required: u64 },
+}
+
+/// An offer this side cannot judge yet, or one it refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptanceError {
+    ChainNotReady(ChainNotReady),
+    Refused(TermsRefusal),
 }
 
 /// The first offered term outside a side's limits. Read it through
@@ -112,7 +139,6 @@ pub enum TermsRefusal {
         quoted: u64,
         minimum: u64,
     },
-    BlockRateUnavailable,
     Filing {
         quoted: u64,
         minimum: u64,
@@ -235,13 +261,33 @@ impl Default for TermsAcceptance {
 
 impl TermsAcceptance {
     /// Checks every rule in order and returns the job deadlines as offsets
-    /// from a proposal anchor.
-    pub fn check(&self, offered: Offered<'_>) -> Result<WorkJobDeadlines, TermsRefusal> {
+    /// from a proposal anchor. The response window is checked last: it needs
+    /// a block rate, so a chain not ready yet is reported only for terms that
+    /// pass every other rule.
+    pub fn check(&self, offered: Offered<'_>) -> Result<WorkJobDeadlines, AcceptanceError> {
+        let offsets = self
+            .check_terms(offered)
+            .map_err(AcceptanceError::Refused)?;
+        if !self.min_response_wait.is_zero() {
+            let block_ms = offered.block_ms.map_err(AcceptanceError::ChainNotReady)?;
+            let minimum = OfferTiming::response_blocks_spanning(self.min_response_wait, block_ms)
+                .ok_or(AcceptanceError::ChainNotReady(ChainNotReady::Intervals))?;
+            if offered.terms.timing.response < minimum {
+                return Err(AcceptanceError::Refused(TermsRefusal::Response {
+                    quoted: offered.terms.timing.response,
+                    minimum,
+                }));
+            }
+        }
+        Ok(offsets)
+    }
+
+    fn check_terms(&self, offered: Offered<'_>) -> Result<WorkJobDeadlines, TermsRefusal> {
         let Offered {
             terms,
             own,
             now,
-            block_ms,
+            block_ms: _,
             own_funding,
             price,
         } = offered;
@@ -275,22 +321,6 @@ impl TermsAcceptance {
                 quoted: close_window,
                 maximum: self.max_close_window,
             });
-        }
-        if !self.min_response_wait.is_zero() {
-            let minimum = block_ms
-                .and_then(|block_ms| {
-                    OfferTiming::response_blocks_spanning(
-                        u64::try_from(self.min_response_wait.as_millis()).ok()?,
-                        block_ms,
-                    )
-                })
-                .ok_or(TermsRefusal::BlockRateUnavailable)?;
-            if timing.response < minimum {
-                return Err(TermsRefusal::Response {
-                    quoted: timing.response,
-                    minimum,
-                });
-            }
         }
         if theirs.penalty.violation > 0 && timing.filing < self.min_filing_blocks {
             return Err(TermsRefusal::Filing {
@@ -505,10 +535,6 @@ impl fmt::Display for Reading {
                 n(quoted),
                 n(minimum)
             ),
-            BlockRateUnavailable => write!(
-                f,
-                "{judge} has no certified block interval of 10 ms to 60 s to size the response window by"
-            ),
             Filing { quoted, minimum } => write!(
                 f,
                 "the offer's filing window is {} blocks, fewer than the {} {judge} needs",
@@ -624,7 +650,7 @@ mod tests {
         terms: ChannelTerms,
         limits: TermsAcceptance,
         own: Side,
-        block_ms: Option<u64>,
+        block_ms: Result<u64, ChainNotReady>,
         own_funding: u64,
     }
 
@@ -669,12 +695,12 @@ mod tests {
                     ..Default::default()
                 },
                 own,
-                block_ms: Some(1_000),
+                block_ms: Ok(1_000),
                 own_funding: DEFAULT_FUNDED_JOBS * PRICE,
             }
         }
 
-        fn check(&self) -> Result<WorkJobDeadlines, TermsRefusal> {
+        fn check(&self) -> Result<WorkJobDeadlines, AcceptanceError> {
             self.limits.check(Offered {
                 terms: &self.terms,
                 own: self.own,
@@ -724,7 +750,6 @@ mod tests {
                     minimum: 10,
                 },
             ),
-            (|c| c.block_ms = None, BlockRateUnavailable),
             (
                 |c| c.terms.timing.filing = 3,
                 Filing {
@@ -804,6 +829,11 @@ mod tests {
             Case::at_bounds(own)
                 .check()
                 .unwrap_or_else(|refusal| panic!("{own:?} at every bound: {refusal:?}"));
+            let mut young = Case::at_bounds(own);
+            let reason = ChainNotReady::TooYoung { height: 2 };
+            young.block_ms = Err(reason);
+            assert_eq!(young.check(), Err(AcceptanceError::ChainNotReady(reason)));
+
             // The same owner on both sides is a deliberate self-purchase.
             let mut same_owner = Case::at_bounds(own);
             let owner = same_owner.terms.parties.get(own).owner();
@@ -826,7 +856,11 @@ mod tests {
             for (mutate, expected) in rows {
                 let mut case = Case::at_bounds(own);
                 mutate(&mut case);
-                assert_eq!(case.check(), Err(*expected), "{own:?}");
+                assert_eq!(
+                    case.check(),
+                    Err(AcceptanceError::Refused(*expected)),
+                    "{own:?}"
+                );
             }
         }
     }
@@ -851,8 +885,6 @@ mod tests {
                 "the offer's response window is 9 blocks, fewer than the 10 the provider needs to answer a close"),
             (B, B, Response { quoted: 9, minimum: 10 },
                 "the offer's response window is 9 blocks, fewer than the 10 this provider needs to answer a close (paid policy offers.min_response_wait_ms)"),
-            (A, A, BlockRateUnavailable,
-                "this client has no certified block interval of 10 ms to 60 s to size the response window by"),
             (A, A, Filing { quoted: 3, minimum: 4 },
                 "the offer's filing window is 3 blocks, fewer than the 4 this client needs (--min-filing-blocks)"),
             (A, A, Funding { quoted: 1_001, maximum: 1_000 },

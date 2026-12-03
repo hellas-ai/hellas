@@ -3,6 +3,7 @@
 use hellas_private::StoreLocation;
 
 use clap::{Parser, Subcommand};
+use commonware_runtime::{Runner as _, Supervisor as _, tokio::Context};
 use iroh::EndpointId;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -225,20 +226,14 @@ fn main() {
     }
 
     platform_hardening::install_fatal_panic_hook();
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("error: failed to start async runtime: {error}");
-            std::process::exit(1);
-        }
-    };
-    runtime.block_on(async_main());
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    commonware_runtime::tokio::Runner::new(
+        commonware_runtime::tokio::Config::new().with_worker_threads(workers),
+    )
+    .start(async_main);
 }
 
-async fn async_main() {
+async fn async_main(context: Context) {
     // Parse the CLI first so we can honour the global `--log-file`
     // flag in the subscriber setup. clap's parser is cheap; doing it
     // before tracing init means very early subscriber-internal failures
@@ -304,6 +299,7 @@ async fn async_main() {
         cli,
         home,
         selected_chain,
+        &context,
         #[cfg(feature = "otel")]
         metrics,
     )
@@ -320,6 +316,7 @@ async fn dispatch(
     cli: Cli,
     home: StoreLocation,
     selected_chain: hellas_chain::genesis::ChainProfile,
+    context: &Context,
     #[cfg(feature = "otel")] metrics: Option<(SocketAddr, metrics::MetricsBundle)>,
 ) -> anyhow::Result<()> {
     let content_dir = home.child("content");
@@ -354,7 +351,7 @@ async fn dispatch(
         }
         #[cfg(unix)]
         Commands::Machines(args) => {
-            return machines::run(args).await;
+            return machines::run(args, context).await;
         }
         Commands::Program {
             model_id,
@@ -382,18 +379,20 @@ async fn dispatch(
             return Ok(());
         }
         Commands::Store(args) if args.profile.is_none() => {
-            return commands::store::run(args, &home, None, passkey).await;
+            return commands::store::run(args, &home, None, passkey, context).await;
         }
         Commands::Faucet { amount } => {
             return commands::faucet::faucet(
                 amount,
                 owner.as_ref().expect("the faucet pays the principal"),
                 &selected_chain,
+                context,
             )
             .await;
         }
         Commands::Chain { command } => {
-            return commands::chain::run(command, owner.as_ref(), &selected_chain, &home).await;
+            return commands::chain::run(command, owner.as_ref(), &selected_chain, &home, context)
+                .await;
         }
         command => command,
     };
@@ -416,15 +415,17 @@ async fn dispatch(
             Ok(())
         }
         Commands::Share(args) => {
-            commands::admin::share(args, &local_identity, passkey, &home).await
+            commands::admin::share(args, &local_identity, passkey, &home, context).await
         }
-        Commands::Admin(args) => commands::admin::run(args, &local_identity, passkey, &home).await,
+        Commands::Admin(args) => {
+            commands::admin::run(args, &local_identity, passkey, &home, context).await
+        }
         Commands::Pair { invite, name } => {
             let passkey = passkey.expect("pairing acts for the principal");
-            commands::admin::pair(&invite, &name, &local_identity, passkey, &home).await
+            commands::admin::pair(&invite, &name, &local_identity, passkey, &home, context).await
         }
         Commands::Store(args) => {
-            commands::store::run(args, &home, Some(&local_identity), passkey).await
+            commands::store::run(args, &home, Some(&local_identity), passkey, context).await
         }
 
         Commands::Serve { args, .. } => {
@@ -435,6 +436,7 @@ async fn dispatch(
                 &selected_chain,
                 args,
                 content_dir,
+                context,
                 #[cfg(feature = "otel")]
                 metrics,
             )
@@ -447,6 +449,7 @@ async fn dispatch(
                 &local_identity,
                 owner.as_ref(),
                 &selected_chain,
+                context,
                 #[cfg(feature = "otel")]
                 metrics,
             )
@@ -459,6 +462,7 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
@@ -469,6 +473,7 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
@@ -479,11 +484,12 @@ async fn dispatch(
                 &local_identity,
                 passkey,
                 &home,
+                context,
             )
             .await
         }
         Commands::Routes { control } => {
-            commands::admin::daemon(control, None, &local_identity, passkey, &home).await
+            commands::admin::daemon(control, None, &local_identity, passkey, &home, context).await
         }
         Commands::Rpc {
             node_id,
@@ -495,6 +501,7 @@ async fn dispatch(
                 owner.as_ref(),
                 &home,
                 &selected_chain,
+                context.child("job"),
             )?)
             .await
         }
@@ -521,7 +528,7 @@ async fn dispatch(
         Commands::Monitor {
             timeout_secs,
             no_interrogate,
-        } => commands::monitor::run(timeout_secs, !no_interrogate, secret_key).await,
+        } => commands::monitor::run(timeout_secs, !no_interrogate, secret_key, context).await,
     }
 }
 

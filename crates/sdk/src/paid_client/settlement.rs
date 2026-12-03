@@ -21,16 +21,14 @@ pub(super) fn channel_read<'a>(
         Ok(chain
             .work_channel_snapshot(query)
             .await?
-            .ok_or(PaidClientError::MissingState(
-                "no certified channel state is available",
-            ))?
+            .ok_or(hellas_chain::QueryError::NotYetApplied)?
             .into_inner())
     })
 }
 
 /// One wake of a consumed edge's close recovery, as every watcher takes it.
-/// The walk gets the busy poll's time, over `history_source` once one is
-/// chosen and the watcher's own source until then. When the source in use
+/// The walk runs until the watcher's `deadline`, over `history_source` once
+/// one is chosen and the watcher's own source until then. When the source in use
 /// lacks the next block or fails, every configured validator is asked for
 /// it in turn: the first that has it carries the walk on, and if all of
 /// them answer that they no longer retain it, the read carries an
@@ -39,6 +37,7 @@ pub(super) fn channel_read<'a>(
 ///
 /// Errors: [`CloseHistoryError::Inconsistent`] only for the watcher's own
 /// source, and [`CloseHistoryError::Source`] when no validator could be asked.
+#[expect(clippy::too_many_arguments, reason = "every watcher's one wake")]
 pub(crate) async fn recover_close(
     snapshot: &mut hellas_chain::WorkChannelSnapshot,
     consumed: &hellas_channel::work_store::EdgeConsumed,
@@ -46,17 +45,19 @@ pub(crate) async fn recover_close(
     chain: &impl hellas_chain::work_view::ChannelHistory,
     history_source: &mut Option<RemoteLightClient>,
     validators: Option<&WorkConfig>,
+    context: &commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
 ) -> std::result::Result<bool, hellas_chain::work_view::CloseHistoryError> {
     use hellas_chain::work_view::{CloseHistoryError, CloseRecovery};
     let step = match history_source.as_ref() {
         Some(source) => {
             snapshot
-                .recover_close(consumed, history, source, OBSERVATION_SETUP_POLL)
+                .recover_close(consumed, history, source, context, deadline)
                 .await
         }
         None => {
             snapshot
-                .recover_close(consumed, history, chain, OBSERVATION_SETUP_POLL)
+                .recover_close(consumed, history, chain, context, deadline)
                 .await
         }
     };
@@ -76,7 +77,7 @@ pub(crate) async fn recover_close(
         .map(hellas_chain::work_view::CloseHistory::height)
         .unwrap_or(consumed.height);
     let retained = match validators {
-        Some(config) => crate::client_chain::history_source(config, height).await,
+        Some(config) => crate::client_chain::history_source(config, context, height).await,
         None => Ok(None),
     };
     match retained {
@@ -113,21 +114,27 @@ pub(crate) async fn recover_close(
 pub(super) async fn settle_close<C>(
     client: &mut C,
     config: &WorkConfig,
-    timeout: std::time::Duration,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<()>
 where
     C: ClientChannel + Send,
 {
     let mut source_config = config.clone();
     let mut source = None;
+    let mut verified_height = 0;
     let mut health = SourceHealth::default();
     let mut history: Option<hellas_chain::work_view::CloseHistory> = None;
     let mut history_source = None;
     loop {
         let Some((chain, blocks)) = source.as_mut() else {
-            let floor = health.reconnect_floor(client.client().await?.state().cursor().0);
+            let floor = health
+                .reconnect_floor(client.client().await?.state().cursor().0)
+                .max(verified_height);
+            let deadline = context.current() + OBSERVATION_MAX_AGE;
             let connected =
-                match crate::client_chain::connect_at(&source_config, timeout, floor).await {
+                match crate::client_chain::connect_at(&source_config, context, deadline, floor)
+                    .await
+                {
                     // Every validator answered for another chain: no rotation helps.
                     Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
                     Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
@@ -150,6 +157,7 @@ where
             &mut health,
             (&mut history, &mut history_source),
             config,
+            context,
         )
         .await
         {
@@ -160,13 +168,14 @@ where
                 } else {
                     OBSERVATION_POLL
                 };
-                super::next_wake(Some(blocks), poll, std::future::pending()).await;
+                super::next_wake(context, blocks, poll, std::future::pending()).await;
             }
             Err(
                 PaidClientError::Query(_)
                 | PaidClientError::CloseHistory(_)
                 | PaidClientError::CatchUp(hellas_channel::work_close::CatchUpError::Source(_)),
             ) => {
+                verified_height = chain.client().verified_height();
                 source = None;
                 source_config.chain.rotate_validators();
             }
@@ -187,6 +196,7 @@ async fn close_step<C>(
         &mut Option<RemoteLightClient>,
     ),
     config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
 ) -> Result<bool>
 where
     C: ClientChannel + Send,
@@ -207,6 +217,8 @@ where
             chain,
             history_source,
             Some(config),
+            context,
+            context.current() + OBSERVATION_SETUP_POLL,
         )
         .await?
     } else {
@@ -215,7 +227,7 @@ where
     if complete {
         let mut endpoint = client.client().await?;
         endpoint
-            .advance_close(&snapshot.observed_channel(), chain)
+            .advance_close(&snapshot.observed_channel(), chain, context.current())
             .await?;
         if endpoint.state().is_settled() {
             return Ok(true);
@@ -237,7 +249,11 @@ where
             }
         }
     }
-    if !health.record(snapshot.block().height, snapshot.certified_at_ms()) {
+    if !health.record(
+        snapshot.block().height,
+        snapshot.certified_at_ms(),
+        context.current(),
+    ) {
         return Err(hellas_chain::QueryError::StateUnavailable(
             "the finalized source has not advanced to a recent block".into(),
         )
@@ -343,8 +359,9 @@ pub fn channel_is_settled(
     delegate: Key,
 ) -> impl Future<Output = Result<bool>> {
     Box::pin(async move {
+        let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
         let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
-        let result = observe_settlement(args, &mut recovery).await;
+        let result = observe_settlement(args, &mut recovery, deadline).await;
         let closed = recovery.journal.close().await;
         result?;
         closed?;
@@ -373,9 +390,10 @@ async fn finalized_channel_settlement_inner(
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Option<FinalizedChannelSettlement>> {
+    let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
     let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
     let result = async {
-        observe_settlement(args, &mut recovery).await?;
+        observe_settlement(args, &mut recovery, deadline).await?;
         settlement_receipt(&recovery)
     }
     .await;
@@ -410,8 +428,7 @@ async fn settle_channel_inner(
     let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
     let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
     let result = async {
-        let timeout = super::read_timeout(args.timeout);
-        settle_close(&mut endpoint, &args.config, timeout).await?;
+        settle_close(&mut endpoint, &args.config, &args.context).await?;
         // The receipt is read the same way after a crash. No requested or
         // merely enqueued close releases funding.
         let state = endpoint.state();
@@ -451,8 +468,7 @@ pub(crate) async fn settle_attempt(
         // Persist the signed acceptance before closing can archive its active job.
         purchase.reconcile(endpoint.state())?;
         if purchase.outcome().is_none() {
-            let timeout = super::read_timeout(args.timeout);
-            settle_close(&mut endpoint, &args.config, timeout).await?;
+            settle_close(&mut endpoint, &args.config, &args.context).await?;
             purchase.reconcile(endpoint.state())?;
         }
         Ok(())
@@ -561,11 +577,11 @@ async fn open_settlement(
     )
     .await?;
     let chain = async {
-        let timeout = super::read_timeout(args.timeout);
+        let floor = journal.state().cursor().0;
+        let deadline = args.context.current() + OBSERVATION_MAX_AGE;
         let remote =
-            crate::client_chain::connect_at(&args.config, timeout, journal.state().cursor().0)
-                .await?;
-        Ok(WorkBlocks::new(remote).with_min_height(journal.state().cursor().0))
+            crate::client_chain::connect_at(&args.config, &args.context, deadline, floor).await?;
+        Ok(WorkBlocks::new(remote).with_min_height(floor))
     }
     .await;
     let chain = match chain {
@@ -588,16 +604,17 @@ async fn open_settlement(
 /// A consumed edge's Close is recovered one wake at a time, as every watcher
 /// does: a walk step takes at most the busy poll, and a source that fails or
 /// no longer retains the history is replaced by the next validator. The
-/// caller's timeout bounds the whole recovery.
+/// operation's `deadline` bounds the whole recovery.
 async fn observe_settlement(
     args: &PaidWorkOptions,
     recovery: &mut SettlementRecovery,
+    deadline: Option<std::time::SystemTime>,
 ) -> Result<()> {
     let verifier = Secp256k1Verifier::new();
     let mut config = args.config.clone();
     let mut history = None;
     let mut history_source = None;
-    within(args.timeout, "settlement recovery", async {
+    within(&args.context, deadline, "settlement recovery", async {
         while !recovery.journal.state().is_settled() {
             let step = async {
                 let mut snapshot =
@@ -617,6 +634,8 @@ async fn observe_settlement(
                         &recovery.chain,
                         &mut history_source,
                         Some(&args.config),
+                        &args.context,
+                        args.context.current() + OBSERVATION_SETUP_POLL,
                     )
                     .await?
                     {
@@ -627,6 +646,7 @@ async fn observe_settlement(
                     &mut recovery.journal,
                     &snapshot.observed_channel(),
                     &verifier,
+                    args.context.current(),
                 )
                 .await?;
                 Ok::<_, PaidClientError>(true)
@@ -638,13 +658,16 @@ async fn observe_settlement(
                 Err(error @ (PaidClientError::Query(_) | PaidClientError::CloseHistory(_))) => {
                     tracing::debug!(%error, "settlement recovery is asking another source");
                     config.chain.rotate_validators();
-                    let floor = recovery.journal.state().cursor().0;
-                    let remote = crate::client_chain::connect_at(
-                        &config,
-                        super::read_timeout(args.timeout),
-                        floor,
-                    )
-                    .await?;
+                    let floor = recovery
+                        .journal
+                        .state()
+                        .cursor()
+                        .0
+                        .max(recovery.chain.client().verified_height());
+                    let deadline = args.context.current() + OBSERVATION_MAX_AGE;
+                    let remote =
+                        crate::client_chain::connect_at(&config, &args.context, deadline, floor)
+                            .await?;
                     recovery.chain = WorkBlocks::new(remote).with_min_height(floor);
                 }
                 Err(error) => return Err(error),

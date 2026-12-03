@@ -4,6 +4,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
+use commonware_runtime::Clock as _;
 use hellas_chain::domain::{Digest, ObjectKey, SettlementKey, Transaction};
 use hellas_chain::genesis::ChainProfile;
 use hellas_chain::{FinalizedBlockQuery, LightClient as _, QueryError, client::RemoteLightClient};
@@ -396,6 +397,7 @@ pub async fn run(
     owner: Option<&hellas_kernel::SoftPasskey>,
     profile: &ChainProfile,
     _home: &hellas_private::StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult {
     match command {
         ChainCommand::Delegate {
@@ -441,7 +443,7 @@ pub async fn run(
             query,
         } => run_query(rpc, trusted_rpc, profile, query).await,
         ChainCommand::Open(args) => run_open(args, profile).await,
-        ChainCommand::Close(args) => run_close(args, profile).await,
+        ChainCommand::Close(args) => run_close(args, profile, context).await,
         #[cfg(feature = "indexer")]
         ChainCommand::Indexer { command } => run_indexer(command, profile, _home).await,
         #[cfg(feature = "validator")]
@@ -770,13 +772,17 @@ async fn run_open(args: OpenArgs, profile: &ChainProfile) -> CliResult {
     Ok(())
 }
 
-async fn run_close(args: CloseArgs, profile: &ChainProfile) -> CliResult {
+async fn run_close(
+    args: CloseArgs,
+    profile: &ChainProfile,
+    context: &commonware_runtime::tokio::Context,
+) -> CliResult {
     let edge_id = parse_edge_id(&args.edge_id)?;
     let outputs = parse_payouts(&args.payouts, "payout")?;
     let network = NetworkId::new(profile.network_id()).expect("validated profile");
     let client = connect_with_verified_snapshots(args.rpc, profile).await?;
     let network = confirm_network(network, &client).await?;
-    let edge = get_live_edge(&client, edge_id).await?;
+    let edge = get_live_edge(&client, edge_id, context).await?;
 
     let proof = match args.kind {
         CloseKind::Mutual => {
@@ -844,13 +850,19 @@ pub(super) async fn connect_with_verified_snapshots(
     rpc: Option<String>,
     profile: &ChainProfile,
 ) -> CliResult<RemoteLightClient> {
-    let rpc = rpc
-        .or_else(|| profile.validators().first().cloned())
-        .context("selected chain has no validator routes")?;
     let verifier = std::sync::Arc::new(hellas_chain::proof_verify::ProofVerifier::for_profile(
         profile,
     )?);
-    Ok(RemoteLightClient::connect(rpc, verifier).await?)
+    if let Some(rpc) = rpc {
+        return Ok(RemoteLightClient::connect(rpc, verifier).await?);
+    }
+    let validators = profile.validators();
+    let first = validators
+        .first()
+        .context("selected chain has no validator routes")?;
+    Ok(RemoteLightClient::connect(first.clone(), verifier)
+        .await?
+        .with_validators(validators))
 }
 
 /// Refuses if the node on the other end is not on `network`.
@@ -874,17 +886,21 @@ async fn confirm_network(network: NetworkId, client: &RemoteLightClient) -> CliR
 async fn get_live_edge(
     client: &RemoteLightClient,
     edge_id: EdgeId,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult<hellas_chain::EdgeState> {
     const INDEX_WAIT: Duration = Duration::from_secs(10);
 
-    let mut blocks = client.finalized_blocks().await?;
     let read = async {
+        let mut blocks = client.finalized_blocks().await?;
         loop {
-            let latest = client
-                .get_latest_block()
+            let latest = blocks
+                .read(|| client.get_latest_block())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("chain has no finalized block"))?;
-            match client.get_objects(vec![ObjectKey::Edge(edge_id)]).await {
+            match blocks
+                .read(|| client.get_objects(vec![ObjectKey::Edge(edge_id)]))
+                .await
+            {
                 // The close is decided at state at least as new as the latest
                 // finalized block seen above.
                 Ok(Some(snapshot)) if snapshot.block.height >= latest.height => {
@@ -898,9 +914,14 @@ async fn get_live_edge(
             }
         }
     };
-    tokio::time::timeout(INDEX_WAIT, read)
-        .await
-        .map_err(|_| anyhow::anyhow!("edge state is not indexed yet"))?
+    let deadline = context.current() + INDEX_WAIT;
+    tokio::select! {
+        edge = read => edge,
+        () = context.sleep_until(deadline) => Err(QueryError::ReadUnavailableTimeout {
+            timeout: INDEX_WAIT,
+            reason: if client.needs_finalized_source() { "no finalized source is available" } else { "edge state is not indexed yet" }.into(),
+        }.into()),
+    }
 }
 
 fn load_mutual_signer(
@@ -1179,6 +1200,7 @@ mod tests {
             None,
             &ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
             &hellas_private::StoreLocation::for_test(home.path()),
+            &hellas_channel::test_support::context(),
         )
         .await
         .unwrap_err();

@@ -81,9 +81,12 @@ pub(crate) struct Network {
     pub trust: Trust,
     pub(super) sources: Arc<Sources>,
     database: Arc<std::sync::OnceLock<UtxoDatabase<runtime::Context>>>,
+    /// Clones leave the node thread inside read handles, so the context is
+    /// held where its last drop cannot happen inside an async task.
+    pub(super) runtime: Arc<RuntimeGuard>,
 }
 impl Network {
-    pub fn new(endpoint: iroh::Endpoint, trust: Trust) -> Self {
+    pub fn new(endpoint: iroh::Endpoint, trust: Trust, context: runtime::Context) -> Self {
         let directory = PeerDirectory::with_config(
             peer(endpoint.id()),
             PeerDirectoryConfig {
@@ -105,6 +108,7 @@ impl Network {
             hints: Default::default(),
             clients: Default::default(),
             database: Default::default(),
+            runtime: Arc::new(RuntimeGuard(Some(context))),
         }
     }
     pub fn manager(&self) -> PeerManager {
@@ -157,7 +161,7 @@ impl Network {
         if self.manager().is_blocked(peer(address.id)) {
             return;
         }
-        let _ = tokio::time::timeout(TIMEOUT, async {
+        let discovery = async {
             let connection = self
                 .endpoint
                 .connect(address.clone(), Node::ALPN.as_bytes())
@@ -195,8 +199,11 @@ impl Network {
             .await;
             connection.close(0u32.into(), b"discovery complete");
             result
-        })
-        .await;
+        };
+        tokio::select! {
+            _ = discovery => {}
+            () = self.runtime.context().sleep(TIMEOUT) => {}
+        }
     }
     pub async fn client(&self, id: iroh::EndpointId) -> Result<Client, Error> {
         if self.manager().is_blocked(peer(id)) {
@@ -229,13 +236,10 @@ impl Network {
             .cloned()
             .unwrap_or_else(|| id.into());
         cell.get_or_try_init(|| async {
-            let connection = tokio::time::timeout(
-                TIMEOUT,
-                self.endpoint.connect(address, ChainSync::ALPN.as_bytes()),
-            )
-            .await
-            .map_err(storage)?
-            .map_err(storage)?;
+            let connection = tokio::select! {
+                connection = self.endpoint.connect(address, ChainSync::ALPN.as_bytes()) => connection.map_err(storage)?,
+                () = self.runtime.context().sleep(TIMEOUT) => return Err(storage(commonware_runtime::Error::Timeout)),
+            };
             Ok(Arc::new(ChainSyncClientImpl::new(IrohTransport::new(
                 connection,
             ))))
@@ -255,7 +259,7 @@ impl Network {
                 )
                 .await
                 .map_err(|error| storage(format!("ChainSync admission: {error}")))?;
-            let result = tokio::time::timeout(TIMEOUT, async {
+            let request = async {
                 let client = self.client(id).await?;
                 let response = client
                     .get_finalized_block(crate::client::finalized_block_query_to_proto(query))
@@ -281,8 +285,11 @@ impl Network {
                     );
                 }
                 Ok::<_, Error>(Some(block))
-            })
-            .await;
+            };
+            let result = tokio::select! {
+                result = request => Ok(result),
+                () = self.runtime.context().sleep(TIMEOUT) => Err(commonware_runtime::Error::Timeout),
+            };
             match result {
                 Ok(Ok(block)) => {
                     permit.finish_ok();
@@ -309,11 +316,7 @@ impl Network {
             futures_util::stream::iter(addresses)
                 .for_each_concurrent(8, |address| self.discover(address))
                 .await;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class B: peer discovery; no push"
-            )]
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            self.runtime.context().sleep(Duration::from_secs(10)).await;
         }
     }
     pub(super) async fn feed(&self, input: super::input::FinalizedInput) {
@@ -348,13 +351,10 @@ impl Network {
         while self.ids().contains(&id) {
             let result: Result<(), Error> = async {
                 let client = self.client(id).await?;
-                let events = tokio::time::timeout(
-                    TIMEOUT,
-                    client.subscribe_finalized(pb::GetLatestBlockRequest {}),
-                )
-                .await
-                .map_err(storage)?
-                .map_err(QueryError::from)?;
+                let events = tokio::select! {
+                    events = client.subscribe_finalized(pb::GetLatestBlockRequest {}) => events.map_err(QueryError::from)?,
+                    () = self.runtime.context().sleep(TIMEOUT) => return Err(storage(commonware_runtime::Error::Timeout)),
+                };
                 self.receive_feed(id, &input, events, &mut failures).await
             }
             .await;
@@ -364,11 +364,7 @@ impl Network {
             }
             self.clients.lock().unwrap().remove(&id);
             failures = failures.saturating_add(1);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inventory class C: reconnect backoff"
-            )]
-            tokio::time::sleep(retry_delay(failures)).await;
+            self.runtime.context().sleep(retry_delay(failures)).await;
         }
     }
     /// Reads one subscription until it fails. While the feed waits for its
@@ -382,13 +378,16 @@ impl Network {
         > + Unpin,
         failures: &mut u32,
     ) -> Result<(), Error> {
+        let context = self.runtime.context();
         let mut answered = false;
         loop {
             let response = {
                 let _recent = answered.then(|| self.sources.answered());
-                tokio::time::timeout(STREAM_IDLE_TIMEOUT, events.next()).await
+                tokio::select! {
+                    response = events.next() => response,
+                    () = context.sleep(STREAM_IDLE_TIMEOUT) => return Err(storage(commonware_runtime::Error::Timeout)),
+                }
             }
-            .map_err(storage)?
             .ok_or(QueryError::ChannelClosed)?
             .map_err(QueryError::from)?;
             answered = false;
@@ -495,7 +494,7 @@ impl state::Resolver for Network {
                                 RpcObservation::authenticated_transport("iroh"),
                             )
                             .ok()?;
-                        let result = tokio::time::timeout(TIMEOUT, async {
+                        let request = async {
                             self.client(id)
                                 .await?
                                 .get_operations(pb::GetOperationsRequest {
@@ -506,8 +505,11 @@ impl state::Resolver for Network {
                                 })
                                 .await
                                 .map_err(|e| Error::Query(e.into()))
-                        })
-                        .await;
+                        };
+                        let result = tokio::select! {
+                            result = request => Ok(result),
+                            () = self.runtime.context().sleep(TIMEOUT) => Err(commonware_runtime::Error::Timeout),
+                        };
                         match result {
                             Ok(Ok(response)) => Some((id, response, permit)),
                             _ => {
@@ -581,11 +583,7 @@ impl state::Resolver for Network {
                 // QMDB treats resolver errors as fatal. An unavailable peer set
                 // is transient, so retry here until the engine cancels this range.
                 attempt = attempt.saturating_add(1);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "inventory class C: state-fetch backoff"
-                )]
-                tokio::time::sleep(retry_delay(attempt)).await;
+                self.runtime.context().sleep(retry_delay(attempt)).await;
             }
         };
         tokio::select! { result = fetch => result, _ = cancel => Err(storage("state request cancelled")) }

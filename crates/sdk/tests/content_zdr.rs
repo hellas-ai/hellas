@@ -1,4 +1,5 @@
 //! Paid and SDK Grant payloads across abrupt process loss and canonical replay.
+use commonware_runtime::Clock as _;
 use hellas_authority::{grant_service::GrantService, test_support as common};
 use hellas_channel::{
     model::work::encode_transcript,
@@ -7,8 +8,8 @@ use hellas_channel::{
         channel as fixture, principal,
     },
     work::{
-        Admitted, BackendFault, ClientChannel as _, JobProposal, PaidEndpoint, RunOutcome,
-        WorkBackend, WorkService, fetch_result_stream, propose_work,
+        Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
+        WorkService, fetch_result_stream, propose_work,
     },
     work_close::CloseChannel as _,
     work_store::ChannelStore,
@@ -397,7 +398,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
             fixture::provider_producer().public_key(),
         );
-        let provider = PaidEndpoint::new(
+        let provider = hellas_channel::test_support::channel::endpoint(
             channel.clone(),
             fixture::store_at(
                 &root.join("provider"),
@@ -409,7 +410,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             fixture::provider(),
         )
         .unwrap();
-        let service = WorkService::new(provider);
+        let service = WorkService::new(hellas_channel::test_support::context(), provider);
         let client_store = fixture::store_at(
             &root.join("client"),
             &channel,
@@ -418,7 +419,12 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         )
         .await;
         let mut client = fixture::client_service(
-            PaidEndpoint::new(channel.clone(), client_store, fixture::client()).unwrap(),
+            hellas_channel::test_support::channel::endpoint(
+                channel.clone(),
+                client_store,
+                fixture::client(),
+            )
+            .unwrap(),
             channel.clone(),
         )
         .await;
@@ -470,7 +476,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             fixture::CURSOR + 1,
         );
         fixture::refresh(&client, &service, &fresh, fixture::CURSOR + 1).await;
-        let payment = client.client().await.unwrap().pay(work).await.unwrap();
+        let payment = client.payment(work).await.unwrap();
         use hellas_rpc::services::work::WorkHandler as _;
         service
             .admit_certificate(payment, Default::default())
@@ -518,7 +524,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
     }
     for funding in ["paid", "grant"] {
         for phase in ["accepted", "success", "checkpoint"] {
-            tokio::time::timeout(hellas_channel::test_support::HANG_GUARD, async {
+            async {
                 let root = tempfile::tempdir().unwrap();
                 let data = root.path().join("data"); std::fs::create_dir(&data).unwrap();
                 let seed = hex::encode(rand::random::<[u8;32]>());
@@ -531,11 +537,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                     .stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).kill_on_drop(true).spawn().unwrap();
                 while !root.path().join("ready").exists() {
                     assert!(child.try_wait().unwrap().is_none(), "{funding}/{phase}: {}", std::fs::read_to_string(root.path().join("child.log")).unwrap());
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "inventory class A: a separate child process publishes readiness only as a file"
-                    )]
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    hellas_channel::test_support::context().sleep(Duration::from_millis(10)).await;
                 }
                 scan(root.path(), &canaries).await.unwrap();
                 let grant: Option<PathBuf> = serde_json::from_slice(&std::fs::read(root.path().join("ready")).unwrap()).unwrap();
@@ -546,11 +548,11 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                 if let Some(grant) = grant {
                     assert!(grant.starts_with(&data));
                     let enrollment = hellas_channel::test_support::software_enrollment(2, *iroh::SecretKey::from_bytes(&[2;32]).public().as_bytes());
-                    let store = hellas_authority::work_store::grant::NodeStore::open(&hellas_private::StoreLocation::for_test(&grant.join("provider")), common::network(), Some(enrollment), hellas_auth::authority::UnixMillis::now().unwrap(),).await.unwrap();
+                    let store = hellas_authority::work_store::grant::NodeStore::open(&hellas_private::StoreLocation::for_test(&grant.join("provider")), common::network(), Some(enrollment), hellas_channel::test_support::now(),).await.unwrap();
                     let backend = Backend { finish:Completion::Immediate, ..Default::default() };
                     let calls = backend.calls.clone();
                     let content = common::content_store(&grant.join("provider")).await;
-                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], Arc::new(||hellas_auth::authority::UnixMillis::now().unwrap()), content.clone()).unwrap();
+                    let service = GrantService::new(store, Arc::new(principal(2).1), backend, vec![], hellas_channel::test_support::context(), content.clone()).unwrap();
                     service.drain().await.unwrap(); assert_eq!(calls.load(Ordering::SeqCst),0);
                     assert_eq!(content.ram_pool().held(),0);
                     assert!(content.pins(&Scope::Owner,"",Cursor::default()).await.unwrap().pins.is_empty());
@@ -572,7 +574,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                         scan(root.path(),&canaries).await.unwrap();
                     }
                 }
-            }).await.unwrap();
+            }.await;
         }
     }
 }

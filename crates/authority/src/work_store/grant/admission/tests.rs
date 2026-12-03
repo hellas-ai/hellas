@@ -365,7 +365,7 @@ impl Accepted {
     fn frame(&self, execution: ExecutionRecord) -> Frame {
         Frame {
             namespace: JOURNAL_NAMESPACE.into(),
-            now: self.node.clock.now(),
+            now: self.node.now,
             changes: vec![Change::Accepted {
                 authorization: self.request.authorization,
                 client_signature: self.request.signature,

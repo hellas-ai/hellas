@@ -6,8 +6,10 @@ use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use std::sync::Arc;
 use {
-    hellas_authority::test_support as work, hellas_authority::test_support::*,
+    hellas_authority::test_support as work,
+    hellas_authority::test_support::*,
     hellas_channel::test_support::actors::*,
+    hellas_channel::test_support::{context, now},
 };
 
 pub(crate) fn provider_enrollment() -> hellas_rpc::ProviderEnrollmentBundle {
@@ -77,7 +79,7 @@ impl Host {
             &PROVIDER.node_key(),
         )
         .unwrap();
-        let target = UnpinnedOffer::decode(&signed.encode().unwrap(), self.world.clock.now())
+        let target = UnpinnedOffer::decode(&signed.encode().unwrap(), now())
             .unwrap()
             .pin(&hellas_client::ProviderTrustAnchor::new(
                 provider.content_id(),
@@ -95,6 +97,7 @@ impl Host {
             journal_root: location,
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
+            context: std::sync::Arc::new(context()),
         }
     }
     pub async fn gateway_access(&self) -> hellas_gateway::GatewayAccess {
@@ -105,7 +108,7 @@ impl Host {
                 hellas_authority::node::GATEWAY_INVOKE,
                 hellas_authority::node::host_resource(authority()),
             )
-            .valid_from(self.world.clock.now())
+            .valid_from(now())
             .valid_until(UnixMillis(u64::MAX))
             .build();
         let [] = credentials::issue(
@@ -143,7 +146,7 @@ impl Host {
             .unwrap();
         let listener = endpoint.clone();
         let enrollment = self.enrollment();
-        let router = crate::work_router::WorkRouter::grants(self.world.service.clone());
+        let router = crate::work_router::WorkRouter::grants(self.world.service.clone(), context());
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             while let Some(incoming) = listener.accept().await {
@@ -162,11 +165,11 @@ impl Host {
                         .await
                     {
                         let _ = super::super::serve_loop(
+                            &context(),
                             transport,
                             server,
                             tokio::sync::watch::channel(false).1,
                             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
-                            tokio::time::Instant::now() + crate::provider::MAX_LIFETIME,
                         )
                         .await;
                     }
@@ -199,9 +202,7 @@ impl HostBuilder {
         let root = tempfile::tempdir().unwrap();
         hellas_private::restrict_directory(root.path()).unwrap();
         let allowance = self.allowance.definition.clone();
-        let clock = TestClock::default();
         let world = Node::bootstrap(&root.path().join("provider"))
-            .with_clock(clock.clone())
             .with_provider(transport_enrollment(&self.transport_key))
             .with_capacity(self.capacity)
             .with_allowance(self.allowance)
@@ -215,7 +216,7 @@ impl HostBuilder {
                             allowance.id,
                         ),
                     )
-                    .valid_from(clock.now())
+                    .valid_from(UnixMillis(1000))
                     .valid_until(UnixMillis(u64::MAX))
                     .build(),
             )

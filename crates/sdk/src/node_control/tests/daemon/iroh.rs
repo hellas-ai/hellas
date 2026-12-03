@@ -306,7 +306,6 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
             current.ip_addrs().collect::<Vec<_>>(),
             address.ip_addrs().collect::<Vec<_>>()
         );
-        send(&provider, &provider_access).await;
         let second = BackendKey::Fetch {
             service: "added".into(),
             method: "responses".into(),
@@ -325,6 +324,9 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                 .is_ok()
         );
         drop(second_permit);
+        // A served request holds its backend slot until its job task ends,
+        // after the response reaches the client; admit before sending.
+        send(&provider, &provider_access).await;
         assert!(!direct.is_finished());
         assert!(!remote.is_finished());
         release.add_permits(2);
@@ -376,12 +378,12 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         host.world.service.shutdown().await.unwrap();
         consumer_fixture.node.close().await;
     };
-    hellas_authority::test_support::within(run).await;
+    run.await;
 }
 
 #[tokio::test]
 async fn one_step_port_change_retains_the_live_paid_setup() {
-    hellas_authority::test_support::within(async {
+    async {
         let f = fixture().await;
         let mut opts = options(&f);
         opts.settlement = hellas_channel::test_support::channel::provider();
@@ -449,6 +451,6 @@ async fn one_step_port_change_retains_the_live_paid_setup() {
         server.close().await;
         f.content.close().await;
         f.node.close().await;
-    })
+    }
     .await;
 }

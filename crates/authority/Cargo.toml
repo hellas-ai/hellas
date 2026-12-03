@@ -20,6 +20,7 @@ async-trait = "0.1"
 base64.workspace = true
 brotli = "9"
 bytes.workspace = true
+commonware-runtime.workspace = true
 flate2 = "1"
 futures.workspace = true
 getrandom = "0.4"
