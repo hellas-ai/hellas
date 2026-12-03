@@ -363,10 +363,7 @@ impl HttpFetchProvider {
             }
         };
         Ok(FetchProviderResponse {
-            head: FetchProviderResponseHead {
-                effective_model: None,
-                http: Some(head),
-            },
+            head: FetchProviderResponseHead { http: Some(head) },
             stream: Box::pin(trace.stream(stream)),
         })
     }
@@ -448,7 +445,7 @@ impl FetchProjector for HttpProjector {
         &mut self,
         head: FetchProviderResponseHead,
     ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.started || head.effective_model.is_some() {
+        if self.started {
             return Err(FetchAdaptorError::failed("invalid HTTP response head"));
         }
         let head = head

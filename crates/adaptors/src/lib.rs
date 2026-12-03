@@ -29,7 +29,6 @@ pub mod anthropic;
 pub mod backend;
 pub mod error;
 pub mod execution;
-mod fetch;
 mod json;
 pub mod openai;
 pub mod request;

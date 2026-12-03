@@ -96,13 +96,8 @@ pub async fn execute_responses_request(
         )));
     }
 
-    let head = FetchProviderResponseHead {
-        effective_model: effective_model_from_headers(upstream.headers())
-            .inspect_err(|_| telemetry.fail("invalid_response_headers"))?,
-        http: None,
-    };
     Ok(FetchProviderResponse {
-        head,
+        head: FetchProviderResponseHead::default(),
         stream: Box::pin(telemetry.stream(stream_response(upstream, label.to_string()))),
     })
 }
@@ -113,40 +108,6 @@ fn is_event_stream(content_type: &HeaderValue) -> bool {
         .ok()
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
-}
-
-/// Prefer the standard `openai-model` header. Repeated values of either
-/// spelling must agree.
-fn effective_model_from_headers(
-    headers: &reqwest::header::HeaderMap,
-) -> Result<Option<String>, FetchProviderError> {
-    let standard = unique_model_header(headers, "openai-model")?;
-    let compatibility = unique_model_header(headers, "x-openai-model")?;
-    Ok(standard.or(compatibility))
-}
-
-fn unique_model_header(
-    headers: &reqwest::header::HeaderMap,
-    name: &'static str,
-) -> Result<Option<String>, FetchProviderError> {
-    let mut value: Option<String> = None;
-    for raw in headers.get_all(name) {
-        let text = raw.to_str().map_err(|_| {
-            FetchProviderError::failed(format!("{name} response header is not valid UTF-8"))
-        })?;
-        if text.is_empty() || text.len() > 256 {
-            return Err(FetchProviderError::failed(format!(
-                "{name} response header must contain 1..=256 UTF-8 bytes"
-            )));
-        }
-        if value.as_deref().is_some_and(|existing| existing != text) {
-            return Err(FetchProviderError::failed(format!(
-                "conflicting duplicate {name} response headers"
-            )));
-        }
-        value = Some(text.to_owned());
-    }
-    Ok(value)
 }
 
 fn stream_response(

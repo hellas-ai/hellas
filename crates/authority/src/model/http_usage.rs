@@ -170,22 +170,13 @@ impl Usage {
             }
             None => (line, &b""[..]),
         };
-        match field {
-            b"data" => {
-                if !self.frame.is_empty() {
-                    self.frame.push(b'\n');
-                }
-                self.frame.extend_from_slice(value);
+        // Every other field (`event`, `id`, `retry` and fields SSE does not
+        // define) is transport metadata that cannot change billing.
+        if field == b"data" {
+            if !self.frame.is_empty() {
+                self.frame.push(b'\n');
             }
-            // `event`, `id` and `retry` are transport metadata. `retry` values
-            // are ignored rather than validated so a malformed hint cannot
-            // change billing or fault the route.
-            b"event" | b"id" | b"retry" => {}
-            _ => {
-                if matches!(self.mode, Mode::Strict(_)) {
-                    self.fail(UsageFault::Malformed);
-                }
-            }
+            self.frame.extend_from_slice(value);
         }
     }
     pub fn finish(&mut self) {
@@ -220,24 +211,16 @@ impl Usage {
     fn parse(&mut self, bytes: &[u8]) {
         let strict = matches!(self.mode, Mode::Strict(_));
         let bytes = bytes.trim_ascii();
+        // `[DONE]` ends a chat stream. A Responses stream ends on its own
+        // terminal event and may still send it.
         if bytes == b"[DONE]" {
-            if matches!(
-                self.mode,
-                Mode::Strict(AccountingProfile::OpenaiResponses | AccountingProfile::None)
-            ) {
-                self.fail(UsageFault::Malformed);
-                return;
+            if self.mode != Mode::Strict(AccountingProfile::OpenaiResponses) {
+                self.sentinel = true;
             }
-            if self.sentinel && strict {
-                self.fail(UsageFault::Malformed);
-            }
-            self.sentinel = true;
             return;
         }
-        if self.sentinel && strict {
-            self.fail(UsageFault::Malformed);
-            return;
-        }
+        // Frames after the end are read, but only usage there is refused.
+        let after_end = self.sentinel;
         let value = if strict {
             hellas_rpc::json::unique_json(bytes)
         } else {
@@ -265,16 +248,17 @@ impl Usage {
                 .or_else(|| value.pointer("/response/usage")),
             Mode::Strict(AccountingProfile::OpenaiChat) => value.get("usage"),
             Mode::Strict(AccountingProfile::OpenaiResponses) => {
-                if self.sse {
-                    if matches!(
-                        value.get("type").and_then(Value::as_str),
-                        Some("response.completed" | "response.incomplete" | "response.failed")
-                    ) {
-                        self.sentinel = true;
-                    }
+                if !self.sse {
+                    value.get("usage")
+                } else if matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("response.completed" | "response.incomplete" | "response.failed")
+                ) {
+                    // Usage counts only from the terminal event.
+                    self.sentinel = true;
                     value.pointer("/response/usage")
                 } else {
-                    value.get("usage")
+                    None
                 }
             }
             Mode::Strict(AccountingProfile::None) => None,
@@ -289,7 +273,7 @@ impl Usage {
             return;
         }
         self.usage_chunks += 1;
-        if strict && self.usage_chunks > 1 {
+        if strict && (after_end || self.usage_chunks > 1) {
             self.fail(UsageFault::Malformed);
             return;
         }

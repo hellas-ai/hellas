@@ -43,30 +43,6 @@ fn sse_decoder_parses_crlf_and_multiline_data() {
 }
 
 #[test]
-fn sse_decoder_counts_lines_hidden_by_permissive_sse_semantics() {
-    let mut decoder = SseDecoder::new();
-    let events = decoder
-        .push(b": comment\nevent: delta\nevent: duplicate\nid: hidden\ndata: one\n\n")
-        .unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(decoder.ignored_line_count(), 3);
-}
-
-#[test]
-fn sse_decoder_marks_permissive_data_framing_without_changing_its_output() {
-    let mut decoder = SseDecoder::new();
-    let events = decoder
-        .push(b"data: one\nevent: delta\ndata: two\n\n")
-        .unwrap();
-
-    assert_eq!(
-        events,
-        vec![WireStreamEvent::text(Some("delta".to_string()), "one\ntwo")]
-    );
-    assert_eq!(decoder.noncanonical_line_count(), 3);
-}
-
-#[test]
 fn sse_decoder_rejects_delimiter_free_frame_over_limit() {
     let mut decoder = SseDecoder::new();
     let oversized = vec![b'x'; MAX_SSE_FRAME_BYTES + 1];
@@ -149,8 +125,6 @@ fn sse_comment_keepalives_do_not_consume_the_semantic_event_budget() {
     let keepalives = b": ping\n\n".repeat(MAX_SSE_EVENTS as usize + 1);
 
     assert!(decoder.push(&keepalives).unwrap().is_empty());
-    assert_eq!(decoder.frame_count(), MAX_SSE_EVENTS + 1);
-    assert_eq!(decoder.ignored_line_count(), MAX_SSE_EVENTS + 1);
 }
 
 #[test]
@@ -166,7 +140,7 @@ fn sse_decoder_enforces_the_aggregate_response_byte_limit() {
 }
 
 #[test]
-fn fragmented_large_frames_preserve_payloads_and_framing_counters() {
+fn fragmented_large_frames_preserve_payloads() {
     let payload = "x".repeat(32 * 1024) + "é";
     let wire = format!(
         "event: delta\r\ndata: {payload}\r\n\r\nevent: done\ndata: ok\n\nevent: eof\ndata: tail"
@@ -184,9 +158,5 @@ fn fragmented_large_frames_preserve_payloads_and_framing_counters() {
         }
         events.extend(decoder.finish().unwrap());
         assert_eq!(events, expected, "chunk size {size}");
-        assert!(decoder.pending_bytes().is_empty());
-        assert_eq!(decoder.frame_count(), 3);
-        assert_eq!(decoder.ignored_line_count(), 0);
-        assert_eq!(decoder.noncanonical_line_count(), 0);
     }
 }

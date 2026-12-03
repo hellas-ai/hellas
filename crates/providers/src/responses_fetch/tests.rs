@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use axum::response::{Redirect, Response};
 use axum::routing::post;
 use futures::stream;
-use reqwest::header::{HeaderMap, HeaderValue};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -257,36 +256,5 @@ async fn successful_fetch_caps_cumulative_upstream_bytes() {
         error
             .to_string()
             .contains("stream exceeded the 3145728-byte limit")
-    );
-}
-
-#[test]
-fn effective_model_uses_standard_header_and_rejects_ambiguous_duplicates() {
-    let mut headers = HeaderMap::new();
-    headers.append("x-openai-model", HeaderValue::from_static("fallback"));
-    headers.append("openai-model", HeaderValue::from_static("official"));
-    assert_eq!(
-        effective_model_from_headers(&headers).unwrap().as_deref(),
-        Some("official")
-    );
-
-    headers.append("openai-model", HeaderValue::from_static("conflict"));
-    assert!(
-        effective_model_from_headers(&headers)
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting duplicate openai-model")
-    );
-
-    let mut malformed = HeaderMap::new();
-    malformed.append(
-        "openai-model",
-        HeaderValue::from_bytes(b"\xff").expect("opaque HTTP header value"),
-    );
-    assert!(
-        effective_model_from_headers(&malformed)
-            .unwrap_err()
-            .to_string()
-            .contains("not valid UTF-8")
     );
 }
