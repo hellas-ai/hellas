@@ -146,6 +146,8 @@ where
         Start::Genesis(genesis_block),
         provider,
         epocher,
+        #[cfg(feature = "indexer-api")]
+        None,
     )
     .await;
     let source = FixtureSource::default();

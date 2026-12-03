@@ -3146,6 +3146,7 @@ dependencies = [
  "hellas-wire",
  "hex",
  "iroh",
+ "opentelemetry",
  "p256",
  "prometheus-client",
  "prost",

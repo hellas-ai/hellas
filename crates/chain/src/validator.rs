@@ -1102,6 +1102,8 @@ fn run(
             plan.marshal_start(genesis_block.clone()),
             trust,
             epocher.clone(),
+            #[cfg(feature = "indexer-api")]
+            None,
         )
         .await;
         let marshal_mailbox = chain_indexer.marshal.clone();

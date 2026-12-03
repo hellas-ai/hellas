@@ -1,4 +1,5 @@
 //! Loopback read API over one full node and its atomic EdgeIndex publication.
+mod status;
 use crate::chain_dir::ChainDir;
 use crate::{
     ChainIndexer, FinalizedBlockQuery,
@@ -45,7 +46,12 @@ pub fn run(options: OriginOptions) -> OriginResult<()> {
         )
         .await?;
         let state = OriginState::new(node.clone())?;
-        let app = router(state.clone());
+        #[cfg(feature = "otel")]
+        status::register_metrics(
+            opentelemetry::global::meter("hellas.indexer"),
+            state.node.clone(),
+        );
+        let app = router(state);
         let listener = ::tokio::net::TcpListener::bind(options.listen).await?;
         let result = ::tokio::select! {
             result = axum::serve(listener, app) => result.map_err(Into::into),
@@ -62,7 +68,7 @@ struct OriginState {
     indexer: ChainIndexer,
     verifier: Arc<ProofVerifier>,
     network_id: String,
-    owner_proofs: crate::node::FullNode,
+    node: crate::node::FullNode,
 }
 
 impl OriginState {
@@ -75,13 +81,14 @@ impl OriginState {
             indexer: publication.archive,
             verifier: publication.verifier,
             network_id: node.config().genesis().network_id.clone(),
-            owner_proofs: node,
+            node,
         })
     }
 }
 
 fn router(state: OriginState) -> Router {
     let router = Router::new()
+        .route("/api/v1/status", get(status::get))
         .route("/api/v1/edges", get(edge_index_http))
         .route("/api/v1/edges/{edge_id}", get(edge_index_http))
         .route("/api/v1/edges/{edge_id}/events", get(edge_index_http))
@@ -121,7 +128,7 @@ async fn object_proofs(State(state): State<OriginState>, body: Bytes) -> Respons
             );
         }
     };
-    let client = match state.owner_proofs.view() {
+    let client = match state.node.view() {
         Ok(view) => view.client(),
         Err(_) => {
             return failure(
@@ -398,7 +405,7 @@ async fn address(
         return failure(&headers, StatusCode::BAD_REQUEST, "invalid payload");
     }
     let verified = match state
-        .owner_proofs
+        .node
         .owner_proof(owner, query.offset, query.limit, query.payload.as_deref())
         .await
     {

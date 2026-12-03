@@ -204,6 +204,8 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
             Start::Genesis(genesis.clone()),
             trust.clone(),
             FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
+            #[cfg(feature = "indexer-api")]
+            None,
         )
         .await;
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -226,7 +228,7 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
         let task = actor.start_unbuffered(HoldAcknowledgment(send), (receiver, resolver));
         let block = fixture.next().await;
         let input = input::FinalizedInput::new(archive.clone(), Arc::default(), trust);
-        input.accept(&block).await.unwrap();
+        input.accept(&block, None).await.unwrap();
         let acknowledgment = loop {
             let update = receive.recv().await.expect("archive remained open");
             if matches!(update, Update::Block(..)) {
@@ -1106,6 +1108,71 @@ fn index_failure_reaches_the_host_as_a_typed_error() {
     });
 }
 
+#[cfg(feature = "indexer-api")]
+#[test]
+fn source_status_requires_a_verified_remote_answer() {
+    use crate::finality_proof::FinalityProof;
+    use futures_util::StreamExt as _;
+    run_qmdb(|runtime| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new(runtime, directory.path()).await;
+        let mut first = fixture.next().await;
+        let second = fixture.next().await;
+        let node = FullNode::start(fixture.config.clone()).await.unwrap();
+        node.accept_finalized(&first).await.unwrap();
+        assert_eq!(node.source_status(), SourceStatus::default());
+
+        // The remote response proves block one via a certificate for block two.
+        let certificate = FinalityProof::decode(&second.snapshot.finalization)
+            .unwrap()
+            .certificate;
+        first.snapshot.finalization =
+            FinalityProof::encode(&certificate.encode(), std::slice::from_ref(&fixture.head))
+                .unwrap();
+        let mut forged = first.clone();
+        forged.snapshot.height = 99;
+        let samples = [
+            (None, 0, Some(first)),
+            (Some(2), 1, None),
+            (Some(2), 0, Some(forged)),
+        ];
+        let events = futures_util::stream::iter(samples).map(
+            |(highest_finalized, recent_sources, response)| {
+                assert_eq!(
+                    node.source_status(),
+                    SourceStatus {
+                        highest_finalized,
+                        recent_sources
+                    }
+                );
+                Ok(crate::server::finalized_block_response(response))
+            },
+        );
+        let mut failures = 1;
+        assert!(matches!(
+            node.0
+                .network
+                .receive_feed(
+                    node.endpoint_addr().id,
+                    &node.0.core.input,
+                    events,
+                    &mut failures
+                )
+                .await,
+            Err(Error::InvalidBlock(_))
+        ));
+        assert_eq!(failures, 0);
+        assert_eq!(
+            node.source_status(),
+            SourceStatus {
+                highest_finalized: Some(2),
+                recent_sources: 0
+            }
+        );
+        node.shutdown().await.unwrap();
+    });
+}
+
 #[cfg(feature = "validator")]
 #[test]
 fn validator_archive_seeds_execution_over_iroh() {
@@ -1402,6 +1469,8 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     plan.marshal_start(genesis.clone()),
                     provider,
                     FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
+                    #[cfg(feature = "indexer-api")]
+                    None,
                 )
                 .await;
                 let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)

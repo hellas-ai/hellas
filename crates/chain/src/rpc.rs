@@ -72,6 +72,11 @@ enum TransactionIngress {
 }
 
 impl LocalLightClient {
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn executed_cursor(&self) -> OwnerCursor {
+        self.owner_index.cursor()
+    }
+
     #[cfg(feature = "validator")]
     pub fn new(
         databases: UtxoDatabase<commonware_runtime::tokio::Context>,

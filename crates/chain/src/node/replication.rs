@@ -29,6 +29,49 @@ pub(crate) const MAX_RETRY_DELAY_MS: u64 = 30_000;
 pub(super) const MAX_PEERS: usize = 64;
 type Client = Arc<ChainSyncClientImpl<IrohTransport>>;
 
+/// Remote finality seen since this node started. Local submissions and
+/// recovered archive state never advance it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceStatus {
+    /// Highest certified height proved by a remote response.
+    pub highest_finalized: Option<u64>,
+    /// Subscriptions waiting for their next message after a verified block.
+    /// The wait ends with that message, an error or the idle timeout
+    /// (STREAM_IDLE_TIMEOUT), so each counted source answered within it.
+    /// A feed whose block is still being admitted locally is not counted.
+    pub recent_sources: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Sources {
+    status: StdMutex<SourceStatus>,
+}
+
+impl Sources {
+    #[cfg(feature = "indexer-api")]
+    pub(super) fn status(&self) -> SourceStatus {
+        *self.status.lock().unwrap()
+    }
+
+    pub(super) fn observe(&self, height: u64) {
+        let mut status = self.status.lock().unwrap();
+        status.highest_finalized = status.highest_finalized.max(Some(height));
+    }
+
+    fn answered(&self) -> Answered<'_> {
+        self.status.lock().unwrap().recent_sources += 1;
+        Answered(self)
+    }
+}
+
+struct Answered<'a>(&'a Sources);
+
+impl Drop for Answered<'_> {
+    fn drop(&mut self) {
+        self.0.status.lock().unwrap().recent_sources -= 1;
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Network {
     pub endpoint: iroh::Endpoint,
@@ -36,6 +79,7 @@ pub(crate) struct Network {
     hints: Arc<StdMutex<BTreeMap<iroh::EndpointId, iroh::EndpointAddr>>>,
     clients: Arc<StdMutex<BTreeMap<iroh::EndpointId, Arc<tokio::sync::OnceCell<Client>>>>>,
     pub trust: Trust,
+    pub(super) sources: Arc<Sources>,
     database: Arc<std::sync::OnceLock<UtxoDatabase<runtime::Context>>>,
 }
 impl Network {
@@ -57,6 +101,7 @@ impl Network {
             endpoint,
             directory,
             trust,
+            sources: Arc::default(),
             hints: Default::default(),
             clients: Default::default(),
             database: Default::default(),
@@ -220,13 +265,20 @@ impl Network {
                     return Ok(None);
                 };
                 let block = crate::client::finalized_block_from_proto(wire).map_err(invalid)?;
-                self.trust.verify(&block)?;
+                let (_, proof) = self.trust.verify(&block)?;
                 if match query {
                     FinalizedBlockQuery::Height(h) => h != block.snapshot.height,
                     FinalizedBlockQuery::Payload(d) => d != block.snapshot.payload,
                     FinalizedBlockQuery::Latest => false,
                 } {
                     return Err(invalid("peer answered another block query"));
+                }
+                if query == FinalizedBlockQuery::Latest {
+                    self.sources.observe(
+                        proof
+                            .certified_height(block.snapshot.height)
+                            .map_err(invalid)?,
+                    );
                 }
                 Ok::<_, Error>(Some(block))
             })
@@ -296,29 +348,14 @@ impl Network {
         while self.ids().contains(&id) {
             let result: Result<(), Error> = async {
                 let client = self.client(id).await?;
-                let mut events = tokio::time::timeout(
+                let events = tokio::time::timeout(
                     TIMEOUT,
                     client.subscribe_finalized(pb::GetLatestBlockRequest {}),
                 )
                 .await
                 .map_err(storage)?
                 .map_err(QueryError::from)?;
-                loop {
-                    let response = tokio::time::timeout(STREAM_IDLE_TIMEOUT, events.next())
-                        .await
-                        .map_err(storage)?
-                        .ok_or(QueryError::ChannelClosed)?
-                        .map_err(QueryError::from)?;
-                    let Some(wire) = response.block else {
-                        continue;
-                    };
-                    let block = crate::client::finalized_block_from_proto(wire).map_err(invalid)?;
-                    if self.manager().is_blocked(peer(id)) {
-                        return Err(invalid("peer quarantined"));
-                    }
-                    input.accept(&block).await?;
-                    failures = 0;
-                }
+                self.receive_feed(id, &input, events, &mut failures).await
             }
             .await;
             if matches!(result, Err(Error::InvalidBlock(_))) {
@@ -332,6 +369,39 @@ impl Network {
                 reason = "inventory class C: reconnect backoff"
             )]
             tokio::time::sleep(retry_delay(failures)).await;
+        }
+    }
+    /// Reads one subscription until it fails. While the feed waits for its
+    /// next message after a verified block, it counts as a recent source.
+    pub(super) async fn receive_feed(
+        &self,
+        id: iroh::EndpointId,
+        input: &super::input::FinalizedInput,
+        mut events: impl futures_util::Stream<
+            Item = Result<pb::GetFinalizedBlockResponse, hellas_wire::WireStatus>,
+        > + Unpin,
+        failures: &mut u32,
+    ) -> Result<(), Error> {
+        let mut answered = false;
+        loop {
+            let response = {
+                let _recent = answered.then(|| self.sources.answered());
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, events.next()).await
+            }
+            .map_err(storage)?
+            .ok_or(QueryError::ChannelClosed)?
+            .map_err(QueryError::from)?;
+            answered = false;
+            let Some(wire) = response.block else {
+                continue;
+            };
+            let block = crate::client::finalized_block_from_proto(wire).map_err(invalid)?;
+            if self.manager().is_blocked(peer(id)) {
+                return Err(invalid("peer quarantined"));
+            }
+            input.accept(&block, Some(&self.sources)).await?;
+            answered = true;
+            *failures = 0;
         }
     }
 }

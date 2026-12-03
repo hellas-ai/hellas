@@ -2,7 +2,7 @@
 //! Consensus verification belongs to the chain client, not this transport module.
 include!(concat!(env!("OUT_DIR"), "/hellas_edge_index_aliases.rs"));
 pub use crate::pb::chain::{
-    edge_index_object_answer::Answer as ObjectState,
+    EdgeIndexExecutionState as ExecutionState, edge_index_object_answer::Answer as ObjectState,
     edge_index_pending_answer::Answer as PendingState, edge_index_public_terms::Terms as TermsKind,
 };
 pub const SCHEMA_VERSION: u32 = 4;
@@ -24,6 +24,35 @@ pub(crate) mod decimal_u64 {
         Ok(value)
     }
 }
+pub(crate) mod execution_state {
+    use super::ExecutionState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(value: &i32, serializer: S) -> Result<S::Ok, S::Error> {
+        ExecutionState::try_from(*value)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+        Ok(ExecutionState::deserialize(deserializer)? as i32)
+    }
+}
+
+pub(crate) mod optional_decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Decimal(#[serde(with = "super::decimal_u64")] u64);
+
+    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        value.map(Decimal).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Ok(Option::<Decimal>::deserialize(deserializer)?.map(|v| v.0))
+    }
+}
+
 pub(crate) mod base64_bytes {
     use base64ct::{Base64, Encoding};
     use serde::{Deserialize, Deserializer, Serializer};

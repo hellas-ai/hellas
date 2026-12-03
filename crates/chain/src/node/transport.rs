@@ -138,6 +138,10 @@ impl FullNode {
         self.0.core.publication.clone()
     }
     #[cfg(feature = "indexer-api")]
+    pub(crate) fn executed_cursor(&self) -> crate::owner_index::OwnerCursor {
+        self.0.core.client.executed_cursor()
+    }
+    #[cfg(feature = "indexer-api")]
     pub(crate) async fn owner_proof(
         &self,
         owner: SettlementKey,
@@ -204,7 +208,13 @@ impl FullNode {
     /// for execution. Acceptance is not publication: observe `finalized` and use
     /// `view` for reads. Missing ancestry is fetched through the configured peers.
     pub async fn accept_finalized(&self, block: &FinalizedBlock) -> Result<(), Error> {
-        self.0.core.input.accept(block).await
+        self.0.core.input.accept(block, None).await
+    }
+
+    /// Verified remote finality and live ChainSync subscription activity.
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn source_status(&self) -> SourceStatus {
+        self.0.network.sources.status()
     }
 
     /// Snapshot of execution readiness. Retained read handles still recheck it.
