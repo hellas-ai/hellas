@@ -694,8 +694,15 @@ fn metered(
     {
         let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
             .map_err(|_| GrantError::Malformed)?;
-        let body = request.body().map_err(|_| GrantError::Malformed)?.len();
-        (resource.matches(&request)?, body)
+        // A compressed body is counted at its decoded size.
+        let body = request.body().map_err(|_| GrantError::Malformed)?;
+        let decoded = crate::model::http_usage::decode_request_body(
+            crate::model::grant::resource::request_encoding(&request)?,
+            &body,
+        )
+        .map_err(|_| GrantError::Malformed)?
+        .len();
+        (resource.matches(&request)?, decoded)
     } else {
         (0, 0)
     };

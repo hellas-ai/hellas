@@ -30,6 +30,8 @@ pub enum GrantError {
     OutOfScope,
     #[error("invalid grant limits or unsupported meter")]
     Limits,
+    #[error("a Responses resource's output-token cap exceeds its streamed event limit")]
+    OutputCap,
     #[error(
         "an input-token limit needs an hour, day, week or total window: input is known only after the request, so a bucket or in-flight window cannot count it"
     )]
@@ -45,7 +47,7 @@ pub enum GrantError {
     #[error("resource is quarantined")]
     Quarantined,
     #[error(
-        "this grant had three jobs end without verified usage today; it accepts no more until the UTC day ends"
+        "this grant's jobs in flight and its jobs that ended without verified usage today reach three; it accepts more as jobs finish or the UTC day ends"
     )]
     Unverified,
 }

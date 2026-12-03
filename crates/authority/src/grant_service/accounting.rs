@@ -18,11 +18,12 @@ pub(super) fn usage(
 ) -> UsageObservation {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
-    // The upstream refused the request before doing any work: the caller's
-    // error, charged as one request.
+    // The upstream refused the request, or failed before producing any
+    // response: it did no work, so one request is charged and nothing counts
+    // against the grant.
     if matches!(
         output.outcome,
-        Outcome::Failed(FailureReason::UpstreamRejected)
+        Outcome::Failed(FailureReason::UpstreamRejected | FailureReason::Unavailable)
     ) {
         return UsageObservation::Observed(charge);
     }
@@ -32,9 +33,9 @@ pub(super) fn usage(
         UsageObservation::BackendFault => otherwise,
         charged => charged,
     };
-    // A 4xx answer is the caller's error; anything else unmetered is unverified.
+    // A 4xx or 5xx answer did no work; anything else unmetered is unverified.
     let incomplete = |status: Option<u16>| {
-        if status.is_some_and(|status| (400..500).contains(&status)) {
+        if status.is_some_and(|status| (400..600).contains(&status)) {
             UsageObservation::Observed(charge)
         } else {
             floor(UsageObservation::BackendFault)
@@ -300,11 +301,15 @@ mod tests {
                 "{reason:?}"
             );
         }
-        // The vendor refused the request before doing any work.
-        assert_eq!(
-            observed(&policy, &body, &failed(FailureReason::UpstreamRejected)),
-            UsageObservation::Observed(Charge([1, 0, 0, 0, 0]))
-        );
+        // The vendor refused the request, or failed before any response: no
+        // work, one request, and nothing counts against the grant.
+        for reason in [FailureReason::UpstreamRejected, FailureReason::Unavailable] {
+            assert_eq!(
+                observed(&policy, &body, &failed(reason)),
+                UsageObservation::Observed(Charge([1, 0, 0, 0, 0])),
+                "{reason:?}"
+            );
+        }
         // A metered HTTP request cannot pick a response cap that cuts usage off.
         let http = http_policy();
         let (input, _) = http_input(&http);

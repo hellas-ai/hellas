@@ -132,7 +132,8 @@ impl From<&NodeStoreError> for WorkRefused {
                 | GrantError::UnsupportedKey
                 | GrantError::UnsupportedRoot
                 | GrantError::Limits
-                | GrantError::InputWindow => C::Malformed,
+                | GrantError::InputWindow
+                | GrantError::OutputCap => C::Malformed,
             },
             NodeStoreError::Refused(refusal) => match refusal.why {
                 Why::Limit(_, Window::Held, _) | Why::Impossible(_, Window::Held, _) => {

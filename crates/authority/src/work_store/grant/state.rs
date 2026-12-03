@@ -48,7 +48,9 @@ pub struct State {
     unverified: BTreeMap<GrantId, (u64, u16)>,
 }
 /// Jobs a grant may settle without verified usage in one UTC day before it
-/// accepts no more until the day ends. A verified job does not reset it.
+/// accepts no more until the day ends. A verified job does not reset it, and
+/// each job in flight holds a place, so at most this many unverified jobs
+/// exist per grant per day and at most this many run at once.
 pub const MAX_UNVERIFIED_PER_DAY: u16 = 3;
 /// A verified overrun of the signed output cap quarantines a resource for
 /// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
@@ -643,15 +645,23 @@ impl State {
                 execution.replay(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
-                if !replay
-                    && self
+                // Jobs in flight may each still end unverified, so they hold a
+                // place in the day's allowance, as each holds an input token.
+                if !replay {
+                    let settled = self
                         .unverified
                         .get(&a.grant_id)
-                        .is_some_and(|(day, count)| {
-                            *day == Window::Day.id(now.0) && *count >= MAX_UNVERIFIED_PER_DAY
-                        })
-                {
-                    return Err(GrantError::Unverified.into());
+                        .filter(|(day, _)| *day == Window::Day.id(now.0))
+                        .map_or(0, |(_, count)| usize::from(*count));
+                    let in_flight: usize = self
+                        .channels
+                        .values()
+                        .filter(|c| c.funding.grant == a.grant_id)
+                        .map(|c| c.book.jobs().count())
+                        .sum();
+                    if settled + in_flight >= usize::from(MAX_UNVERIFIED_PER_DAY) {
+                        return Err(GrantError::Unverified.into());
+                    }
                 }
                 self.mount(a.grant_id, client)?;
                 verify(client.signer(), *client_signature, id)?;

@@ -30,6 +30,7 @@ pub enum FailureReason {
     Cancelled,
     ExecutionTimeout,
     OutputLimit,
+    /// The upstream was unreachable or failed before producing any response.
     Unavailable,
     /// The upstream refused the request itself (an HTTP 4xx before any
     /// output): the caller's error, not evidence against the provider.

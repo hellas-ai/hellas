@@ -65,7 +65,7 @@ pub async fn execute_responses_request(
         .await
         .map_err(|source| {
             telemetry.fail("transport_error");
-            FetchProviderError::failed(format!("{label} request failed: {source}"))
+            FetchProviderError::unavailable(format!("{label} request failed: {source}"))
         })?;
 
     let status = upstream.status();
@@ -87,7 +87,7 @@ pub async fn execute_responses_request(
         return Err(if status.is_client_error() {
             FetchProviderError::rejected(message)
         } else {
-            FetchProviderError::failed(message)
+            FetchProviderError::unavailable(message)
         });
     }
 

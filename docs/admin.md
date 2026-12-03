@@ -619,7 +619,9 @@ still have had all its input processed, so it is charged its output reservation 
 at least its own request size in input tokens; a vendor refusal of the request (HTTP
 4xx) is the caller's error and is charged one request. A grant whose jobs end without
 verified usage three times in a UTC day accepts no more that day; a verified job does
-not reset the count, and other grants of the resource are not affected. A metered
+not reset the count, each job in flight holds one of the three places, and other grants
+of the resource are not affected. A job that fails before the upstream produced any
+response (unreachable, or an HTTP 5xx) did no work and is charged one request. A metered
 HTTP request must use the resource's response cap, so it cannot cut usage off.
 
 Provisioning uses the client-side `machines --credential-source FILE

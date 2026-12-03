@@ -169,6 +169,24 @@ fn each_settings_value_admits_what_it_allows() {
             json!({"tools":[{"type":"code_interpreter","container":"cntr_1"}]}),
             [fixed(Fixed::AccountState); 3],
         ),
+        // Account references are refused wherever they are nested.
+        (
+            json!({"input":[{"type":"function_call_output","call_id":"a","output":[{"type":"input_file","file_id":"file-1"}]}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"tools":[{"type":"image_generation","input_image_mask":{"file_id":"file-1"}}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"x","extra":{"nested":[{"vector_store_ids":["vs_1"]}]}}]}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        // The caller's own schema may name a property `file_id`.
+        (
+            json!({"reasoning":low,"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"file_id":{"type":"string"}}},"strict":true}]}),
+            [ok, no, ok],
+        ),
         (
             json!({"tools":[{"type":"code_interpreter","container":{"type":"auto","file_ids":["file-1"]}}]}),
             [fixed(Fixed::AccountState); 3],

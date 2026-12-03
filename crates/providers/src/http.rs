@@ -250,10 +250,12 @@ impl HttpFetchProvider {
                     tokio::select! {
                         addresses = tokio::net::lookup_host((host, port)) => addresses,
                         () = self.context.sleep_until(deadline) => {
-                            return Err(fault("HTTPS DNS lookup timed out"));
+                            return Err(FetchProviderError::unavailable(
+                                "HTTPS DNS lookup timed out",
+                            ));
                         }
                     }
-                    .map_err(|_| fault("HTTPS DNS lookup failed"))?
+                    .map_err(|_| FetchProviderError::unavailable("HTTPS DNS lookup failed"))?
                     .take(65)
                     .collect()
                 }
@@ -298,7 +300,9 @@ impl HttpFetchProvider {
             .await
             .map_err(|_| {
                 trace.fail("transport_error");
-                fault("HTTPS transport or certificate verification failed")
+                FetchProviderError::unavailable(
+                    "HTTPS transport or certificate verification failed",
+                )
             })?;
         trace.status(response.status().as_u16());
         if !representation_length

@@ -357,10 +357,14 @@ impl ResponsesProjector {
         phase: fn(JsonValue) -> ProviderItem,
     ) -> Vec<OutputEvent> {
         let item = value.get("item").cloned().unwrap_or_default();
-        if let (Some(id), Some(kind)) = (
-            item.get("id").and_then(JsonValue::as_str),
-            item.get("type").and_then(JsonValue::as_str),
-        ) {
+        // The item type names the recipient's events, so it is bounded like them.
+        let Some(kind) = item.get("type").and_then(JsonValue::as_str).filter(|kind| {
+            (1..=64).contains(&kind.len())
+                && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }) else {
+            return Vec::new();
+        };
+        if let Some(id) = item.get("id").and_then(JsonValue::as_str) {
             self.carried.insert(id.to_owned(), kind.to_owned());
         }
         vec![OutputEvent::ProviderItem(phase(item))]

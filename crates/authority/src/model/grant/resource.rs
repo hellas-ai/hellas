@@ -227,7 +227,7 @@ impl HttpResource {
     }
 }
 
-fn request_encoding(request: &HttpFetchRequest) -> Result<Option<&str>, TemplateError> {
+pub(crate) fn request_encoding(request: &HttpFetchRequest) -> Result<Option<&str>, TemplateError> {
     let mut values = request
         .headers
         .iter()

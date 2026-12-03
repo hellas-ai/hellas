@@ -173,6 +173,43 @@ pub enum Fixed {
 /// containers; web search stays allowed and its input tokens are metered.
 pub const REFUSED_BUILT_IN_TOOLS: &[&str] = &[];
 
+/// Keys that name state held by the owner's vendor account, refused wherever
+/// they occur in a request: files, vector stores and connectors. A string
+/// `container` names an existing container; an `item_reference` names a
+/// stored item.
+pub const ACCOUNT_REFERENCE_KEYS: &[&str] =
+    &["file_id", "file_ids", "vector_store_ids", "connector_id"];
+
+/// Walks the whole request, except the caller's own JSON Schemas (a function
+/// tool's `parameters`, a format's `schema`), whose property names are not
+/// vendor fields.
+#[cfg(feature = "fetch")]
+fn refers_to_account(value: &Value) -> Result<(), Fixed> {
+    match value {
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("item_reference") {
+                return Err(Fixed::StoredState);
+            }
+            for (key, value) in object {
+                let set = !matches!(value, Value::Null | Value::Bool(false))
+                    && value.as_array().is_none_or(|items| !items.is_empty());
+                if set
+                    && (ACCOUNT_REFERENCE_KEYS.contains(&key.as_str())
+                        || key == "container" && value.is_string())
+                {
+                    return Err(Fixed::AccountState);
+                }
+                if !matches!(key.as_str(), "parameters" | "schema") {
+                    refers_to_account(value)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(refers_to_account),
+        _ => Ok(()),
+    }
+}
+
 /// How a request reaches the vendor, which decides what must already be
 /// neutral in the signed bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,40 +264,12 @@ pub fn check_fixed(
     ]
     .into_iter()
     .any(|key| set(request.get(key)))
-        || items("input").any(|item| kind(item).as_deref() == Some("item_reference"))
     {
         return Err(Fixed::StoredState);
     }
-    if items("input")
-        .flat_map(|item| {
-            item.get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .any(|part| set(part.get("file_id")))
-    {
-        return Err(Fixed::AccountState);
-    }
+    refers_to_account(&Value::Object(request.clone()))?;
     for tool in items("tools") {
-        let kind = kind(tool);
-        let container = tool.get("container");
-        let account_state = match kind.as_deref() {
-            Some("file_search") => true,
-            Some("code_interpreter") => {
-                container.is_some_and(Value::is_string)
-                    || container
-                        .and_then(|c| c.get("file_ids"))
-                        .and_then(Value::as_array)
-                        .is_some_and(|ids| !ids.is_empty())
-            }
-            Some("mcp") => set(tool.get("connector_id")),
-            _ => false,
-        };
-        if account_state {
-            return Err(Fixed::AccountState);
-        }
-        if kind.is_some_and(|kind| REFUSED_BUILT_IN_TOOLS.contains(&kind.as_str())) {
+        if kind(tool).is_some_and(|kind| REFUSED_BUILT_IN_TOOLS.contains(&kind.as_str())) {
             return Err(Fixed::RefusedTool);
         }
     }

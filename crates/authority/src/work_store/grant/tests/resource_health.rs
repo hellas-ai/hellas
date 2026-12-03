@@ -118,10 +118,30 @@ async fn unverified_results_pause_their_own_grant_and_a_success_does_not_reset_t
         );
         assert_eq!(
             error.to_string(),
-            "this grant had three jobs end without verified usage today; it accepts no more until the UTC day ends"
+            "this grant's jobs in flight and its jobs that ended without verified usage today reach three; it accepts more as jobs finish or the UTC day ends"
         );
         assert_eq!(node.snapshot(), before);
     }
+}
+
+/// Two unverified jobs settled, then several started at once: only one more
+/// is admitted, so no more than three can end unverified in the day.
+#[tokio::test]
+async fn jobs_in_flight_hold_places_in_the_daily_allowance() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = fixture(directory.path(), Profile::Responses).await;
+    for nonce in 1..=2 {
+        settle(&mut node, nonce, Usage::Unknown, true).await;
+    }
+    let started = node.proposal(FRIEND, ids::ALLOWANCE, 3);
+    node.accept(FRIEND, ids::FRIEND_GRANT, &started)
+        .await
+        .unwrap();
+    let concurrent = node.proposal(FRIEND, ids::ALLOWANCE, 4);
+    assert_err!(
+        node.accept(FRIEND, ids::FRIEND_GRANT, &concurrent).await,
+        NodeStoreError::Grant(GrantError::Unverified)
+    );
 }
 
 #[tokio::test]
