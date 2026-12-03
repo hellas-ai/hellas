@@ -1347,7 +1347,7 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
 
     store.content_store().close().await;
     drop(store);
-    let reopened = open(dir.path(), hellas_kernel::Side::B).await;
+    let mut reopened = open(dir.path(), hellas_kernel::Side::B).await;
     assert_eq!(
         reopened
             .state()
@@ -1365,6 +1365,36 @@ async fn concurrent_jobs_pay_once_each_and_survive_restart() {
             .map(|payment| payment.certificate.cumulative),
         Some(2 * PRICE),
     );
+
+    let through = channel
+        .deadlines(&first.authorization)
+        .unwrap()
+        .terminal
+        .get()
+        + channel.payment_terms().timing.evidence;
+    for (height, terminals) in [(through, 2), (through + 1, 1)] {
+        commit_all(
+            &mut reopened,
+            &[ChannelRecord::Anchored {
+                height,
+                payload: payload_at(height),
+                pending: None,
+                recent: true,
+            }],
+        )
+        .await;
+        assert_eq!(reopened.state().terminals().len(), terminals);
+    }
+    reopened.rotate().await.unwrap();
+    reopened.content_store().close().await;
+    drop(reopened);
+    let reopened = open(dir.path(), Side::B).await;
+    assert!(reopened.state().terminal_by_id(first.work_id).is_none());
+    assert_eq!(
+        reopened.state().last_payment(Side::A).unwrap().work_id,
+        second.work_id
+    );
+    assert_eq!(reopened.state().banked_cumulative(Side::A), 2 * PRICE);
 }
 
 // ── The defect this phase exists to prevent ───────────────────────────

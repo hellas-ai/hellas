@@ -213,14 +213,18 @@ async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() 
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _, expiring, lasting, request) =
         expiring_access(dir.path(), AccessTarget::Credential).await;
-    let bind = |store: &mut NodeStore, access, now| {
-        let delivery = Delivery::verify(store, access, &request, now)?;
-        store
-            .register_delivery(delivery, now)
-            .map_err(WorkRefused::from)
+    let bind = |store: &mut NodeStore, access: &Access, now| {
+        let delivery = Arc::new(Delivery::verify(store, access, &request, now)?);
+        let subject = access.caller(store, now)?.subject();
+        store.register_delivery(
+            subject,
+            crate::work_store::grant::delivery::DeliveryEntry::Work(Arc::downgrade(&delivery)),
+            now,
+        )?;
+        Ok::<_, WorkRefused>(delivery)
     };
     let now = UnixMillis(1000);
-    let responses: Vec<_> = (0..1024)
+    let responses: Vec<_> = (0..crate::work_store::grant::delivery::MAX_DELIVERIES_PER_SUBJECT)
         .map(|_| bind(&mut store, &expiring, now).unwrap())
         .collect();
     let Err(refused) = bind(&mut store, &lasting, now) else {

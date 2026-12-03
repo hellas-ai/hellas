@@ -1382,6 +1382,10 @@ pub struct ExecutionFacts {
     pub reported: bool,
 }
 impl ExecutionAttempt {
+    pub(crate) fn expired_before_acceptance(&self) -> bool {
+        matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.never_accepted())
+    }
+
     /// Bounded local inspection; does not open a session or modify markers.
     pub fn inspect(&self) -> Result<ExecutionFacts> {
         let receipt = self.read_receipt()?;
@@ -1393,7 +1397,9 @@ impl ExecutionAttempt {
                     purchase.has_target(),
                     purchase.has_proposal_intent(),
                     purchase.work_id(),
-                    if purchase.work_id().is_some() {
+                    if purchase.never_accepted() {
+                        Acceptance::Rejected
+                    } else if purchase.work_id().is_some() {
                         Acceptance::Accepted
                     } else {
                         Acceptance::Unknown

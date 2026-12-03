@@ -24,17 +24,46 @@ use hellas_rpc::pb::work::{
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The chain an offer allocator reads: dialled when first needed and kept
-/// while it answers.
+/// The provider's proof source. It is kept while its certified tip stays
+/// recent and advancing; a replacement must serve the last height used and
+/// the highest journal cursor an offer request relied on.
 pub(super) struct OfferChain {
-    client: tokio::sync::Mutex<(
-        tokio::sync::watch::Receiver<WorkSettings>,
-        Option<RemoteLightClient>,
-    )>,
+    source: tokio::sync::Mutex<OfferSource>,
     /// The highest provider journal cursor used by an offer request.
     min_height: AtomicU64,
     /// Bounds dialling and each anchor read.
     context: commonware_runtime::tokio::Context,
+}
+
+struct OfferSource {
+    settings: tokio::sync::watch::Receiver<WorkSettings>,
+    config: crate::work_config::WorkConfig,
+    client: Option<RemoteLightClient>,
+    health: hellas_channel::work::SourceHealth,
+    height: u64,
+}
+
+impl OfferSource {
+    async fn client(
+        &mut self,
+        context: &commonware_runtime::tokio::Context,
+        min_height: u64,
+    ) -> Result<RemoteLightClient, hellas_chain::QueryError> {
+        if self.settings.has_changed().unwrap_or(false) {
+            self.config = self.settings.borrow_and_update().chain.clone();
+            self.client = None;
+        }
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        self.config.chain.rotate_validators();
+        let deadline = context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
+        let floor = self.health.reconnect_floor(self.height).max(min_height);
+        let (client, _) =
+            crate::client_chain::connect_recent(&self.config, context, deadline, floor).await?;
+        self.client = Some(client.clone());
+        Ok(client)
+    }
 }
 
 impl OfferChain {
@@ -42,28 +71,53 @@ impl OfferChain {
         settings: tokio::sync::watch::Receiver<WorkSettings>,
         context: commonware_runtime::tokio::Context,
     ) -> Self {
+        let config = settings.borrow().chain.clone();
         Self {
-            client: tokio::sync::Mutex::new((settings, None)),
+            source: tokio::sync::Mutex::new(OfferSource {
+                settings,
+                config,
+                client: None,
+                health: Default::default(),
+                height: 0,
+            }),
             min_height: AtomicU64::new(0),
             context,
         }
     }
 
     async fn client(&self) -> Result<RemoteLightClient, hellas_chain::QueryError> {
-        let mut held = self.client.lock().await;
-        if held.0.has_changed().unwrap_or(false) {
-            held.1 = None;
-        }
-        let config = held.0.borrow_and_update().chain.clone();
-        if let Some(client) = held.1.as_ref() {
-            return Ok(client.clone());
-        }
-        let deadline = self.context.current() + hellas_channel::work::OBSERVATION_MAX_AGE;
         let min_height = self.min_height.load(Ordering::Relaxed);
-        let client =
-            crate::client_chain::connect_at(&config, &self.context, deadline, min_height).await?;
-        held.1 = Some(client.clone());
-        Ok(client)
+        self.source
+            .lock()
+            .await
+            .client(&self.context, min_height)
+            .await
+    }
+
+    /// The source and its certified tip. A source whose tip is old or has
+    /// stopped advancing is dropped; the reason reaches the buyer typed, as a
+    /// chain that is not ready. The tip is read outside the source lock, so a
+    /// slow source cannot hold up the anchor checks that share it.
+    async fn recent(
+        &self,
+    ) -> Result<(RemoteLightClient, crate::client_chain::CertifiedTip), WireStatus> {
+        let client = self.client().await.map_err(unavailable)?;
+        let tip = crate::client_chain::certified_tip(&client, &self.context)
+            .await
+            .map_err(unavailable)?;
+        let now = self.context.current();
+        let mut source = self.source.lock().await;
+        let refusal = match tip {
+            None => ChainNotReady::MissingBlocks.into_status(),
+            Some(tip) if !tip.recent(now) => ChainNotReady::StaleTip.into_status(),
+            Some(tip) if source.health.record(tip.height, tip.certified_at_ms, now) => {
+                source.height = tip.height;
+                return Ok((client, tip));
+            }
+            Some(_) => unavailable("offer source has stopped advancing"),
+        };
+        source.client = None;
+        Err(refusal)
     }
 
     /// A failed, empty or late read says nothing about the anchor: the source
@@ -97,19 +151,18 @@ impl OfferChain {
 
     /// Drops a client whose read failed, so the next offer dials afresh.
     async fn forget(&self) {
-        self.client.lock().await.1.take();
+        self.source.lock().await.client = None;
     }
 }
 
 pub(super) struct OfferAllocator {
     pub channels: Arc<Mutex<MountedChannels>>,
-    pub needs_restart: std::sync::atomic::AtomicBool,
     pub config: WorkRunnerConfig,
     pub chain: Arc<OfferChain>,
     pub authority: hellas_authority::node::NodeCoordinator,
     pub provider: hellas_rpc::ProviderEnrollmentBundle,
     pub settings: tokio::sync::watch::Receiver<WorkSettings>,
-    pub registry: Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>,
+    pub registry: OfferRegistry,
     pub adopt: tokio::sync::mpsc::Sender<SetupClock>,
     pub mount: MountedSetup,
 }
@@ -120,10 +173,20 @@ type OfferCall = (
     oneshot::Sender<Result<RequestOfferResponse, WireStatus>>,
 );
 
+enum Allocation {
+    Reply(RequestOfferResponse),
+    Write(Box<Offer>, tokio::sync::mpsc::OwnedPermit<SetupClock>),
+}
+
+type Worker = (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), MountError>>,
+);
+
 pub(super) struct AutomaticOffers {
     calls: tokio::sync::mpsc::Sender<OfferCall>,
-    worker: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
-    registry: Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>,
+    worker: Mutex<Option<Worker>>,
+    registry: OfferRegistry,
 }
 
 impl std::fmt::Debug for AutomaticOffers {
@@ -146,16 +209,32 @@ impl AutomaticOffers {
                         Some((request, context, reply)) => {
                             // Once accepted, finish durable allocation even if the
                             // RPC caller disconnects. Only this worker allocates.
-                            let result = Box::pin(allocator.request(request, context, &allocator.mount)).await;
-                            if result.is_err() {
-                                allocator.chain.forget().await;
-                            }
+                            let result = match Box::pin(allocator.request(request, context)).await {
+                                Ok(Allocation::Reply(response)) => Ok(response),
+                                Ok(Allocation::Write(offer, adoption)) => {
+                                    match Box::pin(allocator.write(*offer, adoption)).await {
+                                        Ok(_) if allocator.adopt.is_closed() => Err(unavailable("paid observer stopped")),
+                                        Ok(offer) => granted(&offer),
+                                        Err(error) => {
+                                            let _ = reply.send(Err(unavailable(&error)));
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                Err(status) => {
+                                    if status.code() == hellas_wire::WireCode::Unavailable {
+                                        allocator.chain.forget().await;
+                                    }
+                                    Err(status)
+                                }
+                            };
                             let _ = reply.send(result);
                         }
                         None => break,
                     },
                 }
             }
+            Ok(())
         });
         Self {
             calls,
@@ -176,14 +255,21 @@ impl AutomaticOffers {
         answer.await.map_err(unavailable)?
     }
 
+    pub async fn stopped(&self) {
+        self.calls.closed().await;
+    }
+
     pub async fn shutdown(&self) -> Result<(), MountError> {
         let worker = self.worker.lock().map_err(|_| MountError::Poisoned)?.take();
-        if let Some((stop, task)) = worker {
-            let _ = stop.send(());
-            task.await.map_err(MountError::OfferWorker)?;
-        }
+        let result = match worker {
+            Some((stop, task)) => {
+                let _ = stop.send(());
+                task.await.map_err(MountError::OfferWorker)?
+            }
+            None => Ok(()),
+        };
         self.registry.lock().await.clear();
-        Ok(())
+        result
     }
 }
 
@@ -196,13 +282,13 @@ fn invalid() -> WireStatus {
 fn unavailable(error: impl std::fmt::Display) -> WireStatus {
     WireStatus::new(hellas_wire::WireCode::Unavailable, error.to_string())
 }
-fn refused(refusal: OfferRefusal) -> Result<RequestOfferResponse, WireStatus> {
-    Ok(RequestOfferResponse {
+fn refused(refusal: OfferRefusal) -> Result<Allocation, WireStatus> {
+    Ok(Allocation::Reply(RequestOfferResponse {
         outcome: Some(Outcome::Refused(refusal.to_wire().map_err(unavailable)?)),
-    })
+    }))
 }
 /// The terms refused by `by`'s limits, logged as this provider reads it.
-fn refused_terms(by: Side, refusal: TermsRefusal) -> Result<RequestOfferResponse, WireStatus> {
+fn refused_terms(by: Side, refusal: TermsRefusal) -> Result<Allocation, WireStatus> {
     let terms = TermsRefused { by, refusal };
     debug!(refusal = %terms.read_by(Side::B), "offer terms refused");
     refused(OfferRefusal::Terms(terms))
@@ -220,7 +306,7 @@ fn quote(
     terms: &ChannelTerms,
     observed_height: BlockHeight,
     input_count: usize,
-) -> Result<RequestOfferResponse, WireStatus> {
+) -> Result<Allocation, WireStatus> {
     let required = terms
         .funding_value(
             Side::A,
@@ -234,7 +320,7 @@ fn quote(
         hellas_authority::model::grant::records::MAX_OFFER_BYTES,
     )
     .map_err(unavailable)?;
-    Ok(RequestOfferResponse {
+    Ok(Allocation::Reply(RequestOfferResponse {
         outcome: Some(Outcome::Quote(Quote {
             provider_channel_policy: bytes,
             channel_terms: hellas_channel::model::work::encode_kernel(terms),
@@ -242,7 +328,7 @@ fn quote(
             input_count: u32::try_from(input_count).map_err(|_| invalid())?,
             funding_value: required,
         })),
-    })
+    }))
 }
 
 fn offer_is_live(
@@ -301,18 +387,11 @@ async fn journal_height(
 }
 
 impl OfferAllocator {
-    pub async fn request(
+    async fn request(
         &self,
         request: RequestOfferRequest,
         context: TransportContext,
-        mount: &MountedSetup,
-    ) -> Result<RequestOfferResponse, WireStatus> {
-        if self
-            .needs_restart
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(unavailable("offer allocation requires journal recovery"));
-        }
+    ) -> Result<Allocation, WireStatus> {
         let peer = context.vouched_peer().ok_or_else(invalid)?.0;
         let exporter = context.open_exporter.ok_or_else(invalid)?;
         let principal: [u8; 33] = request
@@ -359,9 +438,9 @@ impl OfferAllocator {
         )
         .map_err(|_| invalid())?;
 
-        // Serialize policy selection, reservation and adoption. A runner tick can
-        // advance a journal while this lock prevents a second allocation.
-        let mut registry = self.registry.lock().await;
+        // This worker alone allocates. The observer can retire entries while
+        // these reads are in flight.
+        let registry: Vec<_> = self.registry.lock().await.values().cloned().collect();
         let current = self.authority.paid_policy().await.map_err(unavailable)?;
         let Some(current) = current else {
             return refused(OfferRefusal::NoPolicy);
@@ -375,14 +454,11 @@ impl OfferAllocator {
         {
             return Err(unavailable("offer lifetime exceeds chain maximum"));
         }
-        let chain = self.chain.client().await.map_err(unavailable)?;
-        let tip = crate::client_chain::certified_tip(&chain, &self.config.context)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| ChainNotReady::MissingBlocks.into_status())?;
+        let (chain, tip) = self.chain.recent().await?;
         let mut held = Vec::with_capacity(registry.len());
         let mut open = 0;
-        for service in registry.values() {
+        let mut peer_has_unopened_offer = false;
+        for service in registry {
             let query = service
                 .query()
                 .await
@@ -404,6 +480,10 @@ impl OfferAllocator {
                     .bundle()
                     .ok_or_else(|| unavailable("offer journal has no proposal"))?;
                 open += 1;
+                let (owner_peer, offer) = state
+                    .offer()
+                    .ok_or_else(|| unavailable("missing retained offer"))?;
+                peer_has_unopened_offer |= *owner_peer == peer && snapshot.edge().is_none();
                 let payer = bundle.parties().get(Side::A);
                 if payer.owner().to_bytes() == principal || payer.signer().to_bytes() == key {
                     if payer.owner().to_bytes() != principal || payer.signer().to_bytes() != key {
@@ -413,9 +493,6 @@ impl OfferAllocator {
                     if !current.enabled && snapshot.edge().is_none() {
                         return refused(OfferRefusal::NoPolicy);
                     }
-                    let (_, offer) = state
-                        .offer()
-                        .ok_or_else(|| unavailable("missing retained offer"))?;
                     if request.quoted_terms.is_empty() {
                         return quote(
                             &offer.offer().policy,
@@ -431,7 +508,7 @@ impl OfferAllocator {
                     {
                         return Err(invalid());
                     }
-                    return granted(offer);
+                    return granted(offer).map(Allocation::Reply);
                 }
                 held.push(state);
             }
@@ -449,7 +526,9 @@ impl OfferAllocator {
         } else {
             Some(ChannelTerms::decode_exact(&request.quoted_terms).map_err(|_| invalid())?)
         };
-        if open >= current.policy.offers.max_open_offers {
+        // A vouched peer holds at most one unopened offer, so one peer cannot
+        // take every open offer slot and the coins reserved behind them.
+        if peer_has_unopened_offer || open >= current.policy.offers.max_open_offers {
             return refused(OfferRefusal::OfferLimit);
         }
         let now = BlockHeight::new(tip.height);
@@ -535,7 +614,7 @@ impl OfferAllocator {
                 .chain(coins.iter().copied())
                 .collect();
             let mut after = None;
-            loop {
+            for _ in 0..crate::coin_owner::MAX_FUNDING_PAGES {
                 let page = chain
                     .get_holdings(provider_node.into(), after)
                     .await
@@ -566,10 +645,13 @@ impl OfferAllocator {
                 }
                 after = page.next_holdings();
                 if after.is_none() {
-                    return refused(OfferRefusal::NoFundingAvailable {
-                        required: b_required,
-                    });
+                    break;
                 }
+            }
+            if provider_coins.is_empty() {
+                return refused(OfferRefusal::NoFundingAvailable {
+                    required: b_required,
+                });
             }
         }
         let input_count = a_count + provider_coins.len();
@@ -642,51 +724,53 @@ impl OfferAllocator {
         );
         let proposal =
             ChannelSetup::offer(self.config.network(), allocation, terms).map_err(unavailable)?;
-        let adoption = self.adopt.try_reserve().map_err(unavailable)?;
-        let addresses = self.settings.borrow().addresses.clone();
-        let provisioned = provision_offer(
+        let adoption = self
+            .adopt
+            .clone()
+            .try_reserve_owned()
+            .map_err(unavailable)?;
+        self.authority
+            .check_provider(&self.provider)
+            .await
+            .map_err(unavailable)?;
+        let offer = Offer::plan(
             ProvisionOptions {
-                network: self.config.network(),
                 proposal,
                 journal_root: self.config.journal_root(),
                 policy,
                 peer,
                 settlement_key: self.config.settlement_key.clone(),
                 provider: self.provider.clone(),
-                addresses,
+                addresses: self.settings.borrow().addresses.clone(),
             },
-            &self.authority,
             &held,
-            &self.needs_restart,
         )
-        .await
         .map_err(unavailable)?;
-        let store = SetupStore::open(
-            &self.config.journal_root(),
-            self.config.network(),
-            provisioned.setup_id,
-            Side::B,
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .map_err(unavailable)?;
-        let (clock, service, _) =
-            WorkRunner::adopt_setup(&self.config, store, mount).map_err(unavailable)?;
-        registry.insert(provisioned.setup_id, service);
+        Ok(Allocation::Write(Box::new(offer), adoption))
+    }
+
+    // Once the journal write begins, recovery must account for this reservation
+    // before any other request can be served.
+    async fn write(
+        &self,
+        offer: Offer,
+        adoption: tokio::sync::mpsc::OwnedPermit<SetupClock>,
+    ) -> Result<SignedPaidOffer, MountError> {
+        let (store, signed) = offer
+            .journal()
+            .await
+            .map_err(|error| MountError::OfferAllocation(Box::new(error)))?;
+        let (clock, service, _) = WorkRunner::adopt_setup(&self.config, store, &self.mount)
+            .map_err(|error| MountError::OfferAllocation(Box::new(error)))?;
+        self.registry.lock().await.insert(clock.setup_id, service);
         adoption.send(clock);
-        if self.adopt.is_closed() {
-            return Err(unavailable("paid observer stopped"));
-        }
-        self.needs_restart
-            .store(false, std::sync::atomic::Ordering::Release);
-        granted(&provisioned.offer)
+        Ok(signed)
     }
 }
 
 #[derive(Clone)]
 struct ProvisionOptions {
     proposal: ChannelSetup,
-    network: NetworkId,
     journal_root: StoreLocation,
     policy: ProviderChannelPolicy,
     peer: [u8; 32],
@@ -695,32 +779,16 @@ struct ProvisionOptions {
     addresses: Vec<String>,
 }
 
-async fn provision_offer(
-    options: ProvisionOptions,
-    authority: &hellas_authority::node::NodeCoordinator,
-    held: &[SetupState],
-    write_started: &std::sync::atomic::AtomicBool,
-) -> Result<Provisioned> {
-    authority.check_provider(&options.provider).await?;
-    let offer = Offer::plan(options, held)?;
-    offer.journal(write_started).await
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Provisioned {
-    setup_id: SetupId,
-    offer: SignedPaidOffer,
-}
-
 /// A planned offer held until its setup journal records it.
 struct Offer {
-    options: ProvisionOptions,
-    proposal: ChannelSetup,
+    journal_root: StoreLocation,
+    peer: [u8; 32],
+    signed: SignedPaidOffer,
 }
 
 impl Offer {
     fn plan(options: ProvisionOptions, held: &[SetupState]) -> Result<Self> {
-        let proposal = options.proposal.clone();
+        let proposal = options.proposal;
         for state in held {
             if state.setup_id() == proposal.setup_id() {
                 return Err(ProvisionError::SetupCollision(proposal.setup_id()));
@@ -739,15 +807,6 @@ impl Offer {
                 });
             }
         }
-        Ok(Self { options, proposal })
-    }
-
-    async fn journal(self, write_started: &std::sync::atomic::AtomicBool) -> Result<Provisioned> {
-        let Self { options, proposal } = self;
-        let setup_id = proposal.setup_id();
-        let network = options.network;
-        let journal_root = options.journal_root;
-        let peer = options.peer;
         let offer = SignedPaidOffer::sign(
             hellas_channel::model::offer::PaidOffer {
                 provider: options.provider,
@@ -757,9 +816,21 @@ impl Offer {
             },
             &options.settlement_key,
         )?;
-        // A failed open, append or replay can leave a committed reservation.
-        // Preflight reads and signatures above this boundary cannot do so.
-        write_started.store(true, std::sync::atomic::Ordering::Release);
+        Ok(Self {
+            journal_root: options.journal_root,
+            peer: options.peer,
+            signed: offer,
+        })
+    }
+
+    async fn journal(self) -> Result<(SetupStore, SignedPaidOffer)> {
+        let Self {
+            journal_root,
+            peer,
+            signed: offer,
+        } = self;
+        let setup_id = offer.offer().proposal.setup_id();
+        let network = offer.offer().proposal.network();
         {
             let mut store = open_provider_journal(&journal_root, network, setup_id).await?;
             let written = store
@@ -778,7 +849,7 @@ impl Offer {
 
         // Reopen with the same replay and signature checks used at startup.
         let reopened = open_provider_journal(&journal_root, network, setup_id).await?;
-        let state = reopened.into_state().await;
+        let state = reopened.state();
         if state.revision() != Some(1) {
             return Err(ProvisionError::JournalReplay {
                 root: journal_root.into_path_buf(),
@@ -789,7 +860,7 @@ impl Offer {
             .offer()
             .map(|(_, offer)| offer.clone())
             .ok_or(ProvisionError::MissingProposal(setup_id))?;
-        Ok(Provisioned { setup_id, offer })
+        Ok((reopened, offer))
     }
 }
 
@@ -811,8 +882,6 @@ enum ProvisionError {
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error(transparent)]
-    Authority(#[from] hellas_authority::work_store::grant::NodeStoreError),
-    #[error(transparent)]
     Offer(#[from] hellas_channel::model::offer::PaidOfferError),
     #[error("provider setup {} has no retained revision", hex::encode(.0.to_bytes()))]
     MissingProposal(SetupId),
@@ -827,14 +896,6 @@ enum ProvisionError {
         root: PathBuf,
         source: hellas_channel::work_store::WorkStoreError,
     },
-    #[error(transparent)]
-    Setup(#[from] hellas_channel::work_handshake::SetupExchangeError),
-    #[error(transparent)]
-    Query(#[from] hellas_chain::QueryError),
-    #[error(transparent)]
-    Config(#[from] crate::work_config::WorkConfigError),
-    #[error(transparent)]
-    BlockSource(#[from] hellas_channel::work_close::BlockSourceError),
 }
 
 #[cfg(test)]

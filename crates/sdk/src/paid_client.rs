@@ -1861,24 +1861,41 @@ impl OpenIntent<'_> {
             // Retained journals can already depend on a height a fast validator
             // has not reached. Establish that floor before a source is chosen;
             // recovery reads below it would only be refused by the same guard.
-            let setups =
-                offer::RetainedSetups::discover(&journal_root, config.network(), args.provider)
-                    .await?;
+            let setups = offer::RetainedSetups::discover(args).await?;
+            setups.retire_settled(args, owner).await?;
             let floor = setups
                 .floor()
                 .map(|height| height.max(self.channels.map_or(0, |channels| channels.floor())));
-            let remote =
-                crate::client_chain::connect_at(config, context, open.at, floor.unwrap_or(0))
-                    .await?;
-            open.chain = Some(remote.clone());
-            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
-            let retained = setups.select(&chain).await?;
-            let (store, signed) = match retained {
+            let retained = match floor {
+                Some(floor) => {
+                    let remote =
+                        crate::client_chain::connect_at(config, context, open.at, floor).await?;
+                    open.chain = Some(remote.clone());
+                    let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
+                    setups
+                        .select(&chain)
+                        .await?
+                        .map(|(store, offer)| (remote, store, offer))
+                }
+                None => None,
+            };
+            let (remote, store, signed) = match retained {
                 Some(retained) => retained,
                 None if !self.allow_funding => {
                     return Err(PaidClientError::NoRetainedChannel);
                 }
                 None => {
+                    // Funding decisions rest on a recent certified tip at or
+                    // above the journal floor; the quote's own height is waited
+                    // for at each tip below.
+                    let (remote, _) = crate::client_chain::connect_recent(
+                        config,
+                        context,
+                        open.at,
+                        floor.unwrap_or(0),
+                    )
+                    .await?;
+                    open.chain = Some(remote.clone());
                     // A quote the caller kept is used only if it can still fund a
                     // channel; one of a setup that has since ended, or one past its
                     // horizon, gives way to a fresh quote.
@@ -1939,9 +1956,10 @@ impl OpenIntent<'_> {
                         &Secp256k1Verifier::new(),
                     )
                     .await?;
-                    (store, signed)
+                    (remote, store, signed)
                 }
             };
+            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
             Ok((
                 Box::new(SelectedSetup {
                     store,

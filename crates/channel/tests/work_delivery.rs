@@ -1217,10 +1217,8 @@ async fn disconnect_before_the_terminal_can_charge_only_the_workers_local_credit
     observe_service(&service, deadline + 1, None).await;
     service
         .with_state(|state| {
-            assert!(matches!(
-                state.terminal_by_id(id).unwrap().outcome,
-                TerminalOutcome::ReleasedUnpaid { price: PRICE, .. }
-            ));
+            assert!(state.job_by_id(id).is_none());
+            assert!(state.terminal_by_id(id).is_none());
             assert_eq!(
                 state.ledger(hellas_kernel::Side::A).released_unpaid(),
                 PRICE

@@ -40,7 +40,51 @@ pub async fn connect_at(
     min_height: u64,
 ) -> Result<RemoteLightClient, QueryError> {
     // Boxed: selection is reached from deep inside session and watcher futures.
-    Box::pin(select_source(config, context, deadline, min_height)).await
+    let (client, ()) = Box::pin(select_source(
+        config,
+        context,
+        deadline,
+        |client| async move {
+            let height = applied_height(&client).await?;
+            if height < min_height {
+                return Err(QueryError::StateUnavailable(format!(
+                    "applied state is at height {height} but the journal requires {min_height}"
+                )));
+            }
+            Ok((client, ()))
+        },
+    ))
+    .await?;
+    Ok(client)
+}
+
+/// Selects a source whose applied certified tip is recent and at or above
+/// `floor`, for decisions that funding rests on.
+pub(crate) async fn connect_recent(
+    config: &WorkConfig,
+    context: &commonware_runtime::tokio::Context,
+    deadline: SystemTime,
+    floor: u64,
+) -> Result<(RemoteLightClient, CertifiedTip), QueryError> {
+    Box::pin(select_source(
+        config,
+        context,
+        deadline,
+        |client| async move {
+            let tip = certified_tip(&client, context)
+                .await?
+                .filter(|tip| tip.recent(context.current()))
+                .ok_or_else(|| QueryError::StateUnavailable("no recent certified tip".into()))?;
+            if tip.height < floor {
+                return Err(QueryError::StateUnavailable(format!(
+                    "chain is at height {} but funding requires {floor}",
+                    tip.height
+                )));
+            }
+            Ok((client, tip))
+        },
+    ))
+    .await
 }
 
 pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, QueryError> {
@@ -51,12 +95,12 @@ pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, Qu
         .ok_or_else(|| QueryError::StateUnavailable("chain has no applied checkpoint".into()))
 }
 
-async fn select_source(
+async fn select_source<T, F: Future<Output = Result<(RemoteLightClient, T), QueryError>>>(
     config: &WorkConfig,
     context: &commonware_runtime::tokio::Context,
     deadline: SystemTime,
-    min_height: u64,
-) -> Result<RemoteLightClient, QueryError> {
+    check: impl Fn(RemoteLightClient) -> F + Sync,
+) -> Result<(RemoteLightClient, T), QueryError> {
     let verifier = Arc::new(
         hellas_chain::proof_verify::ProofVerifier::for_profile(&config.chain).map_err(invalid)?,
     );
@@ -70,6 +114,7 @@ async fn select_source(
         let attempts = futures::stream::iter(config.chain.validators().iter().cloned())
             .map(|url| {
                 let verifier = Arc::clone(&verifier);
+                let check = &check;
                 let attempt = async move {
                     let client = RemoteLightClient::connect(url, verifier).await?;
                     // Unauthenticated, used only to explain a mismatch: proofs
@@ -77,13 +122,7 @@ async fn select_source(
                     if client.get_consensus_info().await?.network_id != config.chain.network_id() {
                         return Err(invalid(stale_reason(config)));
                     }
-                    let height = applied_height(&client).await?;
-                    if height < min_height {
-                        return Err(QueryError::StateUnavailable(format!(
-                            "applied state is at height {height} but the journal requires {min_height}"
-                        )));
-                    }
-                    Ok(client)
+                    check(client).await
                 };
                 async move {
                     tokio::select! {
@@ -108,7 +147,9 @@ async fn select_source(
                 // A later reply can report a higher tip simply because it took
                 // longer. Use the first authenticated source; channel reads
                 // enforce their own advancing-height and freshness bounds.
-                Some(Ok(client)) => return Ok(client.with_validators(config.chain.validators())),
+                Some(Ok((client, value))) => {
+                    return Ok((client.with_validators(config.chain.validators()), value));
+                }
                 Some(Err(QueryError::Remote(error))) => {
                     reason = error.clone();
                     invalid_source = Some(error);
@@ -196,11 +237,20 @@ where
     }
 }
 
-/// The latest certified tip, and the block interval below it when the tip
-/// itself is recent enough to judge offered terms by.
+/// The latest applied certified tip, and the block interval below it when
+/// the tip itself is recent enough to judge offered terms by. The source can
+/// serve object proofs at this height.
 pub(crate) struct CertifiedTip {
     pub(crate) height: u64,
+    pub(crate) certified_at_ms: u64,
     pub(crate) rate: Result<BlockRate, ChainNotReady>,
+}
+
+impl CertifiedTip {
+    /// An old certificate cannot authorize funding at the height it names.
+    pub(crate) fn recent(&self, now: SystemTime) -> bool {
+        hellas_channel::work::certified_recent(self.certified_at_ms, now)
+    }
 }
 
 pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
@@ -217,7 +267,11 @@ pub(crate) async fn certified_tip<C: hellas_chain::LightClient>(
     } else {
         Err(ChainNotReady::StaleTip)
     };
-    Ok(Some(CertifiedTip { height, rate }))
+    Ok(Some(CertifiedTip {
+        height,
+        certified_at_ms: stamp,
+        rate,
+    }))
 }
 
 /// The faster of two adjoining certified intervals sizes the offer. A single
@@ -287,7 +341,13 @@ fn certified_stamp<C: hellas_chain::LightClient>(
     query: hellas_chain::FinalizedBlockQuery,
 ) -> futures::future::BoxFuture<'_, Result<Option<(u64, u64)>, QueryError>> {
     Box::pin(async move {
-        let block = match chain.get_finalized_block(query).await {
+        let block = match query {
+            hellas_chain::FinalizedBlockQuery::Latest => {
+                chain.get_applied_finalized_block(query).await
+            }
+            _ => chain.get_finalized_block(query).await,
+        };
+        let block = match block {
             Ok(Some(block)) => block,
             Ok(None) | Err(QueryError::FinalityProofUnavailable { .. }) => return Ok(None),
             Err(error) if waiting_for_state(&error) => return Ok(None),
@@ -306,6 +366,16 @@ fn certified_stamp<C: hellas_chain::LightClient>(
 #[cfg(test)]
 mod tests {
     use super::BlockRate;
+
+    #[test]
+    fn an_old_certificate_cannot_authorize_funding_at_the_quoted_height() {
+        let tip = super::CertifiedTip {
+            height: 100,
+            certified_at_ms: 1,
+            rate: Err(hellas_channel::model::acceptance::ChainNotReady::StaleTip),
+        };
+        assert!(!tip.recent(hellas_channel::test_support::current()));
+    }
 
     #[test]
     fn a_leading_tip_does_not_shorten_the_automatic_response_window() {

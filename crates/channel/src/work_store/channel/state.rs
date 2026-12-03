@@ -85,7 +85,7 @@ impl Channel<PaymentFunding> {
                 edge_consumed: None,
                 settlement: None,
                 retained_roots: BTreeMap::new(),
-                contest_jobs: BTreeMap::new(),
+                pruned_losses: [0; 2],
                 result_witnesses: BTreeMap::new(),
                 violation: [None, None],
             },
@@ -230,17 +230,24 @@ impl Channel<PaymentFunding> {
                 }
             }
         }
-        let mut losses = [0_u64; 2];
-        for (id, (authorization, signatures)) in &self.funding.contest_jobs {
-            let eligible = self
-                .pending()
-                .is_some_and(|r| self.contest_job_eligible(authorization, &r));
-            if !eligible
-                || Side::ALL.into_iter().any(|s| {
+        let mut losses = self.funding.pruned_losses;
+        for (id, terminal) in &self.book.terminals {
+            let proposal = &terminal.proposal;
+            let auth = &proposal.authorization;
+            let payer = auth.worker.other();
+            self.check_authorization(auth, &[], true)?;
+            if work_id(self.channel(), auth) != *id
+                || ((terminal.phase != JobPhase::HalfSigned) != proposal.worker_signature.is_some())
+                || !verifier.verify_sig(
+                    proposal.payer_signature,
+                    self.channel().signer(payer),
+                    self.channel().job_consent(*id, payer),
+                )
+                || proposal.worker_signature.is_some_and(|sig| {
                     !verifier.verify_sig(
-                        signatures[s.index()],
-                        self.channel().signer(s),
-                        self.channel().job_consent(*id, s),
+                        sig,
+                        self.channel().signer(auth.worker),
+                        self.channel().job_consent(*id, auth.worker),
                     )
                 })
             {
@@ -273,7 +280,9 @@ impl Channel<PaymentFunding> {
                 });
             }
             if let TerminalOutcome::ReleasedUnpaid { payer, price, .. } = &terminal.outcome {
-                if terminal.phase != JobPhase::Delivered {
+                if terminal.phase != JobPhase::Delivered
+                    || terminal.proposal.authorization.price != *price
+                {
                     return Err(ChannelStateError::Malformed);
                 }
                 losses[payer.index()] = losses[payer.index()].saturating_add(*price);
@@ -288,14 +297,21 @@ impl Channel<PaymentFunding> {
             } = &terminal.outcome
             {
                 let (result, signature) = **signed_result;
-                if result.outcome != WorkResultOutcome::Finished
+                let certificate_digest = certificate.digest(self.network());
+                let received_result = result_digest(self.channel(), &result);
+                if certificate.edge != self.channel().edge()
+                    || certificate.terms_hash != self.channel().payment_terms_hash()
+                    || certificate.cumulative < terminal.proposal.authorization.price
+                    || certificate.payer != terminal.proposal.authorization.worker.other()
+                    || result.outcome != WorkResultOutcome::Finished
                     || result.work_id != terminal.work_id
                     || binding.work_id != terminal.work_id
-                    || binding.result_digest != result_digest(&self.funding.channel, &result)
+                    || binding.result_digest != received_result
+                    || binding.certificate_digest != certificate_digest
                     || !verifier.verify_sig(
                         signature,
                         self.channel().signer(certificate.payer.other()),
-                        signing_hash(result_digest(&self.funding.channel, &result)),
+                        signing_hash(received_result),
                     )
                 {
                     return Err(ChannelStateError::WrongChannel {
@@ -308,11 +324,7 @@ impl Channel<PaymentFunding> {
                         *binding_signature,
                         signing_hash(payment_binding_digest(&self.funding.channel, binding)),
                     ),
-                    (
-                        "certificate",
-                        *certificate_signature,
-                        certificate.digest(self.network()),
-                    ),
+                    ("certificate", *certificate_signature, certificate_digest),
                 ] {
                     if !verifier.verify_sig(
                         signature,
@@ -479,7 +491,7 @@ impl Channel<PaymentFunding> {
         self.book.terminals.get(&work_id)
     }
 
-    /// Iterates the append-only terminal archive in deterministic order.
+    /// Iterates the retained terminals in deterministic order.
     pub fn terminals(&self) -> impl ExactSizeIterator<Item = &JobTerminal> {
         self.book.terminals.values()
     }
@@ -968,11 +980,6 @@ impl Channel<PaymentFunding> {
                 {
                     return Err(ChannelStateError::Malformed);
                 }
-                let unaccepted = self
-                    .book
-                    .jobs
-                    .get(work_id)
-                    .is_some_and(|job| job.provider_signature.is_none());
                 let applied = self.apply_terminated(*work_id, outcome, verifier)?;
                 if applied == Applied::Changed
                     && !defer
@@ -980,11 +987,13 @@ impl Channel<PaymentFunding> {
                 {
                     self.confirm_payments(certificate.payer);
                 }
-                if !self.funding.contest_jobs.contains_key(work_id) {
-                    self.funding.result_witnesses.remove(work_id);
-                }
-                if unaccepted {
-                    self.funding.retained_roots.remove(work_id);
+                if let Some(terminal) = self.book.terminals.get(work_id) {
+                    if terminal.phase == JobPhase::HalfSigned {
+                        self.funding.retained_roots.remove(work_id);
+                    }
+                    if !self.can_witness_terminal(&terminal.proposal.authorization) {
+                        self.funding.result_witnesses.remove(work_id);
+                    }
                 }
                 Ok(applied)
             }
@@ -1076,15 +1085,6 @@ impl Channel<PaymentFunding> {
                 _ => return Err(ChannelStateError::Malformed),
             }
         }
-        if self.pending().is_none()
-            && let Some(record) = pending
-        {
-            self.funding.contest_jobs = self
-                .jobs()
-                .filter(|job| self.contest_job_eligible(&job.authorization, &record))
-                .filter_map(|job| Self::signed_job(job).map(|signed| (job.work_id, signed)))
-                .collect();
-        }
         let payer = self.side.other();
         let advanced = height > self.cursor().0;
         self.funding.cursor = (height, *payload);
@@ -1093,10 +1093,54 @@ impl Channel<PaymentFunding> {
         if advanced && recent {
             self.confirm_payments(payer);
         }
+        if advanced || changed {
+            self.prune_terminals(height)?;
+        }
         if pending.is_none() && self.funding.edge_consumed.is_some() {
             self.funding.close_responded = None;
         }
         Ok(if changed { Applied::Changed } else { applied })
+    }
+
+    fn prune_terminals(&mut self, height: u64) -> Result<(), ChannelStateError> {
+        let banked = Side::ALL.map(|payer| self.banked_cumulative(payer));
+        let mut expired = Vec::new();
+        for (&id, terminal) in &self.book.terminals {
+            let deadlines = self.channel().deadlines(&terminal.proposal.authorization)?;
+            let evidence_through = deadlines
+                .terminal
+                .get()
+                .saturating_add(self.channel().payment_terms().timing.evidence);
+            if height <= evidence_through {
+                if !self.can_witness_terminal(&terminal.proposal.authorization) {
+                    self.funding.result_witnesses.remove(&id);
+                }
+                continue;
+            }
+            self.funding.result_witnesses.remove(&id);
+            self.funding.retained_roots.remove(&id);
+            if height <= deadlines.payment.get() {
+                continue;
+            }
+            match &terminal.outcome {
+                // Higher receipts must remain available for Raise or Agreed until covered.
+                TerminalOutcome::Certified { certificate, .. }
+                    if certificate.cumulative >= banked[certificate.payer.index()] =>
+                {
+                    continue;
+                }
+                TerminalOutcome::ReleasedUnpaid { payer, price, .. } => {
+                    let loss = &mut self.funding.pruned_losses[payer.index()];
+                    *loss = loss.saturating_add(*price);
+                }
+                _ => {}
+            }
+            expired.push(id);
+        }
+        for id in expired {
+            self.book.terminals.remove(&id);
+        }
+        Ok(())
     }
 
     /// Whether a certified read at `height` may move this journal's
@@ -1361,40 +1405,26 @@ impl Channel<PaymentFunding> {
     }
 
     fn receipt_outcomes(&self, evidence: &SettlementEvidence) -> Vec<(Digest, ReceiptSettlement)> {
-        let mut receipts: Vec<_> = self
-            .book
+        self.book
             .terminals
             .values()
-            .filter_map(|job| match &job.outcome {
-                TerminalOutcome::Certified { certificate, .. } => Some((
-                    certificate.payer.index(),
-                    certificate.cumulative,
-                    job.work_id,
-                )),
-                _ => None,
-            })
-            .collect();
-        receipts.sort_unstable();
-        let mut previous = [0; 2];
-        receipts
-            .into_iter()
-            .map(|(lane, cumulative, work)| {
-                let amount = cumulative - previous[lane];
-                let paid = evidence.lanes[lane]
-                    .saturating_sub(previous[lane])
-                    .min(amount);
-                previous[lane] = cumulative;
-                (
-                    work,
-                    if paid == amount {
-                        ReceiptSettlement::Paid { amount }
-                    } else {
-                        ReceiptSettlement::SettledShort {
-                            paid,
-                            shortfall: amount - paid,
-                        }
-                    },
-                )
+            .filter_map(|job| {
+                let TerminalOutcome::Certified { certificate, .. } = &job.outcome else {
+                    return None;
+                };
+                let price = job.proposal.authorization.price;
+                let paid = evidence.lanes[certificate.payer.index()]
+                    .saturating_sub(certificate.cumulative - price)
+                    .min(price);
+                let outcome = if paid == price {
+                    ReceiptSettlement::Paid { amount: price }
+                } else {
+                    ReceiptSettlement::SettledShort {
+                        paid,
+                        shortfall: price - paid,
+                    }
+                };
+                Some((job.work_id, outcome))
             })
             .collect()
     }
@@ -1422,7 +1452,6 @@ impl Channel<PaymentFunding> {
             live_height: self.funding.cursor.0,
             live_lanes: self.funding.pending.map_or([0; 2], |contest| contest.lanes),
         });
-        self.funding.contest_jobs.clear();
         self.funding.result_witnesses.clear();
         self.funding.retained_roots.clear();
         Ok(Applied::Changed)
@@ -1831,6 +1860,19 @@ impl Channel<PaymentFunding> {
                 .is_ok()
     }
 
+    fn can_witness_terminal(&self, auth: &WorkAuthorization) -> bool {
+        self.edge_consumed().is_none()
+            && self.channel().deadlines(auth).is_ok_and(|d| {
+                self.cursor().0
+                    <= d.terminal
+                        .get()
+                        .saturating_add(self.channel().payment_terms().timing.evidence)
+            })
+            && self
+                .pending()
+                .is_none_or(|record| self.contest_job_eligible(auth, &record))
+    }
+
     fn contest_job_eligible(&self, authorization: &WorkAuthorization, record: &Contest) -> bool {
         let worker = authorization.worker;
         worker != self.side
@@ -1863,7 +1905,18 @@ impl Channel<PaymentFunding> {
             .jobs
             .get(&work)
             .and_then(Self::signed_job)
-            .or_else(|| self.funding.contest_jobs.get(&work).copied())
+            .or_else(|| {
+                let proposal = &self.book.terminals.get(&work)?.proposal;
+                let auth = proposal.authorization;
+                let worker = proposal.worker_signature?;
+                Some((
+                    auth,
+                    match auth.worker {
+                        Side::A => [worker, proposal.payer_signature],
+                        Side::B => [proposal.payer_signature, worker],
+                    },
+                ))
+            })
             .ok_or(ChannelStateError::Malformed)?;
         let worker = job.0.worker;
         if worker == self.side
@@ -1896,6 +1949,9 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         let (authorization, signatures) = self.check_result_witness(&signed, verifier)?;
         let work = signed.result.work_id;
+        if self.book.terminals.contains_key(&work) && !self.can_witness_terminal(&authorization) {
+            return Err(ChannelStateError::Malformed);
+        }
         if self.violation(authorization.worker).is_some() {
             return Ok(Applied::Redundant);
         }
@@ -2101,6 +2157,7 @@ impl Channel<PaymentFunding> {
             self.funding.unpaid_through = self.funding.unpaid_through.max(deadline);
         }
         self.book.rest_at(JobTerminal {
+            proposal: job.into(),
             work_id: job.work_id,
             phase: job.phase,
             outcome,
@@ -2214,6 +2271,7 @@ impl Channel<PaymentFunding> {
         )?;
 
         self.book.rest_at(JobTerminal {
+            proposal: job.into(),
             work_id: job.work_id,
             phase: job.phase,
             outcome: TerminalOutcome::Certified {

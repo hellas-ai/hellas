@@ -1058,6 +1058,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
             "POST",
             Default::default(),
             None,
+            None,
             crate::test_support::job(),
         )
         .unwrap();

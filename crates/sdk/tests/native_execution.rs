@@ -1413,8 +1413,36 @@ async fn paid_setup(
         session: (),
     } = paid_fixture(runtime).await;
     let mut options = options;
+    let outage_budget = Duration::from_millis(250);
     if never_catches_up {
-        options.timeout = Some(Duration::from_millis(250));
+        options.timeout = Some(outage_budget);
+        // Collateral needs a certified height before the buyer can request a quote.
+        relays
+            .source
+            .tips_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = Box::pin(hellas_sdk::paid_client::request_paid_quote(
+            &options,
+            &endpoint,
+            &client_settlement(),
+            owner.principal(),
+            None,
+        ))
+        .await
+        .expect_err("the deposit scope needs a certified tip");
+        assert!(
+            matches!(
+                error,
+                hellas_sdk::paid_client::PaidClientError::Timeout {
+                    stage: "paid quote"
+                }
+            ),
+            "the quote's deadline: {error}"
+        );
+        relays
+            .source
+            .tips_unavailable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
     relays
         .source
@@ -1424,24 +1452,29 @@ async fn paid_setup(
         .source
         .attempts
         .load(std::sync::atomic::Ordering::SeqCst);
-    let open = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        client_settlement(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    );
-    tokio::pin!(open);
-    // Certified tips need no object proof, so the payer is quoted; funding
-    // then cannot read its owner's coins, and the open ends at its one
-    // deadline with the same typed error whichever stage it reached.
     if never_catches_up {
-        let error = (&mut open).await.err().expect("proof reads remain bounded");
+        // Start from the fixture's accepted quote. With certificates available
+        // but holdings proofs unavailable, owner funding waits out the open's
+        // one deadline.
+        let job = tracked::job();
+        let error = Box::pin(hellas_sdk::execution::open_paid_session(
+            options,
+            endpoint.clone(),
+            client_settlement(),
+            owner,
+            SessionFundingOptions::default(),
+            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
+            None,
+        ))
+        .await
+        .err()
+        .expect("owner funding cannot establish its inputs");
         assert!(
             matches!(
                 error,
-                hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
+                hellas_sdk::execution::ExecutionError::Paid(
+                    hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
+                )
             ),
             "the open's deadline: {error}"
         );
@@ -1456,6 +1489,15 @@ async fn paid_setup(
         devnet.shutdown().await;
         return None;
     }
+    let open = PaidWorkSession::open(
+        options.clone(),
+        endpoint.clone(),
+        client_settlement(),
+        owner.clone(),
+        SessionOpenMode::Any,
+        SessionFundingOptions::default(),
+    );
+    tokio::pin!(open);
     // An unavailable source is read again at each new block, so the chain
     // keeps finalizing meanwhile, as a live one does.
     let retried = async {

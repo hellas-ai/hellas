@@ -47,7 +47,6 @@ fn options(root: &Path) -> ProvisionOptions {
     );
     ProvisionOptions {
         proposal: ChannelSetup::offer(network, funding, terms).unwrap(),
-        network,
         journal_root: location,
         settlement_key: signer(0x22),
         provider,
@@ -64,23 +63,13 @@ fn planned(options: &ProvisionOptions, held: &[SetupState]) -> Result<Offer> {
 async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
     let dir = tempfile::tempdir().unwrap();
     let options = options(&dir.path().join("journal"));
-    let offered = planned(&options, &[])
-        .unwrap()
-        .journal(&std::sync::atomic::AtomicBool::new(false))
-        .await
-        .unwrap();
-    offered.offer.check().unwrap();
-    assert_eq!(
-        offered.offer.offer().proposal.terms(),
-        options.proposal.terms()
-    );
-    let mut store = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
-        .await
-        .unwrap();
+    let (mut store, offered) = planned(&options, &[]).unwrap().journal().await.unwrap();
+    offered.check().unwrap();
+    assert_eq!(offered.offer().proposal.terms(), options.proposal.terms());
     assert_eq!(store.len(), 1, "the offer is one durable record");
     let (peer, offer) = store.state().offer().unwrap();
     assert_eq!(*peer, options.peer);
-    assert_eq!(*offer, offered.offer);
+    assert_eq!(*offer, offered);
     assert_eq!(offer.offer().policy, options.policy);
     assert_eq!(offer.offer().proposal.funding(), options.proposal.funding());
     assert_eq!(
@@ -105,17 +94,21 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
     );
     store.rotate().await.unwrap();
     drop(store);
-    let reopened = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
-        .await
-        .unwrap();
+    let reopened = open_provider_journal(
+        &options.journal_root,
+        options.proposal.network(),
+        options.proposal.setup_id(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.state().offer().unwrap().1.encode().unwrap(),
-        offered.offer.encode().unwrap()
+        offered.encode().unwrap()
     );
     drop(reopened);
     let location = StoreLocation::for_test(&options.journal_root);
     assert_eq!(
-        discover_setups(&location, options.network)
+        discover_setups(&location, options.proposal.network())
             .await
             .unwrap()
             .setups
@@ -128,21 +121,17 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
 async fn every_unanswered_offer_reserves_its_coins_before_another_offer_is_signed() {
     let dir = tempfile::tempdir().unwrap();
     let first = options(dir.path());
-    let offered = planned(&first, &[])
-        .unwrap()
-        .journal(&std::sync::atomic::AtomicBool::new(false))
-        .await
-        .unwrap();
-    let location = StoreLocation::for_test(dir.path());
-    let store = open_provider_journal(&location, first.network, offered.setup_id)
-        .await
-        .unwrap();
+    let (store, _) = planned(&first, &[]).unwrap().journal().await.unwrap();
     let held = store.state().clone();
     let mut second = options(dir.path());
     let mut terms = *second.proposal.terms();
     terms.horizon = BlockHeight::new(201);
-    second.proposal =
-        ChannelSetup::offer(second.network, second.proposal.funding().clone(), terms).unwrap();
+    second.proposal = ChannelSetup::offer(
+        second.proposal.network(),
+        second.proposal.funding().clone(),
+        terms,
+    )
+    .unwrap();
     assert!(
         matches!(planned(&second, &[held]), Err(ProvisionError::ReservedCoin { coin, .. }) if coin == *first.proposal.funding().get(hellas_kernel::Side::A).iter().next().unwrap())
     );
@@ -153,22 +142,26 @@ async fn every_unanswered_offer_reserves_its_coins_before_another_offer_is_signe
 async fn a_crash_after_creating_an_unsigned_header_does_not_block_discovery_or_retry() {
     let dir = tempfile::tempdir().unwrap();
     let options = options(dir.path());
-    let candidate = planned(&options, &[]).unwrap();
     let location = StoreLocation::for_test(dir.path());
     drop(
-        open_provider_journal(&location, options.network, candidate.proposal.setup_id())
-            .await
-            .unwrap(),
+        open_provider_journal(
+            &location,
+            options.proposal.network(),
+            options.proposal.setup_id(),
+        )
+        .await
+        .unwrap(),
     );
-    let found = discover_setups(&location, options.network).await.unwrap();
-    assert!(found.setups.is_empty() && found.unidentified.is_empty());
-    let offered = planned(&options, &[])
-        .unwrap()
-        .journal(&std::sync::atomic::AtomicBool::new(false))
+    let found = discover_setups(&location, options.proposal.network())
         .await
         .unwrap();
-    assert_eq!(offered.setup_id, candidate.proposal.setup_id());
-    let found = discover_setups(&location, options.network).await.unwrap();
+    assert!(found.setups.is_empty() && found.unidentified.is_empty());
+    let (store, _) = planned(&options, &[]).unwrap().journal().await.unwrap();
+    assert_eq!(store.state().setup_id(), options.proposal.setup_id());
+    drop(store);
+    let found = discover_setups(&location, options.proposal.network())
+        .await
+        .unwrap();
     assert_eq!(found.setups.len(), 1);
     assert!(found.unidentified.is_empty());
 }
@@ -177,12 +170,8 @@ async fn a_crash_after_creating_an_unsigned_header_does_not_block_discovery_or_r
 async fn signed_offer_rejects_changed_policy_funding_enrollment_and_addresses() {
     let dir = tempfile::tempdir().unwrap();
     let options = options(dir.path());
-    let offered = planned(&options, &[])
-        .unwrap()
-        .journal(&std::sync::atomic::AtomicBool::new(false))
-        .await
-        .unwrap();
-    let original = serde_json::to_value(&offered.offer).unwrap();
+    let (_, offered) = planned(&options, &[]).unwrap().journal().await.unwrap();
+    let original = serde_json::to_value(&offered).unwrap();
     for field in ["policy", "proposal", "provider", "addresses"] {
         let mut changed = original.clone();
         match field {
@@ -206,14 +195,7 @@ async fn unfinished_offer_with_spent_funding_is_not_reused_after_settlement() {
     use hellas_chain::{LatestBlock, WorkChannelQuery, WorkChannelSnapshot};
     let root = tempfile::tempdir().unwrap();
     let options = options(root.path());
-    let offered = planned(&options, &[])
-        .unwrap()
-        .journal(&std::sync::atomic::AtomicBool::new(false))
-        .await
-        .unwrap();
-    let store = open_provider_journal(&options.journal_root, options.network, offered.setup_id)
-        .await
-        .unwrap();
+    let (store, _) = planned(&options, &[]).unwrap().journal().await.unwrap();
     let state = store.state();
     assert!(state.end().is_none());
     assert!(state.origin().is_none());

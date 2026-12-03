@@ -324,7 +324,15 @@ impl ContentBinding {
         let binding = self;
         let now = binding.node.observed_time(store);
         binding.refresh(store, now)?;
-        let binding = store.register_content(binding, now)?;
+        let subject = binding.access.caller(store, now)?.subject();
+        let binding = std::sync::Arc::new(binding);
+        store.register_delivery(
+            subject,
+            crate::work_store::grant::delivery::DeliveryEntry::Content(std::sync::Arc::downgrade(
+                &binding,
+            )),
+            now,
+        )?;
         let writer = crate::grant_service::delivery::content_authority(binding.clone());
         let monitoring = binding.clone();
         let ended = move || {

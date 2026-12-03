@@ -87,6 +87,7 @@ fn choose(
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
         .map(|(_, selection)| selection)
@@ -175,6 +176,7 @@ fn routes_match_exact_keys_and_order_by_load_then_rotating_ties() {
                 "/v1/responses",
                 "GET",
                 Default::default(),
+                None,
                 None,
                 crate::test_support::job()
             )
@@ -290,6 +292,7 @@ fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
                 previous: Some(id.into()),
                 ..Default::default()
             },
+            None,
             None,
             crate::test_support::job(),
         )
@@ -547,6 +550,7 @@ fn snapshot_replacement_retains_pending_sessions_and_continuations() {
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
     };
@@ -595,13 +599,17 @@ fn replacing_a_backend_reselects_sessions_and_discards_stale_continuations() {
                     ..Default::default()
                 },
                 None,
+                None,
                 crate::test_support::job(),
             )
             .err()
             .map(|e| e.status),
         Some(StatusCode::CONFLICT)
     );
-    let key = replaced.key("response", &[family("/v1/responses"), "old-response"]);
+    let key = (
+        None,
+        replaced.key("response", &[family("/v1/responses"), "old-response"]),
+    );
     assert!(
         !replaced
             .memory
@@ -675,6 +683,7 @@ fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
             "/v1/responses",
             "POST",
             Hints::default(),
+            None,
             Some(&connection),
             crate::test_support::job(),
         )
@@ -728,9 +737,37 @@ fn wrong_route_refuses_but_keeps_a_continuation() {
                 ..Default::default()
             },
             None,
+            None,
             crate::test_support::job(),
         )
     };
     assert_eq!(follow("two").err().unwrap().status, StatusCode::CONFLICT);
     assert_eq!(order_of(follow("one").unwrap().1), ["a"]);
+}
+
+#[test]
+fn a_caller_at_its_binding_share_gives_up_its_least_recent_binding() {
+    let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();
+    let mut selected = choose(&routing, None, None).unwrap();
+    selected.next().unwrap();
+    let responses = selected.response_binding("/v1/responses").unwrap();
+    for id in 0..=MAX_BINDINGS_PER_CALLER {
+        responses.observe(&serde_json::json!({"id": id.to_string(), "object": "response"}));
+    }
+    let newest = (
+        None,
+        routing.key(
+            "response",
+            &[
+                family("/v1/responses"),
+                &MAX_BINDINGS_PER_CALLER.to_string(),
+            ],
+        ),
+    );
+    {
+        let state = routing.memory.state.lock().unwrap();
+        assert_eq!(state.bindings.len(), MAX_BINDINGS_PER_CALLER);
+        assert!(state.bindings.contains_key(&newest));
+    }
+    assert!(choose(&routing, None, Some("new")).is_ok());
 }

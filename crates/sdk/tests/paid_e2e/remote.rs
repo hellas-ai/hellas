@@ -124,8 +124,9 @@ impl hellas_chain::LightClient for Source {
             self.tip_refusals.add_permits(1);
             return Err(QueryError::Remote("injected RPC Unavailable".into()));
         }
+        let latest = query == FinalizedBlockQuery::Latest;
         let height = self.applied_replay.load(Ordering::SeqCst);
-        let query = if height > 0 && query == FinalizedBlockQuery::Latest {
+        let query = if height > 0 && latest {
             FinalizedBlockQuery::Height(height)
         } else {
             query
@@ -135,6 +136,11 @@ impl hellas_chain::LightClient for Source {
             && let Some(block) = &mut block
         {
             block.snapshot.finalization[0] ^= 1;
+        }
+        // A certified tip is read from applied state, so a buyer judging its
+        // terms reads here.
+        if latest && let Some(block) = &block {
+            let _ = self.certified_tip_reads.send(block.snapshot.height);
         }
         Ok(block)
     }

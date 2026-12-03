@@ -1,5 +1,8 @@
 //! Associate archived signed funding intents with durable channel setups.
 use super::*;
+use crate::client_owner::FundingIntent;
+use hellas_channel::model::setup::Settlement;
+use hellas_channel::work_store::{ChannelStore, SetupState, WorkStoreError, journal::JournalError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveredFundingChannel {
@@ -25,7 +28,8 @@ pub async fn recover_funding_intent(
     let context = &*args.context;
     let deadline = context.current() + args.timeout.unwrap_or(OBSERVATION_MAX_AGE);
     within(context, Some(deadline), "owner funding", async {
-        let chain = crate::client_chain::connect_at(&args.config, context, deadline, 0).await?;
+        let (chain, _) =
+            crate::client_chain::connect_recent(&args.config, context, deadline, 0).await?;
         Ok(owner
             .recover_funding_intent(
                 &chain,
@@ -44,7 +48,7 @@ pub async fn recover_funding_intent(
 /// Metadata-only recovery, including closed historical channels. The exact
 /// funding coin must occur in both the signed owner intent and signed offer.
 /// No quote, provider connection, signature, or transaction is created here.
-/// Call only when no session owns the setup journals. This association alone
+/// Call only when no session owns the channel or setup journals. This association alone
 /// does not authorize release of any money; verified settlement is separate.
 pub fn recover_funding_channels(
     args: &PaidWorkOptions,
@@ -69,12 +73,13 @@ async fn recover_funding_channels_inner(
     let verifier = Secp256k1Verifier::new();
     let mut recovered = Vec::new();
     let mut used = std::collections::BTreeSet::new();
+    let mut settled = Vec::new();
     for setup in found
         .setups
         .into_iter()
         .filter(|s| s.side == hellas_kernel::Side::A)
     {
-        let store = SetupStore::open(
+        let store = SetupStore::open_existing(
             &args.journal_root(),
             network,
             setup.setup_id,
@@ -83,63 +88,122 @@ async fn recover_funding_channels_inner(
         )
         .await?;
         let store = store.into_state().await;
-        let Some((_, signed)) = store.offer() else {
+        let Some((intent, association)) = association(args, owner, &store, &intents)? else {
             continue;
         };
-        signed.check()?;
-        if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
-            continue;
-        }
-        args.trust().verify_enrollment(&signed.offer().provider)?;
-        let matches: Vec<_> = intents
-            .iter()
-            .filter(|i| {
-                i.network == network
-                    && i.provider == args.provider.node
-                    && i.funding.get(hellas_kernel::Side::A)
-                        == signed
-                            .offer()
-                            .proposal
-                            .funding()
-                            .get(hellas_kernel::Side::A)
-            })
-            .collect();
-        if matches.is_empty() {
-            continue;
-        }
-        if matches.len() != 1 {
-            return Err(PaidClientError::AmbiguousRecovery);
-        }
-        let intent = matches[0];
-        // Incomplete setups remain reserved until they produce a channel.
-        let Some(descriptor) = store.close_descriptor() else {
-            continue;
-        };
-        if store.origin().is_none() {
-            continue;
-        }
-        let channel = descriptor.channel();
-        let client = channel.payment_terms().parties.get(hellas_kernel::Side::A);
-        if client.owner().to_bytes() != *owner.principal().as_bytes()
-            || client.signer() != owner.delegate()
-            || client.payout_delegation().key() != Some(owner.delegate())
-            || store.setup_id() != setup.setup_id
-        {
-            return Err(PaidClientError::InputMismatch(
-                "archived funding client identity",
-            ));
-        }
         if !used.insert(intent.reservation) {
             return Err(PaidClientError::AmbiguousRecovery);
         }
-        recovered.push(RecoveredFundingChannel {
+        if !intent.settled
+            && matches!(
+                retained_settlement(&args.journal_root(), &store).await?,
+                Some(Settlement::Verified(_))
+            )
+        {
+            settled.push(intent);
+        }
+        recovered.push(association);
+    }
+    for intent in settled {
+        owner.retire_funding(intent).await?;
+    }
+    Ok(recovered)
+}
+
+pub(super) async fn retained_settlement(
+    root: &StoreLocation,
+    state: &SetupState,
+) -> Result<Option<Settlement>> {
+    let (Some(_), Some(descriptor)) = (state.origin(), state.close_descriptor()) else {
+        return Ok(None);
+    };
+    match ChannelStore::retained_settlement(
+        root,
+        descriptor.channel(),
+        hellas_kernel::Side::A,
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    {
+        // The setup still identifies its funding. Its live channel writer owns settlement.
+        Err(WorkStoreError::Journal(JournalError::Locked { .. })) => Ok(None),
+        result => Ok(result?),
+    }
+}
+
+pub(super) fn association<'a>(
+    args: &PaidWorkOptions,
+    owner: &ClientOwner,
+    store: &SetupState,
+    intents: &'a [FundingIntent],
+) -> Result<Option<(&'a FundingIntent, RecoveredFundingChannel)>> {
+    if intents.is_empty() {
+        return Ok(None);
+    }
+    let network = args.config.network();
+    let Some((_, signed)) = store.offer() else {
+        return Ok(None);
+    };
+    signed.check()?;
+    if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
+        return Ok(None);
+    }
+    let mut matches = intents.iter().filter(|i| {
+        i.network == network
+            && i.provider == args.provider.node
+            && i.funding.get(hellas_kernel::Side::A)
+                == signed
+                    .offer()
+                    .proposal
+                    .funding()
+                    .get(hellas_kernel::Side::A)
+    });
+    let Some(intent) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(PaidClientError::AmbiguousRecovery);
+    }
+    args.trust().verify_enrollment(&signed.offer().provider)?;
+    // Incomplete setups remain reserved until they produce a channel.
+    let Some(descriptor) = store.close_descriptor() else {
+        return Ok(None);
+    };
+    let Some(origin) = store.origin() else {
+        return Ok(None);
+    };
+    let channel = descriptor.channel();
+    let client = channel.payment_terms().parties.get(hellas_kernel::Side::A);
+    if client.owner().to_bytes() != *owner.principal().as_bytes()
+        || client.signer() != owner.delegate()
+        || client.payout_delegation().key() != Some(owner.delegate())
+    {
+        return Err(PaidClientError::InputMismatch(
+            "archived funding client identity",
+        ));
+    }
+    let inputs = signed.offer().proposal.funding();
+    let funding_value = channel
+        .payment_terms()
+        .funding_value(
+            hellas_kernel::Side::A,
+            hellas_kernel::BlockHeight::new(origin.height),
+            inputs.get(hellas_kernel::Side::A).len() + inputs.get(hellas_kernel::Side::B).len(),
+            hellas_chain::domain::KERNEL_FEES,
+        )
+        .map_err(|_| PaidClientError::InputMismatch("archived funding value"))?;
+    if funding_value != intent.amount {
+        return Err(PaidClientError::InputMismatch("archived funding value"));
+    }
+    Ok(Some((
+        intent,
+        RecoveredFundingChannel {
             reservation: intent.reservation,
             network,
             channel: channel.id(),
-            setup_id: setup.setup_id,
+            setup_id: store.setup_id(),
             edge: channel.edge(),
             funding_value: intent.amount,
-        });
-    }
-    Ok(recovered)
+        },
+    )))
 }

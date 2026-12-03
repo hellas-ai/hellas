@@ -74,7 +74,7 @@ impl NodeStore {
                 .chain(
                     self.deliveries
                         .iter()
-                        .filter_map(super::delivery::DeliveryEntry::cancellation),
+                        .filter_map(|(_, entry)| entry.cancellation()),
                 )
                 .collect(),
         )

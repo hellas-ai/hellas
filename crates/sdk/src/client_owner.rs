@@ -79,12 +79,27 @@ struct Record {
     floor_payload: [u8; 32],
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SettledFunding {
+    reservation: [u8; 16],
+    provider: iroh::EndpointId,
+    coin: [u8; 32],
+    amount: u64,
+}
+
+/// Signed funding intents not yet retired by a verified close. Signing a new
+/// one is refused at this many; recovering existing ones is not.
+const MAX_LIVE_FUNDING_INTENTS: usize = 4096;
+
+#[derive(PartialEq, Eq)]
 pub(crate) struct FundingIntent {
     pub reservation: [u8; 16],
     pub network: NetworkId,
     pub provider: iroh::EndpointId,
     pub amount: u64,
     pub funding: Funding,
+    pub settled: bool,
 }
 
 pub(crate) type FundingBinding<'a> =
@@ -121,10 +136,7 @@ impl ClientOwner {
             mut before_sign,
         } = controls;
         let _serial = self.serial.lock().await;
-        let path = self
-            .root
-            .join("funding-intents")
-            .join(format!("{}.json", hex::encode(reservation)));
+        let path = self.unsettled_intent(reservation)?;
         let bytes =
             hellas_private::read_bounded_regular_file(&path, Reshape::MAX_ENCODED_SIZE * 2 + 1024)?;
         let record: Record = serde_json::from_slice(&bytes)?;
@@ -155,23 +167,19 @@ impl ClientOwner {
         .await
     }
 
-    pub(crate) async fn funding_intents(&self) -> Result<Vec<FundingIntent>, ClientOwnerError> {
+    pub(crate) async fn live_funding_intents(
+        &self,
+    ) -> Result<Vec<FundingIntent>, ClientOwnerError> {
         let _serial = self.serial.lock().await;
-        let history = self.root.join("funding-intents");
-        let entries = match std::fs::read_dir(&history) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut intents = Vec::new();
-        for (index, entry) in entries.enumerate() {
-            if index >= 4096 {
-                return Err(ClientOwnerError::Record("too many funding intents"));
-            }
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
+        Ok(self.read_live_intents()?.into_values().collect())
+    }
+
+    fn read_live_intents(
+        &self,
+    ) -> Result<std::collections::BTreeMap<[u8; 16], FundingIntent>, ClientOwnerError> {
+        let mut intents = std::collections::BTreeMap::new();
+        for path in self.intent_files("funding-intents")? {
+            let path = path?;
             let bytes = hellas_private::read_bounded_regular_file(
                 &path,
                 Reshape::MAX_ENCODED_SIZE * 2 + 1024,
@@ -181,21 +189,170 @@ impl ClientOwner {
             let reservation = record
                 .reservation
                 .ok_or(ClientOwnerError::Record("untagged funding archive"))?;
-            if path != history.join(format!("{}.json", hex::encode(reservation))) {
+            if path != self.reservation_path("funding-intents", reservation) {
                 return Err(ClientOwnerError::Record("funding archive identity"));
             }
-            intents.push(FundingIntent {
+            intents.insert(
                 reservation,
-                network,
-                provider,
-                amount: record.need,
-                funding: one_coin(
-                    Reshape::output_ids(network, reshape.inputs(), reshape.outputs()).as_slice()[0],
-                ),
-            });
+                FundingIntent {
+                    reservation,
+                    network,
+                    provider,
+                    amount: record.need,
+                    funding: one_coin(
+                        Reshape::output_ids(network, reshape.inputs(), reshape.outputs())
+                            .as_slice()[0],
+                    ),
+                    settled: false,
+                },
+            );
         }
         Ok(intents)
     }
+
+    pub(crate) async fn funding_intents(&self) -> Result<Vec<FundingIntent>, ClientOwnerError> {
+        let _serial = self.serial.lock().await;
+        let mut intents = self.read_live_intents()?;
+        for path in self.intent_files("settled-funding")? {
+            let path = path?;
+            let record: SettledFunding =
+                serde_json::from_slice(&hellas_private::read_bounded_regular_file(&path, 1024)?)?;
+            if path != self.reservation_path("settled-funding", record.reservation) {
+                return Err(ClientOwnerError::Record("settled funding identity"));
+            }
+            let mut intent = FundingIntent {
+                reservation: record.reservation,
+                network: self.chain.network(),
+                provider: record.provider,
+                amount: record.amount,
+                funding: one_coin(CoinId::from_bytes(record.coin)),
+                settled: false,
+            };
+            if let Some(live) = intents.get(&intent.reservation) {
+                if live != &intent {
+                    return Err(ClientOwnerError::Record(
+                        "settled funding differs from intent",
+                    ));
+                }
+                // An interrupted retirement still has its signed intent. Verify
+                // the channel before finishing the unlink.
+                continue;
+            }
+            intent.settled = true;
+            intents.insert(intent.reservation, intent);
+        }
+        Ok(intents.into_values().collect())
+    }
+
+    fn unsettled_intent(&self, reservation: [u8; 16]) -> Result<PathBuf, ClientOwnerError> {
+        if self
+            .reservation_path("settled-funding", reservation)
+            .try_exists()?
+        {
+            return Err(ClientOwnerError::Record(
+                "funding reservation is already consumed",
+            ));
+        }
+        Ok(self.reservation_path("funding-intents", reservation))
+    }
+
+    fn reservation_path(&self, directory: &str, reservation: [u8; 16]) -> PathBuf {
+        self.root
+            .join(directory)
+            .join(format!("{}.json", hex::encode(reservation)))
+    }
+
+    fn intent_files(
+        &self,
+        directory: &str,
+    ) -> Result<impl Iterator<Item = std::io::Result<PathBuf>>, ClientOwnerError> {
+        let dir = match std::fs::read_dir(self.root.join(directory)) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(dir.into_iter().flatten().filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                path.extension()
+                    .is_some_and(|ext| ext == "json")
+                    .then_some(Ok(path))
+            }
+            Err(error) => Some(Err(error)),
+        }))
+    }
+
+    fn funding_at_limit(&self) -> Result<bool, ClientOwnerError> {
+        for (index, file) in self.intent_files("funding-intents")?.enumerate() {
+            file?;
+            if index + 1 == MAX_LIVE_FUNDING_INTENTS {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn remove_signed_intent(&self, reservation: [u8; 16]) -> Result<(), ClientOwnerError> {
+        match std::fs::remove_file(self.reservation_path("funding-intents", reservation)) {
+            Ok(()) => self
+                .root
+                .durability()
+                .sync_directory(&self.root.join("funding-intents"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retire_funding(
+        &self,
+        intent: &FundingIntent,
+    ) -> Result<(), ClientOwnerError> {
+        let _serial = self.serial.lock().await;
+        let record = SettledFunding {
+            reservation: intent.reservation,
+            provider: intent.provider,
+            amount: intent.amount,
+            coin: intent.funding.get(hellas_kernel::Side::A).as_slice()[0].to_bytes(),
+        };
+        let active = self.path(intent.provider);
+        let remove_active = match self.read_record(&active)? {
+            Some(active) if active.reservation == Some(intent.reservation) => {
+                let (network, provider, reshape) = self.decode(&active)?;
+                let coin =
+                    Reshape::output_ids(network, reshape.inputs(), reshape.outputs()).as_slice()[0];
+                if provider != intent.provider || coin.to_bytes() != record.coin {
+                    return Err(ClientOwnerError::Record(
+                        "active funding differs from intent",
+                    ));
+                }
+                true
+            }
+            _ => false,
+        };
+        let durability = self.root.durability();
+        durability.create_dir_all(&self.root.join("settled-funding"))?;
+        // Publish the association first. Recovery can finish either unlink after a crash.
+        let receipt = self.reservation_path("settled-funding", intent.reservation);
+        if receipt.try_exists()? {
+            let previous: SettledFunding = serde_json::from_slice(
+                &hellas_private::read_bounded_regular_file(&receipt, 1024)?,
+            )?;
+            if previous != record {
+                return Err(ClientOwnerError::Record(
+                    "settled funding differs from intent",
+                ));
+            }
+        } else {
+            durability.write_atomically(&receipt, ".pending", &serde_json::to_vec(&record)?)?;
+        }
+        if remove_active {
+            std::fs::remove_file(active)?;
+            durability.sync_directory(&self.root)?;
+        }
+        self.remove_signed_intent(intent.reservation)
+    }
+
     pub fn new(
         authenticator: Arc<dyn Authenticator>,
         delegate: Key,
@@ -303,6 +460,15 @@ impl ClientOwner {
         Ok(records)
     }
 
+    fn read_record(&self, path: &Path) -> Result<Option<Record>, ClientOwnerError> {
+        match hellas_private::read_bounded_regular_file(path, Reshape::MAX_ENCODED_SIZE * 2 + 1024)
+        {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn write(&self, path: &Path, record: &Record) -> Result<(), ClientOwnerError> {
         self.root
             .durability()
@@ -396,10 +562,7 @@ impl ClientOwner {
         let path = self.path(provider);
         if let Some(gate) = approval {
             let reservation = gate.reservation(network, provider);
-            let archive = self
-                .root
-                .join("funding-intents")
-                .join(format!("{}.json", hex::encode(reservation)));
+            let archive = self.unsettled_intent(reservation)?;
             if archive.try_exists()? {
                 let bytes = hellas_private::read_bounded_regular_file(
                     &archive,
@@ -416,14 +579,7 @@ impl ClientOwner {
                 {
                     return Err(ClientOwnerError::Record("funding archive identity"));
                 }
-                let active: Option<Record> = match hellas_private::read_bounded_regular_file(
-                    &path,
-                    Reshape::MAX_ENCODED_SIZE * 2 + 1024,
-                ) {
-                    Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error.into()),
-                };
+                let active = self.read_record(&path)?;
                 if active.as_ref().is_some_and(|active| {
                     active.state == FundingState::Pending && active.reservation != Some(reservation)
                 }) {
@@ -537,6 +693,9 @@ impl ClientOwner {
             .ok_or(ClientOwnerError::Record("missing finalized planning root"))?;
         let reservation = if let Some(gate) = approval {
             let reservation = gate.reservation(network, provider);
+            if self.funding_at_limit()? {
+                return Err(ClientOwnerError::Record("too many live funding intents"));
+            }
             gate.reserve(reservation, need)
                 .await
                 .map_err(|_| ClientOwnerError::Record("application funding denied"))?;
@@ -570,7 +729,7 @@ impl ClientOwner {
         if let Some(reservation) = reservation {
             let history = self.root.join("funding-intents");
             self.root.durability().create_dir_all(&history)?;
-            let archive = history.join(format!("{}.json", hex::encode(reservation)));
+            let archive = self.reservation_path("funding-intents", reservation);
             if archive.try_exists()? {
                 return Err(ClientOwnerError::Record("reservation identity reused"));
             }

@@ -10,8 +10,13 @@ use hellas_kernel::{
     Reshape, Secp256k1Verifier, SigVerifier, Tx,
 };
 
+/// Maximum holdings pages inspected to fund a single paid-channel request.
+pub(crate) const MAX_FUNDING_PAGES: usize = 32;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoinOwnerError {
+    #[error("could not fund the channel within the first {MAX_FUNDING_PAGES} holdings pages")]
+    FundingScanLimit,
     #[error("channel requires {required} but at most four eligible coins provide {available}")]
     Insufficient { required: u64, available: u64 },
     #[error(transparent)]
@@ -206,7 +211,7 @@ impl OwnerReshape {
         let delegate = delegation.key().ok_or(CoinOwnerError::Split)?;
         let mut eligible = Vec::new();
         let mut after = None;
-        loop {
+        for _ in 0..MAX_FUNDING_PAGES {
             let page = chain
                 .get_holdings(owner.into(), after)
                 .await?
@@ -251,10 +256,13 @@ impl OwnerReshape {
                 .ok_or(CoinOwnerError::ValueOverflow)?;
             selected.push(coin);
         }
-        if selected.is_empty() {
+        if covered < need {
+            if after.is_some() {
+                return Err(CoinOwnerError::FundingScanLimit);
+            }
             return Err(CoinOwnerError::Insufficient {
                 required: need,
-                available: 0,
+                available: covered,
             });
         }
         // Discovery can span finalized roots. Re-read every selected input together
@@ -362,6 +370,7 @@ mod tests {
     struct PagedFunding {
         owner: hellas_chain::domain::SettlementKey,
         network: NetworkId,
+        page_size: usize,
         pages: std::sync::Arc<std::sync::atomic::AtomicU64>,
         reads: std::sync::Arc<std::sync::Mutex<Vec<Vec<hellas_chain::domain::ObjectKey>>>>,
     }
@@ -399,7 +408,7 @@ mod tests {
         > {
             assert_eq!(owner, self.owner);
             let start = after.map_or(1, |key| key.id().0[0] as usize + 1);
-            let end = (start + 32).min(130);
+            let end = (start + self.page_size).min(130);
             let page = self.pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let keys: Vec<_> = (start..end)
                 .map(|index| hellas_chain::domain::ObjectId::from([index as u8; 32]))
@@ -486,6 +495,7 @@ mod tests {
         let source = PagedFunding {
             owner,
             network,
+            page_size: 32,
             pages: Default::default(),
             reads: Default::default(),
         };
@@ -510,6 +520,32 @@ mod tests {
         assert!(reads.iter().all(|batch| batch.len() <= 32));
         assert_eq!(plan.floor(), Some((7, [6; 32])));
         assert_eq!(plan.outputs().as_slice()[0].value(), 200);
+    }
+
+    #[tokio::test]
+    async fn funding_stops_at_its_page_limit_when_no_coin_large_enough_has_appeared() {
+        let signer = Secp256k1Signer::from_secret_scalar([21; 32]).unwrap();
+        let source = PagedFunding {
+            owner: signer.party_key().into(),
+            network: NetworkId::new("paged-funding-test").unwrap(),
+            page_size: 1,
+            pages: Default::default(),
+            reads: Default::default(),
+        };
+        let result = OwnerReshape::split(
+            &source,
+            source.network,
+            signer.party_key(),
+            200,
+            signer.party_key(),
+        )
+        .await;
+        assert!(matches!(result, Err(CoinOwnerError::FundingScanLimit)));
+        assert_eq!(
+            source.pages.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_FUNDING_PAGES as u64
+        );
+        assert!(source.reads.lock().unwrap().is_empty());
     }
 
     #[test]

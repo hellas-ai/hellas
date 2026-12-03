@@ -10,6 +10,7 @@ type ContentEntry = (
 /// The durable channel journal: the state above and the file it is
 /// replayed from.
 pub struct ChannelStore {
+    root: StoreLocation,
     journal: Journal,
     pub(super) state: Channel,
     pub(crate) contents: BTreeMap<Digest, ContentEntry>,
@@ -122,6 +123,51 @@ impl ChannelStore {
         }
     }
 
+    /// Replay the retained channel without taking ownership of its content store.
+    /// An uninitialized or still-open channel has no settlement.
+    pub async fn retained_settlement<V: SigVerifier>(
+        root: &StoreLocation,
+        channel: &PaidChannel,
+        side: Side,
+        verifier: &V,
+    ) -> Result<Option<Settlement>, WorkStoreError> {
+        let key = Self::journal_key(channel);
+        let stem = format!("channel-{}", hex(key));
+        let id = JournalId {
+            kind: JournalKind::Channel,
+            side,
+            key,
+        };
+        let (mut journal, replay) = match Journal::open_existing(root, &stem, id).await {
+            Ok(opened) => opened,
+            Err(JournalError::Missing { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let state = Self::replay(channel, side, &replay, verifier)?;
+        journal.close().await;
+        Ok(state.and_then(|state| state.funding.settlement.map(|settlement| *settlement)))
+    }
+
+    fn replay<V: SigVerifier>(
+        channel: &PaidChannel,
+        side: Side,
+        replay: &crate::work_store::journal::Replay,
+        verifier: &V,
+    ) -> Result<Option<Channel>, WorkStoreError> {
+        let Some(bytes) = &replay.checkpoint else {
+            return if replay.records.is_empty() {
+                Ok(None)
+            } else {
+                Err(ChannelStateError::Malformed.into())
+            };
+        };
+        let mut state = Channel::from_checkpoint(bytes, channel.clone(), side, verifier)?;
+        for bytes in &replay.records {
+            state.apply(&ChannelRecord::decode(bytes)?, verifier, true)?;
+        }
+        Ok(Some(state))
+    }
+
     pub fn journal_key(channel: &PaidChannel) -> [u8; 32] {
         channel_key(channel).into_bytes()
     }
@@ -156,23 +202,17 @@ impl ChannelStore {
         } else {
             Journal::open_latest(root, &stem, id).await?
         };
-        let mut state = match &replay.checkpoint {
-            Some(bytes) => Channel::from_checkpoint(bytes, channel, side, verifier)?,
-            None if !replay.records.is_empty() => return Err(ChannelStateError::Malformed.into()),
+        let mut state = match Self::replay(&channel, side, &replay, verifier)? {
+            Some(state) => state,
             None => {
                 let Some(origin) = origin else {
                     return Ok(None);
                 };
                 let state = Channel::new(channel, side, origin);
-                // Persist the actual funding binding before any channel effect.
                 journal.rotate(&state.checkpoint_for_storage()).await?;
                 state
             }
         };
-        for bytes in &replay.records {
-            let record = ChannelRecord::decode(bytes)?;
-            state.apply(&record, verifier, true)?;
-        }
         state.book.indeterminate = state
             .book
             .jobs
@@ -182,6 +222,7 @@ impl ChannelStore {
             .collect();
         journal.observe_replay(replayed, replay.records.len());
         let mut store = Self {
+            root: root.clone(),
             journal,
             state,
             content,
@@ -361,9 +402,20 @@ impl ChannelStore {
                 // answered with and the terminal that pays for it — because
                 // by then there is no refusal left that costs nothing.
                 if let Some(tail) = record.checkpoint_tail() {
-                    let len = next.checkpoint_for_storage().len().saturating_add(tail);
+                    // Every outstanding proposal can still acquire its own receipt.
+                    let reserved = tail.saturating_mul(next.jobs().len());
+                    let len = next.checkpoint_for_storage().len().saturating_add(reserved);
                     if len > MAX_CHECKPOINT_BYTES {
                         return Err(JournalError::CheckpointTooLarge { len }.into());
+                    }
+                }
+                if matches!(record, ChannelRecord::Anchored { .. }) {
+                    for terminal in self
+                        .state
+                        .terminals()
+                        .filter(|t| next.terminal_by_id(t.work_id).is_none())
+                    {
+                        self.publish_purchase(terminal)?;
                     }
                 }
                 self.rotate_if_full(record.is_new_work()).await?;
@@ -377,6 +429,22 @@ impl ChannelStore {
             }
             Ok(&self.state)
         })
+    }
+
+    fn publish_purchase(&self, terminal: &JobTerminal) -> Result<(), WorkStoreError> {
+        let authorization = &terminal.proposal.authorization;
+        if authorization.worker != self.state.side()
+            && let Some(outcome) = purchase::PurchaseTerminal::from_terminal(terminal)
+        {
+            purchase::PurchaseTracking::new(
+                &self.root,
+                self.state.channel().id(),
+                authorization.request_commitment,
+            )
+            .publish(outcome)
+            .map_err(JournalError::from)?;
+        }
+        Ok(())
     }
 
     /// Moves the journal on to its next generation, carrying this state

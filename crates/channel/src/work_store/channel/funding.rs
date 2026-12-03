@@ -98,6 +98,8 @@ pub trait Funding: sealed::Funding + Copy + Debug + Eq {
     type Result: Clone + Debug + Eq;
     /// Signature evidence retained at each durable boundary.
     type Signature: Copy + Debug + Eq;
+    /// Additional signed proposal evidence kept alongside its terminal.
+    type ProposalEvidence: Clone + Debug + Eq;
     /// Terminal obligations discharged by this funding model.
     type Terminal: JobOutcome;
 }
@@ -114,6 +116,7 @@ impl Funding for PaymentFunding {
     type Ledger = [CreditLedger; 2];
     type Result = hellas_kernel::WorkResult;
     type Signature = Sig;
+    type ProposalEvidence = Box<super::ArchivedProposal>;
     type Terminal = TerminalOutcome;
 }
 
@@ -146,5 +149,6 @@ impl Funding for GrantFunding {
     type Ledger = ();
     type Result = WorkResult;
     type Signature = hellas_auth::Signature;
+    type ProposalEvidence = ();
     type Terminal = crate::work_store::grant::GrantTerminal;
 }

@@ -2961,6 +2961,42 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
     );
 }
 
+#[tokio::test]
+async fn recovery_answers_a_contest_when_its_peer_route_is_already_mounted() {
+    let existing = temp();
+    write_setup_journal(existing.path()).await;
+    write_contested_channel(existing.path()).await;
+    let routes = MountedWork::default();
+    let _existing_runner = runner(existing.path(), provider_policy(), &routes).await;
+    let occupied = routes
+        .service(
+            &vouched_context(default_route_peer()),
+            descriptor().channel().id(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let recovered = temp();
+    write_setup_journal(recovered.path()).await;
+    let start = write_contested_channel(recovered.path()).await;
+    let mount = MountedWork::default();
+    mount.mount(first_route_peer(), &occupied).await.unwrap();
+    let mut runner = runner(recovered.path(), provider_policy(), &mount).await;
+    let chain = Chain::single();
+    chain.set_snapshot(ready_channel_snapshot(
+        RESPONSE_HEIGHT,
+        Some(pending_contest(false)),
+    ));
+    assert!(runner.tick(&chain).await);
+    assert_eq!(responded(&chain), start);
+    assert!(
+        occupied
+            .with_state(|state| state.close_responded().is_none())
+            .await
+            .unwrap()
+    );
+}
+
 /// No source retains the blocks that hold the channel's Close. The clock
 /// records the close as unverifiable, settles its receipt so, and stops
 /// driving the channel instead of suspending it forever.
@@ -2970,7 +3006,9 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
     write_setup_journal(dir.path()).await;
     write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
-    let mut runner = runner(dir.path(), provider_policy(), &mount).await;
+    let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
+    let setups = MountedSetup::with_content_store(content.clone());
+    let mut runner = discover_two_route_runner(dir.path(), &mount, &setups, &content).await;
     let service = mount
         .service(
             &vouched_context(default_route_peer()),
@@ -3017,6 +3055,24 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
         receipt,
         Some(hellas_channel::work_store::ReceiptSettlement::Unverifiable)
     );
+    assert_eq!(runner.journal_count(), 0);
+    assert!(
+        mount
+            .service(
+                &vouched_context(default_route_peer()),
+                descriptor().channel().id()
+            )
+            .unwrap()
+            .is_none()
+    );
+    let recovered = discover_two_route_runner(
+        dir.path(),
+        &MountedWork::default(),
+        &MountedSetup::with_content_store(content.clone()),
+        &content,
+    )
+    .await;
+    assert_eq!(recovered.journal_count(), 0);
     let reads = chain.snapshot_reads();
     assert!(runner.tick(&chain).await);
     assert_eq!(

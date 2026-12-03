@@ -579,11 +579,16 @@ impl Provider {
                 .map(TransportAddr::Ip),
         )
     }
-    async fn shutdown(mut self) {
+    async fn stop(mut self) -> Result<(), hellas_sdk::paid_provider::PaidProviderError> {
         self.endpoint.close().await;
-        self.clock.shutdown().await.unwrap();
+        let result = self.clock.shutdown().await;
         self.serving.await.unwrap();
         self.content.close().await;
+        result
+    }
+
+    async fn shutdown(self) {
+        self.stop().await.unwrap();
     }
 }
 
@@ -1404,6 +1409,7 @@ struct Case {
     compute: HostCompute,
     provider: Provider,
     endpoint: Endpoint,
+    third_peer: Endpoint,
     policy: hellas_channel::model::paid_policy::PaidPolicy,
     secret: auth::CredentialSecret,
     first: Box<SignedPaidOffer>,
@@ -1833,7 +1839,12 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         "an ambiguous durable failure cannot be followed by another allocation"
     );
     let port = provider.port();
-    provider.shutdown().await;
+    assert!(matches!(
+        provider.stop().await,
+        Err(hellas_sdk::paid_provider::PaidProviderError::Mount(
+            hellas_sdk::paid_provider::MountError::OfferAllocation(_)
+        ))
+    ));
     provider = Provider::start(
         root.path(),
         config.clone(),
@@ -1947,7 +1958,6 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         denied.outcome,
         Some(exchange_setup_response::Outcome::Refused(_))
     ));
-    other_peer.close().await;
     for change in ["response window", "funding"] {
         let mut funding = first.offer().proposal.funding().clone();
         if change == "funding" {
@@ -1977,7 +1987,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             "changed {change} cannot get a provider payment signature"
         );
     }
-    let second = granted(
+    refused(
         request(
             &endpoint,
             &provider,
@@ -1989,10 +1999,28 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         )
         .await
         .unwrap(),
+        OfferRefusalCode::OfferLimit,
     );
+    let second = granted(
+        request(
+            &other_peer,
+            &provider,
+            devnet.network(),
+            OPERATOR,
+            &keys[2],
+            &[payment_coins[2]],
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    other_peer.close().await;
+    let third_peer = bind_paid_endpoint(iroh::SecretKey::generate())
+        .await
+        .unwrap();
     refused(
         request(
-            &endpoint,
+            &third_peer,
             &provider,
             devnet.network(),
             AGENT,
@@ -2008,7 +2036,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     provider.policy(&secret, 1, policy.clone()).await;
     let third = granted(
         request(
-            &endpoint,
+            &third_peer,
             &provider,
             devnet.network(),
             AGENT,
@@ -2111,6 +2139,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         compute,
         provider,
         endpoint,
+        third_peer,
         policy,
         secret,
         first,
@@ -2254,6 +2283,7 @@ async fn finish(case: Box<Case>) {
         compute,
         mut provider,
         endpoint,
+        third_peer,
         policy,
         secret,
         first,
@@ -2305,17 +2335,18 @@ async fn finish(case: Box<Case>) {
     assert_eq!(held.iter().map(|(_, v)| *v).sum::<u64>(), 39 + CREDITED);
     assert_eq!(held.iter().filter(|(_, v)| *v == 12).count(), 3);
     assert_eq!(held.iter().filter(|(_, v)| *v == CREDITED).count(), 1);
-    let transport = connect_offer(&endpoint, &provider).await;
+    let transport = connect_offer(&third_peer, &provider).await;
     async {
         loop {
             let response = hellas_rpc::call::unary::<_,hellas_rpc::services::work_setup::ExchangeSetup>(
                 &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
             ).await.unwrap();
-            if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::Expired.code() as i32) { break; }
+            if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::NotReady.code() as i32) { break; }
             hellas_channel::test_support::context().sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
     }.await;
     drop(transport);
+    third_peer.close().await;
     let port = provider.port();
     provider.shutdown().await;
     let location = StoreLocation::for_test(&config.chain.provider().join("channels"));
