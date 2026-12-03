@@ -127,11 +127,12 @@ impl From<&NodeStoreError> for WorkRefused {
                 GrantError::OutOfScope | GrantError::AccountBacked => C::OutOfScope,
                 GrantError::StateCapacity => C::StateCapacity,
                 GrantError::Generation => C::StaleGeneration,
-                GrantError::Quarantined => C::Quarantined,
+                GrantError::Quarantined | GrantError::Unverified => C::Quarantined,
                 GrantError::Malformed
                 | GrantError::UnsupportedKey
                 | GrantError::UnsupportedRoot
-                | GrantError::Limits => C::Malformed,
+                | GrantError::Limits
+                | GrantError::InputWindow => C::Malformed,
             },
             NodeStoreError::Refused(refusal) => match refusal.why {
                 Why::Limit(_, Window::Held, _) | Why::Impossible(_, Window::Held, _) => {
@@ -146,7 +147,7 @@ impl From<&NodeStoreError> for WorkRefused {
                 _ => C::Malformed,
             },
             NodeStoreError::Resource(error) => match error {
-                TemplateError::Model | TemplateError::Settings | TemplateError::Fixed => {
+                TemplateError::Model | TemplateError::Settings | TemplateError::Fixed(_) => {
                     C::OutOfScope
                 }
                 TemplateError::Origin => C::Origin,
@@ -174,14 +175,20 @@ impl From<&NodeStoreError> for WorkRefused {
                     _ => 0,
                 },
                 terminal: None,
+                // Only the recipient's own subject budget is named; the owner's
+                // pool, account and machine limits stay private.
                 limit: match error {
-                    NodeStoreError::Refused(refusal) => match refusal.why {
-                        Why::Limit(meter, window, amount)
-                        | Why::Impossible(meter, window, amount) => {
-                            Some(limit_to_wire(&Limit::new(meter, window, amount)))
+                    NodeStoreError::Refused(refusal)
+                        if matches!(refusal.at, hellas_admission::Key::Subject(..)) =>
+                    {
+                        match refusal.why {
+                            Why::Limit(meter, window, amount)
+                            | Why::Impossible(meter, window, amount) => {
+                                Some(limit_to_wire(&Limit::new(meter, window, amount)))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 },
             }),

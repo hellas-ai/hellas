@@ -90,22 +90,35 @@ async fn an_observed_overrun_quarantines_the_resource() {
 }
 
 #[tokio::test]
-async fn the_third_consecutive_unknown_result_quarantines() {
+async fn unverified_results_pause_their_own_grant_and_a_success_does_not_reset_the_count() {
     for profile in [Profile::Responses, Profile::Http] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = fixture(directory.path(), profile).await;
-        for nonce in 1..=3 {
-            settle(&mut node, nonce, Usage::Unknown, true).await;
-            assert_eq!(quarantined(&node), nonce == 3, "{profile:?} result {nonce}");
+        // Fail, succeed cheaply, fail, fail: the success does not wipe the faults.
+        for (nonce, usage, fault) in [
+            (1, Usage::Unknown, true),
+            (2, Usage::Observed(Charge([1, 1, 2, 0, 0])), false),
+            (3, Usage::Unknown, true),
+            (4, Usage::Unknown, true),
+        ] {
+            settle(&mut node, nonce, usage, fault).await;
+            assert!(!quarantined(&node), "{profile:?} result {nonce}");
         }
-        assert_spent(&node, 24);
         node.store.rotate().await.unwrap();
         let mut node = node.reopen().await;
-        let request = node.proposal(FRIEND, ids::ALLOWANCE, 4);
+        let request = node.proposal(FRIEND, ids::ALLOWANCE, 5);
         let before = node.snapshot();
-        assert_err!(
-            node.accept(FRIEND, ids::FRIEND_GRANT, &request).await,
-            NodeStoreError::Grant(GrantError::Quarantined)
+        let error = node
+            .accept(FRIEND, ids::FRIEND_GRANT, &request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodeStoreError::Grant(GrantError::Unverified)),
+            "{profile:?}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "this grant had three jobs end without verified usage today; it accepts no more until the UTC day ends"
         );
         assert_eq!(node.snapshot(), before);
     }
@@ -122,29 +135,7 @@ async fn an_explicit_no_fault_terminal_stays_clear_on_replay() {
         .state()
         .resource_health(policy().resource)
         .unwrap();
-    assert_eq!(health.consecutive_faults, 0);
     assert!(!health.quarantined);
-}
-
-#[tokio::test]
-async fn observed_usage_resets_the_consecutive_unknown_count() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Http).await;
-    for (index, expected) in [1, 2, 0, 1, 2, 3].into_iter().enumerate() {
-        let usage = if expected == 0 {
-            Usage::Observed(Charge([1, 0, 2, 0, 0]))
-        } else {
-            Usage::Unknown
-        };
-        settle(&mut node, index as u64 + 1, usage, usage == Usage::Unknown).await;
-        let health = node
-            .store
-            .state()
-            .resource_health(policy().resource)
-            .unwrap();
-        assert_eq!(health.consecutive_faults, expected);
-        assert_eq!(health.quarantined, expected == 3);
-    }
 }
 
 #[tokio::test]

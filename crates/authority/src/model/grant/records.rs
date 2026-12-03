@@ -232,6 +232,19 @@ impl GrantPolicy {
 
         Ok(())
     }
+    /// A limit this resource can enforce. Input tokens are known only after
+    /// a request ran, so only calendar and total windows can count them.
+    pub fn check_limit(&self, limit: &Limit) -> Result<(), GrantError> {
+        if !self.supports(limit.meter) {
+            return Err(GrantError::Limits);
+        }
+        if limit.meter == Meter::InputTokens
+            && matches!(limit.window, Window::Held | Window::Bucket { .. })
+        {
+            return Err(GrantError::InputWindow);
+        }
+        Ok(())
+    }
     pub fn supports(&self, meter: Meter) -> bool {
         if meter == Meter::UsdMicros {
             return self.pricing.rates.is_some();

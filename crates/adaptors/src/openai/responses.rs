@@ -1154,21 +1154,27 @@ fn output_text_json(text: &str, annotations: &[JsonValue]) -> JsonValue {
 
 fn terminal_item_status(stop_reason: StopReason) -> &'static str {
     match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::Cancelled => "incomplete",
+        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
+            "incomplete"
+        }
         StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => "completed",
     }
 }
 
 fn terminal_response_status(stop_reason: StopReason) -> &'static str {
     match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::Cancelled => "incomplete",
+        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
+            "incomplete"
+        }
         StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => "completed",
     }
 }
 
 fn terminal_response_event(stop_reason: StopReason) -> &'static str {
     match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::Cancelled => "response.incomplete",
+        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
+            "response.incomplete"
+        }
         StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => {
             "response.completed"
         }
@@ -1182,6 +1188,9 @@ fn apply_terminal_details(response: &mut JsonValue, stop_reason: StopReason) {
         }
         StopReason::Cancelled => {
             response["incomplete_details"] = json!({"reason": "cancelled"});
+        }
+        StopReason::ContentFilter => {
+            response["incomplete_details"] = json!({"reason": "content_filter"});
         }
         StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => {}
     }

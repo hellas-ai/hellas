@@ -118,6 +118,8 @@ pub enum StopReason {
     MaxOutputTokens,
     StopSequence,
     ToolCall,
+    /// The vendor ended the response early for its content policy.
+    ContentFilter,
     Cancelled,
 }
 

@@ -82,6 +82,7 @@ fn each_settings_value_admits_what_it_allows() {
         ..resource()
     };
     let ok = Ok(());
+    let fixed = |field| Err(TemplateError::Fixed(field));
     let no = Err(TemplateError::Settings);
     let low = json!({"effort":"low"});
     let function = json!({"type":"function","name":"f","parameters":{},"strict":true});
@@ -137,11 +138,69 @@ fn each_settings_value_admits_what_it_allows() {
             [ok, no, no],
         ),
         (json!({"reasoning":low,"a_future_field":1}), [ok, no, no]),
-        (json!({"store":true}), [Err(TemplateError::Fixed); 3]),
-        (json!({"stream":false}), [Err(TemplateError::Fixed); 3]),
+        // Account-held state, work billed apart from tokens, price and tags: refused for every resource.
+        (json!({"store":true}), [fixed(Fixed::Stored); 3]),
+        (json!({"stream":false}), [fixed(Fixed::Unstreamed); 3]),
         (
             json!({"previous_response_id":"resp_1"}),
-            [Err(TemplateError::Fixed); 3],
+            [fixed(Fixed::StoredState); 3],
+        ),
+        (
+            json!({"prompt":{"id":"pmpt_1"}}),
+            [fixed(Fixed::StoredState); 3],
+        ),
+        (
+            json!({"input":[{"type":"item_reference","id":"msg_1"}]}),
+            [fixed(Fixed::StoredState); 3],
+        ),
+        (
+            json!({"input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file-1"}]}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"input":[{"type":"message","role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"tools":[{"type":"file_search","vector_store_ids":["vs_1"]}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"tools":[{"type":"code_interpreter","container":"cntr_1"}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"tools":[{"type":"code_interpreter","container":{"type":"auto","file_ids":["file-1"]}}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (
+            json!({"tools":[{"type":"mcp","server_label":"drive","connector_id":"connector_googledrive"}]}),
+            [fixed(Fixed::AccountState); 3],
+        ),
+        (json!({"metadata":{"k":"v"}}), [fixed(Fixed::AccountTag); 3]),
+        (json!({"user":"u"}), [fixed(Fixed::AccountTag); 3]),
+        (
+            json!({"safety_identifier":"s"}),
+            [fixed(Fixed::AccountTag); 3],
+        ),
+        // Still the recipient's to choose when unrestricted.
+        // The adaptor sends the account's default tier whatever the request says.
+        (
+            json!({"reasoning":low,"service_tier":"priority"}),
+            [ok, no, no],
+        ),
+        // Fee-bearing built-in tools are allowed until George decides (REFUSED_BUILT_IN_TOOLS).
+        (
+            json!({"reasoning":low,"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}),
+            [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"image_generation"}]}),
+            [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"mcp","server_label":"own","server_url":"https://mcp.example"}]}),
+            [ok, no, no],
         ),
         (json!({"model":"other"}), [Err(TemplateError::Model); 3]),
         (
@@ -221,10 +280,17 @@ fn invalid_configuration_and_duplicate_or_oversized_json_fail_closed() {
         br#"{"model":"fixture","max_output_tokens":8,"max_output_tokens":100}"#,
         br#"{"model":"fixture","max_output_tokens":8,"reasoning":{"effort":"low","effort":"high"}}"#,
         br#"{"model":"fixture","max_output_tokens":8,"input":{"x":1,"x":2}}"#,
+        br#"{"model":"fixture","max_output_tokens":8,"store":false,"st\u006fre":true}"#,
         b"[]", b"{} {}",
     ] {
         assert_eq!(policy.matches(bytes), Err(TemplateError::Malformed));
     }
+    // An escaped key is the key it spells.
+    assert_eq!(
+        policy
+            .matches(br#"{"model":"fixture","max_output_tokens":8,"input":"x","st\u006fre":true}"#),
+        Err(TemplateError::Fixed(Fixed::Stored))
+    );
     let mut oversized = body();
     oversized["input"] = json!("x".repeat(hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES));
     assert_eq!(check(&policy, oversized), Err(TemplateError::Malformed));

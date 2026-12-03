@@ -187,10 +187,8 @@ pub enum TemplateError {
     Model,
     #[error("request settings are outside the resource policy")]
     Settings,
-    #[error(
-        "request asks for vendor storage, stored state or an unstreamed response, which no shared Responses resource allows"
-    )]
-    Fixed,
+    #[error(transparent)]
+    Fixed(super::responses::Fixed),
     #[error("request origin (scheme, host and port) differs from the resource's")]
     Origin,
     #[error("request path, query or method is outside the resource")]
@@ -205,7 +203,7 @@ pub enum TemplateError {
     GenerationCap,
     #[error("invalid streaming usage request")]
     StreamUsage,
-    #[error("response byte limit exceeds resource ceiling")]
+    #[error("response byte limit differs from what the resource allows")]
     ResponseCap,
     #[error("malformed resource request")]
     Malformed,

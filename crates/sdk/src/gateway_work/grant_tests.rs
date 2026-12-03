@@ -37,7 +37,7 @@ struct Fixture {
 #[derive(Clone, Copy)]
 enum UsageReport {
     Reported,
-    Missing,
+    Overrun,
 }
 struct FixtureBuilder {
     two_resources: bool,
@@ -72,8 +72,9 @@ impl FixtureBuilder {
         self.inspect = Some(inspect);
         self
     }
-    fn without_usage(mut self) -> Self {
-        self.usage = UsageReport::Missing;
+    /// The vendor reports more output than the signed cap.
+    fn overrunning(mut self) -> Self {
+        self.usage = UsageReport::Overrun;
         self
     }
     fn with_budget(mut self, budget: u64) -> Self {
@@ -109,7 +110,9 @@ impl FixtureBuilder {
                 UsageReport::Reported => {
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
                 }
-                UsageReport::Missing => "data: [DONE]\n\n",
+                UsageReport::Overrun => {
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":99,\"total_tokens\":102}}\n\ndata: [DONE]\n\n"
+                }
             },
         );
         if let Some(millis) = self.max_job_millis {
@@ -656,9 +659,8 @@ struct Http {
     client: reqwest::Client,
 }
 impl Http {
-    async fn status(&self) -> reqwest::StatusCode {
-        let response = self
-            .client
+    async fn send(&self) -> reqwest::Response {
+        self.client
             .post(format!(
                 "http://{}/v1/chat/completions",
                 self.server.address()
@@ -667,7 +669,10 @@ impl Http {
             .json(&serde_json::json!({"messages":[],"stream":true}))
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+    async fn status(&self) -> reqwest::StatusCode {
+        let response = self.send().await;
         let status = response.status();
         response.bytes().await.unwrap();
         status
@@ -687,14 +692,15 @@ async fn budget_refusals_map_to_http_too_many_requests() {
 #[tokio::test]
 async fn repaired_resources_are_usable_through_the_gateway() {
     let fixture = Fixture::builder()
-        .without_usage()
-        .with_budget(100)
+        .overrunning()
+        .with_budget(1000)
+        .hold_completion()
         .build()
         .await;
-    // L2 owns the quarantine threshold and counters; arrange that state through Work.
-    for _ in 0..2 {
-        fixture.result(None).await.unwrap();
-    }
+    // A vendor output above the signed cap quarantines the resource for
+    // everyone, including the result of the job that overran.
+    fixture.host.backend.finish.release();
+    assert!(fixture.result(None).await.is_err());
     assert_err!(fixture.result(None).await, WorkGatewayError::Denied(error)
         if matches!(error.downcast_ref::<crate::grant_client::GrantClientError>(),
             Some(crate::grant_client::GrantClientError::Refused { code: hellas_rpc::pb::work::GrantRefusalCode::Quarantined, .. })));
@@ -715,15 +721,31 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     };
     assert!(quarantined);
     let calls = fixture.host.backend.calls.load(Ordering::SeqCst);
-    assert_eq!(calls, 3);
+    assert_eq!(calls, 1);
     fixture
         .command(WorkControlCommand::RepairResource {
             policy: "chat".into(),
             expected_revision: revision,
         })
         .await;
-    assert_eq!(http.status().await, reqwest::StatusCode::OK);
+    // The repaired resource admits work again. This fixture's vendor overruns
+    // once more: its answer streams to the caller before the overrun is known
+    // (the usage comes last), then the provider refuses the result, which ends
+    // the stream, and quarantines the resource again.
+    let response = http.send().await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    fixture.host.backend.finish.release();
+    assert!(response.bytes().await.is_err());
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst) - calls, 1);
+    let WorkControlReply::Resource { quarantined, .. } = fixture
+        .command(WorkControlCommand::InspectResource {
+            policy: "chat".into(),
+        })
+        .await
+    else {
+        panic!("resource health")
+    };
+    assert!(quarantined);
     http.server.shutdown().await.unwrap();
     fixture.shutdown().await;
 }
@@ -867,7 +889,7 @@ async fn disconnect_during_control_does_not_propose() {
 }
 
 #[tokio::test]
-async fn single_signed_model_responses_route_tracks_continuation() {
+async fn single_signed_model_responses_route_refuses_stored_continuation() {
     let mut template = chat_resource("https://private.fixture", 6);
     template.paths = vec!["/v1/responses".into()];
     template.accounting = AccountingProfile::OpenaiResponses;
@@ -924,9 +946,16 @@ async fn single_signed_model_responses_route_tracks_continuation() {
     .await
     .unwrap();
     let client = reqwest::Client::new();
-    for body in [
-        serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6}),
-        serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6, "previous_response_id":"resp_1"}),
+    // A continuation reads a response stored in the owner's account.
+    for (body, status) in [
+        (
+            serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6}),
+            reqwest::StatusCode::OK,
+        ),
+        (
+            serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6, "previous_response_id":"resp_1"}),
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
     ] {
         let response = client
             .post(format!("http://{}/v1/responses", server.address()))
@@ -935,10 +964,10 @@ async fn single_signed_model_responses_route_tracks_continuation() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.status(), status);
         response.bytes().await.unwrap();
     }
-    assert_eq!(host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
     server.shutdown().await.unwrap();
     gateway.drain().await.unwrap();
     remote.shutdown().await;

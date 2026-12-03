@@ -12,7 +12,7 @@ use hellas_executor::{
 use hellas_rpc::fetch::{
     MAX_FETCH_REQUEST_BODY_BYTES, encode_fetch_event_payload, encode_fetch_terminal_payload,
 };
-use hellas_rpc::protocol::invocation::responses::check_fixed;
+use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed, force};
 use hellas_rpc::protocol::value::CanonicalDecodeError;
 use hellas_rpc::{ContentId, FetchContract, FetchEgress, FetchSchema, JsonBytes};
 use serde::Deserialize;
@@ -97,15 +97,9 @@ fn prepare_streaming_request(
                 .ok_or_else(|| fetch_failed("max_output_tokens must be a positive integer"))
         })
         .transpose()?;
-    check_fixed(&object).map_err(|_| {
-        fetch_failed("Responses request asks for vendor storage, stored state or no stream")
-    })?;
-    object.insert("stream".into(), JsonValue::Bool(true));
-    object.insert("store".into(), JsonValue::Bool(false));
-    object.insert(
-        "stream_options".into(),
-        serde_json::json!({"include_obfuscation": false}),
-    );
+    check_fixed(&object, Transport::Forced)
+        .map_err(|_| fetch_failed("Responses request sets a field no shared request may set"))?;
+    force(&mut object);
     let body = serde_json::to_vec(&object)
         .map_err(|_| fetch_failed("failed to rebuild Responses request"))?;
     if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
@@ -226,8 +220,8 @@ pub struct ResponsesProjector {
     streamed: BTreeSet<usize>,
     /// Function calls by output index.
     calls: BTreeMap<usize, FunctionCall>,
-    /// Ids of output items carried whole.
-    carried: BTreeSet<String>,
+    /// Output items carried whole: id and item type.
+    carried: BTreeMap<String, String>,
     terminal: Option<OutputEvent>,
 }
 
@@ -303,21 +297,42 @@ impl ResponsesProjector {
                     .incomplete_details
                     .as_ref()
                     .and_then(|details| details.reason.as_deref());
-                if reason != Some("max_output_tokens") {
-                    return Err(fetch_failed(
-                        "Responses stream is incomplete for a reason other than the output cap",
-                    ));
-                }
-                self.finish_with(response, StopReason::MaxOutputTokens)
+                // The vendor reports usage for an incomplete response, and what
+                // it processed is charged whatever the reason.
+                let stop_reason = match reason {
+                    Some("max_output_tokens") => StopReason::MaxOutputTokens,
+                    Some("content_filter") => StopReason::ContentFilter,
+                    _ => {
+                        return Err(fetch_failed(
+                            "Responses stream is incomplete for an unknown reason",
+                        ));
+                    }
+                };
+                self.finish_with(response, stop_reason)
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
                 Err(fetch_failed("upstream Responses failure"))
             }
+            // Only the item's own events (`response.<item type>.*`) are carried.
             StreamEvent::Ignored
                 if value
                     .get("item_id")
                     .and_then(JsonValue::as_str)
-                    .is_some_and(|id| self.carried.contains(id)) =>
+                    .and_then(|id| self.carried.get(id))
+                    .zip(value.get("type").and_then(JsonValue::as_str))
+                    .is_some_and(|(kind, event)| {
+                        event
+                            .strip_prefix("response.")
+                            .and_then(|rest| rest.strip_prefix(kind.as_str()))
+                            .is_some_and(|rest| {
+                                rest.strip_prefix('.').is_some_and(|phase| {
+                                    !phase.is_empty()
+                                        && phase.bytes().all(|b| {
+                                            b.is_ascii_lowercase() || b == b'_' || b == b'.'
+                                        })
+                                })
+                            })
+                    }) =>
             {
                 let mut event = value;
                 if let Some(object) = event.as_object_mut() {
@@ -342,8 +357,11 @@ impl ResponsesProjector {
         phase: fn(JsonValue) -> ProviderItem,
     ) -> Vec<OutputEvent> {
         let item = value.get("item").cloned().unwrap_or_default();
-        if let Some(id) = item.get("id").and_then(JsonValue::as_str) {
-            self.carried.insert(id.to_owned());
+        if let (Some(id), Some(kind)) = (
+            item.get("id").and_then(JsonValue::as_str),
+            item.get("type").and_then(JsonValue::as_str),
+        ) {
+            self.carried.insert(id.to_owned(), kind.to_owned());
         }
         vec![OutputEvent::ProviderItem(phase(item))]
     }
@@ -714,6 +732,7 @@ mod tests {
             "max_output_tokens": 8,
             "stream_options": {"include_obfuscation": true},
             "store": false,
+            "service_tier": "priority",
         });
         let mut body = request.clone();
         body["stream_options"]["include_obfuscation"] = json!(false);
@@ -724,12 +743,17 @@ mod tests {
         .unwrap();
         let mut expected = body;
         expected["stream"] = json!(true);
+        // The account's default tier, whatever the request asked for.
+        expected.as_object_mut().unwrap().remove("service_tier");
         let forwarded: JsonValue =
             serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
         assert_eq!(forwarded, expected);
         assert_eq!(session.request_view.model.as_deref(), Some(TEST_MODEL));
         assert_eq!(session.request_view.max_output_units, Some(8));
-        assert_rejected(&serde_json::to_vec(&request).unwrap(), "vendor storage");
+        assert_rejected(
+            &serde_json::to_vec(&request).unwrap(),
+            "no shared request may set",
+        );
     }
 
     #[test]
@@ -747,7 +771,10 @@ mod tests {
             for (key, value) in fields.as_object().unwrap() {
                 request[key] = value.clone();
             }
-            assert_rejected(&serde_json::to_vec(&request).unwrap(), "vendor storage");
+            assert_rejected(
+                &serde_json::to_vec(&request).unwrap(),
+                "no shared request may set",
+            );
         }
         for body in [
             br#"{"model":"","input":"hi"}"#.as_slice(),
@@ -913,9 +940,9 @@ mod tests {
             ("failed terminal", failed, "upstream Responses failure"),
             ("error event", error, "upstream Responses failure"),
             (
-                "incomplete for another reason",
+                "incomplete for an unknown reason",
                 incomplete(base_events(), &hostile),
-                "other than the output cap",
+                "unknown reason",
             ),
             ("missing usage", missing_usage, "no output token usage"),
             (
@@ -933,6 +960,25 @@ mod tests {
             assert!(error.contains(expected), "{label}: {error}");
             assert!(!error.contains("secret"), "{label}: {error}");
         }
+    }
+
+    #[test]
+    fn a_content_filtered_response_keeps_its_usage() {
+        let projected = project_events(&incomplete(base_events(), "content_filter")).unwrap();
+        let Some(ProjectedFetch::Terminal(terminal)) = projected.last() else {
+            panic!("terminal")
+        };
+        assert!(matches!(
+            hellas_rpc::fetch::decode_fetch_terminal_payload(terminal).unwrap(),
+            hellas_rpc::fetch::FetchTerminalPayload::Finished {
+                stop_reason: StopReason::ContentFilter,
+                usage: Some(Usage {
+                    input_tokens: Some(1),
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]

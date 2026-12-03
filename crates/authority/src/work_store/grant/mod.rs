@@ -26,7 +26,7 @@ pub use hellas_channel::work_store::grant::{
 };
 mod clock;
 mod state;
-mod store;
+pub(crate) mod store;
 pub use state::State;
 pub use store::{NodeStore, OwnerApproval, PreparedBootstrap, StartupLock};
 

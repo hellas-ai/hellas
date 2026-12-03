@@ -368,6 +368,15 @@ impl Resource {
                     {
                         return Err("event limit exceeds the Fetch protocol maximum".into());
                     }
+                    // Each output token can stream as an event; a cap above the
+                    // event limit lets an ordinary long answer end as a failure.
+                    if let Some((responses, _)) = responses
+                        && responses.max_output_tokens > limits.max_output_events.get()
+                    {
+                        return Err(
+                            "Responses output-token cap exceeds the streamed event limit".into(),
+                        );
+                    }
                     // The signed request envelope encodes its payload as CBOR
                     // integers (up to two bytes per octet), plus signatures,
                     // route, manifest and canonical invocation policy.

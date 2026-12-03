@@ -127,7 +127,6 @@ pub enum WorkControlReply {
     Offers(Vec<SignedOffer>),
     Resource {
         revision: u64,
-        consecutive_faults: u16,
         quarantined: bool,
     },
 }

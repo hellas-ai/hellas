@@ -30,6 +30,10 @@ pub enum GrantError {
     OutOfScope,
     #[error("invalid grant limits or unsupported meter")]
     Limits,
+    #[error(
+        "an input-token limit needs an hour, day, week or total window: input is known only after the request, so a bucket or in-flight window cannot count it"
+    )]
+    InputWindow,
     #[error("account-backed resource requires explicit consent")]
     AccountBacked,
     #[error("grant state capacity exhausted")]
@@ -40,6 +44,10 @@ pub enum GrantError {
     Generation,
     #[error("resource is quarantined")]
     Quarantined,
+    #[error(
+        "this grant had three jobs end without verified usage today; it accepts no more until the UTC day ends"
+    )]
+    Unverified,
 }
 
 pub fn grant_producer(provider: &ProviderEnrollmentBundle) -> Result<Key, GrantError> {

@@ -80,10 +80,15 @@ pub async fn execute_responses_request(
             upstream_status = status.as_u16(),
             "upstream Fetch request failed"
         );
-        return Err(FetchProviderError::failed(format!(
+        let message = format!(
             "{label} upstream rejected the request (HTTP {})",
             status.as_u16()
-        )));
+        );
+        return Err(if status.is_client_error() {
+            FetchProviderError::rejected(message)
+        } else {
+            FetchProviderError::failed(message)
+        });
     }
 
     // The request asks for an event stream, so an undeclared body is read as one

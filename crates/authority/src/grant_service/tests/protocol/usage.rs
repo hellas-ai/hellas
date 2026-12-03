@@ -46,7 +46,6 @@ async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
     );
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
-    assert_eq!(health.consecutive_faults, 0);
     assert_eq!(
         state
             .channel(a.channel_id)
@@ -104,7 +103,6 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     );
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
-    assert_eq!(health.consecutive_faults, 0);
     assert_eq!(
         state
             .channel(request.authorization.channel_id)
@@ -263,7 +261,6 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 !health.quarantined,
                 "health request {nonce} quarantined the resource"
             );
-            assert_eq!(health.consecutive_faults, 0);
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);

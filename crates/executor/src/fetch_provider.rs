@@ -211,13 +211,14 @@ impl FetchProvider for MockFetchProvider {
     }
 }
 
-/// Why a provider call did not complete. Only [`Self::CallerLimit`] says the
-/// caller's own signed limit rejected the response; every other failure is
-/// evidence against the provider.
+/// Why a provider call did not complete. [`Self::CallerLimit`] and
+/// [`Self::Rejected`] are the caller's: its own signed limit, or an upstream
+/// refusal of its request. Every other failure is evidence against the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchProviderErrorKind {
     Failed,
     CallerLimit,
+    Rejected,
 }
 
 /// A provider error carries a closed attribution alongside its message.
@@ -234,6 +235,14 @@ impl FetchProviderError {
     pub fn failed(message: impl Into<String>) -> Self {
         Self {
             kind: FetchProviderErrorKind::Failed,
+            message: message.into(),
+        }
+    }
+
+    /// The upstream answered the request with a client error before any output.
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            kind: FetchProviderErrorKind::Rejected,
             message: message.into(),
         }
     }

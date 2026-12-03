@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub use crate::model::http_usage::AccountingProfile;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
+use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed};
 
 /// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +190,15 @@ impl HttpResource {
                 return Err(TemplateError::Model);
             }
         }
+        // A Responses body goes to the vendor as signed, so its fixed fields
+        // must already be neutral.
+        if self.accounting == AccountingProfile::OpenaiResponses {
+            check_fixed(
+                body.as_object().ok_or(TemplateError::Malformed)?,
+                Transport::AsSigned,
+            )
+            .map_err(TemplateError::Fixed)?;
+        }
         if self.accounting == AccountingProfile::None {
             Ok(0)
         } else {
@@ -263,6 +273,10 @@ impl HttpResource {
                 && object.contains_key("max_completion_tokens"))
         {
             object.insert(field.into(), self.max_output_tokens.into());
+        }
+        // A Responses body is forwarded as signed; it must say it is not stored.
+        if self.accounting == AccountingProfile::OpenaiResponses {
+            object.entry("store").or_insert(Value::Bool(false));
         }
         if object.get("stream").and_then(Value::as_bool) == Some(true)
             && self.accounting == AccountingProfile::OpenaiChat

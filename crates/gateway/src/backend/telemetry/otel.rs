@@ -199,6 +199,7 @@ impl Inference {
                 self.finish_reason(match stop_reason {
                     StopReason::EndOfText | StopReason::StopSequence => "stop",
                     StopReason::MaxOutputTokens => "length",
+                    StopReason::ContentFilter => "content_filter",
                     StopReason::ToolCall => "tool_calls",
                     StopReason::Cancelled => "error",
                 });

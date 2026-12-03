@@ -458,7 +458,7 @@ use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
 const EVENT_CODEC: &str = "hellas.fetch.output.event.v4";
-const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v2";
+const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v3";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchEventPayload {

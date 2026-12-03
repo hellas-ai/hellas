@@ -6,7 +6,7 @@ use super::{
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     ChannelClient,
-    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, overran},
+    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, Window, overran},
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
@@ -43,14 +43,21 @@ pub struct State {
     pub(super) history: BTreeMap<(GrantId, Revision), GrantDef>,
     pub(super) catalogue: BTreeMap<ResourceId, GrantPolicy>,
     pub(super) resources: BTreeMap<ResourceId, ResourceHealth>,
+    /// Per grant, the UTC day and how many of its jobs that day settled
+    /// without verified usage.
+    unverified: BTreeMap<GrantId, (u64, u16)>,
 }
-/// Three consecutive unknown accounting results quarantine a route. A verified
-/// overrun quarantines immediately; time and grant revisions cannot clear it.
+/// Jobs a grant may settle without verified usage in one UTC day before it
+/// accepts no more until the day ends. A verified job does not reset it.
+pub const MAX_UNVERIFIED_PER_DAY: u16 = 3;
+/// A verified overrun of the signed output cap quarantines a resource for
+/// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
+/// it. Jobs without verified usage count against their own grant instead
+/// (`MAX_UNVERIFIED_PER_DAY`), so one recipient cannot disable a resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceHealth {
     pub configured: bool,
     pub revision: u64,
-    pub consecutive_faults: u16,
     pub quarantined: bool,
 }
 
@@ -59,7 +66,6 @@ impl Default for ResourceHealth {
         Self {
             configured: true,
             revision: 0,
-            consecutive_faults: 0,
             quarantined: false,
         }
     }
@@ -251,13 +257,10 @@ impl State {
         limits: &[Limit],
     ) -> Result<(), NodeStoreError> {
         for grant in self.grants.values() {
-            if ledger::path(&self.ledger, grant.budget)?.contains(&node)
-                && grant
-                    .policies
-                    .iter()
-                    .any(|p| limits.iter().any(|l| !p.supports(l.meter)))
-            {
-                return Err(GrantError::Limits.into());
+            if ledger::path(&self.ledger, grant.budget)?.contains(&node) {
+                for policy in &grant.policies {
+                    limits.iter().try_for_each(|l| policy.check_limit(l))?;
+                }
             }
         }
         for channel in self.channels.values() {
@@ -267,9 +270,7 @@ impl State {
             if ledger::path(&self.ledger, grant.budget)?.contains(&node) {
                 for job in channel.book.jobs() {
                     let policy = self.policy_for(job.authorization())?;
-                    if limits.iter().any(|l| !policy.supports(l.meter)) {
-                        return Err(GrantError::Limits.into());
-                    }
+                    limits.iter().try_for_each(|l| policy.check_limit(l))?;
                 }
             }
         }
@@ -301,6 +302,7 @@ impl State {
             history: BTreeMap::new(),
             resources: BTreeMap::new(),
             catalogue: BTreeMap::new(),
+            unverified: BTreeMap::new(),
         })
     }
     fn mount(&mut self, grant: GrantId, client: ChannelClient) -> Result<(), NodeStoreError> {
@@ -552,12 +554,10 @@ impl State {
                 self.check_resources(def, def.enabled)?;
                 for id in ledger::path(&self.ledger, def.budget)? {
                     let node = self.ledger.node(id.key()).ok_or(LedgerError::UnknownNode)?;
-                    if def.policies.iter().any(|p| {
+                    for policy in &def.policies {
                         ledger::limits(node.spec())
                             .iter()
-                            .any(|l| !p.supports(l.meter))
-                    }) {
-                        return Err(GrantError::Limits.into());
+                            .try_for_each(|l| policy.check_limit(l))?;
                     }
                 }
                 let fresh = !self.grants.contains_key(&def.id);
@@ -643,6 +643,16 @@ impl State {
                 execution.replay(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
+                if !replay
+                    && self
+                        .unverified
+                        .get(&a.grant_id)
+                        .is_some_and(|(day, count)| {
+                            *day == Window::Day.id(now.0) && *count >= MAX_UNVERIFIED_PER_DAY
+                        })
+                {
+                    return Err(GrantError::Unverified.into());
+                }
                 self.mount(a.grant_id, client)?;
                 verify(client.signer(), *client_signature, id)?;
                 verify(grant_producer(self.provider()?)?, *provider_signature, id)?;
@@ -963,12 +973,15 @@ impl State {
                 .revision
                 .checked_add(1)
                 .ok_or(NodeStoreError::Malformed)?;
-            if strict_accounting && usage.is_none() && fault {
-                health.consecutive_faults = health.consecutive_faults.saturating_add(1);
-            } else if usage.is_some() {
-                health.consecutive_faults = 0;
+            health.quarantined |= overrun;
+            if strict_accounting && fault {
+                let day = Window::Day.id(now.0);
+                let count = self.unverified.entry(auth.grant_id).or_insert((day, 0));
+                if count.0 != day {
+                    *count = (day, 0);
+                }
+                count.1 = count.1.saturating_add(1);
             }
-            health.quarantined |= overrun || health.consecutive_faults >= 3;
         }
         book.rest_at(JobTerminal {
             proposal: (),
@@ -999,8 +1012,8 @@ fn verify(
 }
 
 /// Snapshots retain accounting, health and enabled/disabled paid policy semantics.
-/// Refuse pre-v6 state even when rotation removed every old frame.
-const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v6";
+/// Refuse pre-v7 state even when rotation removed every old frame.
+const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v7";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -1019,6 +1032,7 @@ pub(super) struct Snapshot {
     ledger: Book,
     history: Vec<GrantDef>,
     resources: Vec<(ResourceId, ResourceHealth)>,
+    unverified: Vec<(GrantId, u64, u16)>,
     catalogue: Vec<GrantPolicy>,
     channels: Vec<StoredChannel>,
     #[serde(with = "super::codec::entries")]
@@ -1059,6 +1073,11 @@ impl State {
             ledger: self.ledger.clone(),
             history: self.history.values().cloned().collect(),
             resources: self.resources.iter().map(|(id, h)| (*id, *h)).collect(),
+            unverified: self
+                .unverified
+                .iter()
+                .map(|(id, (day, count))| (*id, *day, *count))
+                .collect(),
             catalogue: self.catalogue.values().cloned().collect(),
             admissions: self.admissions.clone(),
             channels: self
@@ -1176,6 +1195,13 @@ impl State {
         for (grant, generation) in s.generations {
             if !state.grants.contains_key(&grant)
                 || state.generations.insert(grant, generation).is_some()
+            {
+                return Err(NodeStoreError::Malformed);
+            }
+        }
+        for (id, day, count) in s.unverified {
+            if !state.grants.contains_key(&id)
+                || state.unverified.insert(id, (day, count)).is_some()
             {
                 return Err(NodeStoreError::Malformed);
             }
@@ -1358,12 +1384,9 @@ impl State {
                             .ledger
                             .node(id.key())
                             .ok_or(LedgerError::UnknownNode)?;
-                        if ledger::limits(node.spec())
+                        ledger::limits(node.spec())
                             .iter()
-                            .any(|l| !policy.supports(l.meter))
-                        {
-                            return Err(GrantError::Limits.into());
-                        }
+                            .try_for_each(|l| policy.check_limit(l))?;
                     }
                 }
             }

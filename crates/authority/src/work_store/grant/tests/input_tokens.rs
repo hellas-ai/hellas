@@ -92,3 +92,26 @@ async fn requests_in_flight_hold_one_input_token_each() {
     // Both requests admitted before the budget ran out are charged in full.
     assert_eq!(node.used(budget, Meter::InputTokens), 100);
 }
+
+#[tokio::test]
+async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = work_node(directory.path()).build().await;
+    let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
+    for window in [Window::Held, Window::Bucket { every: 1000 }] {
+        let mut definition = ledger::definition(node.store.state().ledger(), budget).unwrap();
+        definition.revision.0 += 1;
+        definition.limits = vec![Limit::new(Meter::InputTokens, window, 100)];
+        let before = node.snapshot();
+        let error = node
+            .store
+            .configure_budget(definition, node.now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodeStoreError::Grant(GrantError::InputWindow)),
+            "{window:?}: {error}"
+        );
+        assert_eq!(node.snapshot(), before);
+    }
+}

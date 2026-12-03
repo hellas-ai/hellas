@@ -5,7 +5,6 @@ use crate::model::grant::grant_work_id;
 use crate::model::grant::records::grant_producer;
 use crate::model::grant::{
     ChannelClient, ChannelId, GrantJobAuthorizationV1,
-    budget::UsageObservation,
     records::{GrantError, GrantPolicy},
     standing::StandingLocator,
 };
@@ -819,18 +818,16 @@ impl GrantService {
             } else {
                 None
             };
-            let observation =
-                verified
-                    .as_ref()
-                    .map_or(UsageObservation::BackendFault, |(_, _, output)| {
-                        accounting::usage(
-                            &live.policy,
-                            live.facts.capacity_domain,
-                            input,
-                            output,
-                            &input.request.runner_public_key,
-                        )
-                    });
+            let observation = match verified.as_ref() {
+                Some((_, _, output)) => accounting::usage(
+                    &live.policy,
+                    live.facts.capacity_domain,
+                    input,
+                    output,
+                    &input.request.runner_public_key,
+                ),
+                None => accounting::unverified(&live.policy, input),
+            };
             // Seal progress before persistence, without holding the RAM lock over I/O.
             live.phase = LivePhase::Completing;
             (

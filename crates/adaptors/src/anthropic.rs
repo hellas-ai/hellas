@@ -887,6 +887,7 @@ fn stop_reason_json(stop_reason: StopReason) -> JsonValue {
         StopReason::EndOfText | StopReason::StopSequence | StopReason::Cancelled => "end_turn",
         StopReason::MaxOutputTokens => "max_tokens",
         StopReason::ToolCall => "tool_use",
+        StopReason::ContentFilter => "refusal",
     };
     JsonValue::String(value.to_string())
 }

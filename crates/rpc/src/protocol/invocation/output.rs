@@ -15,7 +15,7 @@ use crate::{
 pub const ARTIFACT_CHUNK: &str = "invocation.artifact-chunk.v1";
 pub const TERMINAL: &str = "invocation.terminal.v1";
 pub const FAILURE: &str = "invocation.failed.v1";
-// Largest v1 failure payload: [FAILURE, "execution-timeout"]. Live prefixes
+// Largest v1 failure payload: [FAILURE, "execution-timeout"] (or "upstream-rejected"). Live prefixes
 // leave this room so an exhausted output budget can still terminate as failed.
 const FAILURE_PAYLOAD_BYTES: usize = 40;
 
@@ -31,6 +31,9 @@ pub enum FailureReason {
     ExecutionTimeout,
     OutputLimit,
     Unavailable,
+    /// The upstream refused the request itself (an HTTP 4xx before any
+    /// output): the caller's error, not evidence against the provider.
+    UpstreamRejected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1043,7 +1046,7 @@ mod tests {
         assert!(verifier.push(events[0].clone()).unwrap().is_some());
         assert_eq!(verifier.events.len(), 1);
     }
-    const REASONS: [FailureReason; 7] = [
+    const REASONS: [FailureReason; 8] = [
         FailureReason::Compilation,
         FailureReason::Execution,
         FailureReason::CallerLimit,
@@ -1051,6 +1054,7 @@ mod tests {
         FailureReason::ExecutionTimeout,
         FailureReason::OutputLimit,
         FailureReason::Unavailable,
+        FailureReason::UpstreamRejected,
     ];
 
     #[test]

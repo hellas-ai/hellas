@@ -219,10 +219,18 @@ never substitutes for independently configured provider/build trust. This Respon
 driver uses bundled public roots and disables proxy inheritance, redirects and automatic
 HTTP retries. Adapter 0.0.4 forces `stream`, `store` and unobfuscated streams and
 passes every other request field and input item on unchanged; what a request may set
-is the resource's `settings`, checked at admission. Every request, whatever its
-settings, is refused if it asks for vendor storage, an earlier stored response, a
-conversation, a stored prompt or a background run, because the result must depend only
-on the signed request. Its diagnostics never contain request input. Its new manifest
+is the resource's `settings`, checked at admission. It also sends the account's default
+`service_tier` whatever the request asks. Every request, whatever its settings, is
+refused if it asks for vendor storage, an earlier stored response, conversation, prompt,
+item reference or background run, refers to a file, vector store, existing container or
+connector held by the owner's account, or sets `metadata`, `user` or
+`safety_identifier`: the result depends only on the signed request and a recipient
+spends tokens and nothing else from the owner's account. An HTTP resource with
+`openai_responses` accounting applies the same rules to the body it forwards as
+signed, which must say `"store":false` and the default service tier.
+`REFUSED_BUILT_IN_TOOLS` lists built-in tools refused even when unrestricted; it is
+empty: web search, image generation and code-interpreter containers are allowed, and
+only their token usage is metered. Its diagnostics never contain request input. Its new manifest
 requires explicit caller approval and a new resource revision; approvals of older
 adapter or driver versions do not carry forward, so configured resources must be
 published again.
@@ -589,9 +597,10 @@ Work reserves each signed `max_output_tokens` against the output-token meter at 
 shared budget ancestor. After complete transcript verification, it charges the final
 output count and releases the unused reservation. Missing or invalid usage keeps the
 full bound, as does crash recovery of dispatched work. A verified output overrun is
-charged in full and immediately quarantines that resource; three consecutive unknown
-usage results also quarantine it. Spending and quarantine survive restart and resource
-policy revisions. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
+charged in full and immediately quarantines that resource for every recipient until
+the owner repairs it. Spending and quarantine survive restart and resource policy
+revisions. A Responses resource's `max_output_tokens` may not exceed its
+`limits.max_output_events`, so an ordinary long answer cannot end as a failure. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
 the old contract identity is rejected.
 Input tokens are known only after a request ran: built-in vendor tools such as web
 search add input the request does not contain. Admission therefore reserves one input
@@ -601,8 +610,14 @@ cached input included, in full. The request that crosses the limit is served and
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the
-resource, and input tokens cannot be priced. A provider fault or missing usage charges
-the reservation on every meter, as for output tokens.
+resource, and input tokens cannot be priced. A job that ends without verified usage
+(cut short by a signed limit, a provider fault, a vendor stream without usage) may
+still have had all its input processed, so it is charged its output reservation and
+at least its own request size in input tokens; a vendor refusal of the request (HTTP
+4xx) is the caller's error and is charged one request. A grant whose jobs end without
+verified usage three times in a UTC day accepts no more that day; a verified job does
+not reset the count, and other grants of the resource are not affected. A metered
+HTTP request must use the resource's response cap, so it cannot cut usage off.
 
 Provisioning uses the client-side `machines --credential-source FILE
 --provider-config FILE create --spec FILE` command, with matching `list` and

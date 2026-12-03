@@ -637,6 +637,30 @@ pub(super) fn resource_charge(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
 ) -> Result<Charge, NodeStoreError> {
+    metered(policy, input).map(|(charge, _)| charge)
+}
+
+/// What a metered generation is charged when it settles without verified
+/// usage: the vendor may have processed all of its input, so the input
+/// charged is at least the request's own size in bytes (for text, tokens are
+/// never more than bytes). `None` for work that is not a metered generation.
+pub(crate) fn unverified_charge(
+    policy: &GrantPolicy,
+    input: &PreparedInvocation,
+) -> Result<Option<Charge>, NodeStoreError> {
+    let (mut charge, request_bytes) = metered(policy, input)?;
+    if charge.get(Meter::InputTokens) == 0 {
+        return Ok(None);
+    }
+    charge.set(Meter::InputTokens, request_bytes.max(1));
+    Ok(Some(charge))
+}
+
+/// The reservation and the size of the signed request body.
+fn metered(
+    policy: &GrantPolicy,
+    input: &PreparedInvocation,
+) -> Result<(Charge, u64), NodeStoreError> {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
     let manifest = input.manifest();
@@ -644,35 +668,40 @@ pub(super) fn resource_charge(
         .invocation_policy
         .candidates_for(manifest)
         .any(|a| matches!(a, hellas_rpc::protocol::invocation::Admission::Fetch { .. }));
-    if fetch {
-        let artifact = input.input.artifacts.first().ok_or(GrantError::Malformed)?;
-        let events: Vec<hellas_rpc::InputEventEnvelope> =
-            hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
-                .map_err(|_| GrantError::Malformed)?;
-        let signed =
-            hellas_rpc::fetch::verify_input_events(&events).map_err(|_| GrantError::Malformed)?;
-        let parameters = hellas_rpc::protocol::invocation::fetch::Parameters::from_canonical_bytes(
-            input.input.parameters.as_bytes(),
-        )
-        .map_err(|_| GrantError::Malformed)?;
-        let output = if parameters.contract.schema()
-            == hellas_rpc::FetchSchema::StatelessResponsesV1
-            && let Some(resource) = &policy.responses
-        {
-            resource.matches(signed.body.as_bytes())?
-        } else if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
-            && let Some(resource) = &policy.http
-        {
-            let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
-                .map_err(|_| GrantError::Malformed)?;
-            resource.matches(&request)?
-        } else {
-            0
-        };
-        if output > 0 {
-            charge.set(Meter::OutputTokens, output);
-            charge.set(Meter::InputTokens, 1);
-        }
+    if !fetch {
+        return Ok((charge, 0));
     }
-    Ok(charge)
+    let artifact = input.input.artifacts.first().ok_or(GrantError::Malformed)?;
+    let events: Vec<hellas_rpc::InputEventEnvelope> =
+        hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
+            .map_err(|_| GrantError::Malformed)?;
+    let signed =
+        hellas_rpc::fetch::verify_input_events(&events).map_err(|_| GrantError::Malformed)?;
+    let parameters = hellas_rpc::protocol::invocation::fetch::Parameters::from_canonical_bytes(
+        input.input.parameters.as_bytes(),
+    )
+    .map_err(|_| GrantError::Malformed)?;
+    let (output, request_bytes) = if parameters.contract.schema()
+        == hellas_rpc::FetchSchema::StatelessResponsesV1
+        && let Some(resource) = &policy.responses
+    {
+        (
+            resource.matches(signed.body.as_bytes())?,
+            signed.body.as_bytes().len(),
+        )
+    } else if parameters.contract.schema() == hellas_rpc::FetchSchema::HttpV1
+        && let Some(resource) = &policy.http
+    {
+        let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
+            .map_err(|_| GrantError::Malformed)?;
+        let body = request.body().map_err(|_| GrantError::Malformed)?.len();
+        (resource.matches(&request)?, body)
+    } else {
+        (0, 0)
+    };
+    if output > 0 {
+        charge.set(Meter::OutputTokens, output);
+        charge.set(Meter::InputTokens, 1);
+    }
+    Ok((charge, request_bytes as u64))
 }

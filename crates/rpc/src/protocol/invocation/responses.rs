@@ -157,7 +157,7 @@ impl ResponsesResource {
         if cap == 0 || cap > u64::from(self.max_output_tokens) {
             return Err(TemplateError::GenerationCap);
         }
-        check_fixed(object)?;
+        check_fixed(object, Transport::Forced).map_err(TemplateError::Fixed)?;
         if let ResponsesSettings::Restricted(settings) = &self.settings {
             restricted::check(settings, &body)?;
         }
@@ -165,34 +165,156 @@ impl ResponsesResource {
     }
 }
 
-/// Refuses what every stateless Responses request has fixed, whatever its
-/// resource allows. The vendor streams the result to the provider's projector
-/// in the clear and keeps nothing, and the result may not depend on vendor
-/// state outside the signed request: no storage, earlier stored response,
-/// conversation, stored prompt or background run. The adaptor forces
-/// `stream`, `store` and unobfuscated streams.
+/// A field every stateless Responses request has fixed, whatever its resource
+/// allows. The result is streamed and depends only on the signed request, and
+/// a recipient spends tokens from the owner's vendor account and nothing else:
+/// it cannot reach state the account holds, raise the price per token, or tag
+/// the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum Fixed {
+    #[error("request must stream its response unobfuscated")]
+    Unstreamed,
+    #[error("request must not let the vendor store the response")]
+    Stored,
+    #[error(
+        "request uses a stored response, conversation, prompt, item or background run of the owner's vendor account"
+    )]
+    StoredState,
+    #[error(
+        "request refers to a file, vector store, container or connector held by the owner's vendor account"
+    )]
+    AccountState,
+    #[error("request uses a built-in tool whose cost to the owner is not metered")]
+    RefusedTool,
+    #[error("request asks for a service tier other than the account's default")]
+    ServiceTier,
+    #[error("request tags the owner's vendor account with metadata, a user or a safety identifier")]
+    AccountTag,
+}
+
+/// Built-in tool types refused even when settings are unrestricted, because
+/// they bill the owner in ways input and output tokens do not meter. Empty
+/// until the owner decides on image generation and code-interpreter
+/// containers; web search stays allowed and its input tokens are metered.
+pub const REFUSED_BUILT_IN_TOOLS: &[&str] = &[];
+
+/// How a request reaches the vendor, which decides what must already be
+/// neutral in the signed bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// The Responses adaptor applies [`force`] before sending.
+    Forced,
+    /// The signed bytes are sent as they are (an HTTP resource).
+    AsSigned,
+}
+
+/// Refuses the fields every Responses-shaped request has fixed (see
+/// [`Fixed`]). Fields that [`force`] neutralises are refused only when the
+/// request is sent as signed.
 #[cfg(feature = "fetch")]
-pub fn check_fixed(request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
+pub fn check_fixed(
+    request: &serde_json::Map<String, Value>,
+    transport: Transport,
+) -> Result<(), Fixed> {
     let set = |value: Option<&Value>| {
         value.is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
     };
-    if request
-        .get("stream")
-        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(true)))
-        || set(request.get("store"))
-        || set(request
-            .get("stream_options")
-            .and_then(|options| options.get("include_obfuscation")))
-        || [
-            "previous_response_id",
-            "conversation",
-            "prompt",
-            "background",
-        ]
-        .into_iter()
-        .any(|key| set(request.get(key)))
+    let items = |key: &str| {
+        request
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let kind = |value: &Value| value.get("type").and_then(Value::as_str).map(str::to_owned);
+    if transport == Transport::Forced
+        && (request
+            .get("stream")
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(true)))
+            || set(request
+                .get("stream_options")
+                .and_then(|options| options.get("include_obfuscation"))))
     {
-        return Err(TemplateError::Fixed);
+        return Err(Fixed::Unstreamed);
+    }
+    let stored = match transport {
+        Transport::Forced => set(request.get("store")),
+        Transport::AsSigned => request.get("store") != Some(&Value::Bool(false)),
+    };
+    if stored {
+        return Err(Fixed::Stored);
+    }
+    if [
+        "previous_response_id",
+        "conversation",
+        "prompt",
+        "background",
+    ]
+    .into_iter()
+    .any(|key| set(request.get(key)))
+        || items("input").any(|item| kind(item).as_deref() == Some("item_reference"))
+    {
+        return Err(Fixed::StoredState);
+    }
+    if items("input")
+        .flat_map(|item| {
+            item.get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .any(|part| set(part.get("file_id")))
+    {
+        return Err(Fixed::AccountState);
+    }
+    for tool in items("tools") {
+        let kind = kind(tool);
+        let container = tool.get("container");
+        let account_state = match kind.as_deref() {
+            Some("file_search") => true,
+            Some("code_interpreter") => {
+                container.is_some_and(Value::is_string)
+                    || container
+                        .and_then(|c| c.get("file_ids"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| !ids.is_empty())
+            }
+            Some("mcp") => set(tool.get("connector_id")),
+            _ => false,
+        };
+        if account_state {
+            return Err(Fixed::AccountState);
+        }
+        if kind.is_some_and(|kind| REFUSED_BUILT_IN_TOOLS.contains(&kind.as_str())) {
+            return Err(Fixed::RefusedTool);
+        }
+    }
+    if transport == Transport::AsSigned
+        && request.get("service_tier").is_some_and(|tier| {
+            !tier.is_null() && !matches!(tier.as_str(), Some("auto" | "default"))
+        })
+    {
+        return Err(Fixed::ServiceTier);
+    }
+    if ["metadata", "user", "safety_identifier"]
+        .into_iter()
+        .any(|key| request.get(key).is_some_and(|v| !v.is_null()))
+    {
+        return Err(Fixed::AccountTag);
     }
     Ok(())
+}
+
+/// The neutral values the Responses adaptor sends whatever the request says:
+/// a streamed, unobfuscated, unstored response at the account's default
+/// service tier.
+#[cfg(feature = "fetch")]
+pub fn force(request: &mut serde_json::Map<String, Value>) {
+    request.insert("stream".into(), Value::Bool(true));
+    request.insert("store".into(), Value::Bool(false));
+    request.insert(
+        "stream_options".into(),
+        serde_json::json!({"include_obfuscation": false}),
+    );
+    request.remove("service_tier");
 }
