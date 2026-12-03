@@ -129,9 +129,6 @@ impl EdgeIndexMetadata {
         {
             return Err("incomplete snapshot coverage");
         }
-        if let Some(head) = &index.observed_head {
-            validate_id(&head.payload)?;
-        }
         Ok(())
     }
 }

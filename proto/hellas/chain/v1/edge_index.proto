@@ -35,18 +35,13 @@ message EdgeIndexSnapshot {
  EdgeIndexProofBundle block_proof = 4;
 }
 
-message EdgeIndexObservedHead {
- uint64 height = 1;
- string payload = 2;
-}
-
 message EdgeIndexIndexCoverage {
  uint32 schema_version = 1;
  uint64 indexed_from_height = 2;
  uint64 indexed_through_height = 3;
  string indexed_through_payload = 4;
  bool complete_through_snapshot = 5;
- optional EdgeIndexObservedHead observed_head = 6;
+ reserved 6; // The index checkpoint carries no observation of a source; see GET /api/v1/status.
  uint64 observed_at_ms = 7;
  uint64 retained_from_height = 8;
 }

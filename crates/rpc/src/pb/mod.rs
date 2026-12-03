@@ -202,14 +202,16 @@ mod id_pins {
         use super::services::edge_index::{
             EdgeIndex, GetEdgeDetail, GetWorkChannelDetail, ListEdgeEvents, ListEdges,
         };
-        // Scoped payout descriptors are shared by the two detail responses.
-        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0x2162e9fd);
-        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x0daf71d4);
-        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0x84f292c2);
-        assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0xec962f60);
+        // Removing IndexCoverage.observed_head, which only repeated the
+        // checkpoint, changes every method digest. The explorer reads the HTTP
+        // routes; no client outside this repository calls the RPC.
+        assert_eq!(<EdgeIndex as ServiceMarker>::SERVICE_ID, 0xfbe32202);
+        assert_eq!(<ListEdges as MethodMarker>::METHOD_ID, 0x0eafef7b);
+        assert_eq!(<GetEdgeDetail as MethodMarker>::METHOD_ID, 0xb9c0cdd9);
+        assert_eq!(<ListEdgeEvents as MethodMarker>::METHOD_ID, 0x9bd20602);
         assert_eq!(
             <GetWorkChannelDetail as MethodMarker>::METHOD_ID,
-            0xd8e3f735
+            0xe4ed7ea6
         );
     }
 
