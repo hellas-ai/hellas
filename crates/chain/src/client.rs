@@ -90,14 +90,27 @@ impl RemoteLightClient {
         })
     }
 
+    /// Returns once the server acknowledges that the subscription is installed.
     async fn subscribe_finalized(
         &self,
     ) -> Result<StreamingCall<GetFinalizedBlockResponse>, QueryError> {
-        self.rpc()
+        use futures_util::StreamExt as _;
+        let mut stream = self
+            .rpc()
             .await?
             .subscribe_finalized(GetLatestBlockRequest {})
-            .await
-            .map_err(QueryError::from)
+            .await?;
+        match stream.next().await {
+            Some(Ok(GetFinalizedBlockResponse { block: None })) => Ok(stream),
+            Some(Ok(_)) => Err(QueryError::Remote(
+                "expected a finalized subscription acknowledgement".into(),
+            )),
+            Some(Err(status)) => Err(status.into()),
+            None => {
+                stream.finish()?;
+                Err(QueryError::ChannelClosed)
+            }
+        }
     }
 
     /// Connect to a WebSocket endpoint.

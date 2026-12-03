@@ -365,6 +365,12 @@ where
                 }
             }
         });
+        // Acknowledge only after the broadcast receiver is installed. A client
+        // can then read the tip without missing a finalization during that read.
+        let ready = futures_util::stream::once(std::future::ready(Ok(GetFinalizedBlockResponse {
+            block: None,
+        })));
+        let stream = ready.chain(stream);
         Ok(hellas_rpc::call::ResponseStream::new(stream.map(
             move |event| {
                 let _permit = &permit;
