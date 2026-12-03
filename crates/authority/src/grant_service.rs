@@ -52,15 +52,15 @@ pub(crate) use cache::ResultCache;
 pub(crate) use delivery::Delivery;
 mod content;
 
+/// RAM one live compute job may reserve.
+const MAX_COMPUTE_JOB_RAM: usize = 64 << 20;
 /// The most RAM a Fetch job reserves: its prepared input at the request
-/// ceiling twice (staged and decoded) and the largest output spool.
+/// ceiling twice (staged and decoded) and the largest spool an admission can
+/// sign, which holds a Responses answer at the protocol's event limit.
 const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
     hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
 ) as usize
-    + hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
-/// RAM one live grant job may reserve; every Fetch job fits.
-const MAX_JOB_RAM: usize = 64 << 20;
-const _: () = assert!(FETCH_JOB_RAM <= MAX_JOB_RAM);
+    + hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES;
 /// RAM live grant jobs and their retained results may reserve together:
 /// sixteen Fetch jobs at the ceiling, as a coding agent with subagents runs.
 const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
@@ -561,7 +561,15 @@ impl GrantService {
                             || (l.authorization.delivery_deadline_ms >= now && l.cache.retained())
                     });
                     if held.live.len() >= 256
-                        || reserve > MAX_JOB_RAM
+                        || reserve
+                            > match facts.capacity_domain {
+                                hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
+                                    FETCH_JOB_RAM
+                                }
+                                hellas_rpc::protocol::invocation::CapacityDomain::Gpu => {
+                                    MAX_COMPUTE_JOB_RAM
+                                }
+                            }
                         || held
                             .live
                             .values()

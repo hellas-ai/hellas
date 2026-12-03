@@ -8,7 +8,7 @@ use hellas_authority::model::grant::{
 };
 use hellas_client::model::ModelSpec;
 use hellas_gateway::Presentation;
-use hellas_rpc::protocol::invocation::responses::ResponsesResource;
+use hellas_rpc::protocol::invocation::responses::{ResponsesOutput, ResponsesResource};
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits, Match};
 
 /// Operator terms for a named resource. Core derives the executable policy and
@@ -378,13 +378,18 @@ impl Resource {
                         return Err("event limit exceeds the Fetch protocol maximum".into());
                     }
                     let prepared_bytes = hellas_rpc::fetch::prepared_input_bytes(body_bytes);
+                    // A Responses answer's bytes follow from its event limit.
+                    let output = match responses {
+                        Some(_) => ResponsesOutput::for_events(limits.max_output_events.get())?,
+                        None => ResponsesOutput {
+                            max_output_bytes: 4 << 20,
+                            max_spool_bytes: 8 << 20,
+                            max_encoded_result_frame: 4 << 20,
+                        },
+                    };
                     policy.limits = Limits {
                         max_upload_bytes: u64::from(prepared_bytes),
-                        max_output_bytes: if responses.is_some() {
-                            1 << 20
-                        } else {
-                            4 << 20
-                        },
+                        max_output_bytes: output.max_output_bytes,
                         max_steps: 1,
                         execution_timeout_ms: self.max_job_millis.get(),
                     };
@@ -394,12 +399,8 @@ impl Resource {
                                 hellas_rpc::protocol::invocation::fetch::FetchLimits {
                                     max_request_body_bytes: body_bytes,
                                     max_output_events: limits.max_output_events.get(),
-                                    max_spool_bytes: if responses.is_some() {
-                                        4 << 20
-                                    } else {
-                                        8 << 20
-                                    },
-                                    max_encoded_result_frame: 4 << 20,
+                                    max_spool_bytes: output.max_spool_bytes,
+                                    max_encoded_result_frame: output.max_encoded_result_frame,
                                     max_encoded_prepared_input: prepared_bytes,
                                 };
                         }

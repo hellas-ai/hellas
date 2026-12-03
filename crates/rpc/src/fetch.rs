@@ -32,6 +32,16 @@ pub const MAX_FETCH_OUTPUT_EVENTS: usize = 32_768;
 /// including the terminal payload.
 pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Raw upstream bytes one streamed output event may cost a built-in driver:
+/// the vendor's frame for the event (about 200 bytes for a one-token delta)
+/// and its share of the done items and terminal that repeat the output.
+const UPSTREAM_BYTES_PER_EVENT: usize = 512;
+
+/// Maximum raw bytes a built-in Fetch driver reads for one streamed
+/// response: enough for the largest event count. It is part of the driver
+/// contract, so changing it needs a new driver identity.
+pub const MAX_FETCH_STREAM_BYTES: usize = MAX_FETCH_OUTPUT_EVENTS * UPSTREAM_BYTES_PER_EVENT;
+
 /// Maximum UTF-8 JSON bytes in the signed Fetch `request.body` event.
 ///
 /// This is checked before callers allocate/sign a transcript and again after

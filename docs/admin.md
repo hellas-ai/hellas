@@ -208,7 +208,7 @@ schema and commits the adapter, driver and egress terms. For example, the curren
 `hellas-share` OpenAI Responses contract is:
 
 ```json
-{"adaptor":"openai-responses-0.0.4","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.2","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
+{"adaptor":"openai-responses-0.0.4","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.3","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
 ```
 
 Its manifest ID is `9ec0fa8abfe2ca7dd1eaae7e8463593ee24f3d6c29ec53af6d84a17ffcf631a8`.
@@ -561,9 +561,11 @@ hellas backend add-responses team --key-file ./platform.key --model configured-m
 ```
 
 The last three flags default to the protocol's ceilings, sized for coding agents:
-32,768 output tokens, 8 MiB request bodies and 32,768 streamed events, including
-the terminal event. A larger output cap also raises what a job without verified
-usage is charged. `--max-in-flight` (default 16) bounds the account's jobs at once
+8 MiB request bodies and 32,768 streamed events, including the terminal event, and
+a 31,744-token output cap, the largest those events carry (a full answer streams up
+to one event per token, and 1/32 of the limit is kept for tool-call and terminal
+events). Every output byte bound follows from the event limit. A larger output cap
+also raises what a job without verified usage is charged. `--max-in-flight` (default 16) bounds the account's jobs at once
 across every share; each share's own `--max-in-flight` applies within it.
 The same fields are available as `limits.max_request_body_bytes` and
 `limits.max_output_events` on a Responses resource kind.
@@ -617,7 +619,7 @@ output count and releases the unused reservation. Missing or invalid usage keeps
 full bound, as does crash recovery of dispatched work. A verified output overrun is
 charged in full and immediately quarantines that resource for every recipient until
 the owner repairs it. Spending and quarantine survive restart and resource policy
-revisions. A Responses resource's `max_output_tokens` may not exceed its
+revisions. A Responses resource's `max_output_tokens` may be at most 31/32 of its
 `limits.max_output_events`, so an ordinary long answer cannot end as a failure. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
 the old contract identity is rejected.
 Input tokens are known only after a request ran: built-in vendor tools such as web

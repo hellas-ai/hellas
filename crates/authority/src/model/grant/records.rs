@@ -234,10 +234,13 @@ impl GrantPolicy {
         }
         if let Some(resource) = &self.responses {
             resource.validate().map_err(|_| GrantError::Malformed)?;
-            // Each output token can stream as an event; a cap above the event
-            // limit lets an ordinary long answer end as a failure.
+            // Each output token can stream as an event; a cap the event limit
+            // cannot carry lets an ordinary long answer end as a failure.
             if fetch.iter().any(|a| {
-                u64::from(resource.max_output_tokens) > u64::from(a.limits.max_output_events)
+                resource.max_output_tokens
+                    > hellas_rpc::protocol::invocation::responses::max_output_cap(
+                        a.limits.max_output_events,
+                    )
             }) {
                 return Err(GrantError::OutputCap);
             }

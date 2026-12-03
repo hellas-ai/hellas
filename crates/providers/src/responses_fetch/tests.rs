@@ -69,7 +69,7 @@ async fn oversized_event_stream() -> Response {
         Ok::<_, Infallible>(Bytes::from(chunk.clone())),
         Ok(Bytes::from(chunk.clone())),
         Ok(Bytes::from(chunk)),
-        Ok(Bytes::from_static(b"x")),
+        Ok(Bytes::from(vec![b'x'; MAX_SSE_RESPONSE_BYTES % 3 + 1])),
     ]);
     Response::builder()
         .header(
@@ -252,9 +252,7 @@ async fn successful_fetch_caps_cumulative_upstream_bytes() {
     };
 
     assert!(accepted <= MAX_SSE_RESPONSE_BYTES);
-    assert!(
-        error
-            .to_string()
-            .contains("stream exceeded the 3145728-byte limit")
-    );
+    assert!(error.to_string().contains(&format!(
+        "stream exceeded the {MAX_SSE_RESPONSE_BYTES}-byte limit"
+    )));
 }

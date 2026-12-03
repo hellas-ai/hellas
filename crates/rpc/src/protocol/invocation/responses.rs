@@ -144,6 +144,72 @@ pub enum ResponseFormat {
     JsonSchema,
 }
 
+/// The share of an event limit kept for events a Responses answer streams
+/// besides one per output token: the terminal, each tool call's start and
+/// end, and carried items' own events (1,024 of the protocol's 32,768).
+const STRUCTURE_EVENTS_DIVISOR: u32 = 32;
+
+/// Projected payload one streamed event may use on average: its framing
+/// (about 72 bytes), its token text, and that text again where a tool call's
+/// end repeats its arguments.
+#[cfg(feature = "fetch")]
+const EVENT_PAYLOAD_BYTES: u64 = 128;
+
+/// The largest output cap an event limit can carry: a full answer streams up
+/// to one event per token plus its structural events.
+pub const fn max_output_cap(max_output_events: u32) -> u32 {
+    max_output_events - max_output_events / STRUCTURE_EVENTS_DIVISOR
+}
+
+/// The output bounds a Responses admission signs, all derived from its event
+/// limit, so an answer that fits the events fits the bytes too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponsesOutput {
+    /// Projected event payload bytes (the invocation's `max_output_bytes`).
+    pub max_output_bytes: u64,
+    pub max_spool_bytes: u64,
+    pub max_encoded_result_frame: u32,
+}
+
+#[cfg(feature = "fetch")]
+impl ResponsesOutput {
+    pub fn for_events(
+        max_output_events: u32,
+    ) -> Result<Self, crate::protocol::value::CanonicalDecodeError> {
+        use crate::output::{OutputEvent, StopReason, Usage};
+        if max_output_events as usize > crate::fetch::MAX_FETCH_OUTPUT_EVENTS
+            || max_output_events < 2
+        {
+            return Err(super::error(
+                "Responses event limit is outside the protocol",
+            ));
+        }
+        let terminal = crate::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
+            stop_reason: StopReason::MaxOutputTokens,
+            usage: Some(Usage {
+                input_tokens: Some(u64::MAX),
+                output_tokens: Some(u64::MAX),
+                total_tokens: Some(u64::MAX),
+                cached_input_tokens: Some(u64::MAX),
+            }),
+        })
+        .map_err(|e| super::error(e.to_string()))?;
+        let bytes = u64::from(max_output_events) * EVENT_PAYLOAD_BYTES;
+        let bounds =
+            super::output::fetch_bounds(bytes, u64::from(max_output_events) - 1, &terminal)?;
+        if bounds.spool > super::MAX_INVOCATION_BYTES as u64 {
+            return Err(super::error(
+                "Responses output exceeds the invocation bound",
+            ));
+        }
+        Ok(Self {
+            max_output_bytes: bytes,
+            max_spool_bytes: bounds.spool,
+            max_encoded_result_frame: bounds.frame as u32,
+        })
+    }
+}
+
 impl ResponsesResource {
     pub fn validate(&self) -> Result<(), TemplateError> {
         if self.model.is_empty()

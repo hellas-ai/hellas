@@ -287,7 +287,7 @@ fn fetch_runs_only_under_a_contract_the_buyer_names() {
             &hellas_rpc::FetchContract::new(
                 "openai-responses-0.0.4",
                 hellas_rpc::FetchSchema::StatelessResponsesV1,
-                "openai-responses-driver-0.0.2",
+                "openai-responses-driver-0.0.3",
                 hellas_rpc::protocol::fetch_contract::FetchEgress::FixedHttps(
                     "https://api.openai.com/v1/responses".into(),
                 ),

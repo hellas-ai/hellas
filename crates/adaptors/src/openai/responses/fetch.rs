@@ -26,7 +26,7 @@ pub fn responses_contract() -> Result<FetchContract, CanonicalDecodeError> {
     FetchContract::new(
         "openai-responses-0.0.4",
         FetchSchema::StatelessResponsesV1,
-        "openai-responses-driver-0.0.2",
+        "openai-responses-driver-0.0.3",
         FetchEgress::FixedHttps(OPENAI_RESPONSES_ENDPOINT.into()),
     )
 }

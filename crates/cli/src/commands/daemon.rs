@@ -7,7 +7,7 @@ use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
 use hellas_rpc::protocol::invocation::responses::{
-    FeeBearingTools, ResponsesResource, ResponsesSettings, UnrestrictedSettings,
+    FeeBearingTools, ResponsesResource, ResponsesSettings, UnrestrictedSettings, max_output_cap,
 };
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
@@ -117,8 +117,9 @@ pub enum BackendCommand {
         #[arg(long)]
         model: String,
         /// The output-token cap every request must state and stay within; at
-        /// most the event limit. A job without verified usage is charged it.
-        #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
+        /// most 31/32 of the event limit, so a full answer fits its events.
+        /// A job without verified usage is charged it.
+        #[arg(long, default_value_t = NonZeroU32::new(max_output_cap(ResponsesLimits::default().max_output_events.get())).unwrap())]
         max_output_tokens: NonZeroU32,
         #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
         max_request_body_bytes: NonZeroU32,
