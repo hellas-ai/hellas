@@ -116,7 +116,9 @@ pub enum BackendCommand {
         key_file: PathBuf,
         #[arg(long)]
         model: String,
-        #[arg(long)]
+        /// The output-token cap every request must state and stay within; at
+        /// most the event limit. A job without verified usage is charged it.
+        #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
         max_output_tokens: NonZeroU32,
         #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
         max_request_body_bytes: NonZeroU32,
@@ -130,6 +132,10 @@ pub enum BackendCommand {
         /// tokens (image generation, code-interpreter containers, ...).
         #[arg(long)]
         allow_fee_bearing_tools: bool,
+        /// Jobs the account runs at once across every share, for example a
+        /// coding agent and its subagents; each share's own limit applies within.
+        #[arg(long, default_value_t = NonZeroUsize::new(16).unwrap())]
+        max_in_flight: NonZeroUsize,
     },
     Rm {
         name: String,
@@ -517,6 +523,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             max_output_events,
             settings,
             allow_fee_bearing_tools,
+            max_in_flight,
         }) => {
             validate_name(&name)?;
             ensure!(
@@ -562,7 +569,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                 upstream: Upstream::OpenaiResponses {
                     secret: Some(key(&key_file)?),
                 },
-                max_in_flight: NonZeroUsize::MIN,
+                max_in_flight,
             }
             .configure(document, resource)?;
         }
@@ -1423,7 +1430,7 @@ mod tests {
         for (flags, expected, settings) in [
             (
                 vec![],
-                (65536, 4096),
+                (8 << 20, 32_768),
                 ResponsesSettings::Unrestricted(Default::default()),
             ),
             (

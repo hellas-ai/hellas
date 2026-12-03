@@ -53,11 +53,20 @@ pub struct ResponsesLimits {
     pub max_output_events: std::num::NonZeroU32,
 }
 
+/// Sized for a coding agent: a long session's request (history, encrypted
+/// reasoning, tool output) and a long streamed answer, both at the protocol's
+/// ceiling. Each is a bound, not an allocation.
 impl Default for ResponsesLimits {
     fn default() -> Self {
         Self {
-            max_request_body_bytes: std::num::NonZeroU32::new(64 << 10).unwrap(),
-            max_output_events: std::num::NonZeroU32::new(4096).unwrap(),
+            max_request_body_bytes: std::num::NonZeroU32::new(
+                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+            )
+            .unwrap(),
+            max_output_events: std::num::NonZeroU32::new(
+                hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS as u32,
+            )
+            .unwrap(),
         }
     }
 }

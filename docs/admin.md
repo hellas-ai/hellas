@@ -560,8 +560,11 @@ hellas backend add-responses team --key-file ./platform.key --model configured-m
   --max-output-tokens 1024 --max-request-body-bytes 65536 --max-output-events 4096
 ```
 
-The last two flags default to 65,536 body bytes and 4,096 streamed events. The
-protocol supports up to 8 MiB and 32,768 events, including the terminal event.
+The last three flags default to the protocol's ceilings, sized for coding agents:
+32,768 output tokens, 8 MiB request bodies and 32,768 streamed events, including
+the terminal event. A larger output cap also raises what a job without verified
+usage is charged. `--max-in-flight` (default 16) bounds the account's jobs at once
+across every share; each share's own `--max-in-flight` applies within it.
 The same fields are available as `limits.max_request_body_bytes` and
 `limits.max_output_events` on a Responses resource kind.
 
