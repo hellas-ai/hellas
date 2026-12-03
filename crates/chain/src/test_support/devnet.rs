@@ -703,7 +703,12 @@ impl Devnet {
     /// asserts can rest on one validator's private opinion of the state.
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
-        self.seal_at(hellas_auth::authority::UnixMillis::from(self.context().current()).0)
+        Box::pin(async move {
+            let mut tip = self.sealer.tip.lock().await;
+            let context = self.context();
+            let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
+            self.sealer.seal(context, &mut tip, true, now).await
+        })
     }
 
     /// The devnet's runtime, which proposer clocks read; teardown takes it.
