@@ -1,5 +1,6 @@
 //! Stable resource ownership and current policy; accepted policies stay in grant history.
 use super::{NodeStoreError, State};
+use crate::model::grant::resource::AccountingProfile;
 use crate::model::grant::{
     GrantJobAuthorizationV1,
     budget::BudgetNode,
@@ -18,6 +19,12 @@ pub enum PaidResourceError {
         "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
     )]
     Unrestricted,
+    #[error(
+        "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants"
+    )]
+    MeteredHttp,
+    #[error("a paid HTTP offer's response cap exceeds what its output bound can deliver")]
+    Undeliverable,
 }
 
 impl State {
@@ -50,17 +57,31 @@ impl State {
                 .resource
                 .as_ref()
                 .ok_or(PaidResourceError::Unbound)?;
-            if !self
+            let resource = self
                 .catalogue()
                 .find(|resource| resource.resource == binding.resource)
-                .is_some_and(|resource| resource.paid_invocation_policy() == *paid)
-            {
-                return Err(PaidResourceError::Mismatch.into());
-            }
-            if let SharedTerms::Responses(terms) = &binding.terms
-                && terms.settings == ResponsesSettings::Unrestricted
-            {
-                return Err(PaidResourceError::Unrestricted.into());
+                .filter(|resource| resource.paid_invocation_policy() == *paid)
+                .ok_or(PaidResourceError::Mismatch)?;
+            match &binding.terms {
+                SharedTerms::Responses(terms)
+                    if terms.settings == ResponsesSettings::Unrestricted =>
+                {
+                    return Err(PaidResourceError::Unrestricted.into());
+                }
+                SharedTerms::Responses(_) => {}
+                SharedTerms::Http(template) => {
+                    // A paid buyer's model and output are checked only for grants.
+                    if resource.http.as_ref().is_some_and(|http| {
+                        http.accounting != AccountingProfile::None || http.model_policy.is_some()
+                    }) {
+                        return Err(PaidResourceError::MeteredHttp.into());
+                    }
+                    // Body events are base64, so three bytes of response take four.
+                    if u64::from(template.max_response_bytes) > paid.limits.max_output_bytes / 4 * 3
+                    {
+                        return Err(PaidResourceError::Undeliverable.into());
+                    }
+                }
             }
         }
         Ok(())

@@ -311,3 +311,31 @@ async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
         "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
     );
 }
+
+/// A paid HTTP offer is refused when the resource's request checks apply only
+/// to grants (a metered resource) or when it promises more than it can deliver.
+#[tokio::test]
+async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
+    use crate::model::grant::resource::AccountingProfile;
+    let http = |accounting, max_response_bytes| {
+        let mut resource = chat_resource("https://glm.test", 8);
+        resource.accounting = accounting;
+        resource.max_response_bytes = max_response_bytes;
+        let mut policy = policy();
+        use_http(&mut policy, resource);
+        policy
+    };
+    for (resource, expected) in [
+        (
+            http(AccountingProfile::OpenaiChat, 4096),
+            "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants",
+        ),
+        (
+            http(AccountingProfile::None, 1 << 20),
+            "a paid HTTP offer's response cap exceeds what its output bound can deliver",
+        ),
+    ] {
+        let error = publish(resource, InvocationPolicyFor::Paid).await;
+        assert_eq!(error.to_string(), expected);
+    }
+}

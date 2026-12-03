@@ -569,7 +569,9 @@ names a configured resource and carries exactly its terms: a Responses offer bin
 the model, settings and output-token ceiling, an HTTP offer binds the origin (scheme,
 host and port), paths (each may hold one `{segment}`), queries, methods, TLS terms
 and response cap. A Responses resource with unrestricted settings cannot be sold:
-paid jobs are not metered against an input-token budget. The terms file
+paid jobs are not metered against an input-token budget. Neither can a metered HTTP resource (with
+accounting or a model allow-list), whose model and output checks apply only to grants,
+nor an HTTP resource whose response cap exceeds what its output bound delivers. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
