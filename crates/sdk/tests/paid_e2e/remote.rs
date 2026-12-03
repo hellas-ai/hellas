@@ -130,6 +130,11 @@ impl hellas_chain::LightClient for Source {
             }
         }
         if self.unavailable.load(Ordering::SeqCst) {
+            // Before the owner index has applied its first block, a holdings
+            // request succeeds with no snapshot.
+            if request.owner.is_some() {
+                return Ok(Default::default());
+            }
             return Err(QueryError::StateUnavailable(
                 "injected transient proof read".into(),
             ));

@@ -631,24 +631,23 @@ impl RetainedSetups {
             .max()
     }
 
-    pub(crate) async fn select<
-        C: hellas_chain::LightClient + hellas_chain::work_view::FinalizedWorkView,
-    >(
+    pub(crate) async fn select(
         self,
-        chain: &WorkBlocks<C>,
+        chain: &WorkBlocks<RemoteLightClient>,
     ) -> Result<Option<(SetupStore, SignedPaidOffer)>> {
         let provider = self.provider;
         let mut retained = None;
+        let mut blocks = chain.client().watch_finalized();
         for RetainedSetup { store, offer } in self.setups {
             let chain = chain.clone().with_min_height(journal_floor(&store));
             if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
-                let snapshot = chain
-                    .work_channel_snapshot(WorkChannelQuery {
+                let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+                    chain.work_channel_snapshot(WorkChannelQuery {
                         edge: offer.offer().proposal.edge(),
                         funding: store.state().funding_coins(),
                     })
-                    .await?
-                    .ok_or(PaidClientError::MissingState("finalized incomplete setup"))?;
+                })
+                .await?;
                 if snapshot.block().height >= offer.offer().proposal.terms().horizon.get()
                     && snapshot.edge().is_none()
                 {
@@ -656,13 +655,13 @@ impl RetainedSetups {
                 }
             }
             if let Some(origin) = store.state().origin() {
-                let snapshot = chain
-                    .work_channel_snapshot(WorkChannelQuery {
+                let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+                    chain.work_channel_snapshot(WorkChannelQuery {
                         edge: origin.edge,
                         funding: Default::default(),
                     })
-                    .await?
-                    .ok_or(PaidClientError::MissingState("finalized client channel"))?;
+                })
+                .await?;
                 if snapshot.edge().is_none() {
                     continue;
                 }

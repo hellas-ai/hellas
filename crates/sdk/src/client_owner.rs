@@ -519,9 +519,12 @@ impl ClientOwner {
                 )
                 .await
                 {
-                    Err(CoinOwnerError::Query(
-                        QueryError::StateUnavailable(_) | QueryError::ChannelClosed,
-                    )) => blocks.next().await?,
+                    Err(CoinOwnerError::NoSnapshot) => blocks.next().await?,
+                    Err(CoinOwnerError::Query(error))
+                        if crate::client_chain::waiting_for_state(&error) =>
+                    {
+                        blocks.next().await?;
+                    }
                     result => break result?,
                 }
             }
@@ -594,17 +597,14 @@ impl ClientOwner {
         let mut submitted = false;
         let mut blocks = chain.finalized_blocks().await?;
         loop {
-            let keys = std::iter::once(coin)
-                .chain(reshape.inputs().iter().copied())
-                .map(ObjectKey::Coin)
-                .collect();
-            let snapshot = match chain.get_objects(keys).await {
-                Err(QueryError::StateUnavailable(_) | QueryError::ChannelClosed) => {
-                    blocks.next().await?;
-                    continue;
-                }
-                result => result?.ok_or(CoinOwnerError::NoSnapshot)?,
-            };
+            let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+                let keys = std::iter::once(coin)
+                    .chain(reshape.inputs().iter().copied())
+                    .map(ObjectKey::Coin)
+                    .collect();
+                chain.get_objects(keys)
+            })
+            .await?;
             if snapshot.network != network {
                 return Err(CoinOwnerError::Network.into());
             }

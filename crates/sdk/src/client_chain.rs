@@ -164,6 +164,32 @@ pub(crate) async fn history_source(
     failed.map_or(Ok(None), Err)
 }
 
+pub(crate) fn waiting_for_state(error: &QueryError) -> bool {
+    matches!(
+        error,
+        QueryError::StateUnavailable(_) | QueryError::NotYetApplied | QueryError::ChannelClosed
+    )
+}
+
+/// Waits for the source to apply finalized state. A verified read, including
+/// one that proves an object absent, is final for the caller.
+pub(crate) async fn read_applied<T, F>(
+    blocks: &mut hellas_chain::client::FinalizedBlocks,
+    mut read: impl FnMut() -> F,
+) -> Result<T, QueryError>
+where
+    F: Future<Output = Result<Option<T>, QueryError>>,
+{
+    loop {
+        // The open and gateway futures also hold the rest of the payment setup.
+        match Box::pin(read()).await {
+            Ok(Some(value)) => return Ok(value),
+            Err(error) if !waiting_for_state(&error) => return Err(error),
+            _ => blocks.next().await?,
+        }
+    }
+}
+
 /// The latest certified tip, and the block interval below it when the tip
 /// itself is recent enough to judge offered terms by.
 pub(crate) struct CertifiedTip {

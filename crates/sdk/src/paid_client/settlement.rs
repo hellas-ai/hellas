@@ -21,9 +21,7 @@ pub(super) fn channel_read<'a>(
         Ok(chain
             .work_channel_snapshot(query)
             .await?
-            .ok_or(PaidClientError::MissingState(
-                "no certified channel state is available",
-            ))?
+            .ok_or(hellas_chain::QueryError::NotYetApplied)?
             .into_inner())
     })
 }

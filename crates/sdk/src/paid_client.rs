@@ -784,7 +784,14 @@ impl PaidWorkSession {
         } else {
             (remote, chain.with_min_height(channel_floor))
         };
-        let snapshot = settlement::channel_read(&chain, descriptor.channel()).await?;
+        let mut blocks = remote.watch_finalized();
+        let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+            chain.work_channel_snapshot(WorkChannelQuery {
+                edge: descriptor.channel().edge(),
+                funding: Default::default(),
+            })
+        })
+        .await?;
         let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
         let initially_ready = ready.is_some();
         let client = ClientService::new(
@@ -818,7 +825,6 @@ impl PaidWorkSession {
             async {
                 // Readiness changes only with a read of a newer block, so a
                 // read that leaves the channel unready waits for one.
-                let mut blocks = remote.watch_finalized();
                 let mut health = SourceHealth::default();
                 let mut history = None;
                 let mut history_source = None;
@@ -1834,15 +1840,13 @@ async fn drive_setup(
             .query()
             .await?
             .ok_or(PaidClientError::MissingState("setup names no edge"))?;
-        let snapshot = chain
-            .work_channel_snapshot(WorkChannelQuery {
+        let snapshot = crate::client_chain::read_applied(&mut blocks, || {
+            chain.work_channel_snapshot(WorkChannelQuery {
                 edge: query.edge,
                 funding: query.funding.clone(),
             })
-            .await?
-            .ok_or(PaidClientError::MissingState(
-                "no certified setup state is available",
-            ))?;
+        })
+        .await?;
         let read = snapshot
             .finalized_setup(&query)
             .ok_or(PaidClientError::MissingState(
