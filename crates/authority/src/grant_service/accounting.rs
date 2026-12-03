@@ -395,12 +395,12 @@ mod tests {
             url: "https://glm.test/v1/chat/completions".into(),
             method: "POST".into(),
             headers: vec![],
-            body_base64: String::new(),
-            tls: Some(hellas_rpc::http_fetch::HttpTls {
-                roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+            body_base64: STANDARD.encode(br#"{"max_tokens":8}"#),
+            tls: Some(hellas_rpc::HttpTls {
+                roots: hellas_rpc::HttpTrustRoots::WebPki,
                 spki_sha256: vec![],
             }),
-            max_response_bytes: 1,
+            max_response_bytes: 4096,
         };
         let events = hellas_rpc::fetch::build_input_events_with_retention(
             "openai",

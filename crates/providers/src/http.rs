@@ -54,7 +54,7 @@ pub struct HttpCredential {
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
     /// Operator-owned trust boundary. Caller pins may only narrow these roots.
-    pub trust_roots: hellas_rpc::http_fetch::HttpTrustRoots,
+    pub trust_roots: hellas_rpc::HttpTrustRoots,
     pub header_name: String,
     pub header_value: HttpSecret,
 }
@@ -120,7 +120,7 @@ impl HttpFetchProvider {
             }) {
                 return Err(fault("overlapping HTTP credential scopes"));
             }
-            hellas_rpc::http_fetch::HttpTls {
+            hellas_rpc::HttpTls {
                 roots: credential.trust_roots.clone(),
                 spki_sha256: vec![],
             }

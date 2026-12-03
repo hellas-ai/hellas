@@ -5,7 +5,7 @@ use hellas_auth::ProducerSigningKey;
 
 fn fetch_admission() -> FetchAdmission {
     FetchAdmission {
-        responses: None,
+        resource: None,
         contract: FetchContract::http().unwrap(),
         route: FetchRoutePolicy::open_fetch(false, vec!["example.com".into()]),
         limits: FetchLimits {
@@ -235,8 +235,8 @@ fn prepared_for(
         method: "GET".into(),
         headers: vec![],
         body_base64: String::new(),
-        tls: Some(crate::http_fetch::HttpTls {
-            roots: crate::http_fetch::HttpTrustRoots::WebPki,
+        tls: Some(crate::HttpTls {
+            roots: crate::HttpTrustRoots::WebPki,
             spki_sha256: if pinned {
                 vec!["11".repeat(32)]
             } else {

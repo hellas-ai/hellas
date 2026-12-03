@@ -3,6 +3,7 @@ mod administration;
 mod admission;
 pub use admission::{AdmissionRecord, ExecutionRecord};
 mod catalogue;
+pub use catalogue::PaidResourceError;
 mod checkpoint;
 mod client;
 mod codec;
@@ -71,6 +72,8 @@ pub enum NodeStoreError {
     Resource(#[from] hellas_rpc::protocol::invocation::fetch::TemplateError),
     #[error(transparent)]
     Input(#[from] hellas_channel::model::work::PaidWorkError),
+    #[error(transparent)]
+    PaidResource(#[from] PaidResourceError),
     #[error("malformed grant journal state")]
     Malformed,
 }
@@ -96,6 +99,7 @@ pub enum NodeStoreErrorKind {
     Refused,
     Resource,
     Input,
+    PaidResource,
     Malformed,
 }
 impl NodeStoreError {
@@ -119,6 +123,7 @@ impl NodeStoreError {
             Self::Refused(_) => NodeStoreErrorKind::Refused,
             Self::Resource(_) => NodeStoreErrorKind::Resource,
             Self::Input(_) => NodeStoreErrorKind::Input,
+            Self::PaidResource(_) => NodeStoreErrorKind::PaidResource,
             Self::Malformed => NodeStoreErrorKind::Malformed,
         }
     }

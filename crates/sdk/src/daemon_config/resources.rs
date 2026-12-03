@@ -68,7 +68,7 @@ fn account_backed(http: &HttpResource, credentials: &[Credential]) -> bool {
             && credential.allowed_paths.iter().any(|scope| {
                 http.paths
                     .iter()
-                    .any(|path| hellas_rpc::http_fetch::path::matches(scope, path))
+                    .any(|path| hellas_rpc::http_fetch::path::overlaps(scope, path))
             })
             && credential
                 .allowed_methods

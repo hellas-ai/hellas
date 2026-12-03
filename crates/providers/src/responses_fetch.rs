@@ -21,8 +21,8 @@ const FETCH_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// HTTP client for the compiled Responses egress contract. Its roots are bundled;
 /// operator proxy, CA and key-log configuration cannot change the private route.
 pub fn responses_http_client(headers: HeaderMap) -> Result<reqwest::Client, FetchProviderError> {
-    let tls = crate::http::tls::config(&hellas_rpc::http_fetch::HttpTls {
-        roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+    let tls = crate::http::tls::config(&hellas_rpc::HttpTls {
+        roots: hellas_rpc::HttpTrustRoots::WebPki,
         spki_sha256: Vec::new(),
     })
     .map_err(FetchProviderError::failed)?;

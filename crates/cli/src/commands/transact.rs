@@ -1108,6 +1108,7 @@ impl FetchArgs {
     fn request(&self) -> super::CliResult<hellas_rpc::http_fetch::HttpFetchRequest> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use hellas_rpc::http_fetch::*;
+        use hellas_rpc::{HttpTls, HttpTrustRoots};
         let headers = self
             .headers
             .iter()

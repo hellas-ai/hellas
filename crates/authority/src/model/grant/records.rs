@@ -120,20 +120,29 @@ pub struct GrantPolicy {
 }
 impl GrantPolicy {
     /// The paid channel signs only its invocation policy. Include the same
-    /// Responses template that the grant signs in its resource terms.
+    /// request terms that the grant signs in its resource terms.
     pub fn paid_invocation_policy(&self) -> InvocationPolicy {
+        use hellas_rpc::protocol::invocation::fetch::{SharedResource, SharedTerms};
         let mut policy = self.invocation_policy.clone();
         for entry in &mut policy.admissions {
-            if let Admission::Fetch { admission } = entry
-                && admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-            {
-                admission.responses = self.responses.clone().map(|terms| {
-                    hellas_rpc::protocol::invocation::responses::SharedResponses {
-                        resource: self.resource,
-                        terms,
-                    }
-                });
-            }
+            let Admission::Fetch { admission } = entry else {
+                continue;
+            };
+            let terms = match admission.contract.schema() {
+                hellas_rpc::FetchSchema::StatelessResponsesV1 => {
+                    self.responses.clone().map(SharedTerms::Responses)
+                }
+                hellas_rpc::FetchSchema::HttpV1 => self
+                    .http
+                    .as_ref()
+                    .map(|http| SharedTerms::Http(http.template())),
+            };
+            admission.resource = terms.map(|terms| {
+                Box::new(SharedResource {
+                    resource: self.resource,
+                    terms,
+                })
+            });
         }
         policy
     }
@@ -212,7 +221,7 @@ impl GrantPolicy {
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::HttpV1);
         if responses != self.responses.is_some()
             || http != self.http.is_some()
-            || fetch.iter().any(|a| a.responses.is_some())
+            || fetch.iter().any(|a| a.resource.is_some())
         {
             return Err(GrantError::Malformed);
         }

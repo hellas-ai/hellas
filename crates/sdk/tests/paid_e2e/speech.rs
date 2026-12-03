@@ -191,7 +191,15 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
             let upstream = mock.backend(&[UPSTREAM]);
-            let mut case = paid_fixture_for(runtime, Some(upstream.clone())).await;
+            let mut case = paid_fixture_for(
+                runtime,
+                Some(PaidHttp {
+                    backend: upstream.clone(),
+                    queries: [(UPSTREAM.into(), vec!["output_format=wav-test".into()])].into(),
+                    max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                }),
+            )
+            .await;
             let signer = Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap());
             let local_provider = hellas_rpc::provenance::encode_public_key(&signer.public_key());
             let fetch = hellas_sdk::ExecutorGateway::new(

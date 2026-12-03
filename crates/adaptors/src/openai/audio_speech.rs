@@ -1,7 +1,8 @@
 //! Shared speech request and the hosted audio interface translation.
 use super::RequestError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, HttpTrustRoots};
+use hellas_rpc::http_fetch::HttpFetchRequest;
+use hellas_rpc::{HttpTls, HttpTrustRoots};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub const PATH: &str = "/v1/audio/speech";

@@ -2,7 +2,8 @@
 //! Repair belongs to the signing client; a provider only compares the already
 //! signed request with these terms.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, MAX_HTTP_RESPONSE_BYTES};
+use hellas_rpc::http_fetch::HttpFetchRequest;
+use hellas_rpc::{HttpTemplate, HttpTls};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -41,66 +42,19 @@ pub struct HttpResource {
     pub model_policy: Option<Vec<PathModelPolicy>>,
 }
 impl HttpResource {
+    /// The route terms a paid offer for this resource binds.
+    pub fn template(&self) -> HttpTemplate {
+        HttpTemplate {
+            origin: self.origin.clone(),
+            paths: self.paths.clone(),
+            queries: self.queries.clone(),
+            methods: self.methods.clone(),
+            tls: self.tls.clone(),
+            max_response_bytes: self.max_response_bytes,
+        }
+    }
     pub fn validate(&self) -> Result<(), TemplateError> {
-        let url = url::Url::parse(&self.origin).map_err(|_| TemplateError::Origin)?;
-        if !matches!(url.scheme(), "https" | "http")
-            || url.origin().ascii_serialization() != self.origin
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(TemplateError::Origin);
-        }
-        if (url.scheme() == "https") != self.tls.is_some() {
-            return Err(TemplateError::Tls);
-        }
-        if let Some(tls) = &self.tls {
-            tls.validate()?;
-        }
-        if self.paths.is_empty()
-            || self.paths.len() > 32
-            || self.methods.is_empty()
-            || self.methods.len() > 7
-            || self
-                .paths
-                .iter()
-                .any(|p| !p.starts_with('/') || p.starts_with("//") || p.contains(['?', '#', '\\']))
-            || self.methods.iter().any(|m| {
-                !matches!(
-                    m.as_str(),
-                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-                )
-            })
-        {
-            return Err(TemplateError::PathMethod);
-        }
-        if self
-            .queries
-            .values()
-            .flatten()
-            .map(String::len)
-            .sum::<usize>()
-            > 16 * 1024
-        {
-            return Err(TemplateError::PathMethod);
-        }
-        for (path, queries) in &self.queries {
-            if !self.paths.contains(path) || queries.is_empty() || queries.len() > 32 {
-                return Err(TemplateError::PathMethod);
-            }
-            for query in queries {
-                let target = format!("{}{path}?{query}", self.origin);
-                if query.is_empty() || target.len() > 8192 {
-                    return Err(TemplateError::PathMethod);
-                }
-                let url = url::Url::parse(&target).map_err(|_| TemplateError::PathMethod)?;
-                if url.path() != path || url.query() != Some(query) || url.fragment().is_some() {
-                    return Err(TemplateError::PathMethod);
-                }
-            }
-        }
-        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
-            return Err(TemplateError::ResponseCap);
-        }
+        self.template().validate()?;
         if let Some(policies) = &self.model_policy {
             let mut paths = std::collections::BTreeSet::new();
             if policies.is_empty() || policies.len() > 32 {
@@ -124,51 +78,22 @@ impl HttpResource {
         if self.accounting != AccountingProfile::None && self.max_output_tokens == 0 {
             return Err(TemplateError::GenerationCap);
         }
-        let sample = HttpFetchRequest {
-            url: format!("{}{}", self.origin, self.paths[0]),
-            method: self.methods[0].clone(),
-            headers: vec![],
-            body_base64: String::new(),
-            tls: self.tls.clone(),
-            max_response_bytes: self.max_response_bytes,
-        };
-        sample.validate()?;
         Ok(())
     }
     pub fn matches(&self, request: &HttpFetchRequest) -> Result<u64, TemplateError> {
-        request.validate()?;
-        let url = request.parsed_url()?;
-        if url.origin().ascii_serialization() != self.origin {
-            return Err(TemplateError::Origin);
-        }
-        let query_allowed = match (self.queries.get(url.path()), url.query()) {
-            (None, None) => true,
-            (Some(allowed), Some(query)) => allowed.iter().any(|value| value == query),
-            _ => false,
-        };
-        if !query_allowed
-            || !self.paths.iter().any(|p| p == url.path())
-            || !self.methods.contains(&request.method)
+        let template = self.template();
+        let listed = template.matches(request)?.to_owned();
+        // A metered request cannot pick a smaller response cap: cutting the
+        // response short would hide the usage of work the vendor already did.
+        if self.accounting != AccountingProfile::None
+            && request.max_response_bytes != self.max_response_bytes
         {
-            return Err(TemplateError::PathMethod);
-        }
-        if request.tls != self.tls {
-            return Err(TemplateError::Tls);
-        }
-        if request
-            .headers
-            .iter()
-            .any(|(k, _)| hellas_rpc::http_fetch::credential_header(k))
-        {
-            return Err(TemplateError::Headers);
-        }
-        if request.max_response_bytes > self.max_response_bytes {
             return Err(TemplateError::ResponseCap);
         }
         let policy = self
             .model_policy
             .as_ref()
-            .and_then(|policies| policies.iter().find(|p| p.path == url.path()));
+            .and_then(|policies| policies.iter().find(|p| p.path == listed));
         if policy.is_none()
             && (self.accounting == AccountingProfile::None
                 || (request.body_base64.is_empty()

@@ -21,8 +21,8 @@ fn resource() -> HttpResource {
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: true,
-        tls: Some(http_fetch::HttpTls {
-            roots: http_fetch::HttpTrustRoots::Certificates {
+        tls: Some(hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::Certificates {
                 der_base64: vec![STANDARD.encode(b"fixture DER")],
             },
             spki_sha256: vec![],
@@ -91,7 +91,7 @@ fn signed_template_is_exact_and_only_client_repairs_generation() {
         match field {
             0 => altered.url = "https://elsewhere.lan/v1/chat/completions".into(),
             1 => altered.method = "GET".into(),
-            2 => altered.tls.as_mut().unwrap().roots = http_fetch::HttpTrustRoots::WebPki,
+            2 => altered.tls.as_mut().unwrap().roots = hellas_rpc::HttpTrustRoots::WebPki,
             _ => altered
                 .headers
                 .push(("authorization".into(), "caller-key".into())),
@@ -125,7 +125,7 @@ fn https_offer() -> Offer {
         invocation_policy: InvocationPolicy {
             admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
                 admission: FetchAdmission {
-                    responses: None,
+                    resource: None,
                     contract: hellas_rpc::FetchContract::http().unwrap(),
                     route,
                     limits: FetchLimits {

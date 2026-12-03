@@ -564,9 +564,12 @@ resource to a daemon document, then open `hellas_sdk::daemon::Core`.
 `hellas_share::prepare_grant` configures the recipient’s budgets and allowances
 and returns a device-bound bundle to store before issuing its credential.
 `hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
-approves a fixed-price job offer for that named Responses resource. The signed
-offer binds its resource ID, exact route, model, settings, output-token ceiling
-and invocation limits. The terms file
+approves a fixed-price job offer for that named resource. Every paid Fetch offer
+names a configured resource and carries exactly its terms: a Responses offer binds
+the model, settings and output-token ceiling, an HTTP offer binds the origin (scheme,
+host and port), paths (each may hold one `{segment}`), queries, methods, TLS terms
+and response cap. A Responses resource with unrestricted settings cannot be sold:
+paid jobs are not metered against an input-token budget. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 

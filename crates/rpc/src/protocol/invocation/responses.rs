@@ -11,31 +11,6 @@ use std::collections::BTreeSet;
 #[cfg(feature = "fetch")]
 mod restricted;
 
-/// Resource identity and request limits committed by a shared paid offer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SharedResponses {
-    #[serde(with = "resource_id")]
-    pub resource: hellas_auth::authority::ResourceId,
-    pub terms: ResponsesResource,
-}
-
-// One canonical spelling survives the internally tagged admission's serde buffer.
-mod resource_id {
-    use hellas_auth::authority::ResourceId;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(id: &ResourceId, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(id)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ResourceId, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let bytes = hellas_auth::hex::parse_lower::<32>(&text).map_err(serde::de::Error::custom)?;
-        Ok(ResourceId(hellas_auth::Digest::from_bytes(bytes)))
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponsesResource {

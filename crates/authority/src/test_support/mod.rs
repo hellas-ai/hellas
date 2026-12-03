@@ -137,7 +137,7 @@ pub fn policy() -> GrantPolicy {
         invocation_policy: InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
-                    responses: None,
+                    resource: None,
                     contract: test_responses_contract(),
                     route,
                     limits: FetchLimits {
@@ -195,12 +195,10 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpReso
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: false,
-        tls: origin
-            .starts_with("https:")
-            .then(|| hellas_rpc::http_fetch::HttpTls {
-                roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
-                spki_sha256: vec![],
-            }),
+        tls: origin.starts_with("https:").then(|| hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        }),
         accounting: resource::AccountingProfile::OpenaiChat,
         max_output_tokens,
         max_response_bytes: 4096,

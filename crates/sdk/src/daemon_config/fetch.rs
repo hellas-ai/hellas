@@ -50,7 +50,7 @@ impl super::Backend {
         Ok(InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
-                    responses: None,
+                    resource: None,
                     contract,
                     route: FetchRoutePolicy::sealed_route(service, method)?,
                     limits: fetch_limits,

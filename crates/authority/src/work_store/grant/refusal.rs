@@ -163,9 +163,10 @@ impl From<&NodeStoreError> for WorkRefused {
                 ChannelStateError::AcceptanceLate { .. } | ChannelStateError::DispatchLate { .. },
             ) => C::Expired,
             NodeStoreError::Channel(ChannelStateError::Indeterminate) => C::Indeterminate,
-            NodeStoreError::Channel(_) | NodeStoreError::Input(_) | NodeStoreError::Malformed => {
-                C::Malformed
-            }
+            NodeStoreError::Channel(_)
+            | NodeStoreError::Input(_)
+            | NodeStoreError::PaidResource(_)
+            | NodeStoreError::Malformed => C::Malformed,
         };
         WorkRefused {
             grant: Some(GrantRefusal {

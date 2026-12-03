@@ -1122,7 +1122,7 @@ pub fn fetch_policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
-                responses: None,
+                resource: None,
                 contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::open_fetch(false, vec!["example.com".into()]),
                 limits: FetchLimits {
@@ -1144,8 +1144,8 @@ pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
         method: "GET".into(),
         headers: vec![],
         body_base64: String::new(),
-        tls: Some(hellas_rpc::http_fetch::HttpTls {
-            roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+        tls: Some(hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
         max_response_bytes: 128,

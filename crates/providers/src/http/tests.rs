@@ -1,7 +1,7 @@
 use super::*;
 use hellas_auth::Digest;
 use hellas_channel::test_support::context;
-use hellas_rpc::http_fetch::{HttpTls, HttpTrustRoots};
+use hellas_rpc::{HttpTls, HttpTrustRoots};
 use hellas_rpc::{InputCommitment, JsonBytes};
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest as _, Sha256};

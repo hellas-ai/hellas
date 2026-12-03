@@ -163,7 +163,7 @@ impl OfferHost {
                             allowed_hosts: vec!["localhost".into()],
                             allow_private_addresses: true,
                             credentials: vec![Credential {
-                                trust_roots: hellas_rpc::http_fetch::HttpTrustRoots::Certificates {
+                                trust_roots: hellas_rpc::HttpTrustRoots::Certificates {
                                     der_base64: vec![https.root_der.clone()],
                                 },
                                 allowed_origins: vec![https.origin.clone()],
@@ -1114,8 +1114,8 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         method: "POST".into(),
         headers: vec![("content-type".into(), "application/json".into())],
         body_base64: STANDARD.encode(br#"{"model":"m","messages":[],"max_tokens":8}"#),
-        tls: Some(hellas_rpc::http_fetch::HttpTls {
-            roots: hellas_rpc::http_fetch::HttpTrustRoots::Certificates {
+        tls: Some(hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::Certificates {
                 der_base64: vec![host.https.root_der.clone()],
             },
             spki_sha256: vec![],

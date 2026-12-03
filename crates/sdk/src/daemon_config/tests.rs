@@ -664,8 +664,9 @@ async fn explicit_model_rules_preserve_their_shape_and_advertise_the_backend_ren
 
 #[test]
 fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
-    use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, HttpTrustRoots};
+    use hellas_rpc::http_fetch::HttpFetchRequest;
     use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_rpc::{HttpTls, HttpTrustRoots};
     let public = || {
         Some(HttpTls {
             roots: HttpTrustRoots::WebPki,

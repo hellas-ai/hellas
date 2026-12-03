@@ -157,7 +157,7 @@ fn policy() -> InvocationPolicy {
     InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
-                responses: None,
+                resource: None,
                 contract: test_responses_contract(),
                 route: FetchRoutePolicy::sealed_route("openai", "responses").unwrap(),
                 limits: FetchLimits {

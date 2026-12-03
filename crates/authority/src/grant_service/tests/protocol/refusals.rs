@@ -1,5 +1,6 @@
 use super::*;
-use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTrustRoots};
+use hellas_rpc::HttpTrustRoots;
+use hellas_rpc::http_fetch::HttpFetchRequest;
 use {crate::test_support::ids, hellas_channel::test_support::actors::*};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
