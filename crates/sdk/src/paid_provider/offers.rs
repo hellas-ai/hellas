@@ -415,7 +415,7 @@ impl OfferAllocator {
             .map(BlockHeight::new)
             .ok_or_else(invalid)?;
         let horizon = quoted.map_or(latest_h, |q| q.horizon);
-        if horizon > latest_h || horizon <= now {
+        if horizon <= now {
             return Err(invalid());
         }
         // The signed horizon fixes the height whose block rate priced this offer.
@@ -423,6 +423,14 @@ impl OfferAllocator {
             .get()
             .checked_sub(offers.channel_lifetime_blocks)
             .ok_or_else(invalid)?;
+        // A source behind the buyer's quote catches up; it does not refuse it.
+        if quote_height > tip.height {
+            return Err(ChainNotReady::BehindQuote {
+                height: tip.height,
+                required: quote_height,
+            }
+            .into_status());
+        }
         let network = self.config.network();
         let policy = if let Some(exact) = current.provider_policy(network, None) {
             exact
