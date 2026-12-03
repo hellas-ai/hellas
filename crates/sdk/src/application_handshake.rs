@@ -25,13 +25,36 @@ pub(super) enum Framing {
     ByteStream,
 }
 
-pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+/// A challenge this host issued, waiting for its one response.
+pub(super) struct Issued {
+    pending: PendingAuthentication,
+    started: Instant,
+}
+
+impl Issued {
+    /// The challenge's own expiry on this host's clock. The response may wait
+    /// on a person approving a passkey, so it is bounded by the lifetime the
+    /// challenge states, not by the transport deadline.
+    pub(super) fn expires(&self) -> Result<Instant, WireStatus> {
+        let challenge = self.pending.challenge();
+        let lifetime = challenge
+            .deadline
+            .0
+            .checked_sub(challenge.issued_at.0)
+            .ok_or_else(denied)?;
+        self.started
+            .checked_add(Duration::from_millis(lifetime))
+            .ok_or_else(denied)
+    }
+}
+
+/// Read the client's opening byte and send it a fresh challenge.
+pub(super) async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     node: &NodeCoordinator,
     binding: Digest,
     recv: &mut R,
     send: &mut W,
-    framing: Framing,
-) -> Result<(AuthenticatedSession, Instant), WireStatus> {
+) -> Result<Issued, WireStatus> {
     if recv.read_u8().await.map_err(|_| denied())? != VERSION {
         return Err(denied());
     }
@@ -40,12 +63,37 @@ pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .begin_authentication(binding)
         .await
         .map_err(node_error)?;
-    let issued_at = pending.challenge().issued_at;
     send_message(
         send,
         &encode_challenge(pending.challenge()).map_err(|_| unavailable())?,
     )
     .await?;
+    Ok(Issued { pending, started })
+}
+
+/// Issue a challenge and complete authentication with its response, as one
+/// step for a caller whose client proves with its node key.
+pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    node: &NodeCoordinator,
+    binding: Digest,
+    recv: &mut R,
+    send: &mut W,
+    framing: Framing,
+) -> Result<(AuthenticatedSession, Instant), WireStatus> {
+    let issued = issue(node, binding, recv, send).await?;
+    complete(node, issued, binding, recv, framing).await
+}
+
+/// Read the one response to `issued` and complete authentication.
+pub(super) async fn complete<R: AsyncRead + Unpin>(
+    node: &NodeCoordinator,
+    issued: Issued,
+    binding: Digest,
+    recv: &mut R,
+    framing: Framing,
+) -> Result<(AuthenticatedSession, Instant), WireStatus> {
+    let Issued { pending, started } = issued;
+    let issued_at = pending.challenge().issued_at;
     let bytes = read_message(recv).await?;
     // Exactly one response. Returning or cancellation consumes the challenge;
     // a byte stream transitions directly to mux framing after the acknowledgement.
@@ -82,6 +130,44 @@ pub(super) async fn acknowledge<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// The host's challenge on an open exchange. Proving it may wait on a person
+/// approving a passkey, so it is a step of its own between the two network
+/// exchanges, which the caller bounds.
+pub(super) struct Challenged<R, W> {
+    recv: R,
+    send: W,
+    binding: Digest,
+    framing: Framing,
+    challenge: SessionChallenge,
+    started: Instant,
+}
+
+/// Open the exchange and read the host's challenge.
+pub(super) async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    binding: Digest,
+    mut recv: R,
+    mut send: W,
+    framing: Framing,
+) -> Result<Challenged<R, W>, WireStatus> {
+    // The host starts its session clock after this byte arrives, so the
+    // session deadline never outlasts the session the host enforces.
+    let started = Instant::now();
+    // QUIC does not expose an opened stream until its first byte is sent.
+    send.write_all(&[VERSION]).await.map_err(|_| denied())?;
+    send.flush().await.map_err(|_| denied())?;
+    let bytes = read_message(&mut recv).await?;
+    let challenge = decode_challenge(&bytes).map_err(|_| denied())?;
+    Ok(Challenged {
+        recv,
+        send,
+        binding,
+        framing,
+        challenge,
+        started,
+    })
+}
+
+/// Authenticate in one step with a key that answers at once, such as a node key.
 pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authority: AuthorityId,
     binding: Digest,
@@ -91,40 +177,70 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     send: &mut W,
     framing: Framing,
 ) -> Result<(Instant, SessionChallenge), WireStatus> {
-    // The host starts its session clock after this byte arrives, so the
-    // returned instant never outlasts the session the host enforces.
-    let started = Instant::now();
-    // QUIC does not expose an opened stream until its first byte is sent.
-    send.write_all(&[VERSION]).await.map_err(|_| denied())?;
-    send.flush().await.map_err(|_| denied())?;
-    let bytes = read_message(recv).await?;
-    let challenge = decode_challenge(&bytes).map_err(|_| denied())?;
-    let proof = key
-        .prove(&challenge, authority, binding, credential.id())
-        .await
-        .map_err(|_| denied())?;
-    let lifetime = challenge
-        .session_expires
-        .0
-        .checked_sub(challenge.issued_at.0)
-        .ok_or_else(denied)?;
-    let response = encode_response(credential, &proof).map_err(|_| denied())?;
-    send_message(send, &response).await?;
-    if matches!(framing, Framing::Substream) {
-        send.shutdown().await.map_err(|_| denied())?;
-    } else {
-        send.flush().await.map_err(|_| denied())?;
+    let mut challenged = challenge(binding, recv, send, framing).await?;
+    let proof = challenged.prove(authority, credential.id(), key).await?;
+    let deadline = challenged.respond(credential, &proof).await?;
+    Ok((deadline, challenged.challenge))
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
+    pub(super) async fn prove(
+        &self,
+        authority: AuthorityId,
+        credential: CredentialId,
+        key: SessionKey<'_>,
+    ) -> Result<SessionProof, WireStatus> {
+        key.prove(&self.challenge, authority, self.binding, credential)
+            .await
+            .map_err(|_| denied())
     }
-    if recv.read_u8().await.map_err(|_| denied())? != VERSION {
-        return Err(denied());
+
+    /// Send the proof and read the host's acknowledgement. Returns when the
+    /// session ends.
+    pub(super) async fn respond(
+        &mut self,
+        credential: &CredentialSecret,
+        proof: &SessionProof,
+    ) -> Result<Instant, WireStatus> {
+        // The host refuses a response after the challenge's deadline. Our clock
+        // started before the host's, so this never reports a live challenge as
+        // expired.
+        if Instant::now() >= self.at(self.challenge.deadline)? {
+            return Err(WireStatus::new(
+                WireCode::DeadlineExceeded,
+                "authentication challenge expired",
+            ));
+        }
+        let response = encode_response(credential, proof).map_err(|_| denied())?;
+        send_message(&mut self.send, &response).await?;
+        if matches!(self.framing, Framing::Substream) {
+            self.send.shutdown().await.map_err(|_| denied())?;
+        } else {
+            self.send.flush().await.map_err(|_| denied())?;
+        }
+        if self.recv.read_u8().await.map_err(|_| denied())? != VERSION {
+            return Err(denied());
+        }
+        if matches!(self.framing, Framing::Substream) {
+            eof(&mut self.recv).await?;
+        }
+        self.at(self.challenge.session_expires)
     }
-    if matches!(framing, Framing::Substream) {
-        eof(recv).await?;
+
+    /// A time the host stated, placed on this client's clock.
+    fn at(&self, time: UnixMillis) -> Result<Instant, WireStatus> {
+        let after = time
+            .0
+            .checked_sub(self.challenge.issued_at.0)
+            .ok_or_else(denied)?;
+        self.started
+            .checked_add(Duration::from_millis(after))
+            .ok_or_else(denied)
     }
-    let deadline = started
-        .checked_add(Duration::from_millis(lifetime))
-        .ok_or_else(denied)?;
-    Ok((deadline, challenge))
+
+    pub(super) fn into_parts(self) -> (R, W, SessionChallenge) {
+        (self.recv, self.send, self.challenge)
+    }
 }
 
 async fn send_message<W: AsyncWrite + Unpin>(send: &mut W, bytes: &[u8]) -> Result<(), WireStatus> {

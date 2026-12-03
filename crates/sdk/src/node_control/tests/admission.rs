@@ -74,7 +74,7 @@ async fn incomplete_authentication_releases_control_capacity_at_its_deadline() {
         MAX_CONNECTIONS - 1
     );
     tokio::time::advance(HANDSHAKE_TIMEOUT).await;
-    hellas_channel::test_support::assert_err!(pending.await.unwrap(), status if status.code() == WireCode::PermissionDenied);
+    hellas_channel::test_support::assert_err!(pending.await.unwrap(), status if status.code() == WireCode::DeadlineExceeded);
     assert_eq!(f.service.local_slots.available_permits(), MAX_CONNECTIONS);
     tokio::time::resume();
 }
