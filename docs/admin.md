@@ -401,7 +401,10 @@ configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
 to apply.
 
-Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
+A metered resource (Responses, or HTTP with accounting) is shared only with both
+`--requests-per-day` and `--input-tokens-per-day`: input tokens bound what the
+owner's account processes, and requests bound refused and failed calls, which
+charge no tokens. Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
 `requests`, `input-tokens`, `output-tokens`, `device-millis` and `usd-micros`;
 windows are `hour`, `day`, `week` and `total`. Duplicate pairs are refused.
 Omitting all limits bounds concurrency and job duration only. `--max-job`

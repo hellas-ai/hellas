@@ -82,6 +82,14 @@ pub struct ShareArgs {
     /// for each. Without any, only concurrency bounds the share.
     #[arg(long = "limit", value_parser = parse_limit)]
     pub limits: Vec<hellas_authority::model::grant::budget::Limit>,
+    /// Requests per day; required, with --input-tokens-per-day, for a metered
+    /// resource (Responses, or HTTP with accounting).
+    #[arg(long)]
+    pub requests_per_day: Option<std::num::NonZeroU64>,
+    /// Input tokens per day; required, with --requests-per-day, for a metered
+    /// resource.
+    #[arg(long)]
+    pub input_tokens_per_day: Option<std::num::NonZeroU64>,
     /// The longest one job may run, e.g. `15m` (default: the resource's
     /// execution timeout).
     #[arg(long, value_parser = crate::commands::transact::duration)]

@@ -824,6 +824,10 @@ async fn a_restricted_administrator_can_share_and_renew() {
                 "glm",
                 "--limit",
                 "requests:total:100",
+                "--requests-per-day",
+                "1000",
+                "--input-tokens-per-day",
+                "100000",
                 "--max-job",
                 "5s",
                 "--expires",
@@ -898,6 +902,10 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
                     &resource,
                     "--limit",
                     limit,
+                    "--requests-per-day",
+                    "1000",
+                    "--input-tokens-per-day",
+                    "100000",
                     "--max-job",
                     max_job,
                     "--expires",
@@ -1065,7 +1073,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         panic!()
     };
     assert_eq!(definition.revision, auth::Revision(2));
-    assert_eq!(definition.limits[0].amount, 101);
+    let total = definition
+        .limits
+        .iter()
+        .find(|limit| limit.window == hellas_authority::model::grant::budget::Window::Total)
+        .unwrap();
+    assert_eq!(total.amount, 101);
     // An existing output is never replaced, even when the rest is resumable.
     assert!(
         !export(

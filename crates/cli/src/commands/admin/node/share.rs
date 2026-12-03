@@ -26,6 +26,18 @@ where
             resources: vec![ResourceGrant {
                 name: request.resource,
                 limits: request.limits,
+                quota: match (request.requests_per_day, request.input_tokens_per_day) {
+                    (Some(requests_per_day), Some(input_tokens_per_day)) => {
+                        Some(hellas_share::MeteredQuota {
+                            requests_per_day,
+                            input_tokens_per_day,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => anyhow::bail!(
+                        "--requests-per-day and --input-tokens-per-day are given together"
+                    ),
+                },
                 max_in_flight: std::num::NonZeroU16::MIN,
                 max_job: request.max_job,
             }],

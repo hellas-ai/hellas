@@ -8,5 +8,7 @@ mod grant;
 mod host;
 pub use host::ResponsesUpstream;
 mod paid;
-pub use grant::{FriendGrant, PreparedGrant, ResourceGrant, prepare_grant};
+pub use grant::{
+    FriendGrant, MeteredQuota, PreparedGrant, QuotaError, ResourceGrant, prepare_grant,
+};
 pub use paid::{PaidTerms, publish_paid};
