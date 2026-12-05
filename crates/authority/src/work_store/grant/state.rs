@@ -124,6 +124,8 @@ pub(super) enum Change {
         client_signature: Signature,
         provider_signature: Signature,
         charge: Charge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_bytes: Option<u64>,
         execution: super::ExecutionRecord,
     },
     Dispatched {
@@ -625,6 +627,7 @@ impl State {
                 client_signature,
                 provider_signature,
                 charge,
+                request_bytes,
                 execution,
             } => {
                 let id = grant_work_id(self.network, a);
@@ -637,7 +640,9 @@ impl State {
                         && job.client_signature() == *client_signature
                         && job.provider_signature() == Some(*provider_signature)
                         && self.admissions.get(&id).is_some_and(|record| {
-                            record.accepted == *execution && record.reserved == *charge
+                            record.accepted == *execution
+                                && record.reserved == *charge
+                                && record.request_bytes == *request_bytes
                         })
                     {
                         return Ok(Applied::Redundant);
@@ -671,6 +676,7 @@ impl State {
                 verify(client.signer(), *client_signature, id)?;
                 verify(grant_producer(self.provider()?)?, *provider_signature, id)?;
                 if charge.get(Meter::Requests) != 1
+                    || (request_bytes.is_some() && charge.get(Meter::InputTokens) == 0)
                     || self
                         .policy_for(a)?
                         .pricing
@@ -728,6 +734,7 @@ impl State {
                             accepted: execution.clone(),
                             dispatched: None,
                             reserved: *charge,
+                            request_bytes: *request_bytes,
                         },
                     )
                     .is_some()
@@ -896,6 +903,17 @@ impl State {
             .grant(auth.grant_id)
             .ok_or(GrantError::Unauthorized)?
             .budget;
+        if outcome == GrantOutcome::Indeterminate && (fault || usage.is_some()) {
+            let admission = self
+                .admission(channel, work)
+                .ok_or(NodeStoreError::Malformed)?;
+            if !fault
+                || admission.reserved.get(Meter::InputTokens) == 0
+                || usage != admission.recovery_charge()
+            {
+                return Err(NodeStoreError::Malformed);
+            }
+        }
         let usage = usage
             .map(|charge| policy.pricing.settle(charge))
             .transpose()
@@ -934,9 +952,7 @@ impl State {
         } else if !matches!(job.phase(), JobPhase::Running | JobPhase::Streaming) {
             return Err(NodeStoreError::Malformed);
         }
-        if usage.is_some_and(|c| c.get(Meter::Requests) != 1)
-            || (outcome == GrantOutcome::Indeterminate && usage.is_some())
-        {
+        if usage.is_some_and(|c| c.get(Meter::Requests) != 1) {
             return Err(NodeStoreError::Malformed);
         }
         if let Some(r) = &result {

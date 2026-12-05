@@ -18,6 +18,15 @@ fn check(resource: &ResponsesResource, body: Value) -> Result<(), TemplateError>
 }
 
 #[test]
+fn a_responses_event_limit_always_reserves_space_for_a_terminal() {
+    for limit in 1..=32 {
+        assert_eq!(max_output_cap(limit), limit - 1);
+    }
+    assert_eq!(max_output_cap(0), 0);
+    assert_eq!(max_output_cap(32_768), 31_744);
+}
+
+#[test]
 fn exact_model_and_explicit_integral_generation_bound_are_required() {
     let policy = resource();
     for model in [
@@ -132,7 +141,19 @@ fn each_settings_value_admits_what_it_allows() {
         ),
         (
             json!({"reasoning":low,"tools":[{"type":"web_search"}]}),
+            [fee(FeeBearingTool::WebSearch), no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"web_search_preview"}]}),
+            [fee(FeeBearingTool::WebSearch), no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"shell","environment":{"type":"local"}}]}),
             [ok, no, no],
+        ),
+        (
+            json!({"reasoning":low,"tools":[{"type":"shell"}]}),
+            [fee(FeeBearingTool::HostedShell), no, no],
         ),
         (
             json!({"reasoning":low,"input":[{"type":"reasoning","summary":[],"encrypted_content":"x"}]}),
@@ -261,6 +282,8 @@ fn each_settings_value_admits_what_it_allows() {
         json!({"type":"image_generation"}),
         json!({"type":"a_future_tool"}),
         json!({"type":"web_search"}),
+        json!({"type":"web_search_preview"}),
+        json!({"type":"shell","environment":{"type":"container_auto"}}),
     ] {
         let mut request = body();
         request["tools"] = json!([tool]);
@@ -269,6 +292,30 @@ fn each_settings_value_admits_what_it_allows() {
     assert_eq!(
         TemplateError::FeeBearingTool(FeeBearingTool::ImageGeneration).to_string(),
         "request uses the image_generation tool, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
+    );
+}
+
+#[test]
+fn hosted_shell_cannot_reference_an_existing_container_even_with_fee_opt_in() {
+    let allowed = ResponsesResource {
+        settings: ResponsesSettings::Unrestricted(UnrestrictedSettings {
+            fee_bearing_tools: FeeBearingTools::Allowed,
+        }),
+        ..resource()
+    };
+    let mut request = body();
+    request["store"] = false.into();
+    request["tools"] = json!([{
+        "type": "shell",
+        "environment": {"type":"container_reference","container_id":"cntr_fixture"}
+    }]);
+    assert_eq!(
+        check(&allowed, request.clone()),
+        Err(TemplateError::Fixed(Fixed::AccountState))
+    );
+    assert_eq!(
+        check_fixed(request.as_object().unwrap(), Transport::AsSigned),
+        Err(Fixed::AccountState)
     );
 }
 
@@ -300,7 +347,7 @@ fn a_codex_cli_turn_is_admitted_and_the_tools_it_declares_are_checked() {
         }),
         ..resource()
     };
-    let smuggled: [(fn(&mut Value), _); 3] = [
+    let smuggled: [(fn(&mut Value), _); 5] = [
         (
             |turn| {
                 turn["input"][0]["tools"]
@@ -325,6 +372,24 @@ fn a_codex_cli_turn_is_admitted_and_the_tools_it_declares_are_checked() {
                     json!([{"type":"namespace","name":"n","tools":[{"type":"a_future_tool"}]}])
             },
             FeeBearingTool::Unrecognised,
+        ),
+        (
+            |turn| {
+                turn["input"][0]["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"web_search_preview"}))
+            },
+            FeeBearingTool::WebSearch,
+        ),
+        (
+            |turn| {
+                turn["input"][0]["tools"][0]["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"shell","environment":{"type":"container_auto"}}))
+            },
+            FeeBearingTool::HostedShell,
         ),
     ];
     for (smuggle, tool) in smuggled {

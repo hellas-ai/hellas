@@ -511,3 +511,35 @@ fn account_backed_resources_require_consent() {
         .account_backed = false;
     offer.grant.validate().unwrap();
 }
+
+#[test]
+fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() {
+    use hellas_rpc::protocol::invocation::responses::{FeeBearingTool, Fixed};
+    use serde_json::json;
+
+    let mut policy = resource();
+    policy.paths = vec!["/v1/responses".into()];
+    policy.accounting = AccountingProfile::OpenaiResponses;
+    for (tool, expected) in [
+        (
+            json!({"type":"web_search"}),
+            Err(TemplateError::FeeBearingTool(FeeBearingTool::WebSearch)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"container_auto"}}),
+            Err(TemplateError::FeeBearingTool(FeeBearingTool::HostedShell)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"container_reference","container_id":"cntr_fixture"}}),
+            Err(TemplateError::Fixed(Fixed::AccountState)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"local"}}),
+            Ok(4),
+        ),
+    ] {
+        let mut request = request(json!({"store":false,"max_output_tokens":4,"tools":[tool]}));
+        request.url = format!("{}{}", policy.origin, policy.paths[0]);
+        assert_eq!(policy.matches(&request), expected, "{tool}");
+    }
+}

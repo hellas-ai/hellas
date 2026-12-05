@@ -137,3 +137,59 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
         assert_eq!(node.snapshot(), before);
     }
 }
+
+#[tokio::test]
+async fn crash_recovery_charges_metered_work_once_and_consumes_unverified_slots() {
+    for checkpoint in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = work_node(directory.path()).build().await;
+        let mut jobs = Vec::new();
+        for nonce in 1..=3 {
+            jobs.push(running(&mut node, nonce).await);
+        }
+        if checkpoint {
+            // Older checkpoints do not contain the request-size field. Its
+            // reservation still applies and it counts as unverified work.
+            node.store
+                .state
+                .admissions
+                .get_mut(&jobs[0].work())
+                .unwrap()
+                .request_bytes = None;
+            node.store.rotate().await.unwrap();
+        }
+        let input_bytes =
+            br#"{"model":"fixture","input":"never-journal-this-body","max_output_tokens":8}"#.len()
+                as u64;
+        let (expected_input, expected_cached) = if checkpoint {
+            (2 * input_bytes + 1, 1)
+        } else {
+            (3 * input_bytes, 0)
+        };
+
+        for _ in 0..2 {
+            node = node.reopen().await;
+            let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
+            assert_eq!(node.used(budget, Meter::Requests), 3);
+            assert_eq!(node.used(budget, Meter::InputTokens), expected_input);
+            assert_eq!(node.used(budget, Meter::CachedInputTokens), expected_cached);
+            assert_eq!(node.used(budget, Meter::OutputTokens), 24);
+            for request in &jobs {
+                let terminal = node
+                    .store
+                    .state()
+                    .channel(request.authorization.channel_id)
+                    .unwrap()
+                    .job_book()
+                    .terminal_by_id(request.work())
+                    .unwrap();
+                assert_eq!(terminal.outcome.outcome, GrantOutcome::Indeterminate);
+            }
+            let next = node.proposal(FRIEND, ids::ALLOWANCE, 4);
+            assert_err!(
+                node.accept(FRIEND, ids::FRIEND_GRANT, &next).await,
+                NodeStoreError::Grant(GrantError::Unverified)
+            );
+        }
+    }
+}

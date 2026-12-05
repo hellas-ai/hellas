@@ -99,10 +99,18 @@ impl NodeStore {
             })
             .collect();
         for (channel, work, phase) in pending {
-            let outcome = if phase == JobPhase::Accepted {
-                GrantOutcome::Released
+            let (outcome, usage, fault) = if phase == JobPhase::Accepted {
+                (GrantOutcome::Released, None, false)
             } else {
-                GrantOutcome::Indeterminate
+                let admission = store
+                    .state
+                    .admission(channel, work)
+                    .ok_or(NodeStoreError::Malformed)?;
+                (
+                    GrantOutcome::Indeterminate,
+                    admission.recovery_charge(),
+                    admission.reserved.get(Meter::InputTokens) > 0,
+                )
             };
             store
                 .commit(
@@ -112,8 +120,8 @@ impl NodeStore {
                         work,
                         outcome,
                         result: None,
-                        usage: None,
-                        fault: false,
+                        usage,
+                        fault,
                     },
                     false,
                 )
@@ -322,6 +330,7 @@ impl NodeStore {
         let policy = self.state.policy_for(&a)?;
         hellas_channel::job::check_input(&context, &(&a).into(), &policy.invocation_policy, input)?;
         let charge = resource_charge(policy, input)?;
+        let request_bytes = metered_request_bytes(policy, input, charge)?;
         let charge = policy
             .pricing
             .reserve(charge)
@@ -334,6 +343,7 @@ impl NodeStore {
                 client_signature,
                 provider_signature,
                 charge,
+                request_bytes,
                 execution,
             },
             true,
@@ -677,6 +687,15 @@ pub(crate) fn unverified_charge(
     input: &PreparedInvocation,
     reserved: Charge,
 ) -> Result<Option<Charge>, NodeStoreError> {
+    Ok(metered_request_bytes(policy, input, reserved)?
+        .map(|request_bytes| charge_for_request_size(reserved, request_bytes)))
+}
+
+fn metered_request_bytes(
+    policy: &GrantPolicy,
+    input: &PreparedInvocation,
+    reserved: Charge,
+) -> Result<Option<u64>, NodeStoreError> {
     if reserved.get(Meter::InputTokens) == 0 {
         return Ok(None);
     }
@@ -694,11 +713,15 @@ pub(crate) fn unverified_charge(
         }
         None => return Ok(None),
     };
+    Ok(Some(request_bytes as u64))
+}
+
+pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> Charge {
     let mut charge = reserved;
-    charge.set(Meter::InputTokens, (request_bytes as u64).max(1));
+    charge.set(Meter::InputTokens, request_bytes.max(1));
     charge.set(Meter::CachedInputTokens, 0);
     charge.set(Meter::UsdMicros, 0);
-    Ok(Some(charge))
+    charge
 }
 
 enum SignedRequest {

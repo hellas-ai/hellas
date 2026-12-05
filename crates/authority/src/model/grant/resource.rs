@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 pub use crate::model::http_usage::AccountingProfile;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
-use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed};
+use hellas_rpc::protocol::invocation::responses::{Transport, UnrestrictedSettings, check_fixed};
 
 /// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,11 +118,9 @@ impl HttpResource {
         // A Responses body goes to the vendor as signed, so its fixed fields
         // must already be neutral.
         if self.accounting == AccountingProfile::OpenaiResponses {
-            check_fixed(
-                body.as_object().ok_or(TemplateError::Malformed)?,
-                Transport::AsSigned,
-            )
-            .map_err(TemplateError::Fixed)?;
+            let object = body.as_object().ok_or(TemplateError::Malformed)?;
+            check_fixed(object, Transport::AsSigned).map_err(TemplateError::Fixed)?;
+            UnrestrictedSettings::default().check_tools(object)?;
         }
         if self.accounting == AccountingProfile::None {
             Ok(0)

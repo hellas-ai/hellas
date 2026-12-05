@@ -270,6 +270,7 @@ async fn another_application_can_reconcile_but_cannot_replace_or_dispatch_the_ad
             client_signature: signature,
             provider_signature: provider,
             charge: Charge([1, 0, 0, 0, 0, 0]),
+            request_bytes: None,
             execution: conflicting.clone(),
         },
         Change::Dispatched {
@@ -371,6 +372,7 @@ impl Accepted {
                 client_signature: self.request.signature,
                 provider_signature: self.provider_signature,
                 charge: self.record().reserved,
+                request_bytes: self.record().request_bytes,
                 execution,
             }],
         }

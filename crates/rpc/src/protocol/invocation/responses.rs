@@ -38,7 +38,7 @@ pub struct UnrestrictedSettings {
 }
 
 /// Whether requests may use built-in tools whose cost to the owner is not
-/// only tokens (see [`TOKEN_PRICED_TOOLS`]). Refused unless the owner allows them.
+/// only tokens. Refused unless the owner allows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeBearingTools {
@@ -47,21 +47,16 @@ pub enum FeeBearingTools {
     Allowed,
 }
 
-/// Tool types whose cost to the owner is input and output tokens only: the
-/// caller's own functions, client-side tools, MCP servers the caller names and
-/// web search, whose results return as input tokens. Every other tool type,
-/// including image generation, code-interpreter containers, file search and
-/// any type the vendor adds later, is fee-bearing.
+/// Tool types that are token-priced regardless of their settings. The shell
+/// tool is checked separately because its environment determines whether it
+/// runs locally or uses a hosted container.
 pub const TOKEN_PRICED_TOOLS: &[&str] = &[
     "function",
     "custom",
     "local_shell",
-    "shell",
     "apply_patch",
     "computer_use_preview",
     "mcp",
-    "web_search",
-    "web_search_preview",
 ];
 
 /// A fee-bearing built-in tool a request named.
@@ -71,6 +66,8 @@ pub enum FeeBearingTool {
     ImageGeneration,
     CodeInterpreter,
     FileSearch,
+    WebSearch,
+    HostedShell,
     Unrecognised,
 }
 impl std::fmt::Display for FeeBearingTool {
@@ -79,6 +76,8 @@ impl std::fmt::Display for FeeBearingTool {
             Self::ImageGeneration => "the image_generation tool",
             Self::CodeInterpreter => "the code_interpreter tool",
             Self::FileSearch => "the file_search tool",
+            Self::WebSearch => "the web search tool",
+            Self::HostedShell => "the shell tool without an explicit local environment",
             Self::Unrecognised => "an unrecognised built-in tool",
         })
     }
@@ -158,7 +157,12 @@ const EVENT_PAYLOAD_BYTES: u64 = 128;
 /// The largest output cap an event limit can carry: a full answer streams up
 /// to one event per token plus its structural events.
 pub const fn max_output_cap(max_output_events: u32) -> u32 {
-    max_output_events - max_output_events / STRUCTURE_EVENTS_DIVISOR
+    let structural_events = max_output_events / STRUCTURE_EVENTS_DIVISOR;
+    max_output_events.saturating_sub(if structural_events == 0 {
+        1
+    } else {
+        structural_events
+    })
 }
 
 /// The output bounds a Responses admission signs, all derived from its event
@@ -255,7 +259,7 @@ impl ResponsesResource {
         check_fixed(object, Transport::Forced).map_err(TemplateError::Fixed)?;
         match &self.settings {
             ResponsesSettings::Restricted(settings) => restricted::check(settings, &body)?,
-            ResponsesSettings::Unrestricted(settings) => settings.check(object)?,
+            ResponsesSettings::Unrestricted(settings) => settings.check_tools(object)?,
         }
         Ok(cap)
     }
@@ -287,11 +291,16 @@ pub enum Fixed {
 }
 
 /// Keys that name state held by the owner's vendor account, refused wherever
-/// they occur in a request: files, vector stores and connectors. A string
+/// they occur in a request: files, vector stores, containers and connectors. A string
 /// `container` names an existing container; an `item_reference` names a
 /// stored item.
-pub const ACCOUNT_REFERENCE_KEYS: &[&str] =
-    &["file_id", "file_ids", "vector_store_ids", "connector_id"];
+pub const ACCOUNT_REFERENCE_KEYS: &[&str] = &[
+    "file_id",
+    "file_ids",
+    "vector_store_ids",
+    "container_id",
+    "connector_id",
+];
 
 /// Walks the whole request, except the caller's own JSON Schemas (a function
 /// tool's `parameters`, a format's `schema`), whose property names are not
@@ -338,7 +347,10 @@ impl UnrestrictedSettings {
     /// Refuses a fee-bearing built-in tool unless the resource allows them,
     /// wherever the request declares tools: its `tools`, and the `tools` of
     /// an `additional_tools` input item, with namespaces opened.
-    fn check(&self, request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
+    pub fn check_tools(
+        &self,
+        request: &serde_json::Map<String, Value>,
+    ) -> Result<(), TemplateError> {
         if self.fee_bearing_tools == FeeBearingTools::Allowed {
             return Ok(());
         }
@@ -373,14 +385,23 @@ fn check_tools(tools: &[Value]) -> Result<(), TemplateError> {
                     .and_then(Value::as_array)
                     .map_or(&[], Vec::as_slice),
             )?;
-        } else if !TOKEN_PRICED_TOOLS.contains(&kind) {
-            return Err(TemplateError::FeeBearingTool(match kind {
-                "image_generation" => FeeBearingTool::ImageGeneration,
-                "code_interpreter" => FeeBearingTool::CodeInterpreter,
-                "file_search" => FeeBearingTool::FileSearch,
-                _ => FeeBearingTool::Unrecognised,
-            }));
+            continue;
         }
+        let fee = match kind {
+            "shell"
+                if tool.pointer("/environment/type").and_then(Value::as_str) == Some("local") =>
+            {
+                continue;
+            }
+            "shell" => FeeBearingTool::HostedShell,
+            "web_search" | "web_search_preview" => FeeBearingTool::WebSearch,
+            "image_generation" => FeeBearingTool::ImageGeneration,
+            "code_interpreter" => FeeBearingTool::CodeInterpreter,
+            "file_search" => FeeBearingTool::FileSearch,
+            kind if TOKEN_PRICED_TOOLS.contains(&kind) => continue,
+            _ => FeeBearingTool::Unrecognised,
+        };
+        return Err(TemplateError::FeeBearingTool(fee));
     }
     Ok(())
 }

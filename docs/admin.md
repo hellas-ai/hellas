@@ -597,11 +597,12 @@ no larger than the ceiling. Missing or excessive caps are rejected before reserv
 they are never silently inserted or reduced. `{"unrestricted":{}}` admits any tools,
 any or no reasoning, any text format, parallel tool calls and earlier turns;
 `backend add-responses` uses it unless given `--settings restricted`. Built-in tools
-whose cost to the owner is not only tokens (image generation, code-interpreter
-containers, file search and any tool type not in `TOKEN_PRICED_TOOLS`) are refused
-unless the resource sets `{"unrestricted":{"fee_bearing_tools":"allowed"}}`
-(`--allow-fee-bearing-tools`); web search is always allowed, since its results return
-as metered input tokens. `{"restricted":{}}` admits text output only, with sampling
+that can incur separate charges require the resource to set
+`{"unrestricted":{"fee_bearing_tools":"allowed"}}` (`--allow-fee-bearing-tools`).
+This includes web search and its preview, image generation, code interpreter, file
+search, hosted shell, and unrecognized tool types. A `shell` tool must explicitly
+set `"environment":{"type":"local"}` to be admitted without that opt-in. HTTP
+resources with OpenAI Responses accounting apply the default fee policy. `{"restricted":{}}` admits text output only, with sampling
 parameters, tools, parallel calls and automatic truncation disabled. Enable explicit
 fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
 `automatic_truncation`. `output_formats` selects `text`, `json_object` or `json_schema`.
@@ -634,10 +635,12 @@ charged; requests already in flight when it does are charged too, so a budget ca
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the
 resource, and input tokens cannot be priced. A job that ends without verified usage
-(cut short by a signed limit, a provider fault, a vendor stream without usage) may
+(cut short by a signed limit, a provider fault, a vendor stream without usage, or
+a crash after dispatch) may
 still have had all its input processed, so it is charged its output reservation and
-at least its own request size in (uncached) input tokens; a vendor refusal of the request (HTTP
-4xx) is the caller's error and is charged one request. A grant whose jobs end without
+at least its own request size in uncached input tokens. Recovery uses the original
+reservation when an older admission record has no request length. A vendor refusal
+of the request (HTTP 4xx) is charged one request. A grant whose jobs end without
 verified usage three times in a UTC day accepts no more that day; a verified job does
 not reset the count, and other grants of the resource are not affected. Until the first
 such job of the day, only the share's concurrency bounds its jobs in flight; after it,
