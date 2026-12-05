@@ -471,7 +471,11 @@ impl ResponsesProjector {
                 }),
             )));
             forwarded["arguments"] = JsonValue::String(call.arguments.clone());
-            forwarded["status"] = JsonValue::String("completed".into());
+            let status = match item["status"].as_str() {
+                Some("incomplete") => "incomplete",
+                _ => "completed",
+            };
+            forwarded["status"] = JsonValue::String(status.into());
             events.push(OutputEvent::ProviderItem(ProviderItem::Done(forwarded)));
         }
         events
@@ -1244,8 +1248,15 @@ mod tests {
                 events.push(json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":arguments}));
                 arguments
             };
+            let mut done_item = item("");
+            let status = if terminal_only_namespace {
+                done_item["status"] = json!("incomplete");
+                "incomplete"
+            } else {
+                "completed"
+            };
             events.extend([
-                json!({"type":"response.output_item.done","output_index":0,"item":item("")}),
+                json!({"type":"response.output_item.done","output_index":0,"item":done_item}),
                 json!({"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}),
             ]);
             let legacy = project_events(&events).unwrap();
@@ -1297,6 +1308,7 @@ mod tests {
             assert_eq!(done[0]["item"]["name"], "spawn_agent");
             assert_eq!(done[0]["item"]["namespace"], "collaboration");
             assert_eq!(done[0]["item"]["arguments"], arguments);
+            assert_eq!(done[0]["item"]["status"], status);
             assert!(sent.iter().any(|event| event["type"]
                 == "response.function_call_arguments.delta"
                 && event["item_id"] == "call_1"));
