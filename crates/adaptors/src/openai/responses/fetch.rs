@@ -223,6 +223,14 @@ struct FunctionCall {
     ended: bool,
 }
 
+struct CarriedFunctionCall {
+    id: String,
+    namespace: Option<String>,
+    arguments: String,
+    added: bool,
+    ended: bool,
+}
+
 /// Projects an OpenAI Responses event stream into the standard output events.
 /// It is strict about how the stream ends (a completed terminal, or an
 /// incomplete terminal for the output cap, either with usage) and lenient
@@ -231,16 +239,27 @@ struct FunctionCall {
 #[derive(Default)]
 pub struct ResponsesProjector {
     decoder: SseDecoder,
+    preserve_function_call_namespaces: bool,
     /// Output items whose text arrived as deltas; their done item repeats it.
     streamed: BTreeSet<usize>,
     /// Function calls by output index.
     calls: BTreeMap<usize, FunctionCall>,
+    /// Provider function items carried without losing their namespace, by output index.
+    carried_calls: BTreeMap<usize, CarriedFunctionCall>,
     /// Output items carried whole: id and item type.
     carried: BTreeMap<String, String>,
     terminal: Option<OutputEvent>,
 }
 
 impl ResponsesProjector {
+    /// Preserve the namespaces of vendor function calls in recipient Responses events.
+    pub fn with_function_call_namespaces() -> Self {
+        Self {
+            preserve_function_call_namespaces: true,
+            ..Self::default()
+        }
+    }
+
     fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
         let value: JsonValue = match frame.data {
             WireEventData::Text(text) if text.trim() == "[DONE]" => return Ok(Vec::new()),
@@ -267,6 +286,12 @@ impl ResponsesProjector {
             } => Ok(self.text(output_index, delta, TextChannel::Reasoning)),
             StreamEvent::ItemAdded {
                 output_index,
+                item: OutputItem::FunctionCall { call_id, .. },
+            } if self.preserve_function_call_namespaces => {
+                Ok(self.carry_function_item(&value["item"], output_index, call_id, false))
+            }
+            StreamEvent::ItemAdded {
+                output_index,
                 item: OutputItem::FunctionCall { call_id, name, .. },
             } => Ok(self.start_call(output_index, call_id, name)),
             StreamEvent::ItemAdded {
@@ -278,6 +303,15 @@ impl ResponsesProjector {
                 output_index,
                 delta,
             } => {
+                if let Some(call) = self.carried_calls.get_mut(&output_index) {
+                    if call.ended {
+                        return Ok(Vec::new());
+                    }
+                    call.arguments.push_str(&delta);
+                    return Ok(vec![OutputEvent::ProviderItem(ProviderItem::Event(
+                        serde_json::json!({"type":"response.function_call_arguments.delta","item_id":call.id,"delta":delta}),
+                    ))]);
+                }
                 let call = self
                     .calls
                     .get_mut(&output_index)
@@ -295,12 +329,18 @@ impl ResponsesProjector {
                 item: OutputItem::Ignored,
                 ..
             } => Ok(self.carry(&value, ProviderItem::Done)),
+            StreamEvent::ItemDone {
+                output_index,
+                item: OutputItem::FunctionCall { call_id, .. },
+            } if self.preserve_function_call_namespaces => {
+                Ok(self.carry_function_item(&value["item"], output_index, call_id, true))
+            }
             StreamEvent::ItemDone { output_index, item } => Ok(self.item_done(output_index, item)),
             StreamEvent::Annotation { annotation } => {
                 Ok(vec![OutputEvent::TextAnnotation(annotation)])
             }
             StreamEvent::Completed { response } => {
-                let stop_reason = if self.calls.is_empty() {
+                let stop_reason = if self.calls.is_empty() && self.carried_calls.is_empty() {
                     StopReason::EndOfText
                 } else {
                     StopReason::ToolCall
@@ -327,6 +367,21 @@ impl ResponsesProjector {
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
                 Err(FetchAdaptorError::upstream("upstream Responses failure"))
+            }
+            StreamEvent::Ignored
+                if self.preserve_function_call_namespaces
+                    && value["type"] == "response.function_call_arguments.done" =>
+            {
+                if let Some(index) = value["output_index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    && let Some(call) = self.carried_calls.get_mut(&index)
+                    && !call.ended
+                    && let Some(arguments) = value["arguments"].as_str()
+                {
+                    call.arguments = arguments.to_owned();
+                }
+                Ok(Vec::new())
             }
             // Only the item's own events (`response.<item type>.*`) are carried.
             StreamEvent::Ignored
@@ -363,6 +418,67 @@ impl ResponsesProjector {
                 Ok(Vec::new())
             }
         }
+    }
+
+    // Carry every opted-in function item from its first event. A provider can
+    // supply the namespace only when it completes the item.
+    fn carry_function_item(
+        &mut self,
+        item: &JsonValue,
+        output_index: usize,
+        call_id: String,
+        complete: bool,
+    ) -> Vec<OutputEvent> {
+        let call = self
+            .carried_calls
+            .entry(output_index)
+            .or_insert_with(|| CarriedFunctionCall {
+                id: item["id"].as_str().unwrap_or(&call_id).to_owned(),
+                namespace: None,
+                arguments: String::new(),
+                added: false,
+                ended: false,
+            });
+        if call.ended {
+            return Vec::new();
+        }
+        if let Some(namespace) = item["namespace"].as_str().filter(|name| !name.is_empty()) {
+            call.namespace = Some(namespace.to_owned());
+        }
+        let mut forwarded = serde_json::json!({
+            "type":"function_call", "id":call.id, "call_id":call_id,
+            "name":item["name"], "arguments":"", "status":"in_progress",
+        });
+        if let Some(namespace) = &call.namespace {
+            forwarded["namespace"] = JsonValue::String(namespace.clone());
+        }
+        let mut events = Vec::new();
+        if !call.added {
+            call.added = true;
+            events.push(OutputEvent::ProviderItem(ProviderItem::Added(
+                forwarded.clone(),
+            )));
+        }
+        if complete {
+            call.ended = true;
+            if let Some(arguments) = item["arguments"].as_str().filter(|args| !args.is_empty()) {
+                call.arguments = arguments.to_owned();
+            }
+            events.push(OutputEvent::ProviderItem(ProviderItem::Event(
+                serde_json::json!({
+                    "type":"response.function_call_arguments.done", "item_id":call.id,
+                    "arguments":call.arguments,
+                }),
+            )));
+            forwarded["arguments"] = JsonValue::String(call.arguments.clone());
+            let status = match item["status"].as_str() {
+                Some("incomplete") => "incomplete",
+                _ => "completed",
+            };
+            forwarded["status"] = JsonValue::String(status.into());
+            events.push(OutputEvent::ProviderItem(ProviderItem::Done(forwarded)));
+        }
+        events
     }
 
     /// An output item the projection does not decompose, as the provider sent it.
@@ -1104,6 +1220,125 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn preserves_function_call_namespace_in_the_projected_stream() {
+        use crate::{RawRequest, RenderContext, WireAdaptor};
+
+        let item = |arguments: &str| {
+            json!({
+                "type":"function_call", "call_id":"call_1", "name":"spawn_agent",
+                "namespace":"collaboration", "arguments":arguments,
+            })
+        };
+        for terminal_only_namespace in [false, true] {
+            let mut added = item("");
+            if terminal_only_namespace {
+                added.as_object_mut().unwrap().remove("namespace");
+            }
+            let mut events = vec![
+                json!({"type":"response.output_item.added","output_index":0,"item":added}),
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
+            ];
+            let arguments = if terminal_only_namespace {
+                "{}"
+            } else {
+                let arguments = r#"{"ok":true}"#;
+                events.push(json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":arguments}));
+                arguments
+            };
+            let mut done_item = item("");
+            let status = if terminal_only_namespace {
+                done_item["status"] = json!("incomplete");
+                "incomplete"
+            } else {
+                "completed"
+            };
+            events.extend([
+                json!({"type":"response.output_item.done","output_index":0,"item":done_item}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}),
+            ]);
+            let legacy = project_events(&events).unwrap();
+            let ProjectedFetch::Event(legacy_first) = &legacy[0] else {
+                panic!("legacy function call start event");
+            };
+            assert!(matches!(
+                hellas_rpc::fetch::decode_fetch_event_payload(legacy_first).unwrap(),
+                OutputEvent::ToolCallStart(ToolCallStart { name, .. }) if name == "spawn_agent"
+            ));
+            let mut projector = ResponsesProjector::with_function_call_namespaces();
+            let mut projected = projector.project(&sse(&events)).unwrap();
+            projected.extend(projector.finish().unwrap());
+            let adaptor = super::super::OpenAiResponsesAdaptor;
+            let request = adaptor
+                .parse(RawRequest::from_value(json!({"model":TEST_MODEL,"input":"hi"})).unwrap())
+                .unwrap();
+            let mut state = adaptor.initial_state(&request, RenderContext::new("r1", "m1", 0));
+            let mut rendered = adaptor.render_stream_start(&request, &mut state).unwrap();
+            for event in projected {
+                let decoded = match event {
+                    ProjectedFetch::Event(bytes) => {
+                        hellas_rpc::fetch::decode_fetch_event_payload(&bytes).unwrap()
+                    }
+                    ProjectedFetch::Terminal(bytes) => {
+                        hellas_rpc::fetch::decode_fetch_terminal_payload(&bytes)
+                            .unwrap()
+                            .to_output_event()
+                    }
+                };
+                rendered.extend(
+                    adaptor
+                        .render_stream_event(&request, &mut state, decoded)
+                        .unwrap(),
+                );
+            }
+            let sent: Vec<_> = rendered
+                .into_iter()
+                .filter_map(|event| match event.data {
+                    WireEventData::Json(value) => Some(value),
+                    _ => None,
+                })
+                .collect();
+            let done = sent
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.done")
+                .collect::<Vec<_>>();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0]["item"]["name"], "spawn_agent");
+            assert_eq!(done[0]["item"]["namespace"], "collaboration");
+            assert_eq!(done[0]["item"]["arguments"], arguments);
+            assert_eq!(done[0]["item"]["status"], status);
+            assert!(sent.iter().any(|event| event["type"]
+                == "response.function_call_arguments.delta"
+                && event["item_id"] == "call_1"));
+            assert_eq!(
+                sent.last().unwrap()["response"]["output"][0]["namespace"],
+                "collaboration"
+            );
+            let stream_types: Vec<_> = sent
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                stream_types
+                    .iter()
+                    .filter(|&&name| name == "response.output_item.added")
+                    .count(),
+                1
+            );
+            let arguments_done: Vec<_> = sent
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| event["type"] == "response.function_call_arguments.done")
+                .collect();
+            assert_eq!(arguments_done.len(), 1);
+            assert_eq!(arguments_done[0].1["arguments"], arguments);
+            assert_eq!(
+                stream_types[arguments_done[0].0 + 1],
+                "response.output_item.done"
+            );
+        }
     }
 
     #[test]
