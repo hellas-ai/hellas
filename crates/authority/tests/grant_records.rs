@@ -14,19 +14,19 @@ use {
     hellas_authority::model::grant::*, hellas_rpc::protocol::invocation::InvocationPolicy,
     hellas_rpc::protocol::invocation::fetch::*,
 };
-fn resource() -> HttpsResource {
-    HttpsResource {
+fn resource() -> HttpResource {
+    HttpResource {
         queries: Default::default(),
         origin: "https://glm.lan:8443".into(),
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: true,
-        tls: http_fetch::HttpTls {
-            roots: http_fetch::HttpTrustRoots::Certificates {
+        tls: Some(hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::Certificates {
                 der_base64: vec![STANDARD.encode(b"fixture DER")],
             },
             spki_sha256: vec![],
-        },
+        }),
         accounting: AccountingProfile::OpenaiChat,
         max_output_tokens: 16,
         max_response_bytes: 4096,
@@ -40,7 +40,7 @@ fn request(body: serde_json::Value) -> http_fetch::HttpFetchRequest {
         method: "POST".into(),
         headers: vec![],
         body_base64: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
-        tls: Some(r.tls),
+        tls: r.tls,
         max_response_bytes: r.max_response_bytes,
     }
 }
@@ -91,7 +91,7 @@ fn signed_template_is_exact_and_only_client_repairs_generation() {
         match field {
             0 => altered.url = "https://elsewhere.lan/v1/chat/completions".into(),
             1 => altered.method = "GET".into(),
-            2 => altered.tls.as_mut().unwrap().roots = http_fetch::HttpTrustRoots::WebPki,
+            2 => altered.tls.as_mut().unwrap().roots = hellas_rpc::HttpTrustRoots::WebPki,
             _ => altered
                 .headers
                 .push(("authorization".into(), "caller-key".into())),
@@ -125,7 +125,7 @@ fn https_offer() -> Offer {
         invocation_policy: InvocationPolicy {
             admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
                 admission: FetchAdmission {
-                    responses: None,
+                    resource: None,
                     contract: hellas_rpc::FetchContract::http().unwrap(),
                     route,
                     limits: FetchLimits {
@@ -144,7 +144,7 @@ fn https_offer() -> Offer {
                 execution_timeout_ms: 10_000,
             },
         },
-        https: Some(resource()),
+        http: Some(resource()),
         pricing: hellas_authority::model::grant::pricing::Pricing {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
@@ -304,7 +304,7 @@ fn available_renderer_is_signed_independently_of_a_model_only_rule() {
     );
     policy.backend_evaluator = Some("provider-cuda".into());
     assert!(policy.validate().is_err());
-    policy.https = None;
+    policy.http = None;
     let rule = Match {
         model: Some(ContentId::hash(b"model")),
         ..Default::default()
@@ -449,7 +449,7 @@ fn signed_http_models_decode_compressed_bodies_under_a_fixed_limit() {
 #[test]
 fn signed_model_policy_is_authenticated() {
     let mut offer = https_offer();
-    let template = offer.grant.policies[0].https.as_mut().unwrap();
+    let template = offer.grant.policies[0].http.as_mut().unwrap();
     template.model_policy = Some(vec![PathModelPolicy {
         path: template.paths[0].clone(),
         models: vec!["model-a".into()],
@@ -505,9 +505,41 @@ fn account_backed_resources_require_consent() {
     offer.grant.allow_account_backed = false;
     assert_eq!(offer.grant.validate(), Err(GrantError::AccountBacked));
     offer.grant.policies[0]
-        .https
+        .http
         .as_mut()
         .unwrap()
         .account_backed = false;
     offer.grant.validate().unwrap();
+}
+
+#[test]
+fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() {
+    use hellas_rpc::protocol::invocation::responses::{FeeBearingTool, Fixed};
+    use serde_json::json;
+
+    let mut policy = resource();
+    policy.paths = vec!["/v1/responses".into()];
+    policy.accounting = AccountingProfile::OpenaiResponses;
+    for (tool, expected) in [
+        (
+            json!({"type":"web_search"}),
+            Err(TemplateError::FeeBearingTool(FeeBearingTool::WebSearch)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"container_auto"}}),
+            Err(TemplateError::FeeBearingTool(FeeBearingTool::HostedShell)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"container_reference","container_id":"cntr_fixture"}}),
+            Err(TemplateError::Fixed(Fixed::AccountState)),
+        ),
+        (
+            json!({"type":"shell","environment":{"type":"local"}}),
+            Ok(4),
+        ),
+    ] {
+        let mut request = request(json!({"store":false,"max_output_tokens":4,"tools":[tool]}));
+        request.url = format!("{}{}", policy.origin, policy.paths[0]);
+        assert_eq!(policy.matches(&request), expected, "{tool}");
+    }
 }

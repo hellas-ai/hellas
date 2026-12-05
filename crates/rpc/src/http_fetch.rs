@@ -3,12 +3,17 @@
 
 pub mod path;
 
+use crate::{HttpTls, HttpTrustRoots};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_HTTP_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
+/// The largest raw HTTP body a signed request can carry: base64 inside the
+/// request's JSON, with room for its URL, headers and TLS terms.
+pub const MAX_HTTP_REQUEST_BODY_BYTES: usize =
+    (crate::fetch::MAX_FETCH_REQUEST_BODY_BYTES - 64 * 1024) / 4 * 3;
 
 /// Admission for the advertised raw response ceiling. Its event count is the
 /// largest that fits both the Fetch payload limit and the invocation spool.
@@ -103,25 +108,6 @@ pub struct HttpFetchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<HttpTls>,
     pub max_response_bytes: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HttpTls {
-    pub roots: HttpTrustRoots,
-    /// Additional SHA-256 pins over the leaf certificate's DER SPKI.
-    #[serde(default)]
-    pub spki_sha256: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HttpTrustRoots {
-    WebPki,
-    /// Exact base64 DER trust anchors, without implicit system roots.
-    Certificates {
-        der_base64: Vec<String>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

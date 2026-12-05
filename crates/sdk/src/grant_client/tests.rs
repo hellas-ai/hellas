@@ -88,6 +88,7 @@ fn backend(slots: Arc<Semaphore>, calls: Arc<AtomicUsize>) -> Backend {
             input_tokens: Some(1),
             output_tokens: Some(1),
             total_tokens: Some(2),
+            cached_input_tokens: None,
         }),
         ..Backend::default()
     }
@@ -503,6 +504,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
                 result: output.result.encode(),
                 provider_signature: signature.bytes().to_vec(),
             })),
+            limit: None,
         }),
     };
     assert!(matches!(

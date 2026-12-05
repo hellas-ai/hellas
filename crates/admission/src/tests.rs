@@ -10,10 +10,10 @@ fn id(n: u8) -> HoldId {
     HoldId([n; 32])
 }
 fn requests(n: u64) -> Charge {
-    Charge([n, 0, 0, 0, 0])
+    Charge([n, 0, 0, 0, 0, 0])
 }
 fn tokens(n: u64) -> Charge {
-    Charge([1, 0, n, 0, 0])
+    Charge([1, 0, n, 0, 0, 0])
 }
 fn held(n: u64) -> Limit {
     Limit::new(Meter::Requests, Window::Held, n)
@@ -66,10 +66,10 @@ fn refusal(decision: Decision) -> Refusal {
     }
 }
 fn over(limit: Limit) -> Why {
-    Why::Limit(limit.meter, limit.window)
+    Why::Limit(limit.meter, limit.window, limit.amount)
 }
 fn never(limit: Limit) -> Why {
-    Why::Impossible(limit.meter, limit.window)
+    Why::Impossible(limit.meter, limit.window, limit.amount)
 }
 fn empty() -> Queue {
     Queue::default()

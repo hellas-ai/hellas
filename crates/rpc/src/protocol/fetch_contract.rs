@@ -43,8 +43,8 @@ impl FetchSchema {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FetchEgress {
-    /// URL and TLS settings are in the caller's signed HTTPS request.
-    RequestHttps,
+    /// The URL, and TLS settings when it is HTTPS, are in the caller's signed request.
+    RequestUrl,
     /// The adapter permits only this exact HTTPS URL, with no redirects.
     FixedHttps(String),
 }
@@ -71,8 +71,8 @@ impl FetchContract {
             return Err(invalid("Fetch driver identity must contain 1..=1024 bytes"));
         }
         match (&egress, schema) {
-            (FetchEgress::RequestHttps, FetchSchema::HttpV1) => {}
-            (FetchEgress::RequestHttps, _) => {
+            (FetchEgress::RequestUrl, FetchSchema::HttpV1) => {}
+            (FetchEgress::RequestUrl, _) => {
                 return Err(invalid(
                     "only the HTTP schema permits request-selected egress",
                 ));
@@ -110,7 +110,7 @@ impl FetchContract {
             "http-0.0.1",
             FetchSchema::HttpV1,
             "https-request-roots-and-spki-no-redirect-0.0.1",
-            FetchEgress::RequestHttps,
+            FetchEgress::RequestUrl,
         )
     }
 
@@ -136,7 +136,7 @@ impl FetchContract {
         encoder.str(self.schema.id());
         encoder.str(&self.driver);
         match &self.egress {
-            FetchEgress::RequestHttps => {
+            FetchEgress::RequestUrl => {
                 encoder.u64(0);
                 encoder.str("");
             }
@@ -161,7 +161,7 @@ impl FetchContract {
         let kind = decoder.u64()?;
         let endpoint = decoder.str()?;
         let egress = match (kind, endpoint) {
-            (0, "") => FetchEgress::RequestHttps,
+            (0, "") => FetchEgress::RequestUrl,
             (1, endpoint) => FetchEgress::FixedHttps(endpoint.into()),
             _ => return Err(invalid("unknown Fetch egress contract")),
         };
@@ -365,22 +365,16 @@ mod tests {
                 "adapter",
                 FetchSchema::StatelessResponsesV1,
                 "driver",
-                FetchEgress::RequestHttps
+                FetchEgress::RequestUrl
             )
             .is_err()
         );
         assert!(
-            FetchContract::new(
-                "adapter",
-                FetchSchema::HttpV1,
-                "",
-                FetchEgress::RequestHttps
-            )
-            .is_err()
-        );
-        assert!(
-            FetchContract::new("", FetchSchema::HttpV1, "driver", FetchEgress::RequestHttps)
+            FetchContract::new("adapter", FetchSchema::HttpV1, "", FetchEgress::RequestUrl)
                 .is_err()
+        );
+        assert!(
+            FetchContract::new("", FetchSchema::HttpV1, "driver", FetchEgress::RequestUrl).is_err()
         );
         #[cfg(feature = "fetch")]
         {

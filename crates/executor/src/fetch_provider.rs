@@ -211,13 +211,17 @@ impl FetchProvider for MockFetchProvider {
     }
 }
 
-/// Why a provider call did not complete. Only [`Self::CallerLimit`] says the
-/// caller's own signed limit rejected the response; every other failure is
-/// evidence against the provider.
+/// Why a provider call did not complete. [`Self::CallerLimit`] and
+/// [`Self::Rejected`] are the caller's: its own signed limit, or an upstream
+/// refusal of its request. [`Self::Unavailable`] means the upstream could not
+/// be reached or failed before producing any response, so it did no work.
+/// Every other failure is evidence against the provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchProviderErrorKind {
     Failed,
     CallerLimit,
+    Rejected,
+    Unavailable,
 }
 
 /// A provider error carries a closed attribution alongside its message.
@@ -234,6 +238,34 @@ impl FetchProviderError {
     pub fn failed(message: impl Into<String>) -> Self {
         Self {
             kind: FetchProviderErrorKind::Failed,
+            message: message.into(),
+        }
+    }
+
+    /// The upstream was unreachable or failed before producing any response.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            kind: FetchProviderErrorKind::Unavailable,
+            message: message.into(),
+        }
+    }
+
+    /// A failure of the upstream before it produced any output: it did no
+    /// work. Caller and upstream refusals keep their kind.
+    pub(crate) fn before_output(self) -> Self {
+        match self.kind {
+            FetchProviderErrorKind::Failed => Self {
+                kind: FetchProviderErrorKind::Unavailable,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
+    /// The upstream answered the request with a client error before any output.
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            kind: FetchProviderErrorKind::Rejected,
             message: message.into(),
         }
     }

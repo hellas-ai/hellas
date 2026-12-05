@@ -132,7 +132,9 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             | OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "text completions cannot render tool or adaptor-specific events",
             )),
-            OutputEvent::Usage(_) => Ok(Vec::new()),
+            OutputEvent::Usage(_)
+            | OutputEvent::ProviderItem(_)
+            | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
             OutputEvent::Provenance(provenance) => {
                 self.attest(state, provenance.into());
                 Ok(Vec::new())
@@ -214,6 +216,7 @@ fn output_text(output: &[OutputItem]) -> String {
             OutputItem::StructuredJson(value) | OutputItem::Raw(value) => {
                 json_to_wire_string(value)
             }
+            OutputItem::Annotation(_) => String::new(),
             OutputItem::ToolCall {
                 id,
                 name,

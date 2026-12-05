@@ -208,6 +208,8 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                     None,
                 ),
             )]),
+            // Responses items and citations have no place in this format.
+            OutputEvent::ProviderItem(_) | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Chat Completions cannot render adaptor-specific events",
             )),
@@ -501,6 +503,7 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
             })),
             OutputItem::StructuredJson(value) => content.push_str(&json_to_wire_string(value)),
             OutputItem::Raw(value) => content.push_str(&json_to_wire_string(value)),
+            OutputItem::Annotation(_) => {}
         }
     }
 

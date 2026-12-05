@@ -1,6 +1,6 @@
 use super::*;
 use crate::daemon_config::{Backend, BackendKind, Upstream};
-use hellas_authority::test_support::{Allowance, chat_resource, ids, use_https};
+use hellas_authority::test_support::{Allowance, chat_resource, ids, use_http};
 use hellas_channel::test_support::actors::{FRIEND, PROVIDER};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,7 +25,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         let origin = format!("https://localhost:{}", socket.local_addr().unwrap().port());
         let mut template = chat_resource(&origin, 6);
         use base64::Engine;
-        template.tls.roots = hellas_rpc::http_fetch::HttpTrustRoots::Certificates {
+        template.tls.as_mut().unwrap().roots = hellas_rpc::HttpTrustRoots::Certificates {
             der_base64: vec![base64::engine::general_purpose::STANDARD.encode(cert.cert.der())],
         };
         let (started, mut reached) = tokio::sync::mpsc::unbounded_channel();
@@ -60,7 +60,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
             }
         });
         let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-        use_https(&mut allowance.definition.policies[0], template.clone());
+        use_http(&mut allowance.definition.policies[0], template.clone());
         let mut document = Document {
             resources: vec![crate::daemon_config::Resource {
                 name: allowance.definition.policies[0].name.clone(),
@@ -70,8 +70,8 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                 config_change: Default::default(),
                 rates: allowance.definition.policies[0].pricing.rates.clone(),
                 max_job_millis: 300_000.try_into().unwrap(),
-                kind: crate::daemon_config::ResourceKind::Https {
-                    https: template.clone(),
+                kind: crate::daemon_config::ResourceKind::Http {
+                    http: template.clone(),
                 },
             }],
             ..Default::default()
@@ -123,7 +123,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                                     path: template.paths[0].clone(),
                                     method: "POST".into(),
                                     url: format!("{}{}", template.origin, template.paths[0]),
-                                    tls: Some(template.tls.clone()),
+                                    tls: template.tls.clone(),
                                     headers: vec![],
                                     max_response_bytes: template.max_response_bytes,
                                     models: None,

@@ -74,6 +74,7 @@ pub(super) fn finish_reason_json(stop_reason: crate::StopReason) -> JsonValue {
         | crate::StopReason::Cancelled => "stop",
         crate::StopReason::MaxOutputTokens => "length",
         crate::StopReason::ToolCall => "tool_calls",
+        crate::StopReason::ContentFilter => "content_filter",
     };
     JsonValue::String(value.to_string())
 }

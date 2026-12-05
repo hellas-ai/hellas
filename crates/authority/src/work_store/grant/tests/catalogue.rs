@@ -150,7 +150,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
     for copy in PolicyCopy::ALL {
         for invalid in [
             serde_json::Value::Null,
-            serde_json::json!({"model":"fixture","max_output_tokens":0}),
+            serde_json::json!({"model":"fixture","max_output_tokens":0,"settings":{"unrestricted":{}}}),
         ] {
             let mut corrupt = checkpoint.clone();
             let policy = copy.get_mut(&mut corrupt);
@@ -308,12 +308,12 @@ async fn same_work_policy_uses_the_selected_resources_https_bounds() {
         admission.contract = hellas_rpc::FetchContract::http().unwrap();
     }
     large.responses = None;
-    large.https = Some(chat_resource("https://glm.test", 8));
+    large.http = Some(chat_resource("https://glm.test", 8));
     let mut small = large.clone();
     small.resource = ResourceId(Digest::hash(b"smaller output"));
     small.name = "small".into();
     small.revision = Revision(1);
-    small.https.as_mut().unwrap().max_output_tokens = 4;
+    small.http.as_mut().unwrap().max_output_tokens = 4;
     for resource in [&large, &small] {
         store
             .configure_resource(resource.clone(), now)
@@ -461,7 +461,7 @@ async fn checkpoints_bind_every_policy_copy_to_its_account() {
     terms.revision.0 += 1;
     terms.policies = vec![changed];
     node.store.define(terms, node.now).await.unwrap();
-    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     let checkpoint = serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap();
     for copy in PolicyCopy::ALL {

@@ -73,11 +73,30 @@ pub trait FetchAdaptorFactory: Send + Sync + 'static {
 /// no "not my route" rejection variant. Diagnostics may reach operator logs, so
 /// they must be static reasons, never request/upstream bytes or decoder excerpts.
 #[derive(Debug, Error)]
-#[error("fetch adaptor failed: {0}")]
-pub struct FetchAdaptorError(&'static str);
+#[error("fetch adaptor failed: {message}")]
+pub struct FetchAdaptorError {
+    message: &'static str,
+    upstream: bool,
+}
 
 impl FetchAdaptorError {
     pub fn failed(message: &'static str) -> Self {
-        Self(message)
+        Self {
+            message,
+            upstream: false,
+        }
+    }
+
+    /// The upstream reported its own failure in its response, such as a
+    /// streamed error event. Before any output it did no work.
+    pub fn upstream(message: &'static str) -> Self {
+        Self {
+            message,
+            upstream: true,
+        }
+    }
+
+    pub(crate) fn is_upstream(&self) -> bool {
+        self.upstream
     }
 }

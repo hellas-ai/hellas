@@ -54,7 +54,7 @@ pub struct HttpCredential {
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
     /// Operator-owned trust boundary. Caller pins may only narrow these roots.
-    pub trust_roots: hellas_rpc::http_fetch::HttpTrustRoots,
+    pub trust_roots: hellas_rpc::HttpTrustRoots,
     pub header_name: String,
     pub header_value: HttpSecret,
 }
@@ -120,7 +120,7 @@ impl HttpFetchProvider {
             }) {
                 return Err(fault("overlapping HTTP credential scopes"));
             }
-            hellas_rpc::http_fetch::HttpTls {
+            hellas_rpc::HttpTls {
                 roots: credential.trust_roots.clone(),
                 spki_sha256: vec![],
             }
@@ -250,10 +250,12 @@ impl HttpFetchProvider {
                     tokio::select! {
                         addresses = tokio::net::lookup_host((host, port)) => addresses,
                         () = self.context.sleep_until(deadline) => {
-                            return Err(fault("HTTPS DNS lookup timed out"));
+                            return Err(FetchProviderError::unavailable(
+                                "HTTPS DNS lookup timed out",
+                            ));
                         }
                     }
-                    .map_err(|_| fault("HTTPS DNS lookup failed"))?
+                    .map_err(|_| FetchProviderError::unavailable("HTTPS DNS lookup failed"))?
                     .take(65)
                     .collect()
                 }
@@ -298,7 +300,9 @@ impl HttpFetchProvider {
             .await
             .map_err(|_| {
                 trace.fail("transport_error");
-                fault("HTTPS transport or certificate verification failed")
+                FetchProviderError::unavailable(
+                    "HTTPS transport or certificate verification failed",
+                )
             })?;
         trace.status(response.status().as_u16());
         if !representation_length

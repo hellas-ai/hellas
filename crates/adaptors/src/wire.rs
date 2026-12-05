@@ -91,11 +91,12 @@ pub struct SseDecoder {
 }
 
 /// Maximum raw bytes in a complete SSE response accepted by the built-in
-/// Fetch HTTP drivers.
+/// Fetch HTTP drivers: the driver contract's stream bound, sized for the
+/// largest streamed event count.
 ///
 /// This is part of the built-in Fetch driver contract: changing it requires a
 /// new driver identity in the Fetch environment manifest.
-pub const MAX_SSE_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_SSE_RESPONSE_BYTES: usize = hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES;
 
 const MAX_SSE_DELIMITER_BYTES: usize = 4;
 
@@ -107,12 +108,11 @@ const MAX_SSE_DELIMITER_BYTES: usize = 4;
 /// applies Hellas's smaller signed-payload bound.
 pub const MAX_SSE_FRAME_BYTES: usize = MAX_SSE_RESPONSE_BYTES - MAX_SSE_DELIMITER_BYTES;
 
-/// Maximum semantic data events in one SSE response. Comment keepalives and
-/// empty frames do not consume this budget; the response-wide byte ceiling
-/// bounds those raw frames instead. This is deliberately above the number of
-/// ordinary provider events that can fit in the byte ceiling while retaining
-/// a separate allocation/dispatch guard for unusually tiny data events.
-pub const MAX_SSE_EVENTS: u64 = 65_536;
+/// Maximum semantic data events in one SSE response: two per signed output
+/// event, room for the vendor's bookkeeping events beside each delta. Comment
+/// keepalives and empty frames do not consume this budget; the response-wide
+/// byte ceiling bounds those raw frames instead.
+pub const MAX_SSE_EVENTS: u64 = 2 * hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS as u64;
 
 impl SseDecoder {
     pub fn new() -> Self {

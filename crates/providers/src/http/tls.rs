@@ -1,4 +1,5 @@
-use hellas_rpc::http_fetch::{HttpTls, HttpTrustRoots, decode_base64, decode_pin};
+use hellas_rpc::http_fetch::{decode_base64, decode_pin};
+use hellas_rpc::{HttpTls, HttpTrustRoots};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

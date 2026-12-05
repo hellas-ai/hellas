@@ -81,19 +81,36 @@ impl BudgetNode {
         })
     }
 }
+/// Whether verified usage exceeded what admission reserved on a meter that
+/// admission bounds. Input tokens are known only after the work ran (built-in
+/// vendor tools add input that the signed request does not contain), so
+/// admission reserves one, enough to refuse once a budget is used up, and
+/// settlement charges the reported count in full, cached and uncached input
+/// alike. Exceeding that floor is expected and never an overrun.
+pub(crate) fn overran(mut actual: Charge, reserved: Charge) -> bool {
+    actual.set(Meter::InputTokens, 0);
+    actual.set(Meter::CachedInputTokens, 0);
+    actual.exceeds(reserved)
+}
 /// Accounting evidence and backend attribution travel together until journal encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageObservation {
     Observed(Charge),
+    /// A metered generation settled without verified usage; the charge raises
+    /// the input to the request's size (`store::unverified_charge`).
+    Unverified(Charge),
     /// Incomplete usage attributable to the caller or upstream rejection.
     Unknown,
     /// Missing, unverifiable or unaccountable provider output.
     BackendFault,
 }
 impl UsageObservation {
+    /// The charge, if not the reservation, and whether the settlement had no
+    /// verified usage (which counts against the grant's daily allowance).
     pub(crate) const fn journal_fields(self) -> (Option<Charge>, bool) {
         match self {
             Self::Observed(charge) => (Some(charge), false),
+            Self::Unverified(charge) => (Some(charge), true),
             Self::Unknown => (None, false),
             Self::BackendFault => (None, true),
         }
@@ -101,13 +118,8 @@ impl UsageObservation {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test(usage: Usage, fault: bool) -> Self {
         match usage {
-            Usage::Observed(charge) => {
-                assert!(
-                    !fault,
-                    "observed usage cannot be a backend accounting fault"
-                );
-                Self::Observed(charge)
-            }
+            Usage::Observed(charge) if fault => Self::Unverified(charge),
+            Usage::Observed(charge) => Self::Observed(charge),
             Usage::Unknown if fault => Self::BackendFault,
             Usage::Unknown => Self::Unknown,
         }

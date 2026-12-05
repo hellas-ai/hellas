@@ -3,6 +3,7 @@ mod administration;
 mod admission;
 pub use admission::{AdmissionRecord, ExecutionRecord};
 mod catalogue;
+pub use catalogue::PaidResourceError;
 mod checkpoint;
 mod client;
 mod codec;
@@ -26,7 +27,7 @@ pub use hellas_channel::work_store::grant::{
 };
 mod clock;
 mod state;
-mod store;
+pub(crate) mod store;
 pub use state::State;
 pub use store::{NodeStore, OwnerApproval, PreparedBootstrap, StartupLock};
 
@@ -64,13 +65,15 @@ pub enum NodeStoreError {
     Grant(#[from] crate::model::grant::records::GrantError),
     #[error(transparent)]
     Ledger(#[from] ledger::LedgerError),
-    /// The refusing node and limit, for diagnosis; the wire carries only its code.
-    #[error("admission refused at {0:?}")]
+    /// The wire carries its code and the limit that did not fit.
+    #[error("admission refused: {}", .0.why)]
     Refused(hellas_admission::Refusal),
     #[error(transparent)]
     Resource(#[from] hellas_rpc::protocol::invocation::fetch::TemplateError),
     #[error(transparent)]
     Input(#[from] hellas_channel::model::work::PaidWorkError),
+    #[error(transparent)]
+    PaidResource(#[from] PaidResourceError),
     #[error("malformed grant journal state")]
     Malformed,
 }
@@ -96,6 +99,7 @@ pub enum NodeStoreErrorKind {
     Refused,
     Resource,
     Input,
+    PaidResource,
     Malformed,
 }
 impl NodeStoreError {
@@ -119,6 +123,7 @@ impl NodeStoreError {
             Self::Refused(_) => NodeStoreErrorKind::Refused,
             Self::Resource(_) => NodeStoreErrorKind::Resource,
             Self::Input(_) => NodeStoreErrorKind::Input,
+            Self::PaidResource(_) => NodeStoreErrorKind::PaidResource,
             Self::Malformed => NodeStoreErrorKind::Malformed,
         }
     }

@@ -538,7 +538,7 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
         revision: hellas_auth::authority::Revision(1),
         name: "responses".into(),
-        https: None,
+        http: None,
         pricing: hellas_authority::model::grant::pricing::Pricing {
             revision: hellas_auth::authority::Revision(1),
             rates: None,
@@ -547,7 +547,10 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
             hellas_rpc::protocol::invocation::responses::ResponsesResource {
                 model: "fixture".into(),
                 max_output_tokens: 8,
-                settings: Default::default(),
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+                        Default::default(),
+                    ),
             },
         ),
         invocation_policy: hellas_authority::test_support::policy().invocation_policy,

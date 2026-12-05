@@ -5,6 +5,9 @@ use hellas_gateway::{HttpRoute, HttpTarget, Presentation, Route, WorkExecutionBa
 
 use super::http_fixture::{Mock, Reply, SECRET, access};
 const PATH: &str = "/v1/text-to-speech/voice-a";
+/// The largest response the shared resource's paid terms can deliver: its
+/// output bound holds the base64 body events.
+const LIMIT: usize = 3_000_000;
 const BODY_JSON: &str = r#"{"text":"hello","model_id":"hosted-test","voice_settings":{"speed":1}}"#;
 
 fn reply(target: &str) -> Reply {
@@ -41,7 +44,7 @@ fn route(mock: &Mock, path: &str, method: &str) -> Route {
                         url: format!("{}{path}", mock.origin),
                         tls: Some(mock.tls.clone()),
                         headers: vec![],
-                        max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                        max_response_bytes: LIMIT as u32,
                         models: None,
                     },
                 },
@@ -63,7 +66,7 @@ enum ExpectedResponse {
 
 #[test]
 fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
-    let limit = hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+    let limit = LIMIT;
     for (size, expected) in [
         (limit - 1, ExpectedResponse::Complete),
         (limit, ExpectedResponse::Complete),
@@ -79,7 +82,27 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
     run(move |runtime| {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
-            let mut case = paid_fixture_for(runtime, Some(mock.backend(&[PATH]))).await;
+            let mut case = paid_fixture_for(
+                runtime,
+                Some(PaidHttp {
+                    backend: mock.backend(&[PATH]),
+                    // The exact queries this test sends; a paid offer binds them.
+                    queries: [(
+                        PATH.into(),
+                        [
+                            (LIMIT - 1, ""),
+                            (LIMIT, ""),
+                            (LIMIT + 1, "&length"),
+                            (LIMIT + 1, ""),
+                        ]
+                        .map(|(bytes, framing)| format!("bytes={bytes}{framing}"))
+                        .into(),
+                    )]
+                    .into(),
+                    max_response_bytes: LIMIT as u32,
+                }),
+            )
+            .await;
             let gateway = hellas_sdk::ExecutorGateway::new(
                 [(
                     "test".into(),

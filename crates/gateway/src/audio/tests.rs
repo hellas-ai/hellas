@@ -338,7 +338,11 @@ async fn shared_audio_path_uses_multipart_model_and_its_own_body_limit() {
                 .contains_key(hellas_rpc::provenance::PROVIDER_KEY)
         );
         let ordinary = Request::post("/v1/completions")
-            .body(Body::from(vec![0; 3 << 20]))
+            .body(Body::from(vec![
+                0;
+                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES
+                    + 1
+            ]))
             .unwrap();
         assert_eq!(
             app.oneshot(ordinary).await.unwrap().status(),

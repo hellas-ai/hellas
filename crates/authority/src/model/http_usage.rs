@@ -9,7 +9,11 @@ use std::{
     sync::Arc,
 };
 
-pub const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
+/// Decoded bytes a usage observer reads from one response: a compressed
+/// response may decode to four times the HTTP response cap. A power of two,
+/// since it also bounds a zstd frame window.
+pub const MAX_DECODED_BYTES: usize = 4 * hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+const _: () = assert!(MAX_DECODED_BYTES.is_power_of_two());
 const MAX_PENDING_BYTES: usize = 512 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -38,6 +42,14 @@ pub enum UsageFault {
     Compression,
 }
 type Observer = Arc<dyn Fn(&Value) + Send + Sync>;
+/// A complete usage report under a strict profile. `input` includes the
+/// `cached` input the vendor served from its prompt cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrictUsage {
+    pub input: u64,
+    pub cached: Option<u64>,
+    pub output: u64,
+}
 #[derive(Default)]
 pub struct Usage {
     pub sse: bool,
@@ -196,17 +208,18 @@ impl Usage {
         }
         self.finished = true;
     }
-    pub fn strict_usage(&self) -> Result<(u64, u64), UsageFault> {
+    pub fn strict_usage(&self) -> Result<StrictUsage, UsageFault> {
         if let Some(fault) = self.fault {
             return Err(fault);
         }
         if !self.finished || self.usage_chunks != 1 || (self.sse && !self.sentinel) {
             return Err(UsageFault::Missing);
         }
-        Ok((
-            self.input.ok_or(UsageFault::Missing)?,
-            self.output.ok_or(UsageFault::Missing)?,
-        ))
+        Ok(StrictUsage {
+            input: self.input.ok_or(UsageFault::Missing)?,
+            cached: self.cached,
+            output: self.output.ok_or(UsageFault::Missing)?,
+        })
     }
     fn parse(&mut self, bytes: &[u8]) {
         let strict = matches!(self.mode, Mode::Strict(_));
@@ -222,11 +235,11 @@ impl Usage {
         // Frames after the end are read, but only usage there is refused.
         let after_end = self.sentinel;
         let value = if strict {
-            hellas_rpc::json::unique_json(bytes)
+            hellas_rpc::json::unique_json(bytes).ok()
         } else {
-            serde_json::from_slice::<Value>(bytes)
+            serde_json::from_slice::<Value>(bytes).ok()
         };
-        let Ok(value) = value else {
+        let Some(value) = value else {
             if strict {
                 self.fail(UsageFault::Malformed);
             }
@@ -293,13 +306,24 @@ impl Usage {
                     .or_else(|| usage.get("output_tokens")),
             ),
         };
-        let values = [
-            input,
-            output,
-            usage
+        // A strict profile reads only its own cached-input detail, which is
+        // part of its input count.
+        let cached = match self.mode {
+            Mode::Strict(AccountingProfile::OpenaiChat) => {
+                usage.pointer("/prompt_tokens_details/cached_tokens")
+            }
+            Mode::Strict(AccountingProfile::OpenaiResponses) => {
+                usage.pointer("/input_tokens_details/cached_tokens")
+            }
+            _ => usage
                 .get("cache_read_input_tokens")
                 .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
                 .or_else(|| usage.pointer("/input_tokens_details/cached_tokens")),
+        };
+        let values = [
+            input,
+            output,
+            cached,
             usage
                 .get("cache_creation_input_tokens")
                 .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
@@ -501,12 +525,13 @@ impl UsageDecoder {
     }
 }
 
-/// Decode a request body under the same bound for routing and grant checks.
+/// Decode a request body under the same bound for routing and grant checks:
+/// a decoded body may be as large as the Fetch request ceiling.
 pub fn decode_request_body<'a>(
     encoding: Option<&str>,
     body: &'a [u8],
 ) -> Result<Cow<'a, [u8]>, &'static str> {
-    const LIMIT: usize = 8 * 1024 * 1024;
+    const LIMIT: usize = hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES;
     let decode = |reader: &mut dyn Read| {
         hellas_private::read_bounded(reader, LIMIT).map_err(|error| {
             if error

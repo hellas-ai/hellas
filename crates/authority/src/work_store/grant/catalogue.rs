@@ -1,11 +1,31 @@
 //! Stable resource ownership and current policy; accepted policies stay in grant history.
 use super::{NodeStoreError, State};
+use crate::model::grant::resource::AccountingProfile;
 use crate::model::grant::{
     GrantJobAuthorizationV1,
     budget::BudgetNode,
     records::{GrantDef, GrantError, GrantPolicy},
 };
 use hellas_auth::authority::{ResourceId, Revision};
+
+/// Why the owner may not publish or keep a paid Responses offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PaidResourceError {
+    #[error("a paid Fetch offer must name a configured shared resource")]
+    Unbound,
+    #[error("a paid Fetch offer must carry exactly its resource's current terms")]
+    Mismatch,
+    #[error(
+        "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
+    )]
+    Unrestricted,
+    #[error(
+        "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants"
+    )]
+    MeteredHttp,
+    #[error("a paid HTTP offer's response cap exceeds what its output bound can deliver")]
+    Undeliverable,
+}
 
 impl State {
     pub fn catalogue(&self) -> impl Iterator<Item = &GrantPolicy> {
@@ -16,11 +36,15 @@ impl State {
         })
     }
 
-    /// An enabled paid offer for a Responses route carries the exact terms of
-    /// the configured resource it names. An offer without resource terms may
-    /// not use a shared resource's route.
+    /// An enabled paid Fetch offer names a configured resource and carries
+    /// exactly its terms, so admission always checks a Responses request's
+    /// model and cap and an HTTP request's origin, port, paths and TLS terms.
+    /// A Responses resource must be restricted: paid jobs never touch grant
+    /// budgets, so nothing would bound their input tokens.
     pub(crate) fn check_paid_resource(&self) -> Result<(), NodeStoreError> {
-        use hellas_rpc::protocol::invocation::Admission;
+        use hellas_rpc::protocol::invocation::{
+            Admission, fetch::SharedTerms, responses::ResponsesSettings,
+        };
         let Some(stored) = self.paid_policy().filter(|p| p.enabled) else {
             return Ok(());
         };
@@ -29,26 +53,35 @@ impl State {
             let Admission::Fetch { admission } = entry else {
                 continue;
             };
-            if admission.contract.schema() != hellas_rpc::FetchSchema::StatelessResponsesV1 {
-                continue;
-            }
-            let allowed = match &admission.responses {
-                Some(binding) => self
-                    .catalogue()
-                    .find(|resource| resource.resource == binding.resource)
-                    .is_some_and(|resource| resource.paid_invocation_policy() == *paid),
-                None => !self.catalogue().filter(|p| p.responses.is_some()).any(|resource| {
-                    resource.invocation_policy.admissions.iter().any(|candidate| {
-                        matches!(candidate, Admission::Fetch { admission: configured }
-                            if admission.contract == configured.contract && admission.route == configured.route)
-                    })
-                }),
-            };
-            if !allowed {
-                return Err(hellas_channel::model::work::PaidWorkError::Mismatch {
-                    field: "paid policy and configured shared Responses resource",
+            let binding = admission
+                .resource
+                .as_ref()
+                .ok_or(PaidResourceError::Unbound)?;
+            let resource = self
+                .catalogue()
+                .find(|resource| resource.resource == binding.resource)
+                .filter(|resource| resource.paid_invocation_policy() == *paid)
+                .ok_or(PaidResourceError::Mismatch)?;
+            match &binding.terms {
+                SharedTerms::Responses(terms)
+                    if matches!(terms.settings, ResponsesSettings::Unrestricted(_)) =>
+                {
+                    return Err(PaidResourceError::Unrestricted.into());
                 }
-                .into());
+                SharedTerms::Responses(_) => {}
+                SharedTerms::Http(template) => {
+                    // A paid buyer's model and output are checked only for grants.
+                    if resource.http.as_ref().is_some_and(|http| {
+                        http.accounting != AccountingProfile::None || http.model_policy.is_some()
+                    }) {
+                        return Err(PaidResourceError::MeteredHttp.into());
+                    }
+                    // Body events are base64, so three bytes of response take four.
+                    if u64::from(template.max_response_bytes) > paid.limits.max_output_bytes / 4 * 3
+                    {
+                        return Err(PaidResourceError::Undeliverable.into());
+                    }
+                }
             }
         }
         Ok(())

@@ -181,6 +181,12 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
                 .outcome,
             GrantOutcome::Failed
         );
+        // Cancelled work may have had its input processed: it is charged its
+        // reservation with the input raised to the signed request's 75 bytes,
+        // all of it uncached.
+        let mut charged = reserved;
+        charged.set(Meter::InputTokens, 75);
+        charged.set(Meter::CachedInputTokens, 0);
         for meter in Meter::ALL {
             assert_eq!(
                 state
@@ -189,7 +195,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
                     .unwrap()
                     .counter(meter, Window::Total)
                     .used,
-                reserved.get(meter)
+                charged.get(meter)
             );
         }
     }

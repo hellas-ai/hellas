@@ -32,12 +32,34 @@ pub const MAX_FETCH_OUTPUT_EVENTS: usize = 32_768;
 /// including the terminal payload.
 pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Raw upstream bytes one streamed output event may cost a built-in driver:
+/// the vendor's frame for the event (about 200 bytes for a one-token delta)
+/// and its share of the done items and terminal that repeat the output.
+const UPSTREAM_BYTES_PER_EVENT: usize = 512;
+
+/// Maximum raw bytes a built-in Fetch driver reads for one streamed
+/// response: enough for the largest event count. It is part of the driver
+/// contract, so changing it needs a new driver identity.
+pub const MAX_FETCH_STREAM_BYTES: usize = MAX_FETCH_OUTPUT_EVENTS * UPSTREAM_BYTES_PER_EVENT;
+
 /// Maximum UTF-8 JSON bytes in the signed Fetch `request.body` event.
 ///
 /// This is checked before callers allocate/sign a transcript and again after
 /// verifiers authenticate it, so every Fetch implementation shares the same
-/// v0.0.1 admission bound.
-pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// v0.0.1 admission bound. It fits a coding agent's request near a 272k-token
+/// context (history, encrypted reasoning and tool output); each resource signs
+/// its own lower limit. Every other request-size bound derives from it.
+pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a prepared Fetch invocation adds to its body: signatures, route,
+/// manifest, contract and the canonical invocation policy.
+const PREPARED_INPUT_OVERHEAD_BYTES: u32 = 64 * 1024;
+
+/// The encoded prepared invocation for a signed body of `body_bytes`: the
+/// input envelope encodes the body as CBOR integers, up to two bytes per octet.
+pub const fn prepared_input_bytes(body_bytes: u32) -> u32 {
+    2 * body_bytes + PREPARED_INPUT_OVERHEAD_BYTES
+}
 
 /// Maximum UTF-8 bytes in each signed Fetch route component (`service` and
 /// `method`).
@@ -334,9 +356,7 @@ fn validate_service_method(service: &[u8], method: &[u8]) -> Result<(), FetchPro
 }
 
 fn validate_json(field: &'static str, bytes: &[u8]) -> Result<(), FetchProtocolError> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .map(|_| ())
-        .map_err(|source| FetchProtocolError::Json { field, source })
+    crate::json::valid_json(bytes).map_err(|source| FetchProtocolError::Json { field, source })
 }
 
 fn expect_input_event(
@@ -422,7 +442,7 @@ pub enum FetchProtocolError {
     Json {
         field: &'static str,
         #[source]
-        source: serde_json::Error,
+        source: crate::json::JsonError,
     },
     #[error("fetch stream verification failed: {0}")]
     Stream(#[from] StreamVerifyError),
@@ -457,8 +477,8 @@ use crate::output::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
-const EVENT_CODEC: &str = "hellas.fetch.output.event.v3";
-const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v2";
+const EVENT_CODEC: &str = "hellas.fetch.output.event.v4";
+const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v4";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchEventPayload {
@@ -482,6 +502,8 @@ pub enum FetchEventPayload {
     },
     StructuredOutputDelta(StructuredDelta),
     Adaptor(crate::output::AdaptorEvent),
+    ProviderItem(crate::output::ProviderItem),
+    TextAnnotation(JsonValue),
     Usage(Usage),
     Provenance(Provenance),
 }
@@ -629,6 +651,8 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
                 Ok(Self::StructuredOutputDelta(delta.clone()))
             }
             OutputEvent::Adaptor(event) => Ok(Self::Adaptor(event.clone())),
+            OutputEvent::ProviderItem(item) => Ok(Self::ProviderItem(item.clone())),
+            OutputEvent::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation.clone())),
             OutputEvent::Usage(usage) => Ok(Self::Usage(*usage)),
             OutputEvent::Provenance(provenance) => Ok(Self::Provenance(provenance.clone())),
             OutputEvent::Finished { .. } | OutputEvent::Error { .. } => {
@@ -678,6 +702,8 @@ impl TryFrom<FetchEventPayload> for OutputEvent {
                 Ok(Self::StructuredOutputDelta(delta))
             }
             FetchEventPayload::Adaptor(event) => Ok(Self::Adaptor(event)),
+            FetchEventPayload::ProviderItem(item) => Ok(Self::ProviderItem(item)),
+            FetchEventPayload::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation)),
             FetchEventPayload::Usage(usage) => Ok(Self::Usage(usage)),
             FetchEventPayload::Provenance(provenance) => Ok(Self::Provenance(provenance)),
         }
@@ -775,6 +801,7 @@ mod payload_tests {
                 input_tokens: Some(3),
                 output_tokens: Some(4),
                 total_tokens: Some(7),
+                cached_input_tokens: None,
             }),
         };
 
@@ -832,7 +859,7 @@ mod payload_tests {
             channel: TextChannel::Output,
         };
         let actual = hex(&encode_fetch_event_payload(&event).unwrap());
-        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7633a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
+        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7634a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
         assert_eq!(actual, expected);
     }
 }

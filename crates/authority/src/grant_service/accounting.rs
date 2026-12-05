@@ -1,38 +1,53 @@
-//! Meter only fully verified application output. Generic invocations cost one request.
+//! Meter only fully verified application usage. Generic invocations cost one request.
 use crate::model::grant::{
     budget::{Charge, Meter, UsageObservation},
     records::GrantPolicy,
 };
 use crate::model::http_usage::{AccountingProfile, Mode, UsageDecoder};
+use crate::work_store::grant::store::unverified_charge;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
-impl UsageObservation {
-    /// A verified 2xx body that still cannot be metered faults the backend;
-    /// a 4xx body does not. A caller-selected cap is signed on the output as
-    /// [`FailureReason::CallerLimit`] instead of being inferred from bytes.
-    fn incomplete(status: Option<u16>) -> Self {
-        if status.is_some_and(|status| (400..500).contains(&status)) {
-            Self::Unknown
-        } else {
-            Self::BackendFault
-        }
-    }
-}
+/// `reserved` is what admission reserved for the job.
 pub(super) fn usage(
     policy: &GrantPolicy,
     domain: hellas_rpc::protocol::invocation::CapacityDomain,
     input: &hellas_rpc::protocol::invocation::PreparedInvocation,
     output: &InvocationOutput,
     provider: &hellas_auth::PublicKey,
+    reserved: Charge,
 ) -> UsageObservation {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
+    // The upstream refused the request, or failed before producing any
+    // response: it did no work, so one request is charged and nothing counts
+    // against the grant.
+    if matches!(
+        output.outcome,
+        Outcome::Failed(FailureReason::UpstreamRejected | FailureReason::Unavailable)
+    ) {
+        return UsageObservation::Observed(charge);
+    }
+    // Without verified usage a metered generation is charged at least its
+    // own size: the vendor may have processed all of it.
+    let floor = |otherwise| match unverified(policy, input, reserved) {
+        UsageObservation::BackendFault => otherwise,
+        charged => charged,
+    };
+    // A 4xx or 5xx answer did no work; anything else unmetered is unverified.
+    let incomplete = |status: Option<u16>| {
+        if status.is_some_and(|status| (400..600).contains(&status)) {
+            UsageObservation::Observed(charge)
+        } else {
+            floor(UsageObservation::BackendFault)
+        }
+    };
     // The provider that enforced the caller's signed cap signs this reason
-    // into the authenticated output; it is not a backend failure.
+    // into the authenticated output; it is not a backend failure, but the
+    // vendor may already have processed the input.
     if matches!(output.outcome, Outcome::Failed(FailureReason::CallerLimit)) {
-        return UsageObservation::Unknown;
+        return floor(UsageObservation::Unknown);
     }
     if domain == hellas_rpc::protocol::invocation::CapacityDomain::Gpu {
         return UsageObservation::Observed(charge);
@@ -42,38 +57,37 @@ pub(super) fn usage(
     ) else {
         return UsageObservation::Unknown;
     };
-    if policy.responses.is_none() && policy.https.is_none() {
+    if policy.responses.is_none() && policy.http.is_none() {
         return UsageObservation::Observed(charge);
     }
     if parameters.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1 {
         let Ok(response) = hellas_rpc::protocol::invocation::fetch::decode_output(output, provider)
         else {
-            return UsageObservation::BackendFault;
+            return floor(UsageObservation::BackendFault);
         };
         let (_, terminal) = response.output_event_payloads();
         let Ok(hellas_rpc::fetch::FetchTerminalPayload::Finished { usage, .. }) =
             hellas_rpc::fetch::decode_fetch_terminal_payload(terminal)
         else {
-            return UsageObservation::BackendFault;
+            return floor(UsageObservation::BackendFault);
         };
-        let Some(usage) = usage else {
-            return UsageObservation::BackendFault;
+        let Some(hellas_rpc::output::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            total_tokens,
+            cached_input_tokens,
+        }) = usage
+        else {
+            return floor(UsageObservation::BackendFault);
         };
-        let Some(output) = usage.output_tokens else {
-            return UsageObservation::BackendFault;
-        };
-        if let Some(total) = usage.total_tokens
-            && (total < output
-                || usage
-                    .input_tokens
-                    .is_some_and(|input| input.checked_add(output) != Some(total)))
-        {
-            return UsageObservation::BackendFault;
+        if total_tokens.is_some_and(|total| input.checked_add(output) != Some(total)) {
+            return floor(UsageObservation::BackendFault);
         }
+        charge_input(&mut charge, input, cached_input_tokens);
         charge.set(Meter::OutputTokens, output);
         return UsageObservation::Observed(charge);
     }
-    let Some(resource) = policy.https.as_ref() else {
+    let Some(resource) = policy.http.as_ref() else {
         return UsageObservation::Unknown;
     };
     if resource.accounting == AccountingProfile::None {
@@ -106,15 +120,15 @@ pub(super) fn usage(
     let Ok(response) = hellas_rpc::protocol::invocation::fetch::decode_output(output, provider)
     else {
         if output.is_success() {
-            return UsageObservation::BackendFault;
+            return floor(UsageObservation::BackendFault);
         }
         // A failed execution still carries its authenticated event prefix.
         // Its head distinguishes an upstream rejection from a corrupt backend;
         // a caller-capped failure already carries its signed reason above.
         let Some(status) = failed_status(output) else {
-            return UsageObservation::BackendFault;
+            return floor(UsageObservation::BackendFault);
         };
-        return UsageObservation::incomplete(Some(status));
+        return incomplete(Some(status));
     };
     let (events, _) = response.output_event_payloads();
     let mut decoder = UsageDecoder::new(Mode::Strict(resource.accounting), None, None);
@@ -127,7 +141,7 @@ pub(super) fn usage(
                 headers,
             }))) => {
                 if head {
-                    return UsageObservation::BackendFault;
+                    return floor(UsageObservation::BackendFault);
                 }
                 head = true;
                 status = Some(head_status);
@@ -140,31 +154,52 @@ pub(super) fn usage(
                     values.next().is_none().then_some(value)
                 };
                 let Some(content_type) = header("content-type") else {
-                    return UsageObservation::incomplete(status);
+                    return incomplete(status);
                 };
                 let Some(content_encoding) = header("content-encoding") else {
-                    return UsageObservation::incomplete(status);
+                    return incomplete(status);
                 };
                 decoder.content(content_type, content_encoding);
             }
             Ok(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64 }))) => {
                 if !head {
-                    return UsageObservation::BackendFault;
+                    return floor(UsageObservation::BackendFault);
                 }
                 let Ok(bytes) = STANDARD.decode(base64) else {
-                    return UsageObservation::BackendFault;
+                    return floor(UsageObservation::BackendFault);
                 };
                 decoder.push(&bytes);
             }
-            _ => return UsageObservation::BackendFault,
+            _ => return floor(UsageObservation::BackendFault),
         }
     }
     decoder.finish();
-    let Ok((_, output)) = decoder.strict_usage() else {
-        return UsageObservation::incomplete(status);
+    let Ok(usage) = decoder.strict_usage() else {
+        return incomplete(status);
     };
-    charge.set(Meter::OutputTokens, output);
+    charge_input(&mut charge, usage.input, usage.cached);
+    charge.set(Meter::OutputTokens, usage.output);
     UsageObservation::Observed(charge)
+}
+/// The vendor's input count includes what it served from its prompt cache,
+/// reported as a detail. Cached input is charged on its own meter and the
+/// rest as input; a missing detail, or one larger than the input, charges
+/// all of it as uncached input.
+fn charge_input(charge: &mut Charge, input: u64, cached: Option<u64>) {
+    let cached = cached.filter(|cached| *cached <= input).unwrap_or(0);
+    charge.set(Meter::InputTokens, input - cached);
+    charge.set(Meter::CachedInputTokens, cached);
+}
+/// A job that produced no verified result at all.
+pub(super) fn unverified(
+    policy: &GrantPolicy,
+    input: &hellas_rpc::protocol::invocation::PreparedInvocation,
+    reserved: Charge,
+) -> UsageObservation {
+    match unverified_charge(policy, input, reserved) {
+        Ok(Some(charge)) => UsageObservation::Unverified(charge),
+        _ => UsageObservation::BackendFault,
+    }
 }
 /// The status carried by a failed execution's authenticated response-event
 /// prefix, if it is structurally readable.
@@ -216,6 +251,92 @@ mod tests {
         .unwrap();
         hellas_rpc::protocol::invocation::fetch::output(&[], &terminal).unwrap()
     }
+    fn observed(policy: &GrantPolicy, body: &[u8], output: &InvocationOutput) -> UsageObservation {
+        let key = hellas_channel::test_support::principal(1).1;
+        let contract = hellas_channel::test_support::test_responses_contract();
+        let events = hellas_rpc::fetch::build_input_events_with_retention(
+            "openai",
+            "responses",
+            body,
+            contract.manifest_id(),
+            Assurance::ProducerSigned,
+            &key,
+            hellas_rpc::Retention::Ephemeral,
+        )
+        .unwrap();
+        let provider = hellas_channel::test_support::principal(2).1.public_key();
+        let input = hellas_rpc::protocol::invocation::fetch::prepare(
+            &events,
+            &contract,
+            provider,
+            policy.invocation_policy.canonical_bytes().unwrap(),
+            [1; 32],
+        )
+        .unwrap();
+        super::usage(
+            policy,
+            hellas_rpc::protocol::invocation::CapacityDomain::Fetch,
+            &input,
+            output,
+            &provider,
+            crate::work_store::grant::store::resource_charge(policy, &input).unwrap(),
+        )
+    }
+
+    /// A recipient cannot make the vendor process a large input and then have
+    /// the job fail for one input token.
+    #[test]
+    fn a_failed_generation_is_charged_at_least_its_own_size() {
+        let policy = crate::test_support::policy();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "fixture",
+            "input": "x".repeat(50_000),
+            "max_output_tokens": 8,
+        }))
+        .unwrap();
+        let failed = |reason| InvocationOutput {
+            outcome: Outcome::Failed(reason),
+            artifacts: vec![],
+            metadata: hellas_rpc::JsonBytes(vec![]),
+        };
+        for reason in [
+            FailureReason::OutputLimit,
+            FailureReason::CallerLimit,
+            FailureReason::Execution,
+            FailureReason::ExecutionTimeout,
+            FailureReason::Cancelled,
+        ] {
+            assert_eq!(
+                observed(&policy, &body, &failed(reason)),
+                UsageObservation::Unverified(Charge([1, body.len() as u64, 8, 0, 0, 0])),
+                "{reason:?}"
+            );
+        }
+        // The vendor refused the request, or failed before any response: no
+        // work, one request, and nothing counts against the grant.
+        for reason in [FailureReason::UpstreamRejected, FailureReason::Unavailable] {
+            assert_eq!(
+                observed(&policy, &body, &failed(reason)),
+                UsageObservation::Observed(Charge([1, 0, 0, 0, 0, 0])),
+                "{reason:?}"
+            );
+        }
+        // A metered HTTP request cannot pick a response cap that cuts usage off.
+        let http = http_policy();
+        let (input, _) = http_input(&http);
+        let artifact = &input.input.artifacts[0];
+        let events: Vec<hellas_rpc::InputEventEnvelope> =
+            hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
+                .unwrap();
+        let signed = hellas_rpc::fetch::verify_input_events(&events).unwrap();
+        let mut request = HttpFetchRequest::decode(signed.body.as_bytes()).unwrap();
+        request.max_response_bytes = 1;
+        assert_eq!(
+            http.http.as_ref().unwrap().matches(&request),
+            Err(hellas_rpc::protocol::invocation::fetch::TemplateError::ResponseCap)
+        );
+    }
+
     fn metered(policy: &GrantPolicy, output: &InvocationOutput) -> Usage {
         let key = hellas_channel::test_support::principal(1).1;
         let contract = hellas_channel::test_support::test_responses_contract();
@@ -244,37 +365,38 @@ mod tests {
             &input,
             output,
             &provider,
+            Charge::default(),
         )
         .journal_fields()
         .0
         .map_or(Usage::Unknown, Usage::Observed)
     }
 
+    /// The vendor's input count includes its cached input; a missing cached
+    /// detail, or one above the input, charges all input as uncached.
     #[test]
-    fn responses_meter_the_final_output_count_including_zero_and_overruns() {
+    fn responses_meter_uncached_and_cached_input_apart() {
         let policy = crate::test_support::policy();
-        for output in [0, 2, 8, 9, u64::MAX] {
-            // Input is not reserved by this schema; a known output count does not
-            // authorize charging an unbounded input meter.
+        // Reported input, cached detail and output; charged input and cached input.
+        for (input, cached, output, charged, charged_cached) in [
+            // A one-question web search, 4,352 of its 12,807 input tokens cached.
+            (12_807, Some(4_352), 150, 8_455, 4_352),
+            (12_807, None, 150, 12_807, 0),
+            (3, Some(4), 2, 3, 0),
+            (0, Some(0), 0, 0, 0),
+            (u64::MAX, Some(u64::MAX), 0, 0, u64::MAX),
+        ] {
             let events = transcript(Some(hellas_rpc::output::Usage {
-                input_tokens: None,
+                input_tokens: Some(input),
                 output_tokens: Some(output),
-                total_tokens: None,
+                total_tokens: input.checked_add(output),
+                cached_input_tokens: cached,
             }));
             assert_eq!(
                 metered(&policy, &events),
-                Usage::Observed(Charge([1, 0, output, 0, 0]))
+                Usage::Observed(Charge([1, charged, output, 0, 0, charged_cached]))
             );
         }
-        let events = transcript(Some(hellas_rpc::output::Usage {
-            input_tokens: Some(3),
-            output_tokens: Some(2),
-            total_tokens: Some(5),
-        }));
-        assert_eq!(
-            metered(&policy, &events),
-            Usage::Observed(Charge([1, 0, 2, 0, 0]))
-        );
         assert_eq!(
             metered(
                 &policy,
@@ -300,12 +422,12 @@ mod tests {
             url: "https://glm.test/v1/chat/completions".into(),
             method: "POST".into(),
             headers: vec![],
-            body_base64: String::new(),
-            tls: Some(hellas_rpc::http_fetch::HttpTls {
-                roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+            body_base64: STANDARD.encode(br#"{"max_tokens":8}"#),
+            tls: Some(hellas_rpc::HttpTls {
+                roots: hellas_rpc::HttpTrustRoots::WebPki,
                 spki_sha256: vec![],
             }),
-            max_response_bytes: 1,
+            max_response_bytes: 4096,
         };
         let events = hellas_rpc::fetch::build_input_events_with_retention(
             "openai",
@@ -374,12 +496,13 @@ mod tests {
             input,
             &output,
             &key.public_key(),
+            crate::work_store::grant::store::resource_charge(policy, input).unwrap(),
         )
     }
 
     fn http_policy() -> GrantPolicy {
         let mut policy = crate::test_support::policy();
-        crate::test_support::use_https(
+        crate::test_support::use_http(
             &mut policy,
             crate::test_support::chat_resource("https://glm.test", 8),
         );
@@ -387,45 +510,61 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_caller_limit_is_not_a_backend_fault() {
+    fn a_signed_caller_limit_is_charged_at_least_the_request_size() {
         let policy = http_policy();
         let (input, key) = http_input(&policy);
         let observation = http_observation(&policy, &input, &key, FailureReason::CallerLimit);
-        assert_eq!(observation, UsageObservation::Unknown);
+        assert_eq!(
+            observation,
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
+        );
     }
 
     #[test]
-    fn the_same_prefix_with_an_execution_failure_still_faults() {
+    fn the_same_prefix_with_an_execution_failure_is_unverified() {
         let policy = http_policy();
         let (input, key) = http_input(&policy);
         let observation = http_observation(&policy, &input, &key, FailureReason::Execution);
-        assert_eq!(observation, UsageObservation::BackendFault);
+        assert_eq!(
+            observation,
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
+        );
     }
 
     #[test]
-    fn missing_output_or_contradictory_totals_never_turn_into_a_zero_charge() {
+    fn missing_counts_or_contradictory_totals_never_turn_into_a_zero_charge() {
         let policy = crate::test_support::policy();
         for observed in [
             None,
             Some(hellas_rpc::output::Usage {
+                input_tokens: None,
+                output_tokens: Some(2),
+                total_tokens: None,
+                cached_input_tokens: None,
+            }),
+            Some(hellas_rpc::output::Usage {
                 input_tokens: Some(3),
                 output_tokens: None,
                 total_tokens: Some(3),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(3),
                 output_tokens: Some(2),
                 total_tokens: Some(4),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: None,
                 output_tokens: Some(2),
                 total_tokens: Some(1),
+                cached_input_tokens: None,
             }),
             Some(hellas_rpc::output::Usage {
                 input_tokens: Some(u64::MAX),
                 output_tokens: Some(2),
                 total_tokens: Some(1),
+                cached_input_tokens: None,
             }),
         ] {
             assert_eq!(metered(&policy, &transcript(observed)), Usage::Unknown);

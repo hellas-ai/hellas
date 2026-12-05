@@ -139,7 +139,7 @@ async fn distinct_application_credentials_share_one_subject_budget() {
     let extra = house.node.proposal(FRIEND, ids::LAPTOP_ALLOWANCE, 2);
     let before = house.node.snapshot();
     assert_err!(submit(&mut house.node, &house.laptop, &extra).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Limit(_, Window::Held), .. }) if at == shared_budget().key());
+        NodeStoreError::Refused(Refusal { at, why: Why::Limit(_, Window::Held, _), .. }) if at == shared_budget().key());
     assert_eq!(house.node.snapshot(), before);
 }
 
@@ -192,7 +192,7 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
     }
     let extra = house.node.proposal(FRIEND, ids::LAPTOP_ALLOWANCE, 2);
     assert_err!(submit(&mut house.node, &house.laptop, &extra).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Limit(_, Window::Held), .. }) if at == shared_budget().key());
+        NodeStoreError::Refused(Refusal { at, why: Why::Limit(_, Window::Held, _), .. }) if at == shared_budget().key());
 }
 
 #[tokio::test]
@@ -205,7 +205,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
         run(&mut house.node, caller, request).await;
         house
             .node
-            .finish(request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+            .finish(request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
             .await;
     }
     house
@@ -277,7 +277,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
     let request = house.node.proposal(FRIEND, ids::NEW_ALLOWANCE, 1);
     let before = house.node.snapshot();
     assert_err!(submit(&mut house.node, &house.desktop, &request).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total), .. }) if at == shared_budget().key());
+        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total, _), .. }) if at == shared_budget().key());
     assert_eq!(house.node.snapshot(), before);
     let mut budget =
         ledger::definition(house.node.store.state().ledger(), shared_budget()).unwrap();

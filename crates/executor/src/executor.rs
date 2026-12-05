@@ -575,6 +575,8 @@ impl ExecutorHandle {
                     tracing::warn!(position = error.position, error = %error.error, "Fetch provider failed");
                     break Err(match error.error.kind() {
                         crate::FetchProviderErrorKind::CallerLimit => FailureReason::CallerLimit,
+                        crate::FetchProviderErrorKind::Rejected => FailureReason::UpstreamRejected,
+                        crate::FetchProviderErrorKind::Unavailable => FailureReason::Unavailable,
                         crate::FetchProviderErrorKind::Failed => FailureReason::Execution,
                     });
                 }

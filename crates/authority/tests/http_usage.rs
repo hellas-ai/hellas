@@ -1,5 +1,12 @@
 use hellas_authority::model::http_usage::*;
 use std::io::Write;
+fn counts(input: u64, output: u64) -> StrictUsage {
+    StrictUsage {
+        input,
+        cached: None,
+        output,
+    }
+}
 fn compressed(bytes: &[u8], encoding: &str) -> Vec<u8> {
     match encoding {
         "identity" => bytes.to_vec(),
@@ -50,7 +57,7 @@ fn strict_json_and_sse_verify_every_compression_and_fragment_boundary() {
                 usage.finish();
                 assert_eq!(
                     usage.strict_usage(),
-                    Ok((7, 3)),
+                    Ok(counts(7, 3)),
                     "encoding {encoding}, fragment {size}"
                 );
             }
@@ -75,7 +82,7 @@ fn multiline_sse_events_wait_for_the_complete_frame_at_every_fragment() {
             usage.finish();
             assert_eq!(
                 usage.strict_usage(),
-                Ok((7, 3)),
+                Ok(counts(7, 3)),
                 "fragment {size} of {wire:?}"
             );
         }
@@ -129,7 +136,7 @@ fn responses_meters_only_its_terminal_event() {
         );
         u.push(body.as_bytes());
         u.finish();
-        assert_eq!(u.strict_usage(), Ok((2, 4)), "{body}");
+        assert_eq!(u.strict_usage(), Ok(counts(2, 4)), "{body}");
     }
     for body in [
         "data: {\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}}\n\ndata: [DONE]\n\n".to_string(),
@@ -187,7 +194,7 @@ fn zstd_usage_matches_identity_and_truncated_frames_are_faulted() {
     identity.push(json);
     identity.finish();
     let expected = identity.strict_usage();
-    assert_eq!(expected, Ok((7, 3)));
+    assert_eq!(expected, Ok(counts(7, 3)));
     let wire = compressed(json, "zstd");
     for size in 1..=wire.len() {
         let mut usage = UsageDecoder::new(
@@ -253,6 +260,40 @@ fn long_fragmented_sse_line_keeps_usage_and_split_crlf_semantics() {
             usage.push(chunk);
         }
         usage.finish();
-        assert_eq!(usage.strict_usage(), Ok((7, 3)), "chunk size {size}");
+        assert_eq!(usage.strict_usage(), Ok(counts(7, 3)), "chunk size {size}");
+    }
+}
+/// A strict profile reads its own cached-input detail and no other vendor's.
+#[test]
+fn strict_profiles_read_their_own_cached_input_detail() {
+    for (profile, body, cached) in [
+        (
+            AccountingProfile::OpenaiChat,
+            r#"{"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":8}}}"#,
+            Some(8),
+        ),
+        (
+            AccountingProfile::OpenaiResponses,
+            r#"{"usage":{"input_tokens":12,"output_tokens":3,"input_tokens_details":{"cached_tokens":8}}}"#,
+            Some(8),
+        ),
+        (
+            AccountingProfile::OpenaiChat,
+            r#"{"usage":{"prompt_tokens":12,"completion_tokens":3,"cache_read_input_tokens":8}}"#,
+            None,
+        ),
+    ] {
+        let mut usage = UsageDecoder::new(Mode::Strict(profile), Some("application/json"), None);
+        usage.push(body.as_bytes());
+        usage.finish();
+        assert_eq!(
+            usage.strict_usage(),
+            Ok(StrictUsage {
+                input: 12,
+                cached,
+                output: 3
+            }),
+            "{body}"
+        );
     }
 }

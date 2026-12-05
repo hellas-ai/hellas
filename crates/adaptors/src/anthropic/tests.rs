@@ -61,6 +61,7 @@ fn render_response_accepts_raw_blocks() {
             input_tokens: Some(3),
             output_tokens: Some(2),
             total_tokens: Some(5),
+            cached_input_tokens: None,
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {
@@ -133,6 +134,7 @@ fn stream_finish_renders_delta_and_stop() {
                     input_tokens: Some(1),
                     output_tokens: Some(2),
                     total_tokens: Some(3),
+                    cached_input_tokens: None,
                 }),
             },
         )
@@ -235,6 +237,7 @@ fn stream_tool_call_events_render_anthropic_blocks() {
                     input_tokens: Some(4),
                     output_tokens: Some(2),
                     total_tokens: Some(6),
+                    cached_input_tokens: None,
                 }),
             },
         )

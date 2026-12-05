@@ -133,7 +133,7 @@ async fn execution_audit_retains_the_lineage_at_each_effect() {
         &[CHILD, JOURNAL_AUTHORIZATION]
             .map(|id| (id, store.state().authority().grant(id).unwrap().revision()))
     );
-    assert_eq!(admitted.reserved(), Charge([1, 0, 8, 0, 0]));
+    assert_eq!(admitted.reserved(), Charge([1, 1, 8, 0, 0, 1]));
     assert!(admitted.dispatched().is_none());
     let [(_, child_revision), (_, journal_revision)] = admitted.accepted().lineage()[..] else {
         panic!("two-grant lineage");
@@ -269,7 +269,8 @@ async fn another_application_can_reconcile_but_cannot_replace_or_dispatch_the_ad
             authorization: a,
             client_signature: signature,
             provider_signature: provider,
-            charge: Charge([1, 0, 0, 0, 0]),
+            charge: Charge([1, 0, 0, 0, 0, 0]),
+            request_bytes: None,
             execution: conflicting.clone(),
         },
         Change::Dispatched {
@@ -371,6 +372,7 @@ impl Accepted {
                 client_signature: self.request.signature,
                 provider_signature: self.provider_signature,
                 charge: self.record().reserved,
+                request_bytes: self.record().request_bytes,
                 execution,
             }],
         }

@@ -21,8 +21,8 @@ const FETCH_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// HTTP client for the compiled Responses egress contract. Its roots are bundled;
 /// operator proxy, CA and key-log configuration cannot change the private route.
 pub fn responses_http_client(headers: HeaderMap) -> Result<reqwest::Client, FetchProviderError> {
-    let tls = crate::http::tls::config(&hellas_rpc::http_fetch::HttpTls {
-        roots: hellas_rpc::http_fetch::HttpTrustRoots::WebPki,
+    let tls = crate::http::tls::config(&hellas_rpc::HttpTls {
+        roots: hellas_rpc::HttpTrustRoots::WebPki,
         spki_sha256: Vec::new(),
     })
     .map_err(FetchProviderError::failed)?;
@@ -65,7 +65,7 @@ pub async fn execute_responses_request(
         .await
         .map_err(|source| {
             telemetry.fail("transport_error");
-            FetchProviderError::failed(format!("{label} request failed: {source}"))
+            FetchProviderError::unavailable(format!("{label} request failed: {source}"))
         })?;
 
     let status = upstream.status();
@@ -80,10 +80,15 @@ pub async fn execute_responses_request(
             upstream_status = status.as_u16(),
             "upstream Fetch request failed"
         );
-        return Err(FetchProviderError::failed(format!(
+        let message = format!(
             "{label} upstream rejected the request (HTTP {})",
             status.as_u16()
-        )));
+        );
+        return Err(if status.is_client_error() {
+            FetchProviderError::rejected(message)
+        } else {
+            FetchProviderError::unavailable(message)
+        });
     }
 
     // The request asks for an event stream, so an undeclared body is read as one

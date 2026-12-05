@@ -126,7 +126,7 @@ impl OfferHost {
             "resource": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
             "account": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
             "revision": 1, "pricing": {"revision":1,"rates":null}, "name":"glm", "invocation_policy":invocation_policy.canonical_bytes().unwrap(),
-            "https":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
+            "http":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
                 "tls":{"roots":{"mode":"certificates","der_base64":[https.root_der]},"spki_sha256":[]},
                 "accounting":"openai-chat","max_output_tokens":8,"max_response_bytes":65536,
                 "model_policy":[{"path":"/v1/chat/completions","models":["m"]}]}
@@ -163,7 +163,7 @@ impl OfferHost {
                             allowed_hosts: vec!["localhost".into()],
                             allow_private_addresses: true,
                             credentials: vec![Credential {
-                                trust_roots: hellas_rpc::http_fetch::HttpTrustRoots::Certificates {
+                                trust_roots: hellas_rpc::HttpTrustRoots::Certificates {
                                     der_base64: vec![https.root_der.clone()],
                                 },
                                 allowed_origins: vec![https.origin.clone()],
@@ -190,8 +190,8 @@ impl OfferHost {
                     .execution_timeout_ms
                     .try_into()
                     .unwrap(),
-                kind: hellas_sdk::daemon_config::ResourceKind::Https {
-                    https: resource.https.clone().unwrap(),
+                kind: hellas_sdk::daemon_config::ResourceKind::Http {
+                    http: resource.http.clone().unwrap(),
                 },
             }],
             machine: Some(ConfiguredBudget {
@@ -824,6 +824,12 @@ async fn a_restricted_administrator_can_share_and_renew() {
                 "glm",
                 "--limit",
                 "requests:total:100",
+                "--requests-per-day",
+                "1000",
+                "--input-tokens-per-day",
+                "100000",
+                "--cached-input-tokens-per-day",
+                "1000000",
                 "--max-job",
                 "5s",
                 "--expires",
@@ -898,6 +904,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
                     &resource,
                     "--limit",
                     limit,
+                    "--requests-per-day",
+                    "1000",
+                    "--input-tokens-per-day",
+                    "100000",
+                    "--cached-input-tokens-per-day",
+                    "1000000",
                     "--max-job",
                     max_job,
                     "--expires",
@@ -1065,7 +1077,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         panic!()
     };
     assert_eq!(definition.revision, auth::Revision(2));
-    assert_eq!(definition.limits[0].amount, 101);
+    let total = definition
+        .limits
+        .iter()
+        .find(|limit| limit.window == hellas_authority::model::grant::budget::Window::Total)
+        .unwrap();
+    assert_eq!(total.amount, 101);
     // An existing output is never replaced, even when the rest is resumable.
     assert!(
         !export(
@@ -1114,8 +1131,8 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         method: "POST".into(),
         headers: vec![("content-type".into(), "application/json".into())],
         body_base64: STANDARD.encode(br#"{"model":"m","messages":[],"max_tokens":8}"#),
-        tls: Some(hellas_rpc::http_fetch::HttpTls {
-            roots: hellas_rpc::http_fetch::HttpTrustRoots::Certificates {
+        tls: Some(hellas_rpc::HttpTls {
+            roots: hellas_rpc::HttpTrustRoots::Certificates {
                 der_base64: vec![host.https.root_der.clone()],
             },
             spki_sha256: vec![],

@@ -105,6 +105,9 @@ pub struct AdmissionRecord {
     pub(super) accepted: ExecutionRecord,
     pub(super) dispatched: Option<ExecutionRecord>,
     pub(super) reserved: Charge,
+    /// Decoded request length for metered work, absent on older journal entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_bytes: Option<u64>,
 }
 impl AdmissionRecord {
     pub fn accepted(&self) -> &ExecutionRecord {
@@ -116,6 +119,10 @@ impl AdmissionRecord {
     pub fn reserved(&self) -> Charge {
         self.reserved
     }
+    pub(super) fn recovery_charge(&self) -> Option<Charge> {
+        self.request_bytes
+            .map(|size| super::store::charge_for_request_size(self.reserved, size))
+    }
     pub(super) fn validate_history(
         &self,
         state: &State,
@@ -125,6 +132,7 @@ impl AdmissionRecord {
         self.accepted.validate_history(state)?;
         if self.accepted.caller.at() > a.acceptance_deadline_ms
             || self.reserved.get(Meter::Requests) != 1
+            || (self.request_bytes.is_some() && self.reserved.get(Meter::InputTokens) == 0)
             || state
                 .policy_for(a)?
                 .pricing

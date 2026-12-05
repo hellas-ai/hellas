@@ -182,7 +182,7 @@ async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_co
         let mut def = store.state().grant(GrantId([1; 16])).unwrap().clone();
         def.revision.0 += 1;
 
-        use_https(&mut def.policies[0], chat_resource("https://glm.test", 8));
+        use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
         def.policies[0].revision.0 += 1;
         store
             .configure_resource(def.policies[0].clone(), UnixMillis(1000))

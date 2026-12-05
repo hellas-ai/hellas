@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
     hellas_authority::test_support::chat_resource, hellas_authority::test_support::ids,
-    hellas_authority::test_support::use_https, hellas_channel::test_support::actors::FRIEND,
+    hellas_authority::test_support::use_http, hellas_channel::test_support::actors::FRIEND,
     hellas_channel::test_support::actors::ROOT, hellas_channel::test_support::assert_err,
 };
 
@@ -31,13 +31,13 @@ fn inspect_chat(request: &hellas_rpc::fetch::FetchInput) {
 struct Fixture {
     host: crate::test_support::Host,
     gateway: Arc<ExecutorGateway>,
-    template: HttpsResource,
+    template: HttpResource,
     remote: crate::test_support::RemoteHost,
 }
 #[derive(Clone, Copy)]
 enum UsageReport {
     Reported,
-    Missing,
+    Overrun,
 }
 struct FixtureBuilder {
     two_resources: bool,
@@ -72,8 +72,9 @@ impl FixtureBuilder {
         self.inspect = Some(inspect);
         self
     }
-    fn without_usage(mut self) -> Self {
-        self.usage = UsageReport::Missing;
+    /// The vendor reports more output than the signed cap.
+    fn overrunning(mut self) -> Self {
+        self.usage = UsageReport::Overrun;
         self
     }
     fn with_budget(mut self, budget: u64) -> Self {
@@ -94,7 +95,7 @@ impl FixtureBuilder {
         let template = chat_resource("https://private.fixture", 6);
         let resource = &mut allowance.definition.policies[0];
         resource.name = "chat".into();
-        use_https(resource, template.clone());
+        use_http(resource, template.clone());
         if self.two_resources {
             let mut second = resource.clone();
             second.resource =
@@ -109,7 +110,9 @@ impl FixtureBuilder {
                 UsageReport::Reported => {
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
                 }
-                UsageReport::Missing => "data: [DONE]\n\n",
+                UsageReport::Overrun => {
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":99,\"total_tokens\":102}}\n\ndata: [DONE]\n\n"
+                }
             },
         );
         if let Some(millis) = self.max_job_millis {
@@ -268,7 +271,7 @@ impl Fixture {
             method: "POST".into(),
             headers: vec![],
             body_base64: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
-            tls: Some(template.tls.clone()),
+            tls: template.tls.clone(),
             max_response_bytes: template.max_response_bytes,
         };
         WorkFetchRequest {
@@ -380,7 +383,7 @@ async fn resource_repair_precedes_client_signing() {
     };
     let route = &targets["test"].route;
     assert_eq!(route.max_response_bytes, 4096);
-    assert_eq!(route.tls, Some(fixture.template.tls.clone()));
+    assert_eq!(route.tls, fixture.template.tls.clone());
     fixture.result(None).await.unwrap();
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
     fixture.shutdown().await;
@@ -516,13 +519,13 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
         let fixture = Fixture::builder().build().await;
         let mut policy = fixture.host.allowance.policies[0].clone();
         policy.revision.0 += 1;
-        let https = policy.https.as_mut().unwrap();
+        let http = policy.http.as_mut().unwrap();
         match change {
-            0 => https.origin = "https://changed.fixture".into(),
-            1 => https.tls.spki_sha256.push("00".repeat(32)),
-            2 => https.max_output_tokens = 3,
-            3 => https.paths = vec!["/changed".into()],
-            _ => https.max_response_bytes = 128,
+            0 => http.origin = "https://changed.fixture".into(),
+            1 => http.tls.as_mut().unwrap().spki_sha256.push("00".repeat(32)),
+            2 => http.max_output_tokens = 3,
+            3 => http.paths = vec!["/changed".into()],
+            _ => http.max_response_bytes = 128,
         }
         let guard = fixture.backend().channel.session.lock().await;
         let mut stream = fixture
@@ -559,7 +562,7 @@ async fn https_policy_conversion_rejects_a_non_http_schema() {
 async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths() {
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
-    let template = policy.https.as_mut().unwrap();
+    let template = policy.http.as_mut().unwrap();
     template.paths.push("/health".into());
     template.model_policy = Some(vec![
         hellas_authority::model::grant::resource::PathModelPolicy {
@@ -584,7 +587,7 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
             .models
             .is_none()
     );
-    let template = policy.https.as_mut().unwrap();
+    let template = policy.http.as_mut().unwrap();
     template.paths = vec![
         "/a/v1/chat/completions".into(),
         "/b/v1/chat/completions".into(),
@@ -656,9 +659,8 @@ struct Http {
     client: reqwest::Client,
 }
 impl Http {
-    async fn status(&self) -> reqwest::StatusCode {
-        let response = self
-            .client
+    async fn send(&self) -> reqwest::Response {
+        self.client
             .post(format!(
                 "http://{}/v1/chat/completions",
                 self.server.address()
@@ -667,7 +669,10 @@ impl Http {
             .json(&serde_json::json!({"messages":[],"stream":true}))
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+    async fn status(&self) -> reqwest::StatusCode {
+        let response = self.send().await;
         let status = response.status();
         response.bytes().await.unwrap();
         status
@@ -687,14 +692,15 @@ async fn budget_refusals_map_to_http_too_many_requests() {
 #[tokio::test]
 async fn repaired_resources_are_usable_through_the_gateway() {
     let fixture = Fixture::builder()
-        .without_usage()
-        .with_budget(100)
+        .overrunning()
+        .with_budget(1000)
+        .hold_completion()
         .build()
         .await;
-    // L2 owns the quarantine threshold and counters; arrange that state through Work.
-    for _ in 0..2 {
-        fixture.result(None).await.unwrap();
-    }
+    // A vendor output above the signed cap quarantines the resource for
+    // everyone, including the result of the job that overran.
+    fixture.host.backend.finish.release();
+    assert!(fixture.result(None).await.is_err());
     assert_err!(fixture.result(None).await, WorkGatewayError::Denied(error)
         if matches!(error.downcast_ref::<crate::grant_client::GrantClientError>(),
             Some(crate::grant_client::GrantClientError::Refused { code: hellas_rpc::pb::work::GrantRefusalCode::Quarantined, .. })));
@@ -715,15 +721,31 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     };
     assert!(quarantined);
     let calls = fixture.host.backend.calls.load(Ordering::SeqCst);
-    assert_eq!(calls, 3);
+    assert_eq!(calls, 1);
     fixture
         .command(WorkControlCommand::RepairResource {
             policy: "chat".into(),
             expected_revision: revision,
         })
         .await;
-    assert_eq!(http.status().await, reqwest::StatusCode::OK);
+    // The repaired resource admits work again. This fixture's vendor overruns
+    // once more: its answer streams to the caller before the overrun is known
+    // (the usage comes last), then the provider refuses the result, which ends
+    // the stream, and quarantines the resource again.
+    let response = http.send().await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    fixture.host.backend.finish.release();
+    assert!(response.bytes().await.is_err());
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst) - calls, 1);
+    let WorkControlReply::Resource { quarantined, .. } = fixture
+        .command(WorkControlCommand::InspectResource {
+            policy: "chat".into(),
+        })
+        .await
+    else {
+        panic!("resource health")
+    };
+    assert!(quarantined);
     http.server.shutdown().await.unwrap();
     fixture.shutdown().await;
 }
@@ -867,7 +889,7 @@ async fn disconnect_during_control_does_not_propose() {
 }
 
 #[tokio::test]
-async fn single_signed_model_responses_route_tracks_continuation() {
+async fn single_signed_model_responses_route_refuses_stored_continuation() {
     let mut template = chat_resource("https://private.fixture", 6);
     template.paths = vec!["/v1/responses".into()];
     template.accounting = AccountingProfile::OpenaiResponses;
@@ -876,7 +898,7 @@ async fn single_signed_model_responses_route_tracks_continuation() {
         models: vec!["m".into()],
     }]);
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], template);
+    use_http(&mut allowance.definition.policies[0], template);
     let backend = Backend {
         finish: Completion::Immediate,
         reply: Reply::events(Reply::http(
@@ -924,9 +946,16 @@ async fn single_signed_model_responses_route_tracks_continuation() {
     .await
     .unwrap();
     let client = reqwest::Client::new();
-    for body in [
-        serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6}),
-        serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6, "previous_response_id":"resp_1"}),
+    // A continuation reads a response stored in the owner's account.
+    for (body, status) in [
+        (
+            serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6}),
+            reqwest::StatusCode::OK,
+        ),
+        (
+            serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6, "previous_response_id":"resp_1"}),
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
     ] {
         let response = client
             .post(format!("http://{}/v1/responses", server.address()))
@@ -935,10 +964,10 @@ async fn single_signed_model_responses_route_tracks_continuation() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.status(), status);
         response.bytes().await.unwrap();
     }
-    assert_eq!(host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
     server.shutdown().await.unwrap();
     gateway.drain().await.unwrap();
     remote.shutdown().await;
@@ -951,7 +980,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     use crate::execution::{ExecutionAttempt, ExecutionTerms, Executor, stop_on};
     let template = chat_resource("https://private.fixture", 6);
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], template.clone());
+    use_http(&mut allowance.definition.policies[0], template.clone());
     let host = crate::test_support::Host::builder()
         .with_allowance(allowance)
         .with_backend(Backend {
@@ -972,7 +1001,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         method: "POST".into(),
         headers: vec![],
         body_base64: STANDARD.encode(br#"{"messages":[],"max_tokens":6}"#),
-        tls: Some(template.tls.clone()),
+        tls: template.tls.clone(),
         max_response_bytes: template.max_response_bytes,
     };
     let input = WorkRequest::Fetch(WorkFetchRequest {
@@ -982,7 +1011,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     })
     .admitted(
         &policy.invocation_policy,
-        policy.https.as_ref(),
+        RequestTerms::grant(&policy),
         hellas_rpc::Assurance::ProducerSigned,
         false,
     )
@@ -1476,4 +1505,41 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
         );
     }
     fixture.shutdown().await;
+}
+
+/// A Responses request without an output cap (the Codex CLI sends none) asks
+/// for the resource's signed cap; a cap the caller names is sent as written,
+/// and the provider's check refuses one above the resource's.
+#[test]
+fn a_missing_responses_output_cap_is_the_resources_cap() {
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_rpc::protocol::invocation::responses::ResponsesSettings;
+    let resource = ResponsesResource {
+        model: "model-a".into(),
+        max_output_tokens: 64,
+        settings: ResponsesSettings::Unrestricted(Default::default()),
+    };
+    let body = |cap: Option<u32>| {
+        let mut body = serde_json::json!({"model": "model-a", "input": "hi", "stream": true});
+        if let Some(cap) = cap {
+            body["max_output_tokens"] = cap.into();
+        }
+        serde_json::to_vec(&body).unwrap()
+    };
+    let filled = with_output_cap(&resource, &body(None)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&filled).unwrap()["max_output_tokens"],
+        64
+    );
+    assert_eq!(resource.matches(&filled), Ok(64));
+    for cap in [32, 65] {
+        assert_eq!(
+            with_output_cap(&resource, &body(Some(cap))).unwrap(),
+            body(Some(cap))
+        );
+    }
+    assert_eq!(
+        resource.matches(&body(Some(65))),
+        Err(TemplateError::GenerationCap)
+    );
 }

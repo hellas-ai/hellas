@@ -170,6 +170,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                             input_tokens: Some(0),
                             output_tokens: Some(0),
                             total_tokens: Some(0),
+                            cached_input_tokens: None,
                         }),
                     },
                 }),
@@ -212,6 +213,8 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 AnthropicBlockKind::Text,
                 structured_delta_string(delta),
             ),
+            // Responses items and citations have no place in this format.
+            OutputEvent::ProviderItem(_) | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Anthropic Messages cannot render adaptor-specific events",
             )),
@@ -686,6 +689,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 JsonValue::Object(_) => blocks.push(value.clone()),
                 _ => text.push_str(&json_to_wire_string(value)),
             },
+            OutputItem::Annotation(_) => {}
         }
     }
     if !text.is_empty() || blocks.is_empty() {
@@ -884,6 +888,7 @@ fn stop_reason_json(stop_reason: StopReason) -> JsonValue {
         StopReason::EndOfText | StopReason::StopSequence | StopReason::Cancelled => "end_turn",
         StopReason::MaxOutputTokens => "max_tokens",
         StopReason::ToolCall => "tool_use",
+        StopReason::ContentFilter => "refusal",
     };
     JsonValue::String(value.to_string())
 }

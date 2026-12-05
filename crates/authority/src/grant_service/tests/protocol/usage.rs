@@ -8,7 +8,7 @@ async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
     let mut def = store.state().grant(id).unwrap().clone();
     def.revision = Revision(2);
 
-    use_https(&mut def.policies[0], chat_resource("https://glm.test", 8));
+    use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
     let resource = def.policies[0].resource;
     def.policies[0].revision.0 += 1;
     store
@@ -46,7 +46,6 @@ async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
     );
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
-    assert_eq!(health.consecutive_faults, 0);
     assert_eq!(
         state
             .channel(a.channel_id)
@@ -90,7 +89,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
         .unwrap();
     // Late output cannot complete the job; its verified usage still settles.
     node.now = UnixMillis(request.authorization.terminal_deadline_ms.0 + 1);
-    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     let state = node.snapshot();
     assert_eq!(
@@ -104,7 +103,6 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     );
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
-    assert_eq!(health.consecutive_faults, 0);
     assert_eq!(
         state
             .channel(request.authorization.channel_id)
@@ -124,11 +122,11 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
     use hellas_channel::test_support::actors::*;
     use hellas_channel::test_support::backend::Completion;
     let dir = tempfile::tempdir().unwrap();
-    let mut https = chat_resource("https://glm.test", 8);
-    https.paths.push("/health".into());
-    https.methods.push("GET".into());
+    let mut http = chat_resource("https://glm.test", 8);
+    http.paths.push("/health".into());
+    http.methods.push("GET".into());
     let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
-    use_https(&mut allowance.definition.policies[0], https.clone());
+    use_http(&mut allowance.definition.policies[0], http.clone());
     let resource = allowance.definition.policies[0].resource;
     let node = Node::bootstrap(dir.path())
         .with_allowance(allowance)
@@ -205,8 +203,8 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 method: "GET".into(),
                 headers: vec![],
                 body_base64: String::new(),
-                tls: Some(https.tls.clone()),
-                max_response_bytes: https.max_response_bytes,
+                tls: http.tls.clone(),
+                max_response_bytes: http.max_response_bytes,
             };
             let contract = hellas_rpc::FetchContract::http().unwrap();
             let events = hellas_rpc::fetch::build_input_events_with_retention(
@@ -263,7 +261,6 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 !health.quarantined,
                 "health request {nonce} quarantined the resource"
             );
-            assert_eq!(health.consecutive_faults, 0);
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);

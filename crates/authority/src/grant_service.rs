@@ -5,7 +5,6 @@ use crate::model::grant::grant_work_id;
 use crate::model::grant::records::grant_producer;
 use crate::model::grant::{
     ChannelClient, ChannelId, GrantJobAuthorizationV1,
-    budget::UsageObservation,
     records::{GrantError, GrantPolicy},
     standing::StandingLocator,
 };
@@ -53,7 +52,40 @@ pub(crate) use cache::ResultCache;
 pub(crate) use delivery::Delivery;
 mod content;
 
-const MAX_RAM: usize = 64 << 20;
+/// RAM one live compute job may reserve.
+const MAX_COMPUTE_JOB_RAM: usize = 64 << 20;
+/// The most RAM a Fetch job reserves: its prepared input at the request
+/// ceiling twice (staged and decoded), the largest spool an admission can
+/// sign (which holds a Responses answer at the protocol's event limit), and
+/// its transient RAM (see [`fetch_transient_ram`]).
+const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
+    hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+) as usize
+    + hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
+    + hellas_rpc::json::parsed_json_bytes(hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES)
+    + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES;
+/// RAM a running Fetch job needs besides its input and spool: its request
+/// parsed at the body limit and the upstream stream buffer.
+fn fetch_transient_ram(
+    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+    manifest: &hellas_rpc::ProgramManifest,
+) -> usize {
+    policy
+        .candidates_for(manifest)
+        .filter_map(|admission| match admission {
+            hellas_rpc::protocol::invocation::Admission::Fetch { admission } => Some(
+                hellas_rpc::json::parsed_json_bytes(
+                    admission.limits.max_request_body_bytes as usize,
+                ) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES,
+            ),
+            hellas_rpc::protocol::invocation::Admission::Compute(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+/// RAM live grant jobs and their retained results may reserve together:
+/// sixteen Fetch jobs at the ceiling, as a coding agent with subagents runs.
+const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
     event.payload().len().saturating_mul(2).saturating_add(1024)
 }
@@ -536,7 +568,8 @@ impl GrantService {
                     .retained_heap_bytes()
                     .unwrap_or(usize::MAX)
                     .saturating_add(ephemeral_bytes.try_into().unwrap_or(usize::MAX))
-                    .saturating_add(facts.max_spool_bytes.try_into().unwrap_or(usize::MAX));
+                    .saturating_add(facts.max_spool_bytes.try_into().unwrap_or(usize::MAX))
+                    .saturating_add(fetch_transient_ram(&policy.invocation_policy, manifest));
                 {
                     let mut held = self
                         .inner
@@ -551,6 +584,15 @@ impl GrantService {
                             || (l.authorization.delivery_deadline_ms >= now && l.cache.retained())
                     });
                     if held.live.len() >= 256
+                        || reserve
+                            > match facts.capacity_domain {
+                                hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
+                                    FETCH_JOB_RAM
+                                }
+                                hellas_rpc::protocol::invocation::CapacityDomain::Gpu => {
+                                    MAX_COMPUTE_JOB_RAM
+                                }
+                            }
                         || held
                             .live
                             .values()
@@ -819,18 +861,22 @@ impl GrantService {
             } else {
                 None
             };
-            let observation =
-                verified
-                    .as_ref()
-                    .map_or(UsageObservation::BackendFault, |(_, _, output)| {
-                        accounting::usage(
-                            &live.policy,
-                            live.facts.capacity_domain,
-                            input,
-                            output,
-                            &input.request.runner_public_key,
-                        )
-                    });
+            let reserved = store
+                .state()
+                .admission(a.channel_id, id)
+                .map(|admission| admission.reserved())
+                .unwrap_or_default();
+            let observation = match verified.as_ref() {
+                Some((_, _, output)) => accounting::usage(
+                    &live.policy,
+                    live.facts.capacity_domain,
+                    input,
+                    output,
+                    &input.request.runner_public_key,
+                    reserved,
+                ),
+                None => accounting::unverified(&live.policy, input, reserved),
+            };
             // Seal progress before persistence, without holding the RAM lock over I/O.
             live.phase = LivePhase::Completing;
             (
@@ -1163,6 +1209,7 @@ fn terminal_refusal(id: Digest, terminal: &GrantTerminal) -> WorkRefused {
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.signature.bytes().to_vec()),
             })),
+            limit: None,
         }),
         ..refused(code)
     }

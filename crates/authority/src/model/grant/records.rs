@@ -114,26 +114,35 @@ pub struct GrantPolicy {
     pub backend_evaluator: Option<String>,
     #[serde(with = "policy_bytes")]
     pub invocation_policy: InvocationPolicy,
-    pub https: Option<super::resource::HttpsResource>,
+    pub http: Option<super::resource::HttpResource>,
     pub responses: Option<hellas_rpc::protocol::invocation::responses::ResponsesResource>,
     pub pricing: super::pricing::Pricing,
 }
 impl GrantPolicy {
     /// The paid channel signs only its invocation policy. Include the same
-    /// Responses template that the grant signs in its resource terms.
+    /// request terms that the grant signs in its resource terms.
     pub fn paid_invocation_policy(&self) -> InvocationPolicy {
+        use hellas_rpc::protocol::invocation::fetch::{SharedResource, SharedTerms};
         let mut policy = self.invocation_policy.clone();
         for entry in &mut policy.admissions {
-            if let Admission::Fetch { admission } = entry
-                && admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-            {
-                admission.responses = self.responses.clone().map(|terms| {
-                    hellas_rpc::protocol::invocation::responses::SharedResponses {
-                        resource: self.resource,
-                        terms,
-                    }
-                });
-            }
+            let Admission::Fetch { admission } = entry else {
+                continue;
+            };
+            let terms = match admission.contract.schema() {
+                hellas_rpc::FetchSchema::StatelessResponsesV1 => {
+                    self.responses.clone().map(SharedTerms::Responses)
+                }
+                hellas_rpc::FetchSchema::HttpV1 => self
+                    .http
+                    .as_ref()
+                    .map(|http| SharedTerms::Http(http.template())),
+            };
+            admission.resource = terms.map(|terms| {
+                Box::new(SharedResource {
+                    resource: self.resource,
+                    terms,
+                })
+            });
         }
         policy
     }
@@ -186,12 +195,13 @@ impl GrantPolicy {
             }
         }
         self.pricing.validate().map_err(|_| GrantError::Limits)?;
-        if self
-            .pricing
-            .rates
-            .as_ref()
-            .is_some_and(|rates| rates.iter().any(|rate| !self.supports(rate.meter)))
-        {
+        // A price needs a reservation that bounds its meter; input tokens have
+        // only a floor (see `budget::overran`).
+        if self.pricing.rates.as_ref().is_some_and(|rates| {
+            rates
+                .iter()
+                .any(|rate| !self.supports(rate.meter) || input(rate.meter))
+        }) {
             return Err(GrantError::Limits);
         }
         let fetch: Vec<_> = self
@@ -206,16 +216,16 @@ impl GrantPolicy {
         let responses = fetch
             .iter()
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1);
-        let https = fetch
+        let http = fetch
             .iter()
             .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::HttpV1);
         if responses != self.responses.is_some()
-            || https != self.https.is_some()
-            || fetch.iter().any(|a| a.responses.is_some())
+            || http != self.http.is_some()
+            || fetch.iter().any(|a| a.resource.is_some())
         {
             return Err(GrantError::Malformed);
         }
-        if (self.responses.is_some() || self.https.is_some())
+        if (self.responses.is_some() || self.http.is_some())
             && fetch
                 .iter()
                 .any(|a| !matches!(a.route, FetchRoutePolicy::SealedRoute { .. }))
@@ -224,11 +234,32 @@ impl GrantPolicy {
         }
         if let Some(resource) = &self.responses {
             resource.validate().map_err(|_| GrantError::Malformed)?;
+            // Each output token can stream as an event; a cap the event limit
+            // cannot carry lets an ordinary long answer end as a failure.
+            if fetch.iter().any(|a| {
+                resource.max_output_tokens
+                    > hellas_rpc::protocol::invocation::responses::max_output_cap(
+                        a.limits.max_output_events,
+                    )
+            }) {
+                return Err(GrantError::OutputCap);
+            }
         }
-        if let Some(resource) = &self.https {
+        if let Some(resource) = &self.http {
             resource.validate().map_err(|_| GrantError::Malformed)?;
         }
 
+        Ok(())
+    }
+    /// A limit this resource can enforce. Input tokens are known only after
+    /// a request ran, so only calendar and total windows can count them.
+    pub fn check_limit(&self, limit: &Limit) -> Result<(), GrantError> {
+        if !self.supports(limit.meter) {
+            return Err(GrantError::Limits);
+        }
+        if input(limit.meter) && matches!(limit.window, Window::Held | Window::Bucket { .. }) {
+            return Err(GrantError::InputWindow);
+        }
         Ok(())
     }
     pub fn supports(&self, meter: Meter) -> bool {
@@ -237,16 +268,20 @@ impl GrantPolicy {
         }
         match meter {
             Meter::Requests => true,
-            Meter::OutputTokens => {
+            Meter::InputTokens | Meter::CachedInputTokens | Meter::OutputTokens => {
                 self.responses.is_some()
                     || self
-                        .https
+                        .http
                         .as_ref()
                         .is_some_and(|r| r.accounting != super::resource::AccountingProfile::None)
             }
-            Meter::InputTokens | Meter::DeviceMillis | Meter::UsdMicros => false,
+            Meter::DeviceMillis | Meter::UsdMicros => false,
         }
     }
+}
+/// Input meters, known only after a request ran.
+fn input(meter: Meter) -> bool {
+    matches!(meter, Meter::InputTokens | Meter::CachedInputTokens)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,7 +314,7 @@ impl GrantDef {
                 Admission::Compute(_) => false,
                 Admission::Fetch { admission } => {
                     admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-                        || policy.https.as_ref().is_none_or(|r| r.account_backed)
+                        || policy.http.as_ref().is_none_or(|r| r.account_backed)
                 }
             });
             if !self.allow_account_backed && account_backed {

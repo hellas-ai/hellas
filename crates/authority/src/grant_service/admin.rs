@@ -247,7 +247,6 @@ impl WorkAdministration {
             .ok_or(GrantError::OutOfScope)?;
         Ok(WorkControlReply::Resource {
             revision: health.revision,
-            consecutive_faults: health.consecutive_faults,
             quarantined: health.quarantined,
         })
     }

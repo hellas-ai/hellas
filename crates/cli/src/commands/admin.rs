@@ -82,6 +82,23 @@ pub struct ShareArgs {
     /// for each. Without any, only concurrency bounds the share.
     #[arg(long = "limit", value_parser = parse_limit)]
     pub limits: Vec<hellas_authority::model::grant::budget::Limit>,
+    /// Requests per day; required, with the two input quotas, for a metered
+    /// resource (Responses, or HTTP with accounting).
+    #[arg(long)]
+    pub requests_per_day: Option<std::num::NonZeroU64>,
+    /// Uncached input tokens per day; required for a metered resource.
+    #[arg(long)]
+    pub input_tokens_per_day: Option<std::num::NonZeroU64>,
+    /// Input tokens per day the vendor serves from its prompt cache; required
+    /// for a metered resource. They still count against the owner's vendor
+    /// usage, at a discount the vendor sets.
+    #[arg(long)]
+    pub cached_input_tokens_per_day: Option<std::num::NonZeroU64>,
+    /// Jobs the contact may run at once, for example one per agent and
+    /// subagent. Each job in flight may end without verified usage before the
+    /// first such job settles, so this is the share's exposure to unpaid input.
+    #[arg(long, default_value_t = std::num::NonZeroU16::MIN)]
+    pub max_in_flight: std::num::NonZeroU16,
     /// The longest one job may run, e.g. `15m` (default: the resource's
     /// execution timeout).
     #[arg(long, value_parser = crate::commands::transact::duration)]
@@ -229,12 +246,13 @@ fn parse_limit(value: &str) -> Result<hellas_authority::model::grant::budget::Li
     let meter = match meter {
         "requests" => Meter::Requests,
         "input-tokens" => Meter::InputTokens,
+        "cached-input-tokens" => Meter::CachedInputTokens,
         "output-tokens" => Meter::OutputTokens,
         "device-millis" => Meter::DeviceMillis,
         "usd-micros" => Meter::UsdMicros,
         _ => {
             return Err(
-                "meter is requests, input-tokens, output-tokens, device-millis or usd-micros"
+                "meter is requests, input-tokens, cached-input-tokens, output-tokens, device-millis or usd-micros"
                     .into(),
             );
         }

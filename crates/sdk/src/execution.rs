@@ -1,5 +1,5 @@
 //! Native work execution and caller-owned attempt tracking.
-use crate::gateway_work::WorkRequest;
+use crate::gateway_work::{RequestTerms, WorkRequest};
 use crate::job::{Job, JobInput};
 use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
 use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
@@ -853,7 +853,7 @@ pub(crate) async fn run_paid(
     let input = request
         .admitted(
             session.descriptor().invocation_policy(),
-            None,
+            RequestTerms::paid(session.descriptor().invocation_policy()),
             session.assurance(),
             true,
         )
@@ -1022,7 +1022,7 @@ pub(crate) async fn run_grant(
     let input = request
         .admitted(
             &policy.invocation_policy,
-            policy.https.as_ref(),
+            RequestTerms::grant(policy),
             assurance,
             false,
         )

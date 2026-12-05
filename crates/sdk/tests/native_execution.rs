@@ -71,7 +71,6 @@ use hellas_sdk::{
     FetchRoute, FetchRouteEntry, FetchRoutePolicy, FetchRouteRegistry, NodeIdentity, RootProver,
 };
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
-use invocation::fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy as PaidRoute};
 
 async fn fresh_client_content(root: &std::path::Path) -> hellas_store::content::DiskStore {
     assert!(
@@ -339,29 +338,94 @@ async fn check_other_contract_refused(
     assert_eq!(approvals.0.lock().unwrap().len(), funded);
 }
 
-fn work_policy() -> InvocationPolicy {
-    InvocationPolicy {
-        admissions: vec![Admission::Fetch {
-            admission: FetchAdmission {
-                responses: None,
+fn responses_backend() -> hellas_sdk::daemon_config::Backend {
+    use hellas_sdk::daemon_config::{BackendKind, Upstream};
+    hellas_sdk::daemon_config::Backend {
+        max_in_flight: std::num::NonZeroUsize::MIN,
+        kind: BackendKind::Fetch {
+            service: "openai".into(),
+            method: "responses".into(),
+            upstream: Upstream::ExternalResponses {
                 contract: test_responses_contract(),
-                route: PaidRoute::sealed_route("openai", "responses").unwrap(),
-                limits: FetchLimits {
-                    max_request_body_bytes: 4096,
-                    max_output_events: 64,
-                    max_spool_bytes: 65536,
-                    max_encoded_result_frame: 65536,
-                    max_encoded_prepared_input: 65536,
-                },
             },
-        }],
-        limits: Limits {
-            max_upload_bytes: 65536,
-            max_output_bytes: 16384,
-            max_steps: 1,
-            execution_timeout_ms: 5000,
         },
     }
+}
+
+/// An HTTP upstream sold over paid Fetch, with the exact queries its requests use.
+#[derive(Clone)]
+pub(crate) struct PaidHttp {
+    pub(crate) backend: hellas_sdk::daemon_config::Backend,
+    pub(crate) queries: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) max_response_bytes: u32,
+}
+
+/// The provider's one shared resource, which its paid offer names: a
+/// restricted Responses resource, or an HTTP resource over the upstream's one
+/// credential scope.
+fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resource {
+    use hellas_authority::model::grant::resource::{AccountingProfile, HttpResource};
+    use hellas_rpc::protocol::invocation::responses::{ResponsesResource, ResponsesSettings};
+    use hellas_sdk::daemon_config::{
+        BackendKind, Resource, ResourceKind, ResponsesLimits, Upstream,
+    };
+    let kind = match http.map(|http| (&http.backend.kind, http)) {
+        Some((
+            BackendKind::Fetch {
+                upstream: Upstream::Http { credentials, .. },
+                ..
+            },
+            http,
+        )) => {
+            let [scope] = credentials.as_slice() else {
+                panic!("one credential scope")
+            };
+            ResourceKind::Http {
+                http: HttpResource {
+                    origin: scope.allowed_origins[0].clone(),
+                    paths: scope.allowed_paths.clone(),
+                    queries: http.queries.clone(),
+                    methods: scope.allowed_methods.clone(),
+                    account_backed: true,
+                    tls: Some(hellas_rpc::HttpTls {
+                        roots: scope.trust_roots.clone(),
+                        spki_sha256: vec![],
+                    }),
+                    accounting: AccountingProfile::None,
+                    max_output_tokens: 0,
+                    max_response_bytes: http.max_response_bytes,
+                    model_policy: None,
+                },
+            }
+        }
+        _ => ResourceKind::Responses {
+            responses: ResponsesResource {
+                model: "fixture".into(),
+                max_output_tokens: 8,
+                settings: ResponsesSettings::Restricted(Default::default()),
+            },
+            limits: ResponsesLimits {
+                max_request_body_bytes: std::num::NonZeroU32::new(4096).unwrap(),
+                max_output_events: std::num::NonZeroU32::new(64).unwrap(),
+            },
+        },
+    };
+    let mut resource = Resource::new("shared".into(), "fetch".into(), kind);
+    resource.max_job_millis = std::num::NonZeroU64::new(5000).unwrap();
+    resource
+}
+
+/// The invocation policy a paid offer for the shared resource signs.
+fn paid_terms(http: Option<&PaidHttp>) -> InvocationPolicy {
+    let backend = http.map_or_else(responses_backend, |http| http.backend.clone());
+    shared_resource(http)
+        .fetch_policy(&backend)
+        .unwrap()
+        .paid_invocation_policy()
+}
+
+fn work_policy() -> InvocationPolicy {
+    paid_terms(None)
 }
 
 fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig {
@@ -426,7 +490,7 @@ async fn start_provider_for(
     root: &std::path::Path,
     config: WorkConfig,
     identity: &NodeIdentity,
-    http: Option<hellas_sdk::daemon_config::Backend>,
+    http: Option<PaidHttp>,
     endpoint: Option<iroh::Endpoint>,
 ) -> (
     hellas_sdk::daemon::testing::Daemon,
@@ -437,7 +501,7 @@ async fn start_provider_for(
     let content =
         hellas_channel::test_support::channel::content_store(&root.join("provider-state")).await;
     let location = StoreLocation::for_test(&root.join("provider-state"));
-    use hellas_sdk::daemon_config::{BackendKind, Document, Listener, Upstream};
+    use hellas_sdk::daemon_config::{Document, Listener};
     let signer = Arc::new(identity.node_key().clone());
     let enrollment = provider_enrollment(identity);
     let store = hellas_authority::work_store::grant::NodeStore::open(
@@ -461,7 +525,10 @@ async fn start_provider_for(
     )
     .await
     .unwrap();
-    let mut document = Document {
+    let backend = http
+        .as_ref()
+        .map_or_else(responses_backend, |http| http.backend.clone());
+    let document = Document {
         listeners: [(
             "work".into(),
             Listener::Iroh {
@@ -471,32 +538,20 @@ async fn start_provider_for(
             },
         )]
         .into(),
-        backends: [(
-            "fetch".into(),
-            hellas_sdk::daemon_config::Backend {
-                max_in_flight: std::num::NonZeroUsize::MIN,
-                kind: BackendKind::Fetch {
-                    service: "openai".into(),
-                    method: "responses".into(),
-                    upstream: Upstream::OpenaiResponses {
-                        secret: Some("fixture".into()),
-                    },
-                },
-            },
-        )]
-        .into(),
+        resources: vec![shared_resource(http.as_ref())],
+        backends: [("fetch".into(), backend)].into(),
         ..Default::default()
     };
     let native = if let Some(http) = http {
-        document.backends.insert("fetch".into(), http.clone());
         drop(execution);
-        http.open_fetch(
-            signer.clone(),
-            hellas_channel::test_support::context(),
-            None,
-        )
-        .await
-        .unwrap()
+        http.backend
+            .open_fetch(
+                signer.clone(),
+                hellas_channel::test_support::context(),
+                None,
+            )
+            .await
+            .unwrap()
     } else {
         hellas_sdk::Backend::fetch(execution, work_policy())
     };
@@ -505,6 +560,8 @@ async fn start_provider_for(
         evaluator: None,
         max_in_flight: std::num::NonZeroUsize::MIN,
     };
+    let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
+    let (echo, secrets) = document.redacted();
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
             open_upstream: None,
@@ -527,6 +584,20 @@ async fn start_provider_for(
         [("fetch".into(), backend)].into(),
     )
     .await;
+    // The authority holds the shared resource the paid offer names.
+    let node = provider.administration().unwrap().node();
+    if node.configuration().await.unwrap().is_none() {
+        node.configure_startup(
+            hellas_authority::model::grant::configuration::ConfigurationDocument {
+                revision: auth::Revision(0),
+                document: serde_json::to_string(&echo).unwrap(),
+                secrets,
+            },
+            &configuration,
+        )
+        .await
+        .unwrap();
+    }
     (provider, upstream, content)
 }
 
@@ -1131,19 +1202,19 @@ async fn paid_fixture(runtime: commonware_runtime::tokio::Context) -> PaidScenar
 
 async fn paid_fixture_for(
     runtime: commonware_runtime::tokio::Context,
-    http: Option<hellas_sdk::daemon_config::Backend>,
+    http: Option<PaidHttp>,
 ) -> PaidScenario<()> {
     paid_fixture_with_heartbeat(runtime, http, true).await
 }
 
 async fn paid_fixture_with_heartbeat(
     runtime: commonware_runtime::tokio::Context,
-    http: Option<hellas_sdk::daemon_config::Backend>,
+    http: Option<PaidHttp>,
     heartbeat: bool,
 ) -> PaidScenario<()> {
     let mut policy = paid_policy();
-    if let Some(http) = &http {
-        policy.invocation_policy = http.fetch_policy().unwrap();
+    if http.is_some() {
+        policy.invocation_policy = paid_terms(http.as_ref());
     }
     let root = tempfile::tempdir().unwrap();
     let identity = provider_identity();

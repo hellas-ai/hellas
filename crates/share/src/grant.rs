@@ -7,7 +7,7 @@ use hellas_auth::authority::{
 };
 use hellas_authority::model::grant::{
     admin::{AllowanceTerms, WorkControlCommand, WorkControlReply},
-    budget::{BudgetDef, BudgetNode, Limit, PoolId},
+    budget::{BudgetDef, BudgetNode, Limit, Meter, PoolId, Window},
     records::{GrantPolicy, SignedOffer},
 };
 use hellas_rpc::services::host_control::HostControlClientImpl;
@@ -27,10 +27,46 @@ pub struct ResourceGrant {
     /// An omitted name selects the only configured resource.
     pub name: Option<String>,
     pub limits: Vec<Limit>,
+    /// Required for a metered resource (Responses, or HTTP with accounting),
+    /// refused for any other.
+    pub quota: Option<MeteredQuota>,
+    /// Jobs at once. Before a job of the day ends without verified usage, all
+    /// of them may, so this bounds the share's unpaid input per day.
     pub max_in_flight: NonZeroU16,
     /// An omitted duration uses the resource's execution timeout.
     pub max_job: Option<Duration>,
 }
+
+/// The daily bounds a metered share always carries: input tokens bound what
+/// the owner's account processes, requests bound refused and failed calls,
+/// which charge no tokens. Input the vendor serves from its prompt cache has
+/// its own quota, since the vendor discounts it: Hellas counts it separately
+/// and leaves the ratio to the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeteredQuota {
+    pub requests_per_day: NonZeroU64,
+    /// Uncached input tokens.
+    pub input_tokens_per_day: NonZeroU64,
+    pub cached_input_tokens_per_day: NonZeroU64,
+}
+
+/// Why a share's resource selection was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaError {
+    Missing,
+    Unmetered,
+}
+impl std::fmt::Display for QuotaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => {
+                "a metered resource is shared with requests, input tokens and cached input tokens per day"
+            }
+            Self::Unmetered => "a daily quota applies only to a metered resource",
+        })
+    }
+}
+impl std::error::Error for QuotaError {}
 
 pub struct FriendGrant {
     /// Use a caller-owned ID for an independently revocable share. When
@@ -217,6 +253,25 @@ where
             request.allow_any_program || !policy.invocation_policy.admits_any_program(),
             "this resource admits arbitrary Compute programs; explicit acknowledgement is required"
         );
+        let metered = policy.supports(Meter::InputTokens);
+        match (metered, resource.quota) {
+            (true, Some(quota)) => resource.limits.extend([
+                Limit::new(Meter::Requests, Window::Day, quota.requests_per_day.get()),
+                Limit::new(
+                    Meter::InputTokens,
+                    Window::Day,
+                    quota.input_tokens_per_day.get(),
+                ),
+                Limit::new(
+                    Meter::CachedInputTokens,
+                    Window::Day,
+                    quota.cached_input_tokens_per_day.get(),
+                ),
+            ]),
+            (true, None) => return Err(QuotaError::Missing.into()),
+            (false, Some(_)) => return Err(QuotaError::Unmetered.into()),
+            (false, None) => {}
+        }
         resource
             .limits
             .sort_by_key(|limit| (limit.meter, limit.window));

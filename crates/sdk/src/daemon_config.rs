@@ -160,7 +160,7 @@ pub enum Upstream {
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     #[serde(default = "web_pki")]
-    pub trust_roots: hellas_rpc::http_fetch::HttpTrustRoots,
+    pub trust_roots: hellas_rpc::HttpTrustRoots,
     pub allowed_origins: Vec<String>,
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
@@ -371,6 +371,6 @@ impl Document {
 #[cfg(test)]
 mod tests;
 
-fn web_pki() -> hellas_rpc::http_fetch::HttpTrustRoots {
-    hellas_rpc::http_fetch::HttpTrustRoots::WebPki
+fn web_pki() -> hellas_rpc::HttpTrustRoots {
+    hellas_rpc::HttpTrustRoots::WebPki
 }

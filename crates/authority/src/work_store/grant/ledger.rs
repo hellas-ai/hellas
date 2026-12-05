@@ -236,7 +236,7 @@ pub(super) fn validate_definitions<'a>(
             if grant
                 .policies
                 .iter()
-                .any(|p| limits(spec).iter().any(|l| !p.supports(l.meter)))
+                .any(|p| limits(spec).iter().any(|l| p.check_limit(l).is_err()))
             {
                 return Err(LedgerError::InvalidLimits);
             }

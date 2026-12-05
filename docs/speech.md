@@ -158,9 +158,9 @@ including the gateway bearer, are not forwarded. JSON gzip/zstd bodies are
 decoded once before model selection.
 The seller injects its key through the ordinary Fetch credential machinery.
 
-For a hosted grant, provision an HTTPS resource for the exact translated path of
+For a hosted grant, provision an HTTP resource for the exact translated path of
 each granted voice and an explicit list of permitted serialized queries per path.
-For example, an HTTPS resource can contain these fields:
+For example, an HTTP resource can contain these fields:
 
 ```toml
 paths = ["/v1/text-to-speech/default"]

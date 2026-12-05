@@ -1,7 +1,8 @@
 use super::{connection_headers, hop_header};
 use axum::{body::Bytes, http::HeaderMap};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::{HttpFetchRequest, HttpTls, HttpTrustRoots, credential_header};
+use hellas_rpc::http_fetch::{HttpFetchRequest, credential_header};
+use hellas_rpc::{HttpTls, HttpTrustRoots};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

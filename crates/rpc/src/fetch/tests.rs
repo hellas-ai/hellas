@@ -148,31 +148,29 @@ fn request_body_limit_accepts_the_exact_boundary() {
     .unwrap();
 
     assert_eq!(verify_input_events(&events).unwrap().body.as_bytes(), body);
-    let request = crate::pb::fetch::FetchRequest {
-        input: events
-            .iter()
-            .map(crate::stream::input_event_to_pb)
-            .collect(),
-    };
-    assert!(prost::Message::encoded_len(&request) < hellas_wire::frame::MAX_FRAME_BYTES);
 }
 
 #[test]
 fn request_body_limit_rejects_build_and_authenticated_verify_oversize() {
     let caller = key(1);
     let body = json_string_of_size(MAX_FETCH_REQUEST_BODY_BYTES + 1);
+    let error = build_input_events(
+        "openai",
+        "responses",
+        &body,
+        environment(),
+        TEST_ASSURANCE,
+        &caller,
+    )
+    .unwrap_err();
     assert!(matches!(
-        build_input_events(
-            "openai",
-            "responses",
-            &body,
-            environment(),
-            TEST_ASSURANCE,
-            &caller,
-        ),
-        Err(FetchProtocolError::RequestBodyLimit { actual })
-            if actual == MAX_FETCH_REQUEST_BODY_BYTES + 1
+        error,
+        FetchProtocolError::RequestBodyLimit { actual } if actual == MAX_FETCH_REQUEST_BODY_BYTES + 1
     ));
+    assert_eq!(
+        error.to_string(),
+        "fetch request body contains 8388609 bytes, over the 8388608-byte limit"
+    );
 
     let events = unchecked_input_events(body);
     assert!(matches!(

@@ -59,6 +59,7 @@ fn render_response_uses_completion_shape() {
             input_tokens: Some(1),
             output_tokens: Some(2),
             total_tokens: Some(3),
+            cached_input_tokens: None,
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {

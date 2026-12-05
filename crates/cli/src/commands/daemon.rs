@@ -6,7 +6,9 @@ use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
-use hellas_rpc::protocol::invocation::responses::ResponsesResource;
+use hellas_rpc::protocol::invocation::responses::{
+    FeeBearingTools, ResponsesResource, ResponsesSettings, UnrestrictedSettings, max_output_cap,
+};
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -114,16 +116,36 @@ pub enum BackendCommand {
         key_file: PathBuf,
         #[arg(long)]
         model: String,
-        #[arg(long)]
+        /// The output-token cap every request must state and stay within; at
+        /// most 31/32 of the event limit, so a full answer fits its events.
+        /// A job without verified usage is charged it.
+        #[arg(long, default_value_t = NonZeroU32::new(max_output_cap(ResponsesLimits::default().max_output_events.get())).unwrap())]
         max_output_tokens: NonZeroU32,
         #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
         max_request_body_bytes: NonZeroU32,
         #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
         max_output_events: NonZeroU32,
+        /// `unrestricted` admits any tools, reasoning, formats and earlier
+        /// turns; `restricted` admits plain text requests only.
+        #[arg(long, value_enum, default_value_t = Settings::Unrestricted)]
+        settings: Settings,
+        /// Let unrestricted requests use built-in tools that bill more than
+        /// tokens (image generation, code-interpreter containers, ...).
+        #[arg(long)]
+        allow_fee_bearing_tools: bool,
+        /// Jobs the account runs at once across every share, for example a
+        /// coding agent and its subagents; each share's own limit applies within.
+        #[arg(long, default_value_t = NonZeroUsize::new(16).unwrap())]
+        max_in_flight: NonZeroUsize,
     },
     Rm {
         name: String,
     },
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Settings {
+    Unrestricted,
+    Restricted,
 }
 #[derive(clap::Subcommand)]
 pub enum RouteCommand {
@@ -256,7 +278,7 @@ impl ModelContext {
                 .as_ref()
                 .is_some_and(|resource| resource.model == name)
                 || policy
-                    .https
+                    .http
                     .as_ref()
                     .and_then(|resource| resource.model_policy.as_ref())
                     .is_some_and(|paths| {
@@ -500,8 +522,15 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             max_output_tokens,
             max_request_body_bytes,
             max_output_events,
+            settings,
+            allow_fee_bearing_tools,
+            max_in_flight,
         }) => {
             validate_name(&name)?;
+            ensure!(
+                !(allow_fee_bearing_tools && matches!(settings, Settings::Restricted)),
+                "--allow-fee-bearing-tools applies to unrestricted settings"
+            );
             ensure!(
                 !document.backends.contains_key(&name)
                     && !document.resources.iter().any(|r| r.name == name),
@@ -514,7 +543,20 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                     responses: ResponsesResource {
                         model,
                         max_output_tokens: max_output_tokens.get(),
-                        settings: Default::default(),
+                        settings: match settings {
+                            Settings::Unrestricted => {
+                                ResponsesSettings::Unrestricted(UnrestrictedSettings {
+                                    fee_bearing_tools: if allow_fee_bearing_tools {
+                                        FeeBearingTools::Allowed
+                                    } else {
+                                        FeeBearingTools::Refused
+                                    },
+                                })
+                            }
+                            Settings::Restricted => {
+                                ResponsesSettings::Restricted(Default::default())
+                            }
+                        },
                     },
                     limits: ResponsesLimits {
                         max_request_body_bytes,
@@ -528,7 +570,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                 upstream: Upstream::OpenaiResponses {
                     secret: Some(key(&key_file)?),
                 },
-                max_in_flight: NonZeroUsize::MIN,
+                max_in_flight,
             }
             .configure(document, resource)?;
         }
@@ -1386,16 +1428,23 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
-        for (flags, expected) in [
-            (vec![], (65536, 4096)),
+        for (flags, expected, settings) in [
+            (
+                vec![],
+                (8 << 20, 32_768),
+                ResponsesSettings::Unrestricted(Default::default()),
+            ),
             (
                 vec![
                     "--max-request-body-bytes",
                     "262144",
                     "--max-output-events",
                     "6000",
+                    "--settings",
+                    "restricted",
                 ],
                 (262144, 6000),
+                ResponsesSettings::Restricted(Default::default()),
             ),
         ] {
             let args = [
@@ -1429,6 +1478,7 @@ mod tests {
                 (responses.model.as_str(), responses.max_output_tokens),
                 ("fixture", 17)
             );
+            assert_eq!(responses.settings, settings);
             assert_eq!(
                 (
                     limits.max_request_body_bytes.get(),

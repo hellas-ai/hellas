@@ -1,9 +1,9 @@
-//! Sealed OpenAI Responses Fetch: the strict v0.0.3 request lens, the
-//! upstream SSE projector and the contract that names them.
+//! Sealed OpenAI Responses Fetch: the request lens, the upstream SSE
+//! projector and the contract that names them.
 
 use crate::{
-    OutputEvent, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta, ToolCallEnd,
-    ToolCallStart, Usage, WireEventData, WireStreamEvent,
+    OutputEvent, ProviderItem, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta,
+    ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -12,10 +12,11 @@ use hellas_executor::{
 use hellas_rpc::fetch::{
     MAX_FETCH_REQUEST_BODY_BYTES, encode_fetch_event_payload, encode_fetch_terminal_payload,
 };
+use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed, force};
 use hellas_rpc::protocol::value::CanonicalDecodeError;
 use hellas_rpc::{ContentId, FetchContract, FetchEgress, FetchSchema, JsonBytes};
-use serde::{Deserialize, Serialize};
-use serde_json::{Number as JsonNumber, Value as JsonValue};
+use serde::Deserialize;
+use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
@@ -23,9 +24,9 @@ pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses
 /// Exact request builder, driver, projector and egress implemented by this adapter.
 pub fn responses_contract() -> Result<FetchContract, CanonicalDecodeError> {
     FetchContract::new(
-        "openai-responses-0.0.3",
+        "openai-responses-0.0.4",
         FetchSchema::StatelessResponsesV1,
-        "openai-responses-driver-0.0.2",
+        "openai-responses-driver-0.0.3",
         FetchEgress::FixedHttps(OPENAI_RESPONSES_ENDPOINT.into()),
     )
 }
@@ -50,7 +51,7 @@ impl FetchAdaptorFactory for OpenAiResponsesAdaptorFactory {
             service: request.service.clone(),
             method: request.method.clone(),
             model: Some(prepared.model.clone()),
-            max_output_units: prepared.max_output_tokens.map(u64::from),
+            max_output_units: prepared.max_output_tokens,
         };
         Ok(FetchAdaptorSession {
             request_view,
@@ -63,406 +64,62 @@ impl FetchAdaptorFactory for OpenAiResponsesAdaptorFactory {
 struct PreparedResponsesRequest {
     body: JsonBytes,
     model: String,
-    max_output_tokens: Option<u32>,
+    max_output_tokens: Option<u64>,
 }
 
-/// Strictly decodes the signed v0.0.3 request into closed typed shapes, then
-/// serializes a fresh provider request. Only function arguments and JSON Schema
-/// values are intentionally opaque after their enclosing shape is accepted.
+/// Forces the fields every stateless request has fixed and passes every other
+/// field and input item on unchanged. What a request may set is the resource's
+/// decision, checked on the signed request at admission
+/// (`ResponsesResource::matches`).
 fn prepare_streaming_request(
     request: &FetchCall,
 ) -> Result<PreparedResponsesRequest, FetchAdaptorError> {
     let body = request.body.as_bytes();
     if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
-        return Err(fetch_failed(
-            "signed Fetch request body exceeds the v0.0.3 limit",
-        ));
+        return Err(fetch_failed("signed Fetch request body exceeds its limit"));
     }
-
-    let mut trusted: TrustedResponsesRequest = serde_json::from_slice(body)
-        .map_err(|_| fetch_failed("invalid v0.0.3 Responses request"))?;
-    trusted.validate_and_force_transport()?;
-    let model = trusted.model.clone();
-    let max_output_tokens = trusted.max_output_tokens;
-    let rebuilt = serde_json::to_vec(&trusted)
+    let JsonValue::Object(mut object) = hellas_rpc::json::unique_json(body)
+        .map_err(|_| fetch_failed("invalid Responses request"))?
+    else {
+        return Err(fetch_failed("Responses request must be a JSON object"));
+    };
+    let model = object
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| fetch_failed("Responses model must be a nonempty string"))?
+        .to_owned();
+    let max_output_tokens = object
+        .get("max_output_tokens")
+        .map(|cap| {
+            cap.as_u64()
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| fetch_failed("max_output_tokens must be a positive integer"))
+        })
+        .transpose()?;
+    check_fixed(&object, Transport::Forced)
+        .map_err(|_| fetch_failed("Responses request sets a field no shared request may set"))?;
+    force(&mut object);
+    let body = serde_json::to_vec(&object)
         .map_err(|_| fetch_failed("failed to rebuild Responses request"))?;
-    if rebuilt.len() > MAX_FETCH_REQUEST_BODY_BYTES {
+    if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
         return Err(fetch_failed(
-            "rebuilt upstream Responses body exceeds the v0.0.3 limit",
+            "rebuilt upstream Responses body exceeds its limit",
         ));
     }
-
     Ok(PreparedResponsesRequest {
-        body: JsonBytes::new(rebuilt),
+        body: JsonBytes::new(body),
         model,
         max_output_tokens,
     })
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedResponsesRequest {
-    model: String,
-    input: TrustedInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<TrustedTool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<TrustedToolChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning: Option<TrustedReasoning>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<TrustedTextOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    temperature: Option<JsonNumber>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    top_p: Option<JsonNumber>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    top_logprobs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    parallel_tool_calls: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    truncation: Option<TrustedTruncation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stream_options: Option<TrustedStreamOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    store: Option<bool>,
-}
-
-impl TrustedResponsesRequest {
-    fn validate_and_force_transport(&mut self) -> Result<(), FetchAdaptorError> {
-        if self.model.is_empty() {
-            return Err(fetch_failed("Responses model must not be empty"));
-        }
-        if self.stream == Some(false) {
-            return Err(fetch_failed(
-                "v0.0.3 Fetch does not accept stream=false; upstream streaming is mandatory",
-            ));
-        }
-        if self.store == Some(true) {
-            return Err(fetch_failed(
-                "v0.0.3 Fetch does not accept store=true; upstream storage is forbidden",
-            ));
-        }
-        validate_request_input(&self.input)?;
-        let mut tool_names = std::collections::BTreeSet::new();
-        for tool in &self.tools {
-            let TrustedTool::Function {
-                name,
-                parameters,
-                strict,
-                ..
-            } = tool;
-            if name.is_empty() {
-                return Err(fetch_failed("function tool name must not be empty"));
-            }
-            if !matches!(parameters, JsonValue::Object(_) | JsonValue::Null) {
-                return Err(fetch_failed(
-                    "function tool parameters must be a JSON Schema object or null",
-                ));
-            }
-            if !matches!(strict, JsonValue::Bool(_) | JsonValue::Null) {
-                return Err(fetch_failed(
-                    "function tool strict must be a boolean or null",
-                ));
-            }
-            if !tool_names.insert(name.as_str()) {
-                return Err(fetch_failed("duplicate function tool name"));
-            }
-        }
-        if let Some(TrustedToolChoice::Function(TrustedFunctionToolChoice::Function { name })) =
-            &self.tool_choice
-            && !tool_names.contains(name.as_str())
-        {
-            return Err(fetch_failed("tool_choice names undeclared function"));
-        }
-
-        if self.max_output_tokens == Some(0) {
-            return Err(fetch_failed("max_output_tokens must be greater than zero"));
-        }
-        validate_number_range(
-            "temperature must be between 0 and 2",
-            self.temperature.as_ref(),
-            0.0,
-            2.0,
-        )?;
-        validate_number_range(
-            "top_p must be between 0 and 1",
-            self.top_p.as_ref(),
-            0.0,
-            1.0,
-        )?;
-        if self.top_logprobs.is_some_and(|value| value != 0) {
-            return Err(fetch_failed(
-                "v0.0.3 only accepts top_logprobs=0 because logprobs are not projected",
-            ));
-        }
-        if let Some(TrustedTextOptions {
-            format: TrustedFormat::JsonSchema { name, schema, .. },
-        }) = &self.text
-            && (name.is_empty() || !schema.is_object())
-        {
-            return Err(fetch_failed(
-                "json_schema format requires a non-empty name and object schema",
-            ));
-        }
-
-        if self
-            .stream_options
-            .as_ref()
-            .is_some_and(|options| options.include_obfuscation)
-        {
-            return Err(fetch_failed(
-                "v0.0.3 Fetch does not accept stream obfuscation",
-            ));
-        }
-        self.stream_options = Some(TrustedStreamOptions {
-            include_obfuscation: false,
-        });
-
-        self.stream = Some(true);
-        self.store = Some(false);
-        Ok(())
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum TrustedInput {
-    Text(String),
-    Items(Vec<TrustedInputItem>),
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum TrustedInputItem {
-    #[serde(rename = "message")]
-    Message {
-        role: String,
-        content: TrustedMessageContent,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<TrustedItemStatus>,
-    },
-    #[serde(rename = "function_call")]
-    FunctionCall {
-        call_id: String,
-        name: String,
-        arguments: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<TrustedItemStatus>,
-    },
-    #[serde(rename = "function_call_output")]
-    FunctionCallOutput {
-        call_id: String,
-        output: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<TrustedItemStatus>,
-    },
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TrustedItemStatus {
-    InProgress,
-    Completed,
-    Incomplete,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum TrustedMessageContent {
-    Text(String),
-    Parts(Vec<TrustedTextPart>),
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum TrustedTextPart {
-    #[serde(rename = "input_text")]
-    Input { text: String },
-    #[serde(rename = "output_text")]
-    Output { text: String },
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum TrustedTool {
-    #[serde(rename = "function")]
-    Function {
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-        parameters: JsonValue,
-        strict: JsonValue,
-    },
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum TrustedToolChoice {
-    Mode(TrustedToolChoiceMode),
-    Function(TrustedFunctionToolChoice),
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TrustedToolChoiceMode {
-    Auto,
-    None,
-    Required,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum TrustedFunctionToolChoice {
-    #[serde(rename = "function")]
-    Function { name: String },
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedReasoning {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<TrustedReasoningEffort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    summary: Option<TrustedReasoningSummary>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TrustedReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TrustedReasoningSummary {
-    Auto,
-    Concise,
-    Detailed,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TrustedTruncation {
-    Auto,
-    Disabled,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedTextOptions {
-    format: TrustedFormat,
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedStreamOptions {
-    #[serde(default)]
-    include_obfuscation: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum TrustedFormat {
-    #[serde(rename = "text")]
-    Text,
-    #[serde(rename = "json_object")]
-    JsonObject,
-    #[serde(rename = "json_schema")]
-    JsonSchema {
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-        schema: JsonValue,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        strict: Option<bool>,
-    },
-}
-
-fn validate_request_input(input: &TrustedInput) -> Result<(), FetchAdaptorError> {
-    let TrustedInput::Items(items) = input else {
-        return Ok(());
-    };
-    for item in items {
-        match item {
-            TrustedInputItem::Message { role, content, .. } => {
-                if !matches!(role.as_str(), "developer" | "system" | "user" | "assistant") {
-                    return Err(fetch_failed("unsupported text-message role"));
-                }
-                if let TrustedMessageContent::Parts(parts) = content {
-                    if parts.is_empty() {
-                        return Err(fetch_failed("text-message content must not be empty"));
-                    }
-                    if role != "assistant"
-                        && parts
-                            .iter()
-                            .any(|part| matches!(part, TrustedTextPart::Output { .. }))
-                    {
-                        return Err(fetch_failed(
-                            "output_text history is only valid for assistant messages",
-                        ));
-                    }
-                }
-            }
-            TrustedInputItem::FunctionCall { call_id, name, .. } => {
-                if call_id.is_empty() || name.is_empty() {
-                    return Err(fetch_failed(
-                        "function_call requires non-empty call_id and name",
-                    ));
-                }
-            }
-            TrustedInputItem::FunctionCallOutput { call_id, .. } => {
-                if call_id.is_empty() {
-                    return Err(fetch_failed(
-                        "function_call_output requires a non-empty call_id",
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_number_range(
-    reason: &'static str,
-    value: Option<&JsonNumber>,
-    minimum: f64,
-    maximum: f64,
-) -> Result<(), FetchAdaptorError> {
-    if value
-        .and_then(JsonNumber::as_f64)
-        .is_some_and(|value| (minimum..=maximum).contains(&value))
-        || value.is_none()
-    {
-        Ok(())
-    } else {
-        Err(fetch_failed(reason))
-    }
-}
-
-/// The Responses stream events the projector reads. The result depends only on
-/// these: streamed text, function calls, output items that carry text the
-/// stream did not deliver, and the terminal. Every other event type, and every
-/// field not named here, is ignored, so the vendor can add events and fields
-/// without breaking the stream.
+/// The Responses stream events the projector reads: streamed text, function
+/// calls, output items that carry text the stream did not deliver, text
+/// annotations and the terminal. Any other output item, such as a built-in
+/// tool call, is carried whole with its own events. Every other event type,
+/// and every field not named here, is ignored, so the vendor can add events
+/// and fields without breaking the stream.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum StreamEvent {
@@ -482,6 +139,8 @@ enum StreamEvent {
         output_index: usize,
         item: OutputItem,
     },
+    #[serde(rename = "response.output_text.annotation.added")]
+    Annotation { annotation: JsonValue },
     #[serde(rename = "response.completed")]
     Completed { response: TerminalResponse },
     #[serde(rename = "response.incomplete")]
@@ -533,8 +192,23 @@ enum TextPart {
 
 #[derive(Deserialize)]
 struct TerminalResponse {
-    usage: Option<Usage>,
+    usage: Option<VendorUsage>,
     incomplete_details: Option<IncompleteDetails>,
+}
+
+/// The vendor reports cached input inside `input_tokens`, with the cached
+/// share as a detail.
+#[derive(Deserialize)]
+struct VendorUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    input_tokens_details: Option<InputTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct InputTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -561,6 +235,8 @@ pub struct ResponsesProjector {
     streamed: BTreeSet<usize>,
     /// Function calls by output index.
     calls: BTreeMap<usize, FunctionCall>,
+    /// Output items carried whole: id and item type.
+    carried: BTreeMap<String, String>,
     terminal: Option<OutputEvent>,
 }
 
@@ -593,6 +269,10 @@ impl ResponsesProjector {
                 output_index,
                 item: OutputItem::FunctionCall { call_id, name, .. },
             } => Ok(self.start_call(output_index, call_id, name)),
+            StreamEvent::ItemAdded {
+                item: OutputItem::Ignored,
+                ..
+            } => Ok(self.carry(&value, ProviderItem::Added)),
             StreamEvent::ItemAdded { .. } => Ok(Vec::new()),
             StreamEvent::ArgumentsDelta {
                 output_index,
@@ -611,14 +291,13 @@ impl ResponsesProjector {
                     },
                 )])
             }
-            StreamEvent::ItemDone { output_index, item } => {
-                if matches!(item, OutputItem::Ignored) {
-                    tracing::debug!(
-                        item_type = value.pointer("/item/type").and_then(JsonValue::as_str),
-                        "ignoring unknown Responses output item"
-                    );
-                }
-                Ok(self.item_done(output_index, item))
+            StreamEvent::ItemDone {
+                item: OutputItem::Ignored,
+                ..
+            } => Ok(self.carry(&value, ProviderItem::Done)),
+            StreamEvent::ItemDone { output_index, item } => Ok(self.item_done(output_index, item)),
+            StreamEvent::Annotation { annotation } => {
+                Ok(vec![OutputEvent::TextAnnotation(annotation)])
             }
             StreamEvent::Completed { response } => {
                 let stop_reason = if self.calls.is_empty() {
@@ -633,15 +312,48 @@ impl ResponsesProjector {
                     .incomplete_details
                     .as_ref()
                     .and_then(|details| details.reason.as_deref());
-                if reason != Some("max_output_tokens") {
-                    return Err(fetch_failed(
-                        "Responses stream is incomplete for a reason other than the output cap",
-                    ));
-                }
-                self.finish_with(response, StopReason::MaxOutputTokens)
+                // The vendor reports usage for an incomplete response, and what
+                // it processed is charged whatever the reason.
+                let stop_reason = match reason {
+                    Some("max_output_tokens") => StopReason::MaxOutputTokens,
+                    Some("content_filter") => StopReason::ContentFilter,
+                    _ => {
+                        return Err(fetch_failed(
+                            "Responses stream is incomplete for an unknown reason",
+                        ));
+                    }
+                };
+                self.finish_with(response, stop_reason)
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
-                Err(fetch_failed("upstream Responses failure"))
+                Err(FetchAdaptorError::upstream("upstream Responses failure"))
+            }
+            // Only the item's own events (`response.<item type>.*`) are carried.
+            StreamEvent::Ignored
+                if value
+                    .get("item_id")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|id| self.carried.get(id))
+                    .zip(value.get("type").and_then(JsonValue::as_str))
+                    .is_some_and(|(kind, event)| {
+                        event
+                            .strip_prefix("response.")
+                            .and_then(|rest| rest.strip_prefix(kind.as_str()))
+                            .is_some_and(|rest| {
+                                rest.strip_prefix('.').is_some_and(|phase| {
+                                    !phase.is_empty()
+                                        && phase.bytes().all(|b| {
+                                            b.is_ascii_lowercase() || b == b'_' || b == b'.'
+                                        })
+                                })
+                            })
+                    }) =>
+            {
+                let mut event = value;
+                if let Some(object) = event.as_object_mut() {
+                    object.remove("sequence_number");
+                }
+                Ok(vec![OutputEvent::ProviderItem(ProviderItem::Event(event))])
             }
             StreamEvent::Ignored => {
                 tracing::debug!(
@@ -651,6 +363,26 @@ impl ResponsesProjector {
                 Ok(Vec::new())
             }
         }
+    }
+
+    /// An output item the projection does not decompose, as the provider sent it.
+    fn carry(
+        &mut self,
+        value: &JsonValue,
+        phase: fn(JsonValue) -> ProviderItem,
+    ) -> Vec<OutputEvent> {
+        let item = value.get("item").cloned().unwrap_or_default();
+        // The item type names the recipient's events, so it is bounded like them.
+        let Some(kind) = item.get("type").and_then(JsonValue::as_str).filter(|kind| {
+            (1..=64).contains(&kind.len())
+                && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }) else {
+            return Vec::new();
+        };
+        if let Some(id) = item.get("id").and_then(JsonValue::as_str) {
+            self.carried.insert(id.to_owned(), kind.to_owned());
+        }
+        vec![OutputEvent::ProviderItem(phase(item))]
     }
 
     fn text(&mut self, index: usize, delta: String, channel: TextChannel) -> Vec<OutputEvent> {
@@ -744,6 +476,14 @@ impl ResponsesProjector {
         let usage = response
             .usage
             .filter(|usage| usage.output_tokens.is_some())
+            .map(|usage| Usage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+                cached_input_tokens: usage
+                    .input_tokens_details
+                    .and_then(|details| details.cached_tokens),
+            })
             .ok_or_else(|| fetch_failed("Responses terminal has no output token usage"))?;
         self.terminal = Some(OutputEvent::Finished {
             stop_reason,
@@ -1001,126 +741,97 @@ mod tests {
     }
 
     #[test]
-    fn trusted_request_is_fresh_built_and_forces_transport_flags() {
-        let raw = br#"{
-            "model":"gpt-5.5-codex",
-            "input":[
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
-                {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"x\"}","id":"fc_1","status":"completed"},
-                {"type":"function_call_output","call_id":"call_1","output":"ok","status":"completed"}
+    fn the_lens_forwards_every_field_and_item_and_forces_transport() {
+        let request = json!({
+            "model": TEST_MODEL,
+            "input": [
+                {"type": "message", "role": "user", "content": "find it"},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
             ],
-            "tools":[{"type":"function","name":"lookup","description":"Lookup","parameters":{"type":"object"},"strict":true}],
-            "tool_choice":{"type":"function","name":"lookup"},
-            "reasoning":{"effort":"low","summary":"auto"},
-            "text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","additionalProperties":false},"strict":true}},
-            "max_output_tokens":8
-        }"#;
-        let session = create(responses_contract().unwrap(), raw).unwrap();
-        let rebuilt: JsonValue =
-            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
-
-        assert_ne!(session.provider_request.body.as_bytes(), raw);
-        assert_eq!(rebuilt["stream"], true);
-        assert_eq!(rebuilt["store"], false);
-        assert_eq!(rebuilt["text"]["format"]["type"], "json_schema");
-        assert_eq!(rebuilt["tools"][0]["parameters"], json!({"type": "object"}));
-        assert_eq!(rebuilt["input"][1]["arguments"], json!("{\"q\":\"x\"}"));
-    }
-
-    #[test]
-    fn request_rejects_unknown_fields_at_every_nested_seam() {
-        let rejected = [
-            br#"{"model":"m","input":"hi","metadata":{"trace":"x"}}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"message","role":"user","content":"hi","surprise":1}]}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi","surprise":1}]}]}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","surprise":1}]}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":"ok","surprise":1}]}"#.as_slice(),
-            br#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f","parameters":{},"strict":true,"surprise":1}]}"#.as_slice(),
-            br#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f","parameters":{},"strict":true}],"tool_choice":{"type":"function","name":"f","surprise":1}}"#.as_slice(),
-            br#"{"model":"m","input":"hi","reasoning":{"effort":"low","surprise":"raw"}}"#.as_slice(),
-            br#"{"model":"m","input":"hi","text":{"format":{"type":"text"},"surprise":1}}"#.as_slice(),
-            br#"{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":{},"surprise":1}}}"#.as_slice(),
-        ];
-        for body in rejected {
-            assert_rejected(body, "invalid v0.0.3 Responses request");
-        }
-    }
-
-    #[test]
-    fn request_rejects_raw_metadata_reasoning_and_format_variants() {
-        let rejected = [
-            (
-                br#"{"model":"m","input":"hi","metadata":null}"#.as_slice(),
-                "invalid v0.0.3 Responses request",
-            ),
-            (
-                br#"{"model":"m","input":"hi","reasoning":"raw"}"#.as_slice(),
-                "invalid v0.0.3 Responses request",
-            ),
-            (
-                br#"{"model":"m","input":"hi","response_format":{"type":"text"}}"#.as_slice(),
-                "invalid v0.0.3 Responses request",
-            ),
-            (
-                br#"{"model":"m","input":"hi","text":{"format":{"type":"grammar","grammar":"x"}}}"#
-                    .as_slice(),
-                "invalid v0.0.3 Responses request",
-            ),
-            (
-                br#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#.as_slice(),
-                "invalid v0.0.3 Responses request",
-            ),
-        ];
-        for (body, expected) in rejected {
-            assert_rejected(body, expected);
-        }
-    }
-
-    #[test]
-    fn request_enforces_closed_values_and_opaque_object_boundaries() {
-        let rejected = [
-            br#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":{}}]}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"output_text","text":"x"}]}]}"#.as_slice(),
-            br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"text","text":"x"}]}]}"#.as_slice(),
-            br#"{"model":"m","input":"hi","reasoning":{"effort":"future"}}"#.as_slice(),
-            br#"{"model":"m","input":"hi","reasoning":{"summary":"raw"}}"#.as_slice(),
-            br#"{"model":"m","input":"hi","truncation":"future"}"#.as_slice(),
-            br#"{"model":"m","input":"hi","temperature":2.1}"#.as_slice(),
-            br#"{"model":"m","input":"hi","top_p":1.1}"#.as_slice(),
-            br#"{"model":"m","input":"hi","top_logprobs":21}"#.as_slice(),
-            br#"{"model":"m","input":"hi","max_output_tokens":0}"#.as_slice(),
-            br#"{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":"raw"}}}"#.as_slice(),
-        ];
-        for body in rejected {
-            assert_rejected(body, "");
-        }
-    }
-
-    #[test]
-    fn openai_forces_unobfuscated_streams_and_rejects_obfuscation() {
+            "tools": [{"type": "web_search"}, {"type": "function", "name": "lookup", "parameters": {}}],
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "session-1",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "parallel_tool_calls": true,
+            "a_future_field": {"nested": [1, 2.5, "x"]},
+            "max_output_tokens": 8,
+            "stream_options": {"include_obfuscation": true},
+            "store": false,
+            "service_tier": "priority",
+        });
+        let mut body = request.clone();
+        body["stream_options"]["include_obfuscation"] = json!(false);
         let session = create(
             responses_contract().unwrap(),
-            br#"{"model":"m","input":"hi"}"#,
+            &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let rebuilt: JsonValue =
+        let mut expected = body;
+        expected["stream"] = json!(true);
+        // The account's default tier, whatever the request asked for.
+        expected.as_object_mut().unwrap().remove("service_tier");
+        let forwarded: JsonValue =
             serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
-        assert_eq!(rebuilt["stream_options"]["include_obfuscation"], false);
+        assert_eq!(forwarded, expected);
+        assert_eq!(session.request_view.model.as_deref(), Some(TEST_MODEL));
+        assert_eq!(session.request_view.max_output_units, Some(8));
+        assert_rejected(
+            &serde_json::to_vec(&request).unwrap(),
+            "no shared request may set",
+        );
+    }
 
-        let body = br#"{"model":"m","input":"hi","stream_options":{"include_obfuscation":true}}"#;
-        let Err(error) = create(responses_contract().unwrap(), body) else {
-            panic!("stream obfuscation was accepted");
-        };
-        assert!(error.to_string().contains("stream obfuscation"));
+    /// A Codex CLI turn, with the cap its recipient's gateway adds, reaches
+    /// the vendor with every field and input item unchanged.
+    #[test]
+    fn the_lens_forwards_a_codex_cli_turn_intact() {
+        let mut turn: JsonValue = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/agents/codex-cli-responses.json"
+        ))
+        .unwrap();
+        turn["max_output_tokens"] = json!(8);
+        let session = create(
+            responses_contract().unwrap(),
+            &serde_json::to_vec(&turn).unwrap(),
+        )
+        .unwrap();
+        let mut expected = turn;
+        expected["stream_options"] = json!({"include_obfuscation": false});
+        let forwarded: JsonValue =
+            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
+        assert_eq!(forwarded, expected);
     }
 
     #[test]
-    fn request_rejects_contradictory_storage_or_streaming() {
-        assert_rejected(br#"{"model":"m","input":"hi","store":true}"#, "store=true");
-        assert_rejected(
-            br#"{"model":"m","input":"hi","stream":false}"#,
-            "stream=false",
-        );
+    fn the_lens_refuses_what_every_request_has_fixed() {
+        for fields in [
+            json!({"store": true}),
+            json!({"stream": false}),
+            json!({"stream_options": {"include_obfuscation": true}}),
+            json!({"previous_response_id": "resp_1"}),
+            json!({"conversation": "conv_1"}),
+            json!({"prompt": {"id": "pmpt_1"}}),
+            json!({"background": true}),
+        ] {
+            let mut request = json!({"model": TEST_MODEL, "input": "hi", "max_output_tokens": 8});
+            for (key, value) in fields.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            assert_rejected(
+                &serde_json::to_vec(&request).unwrap(),
+                "no shared request may set",
+            );
+        }
+        for body in [
+            br#"{"model":"","input":"hi"}"#.as_slice(),
+            br#"{"model":"m","input":"hi","max_output_tokens":0}"#,
+            br#"{"model":"m","model":"m","input":"hi"}"#,
+            br#"[]"#,
+        ] {
+            assert_rejected(body, "");
+        }
     }
 
     fn request_of_exact_size(size: usize, force_fields: bool) -> Vec<u8> {
@@ -1155,13 +866,13 @@ mod tests {
     #[test]
     fn attacker_controlled_request_fields_never_enter_diagnostics() {
         let hostile = format!("secret{}", "🧨".repeat(1_024));
-        let mut request = json!({"model": TEST_MODEL, "input": "hi"});
+        let mut request = json!({"model": TEST_MODEL, "input": "hi", "store": true});
         request[&hostile] = JsonValue::Null;
         let error = match create(
             responses_contract().unwrap(),
             &serde_json::to_vec(&request).unwrap(),
         ) {
-            Ok(_) => panic!("unknown request field accepted"),
+            Ok(_) => panic!("stored request accepted"),
             Err(error) => error,
         };
         assert!(!assert_bounded_projector_failure(error).contains("secret"));
@@ -1189,19 +900,6 @@ mod tests {
             events.insert(
                 1,
                 json!({"type": "response.metadata", "metadata": {"x": 1}}),
-            );
-            events
-        };
-        let unknown_item = {
-            let mut events = base_events();
-            let item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
-            events.insert(
-                1,
-                json!({"type": "response.output_item.added", "output_index": 1, "item": item}),
-            );
-            events.insert(
-                2,
-                json!({"type": "response.output_item.done", "output_index": 1, "item": item}),
             );
             events
         };
@@ -1234,7 +932,6 @@ mod tests {
         };
         for (label, events) in [
             ("unknown event", unknown_event),
-            ("unknown item", unknown_item),
             ("unknown field", unknown_field),
             ("missing optional field", missing_optional_field),
         ] {
@@ -1291,9 +988,9 @@ mod tests {
             ("failed terminal", failed, "upstream Responses failure"),
             ("error event", error, "upstream Responses failure"),
             (
-                "incomplete for another reason",
+                "incomplete for an unknown reason",
                 incomplete(base_events(), &hostile),
-                "other than the output cap",
+                "unknown reason",
             ),
             ("missing usage", missing_usage, "no output token usage"),
             (
@@ -1311,6 +1008,25 @@ mod tests {
             assert!(error.contains(expected), "{label}: {error}");
             assert!(!error.contains("secret"), "{label}: {error}");
         }
+    }
+
+    #[test]
+    fn a_content_filtered_response_keeps_its_usage() {
+        let projected = project_events(&incomplete(base_events(), "content_filter")).unwrap();
+        let Some(ProjectedFetch::Terminal(terminal)) = projected.last() else {
+            panic!("terminal")
+        };
+        assert!(matches!(
+            hellas_rpc::fetch::decode_fetch_terminal_payload(terminal).unwrap(),
+            hellas_rpc::fetch::FetchTerminalPayload::Finished {
+                stop_reason: StopReason::ContentFilter,
+                usage: Some(Usage {
+                    input_tokens: Some(1),
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]

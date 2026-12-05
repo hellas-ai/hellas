@@ -26,7 +26,26 @@ where
             resources: vec![ResourceGrant {
                 name: request.resource,
                 limits: request.limits,
-                max_in_flight: std::num::NonZeroU16::MIN,
+                quota: match (
+                    request.requests_per_day,
+                    request.input_tokens_per_day,
+                    request.cached_input_tokens_per_day,
+                ) {
+                    (
+                        Some(requests_per_day),
+                        Some(input_tokens_per_day),
+                        Some(cached_input_tokens_per_day),
+                    ) => Some(hellas_share::MeteredQuota {
+                        requests_per_day,
+                        input_tokens_per_day,
+                        cached_input_tokens_per_day,
+                    }),
+                    (None, None, None) => None,
+                    _ => anyhow::bail!(
+                        "--requests-per-day, --input-tokens-per-day and --cached-input-tokens-per-day are given together"
+                    ),
+                },
+                max_in_flight: request.max_in_flight,
                 max_job: request.max_job,
             }],
             allow_any_program: request.knowingly_unsafe,

@@ -73,6 +73,7 @@ pub use tokens::{
     encode_token_ids, normalize_stop_token_ids,
 };
 
+pub use protocol::invocation::http_template::{HttpTemplate, HttpTls, HttpTrustRoots};
 pub use protocol::{
     AppleAppAttestEnrollment, Application, ApplicationError, Assurance, CanonicalizationId,
     ContentId, ContentRef, DagCborDecodeError, DagCborDecoder, DagCborEncodeError, DagCborEncoder,

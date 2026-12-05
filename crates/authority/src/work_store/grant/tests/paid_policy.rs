@@ -259,3 +259,85 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
         .unwrap();
     assert_eq!(reopened.state().paid_policy(), Some(&current));
 }
+
+async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicyFor) -> NodeStoreError {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, secret) = setup_with_credential(dir.path()).await;
+    let service = crate::grant_service::GrantService::new(
+        store,
+        Arc::new(principal(2).1),
+        NoBackend,
+        vec![],
+        hellas_channel::test_support::context(),
+        crate::test_support::content_store(dir.path()).await,
+    )
+    .unwrap();
+    let admin = WorkAdmin::new(service.clone(), &secret, vec![resource.clone()]).await;
+    let mut offer = paid();
+    offer.invocation_policy = match invocation_policy {
+        InvocationPolicyFor::Grant => resource.invocation_policy.clone(),
+        InvocationPolicyFor::Paid => resource.paid_invocation_policy(),
+    };
+    let error = service
+        .node()
+        .reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(offer))
+        .await
+        .unwrap_err();
+    assert!(service.node().paid_policy().await.unwrap().is_none());
+    error
+}
+enum InvocationPolicyFor {
+    Grant,
+    Paid,
+}
+
+#[tokio::test]
+async fn a_paid_responses_offer_must_name_its_resource() {
+    let error = publish(policy(), InvocationPolicyFor::Grant).await;
+    assert_eq!(
+        error.to_string(),
+        "a paid Fetch offer must name a configured shared resource"
+    );
+}
+
+#[tokio::test]
+async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
+    let mut unrestricted = policy();
+    unrestricted.responses.as_mut().unwrap().settings =
+        hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+            Default::default(),
+        );
+    let error = publish(unrestricted, InvocationPolicyFor::Paid).await;
+    assert_eq!(
+        error.to_string(),
+        "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
+    );
+}
+
+/// A paid HTTP offer is refused when the resource's request checks apply only
+/// to grants (a metered resource) or when it promises more than it can deliver.
+#[tokio::test]
+async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
+    use crate::model::grant::resource::AccountingProfile;
+    let http = |accounting, max_response_bytes| {
+        let mut resource = chat_resource("https://glm.test", 8);
+        resource.accounting = accounting;
+        resource.max_response_bytes = max_response_bytes;
+        let mut policy = policy();
+        use_http(&mut policy, resource);
+        policy
+    };
+    for (resource, expected) in [
+        (
+            http(AccountingProfile::OpenaiChat, 4096),
+            "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants",
+        ),
+        (
+            http(AccountingProfile::None, 1 << 20),
+            "a paid HTTP offer's response cap exceeds what its output bound can deliver",
+        ),
+    ] {
+        let error = publish(resource, InvocationPolicyFor::Paid).await;
+        assert_eq!(error.to_string(), expected);
+    }
+}

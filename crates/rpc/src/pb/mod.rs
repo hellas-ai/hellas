@@ -153,13 +153,14 @@ mod id_pins {
             AcceptWork, AdmitCertificate, AgreeClose, GetStanding, Open, StreamResult, Work,
         };
         // AdmitCertificate distinguishes confirmed, pending, cooperative-only and settled-short receipts.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x9ac5fa74);
+        // A grant refusal names the budget limit that did not fit, cached input included.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xb795e0db);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
         assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
-        assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x2148fd40);
-        assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x6f6bc033);
-        assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0xe127ef67);
-        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0x2f6a6257);
+        assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0xbfe928dd);
+        assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x10e1ebe5);
+        assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0x196842e7);
+        assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0x905175e4);
     }
 
     /// The handshake carrier is its own service, so its ids are its own.
@@ -174,10 +175,11 @@ mod id_pins {
     fn work_setup_ids_are_stable() {
         use super::services::work_setup::{ExchangeSetup, Open, RequestOffer, WorkSetup};
         // RequestOffer carries the client's funding delegation beside the terms,
-        // and its refusal carries the refused term.
-        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x8e5c949a);
+        // and its refusal carries the refused term. A grant refusal names its limit,
+        // cached input included.
+        assert_eq!(<WorkSetup as ServiceMarker>::SERVICE_ID, 0x467141ac);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0xcbe4ebd5);
-        assert_eq!(<ExchangeSetup as MethodMarker>::METHOD_ID, 0x22ad0cc7);
+        assert_eq!(<ExchangeSetup as MethodMarker>::METHOD_ID, 0xe6848faf);
         assert_eq!(<RequestOffer as MethodMarker>::METHOD_ID, 0xd771e26e);
     }
 

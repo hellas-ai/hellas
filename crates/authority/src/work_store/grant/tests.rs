@@ -20,6 +20,7 @@ use crate::test_support::*;
 mod budgets;
 mod catalogue;
 mod configuration;
+mod input_tokens;
 mod paid_policy;
 mod pricing;
 mod reservations;
@@ -562,7 +563,7 @@ async fn request_bodies_never_enter_provider_journals() {
                 .await
                 .unwrap(),
             Step::Finish => {
-                node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+                node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
                     .await
             }
             Step::Rotate => node.store.rotate().await.unwrap(),
@@ -647,7 +648,7 @@ async fn revising_terms_cannot_reset_spending() {
     node.dispatch(FRIEND, ids::FRIEND_GRANT, &first)
         .await
         .unwrap();
-    node.finish(&first, Usage::Observed(Charge([1, 0, 2, 0, 0])), false)
+    node.finish(&first, Usage::Observed(Charge([1, 0, 2, 0, 0, 0])), false)
         .await;
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
@@ -660,7 +661,7 @@ async fn revising_terms_cannot_reset_spending() {
     let second = node.proposal(FRIEND, ids::ALLOWANCE, 2);
     let before = node.snapshot();
     assert_err!(node.accept(FRIEND, ids::FRIEND_GRANT, &second).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total), .. }) if at == terms.budget.key());
+        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total, _), .. }) if at == terms.budget.key());
     assert_eq!(node.snapshot(), before);
 }
 
@@ -690,8 +691,8 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         initial.revision = Revision(2);
         let policy = &mut initial.policies[0];
         policy.revision.0 += 1;
-        use_https(policy, chat_resource("https://meter.test", 8));
-        policy.https.as_mut().unwrap().accounting =
+        use_http(policy, chat_resource("https://meter.test", 8));
+        policy.http.as_mut().unwrap().accounting =
             crate::model::grant::resource::AccountingProfile::None;
         store
             .configure_resource(policy.clone(), UnixMillis(1000))
@@ -711,7 +712,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         if revoke {
             def.enabled = false;
         } else {
-            def.policies[0].https.as_mut().unwrap().accounting =
+            def.policies[0].http.as_mut().unwrap().accounting =
                 crate::model::grant::resource::AccountingProfile::OpenaiChat;
         }
         if !revoke {
@@ -804,7 +805,7 @@ async fn ownership_recovery_preserves_spent_usage_pending_jobs_and_nonce_history
         &mut store,
         (finished.channel_id, finished_id),
         GrantOutcome::Failed,
-        Usage::Observed(Charge([1, 0, 0, 0, 0])),
+        Usage::Observed(Charge([1, 0, 0, 0, 0, 0])),
         false,
         1000,
     )

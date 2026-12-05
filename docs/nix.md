@@ -253,7 +253,7 @@ the check. Its output holds `lcov.info`, `summary.json` and `summary.txt`.
 
 ## Node home format
 
-This cutover uses `hellas.node.identity.v2`, journal v6 and checkpoint v6.
+This cutover uses `hellas.node.identity.v2`, journal v7 and checkpoint v8.
 Earlier home formats are rejected at the identity marker before journal replay,
 regardless of checkpoint rotation. There is no automatic migration or reset.
 Use a new, separately provisioned home for this greenfield format; retain older

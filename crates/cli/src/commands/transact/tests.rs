@@ -285,9 +285,9 @@ fn fetch_runs_only_under_a_contract_the_buyer_names() {
         &responses,
         serde_json::to_vec(
             &hellas_rpc::FetchContract::new(
-                "openai-responses-0.0.3",
+                "openai-responses-0.0.4",
                 hellas_rpc::FetchSchema::StatelessResponsesV1,
-                "openai-responses-driver-0.0.2",
+                "openai-responses-driver-0.0.3",
                 hellas_rpc::protocol::fetch_contract::FetchEgress::FixedHttps(
                     "https://api.openai.com/v1/responses".into(),
                 ),
@@ -359,7 +359,7 @@ assurance = "producer-signed"
     let policy = hellas_rpc::protocol::invocation::InvocationPolicy {
         admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
             admission: hellas_rpc::protocol::invocation::fetch::FetchAdmission {
-                responses: None,
+                resource: None,
                 contract: contract.clone(),
                 route: hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::open_fetch(
                     false,

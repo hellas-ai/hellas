@@ -102,12 +102,17 @@ pub enum GrantClientError {
     /// that refusal is durable. Never produced by recovery or result delivery.
     #[error("grant admission deadline expired before acceptance")]
     AdmissionExpired,
-    #[error("grant refused: {code:?} (current revision {current_revision})")]
+    #[error("grant refused: {}", match limit {
+        Some(limit) => format!("this request does not fit the limit of {limit}"),
+        None => format!("{code:?} (current revision {current_revision})"),
+    })]
     Refused {
         code: GrantRefusalCode,
         current_revision: u64,
         /// Provider-authenticated status, without a verifiable output transcript.
         terminal: Option<Box<GrantTerminalMetadata>>,
+        /// The budget limit that did not fit.
+        limit: Option<hellas_authority::model::grant::budget::Limit>,
     },
     #[error("an earlier acceptance is unresolved; recover it before proposing more work")]
     RecoveryRequired,
@@ -1616,6 +1621,14 @@ fn refusal_error(
         code,
         current_revision: detail.current_revision,
         terminal: detail.terminal.clone(),
+        limit: detail
+            .limit
+            .as_ref()
+            .map(|limit| {
+                hellas_authority::work_store::grant::refusal::limit_from_wire(limit)
+                    .ok_or(GrantProtocolError::RefusalDetails)
+            })
+            .transpose()?,
     })
 }
 #[cfg(test)]

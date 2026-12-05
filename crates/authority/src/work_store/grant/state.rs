@@ -6,7 +6,7 @@ use super::{
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     ChannelClient,
-    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage},
+    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, Window, overran},
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
@@ -43,14 +43,25 @@ pub struct State {
     pub(super) history: BTreeMap<(GrantId, Revision), GrantDef>,
     pub(super) catalogue: BTreeMap<ResourceId, GrantPolicy>,
     pub(super) resources: BTreeMap<ResourceId, ResourceHealth>,
+    /// Per grant, the UTC day and how many of its jobs that day settled
+    /// without verified usage.
+    unverified: BTreeMap<GrantId, (u64, u16)>,
 }
-/// Three consecutive unknown accounting results quarantine a route. A verified
-/// overrun quarantines immediately; time and grant revisions cannot clear it.
+/// Jobs a grant may settle without verified usage in one UTC day before it
+/// accepts no more until the day ends; a verified job does not reset it.
+/// Until a grant's first such job today, its budget's `max_in_flight` alone
+/// bounds its jobs in flight; after it, each job in flight holds one of the
+/// remaining places. So a grant of concurrency N has at most max(N, this)
+/// unverified jobs per day: N in flight may all fail before the first settles.
+pub const MAX_UNVERIFIED_PER_DAY: u16 = 3;
+/// A verified overrun of the signed output cap quarantines a resource for
+/// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
+/// it. Jobs without verified usage count against their own grant instead
+/// (`MAX_UNVERIFIED_PER_DAY`), so one recipient cannot disable a resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceHealth {
     pub configured: bool,
     pub revision: u64,
-    pub consecutive_faults: u16,
     pub quarantined: bool,
 }
 
@@ -59,7 +70,6 @@ impl Default for ResourceHealth {
         Self {
             configured: true,
             revision: 0,
-            consecutive_faults: 0,
             quarantined: false,
         }
     }
@@ -70,7 +80,7 @@ impl Default for ResourceHealth {
 /// It names the frame format, so a journal written under different semantics
 /// is refused at the boundary instead of being reinterpreted. Bump it with
 /// any change to [`Frame`] or [`Change`] that is not readable as written.
-pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v6";
+pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v7";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Frame {
@@ -114,6 +124,8 @@ pub(super) enum Change {
         client_signature: Signature,
         provider_signature: Signature,
         charge: Charge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_bytes: Option<u64>,
         execution: super::ExecutionRecord,
     },
     Dispatched {
@@ -251,13 +263,10 @@ impl State {
         limits: &[Limit],
     ) -> Result<(), NodeStoreError> {
         for grant in self.grants.values() {
-            if ledger::path(&self.ledger, grant.budget)?.contains(&node)
-                && grant
-                    .policies
-                    .iter()
-                    .any(|p| limits.iter().any(|l| !p.supports(l.meter)))
-            {
-                return Err(GrantError::Limits.into());
+            if ledger::path(&self.ledger, grant.budget)?.contains(&node) {
+                for policy in &grant.policies {
+                    limits.iter().try_for_each(|l| policy.check_limit(l))?;
+                }
             }
         }
         for channel in self.channels.values() {
@@ -267,9 +276,7 @@ impl State {
             if ledger::path(&self.ledger, grant.budget)?.contains(&node) {
                 for job in channel.book.jobs() {
                     let policy = self.policy_for(job.authorization())?;
-                    if limits.iter().any(|l| !policy.supports(l.meter)) {
-                        return Err(GrantError::Limits.into());
-                    }
+                    limits.iter().try_for_each(|l| policy.check_limit(l))?;
                 }
             }
         }
@@ -301,6 +308,7 @@ impl State {
             history: BTreeMap::new(),
             resources: BTreeMap::new(),
             catalogue: BTreeMap::new(),
+            unverified: BTreeMap::new(),
         })
     }
     fn mount(&mut self, grant: GrantId, client: ChannelClient) -> Result<(), NodeStoreError> {
@@ -552,12 +560,10 @@ impl State {
                 self.check_resources(def, def.enabled)?;
                 for id in ledger::path(&self.ledger, def.budget)? {
                     let node = self.ledger.node(id.key()).ok_or(LedgerError::UnknownNode)?;
-                    if def.policies.iter().any(|p| {
+                    for policy in &def.policies {
                         ledger::limits(node.spec())
                             .iter()
-                            .any(|l| !p.supports(l.meter))
-                    }) {
-                        return Err(GrantError::Limits.into());
+                            .try_for_each(|l| policy.check_limit(l))?;
                     }
                 }
                 let fresh = !self.grants.contains_key(&def.id);
@@ -621,6 +627,7 @@ impl State {
                 client_signature,
                 provider_signature,
                 charge,
+                request_bytes,
                 execution,
             } => {
                 let id = grant_work_id(self.network, a);
@@ -633,7 +640,9 @@ impl State {
                         && job.client_signature() == *client_signature
                         && job.provider_signature() == Some(*provider_signature)
                         && self.admissions.get(&id).is_some_and(|record| {
-                            record.accepted == *execution && record.reserved == *charge
+                            record.accepted == *execution
+                                && record.reserved == *charge
+                                && record.request_bytes == *request_bytes
                         })
                     {
                         return Ok(Applied::Redundant);
@@ -643,10 +652,31 @@ impl State {
                 execution.replay(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
+                // Once a job of this grant ended unverified today, each job in
+                // flight may too, so it holds one of the day's remaining places.
+                if !replay {
+                    let settled = self
+                        .unverified
+                        .get(&a.grant_id)
+                        .filter(|(day, _)| *day == Window::Day.id(now.0))
+                        .map_or(0, |(_, count)| usize::from(*count));
+                    if settled > 0 {
+                        let in_flight: usize = self
+                            .channels
+                            .values()
+                            .filter(|c| c.funding.grant == a.grant_id)
+                            .map(|c| c.book.jobs().count())
+                            .sum();
+                        if settled + in_flight >= usize::from(MAX_UNVERIFIED_PER_DAY) {
+                            return Err(GrantError::Unverified.into());
+                        }
+                    }
+                }
                 self.mount(a.grant_id, client)?;
                 verify(client.signer(), *client_signature, id)?;
                 verify(grant_producer(self.provider()?)?, *provider_signature, id)?;
                 if charge.get(Meter::Requests) != 1
+                    || (request_bytes.is_some() && charge.get(Meter::InputTokens) == 0)
                     || self
                         .policy_for(a)?
                         .pricing
@@ -704,6 +734,7 @@ impl State {
                             accepted: execution.clone(),
                             dispatched: None,
                             reserved: *charge,
+                            request_bytes: *request_bytes,
                         },
                     )
                     .is_some()
@@ -872,6 +903,17 @@ impl State {
             .grant(auth.grant_id)
             .ok_or(GrantError::Unauthorized)?
             .budget;
+        if outcome == GrantOutcome::Indeterminate && (fault || usage.is_some()) {
+            let admission = self
+                .admission(channel, work)
+                .ok_or(NodeStoreError::Malformed)?;
+            if !fault
+                || admission.reserved.get(Meter::InputTokens) == 0
+                || usage != admission.recovery_charge()
+            {
+                return Err(NodeStoreError::Malformed);
+            }
+        }
         let usage = usage
             .map(|charge| policy.pricing.settle(charge))
             .transpose()
@@ -887,7 +929,7 @@ impl State {
                         admission.contract.manifest_id() == auth.environment_commitment
                             && (admission.contract.schema()
                                 == hellas_rpc::FetchSchema::StatelessResponsesV1
-                                || policy.https.as_ref().is_some_and(|r| {
+                                || policy.http.as_ref().is_some_and(|r| {
                                     r.accounting
                                         != crate::model::grant::resource::AccountingProfile::None
                                 }))
@@ -910,9 +952,7 @@ impl State {
         } else if !matches!(job.phase(), JobPhase::Running | JobPhase::Streaming) {
             return Err(NodeStoreError::Malformed);
         }
-        if usage.is_some_and(|c| c.get(Meter::Requests) != 1)
-            || (outcome == GrantOutcome::Indeterminate && usage.is_some())
-        {
+        if usage.is_some_and(|c| c.get(Meter::Requests) != 1) {
             return Err(NodeStoreError::Malformed);
         }
         if let Some(r) = &result {
@@ -945,9 +985,10 @@ impl State {
                 .hold(hold)
                 .ok_or(LedgerError::UnknownReservation)?;
             let observed = usage.map_or(Usage::Unknown, Usage::Observed);
-            let Discharged::Charged { overrun } = self.ledger.charge(hold, observed, now.0) else {
+            let Discharged::Charged { .. } = self.ledger.charge(hold, observed, now.0) else {
                 return Err(LedgerError::UnknownReservation.into());
             };
+            let overrun = usage.is_some_and(|actual| overran(actual, reserved));
             // Charged once; the work may still run until its enforceable lifetime ends.
             if outcome == GrantOutcome::Indeterminate {
                 self.ledger
@@ -962,12 +1003,15 @@ impl State {
                 .revision
                 .checked_add(1)
                 .ok_or(NodeStoreError::Malformed)?;
-            if strict_accounting && usage.is_none() && fault {
-                health.consecutive_faults = health.consecutive_faults.saturating_add(1);
-            } else if usage.is_some() {
-                health.consecutive_faults = 0;
+            health.quarantined |= overrun;
+            if strict_accounting && fault {
+                let day = Window::Day.id(now.0);
+                let count = self.unverified.entry(auth.grant_id).or_insert((day, 0));
+                if count.0 != day {
+                    *count = (day, 0);
+                }
+                count.1 = count.1.saturating_add(1);
             }
-            health.quarantined |= overrun || health.consecutive_faults >= 3;
         }
         book.rest_at(JobTerminal {
             proposal: (),
@@ -998,8 +1042,8 @@ fn verify(
 }
 
 /// Snapshots retain accounting, health and enabled/disabled paid policy semantics.
-/// Refuse pre-v6 state even when rotation removed every old frame.
-const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v6";
+/// Refuse pre-v7 state even when rotation removed every old frame.
+const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v8";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -1018,6 +1062,7 @@ pub(super) struct Snapshot {
     ledger: Book,
     history: Vec<GrantDef>,
     resources: Vec<(ResourceId, ResourceHealth)>,
+    unverified: Vec<(GrantId, u64, u16)>,
     catalogue: Vec<GrantPolicy>,
     channels: Vec<StoredChannel>,
     #[serde(with = "super::codec::entries")]
@@ -1058,6 +1103,11 @@ impl State {
             ledger: self.ledger.clone(),
             history: self.history.values().cloned().collect(),
             resources: self.resources.iter().map(|(id, h)| (*id, *h)).collect(),
+            unverified: self
+                .unverified
+                .iter()
+                .map(|(id, (day, count))| (*id, *day, *count))
+                .collect(),
             catalogue: self.catalogue.values().cloned().collect(),
             admissions: self.admissions.clone(),
             channels: self
@@ -1175,6 +1225,13 @@ impl State {
         for (grant, generation) in s.generations {
             if !state.grants.contains_key(&grant)
                 || state.generations.insert(grant, generation).is_some()
+            {
+                return Err(NodeStoreError::Malformed);
+            }
+        }
+        for (id, day, count) in s.unverified {
+            if !state.grants.contains_key(&id)
+                || state.unverified.insert(id, (day, count)).is_some()
             {
                 return Err(NodeStoreError::Malformed);
             }
@@ -1357,12 +1414,9 @@ impl State {
                             .ledger
                             .node(id.key())
                             .ok_or(LedgerError::UnknownNode)?;
-                        if ledger::limits(node.spec())
+                        ledger::limits(node.spec())
                             .iter()
-                            .any(|l| !policy.supports(l.meter))
-                        {
-                            return Err(GrantError::Limits.into());
-                        }
+                            .try_for_each(|l| policy.check_limit(l))?;
                     }
                 }
             }

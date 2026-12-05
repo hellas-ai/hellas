@@ -187,11 +187,19 @@ pub enum TemplateError {
     Model,
     #[error("request settings are outside the resource policy")]
     Settings,
-    #[error("HTTPS origin mismatch")]
+    #[error(transparent)]
+    Fixed(super::responses::Fixed),
+    #[error(
+        "request uses {0}, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
+    )]
+    FeeBearingTool(super::responses::FeeBearingTool),
+    #[error("request origin (scheme, host and port) differs from the resource's")]
     Origin,
-    #[error("HTTPS path or method mismatch")]
+    #[error("request path, query or method is outside the resource")]
     PathMethod,
-    #[error("HTTPS trust roots or pins mismatch")]
+    #[error(
+        "request TLS terms differ from the resource's: HTTPS needs its exact trust roots and pins, plain HTTP has none"
+    )]
     Tls,
     #[error("invalid request headers")]
     Headers,
@@ -199,7 +207,7 @@ pub enum TemplateError {
     GenerationCap,
     #[error("invalid streaming usage request")]
     StreamUsage,
-    #[error("response byte limit exceeds resource ceiling")]
+    #[error("response byte limit differs from what the resource allows")]
     ResponseCap,
     #[error("malformed resource request")]
     Malformed,
@@ -242,25 +250,66 @@ pub struct FetchAdmission {
     pub contract: FetchContract,
     pub route: FetchRoutePolicy,
     pub limits: FetchLimits,
-    /// Owner-approved request shape for a shared Responses resource.
+    /// The owner-approved resource a paid offer is bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responses: Option<super::responses::SharedResponses>,
+    pub resource: Option<Box<SharedResource>>,
+}
+
+/// A resource's identity and request terms committed by a paid offer, so a
+/// buyer is held to the same model, cap, origin and paths as a friend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedResource {
+    #[serde(with = "resource_id")]
+    pub resource: hellas_auth::authority::ResourceId,
+    pub terms: SharedTerms,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedTerms {
+    Responses(super::responses::ResponsesResource),
+    Http(super::http_template::HttpTemplate),
+}
+
+// One canonical spelling survives the internally tagged admission's serde buffer.
+mod resource_id {
+    use hellas_auth::authority::ResourceId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &ResourceId, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ResourceId, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = hellas_auth::hex::parse_lower::<32>(&text).map_err(serde::de::Error::custom)?;
+        Ok(ResourceId(hellas_auth::Digest::from_bytes(bytes)))
+    }
 }
 impl FetchAdmission {
     pub fn validate(&self) -> Result<(), CanonicalDecodeError> {
         self.limits.validate()?;
-        if let Some(resource) = &self.responses {
-            if self.contract.schema() != crate::FetchSchema::StatelessResponsesV1
+        if let Some(resource) = &self.resource {
+            let schema = match resource.terms {
+                SharedTerms::Responses(_) => crate::FetchSchema::StatelessResponsesV1,
+                SharedTerms::Http(_) => crate::FetchSchema::HttpV1,
+            };
+            if self.contract.schema() != schema
                 || !matches!(self.route, FetchRoutePolicy::SealedRoute { .. })
             {
                 return Err(error(
-                    "a Responses resource requires a sealed stateless Responses route",
+                    "a shared resource requires a sealed route of its own schema",
                 ));
             }
-            resource
-                .terms
-                .validate()
-                .map_err(|e| error(e.to_string()))?;
+            match &resource.terms {
+                SharedTerms::Responses(terms) => terms.validate(),
+                #[cfg(feature = "fetch")]
+                SharedTerms::Http(terms) => terms.validate(),
+                #[cfg(not(feature = "fetch"))]
+                SharedTerms::Http(_) => return Err(error("Fetch support is disabled")),
+            }
+            .map_err(|e| error(e.to_string()))?;
         }
         FetchRoutePolicy::from_canonical_body_bytes(&self.route.canonical_body_bytes())?;
         Ok(())
@@ -392,11 +441,18 @@ pub(super) fn check_request(
     {
         return Err(error("Fetch signed route is not admitted"));
     }
-    if let Some(resource) = &admission.responses {
-        resource
-            .terms
-            .matches(input.body.as_bytes())
-            .map_err(|e| error(e.to_string()))?;
+    match admission.resource.as_ref().map(|resource| &resource.terms) {
+        Some(SharedTerms::Responses(terms)) => {
+            terms
+                .matches(input.body.as_bytes())
+                .map_err(|e| error(e.to_string()))?;
+        }
+        Some(SharedTerms::Http(terms)) => {
+            let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())
+                .map_err(|e| error(e.to_string()))?;
+            terms.matches(&request).map_err(|e| error(e.to_string()))?;
+        }
+        None => {}
     }
     if parameters.contract.schema() == FetchSchema::HttpV1 {
         let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())

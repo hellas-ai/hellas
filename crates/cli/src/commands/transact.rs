@@ -1108,6 +1108,7 @@ impl FetchArgs {
     fn request(&self) -> super::CliResult<hellas_rpc::http_fetch::HttpFetchRequest> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use hellas_rpc::http_fetch::*;
+        use hellas_rpc::{HttpTls, HttpTrustRoots};
         let headers = self
             .headers
             .iter()
@@ -1122,7 +1123,7 @@ impl FetchArgs {
             Some(value) => super::read_bounded_regular_file(
                 Path::new(value.strip_prefix('@').context("--data must name @FILE")?),
                 "request body",
-                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES,
+                hellas_rpc::http_fetch::MAX_HTTP_REQUEST_BODY_BYTES,
             )?,
             None => Vec::new(),
         };

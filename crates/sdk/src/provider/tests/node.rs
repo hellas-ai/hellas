@@ -4058,7 +4058,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
             revision: hellas_auth::authority::Revision(1),
             name: "native".into(),
             invocation_policy: work_policy(),
-            https: None,
+            http: None,
             pricing: hellas_authority::model::grant::pricing::Pricing {
                 revision: hellas_auth::authority::Revision(1),
                 rates: None,

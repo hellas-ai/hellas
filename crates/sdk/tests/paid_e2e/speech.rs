@@ -6,6 +6,8 @@ use hellas_gateway::{Presentation, Route, WorkExecutionBackend as _};
 use super::http_fixture::{Mock, Reply, SECRET, access};
 const PATH: &str = "/v1/audio/speech";
 const UPSTREAM: &str = "/v1/text-to-speech/{segment}";
+/// A response cap the shared resource's paid terms can deliver.
+const SPEECH_RESPONSE_BYTES: u32 = 3_000_000;
 
 fn reply(target: &str) -> Reply {
     assert!(target.starts_with("/v1/text-to-speech/"));
@@ -36,7 +38,7 @@ fn route(mock: &Mock) -> Route {
                 adaptor: hellas_adaptors::openai::audio_speech::HostedSpeech {
                     url: format!("{}{UPSTREAM}", mock.origin),
                     tls: mock.tls.clone(),
-                    max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                    max_response_bytes: SPEECH_RESPONSE_BYTES,
                     model_id: "hosted-test".into(),
                     formats: [("wav".into(), "wav-test".into())].into(),
                 },
@@ -191,7 +193,15 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
             let upstream = mock.backend(&[UPSTREAM]);
-            let mut case = paid_fixture_for(runtime, Some(upstream.clone())).await;
+            let mut case = paid_fixture_for(
+                runtime,
+                Some(PaidHttp {
+                    backend: upstream.clone(),
+                    queries: [(UPSTREAM.into(), vec!["output_format=wav-test".into()])].into(),
+                    max_response_bytes: SPEECH_RESPONSE_BYTES,
+                }),
+            )
+            .await;
             let signer = Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap());
             let local_provider = hellas_rpc::provenance::encode_public_key(&signer.public_key());
             let fetch = hellas_sdk::ExecutorGateway::new(

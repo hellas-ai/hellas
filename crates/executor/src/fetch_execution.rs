@@ -83,9 +83,21 @@ impl Projection {
         }
     }
     fn projection_failure(&self, error: crate::FetchAdaptorError) -> FetchProviderFailure {
-        self.failure(FetchProviderError::failed(format!(
-            "fetch projection failed: {error}"
-        )))
+        let failure = FetchProviderError::failed(format!("fetch projection failed: {error}"));
+        if error.is_upstream() {
+            self.upstream_failure(failure)
+        } else {
+            self.failure(failure)
+        }
+    }
+    /// The upstream's own failure: before the first output event it did no
+    /// work and is charged as unavailable.
+    fn upstream_failure(&self, error: FetchProviderError) -> FetchProviderFailure {
+        self.failure(if self.budget.events == 0 {
+            error.before_output()
+        } else {
+            error
+        })
     }
 }
 
@@ -175,7 +187,7 @@ pub(crate) fn project_fetch(
                 .await
             {
                 Some(chunk) => {
-                    let chunk = chunk.map_err(|error| state.failure(error))?;
+                    let chunk = chunk.map_err(|error| state.upstream_failure(error))?;
                     state.pending = state
                         .projector
                         .project(&chunk)
@@ -283,6 +295,92 @@ mod tests {
     fn ok(next: Option<Result<ProjectedFetch, FetchProviderFailure>>) -> ProjectedFetch {
         next.expect("expected projected item")
             .unwrap_or_else(|failure| panic!("{}", failure.error))
+    }
+
+    /// An upstream that fails before any output, by a broken stream or its own
+    /// error event, did no work: each of several such jobs ends unavailable.
+    /// After output, the same failures are evidence against the provider.
+    #[tokio::test]
+    async fn upstream_failures_before_any_output_are_unavailable() {
+        struct Broken(bool);
+        impl FetchProvider for Broken {
+            fn execution_environment(&self) -> ContentId {
+                hellas_channel::test_support::test_responses_contract().manifest_id()
+            }
+            fn run(&self, _: PreparedFetchRequest) -> FetchProviderFuture<'_> {
+                let output = self.0.then(|| Ok(vec![1]));
+                Box::pin(async move {
+                    Ok(FetchProviderResponse {
+                        head: Default::default(),
+                        stream: Box::pin(stream::iter(
+                            output
+                                .into_iter()
+                                .chain([Err(FetchProviderError::failed("stream failed"))]),
+                        )),
+                    })
+                })
+            }
+        }
+        struct ErrorEvent;
+        impl FetchProjector for ErrorEvent {
+            fn begin(
+                &mut self,
+                _: FetchProviderResponseHead,
+            ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+                Ok(vec![])
+            }
+            fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+                match bytes {
+                    b"error" => Err(FetchAdaptorError::upstream("upstream failure")),
+                    _ => Ok(vec![ProjectedFetch::Event(bytes.to_vec())]),
+                }
+            }
+            fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+                Ok(vec![])
+            }
+        }
+        async fn failure(
+            provider: Arc<dyn FetchProvider>,
+            projector: Box<dyn FetchProjector>,
+        ) -> crate::FetchProviderErrorKind {
+            let projected = project_fetch(provider, request(), projector);
+            futures_util::pin_mut!(projected);
+            loop {
+                match projected
+                    .next()
+                    .await
+                    .expect("a failure ends the projection")
+                {
+                    Ok(_) => continue,
+                    Err(failure) => return failure.error.kind(),
+                }
+            }
+        }
+        for output in [false, true] {
+            let expected = if output {
+                crate::FetchProviderErrorKind::Failed
+            } else {
+                crate::FetchProviderErrorKind::Unavailable
+            };
+            let chunks = if output {
+                vec![b"x".to_vec(), b"error".to_vec()]
+            } else {
+                vec![b"error".to_vec()]
+            };
+            let burst = (0..4).map(|_| async {
+                (
+                    failure(Arc::new(Broken(output)), projector(vec![], vec![]).0).await,
+                    failure(provider(chunks.clone()), Box::new(ErrorEvent)).await,
+                )
+            });
+            for kinds in futures_util::future::join_all(burst).await {
+                assert_eq!(
+                    kinds,
+                    (expected, expected),
+                    "output before failure: {output}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -424,7 +522,7 @@ mod tests {
         let mut policy = InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
-                    responses: None,
+                    resource: None,
                     contract: contract.clone(),
                     route: FetchRoutePolicy::sealed_route("http", "fetch").unwrap(),
                     limits: FetchLimits {

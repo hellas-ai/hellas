@@ -322,7 +322,10 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
             responses: ResponsesResource {
                 model: "one".into(),
                 max_output_tokens: 64,
-                settings: Default::default(),
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+                        Default::default(),
+                    ),
             },
         },
     );
@@ -360,7 +363,7 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     assert_eq!(configuration.resources().len(), 3);
     let model = configuration.resource("models").unwrap();
     assert_eq!(model.pricing.rates, Some(vec![]));
-    let paths = model.https.as_ref().unwrap().model_policy.as_ref().unwrap();
+    let paths = model.http.as_ref().unwrap().model_policy.as_ref().unwrap();
     assert_eq!(paths.len(), 3);
     assert!(paths.iter().all(|path| path.models == ["one", "two"]));
     assert_eq!(
@@ -373,7 +376,14 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
         operator.invocation_policy.limits.execution_timeout_ms,
         123_000
     );
-    assert_eq!(operator.invocation_policy.limits.max_output_bytes, 1 << 20);
+    assert_eq!(
+        operator.invocation_policy.limits.max_output_bytes,
+        hellas_rpc::protocol::invocation::responses::ResponsesOutput::for_events(
+            ResponsesLimits::default().max_output_events.get(),
+        )
+        .unwrap()
+        .max_output_bytes
+    );
     let compute = configuration.resource("tiny").unwrap();
     assert_eq!(compute.pricing.rates, Some(vec![]));
     assert_eq!(
@@ -386,8 +396,8 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     let mut explicit = Resource::new(
         "models".into(),
         "models".into(),
-        ResourceKind::Https {
-            https: model.https.clone().unwrap(),
+        ResourceKind::Http {
+            http: model.http.clone().unwrap(),
         },
     );
     explicit.max_job_millis = std::num::NonZeroU64::new(123_000).unwrap();
@@ -492,26 +502,26 @@ async fn scope_account_consent_mismatch_is_rejected() {
     document.resources.push(Resource::new(
         "account".into(),
         "api".into(),
-        ResourceKind::Https {
-            https: hellas_authority::test_support::chat_resource("https://example.com", 8),
+        ResourceKind::Http {
+            http: hellas_authority::test_support::chat_resource("https://example.com", 8),
         },
     ));
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = true;
-    https.paths.push("/health".into());
+    http.account_backed = true;
+    http.paths.push("/health".into());
     document.configuration_for_test(&[]).await.unwrap();
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.paths = vec!["/health".into()];
+    http.paths = vec!["/health".into()];
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = false;
+    http.account_backed = false;
     document.configuration_for_test(&[]).await.unwrap();
 }
 
@@ -587,19 +597,19 @@ async fn segment_templates_are_validated_and_require_account_backing_for_covered
         credentials[0].clone()
     };
     document.validate().unwrap();
-    let mut https = hellas_authority::test_support::chat_resource("https://example.com", 8);
-    https.paths = vec!["/v1/items/default".into()];
-    https.account_backed = false;
+    let mut http = hellas_authority::test_support::chat_resource("https://example.com", 8);
+    http.paths = vec!["/v1/items/default".into()];
+    http.account_backed = false;
     document.resources.push(Resource::new(
         "items".into(),
         "api".into(),
-        ResourceKind::Https { https },
+        ResourceKind::Http { http },
     ));
     assert!(document.configuration_for_test(&[]).await.is_err());
-    let ResourceKind::Https { https } = &mut document.resources[0].kind else {
+    let ResourceKind::Http { http } = &mut document.resources[0].kind else {
         unreachable!()
     };
-    https.account_backed = true;
+    http.account_backed = true;
     document.configuration_for_test(&[]).await.unwrap();
     let BackendKind::Fetch {
         upstream: Upstream::Http { credentials, .. },
@@ -659,4 +669,319 @@ async fn explicit_model_rules_preserve_their_shape_and_advertise_the_backend_ren
             .map(Admission::Compute)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
+    use hellas_rpc::http_fetch::HttpFetchRequest;
+    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_rpc::{HttpTls, HttpTrustRoots};
+    let public = || {
+        Some(HttpTls {
+            roots: HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        })
+    };
+    let request = |url: &str, tls: Option<HttpTls>| HttpFetchRequest {
+        url: format!("{url}/v1/chat/completions"),
+        method: "POST".into(),
+        headers: vec![],
+        body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
+        tls,
+        max_response_bytes: 4096,
+    };
+    // Resource origin, the backend's plain_http_hosts, then a request and what it gets.
+    for (origin, plain, admitted) in [
+        (
+            "https://api.example",
+            vec![],
+            vec![
+                (request("https://api.example", public()), Ok(8)),
+                (
+                    request("http://api.example", None),
+                    Err(TemplateError::Origin),
+                ),
+            ],
+        ),
+        (
+            "http://vllm.lan",
+            vec!["vllm.lan".to_string()],
+            vec![
+                (request("http://vllm.lan", None), Ok(8)),
+                (
+                    request("https://vllm.lan", public()),
+                    Err(TemplateError::Origin),
+                ),
+            ],
+        ),
+        ("http://vllm.lan", vec![], vec![]),
+    ] {
+        let resource = Resource::new(
+            "local".into(),
+            "local".into(),
+            ResourceKind::Http {
+                http: hellas_authority::test_support::chat_resource(origin, 8),
+            },
+        );
+        let configured = resource.fetch_policy(&backend(BackendKind::Fetch {
+            service: "local".into(),
+            method: "request".into(),
+            upstream: Upstream::Http {
+                allowed_hosts: vec!["api.example".into(), "vllm.lan".into()],
+                plain_http_hosts: plain.clone(),
+                allow_private_addresses: false,
+                credentials: vec![],
+            },
+        }));
+        if plain.is_empty() && origin.starts_with("http:") {
+            assert_eq!(
+                configured.err().unwrap().to_string(),
+                "plain HTTP resource host vllm.lan is not one of its backend's plain_http_hosts"
+            );
+            continue;
+        }
+        let http = configured.unwrap().http.unwrap();
+        for (request, expected) in admitted {
+            assert_eq!(
+                http.matches(&request),
+                expected,
+                "{} on {origin}",
+                request.url
+            );
+        }
+    }
+}
+
+/// A Responses resource configured at the protocol's request ceiling admits a
+/// signed body of exactly that size through every bound derived from it, and
+/// the signed-request codec refuses one byte more.
+#[test]
+fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
+    use hellas_rpc::fetch::{FetchProtocolError, MAX_FETCH_REQUEST_BODY_BYTES as CEILING};
+    let resource = Resource::new(
+        "codex".into(),
+        "codex".into(),
+        ResourceKind::Responses {
+            limits: ResponsesLimits {
+                max_request_body_bytes: std::num::NonZeroU32::new(CEILING as u32).unwrap(),
+                ..Default::default()
+            },
+            responses: hellas_rpc::protocol::invocation::responses::ResponsesResource {
+                model: "m".into(),
+                max_output_tokens: 8,
+                settings:
+                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
+                        Default::default(),
+                    ),
+            },
+        },
+    );
+    let policy = resource
+        .fetch_policy(&backend(BackendKind::Fetch {
+            service: "openai".into(),
+            method: "responses".into(),
+            upstream: Upstream::OpenaiResponses { secret: None },
+        }))
+        .unwrap();
+    let body = |size: usize| {
+        let mut body = br#"{"model":"m","max_output_tokens":8,"input":""}"#.to_vec();
+        body.splice(
+            body.len() - 2..body.len() - 2,
+            vec![b'x'; size - body.len()],
+        );
+        body
+    };
+    let at_ceiling = body(CEILING);
+    assert_eq!(
+        policy.responses.as_ref().unwrap().matches(&at_ceiling),
+        Ok(8)
+    );
+    let job = crate::job::Job::fetch(
+        0,
+        hellas_adaptors::openai::responses::fetch::responses_contract().unwrap(),
+        "openai".into(),
+        "responses".into(),
+        at_ceiling,
+        hellas_rpc::Assurance::ProducerSigned,
+    )
+    .unwrap();
+    job.input().admits(&policy.invocation_policy, true).unwrap();
+    let error = hellas_rpc::fetch::build_input_events(
+        "openai",
+        "responses",
+        &body(CEILING + 1),
+        hellas_adaptors::openai::responses::fetch::responses_contract()
+            .unwrap()
+            .manifest_id(),
+        hellas_rpc::Assurance::ProducerSigned,
+        &hellas_auth::ProducerSigningKey::generate(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, FetchProtocolError::RequestBodyLimit { .. }));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "fetch request body contains {} bytes, over the {CEILING}-byte limit",
+            CEILING + 1
+        )
+    );
+}
+
+/// A full-cap answer at the default Responses limits, one token per delta and
+/// half of it one large tool call, streams through the projector and the
+/// executor within the derived bounds and ends verified with its usage.
+#[tokio::test]
+async fn a_full_cap_answer_at_the_default_limits_ends_verified() {
+    use hellas_adaptors::openai::responses::fetch::{
+        OpenAiResponsesAdaptorFactory, responses_contract,
+    };
+    use hellas_rpc::protocol::invocation::responses::{
+        ResponsesResource, ResponsesSettings, force, max_output_cap,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let limits = ResponsesLimits::default();
+    let cap = max_output_cap(limits.max_output_events.get());
+    let backend = backend(BackendKind::Fetch {
+        service: "account".into(),
+        method: "responses".into(),
+        upstream: Upstream::ExternalResponses {
+            contract: responses_contract().unwrap(),
+        },
+    });
+    let resource = Resource::new(
+        "agents".into(),
+        "account".into(),
+        ResourceKind::Responses {
+            responses: ResponsesResource {
+                model: "fixture".into(),
+                max_output_tokens: cap,
+                settings: ResponsesSettings::Unrestricted(Default::default()),
+            },
+            limits,
+        },
+    );
+    let policy = resource.fetch_policy(&backend).unwrap().invocation_policy;
+
+    let request = json!({"model": "fixture", "max_output_tokens": cap, "input": "write the patch"});
+    let mut upstream = request.as_object().unwrap().clone();
+    force(&mut upstream);
+    // One token per delta: text first, then one tool call carrying the rest.
+    let text_tokens = cap / 2;
+    let call_tokens = cap - text_tokens;
+    let message = "msg_68f0c2a1b3d4e5f60718293a4b5c6d7e8f9012345";
+    let call = "fc_68f0c2a1b3d4e5f60718293a4b5c6d7e8f9012345";
+    let mut events = vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "message", "id": message, "role": "assistant", "content": []}}),
+    ];
+    let mut text = String::new();
+    for n in 0..text_tokens {
+        text.push_str(" word");
+        events.push(json!({"type": "response.output_text.delta", "sequence_number": n,
+            "item_id": message, "output_index": 0, "content_index": 0, "delta": " word", "logprobs": []}));
+    }
+    events.push(
+        json!({"type": "response.output_item.done", "output_index": 0,
+        "item": {"type": "message", "id": message, "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}}),
+    );
+    events.push(json!({"type": "response.output_item.added", "output_index": 1,
+        "item": {"type": "function_call", "id": call, "call_id": "call_1", "name": "apply_patch", "arguments": ""}}));
+    let mut arguments = String::new();
+    for n in 0..call_tokens {
+        let delta = match n {
+            0 => "{\"patch\":\"",
+            n if n == call_tokens - 1 => "\"}",
+            _ => "ab\\n",
+        };
+        arguments.push_str(delta);
+        events.push(
+            json!({"type": "response.function_call_arguments.delta", "sequence_number": n,
+            "item_id": call, "output_index": 1, "delta": delta}),
+        );
+    }
+    let item = json!({"type": "function_call", "id": call, "call_id": "call_1",
+        "name": "apply_patch", "arguments": arguments});
+    events.push(json!({"type": "response.output_item.done", "output_index": 1, "item": item}));
+    events.push(json!({"type": "response.completed", "response": {
+        "output": [{"type": "message", "id": message, "content": [{"type": "output_text", "text": text}]}, item],
+        "usage": {"input_tokens": 9, "output_tokens": cap, "total_tokens": 9 + u64::from(cap)}}}));
+    let stream: Vec<u8> = events
+        .iter()
+        .flat_map(|event| format!("data: {event}\n\n").into_bytes())
+        .collect();
+    assert!(stream.len() <= hellas_adaptors::MAX_SSE_RESPONSE_BYTES);
+
+    let provider = Arc::new(hellas_executor::MockFetchProvider::new(
+        responses_contract().unwrap().manifest_id(),
+    ));
+    provider.insert(
+        "account",
+        "responses",
+        serde_json::to_vec(&upstream).unwrap(),
+        stream.chunks(64 * 1024).map(<[u8]>::to_vec),
+    );
+    let open = move |_: &crate::FetchRoute, _: &hellas_rpc::FetchContract| {
+        Ok(crate::FetchRouteEntry::new(
+            provider.clone(),
+            Arc::new(OpenAiResponsesAdaptorFactory::new()?),
+            Default::default(),
+        )?)
+    };
+    let signer = Arc::new(hellas_auth::ProducerSigningKey::generate());
+    let context = hellas_channel::test_support::context();
+    let ready = backend
+        .open_fetch(
+            signer.clone(),
+            hellas_channel::test_support::context(),
+            Some(&open),
+        )
+        .await
+        .unwrap();
+    let crate::gateway_work::BackendState::Fetch { execution, .. } = ready.state else {
+        panic!("a Fetch backend")
+    };
+    let input = crate::gateway_work::WorkRequest::Fetch(hellas_gateway::WorkFetchRequest {
+        service: "account".into(),
+        method: "responses".into(),
+        body: serde_json::to_vec(&request).unwrap(),
+    })
+    .admitted(
+        &policy,
+        Default::default(),
+        hellas_rpc::Assurance::ProducerSigned,
+        true,
+    )
+    .unwrap();
+    let completed = crate::execution::local::run(
+        &execution,
+        input.content(),
+        &input,
+        &policy,
+        &signer,
+        &context,
+        None,
+        &crate::execution::stop_on(std::future::pending()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let output = hellas_rpc::protocol::invocation::fetch::decode_output(
+        &completed.output,
+        &signer.public_key(),
+    )
+    .unwrap();
+    let (payloads, terminal) = output.output_event_payloads();
+    assert_eq!(
+        payloads.len() as u32,
+        cap + 2,
+        "deltas, the call's start and end"
+    );
+    assert!(matches!(
+        hellas_rpc::fetch::decode_fetch_terminal_payload(terminal).unwrap(),
+        hellas_rpc::fetch::FetchTerminalPayload::Finished { usage: Some(usage), .. }
+            if usage.output_tokens == Some(u64::from(cap))
+    ));
 }
