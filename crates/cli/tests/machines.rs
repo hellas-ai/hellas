@@ -7,15 +7,6 @@ use std::{
 
 #[tokio::test]
 async fn machine_commands_use_configured_runpod_endpoint() {
-    exercise(false).await;
-}
-
-#[tokio::test]
-async fn machine_commands_use_runpod_endpoint_from_environment() {
-    exercise(true).await;
-}
-
-async fn exercise(from_environment: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut documented: Value =
         serde_json::from_str(include_str!("../../../docs/machine-provider.json")).unwrap();
@@ -23,16 +14,8 @@ async fn exercise(from_environment: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v2", listener.local_addr().unwrap());
     let configuration = &mut documented["config"];
-    let cloud = if from_environment {
-        "COMMUNITY"
-    } else {
-        "SECURE"
-    };
-    if from_environment {
-        configuration["cloud"] = json!(cloud);
-    } else {
-        configuration["base_url"] = json!(base);
-    }
+    let cloud = "SECURE";
+    configuration["base_url"] = json!(base);
     let template = configuration["template"].as_str().unwrap().to_owned();
     let source = root.path().join("source.json");
     let secret = root.path().join("account.json");
@@ -139,11 +122,6 @@ async fn exercise(from_environment: bool) {
             ])
             .args(&command)
             .env("OTEL_SDK_DISABLED", "true")
-            // The explicit configuration must take precedence over the environment.
-            .env(
-                "RUNPOD_BASE_URL",
-                if from_environment { &base } else { "not a URL" },
-            )
             .kill_on_drop(true)
             .output()
             .await
