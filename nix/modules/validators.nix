@@ -271,6 +271,14 @@ let
             this validator's chain state once when it changes.
           '';
         };
+        durability = mkOption {
+          type = types.enum [
+            "crash"
+            "power"
+          ];
+          default = "power";
+          description = "Passed as --durability. Power flushes consensus and execution storage to the device, so a host crash or power loss cannot roll back a vote this validator already sent. Crash survives only process crashes.";
+        };
         home = mkOption {
           type = types.nullOr (types.strMatching "/.*");
           default = null;
@@ -465,7 +473,7 @@ in
                 startLimitBurst = 5;
                 startLimitIntervalSec = 60;
                 serviceConfig = {
-                  ExecStart = "${getExe validator.package} --home ${escapeShellArg home} chain validator run --config ${configFile}${chainArgs}";
+                  ExecStart = "${getExe validator.package} --home ${escapeShellArg home} --durability ${validator.durability} chain validator run --config ${configFile}${chainArgs}";
                   Type = "simple";
                   Restart = "on-failure";
                   RestartSec = 5;
