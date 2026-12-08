@@ -52,14 +52,6 @@ pub fn verify_software_enrollment(provider: &ProviderEnrollmentBundle) -> Result
     )
     .map_err(|_| GrantError::Signature)
 }
-/// Canonical, bounded contact card bytes.
-pub fn encode_contact_card(card: &ContactCard) -> Result<Vec<u8>, GrantError> {
-    let bytes = canonical_dag_cbor(card).map_err(|_| GrantError::Malformed)?;
-    if bytes.len() > MAX_CONTACT_CARD_BYTES {
-        return Err(GrantError::Malformed);
-    }
-    Ok(bytes)
-}
 /// A canonical card whose passkey assertion verifies.
 pub fn decode_contact_card(bytes: &[u8]) -> Result<ContactCard, GrantError> {
     decode_canonical_bounded(bytes, MAX_CONTACT_CARD_BYTES).map_err(|_| GrantError::Malformed)

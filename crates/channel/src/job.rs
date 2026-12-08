@@ -409,23 +409,6 @@ pub fn paid_terminal_result(
     )
 }
 
-pub fn check_grant_result(
-    context: &WorkContext,
-    work: Digest,
-    binding: &JobInputBinding,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-    result: &WorkResult,
-) -> Result<(), PaidWorkError> {
-    if grant_terminal_result(context, work, binding, policy, input, events)? != *result {
-        return Err(PaidWorkError::Mismatch {
-            field: "result against its transcript",
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;
 

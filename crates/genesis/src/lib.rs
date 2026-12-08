@@ -132,12 +132,6 @@ pub fn known_network(selector: &str) -> Option<&'static KnownNetwork> {
         .find(|network| network.name == selector || network.id == selector)
 }
 
-/// The short names a caller may pass, for help text and error messages.
-#[must_use]
-pub fn known_network_names() -> Vec<&'static str> {
-    KNOWN_NETWORKS.iter().map(|network| network.name).collect()
-}
-
 const PUBLIC_KEY_HEX_BYTES: usize = 64;
 const MAX_NETWORK_ID_BYTES: usize = 63;
 const MAX_LABEL_BYTES: usize = 63;

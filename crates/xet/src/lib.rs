@@ -37,8 +37,6 @@ pub const INTERNAL_NODE_KEY: [u8; 32] = [
     199, 109, 210, 248, 99, 82, 230, 74, 83, 113, 63,
 ];
 
-/// Target chunk size in bytes.
-pub const TARGET_CHUNK_SIZE: usize = 64 * 1024;
 /// Minimum non-final chunk size in bytes.
 pub const MIN_CHUNK_SIZE: usize = 8 * 1024;
 /// Maximum chunk size in bytes.

@@ -78,10 +78,6 @@ impl ExecutorSpawnConfig {
             gpu_config: None,
         }
     }
-    /// Whether this build executes Compute; without it, Fetch only.
-    pub fn supports_compute(&self) -> bool {
-        cfg!(feature = "compute")
-    }
 }
 pub struct Executor {
     config: ExecutorSpawnConfig,
@@ -252,8 +248,8 @@ impl ExecutorHandle {
                 let executor = self.inner.clone();
                 let physical = running.clone();
                 let control = cancel.clone();
-                // The execution timeout starts when the module load starts:
-                // compiling is bounded only by the grant (Decision 41).
+                // The execution timeout starts when the module load starts;
+                // compiling has no deadline and is bounded only by the grant.
                 let (load_starts, load_started) = tokio::sync::oneshot::channel();
                 let mut task = tokio::spawn(async move {
                     let opened = {

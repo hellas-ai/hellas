@@ -47,7 +47,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct NodeControl {
     node: NodeCoordinator,
-    work: Option<hellas_authority::grant_service::WorkAdministration>,
     core: Option<Weak<crate::daemon::Core>>,
     content: Option<hellas_store::content::DiskStore>,
     local_slots: Arc<Semaphore>,
@@ -65,7 +64,6 @@ impl NodeControl {
     pub fn new(node: NodeCoordinator) -> Self {
         Self {
             node,
-            work: None,
             core: None,
             content: None,
             local_slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -95,20 +93,12 @@ impl NodeControl {
     fn session(&self, session: AuthenticatedSession, binding: Digest) -> ControlSession {
         ControlSession {
             node: self.node.clone(),
-            work: self.work.clone(),
             core: self.core.clone(),
             content: self.content.clone(),
             session: Arc::new(session),
             binding,
             failed: tokio::sync::watch::channel(None).0,
         }
-    }
-
-    /// Compose Work control and authentication from one writer, never two node handles.
-    pub fn with_work(work: hellas_authority::grant_service::WorkAdministration) -> Self {
-        let mut control = Self::new(work.node());
-        control.work = Some(work);
-        control
     }
 
     /// Enable only the explicitly admitted remote endpoints. The hosting endpoint
@@ -515,7 +505,6 @@ impl Drop for CloseConnection {
 #[derive(Clone)]
 struct ControlSession {
     node: NodeCoordinator,
-    work: Option<hellas_authority::grant_service::WorkAdministration>,
     core: Option<Weak<crate::daemon::Core>>,
     content: Option<hellas_store::content::DiskStore>,
     session: Arc<AuthenticatedSession>,
@@ -606,11 +595,10 @@ impl HostControlHandler for ControlSession {
             return Err(invalid());
         }
         let core = self.core.as_ref().and_then(Weak::upgrade);
-        let work = match &core {
-            Some(core) => core.administration(),
-            None => self.work.clone(),
-        }
-        .ok_or_else(unsupported)?;
+        let work = core
+            .as_ref()
+            .and_then(|core| core.administration())
+            .ok_or_else(unsupported)?;
         let command = decode_bounded(&request.command, MAX_COMMAND_BYTES).map_err(|_| invalid())?;
         let result = work
             .execute(caller, grant_id(&request.authorization)?, command)

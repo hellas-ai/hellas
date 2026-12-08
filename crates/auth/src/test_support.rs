@@ -105,7 +105,6 @@ pub mod ids {
     pub const AGENT_GRANT: GrantId = GrantId([4; 16]);
     pub const PROVIDER_GRANT: GrantId = GrantId([5; 16]);
     pub const STRANGER_GRANT: GrantId = GrantId([6; 16]);
-    pub const REPLACEMENT: GrantId = GrantId([7; 16]);
     pub const EXECUTION: GrantId = GrantId([8; 16]);
     pub const CANDIDATE: GrantId = GrantId([9; 16]);
     pub const MISSING: GrantId = GrantId([99; 16]);

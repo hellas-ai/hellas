@@ -9,9 +9,7 @@ pub mod swarm;
 
 pub use pool::{Pool, PoolError, PoolOptions};
 pub use stream::{IrohRecvHalf, IrohSendHalf, IrohStream};
-pub use swarm::{
-    DiscoveredPeer, Discovery, Peer, PeerExchangeBackend, ServiceRegistry, StaticBackend,
-};
+pub use swarm::{DiscoveredPeer, Discovery, Peer, PeerExchangeBackend, ServiceRegistry};
 pub use transport::{IrohTransport, IrohTransportError, OPEN_EXPORTER_LABEL, OPEN_EXPORTER_LEN};
 
 /// Run fallible setup on an endpoint the caller bound. On error the caller

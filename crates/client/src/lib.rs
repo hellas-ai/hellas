@@ -1,5 +1,4 @@
-//! Reusable Hellas client orchestration. The optional `local` backend embeds
-//! an executor; transport-neutral verification does not depend on that backend.
+//! Reusable Hellas client orchestration.
 
 mod error;
 #[cfg(feature = "iroh")]
@@ -19,37 +18,3 @@ pub use hellas_attestation::ApplePolicy;
 pub use iroh::{
     ProviderAddress, ProviderAddressError, ProviderTrustAnchor, RemoteNodeTarget, confidential_open,
 };
-
-/// Client capabilities shared by local and transport-specific orchestration.
-#[derive(Clone)]
-pub struct ExecutionRuntime<L = ()> {
-    local: Option<L>,
-    #[cfg(feature = "iroh")]
-    remote: Option<iroh::RemoteRpc>,
-}
-
-impl<L> Default for ExecutionRuntime<L> {
-    fn default() -> Self {
-        Self {
-            local: None,
-            #[cfg(feature = "iroh")]
-            remote: None,
-        }
-    }
-}
-
-impl<L> ExecutionRuntime<L> {
-    /// Construct a runtime with an in-process client supplied by the caller.
-    pub fn local(local: L) -> Self {
-        Self {
-            local: Some(local),
-            #[cfg(feature = "iroh")]
-            remote: None,
-        }
-    }
-
-    /// Borrow the caller-supplied in-process client, if configured.
-    pub fn local_state(&self) -> Option<&L> {
-        self.local.as_ref()
-    }
-}

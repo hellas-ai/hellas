@@ -47,12 +47,6 @@ impl ServiceRegistry {
         self
     }
 
-    /// Add a pre-wrapped `Arc<dyn Discovery>` backend.
-    pub fn add_shared(&mut self, backend: Arc<dyn Discovery>) -> &mut Self {
-        self.backends.push(backend);
-        self
-    }
-
     /// Set default pool options used for service-scoped connection reuse.
     ///
     /// Existing cached pools are retained; the new options apply to pools

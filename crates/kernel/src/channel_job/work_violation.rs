@@ -29,11 +29,6 @@ pub enum WorkViolationKind {
     TermsViolation,
 }
 
-impl WorkViolationKind {
-    /// Reserved discriminant for Catena evidence. Decoding this value fails.
-    pub const RESERVED_CATENA_TAG: u8 = 2;
-}
-
 /// Canonical records and signatures submitted against a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorkViolation {

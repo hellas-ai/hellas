@@ -3,7 +3,7 @@
 use ::iroh::EndpointId;
 use tokio::sync::broadcast;
 
-use super::peers::{self, PeerFeedSpec, Scope};
+use super::peers::{self, PeerFeedSpec};
 
 /// A peer as emitted by a discovery backend.
 #[derive(Debug, Clone)]
@@ -92,67 +92,8 @@ pub trait Discovery: 'static {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in backends: static, peer-exchange.
+// Built-in backend: peer-exchange.
 // ---------------------------------------------------------------------------
-
-/// Static peer data used to build a finite feed per request.
-#[derive(Clone)]
-struct StaticSpec {
-    peers: Vec<EndpointId>,
-    priority: u8,
-    trust: u8,
-    scope: Scope,
-}
-
-/// Static peer list discovery backend.
-#[derive(Clone, Default)]
-pub struct StaticBackend {
-    specs: Vec<StaticSpec>,
-}
-
-impl StaticBackend {
-    /// Create an empty static backend.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { specs: Vec::new() }
-    }
-
-    /// Add a group of static peers.
-    #[must_use]
-    pub fn add_peers<I>(mut self, scope: Scope, priority: u8, trust: u8, peers: I) -> Self
-    where
-        I: IntoIterator<Item = EndpointId>,
-    {
-        let peers: Vec<_> = peers.into_iter().collect();
-        self.specs.push(StaticSpec {
-            peers,
-            priority,
-            trust,
-            scope,
-        });
-        self
-    }
-}
-
-impl Discovery for StaticBackend {
-    fn name(&self) -> &'static str {
-        "static"
-    }
-
-    fn feeds(&self, _alpn: &[u8]) -> Vec<PeerFeedSpec> {
-        self.specs
-            .iter()
-            .map(|spec| {
-                peers::static_feed(
-                    spec.peers.clone(),
-                    spec.priority,
-                    spec.trust,
-                    spec.scope.clone(),
-                )
-            })
-            .collect()
-    }
-}
 
 /// Peer-exchange discovery backend (learns peers from connected peers).
 #[derive(Clone)]

@@ -448,15 +448,13 @@ const SPIN: &str = r#"(theory type nat {
   [.result]))
 "#;
 
-/// Manual Strix evidence (plan-v4 §6 GPU variant, 8c): an unseen program
-/// compiled by the compile child runs in a SafeRuntime worker (41 → 42); a
-/// 2³²-step fold is cancelled, its worker process is gone, and the next job
-/// succeeds on a respawned worker. Run on a gfx1151 host from the repo root.
-/// It uses the `.#rocm` toolkit from the default shell, without
-/// `LD_LIBRARY_PATH`, because that toolkit's `lib` ships its own glibc:
+/// Manual HIP check: an unseen program compiled by the compile child runs in a
+/// SafeRuntime worker (41 → 42); a 2³²-step fold is cancelled, its worker
+/// process is gone, and the next job succeeds on a respawned worker. Run on a
+/// gfx1151 host from the repo root; the `rocm` shell exports the toolkit paths:
 ///
 /// ```sh
-/// R=$(nix eval --raw .#devShells.x86_64-linux.rocm --apply 's: toString (builtins.filter (p: p.name == "hellas-rocm-toolkit") s.nativeBuildInputs)') && nix develop -c env -u LD_LIBRARY_PATH ROCM_PATH=$R bash -c "PATH=\$PATH:$R/bin cargo test -p hellas-executor --lib catena::tests::hip_unseen_program_and_kill_respawn -- --ignored --nocapture"
+/// nix develop .#rocm -c cargo test -p hellas-executor --features compute --lib catena::tests::hip_unseen_program_and_kill_respawn -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "needs a HIP device; run manually on Strix"]

@@ -981,10 +981,9 @@ where
 
             // `response_worker_ms`: the wait for one of the four workers, plus
             // the decode and the handler that worker then runs. The queueing is
-            // deliberately inside it — under the load §4 measures at, waiting
-            // for a worker *is* most of what a response costs — and the encode
-            // and send after it are deliberately outside, being transport
-            // rather than worker.
+            // inside it because under load, waiting for a worker is most of
+            // what a response costs. The encode and send after it are outside
+            // because they are transport, not worker.
             let worked = Timing::start();
             let _worker = route.workers.acquire().await;
             if let Some(status) =
@@ -2407,11 +2406,10 @@ mod streaming_call_tests {
     /// Each dispatch through either bounded route is its own worker
     /// sample, and a request refused for want of a permit is none.
     ///
-    /// §4 adds `response_worker_ms` and `general_worker_ms` to a
-    /// validator's RPC, and maximises the sum over six validators. The
-    /// maximum is the reader's arithmetic: one node emits one sample per
-    /// request it actually worked on, and a request that never reached a
-    /// worker is not a worker that was slow.
+    /// A reader adds `response_worker_ms` and `general_worker_ms` to a
+    /// validator's RPC time and takes the maximum over validators, so one
+    /// node emits one sample per request it actually worked on. A request
+    /// that never reached a worker is not a slow worker.
     #[tokio::test]
     async fn each_bounded_route_samples_the_work_it_did_and_not_the_work_it_refused() {
         use crate::observe::Samples;

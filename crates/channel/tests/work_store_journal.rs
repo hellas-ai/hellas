@@ -1,4 +1,4 @@
-//! The measurement seams §4's budgets are made of.
+//! Timing samples emitted by the work-store journal.
 
 use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind};
 use hellas_private::StoreLocation;
@@ -45,10 +45,8 @@ const fn measured_id() -> JournalId {
 /// Every append is one `append_commit_ms`, every rotation is one
 /// `rotation_tail_ms`, and neither is ever a summary of the other.
 ///
-/// §4 divides a lower tail by a block time, and a lower tail cannot be
-/// recovered from a mean — so what this pins is not that a number was
-/// emitted but that *each piece of work* emitted its own, distinguishable
-/// from the others by the sequence it occupied. Four appends and one
+/// Readers need tail latencies, which cannot be recovered from a mean, so
+/// each piece of work must emit its own sample. Four appends and one
 /// rotation are four samples and one, never one of each carrying a count.
 #[tokio::test]
 async fn each_append_and_each_rotation_is_its_own_sample() {

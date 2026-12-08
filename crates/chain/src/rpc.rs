@@ -218,10 +218,9 @@ impl LocalLightClient {
         batch.load(&reader, network, incoming_edge).await?;
 
         let verifier = crate::execution::ChainVerifier::new();
-        // `validation_ms`: the extracted response validator, the one §4
-        // adds to a validator's RPC and its worker. Both an admitted and
-        // a rejected response paid for it, so both are sampled — the
-        // rejection is validation that ran, not validation that did not.
+        // `validation_ms`: the extracted response validator. An admitted and
+        // a rejected response both paid for it, so both are sampled; the
+        // rejection is validation that ran.
         let validated = Timing::start();
         let admissible = response.validate(context, &verifier, &batch).is_ok();
         if let Some(ms) = validated.ms() {

@@ -451,9 +451,9 @@ impl Journal {
     }
 
     /// Emits `restart_replay_ms_at_cap` for the open that produced this
-    /// handle and the replay its caller then ran. The store calls it,
-    /// because §4 measures a process reaching the state it left: the read
-    /// plus the caller's decode, signature checks and transitions.
+    /// handle and the replay its caller then ran. The store calls it so the
+    /// sample covers a restarted process reaching the state it left: the
+    /// read plus the caller's decode, signature checks and transitions.
     pub fn observe_replay(&self, timing: Timing, records: usize) {
         if let Some(ms) = timing.ms() {
             tracing::event!(
