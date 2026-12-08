@@ -400,20 +400,6 @@ impl NodeCoordinator {
         )
         .await
     }
-    pub async fn content_read_for_session(
-        &self,
-        session: std::sync::Arc<hellas_auth::authority::AuthenticatedSession>,
-        binding: hellas_auth::Digest,
-        authorization: hellas_auth::authority::GrantId,
-        root: hellas_rpc::ContentId,
-    ) -> Result<(Scope, hellas_wire::WriteAuthority), NodeStoreError> {
-        self.bind_content(
-            Access::for_session(session, binding, authorization),
-            Scope::grant([root]),
-            READ,
-        )
-        .await
-    }
     async fn bind_content(
         &self,
         access: Access,

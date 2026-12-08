@@ -78,10 +78,6 @@ impl ExecutorSpawnConfig {
             gpu_config: None,
         }
     }
-    /// Whether this build executes Compute; without it, Fetch only.
-    pub fn supports_compute(&self) -> bool {
-        cfg!(feature = "compute")
-    }
 }
 pub struct Executor {
     config: ExecutorSpawnConfig,

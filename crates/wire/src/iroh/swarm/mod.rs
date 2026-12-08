@@ -6,7 +6,7 @@
 //!
 //! ## Backends
 //!
-//! * `StaticBackend` and `PeerExchangeBackend` — always available.
+//! * `PeerExchangeBackend` — always available.
 //! * `DhtBackend` (`discovery-dht`) — mainline-DHT shard buckets with
 //!   signed service ads.
 //! * `MdnsBackend` (`discovery-mdns`) — local-network discovery via the
@@ -23,7 +23,7 @@ pub mod dht;
 #[cfg(feature = "discovery-mdns")]
 pub mod mdns;
 
-pub use discovery::{DiscoveredPeer, Discovery, Peer, PeerExchangeBackend, StaticBackend};
+pub use discovery::{DiscoveredPeer, Discovery, Peer, PeerExchangeBackend};
 pub use engine::SwarmEngine;
 pub use peers::{PeerFeed, PeerFeedSpec, Scope};
 pub use registry::ServiceRegistry;

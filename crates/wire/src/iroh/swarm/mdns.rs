@@ -135,17 +135,6 @@ impl MdnsBackend {
         }
     }
 
-    /// Create an mDNS backend from an `Arc`-shared discovery instance.
-    #[must_use]
-    pub fn with_arc(mdns: Arc<MdnsAddressLookup>) -> Self {
-        Self {
-            mdns,
-            priority: 50,
-            trust: 200,
-            ready: None,
-        }
-    }
-
     /// Notify when the first discovery feed has subscribed to mDNS events.
     #[must_use]
     pub fn notify_subscribed(mut self, ready: tokio::sync::watch::Sender<bool>) -> Self {

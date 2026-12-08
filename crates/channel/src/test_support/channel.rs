@@ -24,8 +24,8 @@ use crate::model::work::{PaidChannelPolicy, private_policy_commitment};
 use crate::work_store::{ChannelRecord, ChannelStore, SetupOrigin};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
-    BlockHeight, Decode as _, Edge, EdgeId, EdgeValues, Fees, NetworkId, Parties, PartyKeys,
-    Secp256k1Signer, Secp256k1Verifier,
+    BlockHeight, Decode as _, Edge, EdgeId, Fees, NetworkId, Parties, PartyKeys, Secp256k1Signer,
+    Secp256k1Verifier,
 };
 use hellas_rpc::protocol::invocation::{
     self, Admission, Artifact, InvocationInput, InvocationPolicy, InvocationRequest, Limits,
@@ -217,15 +217,6 @@ pub fn channel_policy() -> PaidChannelPolicy {
     credit_policy(CREDIT_LIMIT, CREDIT_LIMIT)
 }
 
-pub const TEST_MIN_TIMING: ChannelTiming = ChannelTiming {
-    admission: 1,
-    dispatch: 1,
-    delivery: 1,
-    grace: 1,
-    response: 4,
-    filing: 1,
-    evidence: 4,
-};
 pub const TEST_TIMING: ChannelTiming = ChannelTiming {
     admission: 40,
     dispatch: 48,
@@ -312,10 +303,6 @@ pub fn setup_revisions() -> [crate::model::bundle::ChannelSetup; 3] {
         .sign(Side::B, consent(&a, Side::B, provider()))
         .unwrap();
     [offer, a, b]
-}
-
-pub fn payment_values() -> EdgeValues {
-    EdgeValues::new(PAYMENT_VALUE, 0, Fees::ZERO)
 }
 
 pub fn origin() -> SetupOrigin {
@@ -1087,33 +1074,6 @@ pub async fn open_setup_store(
     crate::work_store::SetupStore::open(&location, network, edge, side, &Secp256k1Verifier::new())
         .await
         .expect("the setup journal opens")
-}
-
-/// Drive the same three signed revisions while each caller keeps its own terms.
-pub async fn finish_setup(
-    service: &crate::work_handshake::SetupService,
-    caller: &mut crate::work_handshake::SetupEndpoint,
-    edge: EdgeId,
-) {
-    let proposal = exchange_setup(service, edge, Vec::new()).await;
-    caller
-        .import(&proposal)
-        .await
-        .expect("side A imports the channel proposal");
-    caller
-        .propose_payment()
-        .await
-        .expect("the client proposes its payment");
-    let offered = caller
-        .state()
-        .bundle_bytes()
-        .map(<[u8]>::to_vec)
-        .expect("the client holds revision 2");
-    let countersigned = exchange_setup(service, edge, offered).await;
-    caller
-        .import(&countersigned)
-        .await
-        .expect("the client imports the countersigned payment");
 }
 
 /// A Fetch invocation on the same financial channel, with ephemeral content.

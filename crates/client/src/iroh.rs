@@ -1,6 +1,6 @@
 //! Native transport discovery and connection-bound provider authentication.
 use crate::error::ClientContext;
-use crate::{ClientError, ClientResult, ExecutionRuntime};
+use crate::{ClientError, ClientResult};
 use hellas_attestation::{
     AnchorTime, AppleCredential, ApplePolicy, AssertionCounterStore, RegisteredAppleCredential,
     apple_app_attest_root_ca,
@@ -178,13 +178,6 @@ impl RemoteNodeTarget {
     }
 }
 
-/// Bound endpoint plus the per-service registry and connection pools built on it.
-#[derive(Clone)]
-pub struct RemoteRpc {
-    endpoint: ::iroh::Endpoint,
-    registry: ServiceRegistry,
-}
-
 /// Client discovery registry and its peer-exchange ingestion handle.
 pub struct ClientDiscovery {
     pub registry: ServiceRegistry,
@@ -192,71 +185,7 @@ pub struct ClientDiscovery {
     pub mdns_subscribed: Result<tokio::sync::watch::Receiver<bool>, String>,
 }
 
-impl<L> ExecutionRuntime<L> {
-    /// Bind a remote-capable runtime keyed by `secret_key`.
-    pub async fn remote(secret_key: ::iroh::SecretKey) -> ClientResult<Self> {
-        Self::default().with_remote(secret_key).await
-    }
-
-    /// Add a bound iroh endpoint and service registry to this runtime.
-    pub async fn with_remote(mut self, secret_key: ::iroh::SecretKey) -> ClientResult<Self> {
-        let endpoint = ::iroh::Endpoint::builder(::iroh::endpoint::presets::N0)
-            .secret_key(secret_key)
-            .bind()
-            .await
-            .client_context("failed to bind iroh endpoint for ExecutionRuntime")?;
-        let discovery = build_client_registry(&endpoint).map_err(|source| {
-            ClientError::protocol(format!("failed to configure service discovery: {source:#}"))
-        })?;
-        self.remote = Some(RemoteRpc {
-            endpoint,
-            registry: discovery.registry,
-        });
-        Ok(self)
-    }
-
-    /// Gracefully close the client endpoint after a finite remote operation.
-    /// Long-lived callers such as the HTTP gateway keep their runtime instead.
-    pub async fn close_remote(&self) {
-        if let Some(remote) = &self.remote {
-            remote.endpoint.close().await;
-        }
-    }
-
-    /// Access the discovery registry configured for remote dispatch.
-    pub fn remote_registry(&self) -> ClientResult<&ServiceRegistry> {
-        self.remote
-            .as_ref()
-            .map(|remote| &remote.registry)
-            .ok_or_else(remote_unavailable)
-    }
-
-    /// Dial one service through its shared connection pool.
-    pub async fn remote_transport<S: ServiceMarker>(
-        &self,
-        target: &RemoteNodeTarget,
-    ) -> ClientResult<IrohTransport> {
-        let registry = self.remote_registry()?;
-        registry
-            .pool::<S>()
-            .transport(target.addr.clone())
-            .await
-            .map_err(|source| {
-                ClientError::source(
-                    format!("failed to dial {} on {}", S::ALPN, target.node_id()),
-                    source,
-                )
-            })
-    }
-}
-
-fn remote_unavailable() -> ClientError {
-    ClientError::protocol(
-        "remote dispatch on a local-only runtime; construct via ExecutionRuntime::remote(...)",
-    )
-}
-
-/// Build the native discovery registry shared by clients and the monitor.
+/// Build the native client discovery registry.
 pub fn build_client_registry(endpoint: &::iroh::Endpoint) -> ClientResult<ClientDiscovery> {
     let dht = DhtBackend::new(endpoint).client_context("failed to start DHT discovery")?;
     let peer_exchange = PeerExchangeBackend::new();

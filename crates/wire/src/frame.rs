@@ -125,14 +125,6 @@ pub enum FrameError {
 // Frame on the wire is `[kind: u8] [body...]`. Mux transports prepend
 // `[stream_id: u16 BE] [gen: u16 BE] [length: varint]` outside this.
 
-pub fn encode_body_bytes(payload: Bytes) -> Bytes {
-    // Body's body is just the payload — kind byte + payload bytes. Caller
-    // is expected to prepend the kind byte. We expose this helper for
-    // zero-copy assembly at the transport layer; see encode_frame for
-    // the general case.
-    payload
-}
-
 pub fn encode_frame(frame: &Frame, out: &mut bytes::BytesMut) {
     out.extend_from_slice(&[frame.kind().as_u8()]);
     match frame {

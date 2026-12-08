@@ -401,14 +401,6 @@ impl RpcObservation {
             TransportSecurity::Authenticated,
         )
     }
-
-    pub const fn untrusted_transport(name: &'static str) -> Self {
-        Self::new(
-            DiscoverySource::Transport(name),
-            TransportSecurity::Untrusted,
-            TransportSecurity::Untrusted,
-        )
-    }
 }
 
 /// RAII request permit returned by [`PeerManager::acquire_rpc`].

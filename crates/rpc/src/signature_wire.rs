@@ -1,5 +1,4 @@
 //! Canonical key/signature conversion at the protobuf boundary.
-use crate::Assurance;
 use crate::pb::execute::{
     PublicKey as PbPublicKey, Signature as PbSignature, public_key, signature,
 };
@@ -46,11 +45,6 @@ pub fn signature_from_pb(value: PbSignature) -> Result<Signature, SignatureWireE
     }
 }
 
-pub fn assurance_from_pb(value: i32) -> Result<Assurance, SignatureWireError> {
-    let byte = u8::try_from(value).map_err(|_| SignatureWireError::UnknownAssurance(value))?;
-    Assurance::from_byte(byte).map_err(|_| SignatureWireError::UnknownAssurance(value))
-}
-
 fn fixed<const N: usize>(field: &'static str, bytes: &[u8]) -> Result<[u8; N], SignatureWireError> {
     bytes
         .try_into()
@@ -73,6 +67,4 @@ pub enum SignatureWireError {
         expected: usize,
         actual: usize,
     },
-    #[error("unknown assurance tag {0}")]
-    UnknownAssurance(i32),
 }

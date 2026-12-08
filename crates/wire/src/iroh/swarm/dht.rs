@@ -786,19 +786,6 @@ impl DhtBackend {
         })
     }
 
-    /// Create a DHT backend reusing an existing DHT client.
-    #[must_use]
-    pub fn with_dht(endpoint: &Endpoint, dht: Arc<Dht>) -> Self {
-        Self {
-            endpoint: endpoint.clone(),
-            dht,
-            priority: 100,
-            trust: 50,
-            poll_interval: Duration::from_secs(60),
-            required_tags: Vec::new(),
-        }
-    }
-
     /// Set the feed priority (lower = polled first). Default: 100.
     #[must_use]
     pub fn priority(mut self, p: u8) -> Self {
