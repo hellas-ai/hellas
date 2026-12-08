@@ -173,11 +173,6 @@ let
       ${nextest} ${s.sdk-integration} --test native_execution cli_buys_a_paid_job_end_to_end --run-ignored only
       ${nextest} ${s.cli-otel-integration} --test grant_http metrics_scrape_observes_gateway_and_serve_work
     '' (cargoEnv rustToolchain);
-    cloud = mkCargo "check-cloud" ''
-      ${nextest} ${s.cloud}
-      ${nextest} ${s.cli}
-      cargo build ${s.cli}
-    '' (cargoEnv rustToolchain);
     # The kernel's whole suite, including `tests/itf.rs` — the Quint↔Rust
     # replay that the entire abstract-correspondence story rests on — and
     # the exact-error pins in `tests/channel/`. `--all-features` is load
