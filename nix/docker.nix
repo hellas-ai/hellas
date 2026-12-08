@@ -7,6 +7,7 @@
 }:
 let
   imageRepository = "ghcr.io/hellas-ai/hellas";
+  port = toString (import ./lib { inherit pkgs; }).executorPort;
 
   runtime =
     pkgs.runCommand "hellas-cli-${backend}-runtime"
@@ -56,7 +57,7 @@ let
       Cmd = [
         "serve"
         "--port"
-        "31145"
+        port
       ];
       Labels = {
         "org.opencontainers.image.source" = "https://github.com/hellas-ai/hellas";
@@ -64,7 +65,7 @@ let
       };
       WorkingDir = "/var/lib/hellas";
       Volumes."/var/lib/hellas" = { };
-      ExposedPorts."31145/udp" = { };
+      ExposedPorts."${port}/udp" = { };
       Env = [
         "HOME=/var/lib/hellas"
         "HELLAS_HOME=/var/lib/hellas/.hellas"
