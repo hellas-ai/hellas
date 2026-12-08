@@ -217,8 +217,9 @@ struct Sealer {
     activity: Vec<tokio::sync::broadcast::Sender<crate::ConsensusActivity>>,
     validators: Vec<SealTarget>,
     full_nodes: Vec<crate::node::FullNode>,
-    /// Held across a whole seal, so blocks are sealed one at a time.
-    tip: tokio::sync::Mutex<Tip>,
+    /// Held across a whole seal, so blocks are sealed one at a time. A seal
+    /// owns its guard on its own task (see [`Sealer::seal`]).
+    tip: Arc<tokio::sync::Mutex<Tip>>,
     /// The last sealed block, for reads that cannot wait out a seal.
     head: std::sync::Mutex<HellasBlock>,
 }
@@ -419,11 +420,11 @@ impl Devnet {
                 allocations,
                 activity,
                 full_nodes: Vec::new(),
-                tip: tokio::sync::Mutex::new(Tip {
+                tip: Arc::new(tokio::sync::Mutex::new(Tip {
                     head: genesis.clone(),
                     height: 0,
                     included: BTreeSet::new(),
-                }),
+                })),
                 head: std::sync::Mutex::new(genesis.clone()),
             };
             let mut devnet = Self {
@@ -673,11 +674,11 @@ impl Devnet {
                     _ = stopped.changed() => return,
                     () = context.sleep(HEARTBEAT) => {},
                 }
-                let mut tip = sealer.tip.lock().await;
+                let tip = sealer.tip.clone().lock_owned().await;
                 let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
                 let heartbeat = u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX);
                 if now >= tip.head.timestamp().saturating_add(heartbeat) {
-                    sealer.seal(&context, &mut tip, false, now).await;
+                    Sealer::seal(&sealer, &context, tip, false, now).await;
                 }
             }
         });
@@ -704,10 +705,10 @@ impl Devnet {
     /// Returns once every full node this devnet started has executed it.
     pub fn seal(&mut self) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
-            let mut tip = self.sealer.tip.lock().await;
+            let tip = self.sealer.tip.clone().lock_owned().await;
             let context = self.context();
             let now = hellas_auth::authority::UnixMillis::from(context.current()).0;
-            self.sealer.seal(context, &mut tip, true, now).await
+            Sealer::seal(&self.sealer, context, tip, true, now).await
         })
     }
 
@@ -724,10 +725,8 @@ impl Devnet {
         timestamp: u64,
     ) -> impl std::future::Future<Output = HellasBlock> + '_ {
         Box::pin(async move {
-            let mut tip = self.sealer.tip.lock().await;
-            self.sealer
-                .seal(self.context(), &mut tip, true, timestamp)
-                .await
+            let tip = self.sealer.tip.clone().lock_owned().await;
+            Sealer::seal(&self.sealer, self.context(), tip, true, timestamp).await
         })
     }
 
@@ -827,6 +826,8 @@ impl Devnet {
     /// before the commonware runtime that owns it is dropped.
     pub async fn shutdown(mut self) {
         self.stop_certifying().await;
+        // A seal whose caller was cancelled may still be running.
+        drop(self.sealer.tip.lock().await);
         stop(
             std::mem::take(&mut self.full_nodes),
             std::mem::take(&mut self.rpc),
@@ -840,7 +841,38 @@ impl Devnet {
 impl Sealer {
     /// Seals the next block on `tip`; with `include_mempool`, everything
     /// the validators' mempools have taken since the last block goes in.
+    ///
+    /// The seal runs to completion on its own task, holding `tip` until it
+    /// ends. Dropping the returned future does not stop it: a seal cut short
+    /// inside a validator's `finalize` would drop commonware's write slot and
+    /// lose that validator's database for every later read. Waits that race a
+    /// seal (`try_join!`, `select!`, an unwinding test) therefore leave the
+    /// chain whole, and the seal's own panics still reach the caller.
     async fn seal(
+        sealer: &Arc<Self>,
+        context: &Runtime,
+        tip: tokio::sync::OwnedMutexGuard<Tip>,
+        include_mempool: bool,
+        now: u64,
+    ) -> HellasBlock {
+        let sealer = sealer.clone();
+        let context = context.child("seal");
+        let sealing = tokio::spawn(async move {
+            let mut tip = tip;
+            sealer
+                .seal_locked(&context, &mut tip, include_mempool, now)
+                .await
+        });
+        match sealing.await {
+            Ok(block) => block,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => panic!("a devnet seal stopped: {error}"),
+            },
+        }
+    }
+
+    async fn seal_locked(
         &self,
         context: &Runtime,
         tip: &mut Tip,
@@ -1032,11 +1064,10 @@ async fn stop(
 impl Drop for Devnet {
     fn drop(&mut self) {
         // A test that unwinds skips shutdown(); the heartbeat must not seal
-        // into validators that are being stopped. Nothing reads the chain
-        // after this, so a seal cut short leaves nothing behind.
-        if let Some((_, task)) = self.heartbeat.take() {
-            task.abort();
-        }
+        // into validators that are being stopped. It stops between seals, and
+        // a seal already running (the heartbeat's, or one whose caller was
+        // cancelled) finishes before anything it writes to is stopped.
+        let heartbeat = self.heartbeat.take();
         let validators = std::mem::take(&mut self.validators);
         let Some(runtime) = self.runtime_guard.take() else {
             return;
@@ -1044,9 +1075,17 @@ impl Drop for Devnet {
         let nodes = std::mem::take(&mut self.full_nodes);
         let rpc = std::mem::take(&mut self.rpc);
         let storage = self.storage.take();
+        let tip = self.sealer.tip.clone();
         // Keep the runtime and its storage alive until all fixture tasks stop,
         // including when a test unwinds before calling shutdown().
-        let cleanup = self.executor.spawn(stop(nodes, rpc, validators));
+        let cleanup = self.executor.spawn(async move {
+            if let Some((stop, task)) = heartbeat {
+                drop(stop);
+                let _ = task.await;
+            }
+            let _sealed = tip.lock().await;
+            stop(nodes, rpc, validators).await
+        });
         std::thread::spawn(move || {
             let _ = futures::executor::block_on(cleanup);
             drop(runtime);

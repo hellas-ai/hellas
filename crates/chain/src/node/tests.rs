@@ -1439,160 +1439,162 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
         // starting a second consensus network inside this storage-role test.
         tokio::task::spawn_blocking(move || {
             let _lock = pipeline::lock(&config.chain().node()).unwrap();
-            runtime::Runner::new(
-                runtime::Config::new()
-                    .with_storage_directory(config.chain().node().into_path_buf()),
-            )
-            .start(move |context| async move {
-                let settings = ArchiveConfig::default();
-                let mut app = crate::Application::new(
-                    context.child("app"),
-                    domain::network_id(config.genesis()).unwrap(),
-                    crate::genesis_digest(config.genesis()),
-                    signer.participants().iter().min().unwrap().clone(),
-                    genesis_allocations(config.genesis()).unwrap(),
-                    "chain",
-                    crate::ApplicationConfig::default(),
-                )
-                .await;
-                assert!(app.mempool.is_none());
-                let mempool = app.mempool();
-                let owner = app.owner_index();
-                let genesis = app.genesis_block();
-                let plan = SyncPlan::<_, domain::Scheme, Standard<HellasBlock>>::init(
-                    &context.child("startup"),
-                    "chain",
-                )
-                .await;
-                let provider = Trust::Genesis(Arc::new(verifier.clone()));
-                pipeline::verify_floor(&plan, &provider).unwrap();
-                let startup = plan.sync_height();
-                let (archive, indexer, processed) = crate::indexer::init(
-                    context.child("archive"),
-                    "chain",
-                    &settings,
-                    plan.marshal_start(genesis.clone()),
-                    provider,
-                    FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
-                    #[cfg(feature = "indexer-api")]
-                    None,
-                )
-                .await;
-                let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                    .bind()
-                    .await
-                    .unwrap();
-                let network = replication::Network::new(
-                    endpoint.clone(),
-                    Trust::Genesis(Arc::new(verifier)),
-                    context.child("network"),
-                );
-                let readiness = Arc::new(Readiness::default());
-                let mut changes = readiness.state.subscribe();
-                app.publication = Some(pipeline::Publication {
-                    archive: indexer.clone(),
-                    retention: None,
-                    readiness,
-                    #[cfg(feature = "indexer-api")]
-                    index: None,
-                });
-                let (execution, mailbox) = pipeline::init(
-                    context.child("execution"),
-                    app,
-                    &settings,
-                    indexer.marshal.clone(),
-                    plan,
-                    network.clone(),
-                    None,
-                );
-                let (receiver, handler) = handler::init(context.child("handler"), NZUsize!(256));
-                let resolver = commonware_resolver::opaque::init::<_, _, _, PublicKey>(
-                    context.child("resolver"),
-                    replication::ArchiveFetcher {
-                        network,
-                        archive: indexer.clone(),
-                    },
-                    handler,
-                    NZUsize!(256),
-                    Duration::from_millis(500),
-                );
-                let archive = archive.start_unbuffered(mailbox.clone(), (receiver, resolver));
-                let execution = execution.start();
-                let database = mailbox.subscribe_databases().await;
-                let restore = || {
-                    pipeline::restore(
-                        &indexer,
-                        &database,
-                        &owner,
-                        startup.into_iter().chain(processed).max(),
-                        &genesis,
+            runtime::Runner::new(crate::chain_dir::runtime_config(&config.chain().node())).start(
+                move |context| async move {
+                    let settings = ArchiveConfig::default();
+                    let mut app = crate::Application::new(
+                        context.child("app"),
+                        domain::network_id(config.genesis()).unwrap(),
+                        crate::genesis_digest(config.genesis()),
+                        signer.participants().iter().min().unwrap().clone(),
+                        genesis_allocations(config.genesis()).unwrap(),
+                        "chain",
+                        crate::ApplicationConfig::default(),
                     )
-                };
-                let mut restored = restore().await.unwrap();
-                // An acknowledged checkpoint is already restored; otherwise
-                // await publication of the replay after database attachment.
-                if restored == 0 {
+                    .await;
+                    assert!(app.mempool.is_none());
+                    let mempool = app.mempool();
+                    let owner = app.owner_index();
+                    let genesis = app.genesis_block();
+                    let plan = SyncPlan::<_, domain::Scheme, Standard<HellasBlock>>::init(
+                        &context.child("startup"),
+                        "chain",
+                    )
+                    .await;
+                    let provider = Trust::Genesis(Arc::new(verifier.clone()));
+                    pipeline::verify_floor(&plan, &provider).unwrap();
+                    let startup = plan.sync_height();
+                    let (archive, indexer, processed) = crate::indexer::init(
+                        context.child("archive"),
+                        "chain",
+                        &settings,
+                        plan.marshal_start(genesis.clone()),
+                        provider,
+                        FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
+                        #[cfg(feature = "indexer-api")]
+                        None,
+                    )
+                    .await;
+                    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                        .bind()
+                        .await
+                        .unwrap();
+                    let network = replication::Network::new(
+                        endpoint.clone(),
+                        Trust::Genesis(Arc::new(verifier)),
+                        context.child("network"),
+                    );
+                    let readiness = Arc::new(Readiness::default());
+                    let mut changes = readiness.state.subscribe();
+                    app.publication = Some(pipeline::Publication {
+                        archive: indexer.clone(),
+                        retention: None,
+                        readiness,
+                        #[cfg(feature = "indexer-api")]
+                        index: None,
+                    });
+                    let (execution, mailbox) = pipeline::init(
+                        context.child("execution"),
+                        app,
+                        &settings,
+                        indexer.marshal.clone(),
+                        plan,
+                        network.clone(),
+                        None,
+                    );
+                    let (receiver, handler) =
+                        handler::init(context.child("handler"), NZUsize!(256));
+                    let resolver = commonware_resolver::opaque::init::<_, _, _, PublicKey>(
+                        context.child("resolver"),
+                        replication::ArchiveFetcher {
+                            network,
+                            archive: indexer.clone(),
+                        },
+                        handler,
+                        NZUsize!(256),
+                        Duration::from_millis(500),
+                    );
+                    let archive = archive.start_unbuffered(mailbox.clone(), (receiver, resolver));
+                    let execution = execution.start();
+                    let database = mailbox.subscribe_databases().await;
+                    let restore = || {
+                        pipeline::restore(
+                            &indexer,
+                            &database,
+                            &owner,
+                            startup.into_iter().chain(processed).max(),
+                            &genesis,
+                        )
+                    };
+                    let mut restored = restore().await.unwrap();
+                    // An acknowledged checkpoint is already restored; otherwise
+                    // await publication of the replay after database attachment.
+                    if restored == 0 {
+                        changes
+                            .wait_for(|state| {
+                                matches!(state, NodeState::Halted { .. })
+                                    || state.executed_height() >= 1
+                            })
+                            .await
+                            .unwrap()
+                            .running()
+                            .unwrap();
+                        restored = restore().await.unwrap();
+                    }
+                    assert_eq!(restored, 1);
+                    assert_eq!(database.read().await.root(), first.snapshot.state_root);
+                    let client = LocalLightClient::new(
+                        database.clone(),
+                        owner.clone(),
+                        mempool,
+                        indexer.clone(),
+                        config.info().unwrap(),
+                    );
+                    assert_eq!(
+                        {
+                            let owner = genesis_allocations(config.genesis()).unwrap()[0].0;
+                            client
+                                .get_holdings(owner, None)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .owned_coins(owner)[0]
+                                .1
+                                .value
+                        },
+                        5000
+                    );
+                    let block = HellasBlock::decode(next.block.as_slice()).unwrap();
+                    assert!(indexer.marshal.verified(block.context().round, block).await);
+                    indexer.marshal.clone().report(
+                        commonware_consensus::simplex::types::Activity::Finalization(
+                            crate::finality_proof::FinalityProof::decode(
+                                &next.snapshot.finalization,
+                            )
+                            .unwrap()
+                            .certificate,
+                        ),
+                    );
                     changes
                         .wait_for(|state| {
                             matches!(state, NodeState::Halted { .. })
-                                || state.executed_height() >= 1
+                                || state.executed_height() >= 2
                         })
                         .await
                         .unwrap()
                         .running()
                         .unwrap();
-                    restored = restore().await.unwrap();
-                }
-                assert_eq!(restored, 1);
-                assert_eq!(database.read().await.root(), first.snapshot.state_root);
-                let client = LocalLightClient::new(
-                    database.clone(),
-                    owner.clone(),
-                    mempool,
-                    indexer.clone(),
-                    config.info().unwrap(),
-                );
-                assert_eq!(
-                    {
-                        let owner = genesis_allocations(config.genesis()).unwrap()[0].0;
-                        client
-                            .get_holdings(owner, None)
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .owned_coins(owner)[0]
-                            .1
-                            .value
-                    },
-                    5000
-                );
-                let block = HellasBlock::decode(next.block.as_slice()).unwrap();
-                assert!(indexer.marshal.verified(block.context().round, block).await);
-                indexer.marshal.clone().report(
-                    commonware_consensus::simplex::types::Activity::Finalization(
-                        crate::finality_proof::FinalityProof::decode(&next.snapshot.finalization)
-                            .unwrap()
-                            .certificate,
-                    ),
-                );
-                changes
-                    .wait_for(|state| {
-                        matches!(state, NodeState::Halted { .. }) || state.executed_height() >= 2
-                    })
-                    .await
-                    .unwrap()
-                    .running()
-                    .unwrap();
-                assert_eq!(
-                    client.committed_root_for_test().await,
-                    next.snapshot.state_root
-                );
-                archive.abort();
-                execution.abort();
-                let _ = archive.await;
-                let _ = execution.await;
-                endpoint.close().await;
-            });
+                    assert_eq!(
+                        client.committed_root_for_test().await,
+                        next.snapshot.state_root
+                    );
+                    archive.abort();
+                    execution.abort();
+                    let _ = archive.await;
+                    let _ = execution.await;
+                    endpoint.close().await;
+                },
+            );
         })
         .await
         .unwrap();

@@ -56,7 +56,7 @@ impl FullNode {
         let thread = std::thread::Builder::new()
             .name("hellas-chain".into())
             .spawn(move || {
-                let runtime = runtime::Config::new().with_storage_directory(indexing.storage(&config.chain).into_path_buf());
+                let runtime = crate::chain_dir::runtime_config(&indexing.storage(&config.chain));
                 runtime::Runner::new(runtime).start(move |context| async move {
                     let mut serving = tokio::task::JoinSet::new();
                     let bound = iroh::Endpoint::builder(iroh::endpoint::presets::N0)

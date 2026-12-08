@@ -32,9 +32,8 @@ pub fn run(options: OriginOptions) -> OriginResult<()> {
     if !options.listen.ip().is_loopback() {
         return Err("private indexer api must bind to loopback".into());
     }
-    let runtime = tokio::Config::new()
-        .with_storage_directory(options.chain.indexer().into_path_buf())
-        .with_tcp_nodelay(Some(true));
+    let runtime =
+        crate::chain_dir::runtime_config(&options.chain.indexer()).with_tcp_nodelay(Some(true));
     tokio::Runner::new(runtime).start(move |context| async move {
         let node = crate::node::FullNode::start_indexed(
             crate::node::Config::for_indexed_profile(

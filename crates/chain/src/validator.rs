@@ -961,13 +961,13 @@ fn run(
     // Configure tokio runtime
     let storage_dir = crate::chain_dir::ChainDir::open(&home, &profile)?.validator();
     let _directory_lock = crate::execution::pipeline::lock(&storage_dir)?;
-    let storage_dir_utf8 = storage_dir.to_str().ok_or_else(|| {
-        ValidatorError::NonUtf8StorageDirectory(storage_dir.clone().into_path_buf())
-    })?;
+    if storage_dir.to_str().is_none() {
+        return Err(ValidatorError::NonUtf8StorageDirectory(
+            storage_dir.clone().into_path_buf(),
+        ));
+    }
     let metrics_addr = validator_config.metrics_address();
-    let runtime_cfg = tokio::Config::new()
-        .with_storage_directory(storage_dir_utf8)
-        .with_tcp_nodelay(Some(true));
+    let runtime_cfg = crate::chain_dir::runtime_config(&storage_dir).with_tcp_nodelay(Some(true));
     let runner = tokio::Runner::new(runtime_cfg);
 
     runner.start(move |context| async move {
