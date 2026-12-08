@@ -225,22 +225,22 @@ let
         fi
       done
       provider_paths=(
-        crates/cli/src/commands/serve
+        crates/cli/src/commands/bootstrap.rs
         crates/cli/src/compute.rs
         crates/cli/src/content_configuration.rs
         crates/sdk/src/provider
         crates/sdk/src/provider.rs
         crates/sdk/src/paid_provider
         crates/sdk/src/paid_provider.rs
-        crates/sdk/src/grant_provider.rs
       )
-      existing=()
-      for path in "''${provider_paths[@]}"; do
-        if [[ -e "$path" ]]; then existing+=("$path"); fi
-      done
-      if grep -rnE 'hellas_client::model|ModelPackage|ModelRequest|catena_models' "''${existing[@]}"; then
+      # grep exits 2 when a listed path is missing; that fails the check too.
+      status=0
+      grep -rnE 'hellas_client::model|ModelPackage|ModelRequest|catena_models' "''${provider_paths[@]}" || status=$?
+      if (( status == 0 )); then
         echo "provider code names client model code" >&2
         exit 1
+      elif (( status != 1 )); then
+        exit "$status"
       fi
     '' ((cargoEnv rustToolchain) // { inputs = (cargoEnv rustToolchain).inputs ++ [ pkgs.gnugrep ]; });
     # RPC owns the generated Work/WorkSetup interfaces and their wire-id pins;
