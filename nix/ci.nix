@@ -327,15 +327,14 @@ let
           pkgs.taplo
         ];
     buf = mk "check-buf" bufLintCommand [ pkgs.buf ];
-    deny = mkCargoConfigured cargoAuditConfig false "check-deny" denyCommand (
-      (cargoEnv rustToolchain)
-      // {
-        inputs = (cargoEnv rustToolchain).inputs ++ [
-          pkgs.cargo-deny
-          pkgs.git
-        ];
-      }
-    );
+    # cargo deny reads `cargo metadata` and compiles nothing.
+    deny = mkCargoConfigured cargoAuditConfig false "check-deny" denyCommand {
+      toolchain = rustToolchain;
+      inputs = [
+        pkgs.cargo-deny
+        pkgs.git
+      ];
+    };
     deadnix = mk "check-deadnix" ''
       shopt -s globstar
       deadnix --fail flake.nix nix/**/*.nix
