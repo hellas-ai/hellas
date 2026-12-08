@@ -417,16 +417,6 @@ in
       program = lib.getExe ci.checkAll;
       meta.description = "Run PR lints and unit tests";
     };
-    check-lints = {
-      type = "app";
-      program = lib.getExe ci.checkLints;
-      meta.description = "Run PR lints";
-    };
-    check-release = {
-      type = "app";
-      program = lib.getExe ci.checkRelease;
-      meta.description = "Run the full release test and feature-check suite";
-    };
     fix = {
       type = "app";
       program = lib.getExe ci.fixAll;
@@ -451,15 +441,6 @@ in
   // (linuxOutputs.devShells or { });
 
   formatter = pkgs.nixfmt;
-
-  # Data exposed for local matrix runners:
-  #   .checks -> { name -> derivation }
-  #   .builds -> { name -> attrPath }
-  ci = {
-    checks = ci.mergeChecks;
-    releaseChecks = ci.checks;
-    inherit (ci) builds;
-  };
 
   checks = buildChecks // {
     # Published so later builds substitute compiled dependencies.

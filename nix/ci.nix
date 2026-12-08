@@ -173,11 +173,6 @@ let
       ${nextest} ${s.sdk-integration} --test native_execution cli_buys_a_paid_job_end_to_end --run-ignored only
       ${nextest} ${s.cli-otel-integration} --test grant_http metrics_scrape_observes_gateway_and_serve_work
     '' (cargoEnv rustToolchain);
-    cloud = mkCargo "check-cloud" ''
-      ${nextest} ${s.cloud}
-      ${nextest} ${s.cli}
-      cargo build ${s.cli}
-    '' (cargoEnv rustToolchain);
     # The kernel's whole suite, including `tests/itf.rs` — the Quint↔Rust
     # replay that the entire abstract-correspondence story rests on — and
     # the exact-error pins in `tests/channel/`. `--all-features` is load
@@ -225,22 +220,22 @@ let
         fi
       done
       provider_paths=(
-        crates/cli/src/commands/serve
+        crates/cli/src/commands/bootstrap.rs
         crates/cli/src/compute.rs
         crates/cli/src/content_configuration.rs
         crates/sdk/src/provider
         crates/sdk/src/provider.rs
         crates/sdk/src/paid_provider
         crates/sdk/src/paid_provider.rs
-        crates/sdk/src/grant_provider.rs
       )
-      existing=()
-      for path in "''${provider_paths[@]}"; do
-        if [[ -e "$path" ]]; then existing+=("$path"); fi
-      done
-      if grep -rnE 'hellas_client::model|ModelPackage|ModelRequest|catena_models' "''${existing[@]}"; then
+      # grep exits 2 when a listed path is missing; that fails the check too.
+      status=0
+      grep -rnE 'hellas_client::model|ModelPackage|ModelRequest|catena_models' "''${provider_paths[@]}" || status=$?
+      if (( status == 0 )); then
         echo "provider code names client model code" >&2
         exit 1
+      elif (( status != 1 )); then
+        exit "$status"
       fi
     '' ((cargoEnv rustToolchain) // { inputs = (cargoEnv rustToolchain).inputs ++ [ pkgs.gnugrep ]; });
     # RPC owns the generated Work/WorkSetup interfaces and their wire-id pins;
@@ -327,15 +322,14 @@ let
           pkgs.taplo
         ];
     buf = mk "check-buf" bufLintCommand [ pkgs.buf ];
-    deny = mkCargoConfigured cargoAuditConfig false "check-deny" denyCommand (
-      (cargoEnv rustToolchain)
-      // {
-        inputs = (cargoEnv rustToolchain).inputs ++ [
-          pkgs.cargo-deny
-          pkgs.git
-        ];
-      }
-    );
+    # cargo deny reads `cargo metadata` and compiles nothing.
+    deny = mkCargoConfigured cargoAuditConfig false "check-deny" denyCommand {
+      toolchain = rustToolchain;
+      inputs = [
+        pkgs.cargo-deny
+        pkgs.git
+      ];
+    };
     deadnix = mk "check-deadnix" ''
       shopt -s globstar
       deadnix --fail flake.nix nix/**/*.nix
@@ -428,33 +422,9 @@ let
       text = lib.concatMapStringsSep "\n" lib.getExe pkgList;
     };
 
-  # Extended builds. Each value is an attribute path under `packages.<system>`
-  # consumed by matrix runners as
-  # `nix build .#packages.<system>.<attr>`.
-  ciBuilds = {
-    cli = "cli";
-    portable-x86_64 = "cross-x86_64-linux-musl-cli";
-    portable-aarch64 = "cross-aarch64-linux-musl-cli";
-    hellas-rpc-wasm = "hellas-rpc-wasm";
-  }
-  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-    docker = "docker";
-  }
-  # CUDA/HIP images run in the dedicated trusted-branch image job, which
-  # streams archives for publishing without requiring a Docker daemon.
-  // lib.optionalAttrs isValidatorHost {
-    cli-validator = "cli-validator";
-  };
 in
 {
-  inherit
-    checks
-    fixes
-    mergeChecks
-    ;
-  builds = ciBuilds;
+  inherit checks fixes;
   checkAll = mkAggregate "check-all" (lib.attrValues mergeChecks);
-  checkLints = mkAggregate "check-lints" (lib.attrValues lintChecks);
-  checkRelease = mkAggregate "check-release" (lib.attrValues checks);
   fixAll = mkAggregate "fix-all" (lib.attrValues fixes);
 }

@@ -65,7 +65,6 @@ let
     '';
   thinChecks = [
     "cli"
-    "cloud"
     "client-work"
     "http-fetch"
     "rpc-work"
@@ -142,7 +141,6 @@ let
         };
       checks = [
         "cli"
-        "cloud"
         "client-work"
         "http-fetch"
         "rpc-work"
