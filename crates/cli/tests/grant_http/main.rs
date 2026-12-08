@@ -282,8 +282,12 @@ impl Process {
     async fn wait_for(&mut self, marker: &str) -> String {
         loop {
             let log = std::fs::read_to_string(&self.log).unwrap();
-            if let Some((_, tail)) = log.split_once(marker) {
-                return tail.lines().next().unwrap_or_default().trim().into();
+            // The process may still be writing the line; wait for its end.
+            if let Some((line, _)) = log
+                .split_once(marker)
+                .and_then(|(_, tail)| tail.split_once('\n'))
+            {
+                return line.trim().into();
             }
             assert!(
                 self.child.try_wait().unwrap().is_none(),
