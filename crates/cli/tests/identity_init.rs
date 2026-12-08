@@ -22,54 +22,28 @@ fn identity_init_creates_the_device_identity_and_principal_key_in_a_relative_hom
 }
 
 #[test]
-fn home_flag_overrides_environment_and_os_home() {
+fn home_flag_overrides_os_home() {
     let root = tempfile::tempdir().unwrap();
     let from_home = root.path().join("os-home");
-    let from_env = root.path().join("env-home");
     let explicit = root.path().join("explicit-home");
     std::fs::create_dir(&from_home).unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hellas"))
-            .env("HOME", &from_home)
-            .env("HELLAS_HOME", &from_env)
-            .args(args)
-            .output()
-            .unwrap()
+    let run = |home: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hellas"));
+        command.env("HOME", &from_home);
+        if let Some(home) = home {
+            command.arg("--home").arg(home);
+        }
+        let output = command.args(["identity", "init"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     };
-    let output = run(&["identity", "init"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(from_env.join("identity").is_file());
+    run(Some(&explicit));
+    assert!(explicit.join("identity").is_file());
     assert!(!from_home.join(".hellas/identity").exists());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_hellas"))
-        .env("HOME", &from_home)
-        .env("HELLAS_HOME", &from_env)
-        .arg("--home")
-        .arg(&explicit)
-        .args(["identity", "init"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(explicit.join("identity").is_file());
-
-    let output = Command::new(env!("CARGO_BIN_EXE_hellas"))
-        .env("HOME", &from_home)
-        .env_remove("HELLAS_HOME")
-        .args(["identity", "init"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run(None);
     assert!(from_home.join(".hellas/identity").is_file());
 }

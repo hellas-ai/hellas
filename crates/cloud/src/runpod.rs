@@ -31,25 +31,15 @@ pub struct Config {
     pub template: Option<String>,
     #[serde(default)]
     pub cloud: Cloud,
-    /// API endpoint; overrides RUNPOD_BASE_URL when specified.
+    /// API endpoint; defaults to https://api.runpod.io/v2.
     pub base_url: Option<String>,
 }
 
 impl Config {
     fn base(&self) -> Result<String> {
-        let environment = if self.base_url.is_none() {
-            match std::env::var("RUNPOD_BASE_URL") {
-                Ok(value) => Some(value),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(_) => return Err(Error::Invalid("RUNPOD_BASE_URL is not valid Unicode")),
-            }
-        } else {
-            None
-        };
         let base = self
             .base_url
             .as_deref()
-            .or(environment.as_deref())
             .unwrap_or("https://api.runpod.io/v2");
         let url = reqwest::Url::parse(base).map_err(|_| Error::Invalid("RunPod base URL"))?;
         if !matches!(url.scheme(), "http" | "https")
