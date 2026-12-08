@@ -884,21 +884,7 @@ fn run(
     home: hellas_private::StoreLocation,
 ) -> Result<(), ValidatorError> {
     let config_str = std::fs::read_to_string(&config_path)?;
-    let mut validator_config: ValidatorConfig = toml::from_str(&config_str)?;
-
-    // A production deployment can either load the complete TOML as a systemd
-    // credential or overlay the three key fields onto a public template.
-    // Development configs may still contain key material directly.
-    let config_is_credential = std::env::var_os("CREDENTIALS_DIRECTORY")
-        .map(PathBuf::from)
-        .is_some_and(|directory| config_path.parent() == Some(directory.as_path()));
-    if !config_is_credential && !validator_config.load_credentials()? {
-        eprintln!(
-            "WARNING: CREDENTIALS_DIRECTORY not set; using key material from {}. \
-             Production must supply keys via systemd LoadCredential.",
-            config_path.display(),
-        );
-    }
+    let validator_config: ValidatorConfig = toml::from_str(&config_str)?;
 
     let selected_genesis = profile.genesis().clone();
     let expected_threshold_identity = profile
