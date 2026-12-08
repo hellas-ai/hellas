@@ -148,6 +148,8 @@ let
         "rpc-work"
         "sdk-paid-work"
         "clippy-features"
+      ]
+      ++ lib.optionals x86 [
         "wasm-rpc"
         "wasm-chain"
         "wasm-xet"
@@ -230,8 +232,10 @@ let
       # Every component ships the one locked graph: its sources must resolve
       # offline and its dependency boundaries must hold. `deny` stays a CI
       # step because it fetches the advisory database.
+      # Lints and wasm checks give the same answer on every host, so only
+      # x86_64-linux runs them. Clippy depends on the target's cfgs.
       checks =
-        hydraLints
+        (if x86 then hydraLints else { inherit (hydraLints) clippy; })
         // lib.genAttrs (
           [
             "unit"

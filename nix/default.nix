@@ -370,16 +370,6 @@ let
     }
   );
 
-  noCatgradLock =
-    pkgs.runCommand "hellas-no-catgrad-lock" { nativeBuildInputs = [ pkgs.gnugrep ]; }
-      ''
-        if grep -Eqi 'catgrad' ${../flake.lock}; then
-          echo "flake.lock still contains Catgrad after the Catena cutover" >&2
-          exit 1
-        fi
-        touch "$out"
-      '';
-
   hydraLints =
     lib.genAttrs [
       "actions"
@@ -392,7 +382,6 @@ let
       "nixfmt"
     ] (name: mkHydraSourceCheck ci.checks.${name})
     // {
-      "no-catgrad-lock" = noCatgradLock;
       publish = import ./tests/publish.nix { inherit pkgs; };
       inherit (nativePkg.craneChecks) clippy;
     };
