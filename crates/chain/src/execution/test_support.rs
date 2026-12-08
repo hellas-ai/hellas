@@ -33,7 +33,11 @@ where
     Fut: Future<Output = T>,
 {
     let directory = tempfile::tempdir().expect("QMDB tempdir");
-    let config = tokio::Config::new().with_storage_directory(directory.path());
+    // A test's storage is its own home, with a home's default durability.
+    let config = crate::chain_dir::runtime_config(&hellas_private::StoreLocation::from_home(
+        directory.path(),
+        hellas_private::Durability::default(),
+    ));
     // Own the composed fixture on the heap before the runtime wraps/polls it.
     // Real-chain scenarios otherwise exhaust libtest's default debug stack.
     tokio::Runner::new(config).start(|context| Box::pin(test(context)))
