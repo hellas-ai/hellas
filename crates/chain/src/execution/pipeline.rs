@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-/// Finalized blocks of QMDB history kept behind the active range (decision 51).
+/// Finalized blocks of QMDB history kept behind the active range.
 const RETAINED_QMDB_BLOCKS: usize = 256;
 
 pub(crate) type Execution<R> =

@@ -577,13 +577,10 @@ fn activity_event_contains_validator_observation_timestamp() {
 
 /// One submission to one validator is one `rpc_ms` sample.
 ///
-/// §4 maximises `rpc_ms + response_worker_ms + validation_ms` over
-/// six validators, and this tree fans a write to one validator at a
-/// time (`crates/cli/src/commands/serve/node.rs`), so what a seam can
-/// honestly emit is the per-validator term and the maximum is the
-/// reader's. The interval is the whole call, which is where a
-/// submitter actually waits — the server's own worker and validation
-/// samples happen inside it.
+/// A client writes to one validator at a time, so the seam emits the
+/// per-validator term and the reader takes the maximum over validators.
+/// The interval is the whole call, which is where a submitter actually
+/// waits; the server's own worker and validation samples happen inside it.
 #[cfg(feature = "client")]
 #[tokio::test]
 async fn one_validator_submission_is_one_rpc_sample() {

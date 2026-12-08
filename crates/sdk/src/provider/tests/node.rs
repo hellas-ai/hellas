@@ -3464,8 +3464,8 @@ async fn open_result_stream_stops(shutdown: bool) {
 
 /// A request is answered while the clock waits on a slow chain.
 ///
-/// The mutation this fails against is the one §5 names: a driver
-/// that held the endpoint across the source's wait. It would not
+/// This fails against a driver that held the endpoint across the
+/// source's wait. It would not
 /// compile in a spawned task if it held a `MutexGuard`, and it
 /// would deadlock here if it held anything else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

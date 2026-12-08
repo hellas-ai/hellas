@@ -418,13 +418,12 @@ impl LightClient for RemoteLightClient {
         Box::pin(async move {
             // `rpc_ms`: one submission to one validator, measured where a
             // submitter actually waits — the whole call, not the part of
-            // it this process can see. §4 maximises it over six
-            // validators, and the maximum is the reader's arithmetic:
-            // this client speaks to one validator, so one sample is one
-            // validator's term. The server's own `response_worker_ms`
-            // and `validation_ms` run inside this interval rather than
-            // beside it, so adding all three over-counts — which is the
-            // safe direction for a floor that fails closed.
+            // it this process can see. This client speaks to one
+            // validator, so one sample is one validator's term; the reader
+            // takes the maximum over validators. The server's own
+            // `response_worker_ms` and `validation_ms` run inside this
+            // interval, so adding all three over-counts, which errs on
+            // the safe side.
             let responding = tx.response().is_some();
             let called = Timing::start();
             let outcome = match this.rpc().await {

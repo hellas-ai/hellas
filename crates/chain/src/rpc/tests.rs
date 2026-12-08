@@ -724,10 +724,9 @@ async fn apply(
 /// The extracted validator is sampled for every response it judged,
 /// and for nothing it did not judge.
 ///
-/// `validation_ms` is §4's third per-validator addend. An admitted
-/// response and a rejected one both paid for it — a rejection is
-/// validation that ran — so both are samples, and the `admissible`
-/// field is what lets a reader separate them without a second seam.
+/// An admitted response and a rejected one both paid for validation, so
+/// both are samples, and the `admissible` field lets a reader separate
+/// them without a second seam.
 /// General traffic reaches no validator here and emits nothing.
 #[test]
 fn every_judged_response_is_one_validation_sample() {

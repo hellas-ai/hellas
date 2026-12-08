@@ -19,8 +19,8 @@ use {
     tokio::sync::{Mutex, oneshot},
 };
 
-// Decision 23's killable compile child, specified in plan-v4 §§2.2/2.5.
-// Decision 41 removes its deadline but retains explicit cancellation.
+// Compilation runs in a child process so it can be killed. It has no
+// deadline of its own, only explicit cancellation.
 const COMPILE_ENV: &str = "HELLAS_CATENA_COMPILE";
 #[cfg(target_os = "linux")]
 const MAX_MODULE_BYTES: u64 = 256 << 20;

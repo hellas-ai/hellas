@@ -174,8 +174,8 @@ fn job_result(work_id: Digest) -> WorkResult {
 
 /// Every fixed body's exact bytes, decoded field by field.
 ///
-/// The sizes are the second assertion: the plan fixes them, and a body
-/// that silently grew a field would still round-trip.
+/// The sizes are asserted too, because a body that silently grew a
+/// field would still round-trip.
 #[test]
 fn golden_record_encodings_are_pinned() {
     assert_eq!(PaidChannelPolicy::ENCODED_SIZE, 34);

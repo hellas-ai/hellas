@@ -248,8 +248,8 @@ impl ExecutorHandle {
                 let executor = self.inner.clone();
                 let physical = running.clone();
                 let control = cancel.clone();
-                // The execution timeout starts when the module load starts:
-                // compiling is bounded only by the grant (Decision 41).
+                // The execution timeout starts when the module load starts;
+                // compiling has no deadline and is bounded only by the grant.
                 let (load_starts, load_started) = tokio::sync::oneshot::channel();
                 let mut task = tokio::spawn(async move {
                     let opened = {

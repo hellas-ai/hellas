@@ -348,9 +348,8 @@ fn encode_metadata(meta: &Metadata, out: &mut bytes::BytesMut) {
     }
 }
 
-/// Hard cap on Metadata entries in a single frame. The plan calls for
-/// 64 entries; cap at 256 to leave headroom while preventing
-/// DoS-by-headers allocations.
+/// Hard cap on Metadata entries in a single frame, so headers cannot
+/// force large allocations.
 const METADATA_MAX_ENTRIES: u64 = 256;
 /// Hard cap on per-key / per-value byte length in a single frame.
 /// 64 KiB is well over what any sane RPC header carries.
