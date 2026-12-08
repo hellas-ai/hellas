@@ -411,9 +411,8 @@ pub fn cached_snapshot(repo: &str, revision: &str) -> Option<std::path::PathBuf>
     if !valid_hub_repo(repo) || !immutable_sha(revision) {
         return None;
     }
-    let hub = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"]
-        .into_iter()
-        .find_map(|key| std::env::var_os(key).filter(|path| !path.is_empty()))
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| hf_home(|key| std::env::var_os(key)).map(|home| home.join("hub")))?;
     Some(
