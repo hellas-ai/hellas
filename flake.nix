@@ -63,7 +63,6 @@
       devShells = forAllSystems (system: perSystem.${system}.devShells);
       checks = forAllSystems (system: perSystem.${system}.checks);
       nixosTests = forAllSystems (system: perSystem.${system}.nixosTests);
-      ci = forAllSystems (system: perSystem.${system}.ci);
       # The `hellas` Hydra jobset builds these from master only. They are the
       # compiled dependencies, which GitHub-hosted checks substitute from
       # cache.hellas.ai; the checks themselves run on GitHub. A PR that changes

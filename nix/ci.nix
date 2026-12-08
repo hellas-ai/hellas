@@ -422,33 +422,9 @@ let
       text = lib.concatMapStringsSep "\n" lib.getExe pkgList;
     };
 
-  # Extended builds. Each value is an attribute path under `packages.<system>`
-  # consumed by matrix runners as
-  # `nix build .#packages.<system>.<attr>`.
-  ciBuilds = {
-    cli = "cli";
-    portable-x86_64 = "cross-x86_64-linux-musl-cli";
-    portable-aarch64 = "cross-aarch64-linux-musl-cli";
-    hellas-rpc-wasm = "hellas-rpc-wasm";
-  }
-  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-    docker = "docker";
-  }
-  # CUDA/HIP images run in the dedicated trusted-branch image job, which
-  # streams archives for publishing without requiring a Docker daemon.
-  // lib.optionalAttrs isValidatorHost {
-    cli-validator = "cli-validator";
-  };
 in
 {
-  inherit
-    checks
-    fixes
-    mergeChecks
-    ;
-  builds = ciBuilds;
+  inherit checks fixes;
   checkAll = mkAggregate "check-all" (lib.attrValues mergeChecks);
-  checkLints = mkAggregate "check-lints" (lib.attrValues lintChecks);
-  checkRelease = mkAggregate "check-release" (lib.attrValues checks);
   fixAll = mkAggregate "fix-all" (lib.attrValues fixes);
 }
