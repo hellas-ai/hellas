@@ -59,9 +59,7 @@ use hellas_executor::{
 };
 use hellas_kernel::{CoinId, Key, Secp256k1Signer};
 use hellas_rpc::output::{OutputEvent, StopReason, TextChannel};
-use hellas_rpc::protocol::invocation::{
-    self as invocation, Admission, InvocationPolicy, Limits, PreparedInvocation,
-};
+use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{Assurance, ContentId, Retention};
 use hellas_sdk::paid_client::{
     PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode, bind_paid_endpoint,
