@@ -2,7 +2,7 @@
 
 A principal is a person or bot, identified by one P-256 key. A node holds
 only machine keys: an iroh transport key for QUIC and a secp256k1 node key.
-`--home` (default `HELLAS_HOME` or `~/.hellas`) selects the directory holding
+`--home` (default `~/.hellas`) selects the directory holding
 the node's keys and state (`<home>/identity`). The CLI acts for the home's
 principal key, `<home>/principal.key`, a private software key created on first
 use by every command that acts for a principal. `--passkey FILE` (32 raw bytes

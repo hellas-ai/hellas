@@ -49,7 +49,7 @@ struct Cli {
     /// Complete independently authenticated custom chain profile.
     #[arg(long, global = true, value_name = "FILE")]
     chain_config: Option<PathBuf>,
-    /// Process state home (default: HELLAS_HOME or $HOME/.hellas).
+    /// Process state home (default: $HOME/.hellas).
     #[arg(long, global = true, value_name = "DIR")]
     home: Option<PathBuf>,
 
