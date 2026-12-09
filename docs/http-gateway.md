@@ -20,7 +20,13 @@ Append `@NAME` to a model path or pinned URI to choose where it runs. `NAME` is
 first a backend in the configuration (local, grant or paid; a model package
 then runs there), else a paired contact (a remote Compute grant). A Fetch grant
 uses `NAME@CONTACT`, checked against the models in its signed offer; a grant
-backend with Fetch resources is checked the same way. A paid backend serves
+backend with Fetch resources is checked the same way. When the grant's HTTP
+resource declares its vendor protocol (`dialect`), the model is served on all
+four text APIs: the gateway writes each request in the vendor's protocol and
+reads the signed vendor response back, refusing before anything is sent what
+that protocol cannot express (such as encrypted reasoning for Chat
+Completions). A resource's `quirks` name where its vendor departs from the
+protocol: `no-namespaces` sends namespaced tools under flat `NS__NAME` names. A paid backend serves
 other model names on the Fetch routes its provider's quote offers.
 Import contacts and access with `hellas pair … --name CONTACT`. The gateway
 verifies Apple providers against the built-in Gate app ID by default.

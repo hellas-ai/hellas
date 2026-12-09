@@ -108,10 +108,10 @@ impl FixtureBuilder {
             "text/event-stream",
             match self.usage {
                 UsageReport::Reported => {
-                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
                 }
                 UsageReport::Overrun => {
-                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":99,\"total_tokens\":102}}\n\ndata: [DONE]\n\n"
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":99,\"total_tokens\":102}}\n\ndata: [DONE]\n\n"
                 }
             },
         );
@@ -570,15 +570,34 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
             models: vec!["model-a".into()],
         },
     ]);
-    let routes: Vec<_> = grant_routes(&policy, "test", None)
-        .unwrap()
+    let targets = |policy: &GrantPolicy| -> Vec<hellas_gateway::HttpTarget> {
+        grant_routes(policy, "test", None)
+            .unwrap()
+            .into_iter()
+            .map(|route| match route.presentation {
+                hellas_gateway::Presentation::Http { mut targets } => {
+                    targets.remove("test").unwrap()
+                }
+                _ => panic!("an HTTP grant has HTTP routes"),
+            })
+            .collect()
+    };
+    // A resource in a vendor protocol is one translated route, on its
+    // protocol's path.
+    let mut translated = targets(&policy);
+    assert_eq!(translated.len(), 1);
+    let translated = translated.remove(0);
+    assert_eq!(
+        translated.seller.map(|seller| seller.dialect),
+        Some(hellas_adaptors::seller::Dialect::OpenaiChat)
+    );
+    assert_eq!(translated.route.path, "/v1/chat/completions");
+    assert_eq!(translated.route.models, Some(vec!["model-a".to_string()]));
+    // Opaque HTTP keeps one route per path.
+    policy.http.as_mut().unwrap().dialect = Dialect::None;
+    let routes: Vec<_> = targets(&policy)
         .into_iter()
-        .map(|route| match route.presentation {
-            hellas_gateway::Presentation::Http { mut targets } => {
-                targets.remove("test").unwrap().route
-            }
-            _ => panic!("an HTTP grant has HTTP routes"),
-        })
+        .map(|target| target.route)
         .collect();
     let restricted = routes
         .iter()
@@ -675,7 +694,8 @@ impl Http {
                 self.server.address()
             ))
             .bearer_auth(&self.bearer)
-            .json(&serde_json::json!({"messages":[],"stream":true}))
+            .json(&serde_json::json!({"model": "m", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap()
@@ -739,12 +759,13 @@ async fn repaired_resources_are_usable_through_the_gateway() {
         .await;
     // The repaired resource admits work again. This fixture's vendor overruns
     // once more: its answer streams to the caller before the overrun is known
-    // (the usage comes last), then the provider refuses the result, which ends
-    // the stream, and quarantines the resource again.
+    // (the usage comes last), then the provider refuses the result, which
+    // ends the stream with an error event, and quarantines the resource again.
     let response = http.send().await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     fixture.host.backend.finish.release();
-    assert!(response.bytes().await.is_err());
+    let body = response.bytes().await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("\"error\""));
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst) - calls, 1);
     let WorkControlReply::Resource { quarantined, .. } = fixture
         .command(WorkControlCommand::InspectResource {
@@ -912,8 +933,8 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
         finish: Completion::Immediate,
         reply: Reply::events(Reply::http(
             200,
-            "application/json",
-            r#"{"id":"resp_1","object":"response","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            "text/event-stream",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
         )),
         ..Backend::default()
     };
@@ -963,7 +984,7 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
         ),
         (
             serde_json::json!({"model":"m", "input":"hi", "max_output_tokens":6, "previous_response_id":"resp_1"}),
-            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::CONFLICT,
         ),
     ] {
         let response = client
@@ -1167,7 +1188,8 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
                 first.template.paths[0]
             ))
             .bearer_auth(&bearer)
-            .json(&serde_json::json!({"messages":[],"stream":true}));
+            .json(&serde_json::json!({"model": "m", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}));
         http(&network, request.send())
     };
     let response = send().await.unwrap();

@@ -6,13 +6,21 @@ use hellas_rpc::http_fetch::HttpFetchRequest;
 use hellas_rpc::{HttpTemplate, HttpTls};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::model::http_usage::Dialect;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
 use hellas_rpc::protocol::invocation::responses::{
     FeeBearingTool, Transport, UnrestrictedSettings, check_fixed,
 };
+
+/// A way a vendor departs from its dialect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quirk {
+    /// The vendor refuses tool namespaces.
+    NoNamespaces,
+}
 
 /// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +45,10 @@ pub struct HttpResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<HttpTls>,
     pub dialect: Dialect,
+    /// Where the vendor departs from its dialect, for buyers that encode
+    /// requests in it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub quirks: BTreeSet<Quirk>,
     pub max_output_tokens: u64,
     pub max_response_bytes: u32,
     /// Unlisted paths retain their existing unrestricted model behavior.

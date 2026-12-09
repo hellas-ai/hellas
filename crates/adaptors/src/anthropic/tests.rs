@@ -314,7 +314,8 @@ fn tools_and_tool_history_reach_canonical_execution() {
             InputItem::Message(Message {
                 role: "assistant".into(),
                 content: vec![ContentPart::Text {
-                    text: "Running.".into()
+                    text: "Running.".into(),
+                    cache: None,
                 }],
                 name: None,
                 tool_calls: vec![HistoricalToolCall {
@@ -327,6 +328,7 @@ fn tools_and_tool_history_reach_canonical_execution() {
                 call_id: "toolu_1".into(),
                 output: vec![ContentPart::Text {
                     text: "/: 40% used".into(),
+                    cache: None,
                 }],
             },
         ])
@@ -512,7 +514,7 @@ fn text_of(content: &[ContentPart]) -> String {
     content
         .iter()
         .map(|part| match part {
-            ContentPart::Text { text } => text.as_str(),
+            ContentPart::Text { text, .. } => text.as_str(),
             other => panic!("non-text part {other:?}"),
         })
         .collect()

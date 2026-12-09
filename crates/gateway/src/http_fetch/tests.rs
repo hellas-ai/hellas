@@ -741,6 +741,7 @@ fn http(path: &str, models: Option<Vec<String>>) -> crate::Route {
                             max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
                             models: models.clone(),
                         },
+                        seller: None,
                     },
                 )
             })

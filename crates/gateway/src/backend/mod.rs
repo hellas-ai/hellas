@@ -69,7 +69,7 @@ impl ExecutionBackend for GatewayBackend {
 
 /// Text jobs keep nothing between requests: a request may neither ask for its
 /// response to be stored nor continue one the gateway never kept.
-fn stateless(body: &serde_json::Value) -> Result<(), BackendError> {
+pub(crate) fn stateless(body: &serde_json::Value) -> Result<(), BackendError> {
     match body.get("store") {
         None | Some(serde_json::Value::Bool(false)) => {}
         Some(serde_json::Value::Bool(true)) => {

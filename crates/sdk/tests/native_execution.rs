@@ -390,6 +390,7 @@ fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resour
                         spki_sha256: vec![],
                     }),
                     dialect: Dialect::None,
+                    quirks: Default::default(),
                     max_output_tokens: 0,
                     max_response_bytes: http.max_response_bytes,
                     model_policy: None,

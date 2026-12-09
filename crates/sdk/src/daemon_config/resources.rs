@@ -207,6 +207,7 @@ impl Document {
                             account_backed: false,
                             tls,
                             dialect: Dialect::None,
+                            quirks: Default::default(),
                             max_output_tokens: 0,
                             max_response_bytes: target.route.max_response_bytes,
                             model_policy: Some(vec![]),

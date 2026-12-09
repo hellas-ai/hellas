@@ -1,0 +1,514 @@
+use crate::{HttpRoute, HttpTarget, Presentation, WorkEvent, WorkFetchRequest};
+use axum::{body::Body, http::Request};
+use base64::Engine as _;
+use hellas_adaptors::seller::{Dialect, Quirks, Seller};
+use hellas_rpc::http_fetch::HttpFetchRequest;
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+/// A seller that answers every request with one vendor response.
+struct Vendor {
+    reply: String,
+    requests: Mutex<Vec<HttpFetchRequest>>,
+}
+
+impl crate::WorkExecutionBackend for Vendor {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch(
+        &self,
+        _: &str,
+        _: Arc<crate::jobs::Job>,
+        request: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&request.body).unwrap());
+        let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
+        let events = vec![
+            http(HttpResponseEvent::Head {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+            }),
+            http(HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&self.reply),
+            }),
+            WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+fn path(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::OpenaiChat => "/v1/chat/completions",
+        Dialect::OpenaiResponses => "/v1/responses",
+        Dialect::AnthropicMessages => "/v1/messages",
+    }
+}
+
+fn sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| match event["type"].as_str() {
+            Some(name) => format!("event: {name}\ndata: {event}\n\n"),
+            None => format!("data: {event}\n\n"),
+        })
+        .collect()
+}
+
+/// A vendor's stream of the text "Hello".
+fn hello(dialect: Dialect) -> String {
+    match dialect {
+        Dialect::OpenaiChat => {
+            sse(&[
+                json!({"choices": [{"index": 0, "delta": {"content": "Hello"}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                json!({"choices": [], "usage": {
+                    "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4,
+                }}),
+            ]) + "data: [DONE]\n\n"
+        }
+        Dialect::OpenaiResponses => responses(vec![message(0, "Hello")]),
+        Dialect::AnthropicMessages => messages(&[
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "Hello"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ]),
+    }
+}
+
+/// A completed Responses stream of `events`.
+fn responses(mut events: Vec<Value>) -> String {
+    events.push(json!({"type": "response.completed", "response": {
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }}));
+    sse(&events)
+}
+
+fn message(index: usize, text: &str) -> Value {
+    json!({"type": "response.output_text.delta", "output_index": index, "delta": text})
+}
+
+/// A Messages stream of the content block events `blocks`.
+fn messages(blocks: &[Value]) -> String {
+    let mut events =
+        vec![json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}})];
+    events.extend_from_slice(blocks);
+    events.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+        "usage": {"output_tokens": 1}}),
+    );
+    events.push(json!({"type": "message_stop"}));
+    sse(&events)
+}
+
+async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
+    let vendor = Arc::new(Vendor {
+        reply,
+        requests: Mutex::default(),
+    });
+    let upstream = path(seller.dialect);
+    let route = crate::test_support::route(Presentation::Http {
+        targets: [(
+            "test".into(),
+            HttpTarget {
+                service: "http".into(),
+                method: "request".into(),
+                route: HttpRoute {
+                    path: upstream.into(),
+                    method: "POST".into(),
+                    url: format!("https://seller.example{upstream}"),
+                    tls: None,
+                    headers: vec![],
+                    max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                    models: Some(vec!["m".into()]),
+                },
+                seller: Some(seller),
+            },
+        )]
+        .into(),
+    });
+    let app = crate::router::router(
+        vec![route],
+        vendor.clone(),
+        crate::test_support::jobs(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    (app, vendor)
+}
+
+async fn post(app: axum::Router, path: &str, body: Value) -> (u16, String) {
+    let response = app
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// The JSON body the vendor was sent, after checking where it went.
+fn sent(vendor: &Vendor, dialect: Dialect) -> Value {
+    let requests = vendor.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("one vendor request, not {}", requests.len());
+    };
+    assert_eq!(
+        request.url,
+        format!("https://seller.example{}", path(dialect))
+    );
+    serde_json::from_slice(&request.body().unwrap()).unwrap()
+}
+
+fn seller(dialect: Dialect) -> Seller {
+    Seller {
+        dialect,
+        quirks: Quirks::default(),
+    }
+}
+
+const DIALECTS: [Dialect; 3] = [
+    Dialect::OpenaiChat,
+    Dialect::OpenaiResponses,
+    Dialect::AnthropicMessages,
+];
+
+/// Every client protocol reaches every seller protocol through the one
+/// translated route, and a client in the seller's own protocol is sent its
+/// request as it would be natively.
+#[tokio::test]
+async fn every_client_protocol_reaches_every_seller_protocol() {
+    let clients = [
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/responses", json!({"model": "m", "input": "hi"})),
+        (
+            "/v1/messages",
+            json!({"model": "m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/completions", json!({"model": "m", "prompt": "hi"})),
+    ];
+    for dialect in DIALECTS {
+        for (client, request) in &clients {
+            let (app, vendor) = app(seller(dialect), hello(dialect)).await;
+            let (status, body) = post(app, client, request.clone()).await;
+            assert_eq!(status, 200, "{client} to {dialect:?}: {body}");
+            assert!(body.contains("Hello"), "{client} to {dialect:?}: {body}");
+            let sent = sent(&vendor, dialect);
+            assert_eq!(sent["model"], "m");
+            assert_eq!(sent["stream"], true);
+            match dialect {
+                Dialect::OpenaiChat => {
+                    assert_eq!(sent["stream_options"], json!({"include_usage": true}))
+                }
+                Dialect::OpenaiResponses => assert_eq!(sent["store"], false),
+                Dialect::AnthropicMessages => {}
+            }
+        }
+    }
+    // The seller's own protocol is sent as it came, in its canonical shape,
+    // with the stream forced.
+    for (dialect, (client, request), expected) in [
+        (
+            Dialect::OpenaiChat,
+            &clients[0],
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stream": true, "stream_options": {"include_usage": true}}),
+        ),
+        (
+            Dialect::OpenaiResponses,
+            &clients[1],
+            json!({"model": "m", "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]}],
+                "stream": true, "store": false}),
+        ),
+        (
+            Dialect::AnthropicMessages,
+            &clients[2],
+            json!({"model": "m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "stream": true}),
+        ),
+    ] {
+        let (app, vendor) = app(seller(dialect), hello(dialect)).await;
+        assert_eq!(post(app, client, request.clone()).await.0, 200);
+        assert_eq!(sent(&vendor, dialect), expected, "{dialect:?}");
+    }
+}
+
+/// What the seller's protocol cannot express is refused before anything is
+/// sent.
+#[tokio::test]
+async fn inexpressible_requests_are_refused_before_sending() {
+    for (dialect, client, request) in [
+        (
+            Dialect::OpenaiChat,
+            "/v1/responses",
+            json!({"model": "m", "input": "hi", "tools": [{"type": "web_search"}]}),
+        ),
+        (
+            Dialect::AnthropicMessages,
+            "/v1/chat/completions",
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "logprobs": true}),
+        ),
+        (
+            Dialect::OpenaiChat,
+            "/v1/responses",
+            json!({"model": "m", "input": [
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "x"},
+                {"type": "message", "role": "user", "content": "hi"},
+            ]}),
+        ),
+    ] {
+        let (app, vendor) = app(seller(dialect), hello(dialect)).await;
+        let (status, body) = post(app, client, request).await;
+        assert_eq!(status, 400, "{client} to {dialect:?}: {body}");
+        assert!(vendor.requests.lock().unwrap().is_empty());
+    }
+}
+
+/// Encrypted reasoning goes back to a Responses seller as it came, and the
+/// seller's new reasoning reaches the client.
+#[tokio::test]
+async fn responses_reasoning_is_replayed_encrypted() {
+    let reasoning = json!({"type": "reasoning", "id": "rs_2", "summary": [],
+        "encrypted_content": "SEALED-2"});
+    let reply = responses(vec![
+        json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
+        message(1, "Hello"),
+    ]);
+    let (app, vendor) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let replayed = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+        "encrypted_content": "SEALED-1"});
+    let (status, body) = post(
+        app,
+        "/v1/responses",
+        json!({"model": "m", "include": ["reasoning.encrypted_content"], "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            replayed,
+            {"type": "message", "role": "user", "content": "again"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sent = sent(&vendor, Dialect::OpenaiResponses);
+    assert_eq!(sent["input"][1], replayed);
+    assert_eq!(sent["include"], json!(["reasoning.encrypted_content"]));
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["encrypted_content"] == "SEALED-2"),
+        "{body}"
+    );
+}
+
+/// A signed thinking block goes back to a Messages seller in its turn, and
+/// the seller's new one reaches a streaming client with its signature.
+#[tokio::test]
+async fn messages_thinking_is_replayed_with_its_signature() {
+    let reply = messages(&[
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "ponder"}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": "SIG-2"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1,
+            "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 1,
+            "delta": {"type": "text_delta", "text": "Hello"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+    ]);
+    let (app, vendor) = app(seller(Dialect::AnthropicMessages), reply).await;
+    let thinking = json!({"type": "thinking", "thinking": "hmm", "signature": "SIG-1"});
+    let (status, body) = post(
+        app,
+        "/v1/messages",
+        json!({"model": "m", "max_tokens": 64, "stream": true,
+        "thinking": {"type": "enabled", "budget_tokens": 32},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [thinking, {"type": "text", "text": "Hello"}]},
+            {"role": "user", "content": "again"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sent = sent(&vendor, Dialect::AnthropicMessages);
+    assert_eq!(sent["messages"][1]["content"][0], thinking);
+    assert_eq!(
+        sent["thinking"],
+        json!({"type": "enabled", "budget_tokens": 32})
+    );
+    assert!(
+        body.contains("signature_delta") && body.contains("SIG-2"),
+        "{body}"
+    );
+}
+
+/// A vendor that refuses namespaces (xAI) is sent flat tool names, and the
+/// client gets its calls back under their namespace.
+#[tokio::test]
+async fn namespaces_are_flattened_for_a_vendor_that_refuses_them() {
+    let call = json!({"type": "function_call", "call_id": "call_2", "name": "ns__f",
+        "arguments": "{}", "status": "completed"});
+    let reply = responses(vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_2", "name": "ns__f",
+                "arguments": ""}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+    ]);
+    let seller = Seller {
+        dialect: Dialect::OpenaiResponses,
+        quirks: Quirks {
+            no_namespaces: true,
+        },
+    };
+    let (app, vendor) = app(seller, reply).await;
+    let (status, body) = post(
+        app,
+        "/v1/responses",
+        json!({"model": "m",
+        "tools": [{"type": "namespace", "name": "ns", "description": "tools", "tools": [
+            {"type": "function", "name": "f", "parameters": {"type": "object"}},
+        ]}],
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "function_call", "call_id": "call_1", "namespace": "ns", "name": "f",
+                "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sent = sent(&vendor, Dialect::OpenaiResponses);
+    assert_eq!(
+        sent["tools"],
+        json!([{"type": "function", "name": "ns__f", "parameters": {"type": "object"}}])
+    );
+    assert_eq!(sent["input"][1]["name"], "ns__f");
+    assert!(sent["input"][1].get("namespace").is_none());
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let call = body["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(
+        (&call["name"], &call["namespace"]),
+        (&json!("f"), &json!("ns"))
+    );
+}
+
+/// Prompt cache hints reach a seller that takes them, as the client sent
+/// them, and are left out for one that has no equivalent.
+#[tokio::test]
+async fn prompt_cache_hints_reach_the_seller() {
+    let cache = json!({"type": "ephemeral"});
+    let long = json!({"type": "ephemeral", "ttl": "1h"});
+    let tool = json!({"name": "f", "input_schema": {"type": "object"}, "cache_control": long});
+    let (messages, vendor) = app(
+        seller(Dialect::AnthropicMessages),
+        hello(Dialect::AnthropicMessages),
+    )
+    .await;
+    let (status, body) = post(
+        messages,
+        "/v1/messages",
+        json!({"model": "m", "max_tokens": 16, "tools": [tool],
+        "system": [{"type": "text", "text": "be brief", "cache_control": long}],
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1",
+                "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": "ok", "cache_control": cache}]},
+            {"role": "assistant", "content": "noted"},
+            {"role": "user", "content": [{"type": "text", "text": "hi",
+                "cache_control": cache}]},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let upstream = sent(&vendor, Dialect::AnthropicMessages);
+    assert_eq!(upstream["tools"], json!([tool]));
+    assert_eq!(
+        upstream["system"],
+        json!([{"type": "text", "text": "be brief", "cache_control": long}])
+    );
+    assert_eq!(
+        upstream["messages"][1]["content"][0]["cache_control"],
+        cache
+    );
+    assert_eq!(
+        upstream["messages"][3]["content"][0]["cache_control"],
+        cache
+    );
+    for (dialect, client, request, pointers) in [
+        (
+            Dialect::OpenaiResponses,
+            "/v1/responses",
+            json!({"model": "m", "input": "hi", "prompt_cache_key": "s1",
+                "text": {"verbosity": "low"}}),
+            ["/prompt_cache_key", "/text/verbosity"],
+        ),
+        (
+            Dialect::OpenaiChat,
+            "/v1/chat/completions",
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "prompt_cache_key": "s1", "verbosity": "low"}),
+            ["/prompt_cache_key", "/verbosity"],
+        ),
+    ] {
+        let (app, vendor) = app(seller(dialect), hello(dialect)).await;
+        assert_eq!(post(app, client, request.clone()).await.0, 200);
+        let sent = sent(&vendor, dialect);
+        for pointer in pointers {
+            assert_eq!(sent.pointer(pointer), request.pointer(pointer), "{pointer}");
+        }
+    }
+    // Messages has no cache key: it is left out, not refused.
+    let (app, vendor) = app(
+        seller(Dialect::AnthropicMessages),
+        hello(Dialect::AnthropicMessages),
+    )
+    .await;
+    let request = json!({"model": "m", "input": "hi", "prompt_cache_key": "s1"});
+    assert_eq!(post(app, "/v1/responses", request).await.0, 200);
+    assert!(
+        sent(&vendor, Dialect::AnthropicMessages)
+            .get("prompt_cache_key")
+            .is_none()
+    );
+}

@@ -1,4 +1,5 @@
 pub mod fetch;
+pub(crate) mod seller;
 
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -246,6 +247,9 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => {
                 Ok(render_reasoning_item(state, item))
             }
+            // Its thinking text arrived as reasoning deltas; the signed block
+            // itself only a Messages client can send back.
+            OutputEvent::ReasoningItem(ReasoningItem::Messages(_)) => Ok(Vec::new()),
             OutputEvent::Logprobs(tokens) => {
                 state.logprobs.extend(tokens);
                 Ok(Vec::new())
@@ -408,26 +412,27 @@ impl ParsedResponseRequest {
         if let Some(reasoning) = self.reasoning.as_ref().filter(|r| !r.is_null()) {
             canonical.reasoning = Some(project_reasoning(reasoning)?);
         }
-        canonical.sampling.logprobs = self
-            .include
-            .iter()
-            .any(|value| value == "message.output_text.logprobs");
+        let included = |name: &str| self.include.iter().any(|value| value == name);
+        canonical.replayable_reasoning = included("reasoning.encrypted_content");
+        canonical.sampling.logprobs = included("message.output_text.logprobs");
         if let Some(previous_response_id) = &self.previous_response_id {
             canonical.previous_response_id = Some(previous_response_id.clone());
         }
+        let object = self.raw.value();
+        canonical.cache_key = super::text_field(object, "/prompt_cache_key")?;
+        canonical.sampling.verbosity = super::text_field(object, "/text/verbosity")?;
 
         Ok(ExecutionRequest::new(canonical))
     }
 }
 
-/// `effort`, and a `summary` (or its older name, `generate_summary`) that has
-/// no canonical field yet.
+/// `effort` and `summary` (or its older name, `generate_summary`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResponsesReasoning {
     effort: Option<crate::ReasoningEffort>,
-    #[serde(default, rename = "summary", alias = "generate_summary")]
-    _summary: serde::de::IgnoredAny,
+    #[serde(alias = "generate_summary")]
+    summary: Option<crate::ReasoningSummary>,
 }
 
 fn project_reasoning(value: &JsonValue) -> AdaptorResult<ReasoningOptions> {
@@ -435,6 +440,8 @@ fn project_reasoning(value: &JsonValue) -> AdaptorResult<ReasoningOptions> {
         .map_err(|err| AdaptorError::invalid_request(format!("`reasoning`: {err}")))?;
     Ok(ReasoningOptions {
         effort: reasoning.effort,
+        budget_tokens: None,
+        summary: reasoning.summary,
     })
 }
 
@@ -490,6 +497,7 @@ fn project_input_item(value: &JsonValue) -> AdaptorResult<InputItem> {
             call_id: required_string(object, "call_id")?,
             output: vec![ContentPart::Text {
                 text: required_string(object, "output")?,
+                cache: None,
             }],
         }),
         "function_call" => Ok(InputItem::ToolCall {
@@ -505,9 +513,12 @@ fn project_input_item(value: &JsonValue) -> AdaptorResult<InputItem> {
     }
 }
 
-fn project_content(value: &JsonValue) -> AdaptorResult<Vec<ContentPart>> {
+pub(super) fn project_content(value: &JsonValue) -> AdaptorResult<Vec<ContentPart>> {
     match value {
-        JsonValue::String(text) => Ok(vec![ContentPart::Text { text: text.clone() }]),
+        JsonValue::String(text) => Ok(vec![ContentPart::Text {
+            text: text.clone(),
+            cache: None,
+        }]),
         JsonValue::Array(parts) => parts.iter().map(project_content_part).collect(),
         _ => Ok(vec![ContentPart::Json(value.clone())]),
     }
@@ -520,6 +531,7 @@ fn project_content_part(value: &JsonValue) -> AdaptorResult<ContentPart> {
     match object.get("type").and_then(JsonValue::as_str) {
         Some("input_text" | "output_text" | "text") => Ok(ContentPart::Text {
             text: required_string(object, "text")?,
+            cache: crate::CacheBreakpoint::of(object),
         }),
         Some("input_image" | "image_url") => Ok(ContentPart::Image {
             uri: image_url(object),
@@ -564,7 +576,10 @@ fn project_tools(value: &JsonValue, tools: &mut Vec<ToolSpec>) -> AdaptorResult<
         tools.push(project_tool(value, None)?);
         return Ok(());
     }
-    let namespace = required_string(object, "name")?;
+    let namespace = crate::ToolNamespace {
+        name: required_string(object, "name")?,
+        description: optional_string(object, "description")?,
+    };
     for tool in required_array(object, "tools")? {
         if tool.get("type").and_then(JsonValue::as_str) == Some("namespace") {
             return Err(AdaptorError::invalid_request("namespaces do not nest"));
@@ -574,7 +589,10 @@ fn project_tools(value: &JsonValue, tools: &mut Vec<ToolSpec>) -> AdaptorResult<
     Ok(())
 }
 
-fn project_tool(value: &JsonValue, namespace: Option<String>) -> AdaptorResult<ToolSpec> {
+fn project_tool(
+    value: &JsonValue,
+    namespace: Option<crate::ToolNamespace>,
+) -> AdaptorResult<ToolSpec> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("tool must be a JSON object"))?;
@@ -589,6 +607,7 @@ fn project_tool(value: &JsonValue, namespace: Option<String>) -> AdaptorResult<T
                 .unwrap_or_else(|| json!({"type": "object"})),
             kind: ToolKind::Function,
             namespace,
+            cache: None,
             raw: value.clone(),
         }),
         other => Ok(ToolSpec {
@@ -601,6 +620,7 @@ fn project_tool(value: &JsonValue, namespace: Option<String>) -> AdaptorResult<T
             parameters: JsonValue::Object(object.clone()),
             kind: ToolKind::BuiltIn(other.to_string()),
             namespace,
+            cache: None,
             raw: value.clone(),
         }),
     }
@@ -665,6 +685,7 @@ fn output_items_json(
                 status,
             )),
             OutputItem::Reasoning(ReasoningItem::Responses(item)) => items.push(item.clone()),
+            OutputItem::Reasoning(ReasoningItem::Messages(_)) => {}
             OutputItem::Logprobs(_) => {}
             OutputItem::StructuredJson(value) => text.push_str(&json_to_output_string(value)),
             OutputItem::Raw(value) => items.push(value.clone()),
@@ -1305,7 +1326,7 @@ fn output_text_json(
         "annotations": annotations,
     });
     if !logprobs.is_empty() {
-        part["logprobs"] = JsonValue::Array(logprobs_json(logprobs));
+        part["logprobs"] = logprobs_json(logprobs);
     }
     part
 }
@@ -2293,7 +2314,7 @@ mod tests {
                 "tools": [{"type": "namespace", "name": "collaboration", "description": "Agents",
                            "tools": [{"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}]}],
                 "reasoning": {"effort": "xhigh", "summary": "auto"},
-                "include": ["message.output_text.logprobs"]
+                "include": ["reasoning.encrypted_content", "message.output_text.logprobs"]
             })))
             .unwrap();
         let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
@@ -2310,15 +2331,21 @@ mod tests {
             ])
         );
         assert_eq!(
-            canonical.tools[0].namespace.as_deref(),
-            Some("collaboration")
+            canonical.tools[0].namespace,
+            Some(crate::ToolNamespace {
+                name: "collaboration".into(),
+                description: Some("Agents".into()),
+            })
         );
         assert_eq!(
             canonical.reasoning,
             Some(ReasoningOptions {
                 effort: Some(crate::ReasoningEffort::Xhigh),
+                budget_tokens: None,
+                summary: Some(crate::ReasoningSummary::Auto),
             })
         );
+        assert!(canonical.replayable_reasoning);
         assert!(canonical.sampling.logprobs);
 
         for request in [
@@ -2347,11 +2374,11 @@ mod tests {
             token: "ok".into(),
             logprob: -0.5,
             bytes: Some(b"ok".to_vec()),
-            top: vec![crate::TokenLogprob {
+            top_logprobs: vec![crate::TokenLogprob {
                 token: "no".into(),
                 logprob: -2.0,
                 bytes: None,
-                top: Vec::new(),
+                top_logprobs: Vec::new(),
             }],
         }];
         let events = vec![
@@ -2406,7 +2433,7 @@ mod tests {
             .map(|event| event["item"].clone())
             .collect();
         let expected_logprobs = json!([{"token": "ok", "logprob": -0.5, "bytes": [111, 107],
-                                        "top_logprobs": [{"token": "no", "logprob": -2.0, "bytes": null}]}]);
+                                        "top_logprobs": [{"token": "no", "logprob": -2.0, "bytes": null, "top_logprobs": []}]}]);
         for items in [
             &done,
             sent.last().unwrap()["response"]["output"]

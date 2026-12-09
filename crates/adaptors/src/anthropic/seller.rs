@@ -1,0 +1,366 @@
+//! Anthropic Messages as a seller's protocol.
+use crate::seller::{StreamDecoder, ToolCalls, insert_some, push_text, refused, sse_json};
+use crate::{
+    AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart, Input,
+    InputItem, Message, OutputEvent, ReasoningItem, ResponseFormat, StopReason, TextChannel,
+    ToolChoice, ToolKind, Usage,
+};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use std::collections::BTreeMap;
+
+/// Messages carries no vendor JSON of its own in the canonical form, so a
+/// request in any protocol is encoded alike.
+pub(crate) fn encode(canonical: &CanonicalExecution) -> AdaptorResult<JsonMap<String, JsonValue>> {
+    let sampling = &canonical.sampling;
+    if sampling.logprobs || sampling.top_logprobs.is_some() {
+        return Err(refused("log probabilities"));
+    }
+    if sampling.truncation.is_some() {
+        return Err(refused("`truncation`"));
+    }
+    if !matches!(canonical.response_format, None | Some(ResponseFormat::Text)) {
+        return Err(refused("a JSON response format"));
+    }
+    let reasoning = canonical.reasoning.clone().unwrap_or_default();
+    if reasoning.effort.is_some() {
+        return Err(refused("a reasoning effort"));
+    }
+    let mut turns = Turns::default();
+    let mut system: Vec<JsonValue> = canonical
+        .instructions
+        .iter()
+        .map(|text| json!({"type": "text", "text": text}))
+        .collect();
+    let items = match &canonical.input {
+        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
+        Input::Messages(messages) => messages.iter().cloned().map(InputItem::Message).collect(),
+        Input::Items(items) => items.clone(),
+    };
+    for item in &items {
+        match item {
+            InputItem::Message(message)
+                if matches!(message.role.as_str(), "system" | "developer") =>
+            {
+                for part in &message.content {
+                    match part {
+                        ContentPart::Text { .. } => system.push(content_block(part)?),
+                        _ => return Err(refused("a non-text system prompt")),
+                    }
+                }
+            }
+            InputItem::Message(message) => {
+                let mut blocks = message
+                    .content
+                    .iter()
+                    .map(content_block)
+                    .collect::<AdaptorResult<Vec<_>>>()?;
+                for call in &message.tool_calls {
+                    blocks.push(tool_use(&call.id, &call.name, &call.arguments)?);
+                }
+                turns.push(&message.role, blocks)?;
+            }
+            InputItem::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } => turns.push("assistant", vec![tool_use(id, name, arguments)?])?,
+            InputItem::ToolResult { call_id, output } => {
+                let mut result = json!({
+                    "type": "tool_result", "tool_use_id": call_id,
+                    "content": crate::seller::plain_text(output, "tool result")?,
+                });
+                if let Some(ContentPart::Text { cache, .. }) = output.last() {
+                    cached(&mut result, cache);
+                }
+                turns.push("user", vec![result])?
+            }
+            InputItem::Reasoning(ReasoningItem::Messages(block)) => {
+                turns.thinking.push(block.clone())
+            }
+            InputItem::Reasoning(ReasoningItem::Responses(_)) => {
+                return Err(refused("a Responses reasoning item"));
+            }
+            InputItem::Raw(_) => return Err(refused("another protocol's input item")),
+        }
+    }
+    if !turns.thinking.is_empty() {
+        return Err(refused("thinking without an assistant turn after it"));
+    }
+    let tools = canonical
+        .tools
+        .iter()
+        .map(|tool| match &tool.kind {
+            ToolKind::Function => {
+                let mut value = json!({"name": tool.name, "input_schema": tool.parameters});
+                if let Some(description) = &tool.description {
+                    value["description"] = json!(description);
+                }
+                cached(&mut value, &tool.cache);
+                Ok(value)
+            }
+            ToolKind::BuiltIn(kind) => Err(refused(&format!("the built-in tool `{kind}`"))),
+        })
+        .collect::<AdaptorResult<Vec<_>>>()?;
+    let mut choice = match &canonical.tool_choice {
+        ToolChoice::Auto => json!({"type": "auto"}),
+        ToolChoice::None => json!({"type": "none"}),
+        ToolChoice::Required => json!({"type": "any"}),
+        ToolChoice::Tool { name } => json!({"type": "tool", "name": name}),
+        ToolChoice::Raw(_) => return Err(refused("another protocol's tool choice")),
+    };
+    if sampling.parallel_tool_calls == Some(false) {
+        choice["disable_parallel_tool_use"] = json!(true);
+    }
+    let mut body = JsonMap::new();
+    insert_some(
+        &mut body,
+        [
+            ("model", Some(json!(canonical.model.name))),
+            (
+                "system",
+                (!system.is_empty()).then(|| JsonValue::Array(system)),
+            ),
+            ("messages", Some(JsonValue::Array(turns.messages))),
+            (
+                "tools",
+                (!tools.is_empty()).then(|| JsonValue::Array(tools)),
+            ),
+            (
+                "tool_choice",
+                (choice != json!({"type": "auto"})).then_some(choice),
+            ),
+            ("max_tokens", sampling.max_output_tokens.map(|v| json!(v))),
+            ("temperature", sampling.temperature.map(|v| json!(v))),
+            ("top_p", sampling.top_p.map(|v| json!(v))),
+            (
+                "stop_sequences",
+                (!sampling.stop.is_empty()).then(|| json!(sampling.stop)),
+            ),
+            (
+                "thinking",
+                reasoning
+                    .budget_tokens
+                    .map(|budget| json!({"type": "enabled", "budget_tokens": budget})),
+            ),
+            ("stream", Some(json!(true))),
+        ],
+    );
+    Ok(body)
+}
+
+/// Marks `block` as a cache breakpoint.
+fn cached(block: &mut JsonValue, cache: &Option<CacheBreakpoint>) {
+    if let Some(cache) = cache {
+        block["cache_control"] = json!(cache);
+    }
+}
+
+/// Alternating turns, consecutive blocks of one role merged into one turn.
+#[derive(Default)]
+struct Turns {
+    messages: Vec<JsonValue>,
+    /// Thinking blocks that open the next assistant turn.
+    thinking: Vec<JsonValue>,
+}
+
+impl Turns {
+    fn push(&mut self, role: &str, mut blocks: Vec<JsonValue>) -> AdaptorResult<()> {
+        if !matches!(role, "user" | "assistant") {
+            return Err(refused(&format!("the `{role}` role")));
+        }
+        if role == "assistant" && !self.thinking.is_empty() {
+            blocks.splice(0..0, std::mem::take(&mut self.thinking));
+        }
+        match self.messages.last_mut() {
+            Some(last) if last["role"] == role => {
+                last["content"].as_array_mut().unwrap().extend(blocks)
+            }
+            _ => self.messages.push(json!({"role": role, "content": blocks})),
+        }
+        Ok(())
+    }
+}
+
+fn content_block(part: &ContentPart) -> AdaptorResult<JsonValue> {
+    match part {
+        ContentPart::Text { text, cache } => {
+            let mut block = json!({"type": "text", "text": text});
+            cached(&mut block, cache);
+            Ok(block)
+        }
+        ContentPart::Image {
+            data: Some(data),
+            media_type,
+            ..
+        } => Ok(json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type.as_deref().unwrap_or("image/png"),
+            "data": data,
+        }})),
+        ContentPart::Image { uri: Some(uri), .. } => {
+            Ok(json!({"type": "image", "source": {"type": "url", "url": uri}}))
+        }
+        ContentPart::Image { .. } => Err(refused("an image without a source")),
+        ContentPart::File { .. } => Err(refused("a file")),
+        ContentPart::Json(_) => Err(refused("another protocol's content part")),
+    }
+}
+
+fn tool_use(id: &str, name: &str, arguments: &JsonValue) -> AdaptorResult<JsonValue> {
+    let input = match arguments {
+        JsonValue::String(text) => serde_json::from_str(text).unwrap_or(JsonValue::Null),
+        other => other.clone(),
+    };
+    if !input.is_object() {
+        return Err(refused("tool arguments that are not a JSON object"));
+    }
+    Ok(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+}
+
+enum Block {
+    Text,
+    Thinking { thinking: String, signature: String },
+    Redacted(JsonValue),
+    Tool,
+}
+
+/// Decodes a Messages stream. The terminal needs a stop reason.
+#[derive(Default)]
+pub(crate) struct Decoder {
+    sse: crate::SseDecoder,
+    blocks: BTreeMap<u64, Block>,
+    calls: ToolCalls,
+    stop: Option<StopReason>,
+    usage: Usage,
+}
+
+impl Decoder {
+    fn frames(&mut self, frames: Vec<crate::WireStreamEvent>) -> AdaptorResult<Vec<OutputEvent>> {
+        let mut events = Vec::new();
+        for (_, event) in sse_json(frames)? {
+            let Some(event) = event else { continue };
+            let index = event["index"].as_u64().unwrap_or(0);
+            match event["type"].as_str().unwrap_or_default() {
+                "message_start" => self.usage(&event["message"]["usage"]),
+                "content_block_start" => {
+                    let block = &event["content_block"];
+                    let decoded = match block["type"].as_str().unwrap_or_default() {
+                        "text" => {
+                            push_text(&mut events, &block["text"], TextChannel::Output);
+                            Block::Text
+                        }
+                        "thinking" => {
+                            push_text(&mut events, &block["thinking"], TextChannel::Reasoning);
+                            let text = |key: &str| block[key].as_str().unwrap_or_default().into();
+                            Block::Thinking {
+                                thinking: text("thinking"),
+                                signature: text("signature"),
+                            }
+                        }
+                        "redacted_thinking" => Block::Redacted(block.clone()),
+                        "tool_use" => {
+                            let (id, name) = (block["id"].as_str(), block["name"].as_str());
+                            self.calls.start(index, id, name, &mut events)?;
+                            Block::Tool
+                        }
+                        other => {
+                            return Err(AdaptorError::invalid_response(format!(
+                                "unsupported Messages block `{other}`"
+                            )));
+                        }
+                    };
+                    self.blocks.insert(index, decoded);
+                }
+                "content_block_delta" => {
+                    let delta = &event["delta"];
+                    let text = |key: &str| delta[key].as_str().unwrap_or_default();
+                    match (self.blocks.get_mut(&index), delta["type"].as_str()) {
+                        (Some(Block::Text), Some("text_delta")) => {
+                            push_text(&mut events, &delta["text"], TextChannel::Output)
+                        }
+                        (Some(Block::Thinking { thinking, .. }), Some("thinking_delta")) => {
+                            thinking.push_str(text("thinking"));
+                            push_text(&mut events, &delta["thinking"], TextChannel::Reasoning);
+                        }
+                        (Some(Block::Thinking { signature, .. }), Some("signature_delta")) => {
+                            signature.push_str(text("signature"))
+                        }
+                        (Some(Block::Tool), Some("input_json_delta")) => {
+                            self.calls
+                                .arguments(index, delta.get("partial_json"), &mut events)
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_stop" => match self.blocks.remove(&index) {
+                    Some(Block::Thinking {
+                        thinking,
+                        signature,
+                    }) => events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(
+                        json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                    ))),
+                    Some(Block::Redacted(block)) => {
+                        events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(block)))
+                    }
+                    Some(Block::Tool) => self.calls.end(index, &mut events),
+                    Some(Block::Text) | None => {}
+                },
+                "message_delta" => {
+                    self.usage(&event["usage"]);
+                    if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                        self.stop = Some(match reason {
+                            "stop_sequence" => StopReason::StopSequence,
+                            reason => crate::seller::stop_reason(reason, super::stop_reason_json)?,
+                        });
+                    }
+                }
+                "error" => {
+                    return Err(AdaptorError::invalid_response(format!(
+                        "seller error: {}",
+                        event["error"]["message"].as_str().unwrap_or("unknown")
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(events)
+    }
+
+    /// Input is reported once, at the start; output grows to its final count.
+    fn usage(&mut self, usage: &JsonValue) {
+        let count = |key: &str| usage[key].as_u64();
+        if let Some(input) = count("input_tokens") {
+            let cached = count("cache_read_input_tokens").unwrap_or(0);
+            let written = count("cache_creation_input_tokens").unwrap_or(0);
+            self.usage.input_tokens = Some(input + cached + written);
+            self.usage.cached_input_tokens = Some(cached);
+        }
+        if let Some(output) = count("output_tokens") {
+            self.usage.output_tokens = Some(output);
+        }
+    }
+}
+
+impl StreamDecoder for Decoder {
+    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
+        let frames = self.sse.push(bytes)?;
+        self.frames(frames)
+    }
+
+    fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
+        let frames = self.sse.finish()?;
+        let mut events = self.frames(frames)?;
+        let stop_reason = self.stop.ok_or_else(|| {
+            AdaptorError::invalid_response("Messages stream ended without a stop")
+        })?;
+        let mut usage = self.usage;
+        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
+            usage.total_tokens = Some(input + output);
+        }
+        events.push(OutputEvent::Finished {
+            stop_reason,
+            usage: Some(usage),
+        });
+        Ok(events)
+    }
+}

@@ -64,7 +64,7 @@ impl HttpRoute {
         Ok(route)
     }
 
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         body: Bytes,
         incoming: &HeaderMap,

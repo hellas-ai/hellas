@@ -2,8 +2,8 @@
 //! projector and the contract that names them.
 
 use crate::{
-    OutputEvent, ProviderItem, SseDecoder, StopReason, TextChannel, ToolCallArgumentsDelta,
-    ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
+    OutputEvent, ProviderItem, ReasoningItem, SseDecoder, StopReason, TextChannel,
+    ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
@@ -24,7 +24,7 @@ pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses
 /// Exact request builder, driver, projector and egress implemented by this adapter.
 pub fn responses_contract() -> Result<FetchContract, CanonicalDecodeError> {
     FetchContract::new(
-        "openai-responses-0.0.5",
+        "openai-responses-0.0.6",
         FetchSchema::StatelessResponsesV1,
         "openai-responses-driver-0.0.3",
         FetchEgress::FixedHttps(OPENAI_RESPONSES_ENDPOINT.into()),
@@ -124,7 +124,12 @@ fn prepare_streaming_request(
 #[serde(tag = "type")]
 enum StreamEvent {
     #[serde(rename = "response.output_text.delta")]
-    TextDelta { output_index: usize, delta: String },
+    TextDelta {
+        output_index: usize,
+        delta: String,
+        #[serde(default)]
+        logprobs: Vec<JsonValue>,
+    },
     #[serde(rename = "response.reasoning_summary_text.delta")]
     ReasoningDelta { output_index: usize, delta: String },
     #[serde(rename = "response.output_item.added")]
@@ -165,6 +170,7 @@ enum OutputItem {
     Reasoning {
         #[serde(default)]
         summary: Vec<TextPart>,
+        encrypted_content: Option<String>,
     },
     #[serde(rename = "function_call")]
     FunctionCall {
@@ -225,13 +231,12 @@ struct FunctionCall {
     ended: bool,
 }
 
-/// Projects an OpenAI Responses event stream into the standard output events.
+/// Decodes an OpenAI Responses event stream into the standard output events.
 /// It is strict about how the stream ends (a completed terminal, or an
 /// incomplete terminal for the output cap, either with usage) and lenient
-/// about everything else. Hellas checks the projected transcript against the
-/// signed limits and meters the terminal usage.
+/// about everything else.
 #[derive(Default)]
-pub struct ResponsesProjector {
+pub struct ResponsesDecoder {
     decoder: SseDecoder,
     /// Output items whose text arrived as deltas; their done item repeats it.
     streamed: BTreeSet<usize>,
@@ -242,7 +247,46 @@ pub struct ResponsesProjector {
     terminal: Option<OutputEvent>,
 }
 
-impl ResponsesProjector {
+/// Projects a Responses stream into signed events. Hellas checks the projected
+/// transcript against the signed limits and meters the terminal usage.
+#[derive(Default)]
+pub struct ResponsesProjector(ResponsesDecoder);
+
+impl ResponsesDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+        let frames = self
+            .decoder
+            .push(bytes)
+            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+        self.frames(frames)
+    }
+
+    /// The rest of the stream at EOF, the terminal last.
+    pub fn finish(&mut self) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+        let frames = self
+            .decoder
+            .finish()
+            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+        let mut events = self.frames(frames)?;
+        events.push(
+            self.terminal
+                .take()
+                .ok_or_else(|| fetch_failed("Responses stream ended without a terminal"))?,
+        );
+        Ok(events)
+    }
+
+    fn frames(
+        &mut self,
+        frames: Vec<WireStreamEvent>,
+    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+        let mut events = Vec::new();
+        for frame in frames {
+            events.extend(self.frame(frame)?);
+        }
+        Ok(events)
+    }
+
     fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
         let value: JsonValue = match frame.data {
             WireEventData::Text(text) if text.trim() == "[DONE]" => return Ok(Vec::new()),
@@ -262,7 +306,16 @@ impl ResponsesProjector {
             StreamEvent::TextDelta {
                 output_index,
                 delta,
-            } => Ok(self.text(output_index, delta, TextChannel::Output)),
+                logprobs,
+            } => {
+                let mut events = self.text(output_index, delta, TextChannel::Output);
+                if !logprobs.is_empty() {
+                    events.push(OutputEvent::Logprobs(super::super::parse_logprobs(
+                        &logprobs,
+                    )));
+                }
+                Ok(events)
+            }
             StreamEvent::ReasoningDelta {
                 output_index,
                 delta,
@@ -297,7 +350,9 @@ impl ResponsesProjector {
                 item: OutputItem::Ignored,
                 ..
             } => Ok(self.carry(&value, ProviderItem::Done)),
-            StreamEvent::ItemDone { output_index, item } => Ok(self.item_done(output_index, item)),
+            StreamEvent::ItemDone { output_index, item } => {
+                Ok(self.item_done(output_index, item, &value["item"]))
+            }
             StreamEvent::Annotation { annotation } => {
                 Ok(vec![OutputEvent::TextAnnotation(annotation)])
             }
@@ -417,10 +472,18 @@ impl ResponsesProjector {
         })]
     }
 
-    fn item_done(&mut self, output_index: usize, item: OutputItem) -> Vec<OutputEvent> {
-        let (parts, channel) = match item {
-            OutputItem::Message { content } => (content, TextChannel::Output),
-            OutputItem::Reasoning { summary } => (summary, TextChannel::Reasoning),
+    fn item_done(
+        &mut self,
+        output_index: usize,
+        item: OutputItem,
+        raw: &JsonValue,
+    ) -> Vec<OutputEvent> {
+        let (parts, channel, replayable) = match item {
+            OutputItem::Message { content } => (content, TextChannel::Output, false),
+            OutputItem::Reasoning {
+                summary,
+                encrypted_content,
+            } => (summary, TextChannel::Reasoning, encrypted_content.is_some()),
             OutputItem::FunctionCall {
                 call_id,
                 name,
@@ -456,12 +519,9 @@ impl ResponsesProjector {
             }
             OutputItem::Ignored => return Vec::new(),
         };
-        if self.streamed.contains(&output_index) {
-            return Vec::new();
-        }
-        parts
-            .into_iter()
-            .filter_map(|part| match part {
+        let mut events = Vec::new();
+        if !self.streamed.contains(&output_index) {
+            events.extend(parts.into_iter().filter_map(|part| match part {
                 TextPart::Output { text } | TextPart::Summary { text } if !text.is_empty() => {
                     Some(OutputEvent::TextDelta {
                         index: output_index,
@@ -470,8 +530,15 @@ impl ResponsesProjector {
                     })
                 }
                 _ => None,
-            })
-            .collect()
+            }));
+        }
+        // An item the client can send back on a later turn goes to it whole.
+        if replayable {
+            events.push(OutputEvent::ReasoningItem(ReasoningItem::Responses(
+                raw.clone(),
+            )));
+        }
+        events
     }
 
     fn finish_with(
@@ -497,46 +564,29 @@ impl ResponsesProjector {
         });
         Ok(Vec::new())
     }
+}
 
-    fn frames(
-        &mut self,
-        frames: Vec<WireStreamEvent>,
-    ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let mut events = Vec::new();
-        for frame in frames {
-            events.extend(self.frame(frame)?);
-        }
-        events
-            .iter()
-            .map(|event| {
-                encode_fetch_event_payload(event)
-                    .map(ProjectedFetch::Event)
-                    .map_err(fetch_payload_error)
-            })
-            .collect()
-    }
+fn signed(events: Vec<OutputEvent>) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+    events
+        .iter()
+        .map(|event| {
+            encode_fetch_event_payload(event)
+                .map(ProjectedFetch::Event)
+                .map_err(fetch_payload_error)
+        })
+        .collect()
 }
 
 impl FetchProjector for ResponsesProjector {
     fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let frames = self
-            .decoder
-            .push(bytes)
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
-        self.frames(frames)
+        signed(self.0.push(bytes)?)
     }
 
     /// The terminal is released only at EOF, after every frame was read.
     fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let frames = self
-            .decoder
-            .finish()
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
-        let mut projected = self.frames(frames)?;
-        let terminal = self
-            .terminal
-            .take()
-            .ok_or_else(|| fetch_failed("Responses stream ended without a terminal"))?;
+        let mut events = self.0.finish()?;
+        let terminal = events.pop().expect("finish ends with the terminal");
+        let mut projected = signed(events)?;
         projected.push(ProjectedFetch::Terminal(
             encode_fetch_terminal_payload(&terminal).map_err(fetch_payload_error)?,
         ));

@@ -857,10 +857,7 @@ pub fn grant_routes(
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
     offered_routes(
         &policy.paid_invocation_policy(),
-        policy
-            .http
-            .as_ref()
-            .and_then(|http| http.model_policy.as_deref()),
+        policy.http.as_ref(),
         id,
         model,
     )
@@ -868,10 +865,11 @@ pub fn grant_routes(
 
 /// Gateway routes for an offered Fetch policy, carried by a grant's access
 /// bundle or a paid provider's quote. A path's model allow-list keys its
-/// route; a path without one serves `model` as named.
+/// route; a path without one serves `model` as named. A resource that
+/// declares its vendor protocol is one route serving every text protocol.
 pub fn offered_routes(
     policy: &InvocationPolicy,
-    model_policy: Option<&[hellas_authority::model::grant::resource::PathModelPolicy]>,
+    resource: Option<&hellas_authority::model::grant::resource::HttpResource>,
     id: &str,
     model: Option<&str>,
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
@@ -902,23 +900,42 @@ pub fn offered_routes(
                 "the HTTP resource seals no one route",
             )));
         }
-        let routes = template.paths.iter().flat_map(|path| {
-            template
-                .methods
-                .iter()
-                .map(move |verb| hellas_gateway::HttpRoute {
-                    path: http_route_path(path).into(),
-                    method: verb.clone(),
-                    url: format!("{}{}", template.origin, path),
-                    tls: template.tls.clone(),
-                    headers: vec![],
-                    max_response_bytes: template.max_response_bytes,
-                    models: model_policy
-                        .and_then(|policies| policies.iter().find(|policy| policy.path == *path))
-                        .map(|policy| policy.models.clone()),
-                })
-        });
+        let route = |path: &String, verb: &String| hellas_gateway::HttpRoute {
+            path: http_route_path(path).into(),
+            method: verb.clone(),
+            url: format!("{}{}", template.origin, path),
+            tls: template.tls.clone(),
+            headers: vec![],
+            max_response_bytes: template.max_response_bytes,
+            models: resource
+                .and_then(|http| http.model_policy.as_ref())
+                .and_then(|policies| policies.iter().find(|policy| policy.path == *path))
+                .map(|policy| policy.models.clone()),
+        };
+        let (routes, seller) = match resource.and_then(seller) {
+            Some((seller, suffix)) => {
+                let path = template
+                    .paths
+                    .iter()
+                    .find(|path| path.ends_with(suffix))
+                    .ok_or_else(|| {
+                        rejected(std::io::Error::other(
+                            "the HTTP resource lists no path for its protocol",
+                        ))
+                    })?;
+                (vec![route(path, &"POST".into())], Some(seller))
+            }
+            None => (
+                template
+                    .paths
+                    .iter()
+                    .flat_map(|path| template.methods.iter().map(move |verb| route(path, verb)))
+                    .collect(),
+                None,
+            ),
+        };
         return Ok(routes
+            .into_iter()
             .filter_map(|mut route| {
                 if let Some(name) = model {
                     match &mut route.models {
@@ -942,6 +959,7 @@ pub fn offered_routes(
                             service: service.clone(),
                             method: method.clone(),
                             route,
+                            seller,
                         },
                     )]
                     .into(),
@@ -971,6 +989,25 @@ pub fn offered_routes(
             overrides: Default::default(),
         },
     }])
+}
+
+/// The protocol a gateway encodes requests in for `http`, and the end of the
+/// path that speaks it, if the resource declares one.
+fn seller(
+    http: &hellas_authority::model::grant::resource::HttpResource,
+) -> Option<(hellas_adaptors::seller::Seller, &'static str)> {
+    use hellas_adaptors::seller::{Dialect, Quirks, Seller};
+    use hellas_authority::model::grant::resource::{Dialect as Declared, Quirk};
+    let (dialect, suffix) = match http.dialect {
+        Declared::None => return None,
+        Declared::OpenaiChat => (Dialect::OpenaiChat, "/chat/completions"),
+        Declared::OpenaiResponses => (Dialect::OpenaiResponses, "/responses"),
+        Declared::AnthropicMessages => (Dialect::AnthropicMessages, "/messages"),
+    };
+    let quirks = Quirks {
+        no_namespaces: http.quirks.contains(&Quirk::NoNamespaces),
+    };
+    Some((Seller { dialect, quirks }, suffix))
 }
 
 /// Versioned model APIs have the same local path regardless of upstream prefix.

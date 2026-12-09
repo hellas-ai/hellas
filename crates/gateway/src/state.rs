@@ -10,8 +10,8 @@ use hellas_adaptors::openai::{
     responses::OpenAiResponsesAdaptor,
 };
 use hellas_adaptors::{
-    BackendError, CanonicalExecution, ExecutionRequest as WireExecutionRequest, ResponseFormat,
-    WireAdaptor,
+    BackendError, CanonicalExecution, ExecutionBackend, ExecutionRequest as WireExecutionRequest,
+    ResponseFormat, WireAdaptor, seller::Dialect,
 };
 use hellas_presentation::TextPresentation;
 use std::sync::Arc;
@@ -71,6 +71,21 @@ pub(super) const PATHS: [&str; 4] = [
 pub(super) const ANTHROPIC_PATH: &str = "/v1/messages";
 
 pub(super) fn router(state: Arc<TextState>) -> Router {
+    text_router(state, |state, selection, _| {
+        super::backend::GatewayBackend::new(state, selection)
+    })
+}
+
+/// Serve every text protocol on the backend `backend` makes for each request,
+/// given the dialect the request arrived in, if it is a seller's dialect.
+pub(super) fn text_router<S, B>(
+    state: Arc<S>,
+    backend: fn(Arc<S>, crate::routing::Selection, Option<Dialect>) -> B,
+) -> Router
+where
+    S: Send + Sync + 'static,
+    B: ExecutionBackend + Send + 'static,
+{
     Router::new()
         .route(
             PATHS[0],
@@ -78,36 +93,64 @@ pub(super) fn router(state: Arc<TextState>) -> Router {
                 OpenAiChatCompletionsAdaptor,
                 "OpenAI Chat Completions",
                 "chatcmpl",
+                Some(Dialect::OpenaiChat),
+                backend,
             ),
         )
         .route(
             PATHS[1],
-            text(OpenAiResponsesAdaptor, "OpenAI Responses", "resp"),
+            text(
+                OpenAiResponsesAdaptor,
+                "OpenAI Responses",
+                "resp",
+                Some(Dialect::OpenaiResponses),
+                backend,
+            ),
         )
         .route(
             PATHS[2],
-            text(AnthropicMessagesAdaptor, "Anthropic Messages", "msg"),
+            text(
+                AnthropicMessagesAdaptor,
+                "Anthropic Messages",
+                "msg",
+                Some(Dialect::AnthropicMessages),
+                backend,
+            ),
         )
         .route(
             PATHS[3],
-            text(OpenAiCompletionsAdaptor, "OpenAI Completions", "cmpl"),
+            text(
+                OpenAiCompletionsAdaptor,
+                "OpenAI Completions",
+                "cmpl",
+                None,
+                backend,
+            ),
         )
         .with_state(state)
 }
 
-/// Serve `adaptor`'s wire format as a local text job on the loaded model.
-fn text<A>(adaptor: A, surface: &'static str, id: &'static str) -> MethodRouter<Arc<TextState>>
+/// Serve `adaptor`'s wire format on the backend made for each request.
+fn text<A, S, B>(
+    adaptor: A,
+    surface: &'static str,
+    id: &'static str,
+    dialect: Option<Dialect>,
+    backend: fn(Arc<S>, crate::routing::Selection, Option<Dialect>) -> B,
+) -> MethodRouter<Arc<S>>
 where
     A: WireAdaptor + Copy + Send + Sync + 'static,
     A::ParsedRequest: Send + 'static,
     A::StreamState: Send + 'static,
+    S: Send + Sync + 'static,
+    B: ExecutionBackend + Send + 'static,
 {
     post(
-        move |State(state): State<Arc<TextState>>,
+        move |State(state): State<Arc<S>>,
               axum::Extension(selection): axum::Extension<crate::routing::Selection>,
               axum::Extension(body): axum::Extension<serde_json::Value>| async move {
             let context = super::dispatch::render_context(id, selection.job.now());
-            let backend = super::backend::GatewayBackend::new(state, selection);
+            let backend = backend(state, selection, dialect);
             super::dispatch::serve(adaptor, surface, context, backend, body).await
         },
     )

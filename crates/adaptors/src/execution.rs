@@ -40,7 +40,12 @@ pub struct CanonicalExecution {
     pub tool_choice: ToolChoice,
     pub response_format: Option<ResponseFormat>,
     pub reasoning: Option<ReasoningOptions>,
+    /// Return reasoning items the client can send back on a later turn.
+    pub replayable_reasoning: bool,
     pub previous_response_id: Option<String>,
+    /// Routes requests that share a prompt prefix to the same vendor cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
 }
 
 impl CanonicalExecution {
@@ -54,7 +59,9 @@ impl CanonicalExecution {
             tool_choice: ToolChoice::Auto,
             response_format: None,
             reasoning: None,
+            replayable_reasoning: false,
             previous_response_id: None,
+            cache_key: None,
         }
     }
 }
@@ -87,7 +94,10 @@ impl Message {
     pub fn text(role: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             role: role.into(),
-            content: vec![ContentPart::Text { text: text.into() }],
+            content: vec![ContentPart::Text {
+                text: text.into(),
+                cache: None,
+            }],
             name: None,
             tool_calls: Vec::new(),
         }
@@ -115,6 +125,9 @@ pub enum InputItem {
 pub enum ContentPart {
     Text {
         text: String,
+        /// The prompt is cached up to and including this part.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<CacheBreakpoint>,
     },
     Image {
         uri: Option<String>,
@@ -141,6 +154,25 @@ pub struct SamplingOptions {
     pub parallel_tool_calls: Option<bool>,
     pub truncation: Option<String>,
     pub stop: Vec<String>,
+    /// How long the answer should be: `low`, `medium` or `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<String>,
+}
+
+/// A prompt cache breakpoint, in Anthropic's `cache_control` form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "ephemeral")]
+pub struct CacheBreakpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+impl CacheBreakpoint {
+    /// The `cache_control` of a vendor block. A cache hint never changes the
+    /// answer, so one this codec cannot read is left out.
+    pub(crate) fn of(block: &serde_json::Map<String, JsonValue>) -> Option<Self> {
+        Self::deserialize(block.get("cache_control")?).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,8 +182,17 @@ pub struct ToolSpec {
     pub parameters: JsonValue,
     pub kind: ToolKind,
     /// The namespace grouping this tool, as the client declared it.
-    pub namespace: Option<String>,
+    pub namespace: Option<ToolNamespace>,
+    /// The prompt is cached up to and including this tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheBreakpoint>,
     pub raw: JsonValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolNamespace {
+    pub name: String,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +225,8 @@ pub enum ResponseFormat {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningOptions {
     pub effort: Option<ReasoningEffort>,
+    pub budget_tokens: Option<u32>,
+    pub summary: Option<ReasoningSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +238,14 @@ pub enum ReasoningEffort {
     Medium,
     High,
     Xhigh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningSummary {
+    Auto,
+    Concise,
+    Detailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,7 +350,8 @@ mod tests {
         assert_eq!(
             message.content,
             vec![ContentPart::Text {
-                text: "hi".to_string()
+                text: "hi".to_string(),
+                cache: None,
             }]
         );
     }

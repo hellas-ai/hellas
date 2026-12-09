@@ -369,6 +369,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
                                     max_response_bytes: template.max_response_bytes,
                                     models: None,
                                 },
+                                seller: None,
                             },
                         )
                     })
@@ -763,6 +764,7 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
             spki_sha256: vec![],
         }),
         dialect: hellas_authority::model::grant::resource::Dialect::None,
+        quirks: Default::default(),
         max_output_tokens: 0,
         max_response_bytes: 1 << 20,
         model_policy: None,

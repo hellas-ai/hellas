@@ -47,6 +47,7 @@ fn route(mock: &Mock, path: &str, method: &str) -> Route {
                         max_response_bytes: LIMIT as u32,
                         models: None,
                     },
+                    seller: None,
                 },
             )]
             .into(),

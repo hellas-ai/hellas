@@ -1,10 +1,11 @@
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::{
-    AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, ExecutionRequest,
-    ExecutionResult, HistoricalToolCall, Input, InputItem, Message, ModelRef, OutputEvent,
-    OutputItem, RawRequest, ReasoningOptions, RenderContext, StopReason, TextChannel, ToolChoice,
-    ToolKind, ToolSpec, WireAdaptor, WireResponse, WireStreamEvent,
+    AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart,
+    ExecutionRequest, ExecutionResult, HistoricalToolCall, Input, InputItem, Message, ModelRef,
+    OutputEvent, OutputItem, RawRequest, ReasoningItem, ReasoningOptions, RenderContext,
+    StopReason, TextChannel, ToolChoice, ToolKind, ToolSpec, WireAdaptor, WireResponse,
+    WireStreamEvent,
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
         optional_string, required_array, required_string, structured_delta_string,
@@ -213,11 +214,14 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 AnthropicBlockKind::Text,
                 structured_delta_string(delta),
             ),
+            OutputEvent::ReasoningItem(ReasoningItem::Messages(block)) => {
+                Ok(render_thinking_block(state, block))
+            }
             // Responses items, citations, Responses reasoning and log
             // probabilities have no place in this format.
             OutputEvent::ProviderItem(_)
             | OutputEvent::TextAnnotation(_)
-            | OutputEvent::ReasoningItem(_)
+            | OutputEvent::ReasoningItem(ReasoningItem::Responses(_))
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Anthropic Messages cannot render adaptor-specific events",
@@ -335,10 +339,11 @@ impl ParsedAnthropicMessageRequest {
             canonical.tool_choice = projected.choice;
             canonical.sampling.parallel_tool_calls = projected.parallel_tool_calls;
         }
-        if let Some(thinking) = object.get("thinking")
-            && thinking_requested(thinking)?
-        {
-            canonical.reasoning = Some(ReasoningOptions::default());
+        if let Some(budget_tokens) = object.get("thinking").map(thinking_budget).transpose()? {
+            canonical.reasoning = budget_tokens.map(|budget_tokens| ReasoningOptions {
+                budget_tokens: Some(budget_tokens),
+                ..ReasoningOptions::default()
+            });
         }
         Ok(Self {
             raw,
@@ -419,6 +424,11 @@ fn project_message(
                 }
                 message.content.push(text_part(block)?);
             }
+            "thinking" | "redacted_thinking" if message.role == "assistant" => {
+                items.push(InputItem::Reasoning(ReasoningItem::Messages(
+                    JsonValue::Object(block.clone()),
+                )));
+            }
             "tool_use" if message.role == "assistant" => {
                 message.tool_calls.push(HistoricalToolCall {
                     id: required_string(block, "id")?,
@@ -432,7 +442,11 @@ fn project_message(
                         "tool_result blocks must precede user text",
                     ));
                 }
-                let output = tool_result_content(block.get("content"), tools)?;
+                let mut output = tool_result_content(block.get("content"), tools)?;
+                // The result's breakpoint is its last part's.
+                if let Some(ContentPart::Text { cache, .. }) = output.last_mut() {
+                    *cache = CacheBreakpoint::of(block).or(cache.take());
+                }
                 // Chat templates carry the result text, without an error flag.
                 optional_bool(block, "is_error")?;
                 items.push(InputItem::ToolResult {
@@ -476,6 +490,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
         parameters: required_object(object, "input_schema", "tool")?,
         kind: ToolKind::Function,
         namespace: None,
+        cache: CacheBreakpoint::of(object),
         raw: value.clone(),
     };
     Ok((tool, optional_bool(object, "defer_loading")? != Some(true)))
@@ -511,6 +526,7 @@ fn tool_result_content(
                     *loaded = true;
                     output.push(ContentPart::Text {
                         text: format!("Loaded tool: {name}\n"),
+                        cache: None,
                     });
                 }
             }
@@ -584,13 +600,17 @@ fn text_part(block: &JsonMap<String, JsonValue>) -> AdaptorResult<ContentPart> {
     }
     Ok(ContentPart::Text {
         text: required_string(block, "text")?,
+        cache: CacheBreakpoint::of(block),
     })
 }
 
 fn text_content(value: Option<&JsonValue>) -> AdaptorResult<Vec<ContentPart>> {
     match value {
         None => Ok(Vec::new()),
-        Some(JsonValue::String(text)) => Ok(vec![ContentPart::Text { text: text.clone() }]),
+        Some(JsonValue::String(text)) => Ok(vec![ContentPart::Text {
+            text: text.clone(),
+            cache: None,
+        }]),
         Some(JsonValue::Array(blocks)) => blocks
             .iter()
             .map(|block| {
@@ -611,18 +631,15 @@ fn text_content(value: Option<&JsonValue>) -> AdaptorResult<Vec<ContentPart>> {
     }
 }
 
-/// Whether `thinking` asks the model to think. Adaptive thinking leaves the
+/// The thinking budget `thinking` asks for, if any. Adaptive thinking leaves the
 /// choice to the model, so a model that does not think satisfies it.
-fn thinking_requested(value: &JsonValue) -> AdaptorResult<bool> {
+fn thinking_budget(value: &JsonValue) -> AdaptorResult<Option<u32>> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("`thinking` must be a JSON object"))?;
     match required_string(object, "type")?.as_str() {
-        "enabled" => {
-            required_u32(object, "budget_tokens")?;
-            Ok(true)
-        }
-        "adaptive" | "disabled" => Ok(false),
+        "enabled" => required_u32(object, "budget_tokens").map(Some),
+        "adaptive" | "disabled" => Ok(None),
         other => Err(AdaptorError::invalid_request(format!(
             "unsupported Anthropic thinking type `{other}`"
         ))),
@@ -670,8 +687,20 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
 fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
     let mut text = String::new();
     let mut blocks = Vec::new();
+    // Signed thinking blocks hold the reasoning text and open the message.
+    let thinking: Vec<JsonValue> = output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Reasoning(ReasoningItem::Messages(block)) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
     for item in output {
         match item {
+            OutputItem::Text {
+                channel: TextChannel::Reasoning,
+                ..
+            } if !thinking.is_empty() => {}
             OutputItem::Text {
                 text: part,
                 channel: TextChannel::Output | TextChannel::Reasoning,
@@ -696,10 +725,46 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
             OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
         }
     }
-    if !text.is_empty() || blocks.is_empty() {
+    if !text.is_empty() || blocks.is_empty() && thinking.is_empty() {
         blocks.insert(0, json!({"type": "text", "text": text}));
     }
-    blocks
+    thinking.into_iter().chain(blocks).collect()
+}
+
+/// A signed thinking block ends the thinking streamed so far with its
+/// signature, or stands alone.
+fn render_thinking_block(
+    state: &mut AnthropicMessagesStreamState,
+    block: JsonValue,
+) -> Vec<WireStreamEvent> {
+    let open = state
+        .open_block
+        .filter(|open| open.kind == AnthropicBlockKind::Thinking);
+    let mut events = Vec::new();
+    match (open, block["signature"].as_str()) {
+        (Some(open), Some(signature)) => events.push(WireStreamEvent::json(
+            Some("content_block_delta".to_string()),
+            json!({
+                "type": "content_block_delta",
+                "index": open.index,
+                "delta": {"type": "signature_delta", "signature": signature},
+            }),
+        )),
+        _ => {
+            events.extend(close_open_block(state));
+            let index = next_block_index(state);
+            state.open_block = Some(AnthropicOpenBlock {
+                index,
+                kind: AnthropicBlockKind::Thinking,
+            });
+            events.push(WireStreamEvent::json(
+                Some("content_block_start".to_string()),
+                json!({"type": "content_block_start", "index": index, "content_block": block}),
+            ));
+        }
+    }
+    events.extend(close_open_block(state));
+    events
 }
 
 fn render_text_delta(
@@ -904,6 +969,8 @@ fn required_u32(object: &JsonMap<String, JsonValue>, key: &str) -> AdaptorResult
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| AdaptorError::invalid_request(format!("missing or invalid `{key}`")))
 }
+
+pub(crate) mod seller;
 
 #[cfg(test)]
 mod tests;

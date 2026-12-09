@@ -6,7 +6,7 @@ use std::io::Write;
 use std::{sync::Arc, time::SystemTime};
 
 #[derive(Clone)]
-pub(super) struct Metrics {
+pub(crate) struct Metrics {
     #[cfg(feature = "otel")]
     requests: opentelemetry::metrics::Counter<u64>,
     #[cfg(feature = "otel")]
@@ -18,7 +18,7 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         #[cfg(feature = "otel")]
         let meter = opentelemetry::global::meter("hellas.gateway.http_fetch");
         Self {
@@ -50,8 +50,8 @@ impl Metrics {
     }
 }
 
-pub(super) struct Observation {
-    pub(super) span: tracing::Span,
+pub(crate) struct Observation {
+    pub(crate) span: tracing::Span,
     /// The gateway's job table, whose clock times this response.
     jobs: Arc<crate::jobs::Jobs>,
     started: SystemTime,
@@ -71,7 +71,7 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    pub(super) fn new(metrics: &Metrics, route: &str, jobs: Arc<crate::jobs::Jobs>) -> Self {
+    pub(crate) fn new(metrics: &Metrics, route: &str, jobs: Arc<crate::jobs::Jobs>) -> Self {
         #[cfg(not(feature = "otel"))]
         let _ = (metrics, route);
         Self {
@@ -106,7 +106,7 @@ impl Observation {
             metrics: metrics.clone(),
         }
     }
-    pub(super) fn backend(&mut self, name: &str, affinity: &'static str) {
+    pub(crate) fn backend(&mut self, name: &str, affinity: &'static str) {
         self.span.record("hellas.backend", name);
         self.span.record("hellas.routing.affinity", affinity);
         #[cfg(feature = "otel")]
@@ -114,12 +114,12 @@ impl Observation {
             self.backend = Some(name.into());
         }
     }
-    pub(super) fn bind_response(&mut self, binding: Option<crate::routing::ResponseBinding>) {
+    pub(crate) fn bind_response(&mut self, binding: Option<crate::routing::ResponseBinding>) {
         self.usage.observe(binding.map(|binding| {
             std::sync::Arc::new(move |value: &serde_json::Value| binding.observe(value)) as _
         }));
     }
-    pub(super) fn model(&mut self, model: Option<&str>) {
+    pub(crate) fn model(&mut self, model: Option<&str>) {
         if let Some(model) = model {
             self.span.record("gen_ai.request.model", model);
             #[cfg(feature = "otel")]
@@ -128,22 +128,22 @@ impl Observation {
             }
         }
     }
-    pub(super) fn status(&mut self, status: u16) {
+    pub(crate) fn status(&mut self, status: u16) {
         self.status = status;
         self.span.record("http.response.status_code", status);
     }
-    pub(super) fn content(&mut self, value: Option<&str>, encoding: Option<&str>) {
+    pub(crate) fn content(&mut self, value: Option<&str>, encoding: Option<&str>) {
         self.usage.content(value, encoding);
     }
 
-    pub(super) fn chunk(&mut self, bytes: &[u8]) {
+    pub(crate) fn chunk(&mut self, bytes: &[u8]) {
         if self.first_byte.is_none() {
             self.first_byte = Some(self.jobs.elapsed(self.started).as_secs_f64());
         }
         self.bytes += bytes.len() as u64;
         self.usage.push(bytes);
     }
-    pub(super) fn complete(&mut self) {
+    pub(crate) fn complete(&mut self) {
         self.usage.finish();
         self.complete = true;
     }

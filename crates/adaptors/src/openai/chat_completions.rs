@@ -367,9 +367,13 @@ impl ParsedChatCompletionRequest {
         if let Some(response_format) = &self.response_format {
             canonical.response_format = Some(project_response_format(response_format));
         }
+        let object = self.raw.value();
+        canonical.cache_key = super::text_field(object, "/prompt_cache_key")?;
+        canonical.sampling.verbosity = super::text_field(object, "/verbosity")?;
         if let Some(effort) = self.reasoning_effort {
             canonical.reasoning = Some(ReasoningOptions {
                 effort: Some(effort),
+                ..ReasoningOptions::default()
             });
         }
 
@@ -456,6 +460,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
                     .unwrap_or_else(|| json!({"type": "object"})),
                 kind: ToolKind::Function,
                 namespace: None,
+                cache: None,
                 raw: value.clone(),
             })
         }
@@ -469,6 +474,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
             parameters: JsonValue::Object(object.clone()),
             kind: ToolKind::BuiltIn(other.to_string()),
             namespace: None,
+            cache: None,
             raw: value.clone(),
         }),
     }
@@ -665,6 +671,66 @@ fn stop_strings(object: &JsonMap<String, JsonValue>) -> AdaptorResult<Vec<String
         )),
     }
 }
+
+/// Chat messages as canonical items, for a seller that speaks another protocol.
+pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
+    let Input::Items(items) = input else {
+        return Ok(input);
+    };
+    let mut projected = Vec::with_capacity(items.len());
+    for item in items {
+        let InputItem::Raw(message) = item else {
+            projected.push(item);
+            continue;
+        };
+        let object = message
+            .as_object()
+            .ok_or_else(|| AdaptorError::invalid_request("chat message must be a JSON object"))?;
+        let role = required_string(object, "role")?;
+        let content = match object.get("content") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(content) => super::responses::project_content(content)?,
+        };
+        if role == "tool" {
+            projected.push(InputItem::ToolResult {
+                call_id: required_string(object, "tool_call_id")?,
+                output: content,
+            });
+            continue;
+        }
+        let tool_calls = optional_array(object, "tool_calls")?
+            .unwrap_or_default()
+            .iter()
+            .map(|call| {
+                let function = call
+                    .get("function")
+                    .and_then(JsonValue::as_object)
+                    .ok_or_else(|| AdaptorError::invalid_request("tool call needs a `function`"))?;
+                Ok(crate::HistoricalToolCall {
+                    id: call
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| AdaptorError::invalid_request("tool call needs an `id`"))?
+                        .to_owned(),
+                    name: required_string(function, "name")?,
+                    arguments: function
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(JsonValue::Null),
+                })
+            })
+            .collect::<AdaptorResult<_>>()?;
+        projected.push(InputItem::Message(crate::Message {
+            role,
+            content,
+            name: optional_string(object, "name")?,
+            tool_calls,
+        }));
+    }
+    Ok(Input::Items(projected))
+}
+
+pub(crate) mod seller;
 
 #[cfg(test)]
 mod tests;

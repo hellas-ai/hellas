@@ -135,6 +135,11 @@ pub async fn with_models(
                     overrides.clone(),
                     execution,
                 ),
+                Presentation::Http { targets }
+                    if targets.values().any(|target| target.seller.is_some()) =>
+                {
+                    crate::dialect::router(targets.clone(), execution)?
+                }
                 Presentation::Http { targets } => {
                     crate::http_fetch::router(targets.clone(), execution)?
                 }

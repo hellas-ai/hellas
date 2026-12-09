@@ -465,8 +465,13 @@ async fn approved_offer_streams_from_the_private_ca_upstream() {
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let mut stream = response.bytes_stream();
-    let first = stream.next().await.unwrap().unwrap();
-    assert!(String::from_utf8_lossy(&first).contains("hello"));
+    // The text streams before the upstream finishes.
+    let mut streamed = String::new();
+    while !streamed.contains("hello") {
+        streamed.push_str(&String::from_utf8_lossy(
+            &stream.next().await.unwrap().unwrap(),
+        ));
+    }
     host.https.finish.add_permits(1);
     while let Some(chunk) = stream.next().await {
         chunk.unwrap();
@@ -508,6 +513,8 @@ async fn a_declared_grant_backend_serves_its_offered_model() {
     let url = process.wait_for("gateway listening on ").await;
     let token = process.wait_for("gateway token ").await;
     assert!(!host.client.home.join("nodes").exists());
+    // The gateway always streams from the seller; let the stream finish.
+    host.https.finish.add_permits(1);
     let response = post(
         &gateway_client(&token),
         &format!("{url}/v1/chat/completions"),
@@ -1280,6 +1287,8 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         .client
         .gateway(&["m@shared".into()], "bundle-gateway.log")
         .await;
+    // The gateway always streams from the seller; let the stream finish.
+    host.https.finish.add_permits(1);
     let response = post(
         &gateway_client(&token),
         &format!("http://{address}/v1/chat/completions"),
