@@ -82,7 +82,7 @@ Each signed offer carries the resulting block counts.
 
 To secure B's work at the example price, one possible policy has a deposit of 22,
 a violation penalty of 20, a missed-turn penalty of 2 and an award of 22.
-With the example job margins and F = 3,600 set E to at least 6,900. Choose block
+With the example job margins and F = 3,600 set E to at least 5,000. Choose block
 counts using the observed block rate and your watcher availability. The owner
 may authorize a node to post this deposit with
 `chain delegate --deposit-max 22 --deposit-max-award 22 --deposit-max-job-price 20 --deposit-expiry HEIGHT`.
@@ -368,8 +368,11 @@ funding returns to the buyer's owner. A buyer that restarts with its identity
 and journals keeps using the channel. One that lost its journals, such as a CI
 runner with an empty home, is offered a new channel at once and pays its
 opening tariff again; the old channel still settles at its horizon. At about
-five blocks a second, the example policy's 10,000-block lifetime holds that
-funding for about 33 minutes. A buyer refuses a horizon beyond its
+five blocks a second, the example policy's 3,000-block lifetime holds that
+funding for about 10 minutes, then two more for its 600-block response
+window. Its job margins (200 + 4 + 1,196 + 200 blocks) leave each channel
+about 1,400 blocks to propose new jobs, and its 1,196-block delivery margin
+is about four minutes. A buyer refuses a horizon beyond its
 `--max-horizon-blocks`, or a paid backend's `acceptance.max_horizon_blocks`
 (default 100,000, about 5.5 hours).
 
