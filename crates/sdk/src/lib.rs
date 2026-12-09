@@ -61,7 +61,7 @@ pub mod daemon_config;
 mod gateway_work;
 pub use gateway_work::{
     Backend, BackendEntry, BackendState, ExecutorGateway, GrantBackend, PaidBackend, RequestTerms,
-    WorkRequest, grant_routes,
+    WorkRequest, grant_routes, offered_routes,
 };
 
 #[cfg(test)]

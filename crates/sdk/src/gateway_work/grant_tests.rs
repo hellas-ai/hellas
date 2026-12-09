@@ -546,7 +546,7 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
 }
 
 #[tokio::test]
-async fn https_policy_conversion_rejects_a_non_http_schema() {
+async fn https_policy_conversion_offers_no_route_for_a_non_http_schema() {
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
     for admission in &mut policy.invocation_policy.admissions {
@@ -554,7 +554,7 @@ async fn https_policy_conversion_rejects_a_non_http_schema() {
             admission.contract = hellas_channel::test_support::test_responses_contract();
         }
     }
-    assert!(policy_http_routes(&policy).is_err());
+    assert!(grant_routes(&policy, "test", None).unwrap().is_empty());
     fixture.shutdown().await;
 }
 
@@ -570,7 +570,16 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
             models: vec!["model-a".into()],
         },
     ]);
-    let (_, _, routes) = policy_http_routes(&policy).unwrap();
+    let routes: Vec<_> = grant_routes(&policy, "test", None)
+        .unwrap()
+        .into_iter()
+        .map(|route| match route.presentation {
+            hellas_gateway::Presentation::Http { mut targets } => {
+                targets.remove("test").unwrap().route
+            }
+            _ => panic!("an HTTP grant has HTTP routes"),
+        })
+        .collect();
     let restricted = routes
         .iter()
         .find(|route| route.path == "/v1/chat/completions")

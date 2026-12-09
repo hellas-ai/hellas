@@ -112,7 +112,11 @@ impl Config {
         }
         Ok(config)
     }
-    pub async fn resolve(self, context: &ModelContext) -> Result<(Document, Option<PaidPolicy>)> {
+    pub async fn resolve(
+        self,
+        context: &ModelContext,
+        offers: Option<&Options>,
+    ) -> Result<(Document, Option<PaidPolicy>)> {
         let mut document = self.document;
         for route in &mut document.routes {
             if let Presentation::Model { package, .. }
@@ -135,7 +139,7 @@ impl Config {
             expand_upstream(&mut document, &name, &upstream.url, &upstream.key_file)?;
         }
         for model in self.models {
-            context.add(&mut document, &model).await?;
+            context.add(&mut document, &model, offers).await?;
         }
         document.validate().map_err(anyhow::Error::msg)?;
         Ok((document, self.paid_policy))
@@ -173,7 +177,7 @@ mod tests {
             voices.display()
         );
         let (flags, _) = Config::gateway(vec![shorthand], vec![], None, true)?
-            .resolve(&context)
+            .resolve(&context, None)
             .await?;
         let config = format!(
             r#"
@@ -196,7 +200,7 @@ mod tests {
             codec.canonicalize().unwrap().display(),
             voices.canonicalize().unwrap().display()
         );
-        let (toml, _) = Config::parse(&config)?.resolve(&context).await?;
+        let (toml, _) = Config::parse(&config)?.resolve(&context, None).await?;
         assert!(toml == flags);
         assert_eq!(
             toml.routes[0].model_package().unwrap().1,
@@ -217,11 +221,9 @@ mod tests {
             .join("../client/src/model/whisper/mini")
             .canonicalize()
             .unwrap();
-        let backends = format!(
-            "[listeners.api]\nkind = 'http'\nbind = '127.0.0.1:8080'\n\
+        let backends = "[listeners.api]\nkind = 'http'\nbind = '127.0.0.1:8080'\n\
              [backends.shop]\nkind = 'paid'\nmax_in_flight = 2\nprovider = 'ENROLLMENT_ID@NODE_ID'\nmax_price = 20\nevaluator = 'hellas/catena-test-hip-gfx1151'\n\
-             [backends.gpu]\nkind = 'local'\nmax_in_flight = 1\n"
-        );
+             [backends.gpu]\nkind = 'local'\nmax_in_flight = 1\n";
         let shorthand = format!(
             "models = ['{0}@shop', '{0}@gpu']\n{backends}",
             model.display()
@@ -232,12 +234,12 @@ mod tests {
         );
         let (shorthand, _) = Config::parse(&shorthand)
             .unwrap()
-            .resolve(&context)
+            .resolve(&context, None)
             .await
             .unwrap();
         let (explicit, _) = Config::parse(&explicit)
             .unwrap()
-            .resolve(&context)
+            .resolve(&context, None)
             .await
             .unwrap();
         assert!(shorthand == explicit);
@@ -245,11 +247,11 @@ mod tests {
         assert!(!shorthand.backends.contains_key("local"));
         let error = Config::parse(&format!("models = ['remote-model@shop']\n{backends}"))
             .unwrap()
-            .resolve(&context)
+            .resolve(&context, None)
             .await
             .err()
             .unwrap();
-        assert!(error.to_string().contains("model package"), "{error:#}");
+        assert!(error.to_string().contains("only a gateway"), "{error:#}");
     }
 
     #[tokio::test]
@@ -266,7 +268,7 @@ mod tests {
             true,
         )
         .unwrap()
-        .resolve(&context)
+        .resolve(&context, None)
         .await
         .unwrap();
         let text = format!(
@@ -275,7 +277,7 @@ mod tests {
         );
         let file = Config::parse(&text)
             .unwrap()
-            .resolve(&context)
+            .resolve(&context, None)
             .await
             .unwrap();
         assert!(flags.0 == file.0);
@@ -284,7 +286,7 @@ mod tests {
         );
         let file = Config::parse(&selected)
             .unwrap()
-            .resolve(&context)
+            .resolve(&context, None)
             .await
             .unwrap();
         assert!(

@@ -171,6 +171,7 @@ let
       export HELLAS_CLI_TEST_BINARY
       ${nextest} ${s.sdk-integration} --test native_execution cli_settles_paid_channel_without_provider --run-ignored only
       ${nextest} ${s.sdk-integration} --test native_execution cli_buys_a_paid_job_end_to_end --run-ignored only
+      ${nextest} ${s.sdk-integration} --test native_execution cli_gateway_buys_paid_fetch_through_a_model_on_a_paid_backend --run-ignored only
       ${nextest} ${s.cli-otel-integration} --test grant_http metrics_scrape_observes_gateway_and_serve_work
     '' (cargoEnv rustToolchain);
     # The kernel's whole suite, including `tests/itf.rs` — the Quint↔Rust

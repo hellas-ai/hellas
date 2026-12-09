@@ -248,12 +248,15 @@ compatible chain revision.
 ## Buy through a gateway
 
 A `paid` backend in `gateway --config` buys from one provider. It names the
-provider, the maximum price and the evaluator its model routes render for.
-`MODEL@NAME` in `models` (or `--model` beside it) routes a model package to
-that backend, as it does for local and grant backends:
+provider and the maximum price. `MODEL@NAME` in `models` (or `--model` beside
+it) routes to that backend as it does for local and grant backends. A model
+package renders for the backend's `evaluator`. Any other model name is served
+on the provider's offered Fetch routes: at startup the gateway asks the provider
+for a quote, which funds nothing, and derives the routes from the terms the
+quote carries, the same way a grant's routes come from its access bundle.
 
 ```toml
-models = ["hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e@shop"]
+models = ["grok-4@shop", "hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e@shop"]
 
 [listeners.api]
 kind = "http"
@@ -290,7 +293,10 @@ hellas --identity "$RUNNER_TEMP/identity" --passkey "$RUNNER_TEMP/owner.passkey"
 --passkey KEY` prints the contact that owners share access with.
 
 HTTP Fetch routes use the same paid channels. The provider's paid policy must select the HTTP Fetch manifest and a
-matching Fetch route policy. See [HTTP routing](http-gateway.md).
+matching Fetch route policy. See [HTTP routing](http-gateway.md). An offered
+HTTP resource has no model allow-list, so `MODEL@shop` keys its routes by the
+model the buyer names; the client's requests must still match the upstream's
+wire protocol.
 
 For paid HTTP Fetch, a complete response that verifies against the signed job
 terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.

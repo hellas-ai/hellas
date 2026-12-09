@@ -1694,3 +1694,130 @@ fn cli_buys_a_paid_job_end_to_end() {
         })
     });
 }
+
+/// The CI demo: `gateway --config` names a paid backend and `MODEL@shop`,
+/// with no hand-written routes. The gateway reads the provider's offered
+/// HTTP terms by quote, then one request funds a channel and returns the
+/// provider-signed upstream response.
+#[test]
+#[ignore = "requires the CLI executable supplied by the CLI integration gate"]
+fn cli_gateway_buys_paid_fetch_through_a_model_on_a_paid_backend() {
+    use super::http_fixture::{Mock, Reply};
+    const PATH: &str = "/v1/chat/completions";
+    const ANSWER: &str = r#"{"choices":[{"message":{"content":"paid hello"}}]}"#;
+    fn reply(_: &str) -> Reply {
+        Reply {
+            status: 200,
+            content: "application/json",
+            bytes: ANSWER.into(),
+            chunked: false,
+        }
+    }
+    let binary =
+        std::env::var_os("HELLAS_CLI_TEST_BINARY").expect("CLI integration gate supplies binary");
+    run(|runtime| {
+        Box::pin(async move {
+            let mock = Mock::start(reply).await;
+            let mut case = paid_fixture_for(
+                runtime,
+                Some(PaidHttp {
+                    backend: mock.backend(&[PATH]),
+                    queries: Default::default(),
+                    max_response_bytes: 65536,
+                }),
+            )
+            .await;
+            let root = case.root.path().to_path_buf();
+            let state = root.join("cli-gateway");
+            std::fs::create_dir_all(&state).unwrap();
+            let (passkey, chain_path) = write_cli_home(&case, &state);
+            let config = root.join("cli-gateway.toml");
+            std::fs::write(
+                &config,
+                toml::to_string(&serde_json::json!({
+                    "models": ["grok@shop"],
+                    "listeners": {"api": {"kind": "http", "bind": "127.0.0.1:0", "require_auth": false}},
+                    "backends": {"shop": {
+                        "kind": "paid", "max_in_flight": 1, "max_price": PRICE,
+                        "provider": case.options.provider.to_string(),
+                        "addresses": case.options.provider_addrs,
+                        "timeout_seconds": 120,
+                        // The fixture chain seals far faster than a watcher polls.
+                        "acceptance": {"min_response_wait_ms": 1, "max_deposit": CLIENT_DEPOSIT},
+                    }},
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let log = root.join("cli-gateway.log");
+            let output = std::fs::File::create(&log).unwrap();
+            let mut gateway = tokio::process::Command::new(&binary)
+                .arg("--home")
+                .arg(&state)
+                .arg("--passkey")
+                .arg(&passkey)
+                .arg("--chain-config")
+                .arg(&chain_path)
+                .arg("gateway")
+                .arg("--config")
+                .arg(&config)
+                .stdin(std::process::Stdio::null())
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let address = loop {
+                let text = std::fs::read_to_string(&log).unwrap();
+                if let Some((address, _)) = text
+                    .split_once("Gateway: ")
+                    .and_then(|(_, tail)| tail.split_once('\n'))
+                {
+                    break address.to_owned();
+                }
+                assert!(
+                    gateway.try_wait().unwrap().is_none(),
+                    "gateway exited: {text}"
+                );
+                hellas_channel::test_support::context()
+                    .sleep(Duration::from_millis(50))
+                    .await;
+            };
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                text.lines()
+                    .any(|row| row.starts_with(&format!("grok\ttext\tPOST {PATH}\tshop\tUp\t"))),
+                "{text}"
+            );
+            let request = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("{address}{PATH}"))
+                .header("content-type", "application/json")
+                .body(r#"{"model":"grok","messages":[]}"#)
+                .send();
+            // The request driver now owns the block cadence and seals the funding.
+            case.devnet.stop_certifying().await;
+            let response = sealing_while(&mut case.devnet, PAID_JOB_SEAL_PERIOD, request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.text().await.unwrap();
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}\n{text}");
+            assert_eq!(body, ANSWER);
+            assert!(headers.contains_key("x-hellas-provider"), "{headers:?}");
+            assert!(
+                headers.contains_key("x-hellas-commitment-bin"),
+                "{headers:?}"
+            );
+            assert_eq!(mock.seen.lock().unwrap().len(), 1);
+            gateway.kill().await.unwrap();
+            case.provider.shutdown().await.unwrap();
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}

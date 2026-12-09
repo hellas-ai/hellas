@@ -200,7 +200,13 @@ impl ModelContext {
 
     /// `MODEL@NAME` names a backend in the document, else a paired contact.
     /// A bare model runs on the `local` backend, which is added if absent.
-    async fn add(&self, document: &mut Document, model: &str) -> Result<()> {
+    /// `offers` reads a paid provider's offered policy; only a gateway has it.
+    async fn add(
+        &self,
+        document: &mut Document,
+        model: &str,
+        offers: Option<&Options>,
+    ) -> Result<()> {
         let (spec, destination) = model_spec(model)?;
         let pinned = self.revisions.pin_spec(&spec).await?;
         let name = pinned
@@ -230,6 +236,27 @@ impl ModelContext {
                 document
                     .add_upstream_model(name, id)
                     .map_err(anyhow::Error::from_boxed)
+            }
+            Some(BackendKind::Paid { .. }) if package.is_none() => {
+                let backend = document.backends[id].clone();
+                let policy = offers
+                    .with_context(|| {
+                        format!("only a gateway reads the offer of paid backend {id}")
+                    })?
+                    .offered_policy(&backend)
+                    .await
+                    .map_err(anyhow::Error::from_boxed)?;
+                let routes = hellas_sdk::offered_routes(&policy, None, id, Some(name))?;
+                ensure!(
+                    !routes.is_empty(),
+                    "paid backend {id} offers no route for {name}"
+                );
+                for route in routes {
+                    document
+                        .add_route(route)
+                        .map_err(anyhow::Error::from_boxed)?;
+                }
+                Ok(())
             }
             Some(BackendKind::Local { .. } | BackendKind::Paid { .. }) => {
                 let package = package.with_context(|| format!("model package {model}"))?;
@@ -562,7 +589,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                 config.paid_policy.is_none(),
                 "set paid policy with admin work"
             );
-            *document = config.resolve(context).await?.0;
+            *document = config.resolve(context, None).await?.0;
         }
         Edit::Backend(BackendCommand::Add {
             name,
@@ -633,7 +660,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
         Edit::Backend(BackendCommand::Rm { name }) => document
             .remove_backend(&name)
             .map_err(anyhow::Error::from_boxed)?,
-        Edit::Route(RouteCommand::Add { model }) => context.add(document, &model).await?,
+        Edit::Route(RouteCommand::Add { model }) => context.add(document, &model, None).await?,
         Edit::Route(RouteCommand::Listen { bind }) => {
             document
                 .listeners
@@ -945,7 +972,7 @@ pub async fn gateway(
     run_daemon(
         options,
         async |options| {
-            let (document, _) = configured.resolve(&context).await?;
+            let (document, _) = configured.resolve(&context, Some(&options)).await?;
             Core::open(options, document)
                 .await
                 .map_err(anyhow::Error::from_boxed)
@@ -1025,7 +1052,7 @@ pub async fn serve(
             identity,
             owner.map(|owner| owner as &dyn Authenticator),
         )?;
-        Some(state.resolve(&context).await?)
+        Some(state.resolve(&context, None).await?)
     } else {
         None
     };
