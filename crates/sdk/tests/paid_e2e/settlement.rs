@@ -1821,3 +1821,189 @@ fn cli_gateway_buys_paid_fetch_through_a_model_on_a_paid_backend() {
         })
     });
 }
+
+/// Opens a channel, buys one job, then kills the buyer: no shutdown, no
+/// close, and its home (journals and funding records) is deleted.
+async fn buyer_dies_after_one_job(
+    case: &mut PaidScenario<()>,
+) -> hellas_channel::model::work::PaidChannel {
+    let mut session = include_submissions(
+        &mut case.devnet,
+        PaidWorkSession::open(
+            case.options.clone(),
+            case.endpoint.clone(),
+            client_settlement(),
+            case.owner.clone(),
+            SessionOpenMode::Any,
+            SessionFundingOptions::default(),
+        ),
+    )
+    .await
+    .unwrap();
+    let result = session
+        .run(
+            Some(case.prepared_input.clone()),
+            &empty_content(),
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.credited_cumulative, PRICE);
+    let channel = session.descriptor().channel().clone();
+    drop(session);
+    case.endpoint.close().await;
+    std::fs::remove_dir_all(&case.client_home).unwrap();
+    channel
+}
+
+/// Seals blocks until the edge is consumed on chain.
+async fn sealing_until_released(devnet: &mut Devnet, edge: hellas_kernel::EdgeId) {
+    let source = hellas_chain::WorkBlocks::new(devnet.validator_light_client(0));
+    let node = devnet.full_node(0).clone();
+    sealing_while(devnet, Duration::from_millis(100), async {
+        let mut finalized = node.finalized();
+        loop {
+            finalized.borrow_and_update();
+            let snapshot = source
+                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
+                    edge,
+                    funding: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if snapshot.edge().is_none() {
+                break;
+            }
+            finalized.changed().await.expect("the node keeps running");
+        }
+    })
+    .await;
+}
+
+/// The provider's payout from a close of `edge` that returned to both sides.
+async fn provider_earnings(devnet: &Devnet, edge: hellas_kernel::EdgeId) -> Option<u64> {
+    let earnings =
+        hellas_kernel::Payout::new(PROVIDER_OWNER.key().into_kernel(), PRICE).id(edge, 1);
+    holdings(devnet, PROVIDER_OWNER.key())
+        .await
+        .into_iter()
+        .find(|(id, _)| *id == earnings)
+        .map(|(_, value)| value)
+}
+
+async fn client_total(devnet: &Devnet) -> u64 {
+    holdings(devnet, CLIENT_OWNER.key())
+        .await
+        .iter()
+        .map(|(_, value)| value)
+        .sum()
+}
+
+/// A buyer killed after paid work never closes. The provider alone ends the
+/// channel at its horizon: it is paid for the signed job and the buyer's
+/// remainder returns to the buyer's owner.
+#[test]
+fn the_provider_settles_a_dead_buyers_channel_at_the_horizon() {
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            let channel = Box::pin(buyer_dies_after_one_job(&mut case)).await;
+            case.devnet
+                .seal_through(channel.payment_terms().horizon.get())
+                .await;
+            Box::pin(sealing_until_released(&mut case.devnet, channel.edge())).await;
+            assert_eq!(
+                provider_earnings(&case.devnet, channel.edge()).await,
+                Some(PRICE)
+            );
+            assert_eq!(
+                client_total(&case.devnet).await,
+                CLIENT_OWNER.balance - PRICE
+            );
+            case.provider.shutdown().await.unwrap();
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}
+
+/// The same buyer identity returns with a fresh home while its old channel
+/// is still open. It is served at once on a new channel, and the old
+/// channel still settles; each signed job is paid exactly once.
+#[test]
+fn a_buyer_that_lost_its_journal_is_served_while_its_old_channel_settles() {
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            let old = Box::pin(buyer_dies_after_one_job(&mut case)).await;
+            let mut options = case.options.clone();
+            options.content = fresh_client_content(&case.root.path().join("fresh-store")).await;
+            options.config.chain = case
+                .devnet
+                .chain_dir(&case.root.path().join("fresh-home"), 0)
+                .with_validators(case.relays.urls.clone())
+                .unwrap();
+            let owner = Arc::new(
+                hellas_sdk::client_owner::ClientOwner::new(
+                    case.approvals.clone(),
+                    client_settlement().party_key(),
+                    &options.config.chain,
+                )
+                .unwrap(),
+            );
+            let endpoint = bind_paid_endpoint(case.client_transport.clone())
+                .await
+                .unwrap();
+            let mut session = include_submissions(
+                &mut case.devnet,
+                PaidWorkSession::open(
+                    options,
+                    endpoint.clone(),
+                    client_settlement(),
+                    owner,
+                    SessionOpenMode::Any,
+                    SessionFundingOptions::default(),
+                ),
+            )
+            .await
+            .unwrap();
+            let channel = session.descriptor().channel().clone();
+            assert_ne!(channel.edge(), old.edge());
+            assert!(
+                case.devnet.height() < old.payment_terms().horizon.get(),
+                "served before the old channel's horizon"
+            );
+            let result = session
+                .run(
+                    Some(case.prepared_input.clone()),
+                    &empty_content(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.credited_cumulative, PRICE);
+            session.shutdown().await;
+            drop(session);
+            endpoint.close().await;
+            case.devnet
+                .seal_through(channel.payment_terms().horizon.get())
+                .await;
+            for edge in [old.edge(), channel.edge()] {
+                Box::pin(sealing_until_released(&mut case.devnet, edge)).await;
+                assert_eq!(provider_earnings(&case.devnet, edge).await, Some(PRICE));
+            }
+            assert_eq!(
+                client_total(&case.devnet).await,
+                CLIENT_OWNER.balance - 2 * PRICE
+            );
+            case.provider.shutdown().await.unwrap();
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}

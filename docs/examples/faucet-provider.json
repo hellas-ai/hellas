@@ -28,16 +28,16 @@
       },
       "fixed_price": 20,
       "timing": {
-        "admission": 300,
+        "admission": 200,
         "dispatch": 4,
-        "delivery": 2996,
-        "grace": 600,
+        "delivery": 1196,
+        "grace": 200,
         "response": 600,
         "filing": 0,
         "evidence": 0
       },
       "offers": {
-        "channel_lifetime_blocks": 10000,
+        "channel_lifetime_blocks": 3000,
         "max_open_offers": 3,
         "fee_payer": "A",
         "a": {

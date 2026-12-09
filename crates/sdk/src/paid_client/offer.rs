@@ -300,7 +300,7 @@ async fn check_quote(
         } else {
             Err(PaidClientError::InputMismatch("quote delegation"))
         };
-    // A provider quotes a live channel this client already funded under
+    // A provider quotes a funded channel that has not opened yet under
     // that channel's signed terms: their delegation carries the deposit
     // scope expiry of the original height, and the funding they quote is
     // already spent. Recognize them from this client's own setup journal.

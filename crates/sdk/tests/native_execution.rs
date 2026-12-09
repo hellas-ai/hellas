@@ -1690,12 +1690,10 @@ async fn paid_finish(case: PaidScenario) {
             .load(std::sync::atomic::Ordering::SeqCst)
             > connections
     );
-    // A later quote names this client's funded channel under its signed
-    // terms: the delegation scope expires from the original height, and
-    // the quoted funding exceeds a zero funding limit. Both still match
-    // this client's retained setup.
-    let retained_quote = hellas_sdk::paid_client::request_paid_quote(
-        &capped(&options, 0),
+    // This client resumes its open channel from its own journal. A later
+    // quote offers a new channel, as it would to a client that lost it.
+    let later_quote = hellas_sdk::paid_client::request_paid_quote(
+        &options,
         &endpoint,
         &client_settlement(),
         owner.principal(),
@@ -1703,7 +1701,11 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    assert_eq!(retained_quote.retained_setup(), Some(setup_id));
+    assert_eq!(later_quote.retained_setup(), None);
+    assert_ne!(
+        &later_quote.terms,
+        session.descriptor().channel().payment_terms()
+    );
     session.shutdown().await;
     drop(session);
     endpoint.close().await;
@@ -2054,9 +2056,8 @@ async fn paid_finish(case: PaidScenario) {
     assert_eq!(earnings.len(), 2);
     assert!(earnings.contains(&principal[0]));
     eprintln!("H4 settlement complete; opening second channel");
-    // Neither kept quote can fund now: the retained one names the channel
-    // just settled, and no job fits before the first quote's horizon. A
-    // session opened with either asks for a fresh quote instead, which a
+    // A kept quote is used only if it can still fund a channel. A session
+    // opened with one that cannot asks for a fresh quote instead, which a
     // zero funding limit refuses and the real limits fund.
     let refused = hellas_sdk::execution::open_paid_session(
         capped(&options, 0),
@@ -2064,7 +2065,7 @@ async fn paid_finish(case: PaidScenario) {
         client_settlement(),
         owner.clone(),
         SessionFundingOptions::default(),
-        hellas_sdk::execution::PaidOpen::Job(&job, Some(&retained_quote)),
+        hellas_sdk::execution::PaidOpen::Job(&job, Some(&later_quote)),
         None,
     )
     .await
