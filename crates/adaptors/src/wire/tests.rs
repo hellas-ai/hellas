@@ -50,19 +50,6 @@ fn sse_decoder_rejects_delimiter_free_frame_over_limit() {
     let error = decoder.push(&oversized).unwrap_err();
 
     assert!(error.to_string().contains("SSE frame exceeds"));
-    assert!(decoder.buffer.len() <= MAX_SSE_FRAME_BYTES + MAX_SSE_DELIMITER_BYTES);
-}
-
-#[test]
-fn sse_decoder_rejects_delimited_frame_over_limit_before_copying_frame() {
-    let mut decoder = SseDecoder::new();
-    let mut oversized = vec![b'x'; MAX_SSE_FRAME_BYTES + 1];
-    oversized.extend_from_slice(b"\n\n");
-
-    let error = decoder.push(&oversized).unwrap_err();
-
-    assert!(error.to_string().contains("SSE frame exceeds"));
-    assert!(decoder.buffer.len() <= MAX_SSE_FRAME_BYTES + MAX_SSE_DELIMITER_BYTES);
 }
 
 #[test]

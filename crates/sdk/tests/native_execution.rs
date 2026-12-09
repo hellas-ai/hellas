@@ -362,7 +362,7 @@ pub(crate) struct PaidHttp {
 /// restricted Responses resource, or an HTTP resource over the upstream's one
 /// credential scope.
 fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resource {
-    use hellas_authority::model::grant::resource::{AccountingProfile, HttpResource};
+    use hellas_authority::model::grant::resource::{Dialect, HttpResource};
     use hellas_rpc::protocol::invocation::responses::{ResponsesResource, ResponsesSettings};
     use hellas_sdk::daemon_config::{
         BackendKind, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -389,7 +389,7 @@ fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resour
                         roots: scope.trust_roots.clone(),
                         spki_sha256: vec![],
                     }),
-                    accounting: AccountingProfile::None,
+                    dialect: Dialect::None,
                     max_output_tokens: 0,
                     max_response_bytes: http.max_response_bytes,
                     model_policy: None,

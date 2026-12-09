@@ -47,7 +47,7 @@ fn strict_json_and_sse_verify_every_compression_and_fragment_boundary() {
             let wire = compressed(wire, encoding);
             for size in 1..=wire.len() {
                 let mut usage = UsageDecoder::new(
-                    Mode::Strict(AccountingProfile::OpenaiChat),
+                    Mode::Strict(Dialect::OpenaiChat),
                     Some(content),
                     Some(encoding),
                 );
@@ -72,7 +72,7 @@ fn multiline_sse_events_wait_for_the_complete_frame_at_every_fragment() {
     for wire in [&lf[..], &cr[..], &crlf[..]] {
         for size in 1..=wire.len() {
             let mut usage = UsageDecoder::new(
-                Mode::Strict(AccountingProfile::OpenaiChat),
+                Mode::Strict(Dialect::OpenaiChat),
                 Some("text/event-stream"),
                 None,
             );
@@ -102,7 +102,7 @@ fn strict_refuses_missing_duplicate_regressing_and_ambiguous_usage() {
         br#"{"usage":{"input_tokens":1,"output_tokens":3}}"#,
         br#"{"error":"no usage"}"#,
     ] {
-        let mut usage=UsageDecoder::new(Mode::Strict(AccountingProfile::OpenaiChat),None,None);
+        let mut usage=UsageDecoder::new(Mode::Strict(Dialect::OpenaiChat),None,None);
         for chunk in body.chunks(3){usage.push(chunk);}
         usage.finish();assert!(usage.strict_usage().is_err(),"body {body:?}");
     }
@@ -130,7 +130,7 @@ fn responses_meters_only_its_terminal_event() {
         ),
     ] {
         let mut u = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiResponses),
+            Mode::Strict(Dialect::OpenaiResponses),
             Some("text/event-stream"),
             None,
         );
@@ -143,7 +143,7 @@ fn responses_meters_only_its_terminal_event() {
         terminal("response.completed").repeat(2),
     ] {
         let mut u = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiResponses),
+            Mode::Strict(Dialect::OpenaiResponses),
             Some("text/event-stream"),
             None,
         );
@@ -163,18 +163,14 @@ fn decompression_errors_and_bombs_never_leave_chargeable_partial_usage() {
         (good.as_slice(), "br"),
         (good.as_slice(), "zstd"),
     ] {
-        let mut u = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiChat),
-            None,
-            Some(encoding),
-        );
+        let mut u = UsageDecoder::new(Mode::Strict(Dialect::OpenaiChat), None, Some(encoding));
         u.push(bytes);
         u.finish();
         assert!(u.strict_usage().is_err());
     }
     let bomb = compressed(&b": ping\n\n".repeat(MAX_DECODED_BYTES / 8 + 1), "gzip");
     let mut u = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiChat),
+        Mode::Strict(Dialect::OpenaiChat),
         Some("text/event-stream"),
         Some("gzip"),
     );
@@ -187,7 +183,7 @@ fn decompression_errors_and_bombs_never_leave_chargeable_partial_usage() {
 fn zstd_usage_matches_identity_and_truncated_frames_are_faulted() {
     let json = br#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
     let mut identity = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiChat),
+        Mode::Strict(Dialect::OpenaiChat),
         Some("application/json"),
         Some("identity"),
     );
@@ -198,7 +194,7 @@ fn zstd_usage_matches_identity_and_truncated_frames_are_faulted() {
     let wire = compressed(json, "zstd");
     for size in 1..=wire.len() {
         let mut usage = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiChat),
+            Mode::Strict(Dialect::OpenaiChat),
             Some("application/json"),
             Some("zstd"),
         );
@@ -209,7 +205,7 @@ fn zstd_usage_matches_identity_and_truncated_frames_are_faulted() {
         assert_eq!(usage.strict_usage(), expected, "fragment {size}");
     }
     let mut truncated = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiChat),
+        Mode::Strict(Dialect::OpenaiChat),
         Some("application/json"),
         Some("zstd"),
     );
@@ -221,7 +217,7 @@ fn zstd_usage_matches_identity_and_truncated_frames_are_faulted() {
 #[test]
 fn strict_identity_decode_and_sse_pending_limits_cannot_be_bypassed() {
     let mut trailing = UsageDecoder::new(
-        Mode::Strict(AccountingProfile::OpenaiChat),
+        Mode::Strict(Dialect::OpenaiChat),
         Some("application/json"),
         None,
     );
@@ -233,7 +229,7 @@ fn strict_identity_decode_and_sse_pending_limits_cannot_be_bypassed() {
         ("text/event-stream", 512 * 1024 + 1),
     ] {
         let mut usage = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiChat),
+            Mode::Strict(Dialect::OpenaiChat),
             Some(mime),
             Some("identity"),
         );
@@ -252,7 +248,7 @@ fn long_fragmented_sse_line_keeps_usage_and_split_crlf_semantics() {
     let wire = format!("data: {body}\r\n\r\ndata: [DONE]\r\n\r\n");
     for size in [1, 2, 3, 127, 16 * 1024, wire.len()] {
         let mut usage = UsageDecoder::new(
-            Mode::Strict(AccountingProfile::OpenaiChat),
+            Mode::Strict(Dialect::OpenaiChat),
             Some("text/event-stream"),
             None,
         );
@@ -268,17 +264,17 @@ fn long_fragmented_sse_line_keeps_usage_and_split_crlf_semantics() {
 fn strict_profiles_read_their_own_cached_input_detail() {
     for (profile, body, cached) in [
         (
-            AccountingProfile::OpenaiChat,
+            Dialect::OpenaiChat,
             r#"{"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":8}}}"#,
             Some(8),
         ),
         (
-            AccountingProfile::OpenaiResponses,
+            Dialect::OpenaiResponses,
             r#"{"usage":{"input_tokens":12,"output_tokens":3,"input_tokens_details":{"cached_tokens":8}}}"#,
             Some(8),
         ),
         (
-            AccountingProfile::OpenaiChat,
+            Dialect::OpenaiChat,
             r#"{"usage":{"prompt_tokens":12,"completion_tokens":3,"cache_read_input_tokens":8}}"#,
             None,
         ),
@@ -293,6 +289,102 @@ fn strict_profiles_read_their_own_cached_input_detail() {
                 cached,
                 output: 3
             }),
+            "{body}"
+        );
+    }
+}
+/// A Messages stream reports input at its start and the final output in its
+/// last delta. Its input count excludes cache reads and writes.
+#[test]
+fn messages_meter_start_and_final_delta() {
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":20,"output_tokens":1}}}"#;
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#;
+    let frame = |kind: &str, data: &str| format!("event: {kind}\ndata: {data}\n\n");
+    let stop = frame("message_stop", r#"{"type":"message_stop"}"#);
+    let complete = [
+        frame("message_start", start),
+        frame("ping", r#"{"type":"ping"}"#),
+        frame(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        ),
+        frame("message_delta", delta),
+        stop.clone(),
+    ]
+    .concat();
+    let expected = StrictUsage {
+        input: 28,
+        cached: Some(20),
+        output: 9,
+    };
+    let strict = |body: &[u8], content: &str| {
+        let mut usage = UsageDecoder::new(
+            Mode::Strict(Dialect::AnthropicMessages),
+            Some(content),
+            None,
+        );
+        for chunk in body.chunks(7) {
+            usage.push(chunk);
+        }
+        usage.finish();
+        usage.strict_usage()
+    };
+    assert_eq!(
+        strict(complete.as_bytes(), "text/event-stream"),
+        Ok(expected)
+    );
+    assert_eq!(
+        strict(
+            br#"{"type":"message","usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":20,"output_tokens":9}}"#,
+            "application/json"
+        ),
+        Ok(expected)
+    );
+    for body in [
+        // No end, no final delta, or a delta before the start.
+        [frame("message_start", start), frame("message_delta", delta)].concat(),
+        [frame("message_start", start), stop.clone()].concat(),
+        [
+            frame("message_delta", delta),
+            frame("message_start", start),
+            stop.clone(),
+        ]
+        .concat(),
+        // A repeated report, or usage after the end.
+        [
+            frame("message_start", start),
+            frame("message_start", start),
+            frame("message_delta", delta),
+            stop.clone(),
+        ]
+        .concat(),
+        [
+            frame("message_start", start),
+            frame("message_delta", delta),
+            stop.clone(),
+            frame("message_delta", delta),
+        ]
+        .concat(),
+        // Output that shrinks.
+        [
+            frame("message_start", start),
+            frame(
+                "message_delta",
+                r#"{"type":"message_delta","usage":{"output_tokens":0}}"#,
+            ),
+            stop.clone(),
+        ]
+        .concat(),
+        // A Chat terminator is not a Messages end.
+        [
+            frame("message_start", start),
+            frame("message_delta", delta),
+            "data: [DONE]\n\n".into(),
+        ]
+        .concat(),
+    ] {
+        assert!(
+            strict(body.as_bytes(), "text/event-stream").is_err(),
             "{body}"
         );
     }

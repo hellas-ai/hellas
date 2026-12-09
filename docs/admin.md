@@ -226,7 +226,7 @@ item reference or background run, refers to a file, vector store, existing conta
 connector held by the owner's account, or sets `metadata`, `user` or
 `safety_identifier`: the result depends only on the signed request and a recipient
 spends tokens and nothing else from the owner's account. An HTTP resource with
-`openai_responses` accounting applies the same rules to the body it forwards as
+the `openai-responses` dialect applies the same rules to the body it forwards as
 signed, which must say `"store":false` and the default service tier.
 Built-in tools that bill the owner more than tokens are refused unless the resource
 allows them (see below). Its diagnostics never contain request input. Its new manifest
@@ -401,7 +401,7 @@ configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
 to apply.
 
-A metered resource (Responses, or HTTP with accounting) is shared only with
+A metered resource (Responses, or HTTP with a `dialect`) is shared only with
 `--requests-per-day`, `--input-tokens-per-day` and `--cached-input-tokens-per-day`:
 input tokens bound what the owner's account processes, and requests bound refused
 and failed calls, which charge no tokens. Input the vendor serves from its prompt
@@ -581,7 +581,7 @@ the model, settings and output-token ceiling, an HTTP offer binds the origin (sc
 host and port), paths (each may hold one `{segment}`), queries, methods, TLS terms
 and response cap. A Responses resource with unrestricted settings cannot be sold:
 paid jobs are not metered against an input-token budget. Neither can a metered HTTP resource (with
-accounting or a model allow-list), whose model and output checks apply only to grants,
+a `dialect` or a model allow-list), whose model and output checks apply only to grants,
 nor an HTTP resource whose response cap exceeds what its output bound delivers. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
@@ -602,7 +602,7 @@ that can incur separate charges require the resource to set
 This includes web search and its preview, image generation, code interpreter, file
 search, hosted shell, and unrecognized tool types. A `shell` tool must explicitly
 set `"environment":{"type":"local"}` to be admitted without that opt-in. HTTP
-resources with OpenAI Responses accounting apply the default fee policy. `{"restricted":{}}` admits text output only, with sampling
+resources with the `openai-responses` dialect apply the default fee policy. `{"restricted":{}}` admits text output only, with sampling
 parameters, tools, parallel calls and automatic truncation disabled. Enable explicit
 fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
 `automatic_truncation`. `output_formats` selects `text`, `json_object` or `json_schema`.
@@ -628,9 +628,12 @@ search add input the request does not contain. Admission therefore reserves one 
 per request on each input meter, so a used-up input or cached-input budget refuses the
 next request, naming the meter, the limit and its period. Settlement charges the
 vendor's reported cached input (`input_tokens_details.cached_tokens`, or
-`prompt_tokens_details.cached_tokens` for chat accounting) as cached input tokens and
+`prompt_tokens_details.cached_tokens` for `openai-chat`) as cached input tokens and
 the rest of its `input_tokens` as input tokens; a missing cached count, or one larger
-than the input, charges all input as uncached. The request that crosses the limit is served and
+than the input, charges all input as uncached. An `anthropic-messages` resource reads
+`message_start` and the final `message_delta` of a stream and charges
+`cache_read_input_tokens` as cached input tokens; its `input_tokens` and
+`cache_creation_input_tokens` count as input tokens. The request that crosses the limit is served and
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the

@@ -762,7 +762,7 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
             roots: hellas_rpc::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
-        accounting: hellas_authority::model::grant::resource::AccountingProfile::None,
+        dialect: hellas_authority::model::grant::resource::Dialect::None,
         max_output_tokens: 0,
         max_response_bytes: 1 << 20,
         model_policy: None,

@@ -3,7 +3,7 @@ use crate::model::grant::{
     budget::{Charge, Meter, UsageObservation},
     records::GrantPolicy,
 };
-use crate::model::http_usage::{AccountingProfile, Mode, UsageDecoder};
+use crate::model::http_usage::{Dialect, Mode, UsageDecoder};
 use crate::work_store::grant::store::unverified_charge;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
@@ -90,7 +90,7 @@ pub(super) fn usage(
     let Some(resource) = policy.http.as_ref() else {
         return UsageObservation::Unknown;
     };
-    if resource.accounting == AccountingProfile::None {
+    if resource.dialect == Dialect::None {
         return UsageObservation::Observed(charge);
     }
     // Admission permits empty GET/HEAD requests on unmodelled health paths
@@ -131,7 +131,7 @@ pub(super) fn usage(
         return incomplete(Some(status));
     };
     let (events, _) = response.output_event_payloads();
-    let mut decoder = UsageDecoder::new(Mode::Strict(resource.accounting), None, None);
+    let mut decoder = UsageDecoder::new(Mode::Strict(resource.dialect), None, None);
     let mut head = false;
     let mut status = None;
     for event in events {
@@ -416,10 +416,20 @@ mod tests {
         hellas_rpc::protocol::invocation::PreparedInvocation,
         hellas_auth::ProducerSigningKey,
     ) {
+        http_request(policy, "https://glm.test/v1/chat/completions")
+    }
+
+    fn http_request(
+        policy: &GrantPolicy,
+        url: &str,
+    ) -> (
+        hellas_rpc::protocol::invocation::PreparedInvocation,
+        hellas_auth::ProducerSigningKey,
+    ) {
         let key = hellas_channel::test_support::principal(2).1;
         let contract = hellas_rpc::FetchContract::http().unwrap();
         let request = HttpFetchRequest {
-            url: "https://glm.test/v1/chat/completions".into(),
+            url: url.into(),
             method: "POST".into(),
             headers: vec![],
             body_base64: STANDARD.encode(br#"{"max_tokens":8}"#),
@@ -507,6 +517,67 @@ mod tests {
             crate::test_support::chat_resource("https://glm.test", 8),
         );
         policy
+    }
+
+    /// A Messages seller is charged from the vendor bytes it signed: cache
+    /// reads as cached input, the rest of the input, and the final output.
+    #[test]
+    fn a_messages_response_is_metered_from_its_signed_stream() {
+        let mut policy = crate::test_support::policy();
+        let mut resource = crate::test_support::chat_resource("https://anthropic.test", 8);
+        resource.paths = vec!["/v1/messages".into()];
+        resource.dialect = crate::model::grant::resource::Dialect::AnthropicMessages;
+        crate::test_support::use_http(&mut policy, resource);
+        let (input, key) = http_request(&policy, "https://anthropic.test/v1/messages");
+        let event =
+            |event: OutputEvent| hellas_rpc::fetch::encode_fetch_event_payload(&event).unwrap();
+        let body = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":4,"cache_creation_input_tokens":2,"cache_read_input_tokens":10,"output_tokens":1}}}"#,
+            "\n\nevent: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            "\n\nevent: message_delta\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            "\n\nevent: message_stop\n",
+            r#"data: {"type":"message_stop"}"#,
+            "\n\n",
+        );
+        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
+            stop_reason: hellas_rpc::output::StopReason::EndOfText,
+            usage: None,
+        })
+        .unwrap();
+        let output = hellas_rpc::protocol::invocation::fetch::output(
+            &[
+                event(OutputEvent::Adaptor(AdaptorEvent::Http(
+                    HttpResponseEvent::Head {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".into(), "text/event-stream".into()),
+                            ("content-encoding".into(), "identity".into()),
+                        ],
+                    },
+                ))),
+                event(OutputEvent::Adaptor(AdaptorEvent::Http(
+                    HttpResponseEvent::Body {
+                        base64: STANDARD.encode(body),
+                    },
+                ))),
+            ],
+            &terminal,
+        )
+        .unwrap();
+        assert_eq!(
+            super::usage(
+                &policy,
+                hellas_rpc::protocol::invocation::CapacityDomain::Fetch,
+                &input,
+                &output,
+                &key.public_key(),
+                crate::work_store::grant::store::resource_charge(&policy, &input).unwrap(),
+            ),
+            UsageObservation::Observed(Charge([1, 6, 7, 0, 0, 10]))
+        );
     }
 
     #[test]

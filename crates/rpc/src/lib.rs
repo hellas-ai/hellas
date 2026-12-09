@@ -59,6 +59,8 @@ use hellas_wire::peers;
 pub mod protocol;
 #[cfg(feature = "execute")]
 pub mod signature_wire;
+#[cfg(feature = "fetch")]
+pub mod sse;
 #[cfg(feature = "execute")]
 pub mod stream;
 pub mod telemetry;
