@@ -4,7 +4,7 @@ use hellas_authority::model::grant::{
     configuration::{ConfiguredBudget, NodeConfiguration},
     pricing::{Pricing, UnitPrice},
     records::{ConfigChange, GrantPolicy},
-    resource::{AccountingProfile, HttpResource, PathModelPolicy},
+    resource::{Dialect, HttpResource, PathModelPolicy},
 };
 use hellas_client::model::ModelSpec;
 use hellas_gateway::Presentation;
@@ -206,7 +206,7 @@ impl Document {
                             methods: vec!["POST".into()],
                             account_backed: false,
                             tls,
-                            accounting: AccountingProfile::None,
+                            dialect: Dialect::None,
                             max_output_tokens: 0,
                             max_response_bytes: target.route.max_response_bytes,
                             model_policy: Some(vec![]),

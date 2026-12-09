@@ -128,7 +128,7 @@ impl OfferHost {
             "revision": 1, "pricing": {"revision":1,"rates":null}, "name":"glm", "invocation_policy":invocation_policy.canonical_bytes().unwrap(),
             "http":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
                 "tls":{"roots":{"mode":"certificates","der_base64":[https.root_der]},"spki_sha256":[]},
-                "accounting":"openai-chat","max_output_tokens":8,"max_response_bytes":65536,
+                "dialect":"openai-chat","max_output_tokens":8,"max_response_bytes":65536,
                 "model_policy":[{"path":"/v1/chat/completions","models":["m"]}]}
         })).unwrap();
         let document = Document {

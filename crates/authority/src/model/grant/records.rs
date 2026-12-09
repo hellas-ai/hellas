@@ -265,7 +265,7 @@ impl GrantPolicy {
                     || self
                         .http
                         .as_ref()
-                        .is_some_and(|r| r.accounting != super::resource::AccountingProfile::None)
+                        .is_some_and(|r| r.dialect != super::resource::Dialect::None)
             }
             Meter::DeviceMillis | Meter::UsdMicros => false,
         }

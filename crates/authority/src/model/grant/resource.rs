@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub use crate::model::http_usage::AccountingProfile;
+pub use crate::model::http_usage::Dialect;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
 use hellas_rpc::protocol::invocation::responses::{Transport, UnrestrictedSettings, check_fixed};
 
@@ -34,7 +34,7 @@ pub struct HttpResource {
     /// one of its provider's `plain_http_hosts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<HttpTls>,
-    pub accounting: AccountingProfile,
+    pub dialect: Dialect,
     pub max_output_tokens: u64,
     pub max_response_bytes: u32,
     /// Unlisted paths retain their existing unrestricted model behavior.
@@ -75,7 +75,7 @@ impl HttpResource {
                 }
             }
         }
-        if self.accounting != AccountingProfile::None && self.max_output_tokens == 0 {
+        if self.dialect != Dialect::None && self.max_output_tokens == 0 {
             return Err(TemplateError::GenerationCap);
         }
         Ok(())
@@ -85,9 +85,7 @@ impl HttpResource {
         let listed = template.matches(request)?.to_owned();
         // A metered request cannot pick a smaller response cap: cutting the
         // response short would hide the usage of work the vendor already did.
-        if self.accounting != AccountingProfile::None
-            && request.max_response_bytes != self.max_response_bytes
-        {
+        if self.dialect != Dialect::None && request.max_response_bytes != self.max_response_bytes {
             return Err(TemplateError::ResponseCap);
         }
         let policy = self
@@ -95,7 +93,7 @@ impl HttpResource {
             .as_ref()
             .and_then(|policies| policies.iter().find(|p| p.path == listed));
         if policy.is_none()
-            && (self.accounting == AccountingProfile::None
+            && (self.dialect == Dialect::None
                 || (request.body_base64.is_empty()
                     && matches!(request.method.as_str(), "GET" | "HEAD")))
         {
@@ -117,12 +115,12 @@ impl HttpResource {
         }
         // A Responses body goes to the vendor as signed, so its fixed fields
         // must already be neutral.
-        if self.accounting == AccountingProfile::OpenaiResponses {
+        if self.dialect == Dialect::OpenaiResponses {
             let object = body.as_object().ok_or(TemplateError::Malformed)?;
             check_fixed(object, Transport::AsSigned).map_err(TemplateError::Fixed)?;
             UnrestrictedSettings::default().check_tools(object)?;
         }
-        if self.accounting == AccountingProfile::None {
+        if self.dialect == Dialect::None {
             Ok(0)
         } else {
             self.generation_cap(&body)
@@ -133,12 +131,10 @@ impl HttpResource {
         if object.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
             return Err(TemplateError::GenerationCap);
         }
-        let field = match self.accounting {
-            AccountingProfile::OpenaiChat => "max_tokens",
-            AccountingProfile::OpenaiResponses => "max_output_tokens",
-            AccountingProfile::None => return Ok(0),
+        let Some(field) = self.dialect.cap_field() else {
+            return Ok(0);
         };
-        let cap = if self.accounting == AccountingProfile::OpenaiChat
+        let cap = if self.dialect == Dialect::OpenaiChat
             && object.contains_key("max_completion_tokens")
         {
             let cap = object["max_completion_tokens"]
@@ -160,7 +156,7 @@ impl HttpResource {
         if let Some(stream) = object.get("stream") {
             let stream = stream.as_bool().ok_or(TemplateError::StreamUsage)?;
             if stream
-                && self.accounting == AccountingProfile::OpenaiChat
+                && self.dialect == Dialect::OpenaiChat
                 && body
                     .pointer("/stream_options/include_usage")
                     .and_then(Value::as_bool)
@@ -174,9 +170,10 @@ impl HttpResource {
     /// Called before signing only. Explicit excessive caps are refused, never
     /// silently reduced. An invalid body or stream_options cannot be repaired.
     pub fn prepare(&self, request: &mut HttpFetchRequest) -> Result<u64, TemplateError> {
-        if self.accounting == AccountingProfile::None
-            || (request.body()?.is_empty() && matches!(request.method.as_str(), "GET" | "HEAD"))
-        {
+        let Some(field) = self.dialect.cap_field() else {
+            return self.matches(request);
+        };
+        if request.body()?.is_empty() && matches!(request.method.as_str(), "GET" | "HEAD") {
             return self.matches(request);
         }
         let raw = request.body()?;
@@ -186,23 +183,17 @@ impl HttpResource {
         let mut body: Value =
             hellas_rpc::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
         let object = body.as_object_mut().ok_or(TemplateError::Malformed)?;
-        let field = if self.accounting == AccountingProfile::OpenaiChat {
-            "max_tokens"
-        } else {
-            "max_output_tokens"
-        };
         if !(object.contains_key(field)
-            || self.accounting == AccountingProfile::OpenaiChat
-                && object.contains_key("max_completion_tokens"))
+            || self.dialect == Dialect::OpenaiChat && object.contains_key("max_completion_tokens"))
         {
             object.insert(field.into(), self.max_output_tokens.into());
         }
         // A Responses body is forwarded as signed; it must say it is not stored.
-        if self.accounting == AccountingProfile::OpenaiResponses {
+        if self.dialect == Dialect::OpenaiResponses {
             object.entry("store").or_insert(Value::Bool(false));
         }
         if object.get("stream").and_then(Value::as_bool) == Some(true)
-            && self.accounting == AccountingProfile::OpenaiChat
+            && self.dialect == Dialect::OpenaiChat
         {
             let options = object
                 .entry("stream_options")

@@ -901,7 +901,7 @@ async fn disconnect_during_control_does_not_propose() {
 async fn single_signed_model_responses_route_refuses_stored_continuation() {
     let mut template = chat_resource("https://private.fixture", 6);
     template.paths = vec!["/v1/responses".into()];
-    template.accounting = AccountingProfile::OpenaiResponses;
+    template.dialect = Dialect::OpenaiResponses;
     template.model_policy = Some(vec![PathModelPolicy {
         path: "/v1/responses".into(),
         models: vec!["m".into()],

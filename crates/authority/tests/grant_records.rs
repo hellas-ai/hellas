@@ -27,7 +27,7 @@ fn resource() -> HttpResource {
             },
             spki_sha256: vec![],
         }),
-        accounting: AccountingProfile::OpenaiChat,
+        dialect: Dialect::OpenaiChat,
         max_output_tokens: 16,
         max_response_bytes: 4096,
         model_policy: None,
@@ -109,6 +109,26 @@ fn signed_template_is_exact_and_only_client_repairs_generation() {
         assert!(r.prepare(&mut req).is_err());
         assert_eq!(req, before);
     }
+}
+/// A Messages body is capped by `max_tokens`, and a stream needs no repair:
+/// it always reports usage.
+#[test]
+fn messages_requests_cap_max_tokens() {
+    let mut r = resource();
+    r.paths = vec!["/v1/messages".into()];
+    r.dialect = Dialect::AnthropicMessages;
+    let mut req = request(serde_json::json!({"stream":true,"messages":[]}));
+    req.url = format!("{}/v1/messages", r.origin);
+    assert_eq!(r.matches(&req), Err(TemplateError::GenerationCap));
+    assert_eq!(r.prepare(&mut req), Ok(16));
+    let body: serde_json::Value = serde_json::from_slice(&req.body().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"stream":true,"messages":[],"max_tokens":16})
+    );
+    let mut over = req.clone();
+    over.body_base64 = STANDARD.encode(br#"{"max_tokens":17}"#);
+    assert_eq!(r.prepare(&mut over), Err(TemplateError::GenerationCap));
 }
 fn https_offer() -> Offer {
     let network = NetworkId::new("grant-fixture").unwrap();
@@ -519,7 +539,7 @@ fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() 
 
     let mut policy = resource();
     policy.paths = vec!["/v1/responses".into()];
-    policy.accounting = AccountingProfile::OpenaiResponses;
+    policy.dialect = Dialect::OpenaiResponses;
     for (tool, expected) in [
         (
             json!({"type":"web_search"}),

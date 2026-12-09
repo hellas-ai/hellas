@@ -930,8 +930,7 @@ impl State {
                             && (admission.contract.schema()
                                 == hellas_rpc::FetchSchema::StatelessResponsesV1
                                 || policy.http.as_ref().is_some_and(|r| {
-                                    r.accounting
-                                        != crate::model::grant::resource::AccountingProfile::None
+                                    r.dialect != crate::model::grant::resource::Dialect::None
                                 }))
                     }
                 });

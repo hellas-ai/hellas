@@ -199,7 +199,7 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpReso
             roots: hellas_rpc::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
-        accounting: resource::AccountingProfile::OpenaiChat,
+        dialect: resource::Dialect::OpenaiChat,
         max_output_tokens,
         max_response_bytes: 4096,
         model_policy: None,

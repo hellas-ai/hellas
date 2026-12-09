@@ -27,7 +27,7 @@ pub struct ResourceGrant {
     /// An omitted name selects the only configured resource.
     pub name: Option<String>,
     pub limits: Vec<Limit>,
-    /// Required for a metered resource (Responses, or HTTP with accounting),
+    /// Required for a metered resource (Responses, or HTTP with a dialect),
     /// refused for any other.
     pub quota: Option<MeteredQuota>,
     /// Jobs at once. Before a job of the day ends without verified usage, all

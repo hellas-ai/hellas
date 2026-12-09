@@ -15,18 +15,32 @@ use std::{
 pub const MAX_DECODED_BYTES: usize = 4 * hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
 const _: () = assert!(MAX_DECODED_BYTES.is_power_of_two());
 const MAX_PENDING_BYTES: usize = 512 * 1024;
+/// The vendor protocol an HTTP resource speaks. It selects how usage is read
+/// from the signed vendor bytes and how a request bounds its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum AccountingProfile {
+pub enum Dialect {
+    /// Opaque HTTP: unmetered.
     None,
     OpenaiChat,
     OpenaiResponses,
+    AnthropicMessages,
+}
+impl Dialect {
+    /// The request field that bounds generated tokens.
+    pub fn cap_field(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::OpenaiChat | Self::AnthropicMessages => Some("max_tokens"),
+            Self::OpenaiResponses => Some("max_output_tokens"),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Telemetry,
-    Strict(AccountingProfile),
+    Strict(Dialect),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UsageFault {
@@ -59,9 +73,9 @@ pub struct Usage {
     pub cache_write: Option<u64>,
     pub overflow: bool,
     mode: Mode,
+    /// A non-SSE body, held whole until EOF.
     pending: Vec<u8>,
-    line_scan: usize,
-    frame: Vec<u8>,
+    frames: hellas_rpc::sse::SseDecoder,
     decoded_bytes: usize,
     usage_chunks: usize,
     sentinel: bool,
@@ -87,8 +101,7 @@ impl Usage {
         self.cached = None;
         self.cache_write = None;
         self.pending.clear();
-        self.line_scan = 0;
-        self.frame.clear();
+        self.frames = Default::default();
     }
     pub fn push(&mut self, bytes: &[u8]) {
         if self.fault.is_some() {
@@ -106,89 +119,41 @@ impl Usage {
         // Append in bounded pieces: a single hostile chunk must not transiently
         // allocate a second unbounded pending buffer before its limit is checked.
         for part in bytes.chunks(16 * 1024) {
-            self.pending.extend_from_slice(part);
-            self.sse |= self.pending.starts_with(b"event:")
-                || self.pending.starts_with(b"data:")
-                || self.pending.starts_with(b"id:")
-                || self.pending.starts_with(b"retry:")
-                || self.pending.starts_with(b":");
-            self.lines(false);
+            let events = if self.sse {
+                self.frames.push(part)
+            } else {
+                self.pending.extend_from_slice(part);
+                self.sse = [&b"event:"[..], b"data:", b"id:", b"retry:", b":"]
+                    .iter()
+                    .any(|prefix| self.pending.starts_with(prefix));
+                if !self.sse {
+                    continue;
+                }
+                let body = std::mem::take(&mut self.pending);
+                self.frames.push(&body)
+            };
+            self.events(events);
             if self.fault.is_some() {
                 return;
             }
             // JSON responses can use the full decode allowance; only an SSE
-            // line/frame has the stricter 512 KiB bound.
-            if self.sse
-                && (self.pending.len() > MAX_PENDING_BYTES || self.frame.len() > MAX_PENDING_BYTES)
-            {
+            // event has the stricter 512 KiB bound.
+            if self.frames.buffered() > MAX_PENDING_BYTES {
                 self.fail(UsageFault::Bounds);
                 return;
             }
         }
     }
-    /// Drain complete SSE lines. CRLF, LF and bare CR all terminate a line; a
-    /// trailing CR waits for the next byte so a split CRLF is not misread as
-    /// two terminators. At EOF the remaining bytes are the final line.
-    fn lines(&mut self, eof: bool) {
-        let mut consumed = 0;
-        let mut scan = self.line_scan;
-        while self.sse {
-            let Some(offset) = self.pending[scan..]
-                .iter()
-                .position(|b| matches!(b, b'\n' | b'\r'))
-            else {
-                scan = self.pending.len();
-                break;
-            };
-            let end = scan + offset;
-            if !eof && self.pending[end] == b'\r' && end + 1 == self.pending.len() {
-                // Revisit this CR when the following byte determines whether
-                // it is a CRLF pair or a bare CR terminator.
-                scan = end;
-                break;
-            }
-            let crlf = self.pending[end] == b'\r' && self.pending.get(end + 1) == Some(&b'\n');
-            let line = self.pending[consumed..end].to_vec();
-            consumed = end + 1 + usize::from(crlf);
-            scan = consumed;
-            self.line(&line);
+    fn events(&mut self, events: Vec<hellas_rpc::sse::SseEvent>) {
+        for event in events {
             if self.fault.is_some() {
                 return;
             }
-        }
-        self.pending.drain(..consumed);
-        self.line_scan = scan - consumed;
-        if eof && !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            self.line_scan = 0;
-            self.line(&line);
-        }
-    }
-    fn line(&mut self, line: &[u8]) {
-        if line.is_empty() {
-            if !self.frame.is_empty() {
-                let data = std::mem::take(&mut self.frame);
-                self.parse(&data);
+            // Every other field (`event`, `id`, `retry` and fields SSE does not
+            // define) is transport metadata that cannot change billing.
+            if !event.data.is_empty() {
+                self.parse(&event.data);
             }
-            return;
-        }
-        if line[0] == b':' {
-            return;
-        }
-        let (field, value) = match line.iter().position(|b| *b == b':') {
-            Some(colon) => {
-                let value = &line[colon + 1..];
-                (&line[..colon], value.strip_prefix(b" ").unwrap_or(value))
-            }
-            None => (line, &b""[..]),
-        };
-        // Every other field (`event`, `id`, `retry` and fields SSE does not
-        // define) is transport metadata that cannot change billing.
-        if field == b"data" {
-            if !self.frame.is_empty() {
-                self.frame.push(b'\n');
-            }
-            self.frame.extend_from_slice(value);
         }
     }
     pub fn finish(&mut self) {
@@ -199,8 +164,8 @@ impl Usage {
             if self.sse {
                 // Accept the final data frame without a trailing empty line,
                 // but never infer a missing profile sentinel from EOF.
-                self.lines(true);
-                self.line(b"");
+                let events = self.frames.finish();
+                self.events(events);
             } else {
                 let pending = std::mem::take(&mut self.pending);
                 self.parse(&pending);
@@ -212,22 +177,43 @@ impl Usage {
         if let Some(fault) = self.fault {
             return Err(fault);
         }
-        if !self.finished || self.usage_chunks != 1 || (self.sse && !self.sentinel) {
+        if !self.finished || self.usage_chunks != self.reports() || (self.sse && !self.sentinel) {
             return Err(UsageFault::Missing);
         }
+        let mut input = self.input.ok_or(UsageFault::Missing)?;
+        // Messages input counts exclude cache reads and writes.
+        if self.mode == Mode::Strict(Dialect::AnthropicMessages) {
+            input = [self.cached, self.cache_write]
+                .into_iter()
+                .flatten()
+                .try_fold(input, u64::checked_add)
+                .ok_or(UsageFault::Malformed)?;
+        }
         Ok(StrictUsage {
-            input: self.input.ok_or(UsageFault::Missing)?,
+            input,
             cached: self.cached,
             output: self.output.ok_or(UsageFault::Missing)?,
         })
     }
+    /// Usage reports a strict response carries. A Messages stream reports at
+    /// its start and again, final, at its end.
+    fn reports(&self) -> usize {
+        if self.sse && self.mode == Mode::Strict(Dialect::AnthropicMessages) {
+            2
+        } else {
+            1
+        }
+    }
     fn parse(&mut self, bytes: &[u8]) {
         let strict = matches!(self.mode, Mode::Strict(_));
         let bytes = bytes.trim_ascii();
-        // `[DONE]` ends a chat stream. A Responses stream ends on its own
-        // terminal event and may still send it.
+        // `[DONE]` ends a chat stream. Responses and Messages streams end on
+        // their own terminal event; a Responses stream may still send it.
         if bytes == b"[DONE]" {
-            if self.mode != Mode::Strict(AccountingProfile::OpenaiResponses) {
+            if !matches!(
+                self.mode,
+                Mode::Strict(Dialect::OpenaiResponses | Dialect::AnthropicMessages)
+            ) {
                 self.sentinel = true;
             }
             return;
@@ -254,17 +240,17 @@ impl Usage {
         if let Some(observer) = &self.observer {
             observer(&value);
         }
+        let kind = value.get("type").and_then(Value::as_str);
         let usage = match self.mode {
             Mode::Telemetry => value
                 .get("usage")
                 .or_else(|| value.pointer("/message/usage"))
                 .or_else(|| value.pointer("/response/usage")),
-            Mode::Strict(AccountingProfile::OpenaiChat) => value.get("usage"),
-            Mode::Strict(AccountingProfile::OpenaiResponses) => {
-                if !self.sse {
-                    value.get("usage")
-                } else if matches!(
-                    value.get("type").and_then(Value::as_str),
+            Mode::Strict(Dialect::OpenaiChat) => value.get("usage"),
+            Mode::Strict(_) if !self.sse => value.get("usage"),
+            Mode::Strict(Dialect::OpenaiResponses) => {
+                if matches!(
+                    kind,
                     Some("response.completed" | "response.incomplete" | "response.failed")
                 ) {
                     // Usage counts only from the terminal event.
@@ -274,7 +260,20 @@ impl Usage {
                     None
                 }
             }
-            Mode::Strict(AccountingProfile::None) => None,
+            Mode::Strict(Dialect::AnthropicMessages) => match kind {
+                Some("message_start") if self.usage_chunks == 0 => value.pointer("/message/usage"),
+                Some("message_delta") if self.usage_chunks == 1 => value.get("usage"),
+                Some("message_start" | "message_delta") => {
+                    self.fail(UsageFault::Malformed);
+                    return;
+                }
+                Some("message_stop") => {
+                    self.sentinel = true;
+                    None
+                }
+                _ => None,
+            },
+            Mode::Strict(Dialect::None) => None,
         };
         let Some(usage) = usage.filter(|u| !u.is_null()) else {
             return;
@@ -286,49 +285,44 @@ impl Usage {
             return;
         }
         self.usage_chunks += 1;
-        if strict && (after_end || self.usage_chunks > 1) {
+        if strict && (after_end || self.usage_chunks > self.reports()) {
             self.fail(UsageFault::Malformed);
             return;
         }
-        let (input, output) = match self.mode {
-            Mode::Strict(AccountingProfile::OpenaiChat) => {
-                (usage.get("prompt_tokens"), usage.get("completion_tokens"))
-            }
-            Mode::Strict(AccountingProfile::OpenaiResponses) => {
-                (usage.get("input_tokens"), usage.get("output_tokens"))
-            }
-            _ => (
-                usage
-                    .get("prompt_tokens")
-                    .or_else(|| usage.get("input_tokens")),
-                usage
-                    .get("completion_tokens")
-                    .or_else(|| usage.get("output_tokens")),
-            ),
+        let field = |name| usage.get(name);
+        let detail = |path| usage.pointer(path);
+        // A strict profile reads only its own fields. OpenAI counts cached
+        // input inside its input; Messages counts it beside.
+        let values = match self.mode {
+            Mode::Strict(Dialect::OpenaiChat) => [
+                field("prompt_tokens"),
+                field("completion_tokens"),
+                detail("/prompt_tokens_details/cached_tokens"),
+                None,
+            ],
+            Mode::Strict(Dialect::OpenaiResponses) => [
+                field("input_tokens"),
+                field("output_tokens"),
+                detail("/input_tokens_details/cached_tokens"),
+                None,
+            ],
+            Mode::Strict(Dialect::AnthropicMessages) => [
+                field("input_tokens"),
+                field("output_tokens"),
+                field("cache_read_input_tokens"),
+                field("cache_creation_input_tokens"),
+            ],
+            _ => [
+                field("prompt_tokens").or_else(|| field("input_tokens")),
+                field("completion_tokens").or_else(|| field("output_tokens")),
+                field("cache_read_input_tokens")
+                    .or_else(|| detail("/prompt_tokens_details/cached_tokens"))
+                    .or_else(|| detail("/input_tokens_details/cached_tokens")),
+                field("cache_creation_input_tokens")
+                    .or_else(|| detail("/input_tokens_details/cache_write_tokens"))
+                    .or_else(|| detail("/prompt_tokens_details/cache_write_tokens")),
+            ],
         };
-        // A strict profile reads only its own cached-input detail, which is
-        // part of its input count.
-        let cached = match self.mode {
-            Mode::Strict(AccountingProfile::OpenaiChat) => {
-                usage.pointer("/prompt_tokens_details/cached_tokens")
-            }
-            Mode::Strict(AccountingProfile::OpenaiResponses) => {
-                usage.pointer("/input_tokens_details/cached_tokens")
-            }
-            _ => usage
-                .get("cache_read_input_tokens")
-                .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
-                .or_else(|| usage.pointer("/input_tokens_details/cached_tokens")),
-        };
-        let values = [
-            input,
-            output,
-            cached,
-            usage
-                .get("cache_creation_input_tokens")
-                .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
-                .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens")),
-        ];
         let mut bad = false;
         for (target, value) in [
             &mut self.input,
@@ -348,7 +342,9 @@ impl Usage {
                 }
             }
         }
-        if strict && (values[0].is_none() || values[1].is_none()) {
+        // Every report has its output count; a later Messages report may
+        // leave its input count to the first.
+        if strict && (values[1].is_none() || self.input.is_none()) {
             bad = true;
         }
         if bad {

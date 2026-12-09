@@ -318,10 +318,10 @@ async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
 /// to grants (a metered resource) or when it promises more than it can deliver.
 #[tokio::test]
 async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
-    use crate::model::grant::resource::AccountingProfile;
-    let http = |accounting, max_response_bytes| {
+    use crate::model::grant::resource::Dialect;
+    let http = |dialect, max_response_bytes| {
         let mut resource = chat_resource("https://glm.test", 8);
-        resource.accounting = accounting;
+        resource.dialect = dialect;
         resource.max_response_bytes = max_response_bytes;
         let mut policy = policy();
         use_http(&mut policy, resource);
@@ -329,11 +329,11 @@ async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
     };
     for (resource, expected) in [
         (
-            http(AccountingProfile::OpenaiChat, 4096),
+            http(Dialect::OpenaiChat, 4096),
             "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants",
         ),
         (
-            http(AccountingProfile::None, 1 << 20),
+            http(Dialect::None, 1 << 20),
             "a paid HTTP offer's response cap exceeds what its output bound can deliver",
         ),
     ] {
