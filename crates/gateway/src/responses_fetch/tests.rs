@@ -144,6 +144,8 @@ async fn tool_fetch_sse_bytes() {
             OutputEvent::ToolCallEnd(ToolCallEnd {
                 index: 0,
                 arguments: json!({"city":"Zürich"}),
+                namespace: None,
+                incomplete: false,
             }),
             finished(StopReason::ToolCall),
         ],

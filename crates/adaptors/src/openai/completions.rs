@@ -134,7 +134,9 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             )),
             OutputEvent::Usage(_)
             | OutputEvent::ProviderItem(_)
-            | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(_)
+            | OutputEvent::Logprobs(_) => Ok(Vec::new()),
             OutputEvent::Provenance(provenance) => {
                 self.attest(state, provenance.into());
                 Ok(Vec::new())
@@ -216,11 +218,14 @@ fn output_text(output: &[OutputItem]) -> String {
             OutputItem::StructuredJson(value) | OutputItem::Raw(value) => {
                 json_to_wire_string(value)
             }
-            OutputItem::Annotation(_) => String::new(),
+            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {
+                String::new()
+            }
             OutputItem::ToolCall {
                 id,
                 name,
                 arguments,
+                ..
             } => json_to_wire_string(&json!({
                 "id": id,
                 "name": name,

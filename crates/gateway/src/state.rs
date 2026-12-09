@@ -33,6 +33,7 @@ fn validate_native_text_request(canonical: &CanonicalExecution) -> Result<(), Ba
     }
     for (name, present) in [
         ("top_p", canonical.sampling.top_p.is_some()),
+        ("logprobs", canonical.sampling.logprobs),
         ("top_logprobs", canonical.sampling.top_logprobs.is_some()),
         ("truncation", canonical.sampling.truncation.is_some()),
     ] {

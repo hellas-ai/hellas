@@ -86,7 +86,9 @@ impl BackendStream {
                 OutputEvent::ToolCallArgumentsDelta(delta) => {
                     output.push_tool_arguments(delta.index, delta.delta)
                 }
-                OutputEvent::ToolCallEnd(end) => output.finish_tool_call(end.index, end.arguments),
+                OutputEvent::ToolCallEnd(end) => {
+                    output.finish_tool_call(end.index, end.arguments, end.namespace)
+                }
                 OutputEvent::StructuredOutputDelta(delta) => output.push_structured(delta),
                 OutputEvent::ProviderItem(crate::ProviderItem::Done(item)) => {
                     output.structured.push(OutputItem::Raw(item))
@@ -94,6 +96,12 @@ impl BackendStream {
                 OutputEvent::ProviderItem(_) => {}
                 OutputEvent::TextAnnotation(annotation) => {
                     output.structured.push(OutputItem::Annotation(annotation))
+                }
+                OutputEvent::ReasoningItem(item) => {
+                    output.structured.push(OutputItem::Reasoning(item))
+                }
+                OutputEvent::Logprobs(tokens) => {
+                    output.structured.push(OutputItem::Logprobs(tokens))
                 }
                 OutputEvent::Adaptor(_) => {
                     return Err(BackendError::failed(
@@ -162,6 +170,7 @@ impl CollectedOutput {
             tool.name = start.name;
             tool.arguments_delta.clear();
             tool.arguments = None;
+            tool.namespace = None;
         } else {
             self.tools.push(CollectedToolCall {
                 index: start.index,
@@ -169,6 +178,7 @@ impl CollectedOutput {
                 name: start.name,
                 arguments_delta: String::new(),
                 arguments: None,
+                namespace: None,
             });
         }
     }
@@ -178,8 +188,10 @@ impl CollectedOutput {
         tool.arguments_delta.push_str(&delta);
     }
 
-    fn finish_tool_call(&mut self, index: usize, arguments: JsonValue) {
-        self.tool_mut(index).arguments = Some(arguments);
+    fn finish_tool_call(&mut self, index: usize, arguments: JsonValue, namespace: Option<String>) {
+        let tool = self.tool_mut(index);
+        tool.arguments = Some(arguments);
+        tool.namespace = namespace;
     }
 
     fn push_structured(&mut self, delta: StructuredDelta) {
@@ -213,6 +225,7 @@ impl CollectedOutput {
                 OutputItem::ToolCall {
                     id: tool.id.unwrap_or_default(),
                     name: tool.name,
+                    namespace: tool.namespace,
                     arguments,
                 },
             ));
@@ -236,6 +249,7 @@ impl CollectedOutput {
                 name: String::new(),
                 arguments_delta: String::new(),
                 arguments: None,
+                namespace: None,
             });
             self.tools.last_mut().expect("inserted tool call")
         }
@@ -254,6 +268,7 @@ struct CollectedToolCall {
     name: String,
     arguments_delta: String,
     arguments: Option<JsonValue>,
+    namespace: Option<String>,
 }
 
 #[cfg(test)]
@@ -290,6 +305,8 @@ mod tests {
                 Ok(OutputEvent::ToolCallEnd(crate::ToolCallEnd {
                     index: 1,
                     arguments: json!({"query": "tea"}),
+                    namespace: None,
+                    incomplete: false,
                 })),
                 Ok(OutputEvent::Provenance(hellas_rpc::output::Provenance {
                     call_commitment: Some("signed".to_string()),
@@ -341,6 +358,7 @@ mod tests {
                 OutputItem::ToolCall {
                     id: "call_1".to_string(),
                     name: "lookup".to_string(),
+                    namespace: None,
                     arguments: json!({"query": "tea"}),
                 },
             ]

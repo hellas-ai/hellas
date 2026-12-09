@@ -208,7 +208,7 @@ schema and commits the adapter, driver and egress terms. For example, the curren
 `hellas-share` OpenAI Responses contract is:
 
 ```json
-{"adaptor":"openai-responses-0.0.4","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.3","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
+{"adaptor":"openai-responses-0.0.5","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.3","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
 ```
 
 Its manifest ID is `9ec0fa8abfe2ca7dd1eaae7e8463593ee24f3d6c29ec53af6d84a17ffcf631a8`.
@@ -217,7 +217,7 @@ unsupported schemas deny. The HTTP contract uses
 `"egress":"request_url"` for the signed request's URL and, for HTTPS, TLS terms. A contract hash
 never substitutes for independently configured provider/build trust. This Responses
 driver uses bundled public roots and disables proxy inheritance, redirects and automatic
-HTTP retries. Adapter 0.0.4 forces `stream`, `store` and unobfuscated streams and
+HTTP retries. Adapter 0.0.5 forces `stream`, `store` and unobfuscated streams and
 passes every other request field and input item on unchanged; what a request may set
 is the resource's `settings`, checked at admission. It also sends the account's default
 `service_tier` whatever the request asks. Every request, whatever its settings, is

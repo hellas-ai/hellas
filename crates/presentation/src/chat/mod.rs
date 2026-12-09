@@ -166,6 +166,8 @@ impl ChatTurn {
                     OutputEvent::ToolCallEnd(hellas_adaptors::ToolCallEnd {
                         index,
                         arguments: args,
+                        namespace: None,
+                        incomplete: false,
                     })
                 }
                 DecodeEvent::Stop { reason } => {
@@ -387,7 +389,7 @@ mod tests {
     fn unsupported_reasoning_is_rejected_for_text_and_chat() {
         let mut request = request();
         request.reasoning = Some(hellas_adaptors::ReasoningOptions {
-            value: json!({"effort": "high"}),
+            effort: Some(hellas_adaptors::ReasoningEffort::High),
         });
         assert!(presentation().prepare(&request).is_err());
         request.input = Input::Text("hello".into());

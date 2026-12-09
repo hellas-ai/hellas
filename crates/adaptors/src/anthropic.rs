@@ -213,8 +213,12 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 AnthropicBlockKind::Text,
                 structured_delta_string(delta),
             ),
-            // Responses items and citations have no place in this format.
-            OutputEvent::ProviderItem(_) | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
+            // Responses items, citations, Responses reasoning and log
+            // probabilities have no place in this format.
+            OutputEvent::ProviderItem(_)
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(_)
+            | OutputEvent::Logprobs(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Anthropic Messages cannot render adaptor-specific events",
             )),
@@ -334,9 +338,7 @@ impl ParsedAnthropicMessageRequest {
         if let Some(thinking) = object.get("thinking")
             && thinking_requested(thinking)?
         {
-            canonical.reasoning = Some(ReasoningOptions {
-                value: thinking.clone(),
-            });
+            canonical.reasoning = Some(ReasoningOptions::default());
         }
         Ok(Self {
             raw,
@@ -473,6 +475,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
         description: optional_string(object, "description")?,
         parameters: required_object(object, "input_schema", "tool")?,
         kind: ToolKind::Function,
+        namespace: None,
         raw: value.clone(),
     };
     Ok((tool, optional_bool(object, "defer_loading")? != Some(true)))
@@ -678,6 +681,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 id,
                 name,
                 arguments,
+                ..
             } => blocks.push(json!({
                 "type": "tool_use",
                 "id": id,
@@ -689,7 +693,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 JsonValue::Object(_) => blocks.push(value.clone()),
                 _ => text.push_str(&json_to_wire_string(value)),
             },
-            OutputItem::Annotation(_) => {}
+            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
         }
     }
     if !text.is_empty() || blocks.is_empty() {

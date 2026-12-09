@@ -1,4 +1,4 @@
-use hellas_rpc::output::{StopReason, TextChannel, Usage};
+use hellas_rpc::output::{ReasoningItem, StopReason, TextChannel, TokenLogprob, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -100,12 +100,14 @@ pub enum InputItem {
     ToolCall {
         id: String,
         name: String,
+        namespace: Option<String>,
         arguments: JsonValue,
     },
     ToolResult {
         call_id: String,
         output: Vec<ContentPart>,
     },
+    Reasoning(ReasoningItem),
     Raw(JsonValue),
 }
 
@@ -132,6 +134,9 @@ pub struct SamplingOptions {
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Return each output token's log probability, with `top_logprobs`
+    /// alternatives.
+    pub logprobs: bool,
     pub top_logprobs: Option<u32>,
     pub parallel_tool_calls: Option<bool>,
     pub truncation: Option<String>,
@@ -144,6 +149,8 @@ pub struct ToolSpec {
     pub description: Option<String>,
     pub parameters: JsonValue,
     pub kind: ToolKind,
+    /// The namespace grouping this tool, as the client declared it.
+    pub namespace: Option<String>,
     pub raw: JsonValue,
 }
 
@@ -174,9 +181,20 @@ pub enum ResponseFormat {
     Raw(JsonValue),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningOptions {
-    pub value: JsonValue,
+    pub effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,9 +266,12 @@ pub enum OutputItem {
     ToolCall {
         id: String,
         name: String,
+        namespace: Option<String>,
         arguments: JsonValue,
     },
     StructuredJson(JsonValue),
+    Reasoning(ReasoningItem),
+    Logprobs(Vec<TokenLogprob>),
     Raw(JsonValue),
     /// A provider annotation on the output text, such as a URL citation.
     Annotation(JsonValue),
