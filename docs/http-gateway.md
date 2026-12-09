@@ -2,7 +2,7 @@
 
 `hellas gateway` builds one daemon document from repeatable flags and runs in
 the foreground. It saves no routing configuration. Local models, friends'
-grants and API upstreams can appear together:
+grants, paid providers and API upstreams can appear together:
 
 ```sh
 hellas gateway \
@@ -16,8 +16,11 @@ hellas gateway \
 
 The gateway serves local or pinned GGUF text and decision models, original
 Whisper, MMS, OmniVoice, Flux and Phonon checkpoints. It discovers the modality and API paths from the model.
-Append `@CONTACT` to a model path or pinned URI to use a remote Compute grant. A Fetch
-grant uses `NAME@CONTACT`, checked against the models in its signed offer.
+Append `@NAME` to a model path or pinned URI to choose where it runs. `NAME` is
+first a backend in the configuration (local, grant or paid; a model package
+then runs there), else a paired contact (a remote Compute grant). A Fetch grant
+uses `NAME@CONTACT`, checked against the models in its signed offer; a grant
+backend with Fetch resources is checked the same way.
 Import contacts and access with `hellas pair … --name CONTACT`. The gateway
 verifies Apple providers against the built-in Gate app ID by default.
 
@@ -118,6 +121,9 @@ The TOML schema is the SDK's daemon document (`listeners`, `backends`, `routes`,
 `upstreams` and optional `paid_policy`. Models and upstreams are resolved into
 that document with the same logic as route/backend edits. Use a pinned Hub URI or a local model path. Multiple local model routes share a serialized executor for each
 evaluator, rather than running GPU jobs concurrently.
+
+A `paid` backend buys from one provider; see
+[buying through a gateway](paid-gateway.md#buy-through-a-gateway).
 
 For a remote Grant or Paid backend, set `assurance = "apple-app-attest"` to
 require a Secure Enclave provider. Set `require_apple_app_id` to an array of

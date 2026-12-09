@@ -50,6 +50,10 @@ hellas gateway \
   --model gpt-5@openrouter --wrap claude
 ```
 
+A gateway can also buy from a paid provider: declare a `paid` backend in
+`--config` and route models to it with `MODEL@NAME`
+([buying through a gateway](docs/paid-gateway.md#buy-through-a-gateway)).
+
 Repeat `--model NAME@a --model NAME@b` to specify failover order. Several
 models and backends can serve requests concurrently. A request can change
 backends only before a proposal; an accepted job is never replayed on another
@@ -129,7 +133,7 @@ See [jobs](docs/jobs.md) for text, image, decision, Fetch and prepared-program c
 
 ## More
 
-- [HTTP gateway](docs/http-gateway.md): models, upstreams, sessions and cancellation.
+- [HTTP gateway](docs/http-gateway.md): models, upstreams, paid providers, sessions and cancellation.
 - [Node administration](docs/admin.md): sharing, renewal, revocation and authority.
 - [Selling on the devnet](docs/paid-gateway.md): paid terms, stake and channels.
 - [Chain](docs/chain.md): querying the devnet and running validators.

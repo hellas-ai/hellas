@@ -474,6 +474,51 @@ async fn approved_offer_streams_from_the_private_ca_upstream() {
     host.stop().await;
 }
 
+/// A grant declared as a backend serves `MODEL@BACKEND`, with no paired contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_grant_backend_serves_its_offered_model() {
+    let host = OfferHost::start().await;
+    let access = std::fs::read(host.access().await).unwrap();
+    let config = host.root().join("grant-gateway.toml");
+    std::fs::write(
+        &config,
+        toml::to_string(&json!({
+            "models": ["m@friend"],
+            "listeners": {"api": {"kind": "http", "bind": "127.0.0.1:0"}},
+            "backends": {"friend": {"kind": "grant", "max_in_flight": 2, "access": STANDARD.encode(access)}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut process = host.client.spawn(
+        &[
+            "gateway",
+            "--config",
+            string(&config),
+            "--wrap",
+            "sh",
+            "--",
+            "-c",
+            "printf 'gateway listening on %s\\n' \"$ANTHROPIC_BASE_URL\"; printf 'gateway token %s\\n' \"$OPENAI_API_KEY\"; exec cat",
+        ],
+        "grant-gateway.log",
+    );
+    let url = process.wait_for("gateway listening on ").await;
+    let token = process.wait_for("gateway token ").await;
+    assert!(!host.client.home.join("nodes").exists());
+    let response = post(
+        &gateway_client(&token),
+        &format!("{url}/v1/chat/completions"),
+        json!({"model":"m","messages":[]}),
+    )
+    .await;
+    let log = process.log.clone();
+    let body = assert_http_response(response, reqwest::StatusCode::OK, &[&log], &host.https).await;
+    assert!(body.contains("hello"), "{body}");
+    process.stop().await;
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_without_client_input() {
     let host = OfferHost::start().await;

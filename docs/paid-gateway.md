@@ -245,16 +245,49 @@ The provider verifies the buyer's delegated funding and retains the
 first authenticated peer with its offer. All participants must use the same
 compatible chain revision.
 
-## Paid HTTP backends
+## Buy through a gateway
 
-Embedding applications can put a `Paid` backend and model/HTTP routes in a
-`daemon_config::Document`, then run `daemon::Core`. Each backend names its
-provider, maximum price and evaluator. Optional `assurance`,
-`require_apple_app_id` and `require_apple_cdhash` fields use the same rules as
-the CLI flags. Use arrays of strings for app IDs and CDHashes. Several
-requests share its channel within the configured capacity; proposals serialize
-only the channel negotiation, and collection and settlement remain owned by
-each job. The stateless CLI exposes local models, grants and upstreams.
+A `paid` backend in `gateway --config` buys from one provider. It names the
+provider, the maximum price and the evaluator its model routes render for.
+`MODEL@NAME` in `models` (or `--model` beside it) routes a model package to
+that backend, as it does for local and grant backends:
+
+```toml
+models = ["hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e@shop"]
+
+[listeners.api]
+kind = "http"
+bind = "127.0.0.1:8080"
+
+[backends.shop]
+kind = "paid"
+max_in_flight = 4
+provider = "ENROLLMENT_ID@NODE_ID"
+addresses = ["203.0.113.7:31145"]
+max_price = 20
+evaluator = "hellas/catena-dfad87438018-cuda-sm_120"
+```
+
+Optional `assurance`, `require_apple_app_id` and `require_apple_cdhash` fields
+use the same rules as grant backends. Use arrays of strings for app IDs and
+CDHashes. Several requests share its channel within the configured capacity;
+proposals serialize only the channel negotiation, and collection and settlement
+remain owned by each job. Embedders put the same backend in a
+`daemon_config::Document` and run `daemon::Core`.
+
+A CI runner keeps its device identity and principal key in two secrets and
+needs no home state besides its journals:
+
+```sh
+printf '%s' "$HELLAS_IDENTITY" | base64 -d > "$RUNNER_TEMP/identity"
+printf '%s' "$HELLAS_PASSKEY" > "$RUNNER_TEMP/owner.passkey"
+chmod 600 "$RUNNER_TEMP/identity" "$RUNNER_TEMP/owner.passkey"
+hellas --identity "$RUNNER_TEMP/identity" --passkey "$RUNNER_TEMP/owner.passkey" \
+  gateway --config gateway.toml --wrap codex -- exec "fix the failing test"
+```
+
+`--identity FILE` must name an existing identity; `hellas contact --identity FILE
+--passkey KEY` prints the contact that owners share access with.
 
 HTTP Fetch routes use the same paid channels. The provider's paid policy must select the HTTP Fetch manifest and a
 matching Fetch route policy. See [HTTP routing](http-gateway.md).

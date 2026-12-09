@@ -67,7 +67,8 @@ pub struct GatewayArgs {
     /// TOML routing and listener configuration.
     #[arg(long, conflicts_with_all = ["models", "upstreams", "bind","voices"])]
     pub config: Option<PathBuf>,
-    /// Model path or URI, MODEL@CONTACT, or NAME@UPSTREAM. Phonon accepts ,codec=SOURCE,voices=SOURCE after the model selection.
+    /// Model path or URI, MODEL@BACKEND for a configured backend, MODEL@CONTACT,
+    /// or NAME@UPSTREAM. Phonon accepts ,codec=SOURCE,voices=SOURCE after the model selection.
     #[arg(long = "model", required_unless_present = "config")]
     pub models: Vec<String>,
     /// Named voices to serve with a native Phonon model (repeatable).
@@ -197,6 +198,8 @@ impl ModelContext {
         })
     }
 
+    /// `MODEL@NAME` names a backend in the document, else a paired contact.
+    /// A bare model runs on the `local` backend, which is added if absent.
     async fn add(&self, document: &mut Document, model: &str) -> Result<()> {
         let (spec, destination) = model_spec(model)?;
         let pinned = self.revisions.pin_spec(&spec).await?;
@@ -204,8 +207,8 @@ impl ModelContext {
             .model
             .to_str()
             .context("model selection needs UTF-8")?;
-        let Some(destination) = destination else {
-            let path = model_package(&pinned)?.with_context(|| format!("model package {model}"))?;
+        let package = model_package(&pinned)?;
+        let id = destination.unwrap_or_else(|| {
             document
                 .backends
                 .entry("local".into())
@@ -216,42 +219,89 @@ impl ModelContext {
                         content: vec![],
                     },
                 });
-            document
-                .add_route(package_route(path, "local", &self.voices).await?)
-                .map_err(anyhow::Error::from_boxed)?;
-            return Ok(());
-        };
-        if document
-            .backends
-            .get(destination)
-            .is_some_and(|backend| matches!(backend.kind, BackendKind::Fetch { .. }))
-        {
-            ensure!(
-                !pinned.has_companions(),
-                "companion sources require a native model"
-            );
-            return document
-                .add_upstream_model(name, destination)
-                .map_err(anyhow::Error::from_boxed);
+            "local"
+        });
+        match document.backends.get(id).map(|backend| &backend.kind) {
+            Some(BackendKind::Fetch { .. }) => {
+                ensure!(
+                    !pinned.has_companions(),
+                    "companion sources require a native model"
+                );
+                document
+                    .add_upstream_model(name, id)
+                    .map_err(anyhow::Error::from_boxed)
+            }
+            Some(BackendKind::Local { .. } | BackendKind::Paid { .. }) => {
+                let package = package.with_context(|| format!("model package {model}"))?;
+                document
+                    .add_route(package_route(package, id, &self.voices).await?)
+                    .map_err(anyhow::Error::from_boxed)
+            }
+            Some(BackendKind::Grant {
+                access, resource, ..
+            }) => {
+                let access = access
+                    .as_deref()
+                    .with_context(|| format!("grant backend {id} has no access bundle"))?;
+                let bundle = hellas_sdk::access_bundle::AccessBundle::decode(
+                    &base64::Engine::decode(&base64::engine::general_purpose::STANDARD, access)?,
+                    &self.principal()?,
+                    &self.holder,
+                )?;
+                let (policy, _) = self
+                    .grant_policy(&bundle, *resource, id, name, package.as_ref())
+                    .await?;
+                self.add_grant_routes(document, policy, id, name, package)
+                    .await
+            }
+            None => {
+                validate_name(id)?;
+                let path = self.home.join("nodes").join(id).join("access");
+                let bundle = hellas_sdk::access_bundle::AccessBundle::load(
+                    &path,
+                    &self.principal()?,
+                    &self.holder,
+                )?;
+                let (policy, evaluator) = self
+                    .grant_policy(&bundle, None, id, name, package.as_ref())
+                    .await?;
+                let access = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bundle.encode()?,
+                );
+                let backend = grant_backend(document, id, policy.resource, access, evaluator);
+                self.add_grant_routes(document, policy, &backend, name, package)
+                    .await
+            }
         }
-        validate_name(destination)?;
-        let path = self.home.join("nodes").join(destination).join("access");
-        let bundle = hellas_sdk::access_bundle::AccessBundle::load(
-            &path,
-            &self
-                .principal
-                .context("a grant requires the contact's principal key")?,
-            &self.holder,
-        )?;
-        let package = model_package(&pinned)?;
+    }
+
+    fn principal(&self) -> Result<PrincipalId> {
+        self.principal
+            .context("a grant requires the contact's principal key")
+    }
+
+    /// The one offered resource serving this model, and the evaluator a package matched.
+    async fn grant_policy<'a>(
+        &self,
+        bundle: &'a hellas_sdk::access_bundle::AccessBundle,
+        resource: Option<hellas_auth::authority::ResourceId>,
+        destination: &str,
+        name: &str,
+        package: Option<&ModelSpec>,
+    ) -> Result<(
+        &'a hellas_authority::model::grant::records::GrantPolicy,
+        Option<String>,
+    )> {
         let policies = || {
             bundle
                 .offers
                 .iter()
                 .flat_map(|offer| &offer.offer().grant.policies)
+                .filter(|policy| resource.is_none_or(|resource| policy.resource == resource))
         };
         let mut programs = Vec::new();
-        if let Some(path) = &package {
+        if let Some(path) = package {
             let evaluators = policies()
                 .flat_map(|policy| policy.render_evaluators())
                 .map(str::to_owned);
@@ -292,22 +342,28 @@ impl ModelContext {
         }
         ensure!(
             matches.len() == 1,
-            "model must match exactly one resource offered by {destination}; remote Compute uses PATH@CONTACT"
+            "model must match exactly one resource offered by {destination}; remote Compute uses PATH@{destination}"
         );
-        let (policy, evaluator) = matches.pop().unwrap();
-        let access =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bundle.encode()?);
-        let id = grant_backend(document, destination, policy.resource, access, evaluator);
+        Ok(matches.pop().unwrap())
+    }
+
+    async fn add_grant_routes(
+        &self,
+        document: &mut Document,
+        policy: &hellas_authority::model::grant::records::GrantPolicy,
+        id: &str,
+        name: &str,
+        package: Option<ModelSpec>,
+    ) -> Result<()> {
         if let Some(package) = package {
+            return document
+                .add_route(package_route(package, id, &self.voices).await?)
+                .map_err(anyhow::Error::from_boxed);
+        }
+        for route in hellas_sdk::grant_routes(policy, id, Some(name))? {
             document
-                .add_route(package_route(package, &id, &self.voices).await?)
+                .add_route(route)
                 .map_err(anyhow::Error::from_boxed)?;
-        } else {
-            for route in hellas_sdk::grant_routes(policy, &id, Some(name))? {
-                document
-                    .add_route(route)
-                    .map_err(anyhow::Error::from_boxed)?;
-            }
         }
         Ok(())
     }

@@ -210,6 +210,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_route_to_declared_paid_and_local_backends_without_hand_written_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let context = super::super::tests::model_context(root.path());
+        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../client/src/model/whisper/mini")
+            .canonicalize()
+            .unwrap();
+        let backends = format!(
+            "[listeners.api]\nkind = 'http'\nbind = '127.0.0.1:8080'\n\
+             [backends.shop]\nkind = 'paid'\nmax_in_flight = 2\nprovider = 'ENROLLMENT_ID@NODE_ID'\nmax_price = 20\nevaluator = 'hellas/catena-test-hip-gfx1151'\n\
+             [backends.gpu]\nkind = 'local'\nmax_in_flight = 1\n"
+        );
+        let shorthand = format!(
+            "models = ['{0}@shop', '{0}@gpu']\n{backends}",
+            model.display()
+        );
+        let explicit = format!(
+            "{backends}[[routes]]\nkind = 'model'\nbackends = ['shop', 'gpu']\nmodel = 'mini'\nmodality = 'transcription'\npackage = {{ model = '{}' }}\n",
+            model.display()
+        );
+        let (shorthand, _) = Config::parse(&shorthand)
+            .unwrap()
+            .resolve(&context)
+            .await
+            .unwrap();
+        let (explicit, _) = Config::parse(&explicit)
+            .unwrap()
+            .resolve(&context)
+            .await
+            .unwrap();
+        assert!(shorthand == explicit);
+        assert_eq!(shorthand.routes.len(), 1);
+        assert!(!shorthand.backends.contains_key("local"));
+        let error = Config::parse(&format!("models = ['remote-model@shop']\n{backends}"))
+            .unwrap()
+            .resolve(&context)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("model package"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn compilation_preserves_selection_and_matches_foreground_defaults() {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
