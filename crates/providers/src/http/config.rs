@@ -1,24 +1,10 @@
 //! Operator-owned credential scopes reference environment variables, private
-//! credential files or secret stores; route configuration contains no secret values.
+//! credential files or secret stores. Only a document that redacts it, such as
+//! the daemon's, carries a literal secret.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
-use commonware_runtime::Clock as _;
-use hellas_auth::authority::UnixMillis;
 use hellas_executor::{FetchProviderError, FetchRouteEntry, FetchRoutePolicy};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::Read,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
-
-/// A credential this close to its expiry is refreshed before use.
-const REFRESH_MARGIN: Duration = Duration::from_secs(30);
-/// How long the operator's refresh command may run.
-const REFRESH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-/// After a failed refresh, requests fail fast until the command could have
-/// run once more.
-const REFRESH_COOLDOWN: Duration = REFRESH_COMMAND_TIMEOUT;
+use std::{io::Read, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -47,22 +33,36 @@ pub struct HttpCredentialConfig {
     pub source: HttpSecretConfig,
 }
 
-/// The one operator-owned credential source used by HTTP routes and provisioning.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// The one operator-owned credential source used by HTTP routes, Fetch
+/// upstreams and provisioning.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSecretConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     pub secret_env: Option<String>,
     pub secret_store: Option<HttpSecretStore>,
     /// A private JSON credential file maintained by the account's login tool.
     pub secret_file: Option<PathBuf>,
     pub secret_field: Option<String>,
-    pub refresh: Option<CredentialRefresh>,
+    pub oauth: Option<super::OAuthRefresh>,
     #[serde(default)]
     pub prefix: String,
 }
 
+impl HttpSecretConfig {
+    /// A literal key sent as `Bearer KEY`.
+    pub fn bearer(key: String) -> Self {
+        Self {
+            secret: Some(key),
+            prefix: "Bearer ".into(),
+            ..Default::default()
+        }
+    }
+}
+
 /// A reference, never a secret value. Headless files require explicit selection.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HttpSecretStore {
     Native {
@@ -96,58 +96,6 @@ impl HttpSecretStore {
     }
 }
 
-/// An operator-owned login tool updates the same private JSON file. It receives
-/// no customer data, and its output is never forwarded to clients or logs.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CredentialRefresh {
-    pub command: Vec<String>,
-    pub expires_field: String,
-    /// When the last refresh started, while it has not renewed the token.
-    #[serde(skip)]
-    lock: Arc<tokio::sync::Mutex<Option<SystemTime>>>,
-}
-
-impl CredentialRefresh {
-    fn due(&self, object: &serde_json::Value, now: SystemTime) -> Result<bool, FetchProviderError> {
-        let expiry = credential_field(object, &self.expires_field)
-            .and_then(serde_json::Value::as_f64)
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| super::fault("credential expiry unavailable"))?;
-        Ok(expiry <= UnixMillis::from(now + REFRESH_MARGIN).0 as f64 / 1_000.)
-    }
-    /// Run the operator's command; it is killed at `deadline`.
-    async fn run(
-        &self,
-        context: &commonware_runtime::tokio::Context,
-        deadline: SystemTime,
-    ) -> Result<(), FetchProviderError> {
-        use tracing::Instrument;
-        let span = hellas_rpc::request_span!(target: "hellas_request", "credential.refresh",
-            otel.kind = "internal", otel.status_code = tracing::field::Empty, error.type = tracing::field::Empty);
-        let Some((program, args)) = self.command.split_first() else {
-            return Err(super::fault("empty credential refresh command"));
-        };
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let status = tokio::select! {
-            status = command.status().instrument(span.clone()) => status.ok(),
-            () = context.sleep_until(deadline) => None,
-        };
-        if !status.is_some_and(|status| status.success()) {
-            span.record("otel.status_code", "ERROR");
-            span.record("error.type", "refresh_failed");
-            return Err(super::fault("credential refresh failed"));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 pub enum HttpSecret {
     Value(String),
@@ -160,7 +108,7 @@ pub enum HttpSecret {
         path: PathBuf,
         field: String,
         prefix: String,
-        refresh: Option<CredentialRefresh>,
+        oauth: Option<Arc<super::oauth::Refresher>>,
     },
 }
 
@@ -176,12 +124,11 @@ impl From<&str> for HttpSecret {
 }
 
 impl HttpSecret {
-    /// The header value now, refreshing a credential that expires soon.
+    /// The header value now, refreshing a token that expires soon.
     pub async fn resolve(
         &self,
         context: &commonware_runtime::tokio::Context,
     ) -> Result<String, FetchProviderError> {
-        let now = context.current();
         match self {
             Self::Value(value) => Ok(value.clone()),
             Self::Store { store, key, prefix } => {
@@ -202,54 +149,34 @@ impl HttpSecret {
                 path,
                 field,
                 prefix,
-                refresh,
+                oauth,
             } => {
-                let mut guard = match refresh {
-                    Some(refresh) => Some(refresh.lock.lock().await),
-                    None => None,
+                let secret = match oauth {
+                    Some(oauth) => oauth.access_token(path, field, context).await?,
+                    None => text_field(&read_credential(path.clone()).await?, field)
+                        .ok_or_else(|| super::fault("credential field unavailable"))?
+                        .to_owned(),
                 };
-                let mut object = read_credential(path.clone()).await?;
-                if let Some(refresh) = refresh
-                    && refresh.due(&object, now)?
-                {
-                    let Some(failed) = guard.as_mut() else {
-                        return Err(super::fault("credential refresh lock unavailable"));
-                    };
-                    if failed.as_mut().is_some_and(|started| {
-                        hellas_wire::admission::elapsed_since(started, now) < REFRESH_COOLDOWN
-                    }) {
-                        return Err(super::fault("credential refresh is cooling down"));
-                    }
-                    **failed = Some(now);
-                    refresh.run(context, now + REFRESH_COMMAND_TIMEOUT).await?;
-                    object = read_credential(path.clone()).await?;
-                    if refresh.due(&object, now)? {
-                        return Err(super::fault("credential refresh did not renew the token"));
-                    }
-                    **failed = None;
-                }
-                let secret = credential_field(&object, field)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|secret| !secret.is_empty())
-                    .ok_or_else(|| super::fault("credential field unavailable"))?;
                 Ok(format!("{prefix}{secret}"))
             }
         }
     }
 }
 
-fn credential_field<'a>(
-    object: &'a serde_json::Value,
-    field: &str,
-) -> Option<&'a serde_json::Value> {
+/// A nonempty string at a top-level key or JSON pointer.
+pub(super) fn text_field<'a>(object: &'a serde_json::Value, field: &str) -> Option<&'a str> {
     if field.starts_with('/') {
         object.pointer(field)
     } else {
         object.get(field)
     }
+    .and_then(serde_json::Value::as_str)
+    .filter(|text| !text.is_empty())
 }
 
-async fn read_credential(path: PathBuf) -> Result<serde_json::Value, FetchProviderError> {
+pub(super) async fn read_credential(
+    path: PathBuf,
+) -> Result<serde_json::Value, FetchProviderError> {
     tokio::task::spawn_blocking(move || {
         let file = hellas_private::open_nofollow(&path)
             .map_err(|_| super::fault("credential file unavailable"))?;
@@ -273,22 +200,20 @@ async fn read_credential(path: PathBuf) -> Result<serde_json::Value, FetchProvid
 
 impl HttpSecretConfig {
     pub fn into_secret(self) -> Result<HttpSecret, FetchProviderError> {
-        if self
-            .refresh
-            .as_ref()
-            .is_some_and(|refresh| refresh.command.is_empty() || refresh.expires_field.is_empty())
-        {
-            return Err(super::fault(
-                "credential refresh requires a command and expiry field",
-            ));
-        }
         let secret = match (
+            self.secret,
             self.secret_env,
             self.secret_file,
             self.secret_field,
             self.secret_store,
         ) {
-            (Some(name), None, None, None) if self.refresh.is_none() => {
+            (Some(secret), None, None, None, None) if self.oauth.is_none() => {
+                if secret.is_empty() {
+                    return Err(super::fault("account secret is empty"));
+                }
+                HttpSecret::Value(format!("{}{secret}", self.prefix))
+            }
+            (None, Some(name), None, None, None) if self.oauth.is_none() => {
                 let secret = std::env::var(name).map_err(|_| {
                     super::fault("account secret environment variable is unavailable")
                 })?;
@@ -297,13 +222,18 @@ impl HttpSecretConfig {
                 }
                 HttpSecret::Value(format!("{}{secret}", self.prefix))
             }
-            (None, Some(path), Some(field), None) if !field.is_empty() => HttpSecret::JsonFile {
-                path,
-                field,
-                prefix: self.prefix,
-                refresh: self.refresh,
-            },
-            (None, None, None, Some(reference)) if self.refresh.is_none() => {
+            (None, None, Some(path), Some(field), None) if !field.is_empty() => {
+                HttpSecret::JsonFile {
+                    path,
+                    field,
+                    prefix: self.prefix,
+                    oauth: self
+                        .oauth
+                        .map(|oauth| oauth.refresher().map(Arc::new))
+                        .transpose()?,
+                }
+            }
+            (None, None, None, None, Some(reference)) if self.oauth.is_none() => {
                 let (store, key) = reference.into_entry()?;
                 HttpSecret::Store {
                     store,
@@ -313,7 +243,7 @@ impl HttpSecretConfig {
             }
             _ => {
                 return Err(super::fault(
-                    "configure exactly one of secret_env, secret_file with secret_field, or secret_store",
+                    "configure exactly one of secret, secret_env, secret_file with secret_field, or secret_store",
                 ));
             }
         };
@@ -398,9 +328,10 @@ mod tests {
             ("secret_env", serde_json::json!("IGNORED")),
             ("secret_file", serde_json::json!("ignored")),
             ("secret_field", serde_json::json!("token")),
+            ("secret", serde_json::json!("literal")),
             (
-                "refresh",
-                serde_json::json!({"command":["unused"],"expires_field":"expiry"}),
+                "oauth",
+                serde_json::json!({"token_url":"https://example.com/token","client_id":"id","refresh_token_field":"refresh"}),
             ),
         ] {
             let mut ambiguous = value.clone();
@@ -471,7 +402,7 @@ mod tests {
             path: path.clone(),
             field: "/tokens/access_token".into(),
             prefix: "Bearer ".into(),
-            refresh: None,
+            oauth: None,
         };
         let context = hellas_channel::test_support::context();
         for token in ["first", "rotated"] {
@@ -493,92 +424,8 @@ mod tests {
         )
         .unwrap();
         assert!(source.resolve(&context).await.is_err());
-        let refresh = CredentialRefresh {
-            command: vec!["unused".into()],
-            expires_field: "/tokens/expires_at".into(),
-            lock: Default::default(),
-        };
-        let now = SystemTime::UNIX_EPOCH;
-        assert!(
-            refresh
-                .due(&serde_json::json!({"tokens":{"expires_at":0}}), now)
-                .unwrap()
-        );
-        assert!(
-            !refresh
-                .due(
-                    &serde_json::json!({"tokens":{"expires_at":4102444800_u64}}),
-                    now
-                )
-                .unwrap()
-        );
-        assert!(refresh.due(&serde_json::json!({"tokens":{}}), now).is_err());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_refresh_is_not_repeated_by_waiting_requests() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("account.json");
-        let counter = directory.path().join("count");
-        hellas_private::write_atomically(
-            &path,
-            ".tmp",
-            b"{\"access_token\":\"old\",\"expires_at\":0}",
-        )
-        .unwrap();
-        let source = HttpSecret::JsonFile {
-            path,
-            field: "access_token".into(),
-            prefix: String::new(),
-            refresh: Some(CredentialRefresh {
-                command: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "printf 'attempt\\n' >> \"$1\"; exit 1".into(),
-                    "refresh-test".into(),
-                    counter.to_string_lossy().into(),
-                ],
-                expires_field: "expires_at".into(),
-                lock: Default::default(),
-            }),
-        };
-        let context = hellas_channel::test_support::context();
-        let (a, b) = tokio::join!(source.resolve(&context), source.resolve(&context));
-        assert!(a.is_err() && b.is_err());
-        assert_eq!(std::fs::read_to_string(counter).unwrap(), "attempt\n");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn concurrent_reads_refresh_once_and_verify_the_replacement() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("account.json");
-        let counter = directory.path().join("count");
-        hellas_private::write_atomically(
-            &path,
-            ".tmp",
-            b"{\"access_token\":\"old\",\"expires_at\":0}",
-        )
-        .unwrap();
-        let refresh = CredentialRefresh {
-            command: vec!["/bin/sh".into(), "-c".into(),
-                "printf '%s' '{\"access_token\":\"new\",\"expires_at\":4102444800}' > \"$1\"; printf 'one\\n' >> \"$2\"".into(),
-                "refresh-test".into(), path.to_string_lossy().into(), counter.to_string_lossy().into()],
-            expires_field: "expires_at".into(), lock: Default::default(),
-        };
-        let source = HttpSecret::JsonFile {
-            path,
-            field: "access_token".into(),
-            prefix: "Bearer ".into(),
-            refresh: Some(refresh),
-        };
-        let context = hellas_channel::test_support::context();
-        let (a, b) = tokio::join!(source.resolve(&context), source.resolve(&context));
-        assert_eq!(a.unwrap(), "Bearer new");
-        assert_eq!(b.unwrap(), "Bearer new");
-        assert_eq!(std::fs::read_to_string(counter).unwrap(), "one\n");
-    }
     #[tokio::test]
     async fn file_credentials_follow_atomic_rotation_and_reject_missing_or_public_secrets() {
         let directory = tempfile::tempdir().unwrap();
@@ -587,7 +434,7 @@ mod tests {
             path: path.clone(),
             field: "access_token".into(),
             prefix: "Bearer ".into(),
-            refresh: None,
+            oauth: None,
         };
         let context = hellas_channel::test_support::context();
         assert!(source.resolve(&context).await.is_err());

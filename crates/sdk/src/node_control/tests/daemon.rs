@@ -745,7 +745,11 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
     let (_client, _server, connection, rpc, served) = connect(&f, core.clone()).await;
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://api.example", Some("key".into()))
+        .add_upstream(
+            "api",
+            "https://api.example",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
         .unwrap();
     document.add_upstream_model("model", "api").unwrap();
     let http = hellas_authority::model::grant::resource::HttpResource {
@@ -1043,7 +1047,11 @@ async fn scope_overlap_is_rejected_before_configuration_commit() {
     let (_client, _server, _connection, rpc, _served) = connect(&f, core.clone()).await;
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://example.com", Some("first-key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("first-key".into()),
+        )
         .unwrap();
     let crate::daemon_config::BackendKind::Fetch {
         upstream: crate::daemon_config::Upstream::Http { credentials, .. },
@@ -1070,7 +1078,11 @@ async fn configuration_publication_keeps_admission_closed_until_snapshot_swap() 
     *core.after_commit.lock().unwrap() = Some((committed.clone(), resume.clone()));
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://example.com", Some("key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
         .unwrap();
     let configured = rpc.configure(request(&document, 0));
     tokio::pin!(configured);

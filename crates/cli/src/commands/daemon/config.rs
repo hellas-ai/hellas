@@ -7,7 +7,10 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct Upstream {
     url: String,
-    key_file: PathBuf,
+    #[serde(default)]
+    key_file: Option<PathBuf>,
+    #[serde(flatten)]
+    source: hellas_providers::HttpSecretConfig,
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,7 +63,8 @@ impl Config {
                         name.into(),
                         Upstream {
                             url: url.into(),
-                            key_file: key_file.into()
+                            key_file: Some(key_file.into()),
+                            source: Default::default(),
                         }
                     )
                     .is_none(),
@@ -136,7 +140,13 @@ impl Config {
             }
         }
         for (name, upstream) in self.upstreams {
-            expand_upstream(&mut document, &name, &upstream.url, &upstream.key_file)?;
+            expand_upstream(
+                &mut document,
+                &name,
+                &upstream.url,
+                upstream.key_file.as_deref(),
+                upstream.source,
+            )?;
         }
         for model in self.models {
             context.add(&mut document, &model, offers).await?;
@@ -317,5 +327,46 @@ mod tests {
                 && error.contains("column")
                 && !error.contains("private-key-material")
         );
+    }
+
+    #[tokio::test]
+    async fn upstream_sources_share_the_provider_credential_and_redact_literals() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("key");
+        hellas_private::write_secret_file(&key, ".key", b"literal-key").unwrap();
+        let context = super::super::tests::model_context(root.path());
+        let text = format!(
+            "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nsecret_file = '/var/lib/hellas/grok.json'\nsecret_field = 'key'\nprefix = 'Bearer '\noauth = {{ token_url = 'https://auth.x.ai/oauth2/token', client_id = 'client', refresh_token_field = 'refresh_token' }}\n[upstreams.plain]\nurl = 'https://example.com/v1'\nkey_file = '{}'\n",
+            key.display()
+        );
+        let (document, _) = Config::parse(&text)
+            .unwrap()
+            .resolve(&context, None)
+            .await
+            .unwrap();
+        let (redacted, secrets) = document.redacted();
+        let echo = serde_json::to_string(&redacted).unwrap();
+        assert!(!echo.contains("literal-key"));
+        assert_eq!(secrets.0["plain"]["0"], "literal-key");
+        assert!(serde_json::from_str::<Document>(&echo).unwrap() == redacted);
+        let BackendKind::Fetch {
+            upstream: hellas_sdk::daemon_config::Upstream::Http { credentials, .. },
+            ..
+        } = &redacted.backends["grok"].kind
+        else {
+            panic!("HTTP upstream");
+        };
+        assert_eq!(
+            credentials[0].source.oauth.as_ref().unwrap().token_url,
+            "https://auth.x.ai/oauth2/token"
+        );
+        let both = format!("{text}secret_env = 'GROK_TOKEN'\n");
+        let error = Config::parse(&both)
+            .unwrap()
+            .resolve(&context, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("not both"), "{error:#}");
     }
 }

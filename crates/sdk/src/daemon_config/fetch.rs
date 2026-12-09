@@ -128,12 +128,7 @@ impl Upstream {
                             allowed_methods: credential.allowed_methods.clone(),
                             trust_roots: credential.trust_roots.clone(),
                             header_name: credential.header_name.clone(),
-                            header_value: hellas_providers::HttpSecret::Value(
-                                credential
-                                    .secret
-                                    .clone()
-                                    .ok_or("missing upstream credential")?,
-                            ),
+                            header_value: credential.source.clone().into_secret()?,
                         })
                     })
                     .collect::<Result<_, Box<dyn std::error::Error + Send + Sync>>>()?;

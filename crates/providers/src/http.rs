@@ -25,11 +25,12 @@ use std::{
 use tracing::Instrument;
 mod clients;
 mod config;
+mod oauth;
 pub(crate) mod tls;
 pub use config::{
-    CredentialRefresh, HttpCredentialConfig, HttpProviderConfig, HttpSecret, HttpSecretConfig,
-    HttpSecretStore,
+    HttpCredentialConfig, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
 };
+pub use oauth::OAuthRefresh;
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);

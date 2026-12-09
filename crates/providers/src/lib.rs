@@ -5,9 +5,9 @@ mod http;
 mod openai_responses;
 mod responses_fetch;
 pub use http::{
-    CredentialRefresh, HttpCredential, HttpCredentialConfig, HttpEgressPolicy,
-    HttpFetchAdaptorFactory, HttpFetchProvider, HttpProviderConfig, HttpSecret, HttpSecretConfig,
-    HttpSecretStore,
+    HttpCredential, HttpCredentialConfig, HttpEgressPolicy, HttpFetchAdaptorFactory,
+    HttpFetchProvider, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
+    OAuthRefresh,
 };
 
 pub use openai_responses::{OpenAiConfigError, OpenAiResponsesFetchProvider, openai_bearer};

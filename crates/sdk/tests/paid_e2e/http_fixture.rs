@@ -160,7 +160,10 @@ impl Mock {
                         allowed_paths: paths.iter().map(|path| (*path).into()).collect(),
                         allowed_methods: vec!["POST".into()],
                         header_name: "x-hosted-key".into(),
-                        secret: Some(SECRET.into()),
+                        source: hellas_providers::HttpSecretConfig {
+                            secret: Some(SECRET.into()),
+                            ..Default::default()
+                        },
                     }],
                 },
             },

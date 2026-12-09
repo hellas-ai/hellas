@@ -893,3 +893,192 @@ fn segment_templates_scope_credentials_without_prefix_or_encoding_escapes() {
         .is_err()
     );
 }
+
+/// A TLS token endpoint answering each refresh with the next status and body
+/// and reporting the form it received.
+async fn token_endpoint(
+    replies: Vec<(u16, String)>,
+) -> (
+    HttpTrustRoots,
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    let key = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = key.cert.der().clone();
+    let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], private.into())
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}/oauth/token",
+        listener.local_addr().unwrap().port()
+    );
+    let (forms, received) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        for (status, body) in replies {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut form = vec![0; length];
+            socket.read_exact(&mut form).await.unwrap();
+            forms.send(String::from_utf8(form).unwrap()).unwrap();
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    let roots = HttpTrustRoots::Certificates {
+        der_base64: vec![STANDARD.encode(&cert)],
+    };
+    (roots, url, received, task)
+}
+
+fn oauth_file(directory: &tempfile::TempDir) -> std::path::PathBuf {
+    let file = directory.path().join("auth.json");
+    hellas_private::write_secret_file(
+        &file,
+        ".tmp",
+        br#"{"account":"kept","tokens":{"access_token":"stale","refresh_token":"refresh-1"}}"#,
+    )
+    .unwrap();
+    file
+}
+
+fn oauth_source(file: &std::path::Path, roots: HttpTrustRoots, url: String) -> HttpSecret {
+    HttpSecretConfig {
+        secret_file: Some(file.to_owned()),
+        secret_field: Some("/tokens/access_token".into()),
+        prefix: "Bearer ".into(),
+        oauth: Some(OAuthRefresh {
+            token_url: url,
+            client_id: "client".into(),
+            refresh_token_field: "/tokens/refresh_token".into(),
+            scope: None,
+            trust_roots: Some(roots),
+        }),
+        ..Default::default()
+    }
+    .into_secret()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
+    let directory = tempfile::tempdir().unwrap();
+    // The first token expires inside the refresh margin; the second carries
+    // its expiry only as a JWT claim and keeps the refresh token.
+    let jwt = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":4102444800}"#)
+    );
+    let replies = vec![
+        (
+            200,
+            r#"{"access_token":"access-1","token_type":"Bearer","expires_in":1,"refresh_token":"refresh-2"}"#.into(),
+        ),
+        (200, format!(r#"{{"access_token":"{jwt}","token_type":"bearer"}}"#)),
+    ];
+    let file = oauth_file(&directory);
+    let (roots, url, mut forms, token_server) = token_endpoint(replies).await;
+    let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
+    let (request, _, _, upstream) =
+        server_fixture(200, b"ok".to_vec(), None, None, Some(capture), false).await;
+    let origin = request.parsed_url().unwrap().origin().ascii_serialization();
+    let provider = HttpFetchProvider::new(
+        HttpEgressPolicy {
+            plain_http_hosts: vec![],
+            allowed_hosts: vec!["localhost".into()],
+            allow_private_addresses: true,
+        },
+        vec![HttpCredential {
+            allowed_origins: vec![origin],
+            allowed_paths: vec!["/resource".into()],
+            allowed_methods: vec!["GET".into()],
+            trust_roots: request.tls.as_ref().unwrap().roots.clone(),
+            header_name: "authorization".into(),
+            header_value: oauth_source(&file, roots, url),
+        }],
+        context(),
+    )
+    .unwrap();
+    let mut sent = Vec::new();
+    for _ in 0..3 {
+        collect(provider.run(prepared(&request)).await.unwrap()).await;
+        let headers = String::from_utf8(captured.recv().await.unwrap()).unwrap();
+        let header = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("authorization: "))
+            .unwrap();
+        sent.push(header.to_owned());
+    }
+    // The stale non-JWT token is never sent; the expired token is replaced and
+    // the third request reuses the unexpired one.
+    assert_eq!(
+        sent,
+        [
+            "Bearer access-1".to_owned(),
+            format!("Bearer {jwt}"),
+            format!("Bearer {jwt}")
+        ]
+    );
+    for refresh in ["refresh-1", "refresh-2"] {
+        assert_eq!(
+            forms.recv().await.unwrap(),
+            format!("grant_type=refresh_token&refresh_token={refresh}&client_id=client")
+        );
+    }
+    token_server.await.unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"account":"kept","tokens":{"access_token":jwt,"refresh_token":"refresh-2"}})
+    );
+    // A restarted provider reuses the stored JWT without refreshing.
+    let restarted = oauth_source(&file, HttpTrustRoots::WebPki, "https://localhost:9/".into());
+    assert_eq!(
+        restarted.resolve(&context()).await.unwrap(),
+        format!("Bearer {jwt}")
+    );
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn refused_oauth_refresh_cools_down_without_leaking_the_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let replies = vec![(
+        400,
+        r#"{"error":"invalid_grant","error_description":"PRIVATE-PAYLOAD"}"#.into(),
+    )];
+    let file = oauth_file(&directory);
+    let (roots, url, mut forms, token_server) = token_endpoint(replies).await;
+    let source = oauth_source(&file, roots, url);
+    let context = context();
+    let (first, second) = tokio::join!(source.resolve(&context), source.resolve(&context));
+    for error in [first.unwrap_err(), second.unwrap_err()] {
+        assert!(!error.to_string().contains("PRIVATE-PAYLOAD"));
+    }
+    forms.recv().await.unwrap();
+    token_server.await.unwrap();
+    assert!(forms.recv().await.is_none());
+}

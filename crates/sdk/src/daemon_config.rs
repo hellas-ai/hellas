@@ -165,8 +165,9 @@ pub struct Credential {
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub header_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    /// A literal `secret` is write-only: it is kept in the private journal.
+    #[serde(flatten)]
+    pub source: hellas_providers::HttpSecretConfig,
 }
 
 impl Document {
@@ -227,7 +228,7 @@ impl Document {
                     ..
                 } => {
                     for (index, credential) in credentials.iter_mut().enumerate() {
-                        visit(id, &index.to_string(), &mut credential.secret);
+                        visit(id, &index.to_string(), &mut credential.source.secret);
                     }
                 }
                 BackendKind::Fetch {
