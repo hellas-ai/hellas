@@ -60,6 +60,11 @@ struct Cli {
     #[command(flatten)]
     owner: owner::OwnerArgs,
 
+    /// A device identity file held outside the home; it must exist.
+    /// Default: `identity` in the home, created on first use.
+    #[arg(long, global = true, value_name = "FILE")]
+    identity: Option<PathBuf>,
+
     /// Also append tracing output to this file.
     #[arg(long = "log-file", global = true)]
     log_file: Option<PathBuf>,
@@ -398,7 +403,10 @@ async fn dispatch(
     };
 
     // Before anything binds, and before any other startup work.
-    let local_identity = hellas_sdk::identity::load_or_create(&home.join("identity"))?;
+    let local_identity = match &cli.identity {
+        Some(path) => hellas_sdk::identity::load_existing(path)?,
+        None => hellas_sdk::identity::load_or_create(&home.join("identity"))?,
+    };
     let secret_key = local_identity.transport_key.clone();
 
     match command {

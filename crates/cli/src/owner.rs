@@ -11,9 +11,9 @@ const PRINCIPAL_KEY: &str = "principal.key";
 
 #[derive(Args, Debug, Default)]
 pub(crate) struct OwnerArgs {
-    /// A principal key held outside the home: 32 raw bytes or 64 hex digits.
-    /// Default: `principal.key` in the home, created on first use.
-    #[arg(long, global = true)]
+    /// A principal key file held outside the home, containing 32 raw bytes
+    /// or 64 hex digits. Default: `principal.key` in the home, created on first use.
+    #[arg(long, global = true, value_name = "FILE")]
     passkey: Option<PathBuf>,
 }
 

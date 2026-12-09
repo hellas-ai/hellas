@@ -44,6 +44,94 @@ pub struct Options {
     pub request_timeouts: hellas_gateway::RequestTimeouts,
 }
 
+impl Options {
+    pub(super) fn chain_dir(
+        &self,
+        profile: &Option<hellas_chain::genesis::CustomChainFile>,
+    ) -> Result<hellas_chain::chain_dir::ChainDir> {
+        match profile {
+            Some(profile) => Ok(hellas_chain::chain_dir::ChainDir::prepare(
+                &self.home,
+                &hellas_chain::genesis::ChainProfile::custom(profile.clone())?,
+            )?),
+            None => Ok(self.chain.clone()),
+        }
+    }
+
+    fn principal(&self) -> Result<PrincipalId> {
+        Ok(PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
+            self.owner
+                .as_ref()
+                .ok_or("a consumer backend requires the owner identity")?
+                .public_key()?
+                .to_compressed(),
+        ))?)
+    }
+
+    /// Outgoing sessions share one endpoint, distinct from the enrolled listener.
+    fn consumer_key(&self) -> iroh::SecretKey {
+        let key = hellas_auth::hash_tuple(
+            "hellas.daemon.client-transport.v1",
+            &[&self.transport.to_bytes()],
+        );
+        iroh::SecretKey::from_bytes(key.as_bytes())
+    }
+
+    fn paid_work(&self, kind: &BackendKind) -> Result<crate::paid_client::PaidWorkOptions> {
+        let BackendKind::Paid {
+            addresses,
+            timeout_seconds,
+            chain,
+            provider,
+            max_price,
+            acceptance,
+            assurance,
+            require_apple_app_id,
+            require_apple_cdhash,
+            ..
+        } = kind
+        else {
+            return Err("not a paid backend".into());
+        };
+        Ok(crate::paid_client::PaidWorkOptions {
+            // Quoting reads no content. Activation supplies the recovered client store.
+            content: self.content.clone(),
+            config: crate::work_config::WorkConfig::from_chain_dir(self.chain_dir(chain)?)?,
+            provider: provider.parse()?,
+            provider_addrs: addresses.clone(),
+            assurance: *assurance,
+            apple_policy: ApplePolicy::from_requirements(
+                require_apple_app_id.as_deref(),
+                require_apple_cdhash.as_deref(),
+            )?,
+            expected_price: *max_price,
+            acceptance: (**acceptance).into(),
+            timeout: timeout_seconds.map(std::time::Duration::from_secs),
+            context: Arc::new(self.context.child("paid_work")),
+        })
+    }
+
+    /// The policy a paid backend's provider offers, read by a quote before any funding.
+    pub async fn offered_policy(
+        &self,
+        backend: &crate::daemon_config::Backend,
+    ) -> Result<hellas_rpc::protocol::invocation::InvocationPolicy> {
+        let paid = self.paid_work(&backend.kind)?;
+        paid.config.chain.persist()?;
+        let endpoint = crate::paid_client::bind_paid_endpoint(self.consumer_key()).await?;
+        let quote = crate::paid_client::request_paid_quote(
+            &paid,
+            &endpoint,
+            &self.settlement,
+            self.principal()?,
+            None,
+        )
+        .await;
+        endpoint.close().await;
+        Ok(quote?.policy.invocation_policy)
+    }
+}
+
 pub(super) struct Runtime {
     pub options: Options,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
@@ -167,16 +255,9 @@ impl Runtime {
     }
 
     pub(super) async fn consumer_endpoint(&self) -> Result<iroh::Endpoint> {
-        // Outgoing sessions share one endpoint, distinct from the enrolled listener.
-        let key = hellas_auth::hash_tuple(
-            "hellas.daemon.client-transport.v1",
-            &[&self.options.transport.to_bytes()],
-        );
         Ok(self
             .consumer
-            .get_or_try_init(|| {
-                crate::paid_client::bind_paid_endpoint(iroh::SecretKey::from_bytes(key.as_bytes()))
-            })
+            .get_or_try_init(|| crate::paid_client::bind_paid_endpoint(self.options.consumer_key()))
             .await?
             .clone())
     }
@@ -206,7 +287,7 @@ impl Runtime {
                 continue;
             }
             let principal = match self.options.owner {
-                Some(_) => self.principal()?,
+                Some(_) => self.options.principal()?,
                 None => self.options.node.owner().await?,
             };
             let content = crate::chain_home::open_client_content(&chain).await?;
@@ -263,30 +344,6 @@ impl Runtime {
         Ok((owner, resources.content.clone()))
     }
 
-    pub(super) fn chain(
-        &self,
-        profile: &Option<hellas_chain::genesis::CustomChainFile>,
-    ) -> Result<hellas_chain::chain_dir::ChainDir> {
-        match profile {
-            Some(profile) => Ok(hellas_chain::chain_dir::ChainDir::prepare(
-                &self.options.home,
-                &hellas_chain::genesis::ChainProfile::custom(profile.clone())?,
-            )?),
-            None => Ok(self.options.chain.clone()),
-        }
-    }
-
-    fn principal(&self) -> Result<PrincipalId> {
-        Ok(PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
-            self.options
-                .owner
-                .as_ref()
-                .ok_or("a consumer backend requires the owner identity")?
-                .public_key()?
-                .to_compressed(),
-        ))?)
-    }
-
     pub async fn open_backend(
         &self,
         configured: &crate::daemon_config::Backend,
@@ -313,7 +370,7 @@ impl Runtime {
                 require_apple_app_id,
                 require_apple_cdhash,
             } => {
-                let principal = self.principal()?;
+                let principal = self.options.principal()?;
                 let holder = NodeKey::from_public_key(self.options.signer.public_key())?;
                 let bundle = crate::access_bundle::AccessBundle::decode(
                     &base64::Engine::decode(
@@ -352,37 +409,9 @@ impl Runtime {
                 let evaluator = evaluator.as_ref().or(advertised).cloned();
                 (backend, evaluator)
             }
-            BackendKind::Paid {
-                addresses,
-                timeout_seconds,
-                chain,
-                provider,
-                max_price,
-                acceptance,
-                evaluator,
-                assurance,
-                require_apple_app_id,
-                require_apple_cdhash,
-            } => {
-                let provider = provider.parse()?;
-                let chain = self.chain(chain)?;
+            BackendKind::Paid { evaluator, .. } => {
+                let options = self.options.paid_work(&configured.kind)?;
                 let endpoint = self.consumer_endpoint().await?;
-                let options = crate::paid_client::PaidWorkOptions {
-                    // Quoting reads no content. Activation supplies the recovered client store.
-                    content: self.options.content.clone(),
-                    config: crate::work_config::WorkConfig::from_chain_dir(chain)?,
-                    provider,
-                    provider_addrs: addresses.clone(),
-                    assurance: *assurance,
-                    apple_policy: ApplePolicy::from_requirements(
-                        require_apple_app_id.as_deref(),
-                        require_apple_cdhash.as_deref(),
-                    )?,
-                    expected_price: *max_price,
-                    acceptance: (**acceptance).into(),
-                    timeout: timeout_seconds.map(std::time::Duration::from_secs),
-                    context: std::sync::Arc::new(self.options.context.child("paid_work")),
-                };
                 return Ok(PreparedBackend::Paid {
                     options: Box::new(options),
                     endpoint,

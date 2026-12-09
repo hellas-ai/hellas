@@ -54,7 +54,9 @@ impl Bound {
         profile: &Option<hellas_chain::genesis::CustomChainFile>,
     ) -> Result<Self> {
         let options = &core.runtime.options;
-        let chain = crate::work_config::WorkConfig::from_chain_dir(core.runtime.chain(profile)?)?;
+        let chain = crate::work_config::WorkConfig::from_chain_dir(
+            core.runtime.options.chain_dir(profile)?,
+        )?;
         let enrollment = options
             .node
             .provider()

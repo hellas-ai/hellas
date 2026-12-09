@@ -855,16 +855,80 @@ pub fn grant_routes(
     id: &str,
     model: Option<&str>,
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
-    if policy.http.is_some() {
-        let (service, method, routes) = policy_http_routes(policy)?;
+    offered_routes(
+        &policy.paid_invocation_policy(),
+        policy
+            .http
+            .as_ref()
+            .and_then(|http| http.model_policy.as_deref()),
+        id,
+        model,
+    )
+}
+
+/// Gateway routes for an offered Fetch policy, carried by a grant's access
+/// bundle or a paid provider's quote. A path's model allow-list keys its
+/// route; a path without one serves `model` as named.
+pub fn offered_routes(
+    policy: &InvocationPolicy,
+    model_policy: Option<&[hellas_authority::model::grant::resource::PathModelPolicy]>,
+    id: &str,
+    model: Option<&str>,
+) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
+    use hellas_rpc::protocol::invocation::fetch::SharedTerms;
+    let offered = |schema| {
+        policy
+            .admissions
+            .iter()
+            .filter_map(move |entry| match entry {
+                Admission::Fetch { admission } if admission.contract.schema() == schema => {
+                    match (&admission.route, admission.resource.as_deref()) {
+                        (FetchRoutePolicy::SealedRoute { service, method }, Some(resource)) => {
+                            Some((service, method, &resource.terms))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+    };
+    let mut http = offered(hellas_rpc::FetchSchema::HttpV1);
+    if let Some(first @ (service, method, terms)) = http.next() {
+        let SharedTerms::Http(template) = terms else {
+            return Err(WorkGatewayError::Unsupported);
+        };
+        if http.any(|other| other != first) {
+            return Err(rejected(std::io::Error::other(
+                "the HTTP resource seals no one route",
+            )));
+        }
+        let routes = template.paths.iter().flat_map(|path| {
+            template
+                .methods
+                .iter()
+                .map(move |verb| hellas_gateway::HttpRoute {
+                    path: http_route_path(path).into(),
+                    method: verb.clone(),
+                    url: format!("{}{}", template.origin, path),
+                    tls: template.tls.clone(),
+                    headers: vec![],
+                    max_response_bytes: template.max_response_bytes,
+                    models: model_policy
+                        .and_then(|policies| policies.iter().find(|policy| policy.path == *path))
+                        .map(|policy| policy.models.clone()),
+                })
+        });
         return Ok(routes
-            .into_iter()
             .filter_map(|mut route| {
                 if let Some(name) = model {
-                    let models = route.models.as_mut()?;
-                    models.retain(|m| m == name);
-                    if models.is_empty() {
-                        return None;
+                    match &mut route.models {
+                        Some(models) => {
+                            models.retain(|m| m == name);
+                            if models.is_empty() {
+                                return None;
+                            }
+                        }
+                        None => route.models = Some(vec![name.into()]),
                     }
                 }
                 Some(route)
@@ -885,16 +949,18 @@ pub fn grant_routes(
             })
             .collect());
     }
-    let Some(resource) = &policy.responses else {
+    let mut responses = offered(hellas_rpc::FetchSchema::StatelessResponsesV1);
+    let Some((service, method, terms)) = responses.next() else {
         return Ok(vec![]);
     };
+    let SharedTerms::Responses(resource) = terms else {
+        return Err(WorkGatewayError::Unsupported);
+    };
+    if responses.next().is_some() {
+        return Err(WorkGatewayError::Unsupported);
+    }
     if model.is_some_and(|name| name != resource.model) {
         return Ok(vec![]);
-    }
-    let mut sealed = sealed_routes(policy, hellas_rpc::FetchSchema::StatelessResponsesV1);
-    let (service, method) = sealed.next().ok_or(WorkGatewayError::Unsupported)?;
-    if sealed.next().is_some() {
-        return Err(WorkGatewayError::Unsupported);
     }
     Ok(vec![hellas_gateway::Route {
         backends: vec![id.into()],
@@ -912,66 +978,6 @@ pub(crate) fn http_route_path(upstream_path: &str) -> &str {
     upstream_path
         .rfind("/v1/")
         .map_or(upstream_path, |offset| &upstream_path[offset..])
-}
-
-fn sealed_routes(
-    policy: &GrantPolicy,
-    schema: hellas_rpc::FetchSchema,
-) -> impl Iterator<Item = (&String, &String)> {
-    policy
-        .invocation_policy
-        .admissions
-        .iter()
-        .filter_map(move |entry| {
-            if let Admission::Fetch { admission } = entry
-                && admission.contract.schema() == schema
-                && let FetchRoutePolicy::SealedRoute { service, method } = &admission.route
-            {
-                Some((service, method))
-            } else {
-                None
-            }
-        })
-}
-
-/// A granted HTTP resource as HTTP presentation routes on its one sealed route.
-fn policy_http_routes(
-    policy: &GrantPolicy,
-) -> Result<(String, String, Vec<hellas_gateway::HttpRoute>), WorkGatewayError> {
-    let unsealed = || {
-        rejected(std::io::Error::other(
-            "the HTTP resource seals no one route",
-        ))
-    };
-    let template = policy.http.as_ref().ok_or_else(unsealed)?;
-    let mut sealed = sealed_routes(policy, hellas_rpc::FetchSchema::HttpV1);
-    let (service, method) = sealed.next().ok_or_else(unsealed)?;
-    if sealed.any(|route| route != (service, method)) {
-        return Err(unsealed());
-    }
-    let routes = template
-        .paths
-        .iter()
-        .flat_map(|path| {
-            template
-                .methods
-                .iter()
-                .map(move |verb| hellas_gateway::HttpRoute {
-                    path: http_route_path(path).into(),
-                    method: verb.clone(),
-                    url: format!("{}{}", template.origin, path),
-                    tls: template.tls.clone(),
-                    headers: vec![],
-                    max_response_bytes: template.max_response_bytes,
-                    models: template
-                        .model_policy
-                        .as_ref()
-                        .and_then(|policies| policies.iter().find(|policy| policy.path == *path))
-                        .map(|policy| policy.models.clone()),
-                })
-        })
-        .collect();
-    Ok((service.clone(), method.clone(), routes))
 }
 
 /// A configured execution destination. Ids are scoped to one daemon document.

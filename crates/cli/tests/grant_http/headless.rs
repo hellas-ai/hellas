@@ -119,3 +119,58 @@ async fn headless_gateway_hands_its_bearer_to_an_authenticated_client() {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("--bearer-file"));
 }
+
+/// A paid backend declared in TOML takes `MODEL@NAME` like any other backend:
+/// its route renders for the backend's evaluator and buys from its provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_paid_backend_serves_a_model_package_without_hand_written_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path(), "buyer", FRIEND_PASSKEY);
+    let seller = hellas_sdk::identity::load_or_create(&root.path().join("seller")).unwrap();
+    let provider = hellas_sdk::client::ProviderAddress::of(&seller.enrollment).unwrap();
+    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../client/src/model/package/mini-qwen3.gguf")
+        .canonicalize()
+        .unwrap();
+    let evaluator =
+        hellas_client::model::evaluator(hellas_client::model::GpuDialect::Hip, "gfx1151");
+    let config = root.path().join("buyer.toml");
+    std::fs::write(
+        &config,
+        toml::to_string(&json!({
+            "models": [format!("{}@shop", model.display())],
+            "listeners": {"api": {"kind": "http", "bind": "127.0.0.1:0"}},
+            "backends": {"shop": {
+                "kind": "paid", "max_in_flight": 2, "provider": provider.to_string(),
+                "addresses": ["127.0.0.1:9"], "max_price": 20, "evaluator": evaluator,
+            }},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut process = cli.spawn(
+        &[
+            "gateway",
+            "--config",
+            string(&config),
+            "--wrap",
+            "sh",
+            "--",
+            "-c",
+            "printf 'gateway listening on %s\\n' \"$ANTHROPIC_BASE_URL\"; exec cat",
+        ],
+        "paid-gateway.log",
+    );
+    process.wait_for("gateway listening on ").await;
+    let log = std::fs::read_to_string(&process.log).unwrap();
+    let row = log
+        .lines()
+        .find(|line| line.contains("\tshop\t"))
+        .unwrap_or_else(|| panic!("no paid route: {log}"));
+    assert!(
+        row.starts_with("mini-qwen3\ttext\tPOST /v1/") && row.contains("\tshop\tUp\t0/2\t"),
+        "{row}"
+    );
+    assert!(row.ends_with("\tcompute\t20"), "{row}");
+    process.stop().await;
+}
