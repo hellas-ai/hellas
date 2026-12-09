@@ -85,7 +85,7 @@ pub enum Error {
     Missing,
     #[error("HF repository or revision not found: {0}")]
     HfNotFound(String),
-    #[error("HF authorization failed for {0}; set HF_TOKEN to a token with repository access")]
+    #[error("HF authorization failed for {0}; pass --hf-token-file with repository access")]
     HfUnauthorized(String),
     #[error("pin or cursor changed")]
     Conflict,

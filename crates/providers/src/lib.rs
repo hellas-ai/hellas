@@ -7,7 +7,7 @@ mod responses_fetch;
 pub use http::{
     HttpCredential, HttpCredentialConfig, HttpEgressPolicy, HttpFetchAdaptorFactory,
     HttpFetchProvider, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
-    OAuthRefresh,
+    LOGIN_SERVICE, Login, LoginProvider, OAuthLogin, sign_in,
 };
 
 pub use openai_responses::{OpenAiConfigError, OpenAiResponsesFetchProvider, openai_bearer};

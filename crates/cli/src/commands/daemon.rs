@@ -549,7 +549,8 @@ pub fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn key(path: &Path) -> Result<String> {
+/// A one-line secret from a file the operator wrote, or a systemd credential.
+pub(crate) fn key(path: &Path) -> Result<String> {
     let path = if let Some(name) = path
         .to_str()
         .and_then(|path| path.strip_prefix("credential:"))

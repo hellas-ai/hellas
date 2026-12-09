@@ -69,6 +69,11 @@ struct Cli {
     #[arg(long = "log-file", global = true)]
     log_file: Option<PathBuf>,
 
+    /// A one-line Hugging Face token file (or `credential:NAME`), sent only to
+    /// HF origins. Without it, Hub requests are anonymous.
+    #[arg(long, global = true, value_name = "FILE")]
+    hf_token_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -105,6 +110,8 @@ enum Commands {
     },
     /// Give a contact metered access to a node you administer.
     Share(commands::admin::ShareArgs),
+    /// Sign in to an upstream provider; credentials refer to the login by name.
+    Login(commands::login::LoginArgs),
     /// Become the owner of a fresh node with the invite its `serve` printed.
     Pair {
         /// The `hellas-invite:...` line, copied from the node's own console.
@@ -324,6 +331,9 @@ async fn dispatch(
     context: &Context,
     #[cfg(feature = "otel")] metrics: Option<(SocketAddr, metrics::MetricsBundle)>,
 ) -> anyhow::Result<()> {
+    if let Some(path) = &cli.hf_token_file {
+        hellas_store::hf::set_token(commands::daemon::key(path)?);
+    }
     let content_dir = home.child("content");
     let home = match &cli.command {
         Commands::Serve { args, .. } if let Some(dir) = &args.secrets_dir => {
@@ -353,6 +363,9 @@ async fn dispatch(
             },
         ) => {
             return commands::admin::inspect_offline(args, &home).await;
+        }
+        Commands::Login(args) => {
+            return commands::login::run(args, context).await;
         }
         #[cfg(unix)]
         Commands::Machines(args) => {
@@ -518,6 +531,9 @@ async fn dispatch(
         }
         Commands::Chain { .. } | Commands::Faucet { .. } => {
             unreachable!("chain commands handled before identity load")
+        }
+        Commands::Login(_) => {
+            unreachable!("login is handled before identity load")
         }
         #[cfg(unix)]
         Commands::Machines(_) => {

@@ -101,45 +101,28 @@ A public resource's `account_backed` consent flag must agree with whether any of
 its allowed requests intersects a credential scope; a mismatch is rejected.
 Automatically generated model resources set this flag from their backend scopes.
 Secrets are read from the provider process's environment and held in
-memory. Alternatively, replace `secret_env` with `secret_file` and `secret_field`
-to read a private JSON login file on each request. The loader rejects symlinks,
-non-regular files, files that are not owner-only, and files over 64 KiB; atomic
-token rotation is picked up without restarting the provider.
-`secret_field` and `refresh_token_field` accept a top-level key or a JSON
-Pointer starting with `/` (`~1` for a `/` inside a key), for example
-`/tokens/access_token`. This lets the provider read native login files directly.
+memory. Alternatively, replace `secret_env` with a `secret_store` entry
+(see [machine provider configuration](../../docs/machine-provider-config.md)),
+read on each request so rotation needs no restart, or with an OAuth login.
 
-For subscription logins whose access token lasts hours, add `oauth`:
+### Sign in
+
+`hellas login xai --client-id ID` or `hellas login openai --client-id ID`
+prints a URL and a code to enter in any browser, then keeps the tokens in the
+native secret store (service `hellas-oauth`) under `--name` (default: the
+provider). `--directory DIR` uses private files instead, for headless hosts.
+Hellas has no registered OAuth client, so the operator supplies a client id
+the provider issued for this use. A credential refers to the login:
 
 ```json
-{
-  "secret_file": "/private/grok-auth.json",
-  "secret_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/key",
-  "prefix": "Bearer ",
-  "oauth": {
-    "token_url": "https://auth.x.ai/oauth2/token",
-    "client_id": "CLIENT_ID",
-    "refresh_token_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/refresh_token"
-  }
-}
+{ "oauth": { "login": "xai" }, "prefix": "Bearer " }
 ```
 
-The provider keeps the access token in memory and refreshes it with the
-refresh token when it is within 30 seconds of expiry, from `expires_in` or the
-token's JWT `exp`. A JWT already in `secret_field` is used until then. The new
-access token, and a rotated refresh token, are written back to the file
-atomically. A failed refresh fails requests for 30 seconds. `scope` adds
-scopes to the refresh request; `trust_roots` replaces public WebPKI for the
-token endpoint. Upstream errors, including 401, are returned, never retried.
-Give the provider its own copy of the login file: two clients refreshing one
-rotating refresh token log each other out.
-
-- Grok `~/.grok/auth.json`: the account entry holds `key`, `refresh_token`
-  and `oidc_client_id`; `https://auth.x.ai` publishes the token endpoint above.
-- Codex `~/.codex/auth.json` (a symlink; copy the real file): `/tokens/access_token`,
-  `/tokens/refresh_token`; the client id is the access token's `client_id`
-  claim, and `https://auth.openai.com` publishes
-  `https://auth.openai.com/api/accounts/oauth/token`.
+Add `"directory"` for a headless login. The provider keeps the access token
+in memory and refreshes it within 30 seconds of expiry, writing rotated tokens
+back to the store; a failed refresh fails requests for 30 seconds. Upstream
+errors, including 401, are returned, never retried. Run one process per login:
+two clients refreshing one rotating refresh token log each other out.
 
 Resolved secrets are injected only for an exact authorized origin, path and method,
 with the operator's configured roots (public WebPKI by default). Callers cannot

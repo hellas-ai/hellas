@@ -894,8 +894,9 @@ fn segment_templates_scope_credentials_without_prefix_or_encoding_escapes() {
     );
 }
 
-/// A TLS token endpoint answering each refresh with the next status and body
-/// and reporting the form it received.
+/// A TLS authorization server answering each request with the next status
+/// and body, where `{base}` is its own origin, and reporting each request
+/// line with its body.
 async fn token_endpoint(
     replies: Vec<(u16, String)>,
 ) -> (
@@ -917,11 +918,12 @@ async fn token_endpoint(
     .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "https://localhost:{}/oauth/token",
+    let base = format!(
+        "https://localhost:{}",
         listener.local_addr().unwrap().port()
     );
-    let (forms, received) = tokio::sync::mpsc::unbounded_channel();
+    let (requests, received) = tokio::sync::mpsc::unbounded_channel();
+    let origin = base.clone();
     let task = tokio::spawn(async move {
         for (status, body) in replies {
             let (socket, _) = listener.accept().await.unwrap();
@@ -934,12 +936,14 @@ async fn token_endpoint(
             let length = head
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
+                .map_or(0, |length| length.parse().unwrap());
             let mut form = vec![0; length];
             socket.read_exact(&mut form).await.unwrap();
-            forms.send(String::from_utf8(form).unwrap()).unwrap();
+            let line = head.lines().next().unwrap().trim_end_matches(" http/1.1");
+            requests
+                .send(format!("{line} {}", String::from_utf8(form).unwrap()))
+                .unwrap();
+            let body = body.replace("{base}", &origin);
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -951,36 +955,31 @@ async fn token_endpoint(
     let roots = HttpTrustRoots::Certificates {
         der_base64: vec![STANDARD.encode(&cert)],
     };
-    (roots, url, received, task)
+    (roots, base, received, task)
 }
 
-fn oauth_file(directory: &tempfile::TempDir) -> std::path::PathBuf {
-    let file = directory.path().join("auth.json");
-    hellas_private::write_secret_file(
-        &file,
-        ".tmp",
-        br#"{"account":"kept","tokens":{"access_token":"stale","refresh_token":"refresh-1"}}"#,
-    )
-    .unwrap();
-    file
-}
-
-fn oauth_source(file: &std::path::Path, roots: HttpTrustRoots, url: String) -> HttpSecret {
-    HttpSecretConfig {
-        secret_file: Some(file.to_owned()),
-        secret_field: Some("/tokens/access_token".into()),
-        prefix: "Bearer ".into(),
-        oauth: Some(OAuthRefresh {
-            token_url: url,
-            client_id: "client".into(),
-            refresh_token_field: "/tokens/refresh_token".into(),
-            scope: None,
-            trust_roots: Some(roots),
-        }),
-        ..Default::default()
+/// A headless login store holding an expired access token.
+fn login_store(directory: &tempfile::TempDir, base: &str) -> hellas_private::SecretStore {
+    hellas_private::restrict_directory(directory.path()).unwrap();
+    let store = hellas_private::SecretStore::headless_files(directory.path().into(), LOGIN_SERVICE)
+        .unwrap();
+    Login {
+        token_url: format!("{base}/oauth/token"),
+        client_id: "client".into(),
+        access_token: "stale".into(),
+        refresh_token: "refresh-1".into(),
+        expires_at: 0,
     }
-    .into_secret()
-    .unwrap()
+    .save(&store, "work")
+    .unwrap();
+    store
+}
+
+fn oauth_source(store: &hellas_private::SecretStore, roots: HttpTrustRoots) -> HttpSecret {
+    HttpSecret::OAuth {
+        refresher: Arc::new(oauth::Refresher::new(store.clone(), "work".into(), roots).unwrap()),
+        prefix: "Bearer ".into(),
+    }
 }
 
 #[tokio::test]
@@ -999,8 +998,8 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
         ),
         (200, format!(r#"{{"access_token":"{jwt}","token_type":"bearer"}}"#)),
     ];
-    let file = oauth_file(&directory);
-    let (roots, url, mut forms, token_server) = token_endpoint(replies).await;
+    let (roots, base, mut forms, token_server) = token_endpoint(replies).await;
+    let store = login_store(&directory, &base);
     let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
     let (request, _, _, upstream) =
         server_fixture(200, b"ok".to_vec(), None, None, Some(capture), false).await;
@@ -1017,7 +1016,7 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
             allowed_methods: vec!["GET".into()],
             trust_roots: request.tls.as_ref().unwrap().roots.clone(),
             header_name: "authorization".into(),
-            header_value: oauth_source(&file, roots, url),
+            header_value: oauth_source(&store, roots),
         }],
         context(),
     )
@@ -1032,8 +1031,8 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
             .unwrap();
         sent.push(header.to_owned());
     }
-    // The stale non-JWT token is never sent; the expired token is replaced and
-    // the third request reuses the unexpired one.
+    // The expired token is never sent; the token expiring inside the margin is
+    // replaced and the third request reuses the unexpired one.
     assert_eq!(
         sent,
         [
@@ -1045,17 +1044,24 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
     for refresh in ["refresh-1", "refresh-2"] {
         assert_eq!(
             forms.recv().await.unwrap(),
-            format!("grant_type=refresh_token&refresh_token={refresh}&client_id=client")
+            format!(
+                "post /oauth/token grant_type=refresh_token&refresh_token={refresh}&client_id=client"
+            )
         );
     }
     token_server.await.unwrap();
-    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let stored = Login::load(&store, "work").unwrap();
     assert_eq!(
-        stored,
-        serde_json::json!({"account":"kept","tokens":{"access_token":jwt,"refresh_token":"refresh-2"}})
+        (
+            stored.access_token.as_str(),
+            stored.refresh_token.as_str(),
+            stored.client_id.as_str(),
+            stored.expires_at
+        ),
+        (jwt.as_str(), "refresh-2", "client", 4102444800)
     );
     // A restarted provider reuses the stored JWT without refreshing.
-    let restarted = oauth_source(&file, HttpTrustRoots::WebPki, "https://localhost:9/".into());
+    let restarted = oauth_source(&store, HttpTrustRoots::WebPki);
     assert_eq!(
         restarted.resolve(&context()).await.unwrap(),
         format!("Bearer {jwt}")
@@ -1070,9 +1076,8 @@ async fn refused_oauth_refresh_cools_down_without_leaking_the_body() {
         400,
         r#"{"error":"invalid_grant","error_description":"PRIVATE-PAYLOAD"}"#.into(),
     )];
-    let file = oauth_file(&directory);
-    let (roots, url, mut forms, token_server) = token_endpoint(replies).await;
-    let source = oauth_source(&file, roots, url);
+    let (roots, base, mut forms, token_server) = token_endpoint(replies).await;
+    let source = oauth_source(&login_store(&directory, &base), roots);
     let context = context();
     let (first, second) = tokio::join!(source.resolve(&context), source.resolve(&context));
     for error in [first.unwrap_err(), second.unwrap_err()] {
@@ -1081,4 +1086,122 @@ async fn refused_oauth_refresh_cools_down_without_leaking_the_body() {
     forms.recv().await.unwrap();
     token_server.await.unwrap();
     assert!(forms.recv().await.is_none());
+}
+
+/// Runs a sign-in against the fake server and checks what it showed.
+async fn sign_in_with(
+    provider: LoginProvider,
+    replies: Vec<(u16, String)>,
+    shown: &str,
+) -> (Login, String, Vec<String>) {
+    let (roots, base, mut requests, server) = token_endpoint(replies).await;
+    let mut seen = None;
+    let login = sign_in(
+        provider,
+        &base,
+        "client".into(),
+        roots,
+        &context(),
+        |url, code| {
+            seen = Some(format!("{url} {code}"));
+        },
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(seen.unwrap(), shown.replace("{base}", &base));
+    let mut received = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        received.push(request);
+    }
+    (login, base, received)
+}
+
+const ISSUED: &str = r#"{"access_token":"access-1","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-1"}"#;
+
+#[tokio::test]
+async fn xai_device_sign_in_uses_discovery_and_stores_a_usable_login() {
+    let replies = vec![
+        (
+            200,
+            r#"{"device_authorization_endpoint":"{base}/oauth2/device/code","token_endpoint":"{base}/oauth2/token"}"#.into(),
+        ),
+        (
+            200,
+            r#"{"device_code":"device-1","user_code":"ABCD-EFGH","verification_uri":"{base}/device","expires_in":600,"interval":0}"#.into(),
+        ),
+        (400, r#"{"error":"authorization_pending"}"#.into()),
+        (200, ISSUED.into()),
+    ];
+    let (login, base, requests) =
+        sign_in_with(LoginProvider::Xai, replies, "{base}/device ABCD-EFGH").await;
+    assert_eq!(requests[0], "get /.well-known/openid-configuration ");
+    assert_eq!(
+        requests[1],
+        "post /oauth2/device/code scope=offline_access+api%3Aaccess&client_id=client"
+    );
+    let poll = "post /oauth2/token grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=device-1&client_id=client";
+    assert_eq!(requests[2..], [poll, poll]);
+    assert_eq!(login.token_url, format!("{base}/oauth2/token"));
+    // The stored login round-trips and serves requests without a refresh.
+    let directory = tempfile::tempdir().unwrap();
+    hellas_private::restrict_directory(directory.path()).unwrap();
+    let source = HttpSecretConfig {
+        oauth: Some(OAuthLogin {
+            login: "xai".into(),
+            directory: Some(directory.path().into()),
+        }),
+        prefix: "Bearer ".into(),
+        ..Default::default()
+    };
+    let store = source.oauth.as_ref().unwrap().store().unwrap();
+    login.save(&store, "xai").unwrap();
+    let source = source.into_secret().unwrap();
+    assert_eq!(source.resolve(&context()).await.unwrap(), "Bearer access-1");
+    assert_eq!(
+        Login::load(&store, "xai").unwrap().refresh_token,
+        "refresh-1"
+    );
+}
+
+#[tokio::test]
+async fn openai_device_sign_in_exchanges_the_approved_code() {
+    let replies = vec![
+        (
+            200,
+            r#"{"device_auth_id":"auth-1","user_code":"WXYZ","interval":"0"}"#.into(),
+        ),
+        (403, String::new()),
+        (
+            200,
+            r#"{"authorization_code":"code-1","code_verifier":"verifier-1","code_challenge":"challenge"}"#.into(),
+        ),
+        (200, ISSUED.into()),
+    ];
+    let (login, base, requests) =
+        sign_in_with(LoginProvider::Openai, replies, "{base}/codex/device WXYZ").await;
+    assert_eq!(
+        requests[0],
+        r#"post /api/accounts/deviceauth/usercode {"client_id":"client"}"#
+    );
+    let poll =
+        r#"post /api/accounts/deviceauth/token {"device_auth_id":"auth-1","user_code":"WXYZ"}"#;
+    assert_eq!(requests[1..3], [poll, poll]);
+    let callback = format!("{base}/deviceauth/callback")
+        .replace(':', "%3A")
+        .replace('/', "%2F");
+    assert_eq!(
+        requests[3],
+        format!(
+            "post /oauth/token grant_type=authorization_code&code=code-1&code_verifier=verifier-1&client_id=client&redirect_uri={callback}"
+        )
+    );
+    assert_eq!(
+        (login.token_url, login.access_token, login.refresh_token),
+        (
+            format!("{base}/oauth/token"),
+            "access-1".into(),
+            "refresh-1".into()
+        )
+    );
 }

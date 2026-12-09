@@ -11,6 +11,7 @@ pub mod faucet;
 mod bootstrap;
 pub mod daemon;
 pub mod identity;
+pub mod login;
 pub mod monitor;
 mod owner;
 pub mod rpc;

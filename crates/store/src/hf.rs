@@ -101,7 +101,7 @@ pub enum FetchError {
     Locator(&'static str),
     #[error("HF repository or revision not found: {0}")]
     NotFound(String),
-    #[error("HF authorization failed for {0}; set HF_TOKEN to a token with repository access")]
+    #[error("HF authorization failed for {0}; pass --hf-token-file with repository access")]
     Unauthorized(String),
     #[error("Hub file I/O: {0}")]
     Io(#[from] std::io::Error),
@@ -380,20 +380,12 @@ fn hf_origin(value: &str) -> bool {
                 || host.ends_with(".hf.co")
         })
 }
-fn token_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
-    if let Some(token) = env("HF_TOKEN").and_then(|value| value.into_string().ok())
-        && !token.trim().is_empty()
-    {
-        return Some(token.trim().to_owned());
-    }
-    let home = hf_home(env)?;
-    let bytes = hellas_private::read_bounded_regular_file(
-        &home.join("token"),
-        hellas_private::MAX_SECRET_BYTES,
-    )
-    .ok()?;
-    let token = String::from_utf8(bytes).ok()?;
-    (!token.trim().is_empty()).then(|| token.trim().to_owned())
+static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The Hugging Face token the operator configured, sent only to HF origins.
+/// Set once at startup; without it, Hub requests are anonymous.
+pub fn set_token(token: String) {
+    assert!(TOKEN.set(token).is_ok(), "the HF token is set once");
 }
 fn hf_home(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     let path = |key| {
@@ -446,9 +438,7 @@ fn authenticated_get(
     }
     let request = http().get(url);
     if hf_origin(url)
-        && let Some(token) = bearer
-            .map(str::to_owned)
-            .or_else(|| token_from(|key| std::env::var_os(key)))
+        && let Some(token) = bearer.or_else(|| TOKEN.get().map(String::as_str))
     {
         return request.header("Authorization", &format!("Bearer {token}"));
     }
@@ -908,34 +898,13 @@ pub fn immutable_sha(sha: &str) -> bool {
 mod credentials_tests {
     use super::*;
     #[test]
-    fn credential_sources_and_origin_filtering_use_the_supplied_node_secret() {
-        use std::collections::BTreeMap;
-        let home = tempfile::tempdir().unwrap();
-        for directory in [
-            home.path().join("hf"),
-            home.path().join("xdg/huggingface"),
-            home.path().join(".cache/huggingface"),
-        ] {
-            std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(
-                directory.join("token"),
-                directory.file_name().unwrap().to_str().unwrap(),
-            )
-            .unwrap();
-        }
-        let mut env = BTreeMap::<&str, std::ffi::OsString>::from([
-            ("HF_TOKEN", " sentinel-private-token ".into()),
-            ("HF_HOME", home.path().join("hf").into()),
-            ("XDG_CACHE_HOME", home.path().join("xdg").into()),
-            ("HOME", home.path().into()),
-        ]);
-        let secret = token_from(|name| env.get(name).cloned()).unwrap();
-        assert_eq!(secret, "sentinel-private-token");
+    fn supplied_token_is_sent_only_to_hf_origins() {
+        let secret = "sentinel-private-token";
         for origin in [
             "https://huggingface.co/private/file",
             "https://cas-server.xethub.hf.co/file",
         ] {
-            let request = authenticated_get(origin, Some(&secret));
+            let request = authenticated_get(origin, Some(secret));
             assert_eq!(
                 request.headers_ref().unwrap()["authorization"],
                 "Bearer sentinel-private-token"
@@ -947,28 +916,12 @@ mod credentials_tests {
             "https://evil.invalid/file",
         ] {
             assert!(
-                !authenticated_get(origin, Some(&secret))
+                !authenticated_get(origin, Some(secret))
                     .headers_ref()
                     .unwrap()
                     .contains_key("authorization")
             );
         }
-        env.remove("HF_TOKEN");
-        assert_eq!(
-            token_from(|name| env.get(name).cloned()).as_deref(),
-            Some("hf")
-        );
-        env.remove("HF_HOME");
-        assert_eq!(
-            token_from(|name| env.get(name).cloned()).as_deref(),
-            Some("huggingface")
-        );
-        std::fs::write(home.path().join(".cache/huggingface/token"), " home-token ").unwrap();
-        env.remove("XDG_CACHE_HOME");
-        assert_eq!(
-            token_from(|name| env.get(name).cloned()).as_deref(),
-            Some("home-token")
-        );
     }
     #[test]
     fn revision_metadata_requires_a_reservation_before_any_request() {

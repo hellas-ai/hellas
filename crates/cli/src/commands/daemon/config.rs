@@ -336,7 +336,7 @@ mod tests {
         hellas_private::write_secret_file(&key, ".key", b"literal-key").unwrap();
         let context = super::super::tests::model_context(root.path());
         let text = format!(
-            "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nsecret_file = '/var/lib/hellas/grok.json'\nsecret_field = 'key'\nprefix = 'Bearer '\noauth = {{ token_url = 'https://auth.x.ai/oauth2/token', client_id = 'client', refresh_token_field = 'refresh_token' }}\n[upstreams.plain]\nurl = 'https://example.com/v1'\nkey_file = '{}'\n",
+            "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nprefix = 'Bearer '\noauth = {{ login = 'xai' }}\n[upstreams.plain]\nurl = 'https://example.com/v1'\nkey_file = '{}'\n",
             key.display()
         );
         let (document, _) = Config::parse(&text)
@@ -356,10 +356,7 @@ mod tests {
         else {
             panic!("HTTP upstream");
         };
-        assert_eq!(
-            credentials[0].source.oauth.as_ref().unwrap().token_url,
-            "https://auth.x.ai/oauth2/token"
-        );
+        assert_eq!(credentials[0].source.oauth.as_ref().unwrap().login, "xai");
         let both = format!("{text}secret_env = 'GROK_TOKEN'\n");
         let error = Config::parse(&both)
             .unwrap()

@@ -376,8 +376,16 @@ mod tests {
         );
     }
 
-    fn source(path: &std::path::Path) -> HttpSecretConfig {
-        serde_json::from_value(json!({"secret_file":path,"secret_field":"token"})).unwrap()
+    fn source(directory: &std::path::Path) -> HttpSecretConfig {
+        serde_json::from_value(json!({"secret_store":{"backend":"headless_files","directory":directory,"service":"hellas-runpod","key":"token"}})).unwrap()
+    }
+
+    fn set_token(directory: &std::path::Path, token: &str) {
+        hellas_private::restrict_directory(directory).unwrap();
+        hellas_private::SecretStore::headless_files(directory.into(), "hellas-runpod")
+            .unwrap()
+            .set("token", token.as_bytes())
+            .unwrap();
     }
 
     fn receive(socket: &mut std::net::TcpStream) -> (String, Value) {
@@ -416,8 +424,7 @@ mod tests {
     #[tokio::test]
     async fn create_list_destroy_use_one_source_and_never_send_bootstrap_secrets() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"first"}"#).unwrap();
+        set_token(directory.path(), "first");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -463,7 +470,7 @@ mod tests {
             }
         });
         let provider = crate::open(
-            source(&path),
+            source(directory.path()),
             crate::ProviderConfig::RunPod(Config {
                 base_url: Some(format!("http://{address}")),
                 ..config()
@@ -478,7 +485,7 @@ mod tests {
                 .unwrap()
                 .contains("never-project")
         );
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"rotated"}"#).unwrap();
+        set_token(directory.path(), "rotated");
         assert_eq!(provider.list().await.unwrap().len(), 1);
         provider.destroy(&created.id).await.unwrap();
         server.join().unwrap();
@@ -515,8 +522,7 @@ mod tests {
     #[tokio::test]
     async fn changed_template_after_allocation_returns_resource_id_for_recovery() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        set_token(directory.path(), "key");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -536,7 +542,7 @@ mod tests {
             }
         });
         let provider = RunPod::new(
-            source(&path),
+            source(directory.path()),
             Config {
                 base_url: Some(format!("http://{address}")),
                 ..config()
@@ -553,8 +559,7 @@ mod tests {
     #[tokio::test]
     async fn bad_request_retains_reconciliation_advice_without_exposing_provider_detail() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        set_token(directory.path(), "key");
         let body = r#"{"detail":"private-detail"}"#;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -569,7 +574,7 @@ mod tests {
             respond(&mut socket, "400 Bad Request", body);
         });
         let provider = RunPod::new(
-            source(&path),
+            source(directory.path()),
             Config {
                 base_url: Some(format!("http://{address}")),
                 ..config()
@@ -593,8 +598,7 @@ mod tests {
     #[tokio::test]
     async fn redirects_and_oversized_responses_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        set_token(directory.path(), "key");
         for redirect in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -608,7 +612,7 @@ mod tests {
                 }
             });
             let provider = RunPod::new(
-                source(&path),
+                source(directory.path()),
                 Config {
                     base_url: Some(format!("http://{address}")),
                     ..config()
