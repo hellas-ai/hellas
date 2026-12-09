@@ -105,29 +105,41 @@ memory. Alternatively, replace `secret_env` with `secret_file` and `secret_field
 to read a private JSON login file on each request. The loader rejects symlinks,
 non-regular files, files that are not owner-only, and files over 64 KiB; atomic
 token rotation is picked up without restarting the provider.
-`secret_field` and `expires_field` accept a top-level key or a JSON Pointer
-starting with `/`, for example `/tokens/access_token` or `/claudeAiOauth/accessToken`.
-This lets the provider read native login files directly. The native login tool
-still owns token refresh; do not independently rotate a CLI's refresh token.
+`secret_field` and `refresh_token_field` accept a top-level key or a JSON
+Pointer starting with `/` (`~1` for a `/` inside a key), for example
+`/tokens/access_token`. This lets the provider read native login files directly.
 
-For short-lived tokens, a file credential can include:
+For subscription logins whose access token lasts hours, add `oauth`:
 
 ```json
 {
-  "secret_file": "/private/account.json",
-  "secret_field": "access_token",
-  "refresh": {
-    "expires_field": "expires_at",
-    "command": ["/absolute/path/to/account-tool", "refresh"]
+  "secret_file": "/private/grok-auth.json",
+  "secret_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/key",
+  "prefix": "Bearer ",
+  "oauth": {
+    "token_url": "https://auth.x.ai/oauth2/token",
+    "client_id": "CLIENT_ID",
+    "refresh_token_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/refresh_token"
   }
 }
 ```
 
-`expires_at` is Unix time in seconds. The trusted operator command runs when
-expiry is within 30 seconds, with no customer data or captured output. Refreshes
-are serialized per account, have a 30 second timeout, and must replace the file
-with a renewed token. Failures impose a cooldown. The account's login tool owns
-OAuth and refresh-token persistence; Hellas does not interpret vendor logins.
+The provider keeps the access token in memory and refreshes it with the
+refresh token when it is within 30 seconds of expiry, from `expires_in` or the
+token's JWT `exp`. A JWT already in `secret_field` is used until then. The new
+access token, and a rotated refresh token, are written back to the file
+atomically. A failed refresh fails requests for 30 seconds. `scope` adds
+scopes to the refresh request; `trust_roots` replaces public WebPKI for the
+token endpoint. Upstream errors, including 401, are returned, never retried.
+Give the provider its own copy of the login file: two clients refreshing one
+rotating refresh token log each other out.
+
+- Grok `~/.grok/auth.json`: the account entry holds `key`, `refresh_token`
+  and `oidc_client_id`; `https://auth.x.ai` publishes the token endpoint above.
+- Codex `~/.codex/auth.json` (a symlink; copy the real file): `/tokens/access_token`,
+  `/tokens/refresh_token`; the client id is the access token's `client_id`
+  claim, and `https://auth.openai.com` publishes
+  `https://auth.openai.com/api/accounts/oauth/token`.
 
 Resolved secrets are injected only for an exact authorized origin, path and method,
 with the operator's configured roots (public WebPKI by default). Callers cannot

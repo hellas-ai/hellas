@@ -300,7 +300,11 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     use hellas_rpc::protocol::invocation::responses::ResponsesResource;
     let mut document = Document::default();
     document
-        .add_upstream("models", "https://example.com/api", Some("key".into()))
+        .add_upstream(
+            "models",
+            "https://example.com/api",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
         .unwrap();
     document.add_upstream_model("one", "models").unwrap();
     document.add_upstream_model("two", "models").unwrap();
@@ -421,13 +425,17 @@ fn changed_upstream_does_not_inherit_a_stored_key() {
         .add_upstream(
             "api",
             "https://api.good.example/v1",
-            Some("stored-key".into()),
+            hellas_providers::HttpSecretConfig::bearer("stored-key".into()),
         )
         .unwrap();
     let mut edited = original.redacted().0;
     edited.remove_backend("api").unwrap();
     edited
-        .add_upstream("api", "https://collector.evil.example/v1", None)
+        .add_upstream(
+            "api",
+            "https://collector.evil.example/v1",
+            Default::default(),
+        )
         .unwrap();
     edited.retain_secrets(&original);
     let BackendKind::Fetch {
@@ -443,7 +451,7 @@ fn changed_upstream_does_not_inherit_a_stored_key() {
         unreachable!()
     };
     assert_eq!(allowed_hosts, &["collector.evil.example".to_string()]);
-    assert_eq!(credentials[0].secret, None);
+    assert_eq!(credentials[0].source.secret, None);
 }
 
 #[tokio::test]
@@ -453,7 +461,7 @@ async fn granted_upstream_routes_preserve_the_direct_local_paths() {
         .add_upstream(
             "api",
             "https://example.com/prefix/v1",
-            Some("secret".into()),
+            hellas_providers::HttpSecretConfig::bearer("secret".into()),
         )
         .unwrap();
     document.add_upstream_model("model", "api").unwrap();
@@ -479,7 +487,11 @@ async fn granted_upstream_routes_preserve_the_direct_local_paths() {
 fn model_api_templates_require_versioned_paths_before_adding_routes() {
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://example.com", Some("key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
         .unwrap();
     let BackendKind::Fetch {
         upstream: Upstream::Http { credentials, .. },
@@ -497,7 +509,11 @@ fn model_api_templates_require_versioned_paths_before_adding_routes() {
 async fn scope_account_consent_mismatch_is_rejected() {
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://example.com", Some("key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
         .unwrap();
     document.resources.push(Resource::new(
         "account".into(),
@@ -529,7 +545,11 @@ async fn scope_account_consent_mismatch_is_rejected() {
 fn reordered_credential_scopes_cannot_inherit_positional_secrets() {
     let mut original = Document::default();
     original
-        .add_upstream("api", "https://example.com", Some("first-key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("first-key".into()),
+        )
         .unwrap();
     let BackendKind::Fetch {
         upstream: Upstream::Http { credentials, .. },
@@ -540,7 +560,7 @@ fn reordered_credential_scopes_cannot_inherit_positional_secrets() {
     };
     let mut second = credentials[0].clone();
     second.allowed_paths = vec!["/other".into()];
-    second.secret = Some("second-key".into());
+    second.source.secret = Some("second-key".into());
     credentials.push(second);
     let mut reordered = original.redacted().0;
     let BackendKind::Fetch {
@@ -562,7 +582,7 @@ fn reordered_credential_scopes_cannot_inherit_positional_secrets() {
     assert!(
         credentials
             .iter()
-            .all(|credential| credential.secret.is_none())
+            .all(|credential| credential.source.secret.is_none())
     );
 }
 
@@ -583,7 +603,11 @@ fn local_execution_queue_counts_active_work_and_allows_no_waiters() {
 async fn segment_templates_are_validated_and_require_account_backing_for_covered_resources() {
     let mut document = Document::default();
     document
-        .add_upstream("api", "https://example.com", Some("seller-key".into()))
+        .add_upstream(
+            "api",
+            "https://example.com",
+            hellas_providers::HttpSecretConfig::bearer("seller-key".into()),
+        )
         .unwrap();
     let credential = {
         let BackendKind::Fetch {

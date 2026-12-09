@@ -574,10 +574,26 @@ fn key(path: &Path) -> Result<String> {
     Ok(value.into())
 }
 
-fn expand_upstream(document: &mut Document, name: &str, url: &str, key_file: &Path) -> Result<()> {
+fn expand_upstream(
+    document: &mut Document,
+    name: &str,
+    url: &str,
+    key_file: Option<&Path>,
+    source: hellas_providers::HttpSecretConfig,
+) -> Result<()> {
     validate_name(name)?;
+    let source = match key_file {
+        Some(path) => {
+            ensure!(
+                source == Default::default(),
+                "upstream {name} takes key_file or a secret source, not both"
+            );
+            hellas_providers::HttpSecretConfig::bearer(key(path)?)
+        }
+        None => source,
+    };
     document
-        .add_upstream(name, url, Some(key(key_file)?))
+        .add_upstream(name, url, source)
         .map_err(anyhow::Error::from_boxed)
 }
 
@@ -596,7 +612,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             url,
             key_file,
         }) => {
-            expand_upstream(document, &name, &url, &key_file)?;
+            expand_upstream(document, &name, &url, Some(&key_file), Default::default())?;
         }
         Edit::Backend(BackendCommand::AddResponses {
             name,

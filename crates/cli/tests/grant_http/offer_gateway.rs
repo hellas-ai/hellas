@@ -170,7 +170,9 @@ impl OfferHost {
                                 allowed_paths: vec!["/v1/chat/completions".into()],
                                 allowed_methods: vec!["POST".into()],
                                 header_name: "authorization".into(),
-                                secret: Some("Bearer fixture-key".into()),
+                                source: hellas_providers::HttpSecretConfig::bearer(
+                                    "fixture-key".into(),
+                                ),
                             }],
                         },
                     },

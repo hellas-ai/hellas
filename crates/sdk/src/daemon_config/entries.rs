@@ -8,12 +8,12 @@ impl Document {
         &mut self,
         name: &str,
         url: &str,
-        secret: Option<String>,
+        source: hellas_providers::HttpSecretConfig,
     ) -> Result<(), crate::daemon::Error> {
         if self.backends.contains_key(name) {
             return Err("backend already exists".into());
         }
-        let upstream = Upstream::openai_http(url, secret)?;
+        let upstream = Upstream::openai_http(url, source)?;
         self.backends.insert(
             name.into(),
             Backend {
@@ -135,7 +135,10 @@ impl Document {
 }
 
 impl Upstream {
-    fn openai_http(url: &str, secret: Option<String>) -> Result<Self, crate::daemon::Error> {
+    fn openai_http(
+        url: &str,
+        source: hellas_providers::HttpSecretConfig,
+    ) -> Result<Self, crate::daemon::Error> {
         let parsed = url::Url::parse(url)?;
         if parsed.scheme() != "https"
             || !parsed.username().is_empty()
@@ -161,7 +164,7 @@ impl Upstream {
                     .into(),
                 allowed_methods: vec!["POST".into()],
                 header_name: "authorization".into(),
-                secret: secret.as_ref().map(|key| format!("Bearer {key}")),
+                source,
             }],
         })
     }

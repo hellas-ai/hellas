@@ -111,6 +111,19 @@ require_auth = true # default; false is allowed only on a loopback bind
 hellas gateway --config gateway.toml --wrap claude
 ```
 
+An upstream takes either `key_file` or the credential source fields of
+[HTTPS Fetch](../crates/providers/HTTPS.md), for example a subscription login
+refreshed with OAuth:
+
+```toml
+[upstreams.grok]
+url = "https://api.x.ai/v1"
+secret_file = "/var/lib/hellas/grok-auth.json"
+secret_field = "/https:~1~1auth.x.ai::ACCOUNT_ID/key"
+prefix = "Bearer "
+oauth = { token_url = "https://auth.x.ai/oauth2/token", client_id = "CLIENT_ID", refresh_token_field = "/https:~1~1auth.x.ai::ACCOUNT_ID/refresh_token" }
+```
+
 `gateway --config` requires exactly one HTTP listener (its name is arbitrary). It rejects
 paid provider terms and cannot be mixed with `--model`, `--upstream` or `--bind`.
 The existing flags remain useful for foreground use and compile into the same

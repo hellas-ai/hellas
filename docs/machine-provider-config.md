@@ -16,8 +16,9 @@ machine spec contains only `name`, `image`, `accelerator` and
 The credential-source file uses the shared HTTP credential source format, for
 example `{"secret_file":"/private/accounts/provider.json","secret_field":"token"}`.
 The referenced private JSON file is maintained by your login tool and contains
-the provider API token. Explicit `secret_env` or the existing file refresh
-command may be used instead; there is no implicit environment fallback.
+the provider API token. Explicit `secret_env`, or `oauth` refresh of the file
+(see [HTTPS Fetch](../crates/providers/HTTPS.md)), may be used instead; there is no implicit
+environment fallback.
 
 Creation returns public resource metadata only. Claim the resulting node with
 `hellas pair` and the `hellas-invite:` line its `serve` prints in the provider's
@@ -141,7 +142,7 @@ The native store is macOS Keychain, Windows Credential Manager or Linux Secret
 Service. Missing, locked or unavailable stores fail; they never fall back to a
 file or an environment variable. The credential must contain nonempty UTF-8.
 The existing `prefix` field applies after resolution, and rotation is observed
-on the next request. `secret_store` is exclusive with env, file and refresh
+on the next request. `secret_store` is exclusive with env, file and oauth
 settings.
 
 Headless operators may explicitly select
