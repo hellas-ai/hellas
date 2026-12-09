@@ -186,8 +186,9 @@ The quote previews both lane policies, the horizon, all timing windows and exact
 principal and delegated to its settlement key. Their sum must match the quote.
 The provider records one live offer per client principal and key, subject to
 `max_open_offers`. The original signed offer, policy and authenticated peer
-are durable together. Repeated requests return that offer. Unanswered offers
-expire at the channel admission horizon.
+are durable together. Repeated requests return that offer until its channel
+opens; a buyer resumes an open channel from its own journal, so a later request
+gets a new offer. Unanswered offers expire at the channel admission horizon.
 
 One paid edge holds the two caps, two deposits and the close reserve. Anyone can
 file signed evidence against a secured worker while the edge is live. The first
@@ -357,6 +358,20 @@ Each backend bounds its queued and running requests with `max_in_flight`.
 A full backend refuses new work; other eligible backends can take an unproposed request. SIGTERM and wrapped-command failures drain
 outstanding operations. An operation that reaches its deadline retains its
 journal for recovery, as does abrupt process termination.
+
+A killed, out-of-memory or hung buyer closes nothing. Its funding stays in the
+channel until the admission horizon, `channel_lifetime_blocks` after the open,
+which the provider sets. The provider's clock then expires the channel and,
+once the response window has passed, submits the contested close alone: it is
+paid for every job the buyer signed a payment for, and the rest of the buyer's
+funding returns to the buyer's owner. A buyer that restarts with its identity
+and journals keeps using the channel. One that lost its journals, such as a CI
+runner with an empty home, is offered a new channel at once and pays its
+opening tariff again; the old channel still settles at its horizon. At about
+five blocks a second, the example policy's 10,000-block lifetime holds that
+funding for about 33 minutes. A buyer refuses a horizon beyond its
+`--max-horizon-blocks`, or a paid backend's `acceptance.max_horizon_blocks`
+(default 100,000, about 5.5 hours).
 
 All HTTP requests require a scoped gateway bearer. See [HTTP authority](admin.md#http-gateway-authority)
 and the [HTTP gateway guide](http-gateway.md) for stateless and persistent services.

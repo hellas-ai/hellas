@@ -875,24 +875,21 @@ async fn compute_and_settle_inner(
         0
     );
     assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
-    // Idempotence survives consumption of the originally proven payment coins.
-    assert_eq!(
-        granted(
-            request(
-                endpoint,
-                provider,
-                devnet.network(),
-                FRIEND,
-                key,
-                &[coin],
-                None
-            )
-            .await
-            .unwrap()
+    // An open channel is resumed from the client's journal. Asking again
+    // quotes a new channel, which the consumed payment coin cannot fund.
+    refused(
+        request(
+            endpoint,
+            provider,
+            devnet.network(),
+            FRIEND,
+            key,
+            &[coin],
+            None,
         )
-        .encode()
+        .await
         .unwrap(),
-        original.encode().unwrap()
+        OfferRefusalCode::NeedsFunding,
     );
     // The sealing driver finishes its last block even when setup wins the
     // race. Reopen from journals on that stable tip before testing payment.

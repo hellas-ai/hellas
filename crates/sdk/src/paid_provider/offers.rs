@@ -489,26 +489,32 @@ impl OfferAllocator {
                     if payer.owner().to_bytes() != principal || payer.signer().to_bytes() != key {
                         return Err(invalid());
                     }
+                    let opened = snapshot.edge().is_some();
                     // A disabled policy closes every channel, so it opens none.
-                    if !current.enabled && snapshot.edge().is_none() {
+                    if !current.enabled && !opened {
                         return refused(OfferRefusal::NoPolicy);
                     }
-                    if request.quoted_terms.is_empty() {
-                        return quote(
-                            &offer.offer().policy,
-                            bundle.terms(),
-                            BlockHeight::new(tip.height),
-                            bundle.funding().get(hellas_kernel::Side::A).len()
-                                + bundle.funding().get(hellas_kernel::Side::B).len(),
-                        );
-                    }
                     if request.quoted_terms
-                        != hellas_channel::model::work::encode_kernel(bundle.terms())
-                        || bundle.funding().get(hellas_kernel::Side::A).as_slice() != coins
+                        == hellas_channel::model::work::encode_kernel(bundle.terms())
+                        && bundle.funding().get(hellas_kernel::Side::A).as_slice() == coins
                     {
+                        return granted(offer).map(Allocation::Reply);
+                    }
+                    // A payer resumes an open channel from its own journal. One
+                    // that asks for another has lost that journal and gets a
+                    // new offer.
+                    if !opened {
+                        if request.quoted_terms.is_empty() {
+                            return quote(
+                                &offer.offer().policy,
+                                bundle.terms(),
+                                BlockHeight::new(tip.height),
+                                bundle.funding().get(hellas_kernel::Side::A).len()
+                                    + bundle.funding().get(hellas_kernel::Side::B).len(),
+                            );
+                        }
                         return Err(invalid());
                     }
-                    return granted(offer).map(Allocation::Reply);
                 }
                 held.push(state);
             }
