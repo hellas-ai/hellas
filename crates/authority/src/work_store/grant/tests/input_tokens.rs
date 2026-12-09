@@ -30,13 +30,14 @@ async fn running(node: &mut TestNode, nonce: u64) -> Proposal {
     request
 }
 
-/// Either input meter: the request that crosses its limit is charged in full,
+/// Any input meter: the request that crosses its limit is charged in full,
 /// and the next is refused naming that limit.
 #[tokio::test]
 async fn the_request_that_overruns_is_charged_in_full_and_the_next_is_refused() {
     for (meter, name) in [
         (Meter::InputTokens, "input tokens"),
         (Meter::CachedInputTokens, "cached input tokens"),
+        (Meter::CacheWriteTokens, "cache write tokens"),
     ] {
         let directory = tempfile::tempdir().unwrap();
         overrun(directory.path(), Limit::new(meter, Window::Day, 100), name).await;
@@ -46,7 +47,7 @@ async fn overrun(path: &std::path::Path, limit: Limit, name: &str) {
     let mut node = limited_by(path, limit).await;
     let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
     let first = running(&mut node, 1).await;
-    let mut charge = Charge([1, 0, 2, 0, 0, 0]);
+    let mut charge = Charge([1, 0, 2, 0, 0, 0, 0]);
     charge.set(limit.meter, 12_807);
     node.finish(&first, Usage::Observed(charge), false).await;
     assert_eq!(node.used(budget, limit.meter), 12_807);
@@ -100,8 +101,12 @@ async fn requests_in_flight_hold_one_input_token_each() {
         })
     );
     for request in [&first, &second] {
-        node.finish(request, Usage::Observed(Charge([1, 50, 2, 0, 0, 0])), false)
-            .await;
+        node.finish(
+            request,
+            Usage::Observed(Charge([1, 50, 2, 0, 0, 0, 0])),
+            false,
+        )
+        .await;
     }
     // Both requests admitted before the budget ran out are charged in full.
     assert_eq!(node.used(budget, Meter::InputTokens), 100);
@@ -112,15 +117,18 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut node = work_node(directory.path()).build().await;
     let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
-    for (meter, window) in [Meter::InputTokens, Meter::CachedInputTokens]
-        .into_iter()
-        .flat_map(|meter| {
-            [
-                (meter, Window::Held),
-                (meter, Window::Bucket { every: 1000 }),
-            ]
-        })
-    {
+    for (meter, window) in [
+        Meter::InputTokens,
+        Meter::CachedInputTokens,
+        Meter::CacheWriteTokens,
+    ]
+    .into_iter()
+    .flat_map(|meter| {
+        [
+            (meter, Window::Held),
+            (meter, Window::Bucket { every: 1000 }),
+        ]
+    }) {
         let mut definition = ledger::definition(node.store.state().ledger(), budget).unwrap();
         definition.revision.0 += 1;
         definition.limits = vec![Limit::new(meter, window, 100)];

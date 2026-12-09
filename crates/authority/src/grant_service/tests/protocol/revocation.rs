@@ -187,6 +187,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         let mut charged = reserved;
         charged.set(Meter::InputTokens, 75);
         charged.set(Meter::CachedInputTokens, 0);
+        charged.set(Meter::CacheWriteTokens, 0);
         for meter in Meter::ALL {
             assert_eq!(
                 state

@@ -4,6 +4,7 @@ fn counts(input: u64, output: u64) -> StrictUsage {
     StrictUsage {
         input,
         cached: None,
+        cache_write: None,
         output,
     }
 }
@@ -287,6 +288,7 @@ fn strict_profiles_read_their_own_cached_input_detail() {
             Ok(StrictUsage {
                 input: 12,
                 cached,
+                cache_write: None,
                 output: 3
             }),
             "{body}"
@@ -294,7 +296,8 @@ fn strict_profiles_read_their_own_cached_input_detail() {
     }
 }
 /// A Messages stream reports input at its start and the final output in its
-/// last delta. Its input count excludes cache reads and writes.
+/// last delta. Its input count excludes cache reads and writes; writes are
+/// reported apart.
 #[test]
 fn messages_meter_start_and_final_delta() {
     let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":20,"output_tokens":1}}}"#;
@@ -313,8 +316,9 @@ fn messages_meter_start_and_final_delta() {
     ]
     .concat();
     let expected = StrictUsage {
-        input: 28,
+        input: 25,
         cached: Some(20),
+        cache_write: Some(3),
         output: 9,
     };
     let strict = |body: &[u8], content: &str| {

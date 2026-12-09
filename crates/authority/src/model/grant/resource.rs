@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 pub use crate::model::http_usage::Dialect;
 use hellas_rpc::protocol::invocation::fetch::TemplateError;
-use hellas_rpc::protocol::invocation::responses::{Transport, UnrestrictedSettings, check_fixed};
+use hellas_rpc::protocol::invocation::responses::{
+    FeeBearingTool, Transport, UnrestrictedSettings, check_fixed,
+};
 
 /// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +122,10 @@ impl HttpResource {
             check_fixed(object, Transport::AsSigned).map_err(TemplateError::Fixed)?;
             UnrestrictedSettings::default().check_tools(object)?;
         }
+        if self.dialect == Dialect::AnthropicMessages {
+            let object = body.as_object().ok_or(TemplateError::Malformed)?;
+            check_messages_tools(object)?;
+        }
         if self.dialect == Dialect::None {
             Ok(0)
         } else {
@@ -214,6 +220,36 @@ impl HttpResource {
         *request = candidate;
         Ok(cap)
     }
+}
+
+/// Refuses a Messages server tool that bills the owner more than tokens, and
+/// any tool type not known to be token-priced. Tools without a type are the
+/// caller's own; the versioned Anthropic-defined client tools run on the
+/// caller's side.
+fn check_messages_tools(request: &serde_json::Map<String, Value>) -> Result<(), TemplateError> {
+    const TOKEN_PRICED: &[&str] = &[
+        "bash_",
+        "text_editor_",
+        "computer_",
+        "memory_",
+        "web_fetch_",
+    ];
+    for tool in request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let fee = match tool.get("type").and_then(Value::as_str) {
+            None | Some("custom") => continue,
+            Some(kind) if TOKEN_PRICED.iter().any(|p| kind.starts_with(p)) => continue,
+            Some(kind) if kind.starts_with("web_search_") => FeeBearingTool::WebSearch,
+            Some(kind) if kind.starts_with("code_execution_") => FeeBearingTool::CodeExecution,
+            Some(_) => FeeBearingTool::Unrecognised,
+        };
+        return Err(TemplateError::FeeBearingTool(fee));
+    }
+    Ok(())
 }
 
 pub(crate) fn request_encoding(request: &HttpFetchRequest) -> Result<Option<&str>, TemplateError> {

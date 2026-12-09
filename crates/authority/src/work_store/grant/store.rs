@@ -672,6 +672,7 @@ pub(crate) fn resource_charge(
         charge.set(Meter::OutputTokens, output);
         charge.set(Meter::InputTokens, 1);
         charge.set(Meter::CachedInputTokens, 1);
+        charge.set(Meter::CacheWriteTokens, 1);
     }
     Ok(charge)
 }
@@ -720,6 +721,7 @@ pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> C
     let mut charge = reserved;
     charge.set(Meter::InputTokens, request_bytes.max(1));
     charge.set(Meter::CachedInputTokens, 0);
+    charge.set(Meter::CacheWriteTokens, 0);
     charge.set(Meter::UsdMicros, 0);
     charge
 }

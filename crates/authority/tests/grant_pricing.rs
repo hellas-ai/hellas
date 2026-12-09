@@ -26,7 +26,7 @@ fn components_round_up_per_job_and_free_usage_is_distinct_from_unpriced() {
         price(Meter::OutputTokens, 3, 4),
     ]);
     for (output, expected) in [(0, 2), (1, 3), (2, 4), (3, 5), (4, 5), (8, 8)] {
-        let usage = Charge([1, 999, output, 999, u64::MAX, 0]);
+        let usage = Charge([1, 999, output, 999, u64::MAX, 0, 0]);
         assert_eq!(pricing.quote(usage), Ok(Some(expected)));
         let reserve = pricing.reserve(usage).unwrap();
         assert_eq!(reserve.get(Meter::UsdMicros), expected);
@@ -46,8 +46,8 @@ fn components_round_up_per_job_and_free_usage_is_distinct_from_unpriced() {
 #[test]
 fn products_and_sums_never_wrap_and_overflowing_settlement_is_exhausted() {
     let one = table(vec![price(Meter::OutputTokens, u64::MAX, 8)]);
-    assert_eq!(one.quote(Charge([1, 0, 8, 0, 0, 0])), Ok(Some(u64::MAX)));
-    let overrun = Charge([1, 0, 9, 0, 0, 0]);
+    assert_eq!(one.quote(Charge([1, 0, 8, 0, 0, 0, 0])), Ok(Some(u64::MAX)));
+    let overrun = Charge([1, 0, 9, 0, 0, 0, 0]);
     assert_eq!(one.reserve(overrun), Err(PricingError::Overflow));
     assert_eq!(one.settle(overrun).unwrap().get(Meter::UsdMicros), u64::MAX);
     let two = table(vec![
@@ -55,12 +55,12 @@ fn products_and_sums_never_wrap_and_overflowing_settlement_is_exhausted() {
         price(Meter::OutputTokens, u64::MAX, 1),
     ]);
     assert_eq!(
-        two.quote(Charge([1, 0, 1, 0, 0, 0])),
+        two.quote(Charge([1, 0, 1, 0, 0, 0, 0])),
         Err(PricingError::Overflow)
     );
     let exact = table(vec![price(Meter::OutputTokens, u64::MAX, u64::MAX)]);
     assert_eq!(
-        exact.quote(Charge([1, 0, u64::MAX, 0, 0, 0])),
+        exact.quote(Charge([1, 0, u64::MAX, 0, 0, 0, 0])),
         Ok(Some(u64::MAX))
     );
 }
@@ -99,10 +99,10 @@ fn smaller_trusted_usage_never_costs_more_than_its_conservative_reservation() {
         for denominator in [1, 4, 1000, u64::MAX] {
             let pricing = table(vec![price(Meter::OutputTokens, numerator, denominator)]);
             for bound in [1, 8, 1024, u64::MAX] {
-                let reserve = pricing.reserve(Charge([1, 0, bound, 0, 0, 0]));
+                let reserve = pricing.reserve(Charge([1, 0, bound, 0, 0, 0, 0]));
                 if let Ok(reserve) = reserve {
                     for output in [0, 1, bound / 2, bound] {
-                        let actual = pricing.settle(Charge([1, 0, output, 0, 0, 0])).unwrap();
+                        let actual = pricing.settle(Charge([1, 0, output, 0, 0, 0, 0])).unwrap();
                         assert!(!actual.exceeds(reserve));
                     }
                 }
