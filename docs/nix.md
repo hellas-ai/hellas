@@ -246,10 +246,13 @@ nix run .#check-kernel-model-verify
 consensus have independent Hydra release jobsets for their heavier tests and
 artifacts.
 
-The `unit` check (`nix build .#checks.x86_64-linux.unit`, the PR "Unit tests"
-job) runs the workspace tests once under `cargo llvm-cov`. It fails on a
-failing test and prints line coverage, which is informational and never fails
-the check. Its output holds `lcov.info`, `summary.json` and `summary.txt`.
+The `unit` check (`nix build .#checks.x86_64-linux.unit`) runs the workspace
+tests and doctests uninstrumented on every host. The `coverage` check
+(`nix build .#checks.x86_64-linux.coverage`, the PR "Unit tests" job) runs the
+same tests once under `cargo llvm-cov`. It fails on a failing test and prints
+line coverage, which is informational and never fails the check. Its output
+holds `lcov.info`, `summary.json` and `summary.txt`. Every test gate runs all of
+its tests and fails at the end, so one build reports every failure.
 
 ## Node home format
 

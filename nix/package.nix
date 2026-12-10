@@ -287,18 +287,19 @@ let
       }
     );
   }
-  # ci.nix's unit tests, run once with line-coverage instrumentation on the
-  # validator host; other hosts run its command as is. The run fails on a
-  # failing test; coverage is reported, never enforced. cargo-llvm-cov
+  # ci.nix's unit tests, run once with line-coverage instrumentation for the
+  # PR "Unit tests" job. `unit` itself stays uninstrumented on every host, so
+  # local runs and release gates skip the slower instrumented build. The run
+  # fails on a failing test; coverage is reported, never enforced. cargo-llvm-cov
   # instruments only workspace crates through its rustc wrapper, so the
   # dependencies in `cargoDeps` stay valid; keeping its target directory at
   # `target` is what lets Cargo reuse them. The output holds lcov.info,
   # summary.json and summary.txt.
   // lib.optionalAttrs (system == "x86_64-linux") {
-    unit = craneLib.mkCargoDerivation (
+    coverage = craneLib.mkCargoDerivation (
       craneArgs
       // {
-        pname = "hellas-unit";
+        pname = "hellas-coverage";
         cargoArtifacts = cargoDeps;
         # Terminal check: nothing consumes its target directory.
         doInstallCargoArtifacts = false;
@@ -309,9 +310,9 @@ let
         CARGO_LLVM_COV_TARGET_DIR = "target";
         NEXTEST_SHOW_PROGRESS = "counter";
         buildPhaseCargoCommand = ''
-          cargo llvm-cov nextest --locked --workspace --no-report
+          cargo llvm-cov nextest --locked --workspace --no-report --no-fail-fast
           # nextest does not run doctests; the compile_fail ones pin type safety.
-          cargo test --locked --workspace --doc
+          cargo test --locked --workspace --doc --no-fail-fast
           mkdir -p "$out"
           cargo llvm-cov report --lcov --output-path "$out/lcov.info"
           cargo llvm-cov report --json --summary-only --output-path "$out/summary.json"
