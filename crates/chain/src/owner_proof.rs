@@ -76,7 +76,7 @@ impl OwnerPageProof {
     }
 }
 
-#[cfg(feature = "proof-verify")]
+#[cfg(feature = "client-core")]
 impl OwnerPageProof {
     pub(crate) fn into_proto(self) -> hellas_rpc::pb::chain::OwnerPageProof {
         hellas_rpc::pb::chain::OwnerPageProof {
@@ -127,7 +127,7 @@ impl OwnerPageProof {
     }
 }
 
-#[cfg(feature = "proof-verify")]
+#[cfg(feature = "client-core")]
 impl OwnerPathProof {
     fn into_proto(self) -> hellas_rpc::pb::chain::OwnerPathProof {
         use hellas_rpc::pb::chain::{OwnerHoldingLeaf, owner_leaf::Value};
@@ -188,7 +188,7 @@ impl OwnerPathProof {
     }
 }
 
-#[cfg(feature = "proof-verify")]
+#[cfg(feature = "client-core")]
 impl OwnerCommitment {
     pub(crate) fn into_proto(self) -> hellas_rpc::pb::chain::OwnerCommitment {
         hellas_rpc::pb::chain::OwnerCommitment {

@@ -1,6 +1,6 @@
 # Verified explorer
 
-`hellas-chain/proof-verify` verifies consensus-backed block and address proofs.
+`hellas-chain/client-core` verifies consensus-backed block and address proofs.
 The included native origin follows the chain archive and listens only on loopback.
 
 Provision a `hellas_genesis::TrustDocument` independently of the RPC peer. It has

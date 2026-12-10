@@ -31,7 +31,18 @@ client = ["client-core", "hellas-wire/ws-rustls", "dep:tokio"]
 client-core = [
     "dep:async-stream",
     "dep:event-listener",
-    "proof-verify",
+    # Proof verification: the light client has one verifier path and no
+    # consensus-only fallback.
+    "dep:base64ct",
+    "dep:hex",
+    "dep:prost",
+    "dep:serde",
+    "dep:url",
+    # The finalized-block codec and accepted-transaction view. No database,
+    # mempool or consensus participation: execution is behind `indexer` /
+    # `validator`, and `commonware-storage` is used here only as a codec.
+    "dep:bytes",
+    "dep:commonware-consensus",
     "dep:futures-util",
     "dep:hellas-rpc",
     "hellas-rpc/chain",
@@ -56,19 +67,6 @@ client-core = [
     "dep:commonware-storage",
     "dep:commonware-utils",
 ]
-# The finalized-block codec and accepted-transaction view, without a
-# database, a mempool, or consensus participation. This is what an
-# endpoint enables to read the block its channel was opened in.
-block-view = [
-    "client-core",
-    "domain-consensus",
-    "dep:bytes",
-    "dep:commonware-codec",
-    "dep:commonware-consensus",
-    "dep:commonware-cryptography",
-    "dep:commonware-storage",
-    "dep:commonware-utils",
-]
 full-node = [
     "indexer",
     "server",
@@ -79,7 +77,7 @@ full-node = [
     "hellas-kernel/webauthn",
 ]
 indexer-api = [
-    "proof-verify",
+    "client-core",
     "full-node",
     "dep:axum",
     "axum/ws",
@@ -87,17 +85,8 @@ indexer-api = [
     "hellas-kernel/webauthn",
     "hellas-rpc/http-tracing",
 ]
-proof-verify = [
-    "block-view",
-    "dep:base64ct",
-    "dep:serde",
-    "dep:hex",
-    "dep:prost",
-    "dep:url",
-]
 indexer = [
     "chain-dir",
-    "block-view",
     "client",
     "dep:bytes",
     "dep:commonware-actor",
@@ -164,7 +153,7 @@ wasm-client = ["client-core", "hellas-wire/ws-wasm"]
 # durable work driver, while a chain client that only serves coins has no
 # use for either.
 work-watcher = [
-    "block-view",
+    "client-core",
     "dep:commonware-runtime",
     "dep:hellas-channel",
     "dep:tokio",

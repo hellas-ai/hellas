@@ -135,10 +135,8 @@ let
       executor-fetch = "-p hellas-executor";
       kernel = "-p hellas-kernel --all-features";
       chain-client-core = chain "client-core";
-      chain-proof-verify = chain "proof-verify";
       chain-full-node = chain "full-node";
       chain-test-support = chain "test-support,indexer-api";
-      chain-block-view = chain "block-view";
       chain-indexer = chain "indexer";
       chain-indexer-api = chain "indexer-api,integration-tests";
       chain-work-watcher = chain "work-watcher";

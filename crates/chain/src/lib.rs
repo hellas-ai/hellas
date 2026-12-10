@@ -14,7 +14,7 @@ pub mod config;
 mod consensus;
 #[cfg(feature = "domain")]
 pub mod domain;
-#[cfg(feature = "proof-verify")]
+#[cfg(feature = "client-core")]
 pub mod edge_index;
 #[cfg(any(feature = "indexer", feature = "validator"))]
 mod execution;
@@ -26,7 +26,7 @@ pub(crate) mod http_api;
 pub mod indexer_api;
 #[cfg(feature = "domain")]
 pub mod owner_proof;
-#[cfg(feature = "proof-verify")]
+#[cfg(feature = "client-core")]
 pub mod proof_verify;
 /// Portable documents for the compiled network and explicit local profiles.
 #[cfg(feature = "domain")]

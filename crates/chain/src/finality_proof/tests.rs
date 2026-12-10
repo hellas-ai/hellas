@@ -235,7 +235,6 @@ fn encoder_rejects_oversized_certificate_and_total_bytes() {
     assert_eq!(bytes.len(), MAX_FINALITY_PROOF_BYTES);
 }
 
-#[cfg(feature = "proof-verify")]
 #[test]
 fn descendant_finality_uses_the_certified_height_trust_and_checks_each_epoch() {
     use crate::proof_verify::{ProofBundle, ProofQuery, ProofVerifier};

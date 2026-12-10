@@ -156,11 +156,9 @@ let
     ) (cargoEnv rustToolchain);
     # Compile consumers without validator feature unification masking missing
     # module gates or imports used only by the indexer API.
-    #
-    # `client-core`, `proof-verify` and `block-view` enable each other
-    # (crates/chain/Cargo.toml), so this one client-core line also lints
-    # the finalized-block codec without a database or mempool: it fails if
-    # the codec grows a dependency back on the execution layer.
+    # The client-core line lints the light client, proof verifier and
+    # finalized-block codec without the execution layer: it fails if the
+    # codec grows a dependency back on a database or mempool.
     chain-features = mkCargo "check-chain-features" ''
       cargo clippy ${s.chain-client-core} --all-targets -- -D warnings
       cargo clippy ${s.chain-full-node} --all-targets -- -D warnings
