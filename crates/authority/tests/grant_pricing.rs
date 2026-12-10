@@ -66,6 +66,26 @@ fn products_and_sums_never_wrap_and_overflowing_settlement_is_exhausted() {
 }
 
 #[test]
+fn every_usage_meter_can_carry_its_own_rate() {
+    // Charge order: requests, input, output, device millis, money, cached, cache write.
+    let pricing = table(vec![
+        price(Meter::Requests, 1, 1),
+        price(Meter::InputTokens, 3, 1),
+        price(Meter::OutputTokens, 15, 1),
+        price(Meter::DeviceMillis, 1, 1000),
+        price(Meter::CachedInputTokens, 3, 10),
+        price(Meter::CacheWriteTokens, 375, 100),
+    ]);
+    assert_eq!(pricing.validate(), Ok(()));
+    let cold = Charge([1, 1000, 10, 0, 0, 0, 0]);
+    let written = Charge([1, 0, 10, 0, 0, 0, 1000]);
+    let warm = Charge([1, 0, 10, 0, 0, 1000, 0]);
+    assert_eq!(pricing.quote(cold), Ok(Some(1 + 3000 + 150)));
+    assert_eq!(pricing.quote(written), Ok(Some(1 + 3750 + 150)));
+    assert_eq!(pricing.quote(warm), Ok(Some(1 + 300 + 150)));
+}
+
+#[test]
 fn invalid_tables_are_refused_before_any_quote() {
     for pricing in [
         Pricing {
