@@ -13,7 +13,7 @@ and egress without an account applies only payment and quota.
 | # | Evidence | Payment | Quota | Health |
 |---|---|---|---|---|
 | 1 | vendor quota or credit code, or 402 | zero | no | account |
-| 2 | 401, or 403 with a credential code | zero | no | sign-in |
+| 2 | 401 or a verified vendor credential refusal at any status | zero | no | sign-in |
 | 3 | unreachable before a head | zero | no | upstream |
 | 4 | 429 | zero | no | account-model-retry |
 | 5 | 408, 5xx, 529 | zero | no | account-model |
@@ -33,5 +33,4 @@ terminal; only complete, ordered usage reports before the cut are billed.
 Usage that is missing, repeated, malformed or over its bound at a terminal
 is an accounting fault: it pays nothing and counts against the grant's
 unverified allowance. The seller signs every end-to-end response header
-except `set-cookie` and `set-cookie2`; framing and hop-by-hop headers describe
-its own connection.
+except cookie, credential, account and private Hellas fields. Connection options and hop-by-hop fields are excluded. Content-Length can describe the representation on HEAD or 304.

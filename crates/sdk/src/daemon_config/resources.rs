@@ -166,17 +166,12 @@ impl Document {
         if accounts.len() != self.budgets.len() {
             return Err("duplicate account budget".into());
         }
-        for (index, input) in inputs.into_iter().enumerate() {
+        for input in inputs {
             let backend = self
                 .backends
                 .get(&input.backend)
                 .ok_or("resource backend is missing")?;
-            resources.push(input.policy(
-                backend,
-                backends,
-                models,
-                index >= self.resources.len(),
-            )?);
+            resources.push(input.policy(backend, backends, models)?);
             accounts.entry(input.account).or_insert(ConfiguredBudget {
                 max_in_flight: u16::try_from(backend.max_in_flight.get())?.try_into()?,
                 limits: vec![],
@@ -198,14 +193,13 @@ impl Resource {
         if !matches!(backend.kind, BackendKind::Fetch { .. }) {
             return Err("expected a Fetch backend".into());
         }
-        self.policy(backend, &[], &Default::default(), false)
+        self.policy(backend, &[], &Default::default())
     }
     fn policy(
         &self,
         backend: &Backend,
         backends: &[hellas_gateway::BackendInfo],
         models: &hellas_gateway::router::Models,
-        model_route: bool,
     ) -> Result<GrantPolicy, crate::daemon::Error> {
         let (invocation_policy, backend_evaluator) = match (&self.kind, &backend.kind) {
             (ResourceKind::Model { package, rules }, BackendKind::Local { .. }) => {
@@ -272,29 +266,9 @@ impl Resource {
                     .into());
                 }
                 let mut policy = backend.fetch_policy()?;
-                let body_bytes = hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32;
-                let prepared_bytes = hellas_rpc::fetch::prepared_input_bytes(body_bytes);
-                if !model_route {
-                    policy.limits = Limits {
-                        max_upload_bytes: u64::from(prepared_bytes),
-                        max_output_bytes: 4 << 20,
-                        max_steps: 1,
-                        execution_timeout_ms: self.max_job_millis.get(),
-                    };
-                }
+                policy.limits.execution_timeout_ms = self.max_job_millis.get();
                 for admission in &mut policy.admissions {
                     if let Admission::Fetch { admission } = admission {
-                        if !model_route {
-                            admission.limits =
-                                hellas_rpc::protocol::invocation::fetch::FetchLimits {
-                                    max_request_body_bytes: body_bytes,
-                                    max_output_events: hellas_rpc::fetch::MAX_FETCH_OUTPUT_EVENTS
-                                        as u32,
-                                    max_spool_bytes: 8 << 20,
-                                    max_encoded_result_frame: 4 << 20,
-                                    max_encoded_prepared_input: prepared_bytes,
-                                };
-                        }
                         admission.resource = Some(Box::new(
                             hellas_rpc::protocol::invocation::fetch::SharedResource {
                                 resource: self.resource,

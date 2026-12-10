@@ -29,6 +29,12 @@ pub struct Encoded {
 }
 
 impl Seller {
+    pub fn requires_rewrite(&self, canonical: &CanonicalExecution) -> bool {
+        (self.dialect != Dialect::OpenaiResponses || self.quirks.contains(&Quirk::NoNamespaces))
+            && (canonical.tools.iter().any(|tool| tool.namespace.is_some())
+                || matches!(&canonical.input, crate::Input::Items(items) if items.iter().any(|item| matches!(item, InputItem::ToolCall { namespace: Some(_), .. }))))
+    }
+
     /// Encode `canonical` for this seller. `client` is the dialect the request
     /// arrived in, if any: only a request in the seller's own dialect may carry
     /// items and tools the canonical form keeps as vendor JSON. What the
@@ -72,7 +78,18 @@ impl Seller {
 impl Encoded {
     /// The decoder for the seller's response.
     pub fn decoder(self) -> Decoder {
-        let inner: Box<dyn StreamDecoder> = match self.dialect {
+        Decoder::new(self.dialect, self.names)
+    }
+}
+
+impl Decoder {
+    /// Read a same-protocol seller stream with unchanged tool names.
+    pub fn for_dialect(dialect: Dialect) -> Self {
+        Self::new(dialect, BTreeMap::new())
+    }
+
+    fn new(dialect: Dialect, names: BTreeMap<String, (String, String)>) -> Self {
+        let inner: Box<dyn StreamDecoder> = match dialect {
             Dialect::OpenaiChat => {
                 Box::<crate::openai::chat_completions::seller::Decoder>::default()
             }
@@ -83,7 +100,7 @@ impl Encoded {
         };
         Decoder {
             inner,
-            names: self.names,
+            names,
             namespaces: BTreeMap::new(),
         }
     }
@@ -99,12 +116,10 @@ pub(crate) trait StreamDecoder: Send {
 impl StreamDecoder for crate::openai::responses::decoder::ResponsesDecoder {
     fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
         self.push(bytes)
-            .map_err(|error| AdaptorError::invalid_response(error.to_string()))
     }
 
     fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
         self.finish()
-            .map_err(|error| AdaptorError::invalid_response(error.to_string()))
     }
 }
 

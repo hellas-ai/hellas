@@ -283,6 +283,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
+Existing `http_v1` contracts with request-selected egress keep their contract bytes and manifest ID. Fixed-endpoint contracts and old tagged resource policies must be reissued. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact

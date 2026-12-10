@@ -51,21 +51,6 @@ pub struct Format {
 }
 
 impl HttpTarget {
-    /// The format a request arriving in `client` is sent in: the client's
-    /// own when an operation accepts it, so it passes through, else the
-    /// first.
-    pub(crate) fn format(
-        &self,
-        client: Option<hellas_adaptors::seller::Dialect>,
-    ) -> Option<&Format> {
-        self.formats
-            .iter()
-            .find(|format| Some(format.seller.dialect) == client)
-            .or_else(|| self.formats.first())
-    }
-}
-
-impl HttpTarget {
     /// The Work Fetch job that sends `upstream` to this target.
     pub(crate) fn work(
         &self,
@@ -194,11 +179,11 @@ impl RouteExecution {
     pub async fn fetch(
         &self,
         selection: &mut crate::routing::Selection,
-        request: impl Fn(&str) -> Result<WorkFetchRequest, WorkGatewayError>,
+        mut request: impl FnMut(&str) -> Result<WorkFetchRequest, WorkGatewayError>,
     ) -> Result<crate::WorkFetchStream, WorkGatewayError> {
-        let request = &request;
-        execute(selection, |id, job| async move {
-            Ok(((), self.work.fetch(&id, job, request(&id)?)?))
+        execute(selection, |id, job| {
+            let prepared = request(&id);
+            async move { Ok(((), self.work.fetch(&id, job, prepared?)?)) }
         })
         .await
         .map(|(_, stream)| stream)
@@ -208,7 +193,7 @@ impl RouteExecution {
 // No presentation sees output until the shared failover boundary is resolved.
 async fn execute<T, E: Send + 'static, F>(
     selection: &mut crate::routing::Selection,
-    attempt: impl Fn(String, Arc<crate::jobs::Job>) -> F,
+    mut attempt: impl FnMut(String, Arc<crate::jobs::Job>) -> F,
 ) -> Result<(T, WorkOutputStream<E>), WorkGatewayError>
 where
     F: std::future::Future<Output = Result<(T, WorkOutputStream<E>), WorkGatewayError>>,

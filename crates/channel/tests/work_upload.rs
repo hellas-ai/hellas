@@ -726,6 +726,7 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
     store
         .commit(
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: client().sign(
                     hellas_channel::test_support::channel::job_consent(

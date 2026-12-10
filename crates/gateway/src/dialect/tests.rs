@@ -122,13 +122,20 @@ async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
 
 /// A seller whose operations accept each of `sellers`' formats in turn.
 async fn formats(sellers: Vec<Seller>, reply: String) -> (axum::Router, Arc<Vendor>) {
+    formats_with(sellers, reply, |_| {}).await
+}
+async fn formats_with(
+    sellers: Vec<Seller>,
+    reply: String,
+    configure: impl Fn(&mut HttpRoute),
+) -> (axum::Router, Arc<Vendor>) {
     let vendor = Arc::new(Vendor {
         reply,
         requests: Mutex::default(),
     });
     let route = |dialect| {
         let upstream = path(dialect);
-        HttpRoute {
+        let mut route = HttpRoute {
             path: upstream.into(),
             method: "POST".into(),
             url: format!("https://seller.example{upstream}"),
@@ -137,7 +144,9 @@ async fn formats(sellers: Vec<Seller>, reply: String) -> (axum::Router, Arc<Vend
             max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
             models: Some(vec!["m".into()]),
             operation: None,
-        }
+        };
+        configure(&mut route);
+        route
     };
     let route = crate::test_support::route(Presentation::Http {
         targets: [(
@@ -237,6 +246,10 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
             assert!(body.contains("Hello"), "{client} to {dialect:?}: {body}");
             let sent = sent(&vendor, dialect);
             assert_eq!(sent["model"], "m");
+            if *client == path(dialect) {
+                assert_eq!(&sent, request);
+                continue;
+            }
             assert_eq!(sent["stream"], true);
             match dialect {
                 Dialect::OpenaiChat => {
@@ -246,34 +259,6 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
                 Dialect::AnthropicMessages => {}
             }
         }
-    }
-    // The seller's own protocol is sent as it came, in its canonical shape,
-    // with the stream forced.
-    for (dialect, (client, request), expected) in [
-        (
-            Dialect::OpenaiChat,
-            &clients[0],
-            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                "stream": true, "stream_options": {"include_usage": true}}),
-        ),
-        (
-            Dialect::OpenaiResponses,
-            &clients[1],
-            json!({"model": "m", "input": [{"type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "hi"}]}],
-                "stream": true, "store": false}),
-        ),
-        (
-            Dialect::AnthropicMessages,
-            &clients[2],
-            json!({"model": "m", "max_tokens": 16,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
-                "stream": true}),
-        ),
-    ] {
-        let (app, vendor) = app(seller(dialect), hello(dialect)).await;
-        assert_eq!(post(app, client, request.clone()).await.0, 200);
-        assert_eq!(sent(&vendor, dialect), expected, "{dialect:?}");
     }
 }
 
@@ -546,4 +531,75 @@ async fn the_operation_in_the_clients_format_is_chosen() {
     let (status, body) = post(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
     assert_eq!(status, 200, "{body}");
     sent(&vendor, Dialect::OpenaiChat);
+}
+
+#[tokio::test]
+async fn same_protocol_preserves_raw_bytes_and_checks_beta_before_dispatch() {
+    use hellas_fetch::{
+        profile::Profile,
+        resource::{HeaderRule, HeaderValues, Operation},
+    };
+    let dialect = Dialect::AnthropicMessages;
+    let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+        let mut op = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        op.headers.push(HeaderRule {
+            name: "anthropic-beta".into(),
+            required: false,
+            values: HeaderValues::ListOf(vec!["allowed".into()]),
+        });
+        route.operation = Some(op);
+        route.tls = Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        });
+    })
+    .await;
+    let raw =
+        r#"{  "messages": [ { "role":"user","content":"hi" } ], "max_tokens":8, "model":"m" }"#;
+    for (beta, expected) in [("forbidden", 400), ("allowed", 200)] {
+        let request = Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .header("anthropic-beta", beta)
+            .body(Body::from(raw))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
+    let sent = vendor.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body().unwrap(), raw.as_bytes());
+    assert!(
+        sent[0]
+            .headers
+            .contains(&("anthropic-beta".into(), "allowed".into()))
+    );
+}
+
+#[tokio::test]
+async fn failed_translation_tries_the_next_signed_format_before_proposing() {
+    let (app, vendor) = formats(
+        vec![
+            seller(Dialect::OpenaiResponses),
+            seller(Dialect::AnthropicMessages),
+        ],
+        hello(Dialect::AnthropicMessages),
+    )
+    .await;
+    let (status, body) = post(
+        app,
+        "/v1/chat/completions",
+        json!({"model":"m","stop":["END"],"messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        sent(&vendor, Dialect::AnthropicMessages)["stop_sequences"],
+        json!(["END"])
+    );
 }

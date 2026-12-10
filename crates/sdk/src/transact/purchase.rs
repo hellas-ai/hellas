@@ -657,6 +657,7 @@ mod tests {
         fixture::commit(
             &mut store,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization: auth,
                 client_signature: fixture::client()
                     .sign(ready.channel().job_consent(work, Side::A)),

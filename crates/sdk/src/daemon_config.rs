@@ -194,18 +194,42 @@ impl Document {
     /// apart from the operations it serves: publishing a model on an upstream
     /// adds it to those operations but leaves the credentials where they were.
     pub fn retain_secrets(&mut self, previous: &Self) {
-        let (mut old, mut secrets) = previous.redacted();
+        let (old, mut secrets) = previous.redacted();
         let mut next = self.redacted().0;
-        for document in [&mut old, &mut next] {
-            for backend in document.backends.values_mut() {
-                if let BackendKind::Fetch {
-                    upstream: Upstream::Http { resource, .. },
+        for (id, backend) in &mut next.backends {
+            let Some(old_backend) = old.backends.get(id) else {
+                continue;
+            };
+            if let (
+                BackendKind::Fetch {
+                    upstream:
+                        Upstream::Http {
+                            resource: Some(before),
+                            ..
+                        },
                     ..
-                } = &mut backend.kind
-                    && let Some(resource) = resource
-                {
-                    for operation in &mut resource.operations {
-                        operation.models = None;
+                },
+                BackendKind::Fetch {
+                    upstream:
+                        Upstream::Http {
+                            resource: Some(after),
+                            ..
+                        },
+                    ..
+                },
+            ) = (&old_backend.kind, &mut backend.kind)
+            {
+                for (old_op, new_op) in before.operations.iter().zip(&mut after.operations) {
+                    if let Some(published) = &new_op.models
+                        && !published.is_empty()
+                        && old_op
+                            .models
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .all(|m| published.contains(m))
+                    {
+                        new_op.models.clone_from(&old_op.models);
                     }
                 }
             }

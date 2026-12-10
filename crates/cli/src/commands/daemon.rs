@@ -1553,6 +1553,14 @@ mod tests {
                 .fetch_policy(&doc.backends["account"])
                 .unwrap();
             assert_eq!(policy.http(), Some(http));
+            let store = tempfile::tempdir().unwrap();
+            hellas_authority::test_support::common_node::publish_fixed_price_offer(
+                store.path(),
+                policy.clone(),
+                policy.invocation_policy.clone(),
+            )
+            .await
+            .unwrap();
             let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
                 &policy.invocation_policy.admissions[..]
             else {
@@ -1565,7 +1573,10 @@ mod tests {
             let request = hellas_fetch::http::HttpFetchRequest {
                 url: format!("{}{}", http.origin, operation.path),
                 method: "POST".into(),
-                headers: vec![("content-type".into(), "application/json".into())],
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("accept-encoding".into(), "identity".into()),
+                ],
                 body_base64: base64::engine::general_purpose::STANDARD.encode(&body),
                 tls: http.tls.clone(),
                 max_response_bytes: operation.max_response_bytes,

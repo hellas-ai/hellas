@@ -1482,7 +1482,7 @@ async fn execute_paid_job(
     .await?;
     let mut purchase = purchase;
     let mut result = delivery
-        .collect(progress, accepted, purchase.as_deref_mut())
+        .collect(progress, accepted, None, purchase.as_deref_mut())
         .await?;
     result.credited_cumulative = pay_on(dialer, client, result.work_id).await?;
     if let Some(purchase) = purchase {
@@ -1621,6 +1621,7 @@ impl PaidDelivery {
         self,
         progress: Option<&hellas_channel::work::PaidProgress>,
         accepted: Option<&crate::transact::Accepted>,
+        observe: Option<&crate::execution::VerifiedExecution>,
         mut purchase: Option<&mut crate::transact::Purchase>,
     ) -> Result<PaidWorkResult> {
         let Self {
@@ -1689,17 +1690,32 @@ impl PaidDelivery {
             check_payment_window(client, work_id).await?;
             delivery.transcript.to_vec()
         };
+        let policy = ready.invocation_policy();
+        let selection = client
+            .with_state(|state| state.job_by_id(work_id).map(|job| job.selection))
+            .await?
+            .ok_or(PaidClientError::MissingState("accepted job"))?;
+        let facts = match selection {
+            Some(selected) => policy.accepted_fetch(&prepared, selected)?,
+            None => policy.admit(
+                &prepared,
+                &hellas_auth::PublicKey::Secp256k1(
+                    ready.channel().signer(hellas_kernel::Side::A).to_bytes(),
+                ),
+            )?,
+        };
         let verified = verify_transcript(
             &prepared,
-            ready.invocation_policy(),
-            &hellas_auth::PublicKey::Secp256k1(
-                ready.channel().signer(hellas_kernel::Side::A).to_bytes(),
-            ),
+            policy,
+            facts,
             &hellas_auth::PublicKey::Secp256k1(
                 ready.channel().signer(hellas_kernel::Side::B).to_bytes(),
             ),
             &transcript,
         )?;
+        if let Some(observe) = observe {
+            observe(policy, facts, &verified.output);
+        }
         let output = verified.output;
         if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) = output.outcome {
             client
@@ -1799,14 +1815,13 @@ async fn submit_retained_violation(
 fn verify_transcript(
     prepared: &PreparedInvocation,
     policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    caller: &hellas_auth::PublicKey,
+    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     provider: &hellas_auth::PublicKey,
     transcript: &[u8],
 ) -> Result<hellas_rpc::protocol::invocation::VerifiedOutput> {
-    let facts = policy.admit(prepared, caller)?;
     let events =
         hellas_channel::model::work::decode_transcript(transcript, facts.max_spool_bytes as usize)?;
-    Ok(prepared.verify_output(policy, caller, provider, &events)?)
+    Ok(prepared.verify_admitted_output(policy, facts, provider, &events)?)
 }
 
 pub(crate) fn check_request(

@@ -214,7 +214,10 @@ impl ExecutorHandle {
             .await?;
         #[cfg(feature = "compute")]
         let setup_entries = input.pure_setup_entries().clone();
+        let facts = input.facts();
         let (prepared, limits, content, admission) = input.into_parts_and_admission();
+        #[cfg(not(feature = "compute"))]
+        let _content = content;
         if prepared.request.runner_public_key != self.inner.config.producer_key.public_key() {
             return Err(BackendFault::caused_by(ExecutorError::PolicyDenied(
                 "invocation names a different provider".into(),
@@ -371,8 +374,19 @@ impl ExecutorHandle {
                             "execution deadline overflow".into(),
                         ))
                     })?;
-                self.run_fetch(prepared, limits, content, running, deadline, progress)
-                    .await
+                self.run_fetch(
+                    prepared,
+                    limits,
+                    facts.ok_or_else(|| {
+                        BackendFault::caused_by(ExecutorError::InvalidInput(
+                            "missing Fetch admission".into(),
+                        ))
+                    })?,
+                    running,
+                    deadline,
+                    progress,
+                )
+                .await
             }
         }
     }
@@ -380,10 +394,7 @@ impl ExecutorHandle {
         &self,
         prepared: PreparedInvocation,
         limits: Limits,
-        _content: (
-            hellas_store::content::LocalStore,
-            hellas_store::content::Scope,
-        ),
+        bounds: hellas_rpc::protocol::invocation::AdmissionFacts,
         running: Arc<RunningWork>,
         deadline: SystemTime,
         progress: Option<PaidProgress>,
@@ -402,10 +413,11 @@ impl ExecutorHandle {
             hellas_rpc::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
                 .map_err(|e| invalid(&e))?;
         let request = hellas_rpc::fetch::verify_input_events(&events).map_err(|e| invalid(&e))?;
-        let caller = request.caller_key;
-        let (admission, bounds, authority) = policy
-            .admit_fetch(&prepared, &caller)
-            .map_err(|e| invalid(&e))?;
+        let selection = bounds
+            .fetch()
+            .filter(|s| s.input == prepared.request.input)
+            .ok_or_else(|| invalid(&"missing accepted Fetch selection"))?;
+        let (admission, credentials) = selection.dispatch(&policy).map_err(|e| invalid(&e))?;
         let entry = self
             .inner
             .config
@@ -421,11 +433,7 @@ impl ExecutorHandle {
             request.body,
             request.input_commitment,
         )
-        .with_replace(
-            authority
-                .map(|authority| authority.replace)
-                .unwrap_or_default(),
-        );
+        .with_credentials(credentials);
         let session = entry
             .adaptor_factory
             .create(&call)
@@ -447,7 +455,7 @@ impl ExecutorHandle {
             .fail(FailureReason::ExecutionTimeout)
             .map_err(|e| invalid(&e))?;
         prepared
-            .verify_output(&policy, &caller, &key.public_key(), &failure)
+            .verify_admitted_output(&policy, bounds, &key.public_key(), &failure)
             .map_err(|e| invalid(&e))?;
         let failure_frame = hellas_rpc::canonical_dag_cbor(&failure[0])
             .map_err(|e| invalid(&e))?
@@ -561,7 +569,7 @@ impl ExecutorHandle {
         };
         let (_, events) = output.map_err(|e| invalid(&e))?;
         if prepared
-            .verify_output(&policy, &caller, &key.public_key(), &events)
+            .verify_admitted_output(&policy, bounds, &key.public_key(), &events)
             .is_err()
         {
             return OutputStream::resume(&prepared.request, key, published, budget)

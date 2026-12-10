@@ -30,6 +30,9 @@ pub const CREDENTIAL_HEADERS: &[&str] = &[
     "x-api-key",
     "api-key",
     "x-goog-api-key",
+    "openai-organization",
+    "openai-project",
+    "chatgpt-account-id",
 ];
 pub fn credential_header(name: &str) -> bool {
     CREDENTIAL_HEADERS
@@ -52,6 +55,34 @@ pub const UNSIGNED_RESPONSE_HEADERS: &[&str] = &[
     "set-cookie",
     "set-cookie2",
 ];
+
+/// Whether a response field may be attested. Connection options are taken
+/// from the original head, before its Connection fields are removed.
+pub fn attested_header(name: &str, private: &[String], connection: &[&str]) -> bool {
+    !UNSIGNED_RESPONSE_HEADERS.contains(&name)
+        && !credential_header(name)
+        && !name.starts_with("x-hellas-")
+        && !private.iter().any(|header| header == name)
+        && !connection
+            .iter()
+            .any(|option| name.eq_ignore_ascii_case(option.trim()))
+}
+
+pub fn check_signed_headers(
+    headers: &[(String, String)],
+    private: &[String],
+) -> Result<(), HttpRequestError> {
+    check_headers(headers, false)?;
+    if headers
+        .iter()
+        .any(|(name, _)| !attested_header(name, private, &[]))
+    {
+        return Err(HttpRequestError(
+            "private or connection-specific response header",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

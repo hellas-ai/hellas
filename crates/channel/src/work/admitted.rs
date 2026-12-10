@@ -10,6 +10,7 @@ use hellas_store::content::{LocalStore, Scope};
 pub struct Admitted<I = PreparedInvocation, A = WorkAdmission> {
     input: I,
     pure_setup_entries: std::collections::BTreeSet<String>,
+    facts: Option<AdmissionFacts>,
     limits: Limits,
     domain: CapacityDomain,
     content: (LocalStore, Scope),
@@ -40,6 +41,7 @@ impl<I> Admitted<I> {
         Self {
             input,
             pure_setup_entries: Default::default(),
+            facts: None,
             limits,
             domain,
             content,
@@ -60,6 +62,7 @@ impl<I> Admitted<I> {
         Ok(Admitted {
             input: self.input,
             pure_setup_entries: self.pure_setup_entries,
+            facts: self.facts,
             limits: self.limits,
             domain: self.domain,
             content: self.content,
@@ -69,7 +72,7 @@ impl<I> Admitted<I> {
 }
 
 impl Admitted<PreparedInvocation> {
-    pub(super) fn checked(
+    pub fn checked(
         input: PreparedInvocation,
         policy: &InvocationPolicy,
         facts: AdmissionFacts,
@@ -82,6 +85,7 @@ impl Admitted<PreparedInvocation> {
         Ok(Self {
             input,
             pure_setup_entries,
+            facts: Some(facts),
             limits: facts.limits,
             domain: facts.capacity_domain,
             content,
@@ -102,6 +106,9 @@ impl<I, A> Admitted<I, A> {
     }
     pub const fn limits(&self) -> &Limits {
         &self.limits
+    }
+    pub const fn facts(&self) -> Option<AdmissionFacts> {
+        self.facts
     }
     pub const fn capacity_domain(&self) -> CapacityDomain {
         self.domain

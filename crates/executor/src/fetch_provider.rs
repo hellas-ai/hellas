@@ -45,6 +45,8 @@ pub trait FetchProvider: Send + Sync + 'static {
     fn run(&self, request: PreparedFetchRequest) -> FetchProviderFuture<'_>;
 }
 
+use hellas_rpc::protocol::invocation::fetch::CredentialSelection;
+
 /// Caller-signed adaptor input bound into a Work input. It is never accepted by
 /// a [`FetchProvider`]; only a trusted adaptor can turn it into provider wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +57,7 @@ pub struct FetchCall {
     /// Commitment over the complete caller-signed input transcript.
     pub input_commitment: InputCommitment,
     /// Seller credential headers admission authorised for this request.
-    pub replace: Vec<String>,
+    pub credentials: Option<CredentialSelection>,
 }
 
 impl FetchCall {
@@ -70,14 +72,14 @@ impl FetchCall {
             method: method.into(),
             body,
             input_commitment,
-            replace: Vec::new(),
+            credentials: None,
         }
     }
 
     /// The seller credential headers the matched operation names.
     #[must_use]
-    pub fn with_replace(mut self, replace: Vec<String>) -> Self {
-        self.replace = replace;
+    pub fn with_credentials(mut self, credentials: Option<CredentialSelection>) -> Self {
+        self.credentials = credentials;
         self
     }
 }
@@ -93,7 +95,7 @@ pub struct PreparedFetchRequest {
     input_commitment: InputCommitment,
     /// The only seller credential headers the sender may resolve. Empty for
     /// generic egress.
-    pub replace: Vec<String>,
+    pub credentials: Option<CredentialSelection>,
 }
 
 impl PreparedFetchRequest {
@@ -104,7 +106,7 @@ impl PreparedFetchRequest {
             method: call.method.clone(),
             body,
             input_commitment: call.input_commitment,
-            replace: call.replace.clone(),
+            credentials: call.credentials.clone(),
         }
     }
 

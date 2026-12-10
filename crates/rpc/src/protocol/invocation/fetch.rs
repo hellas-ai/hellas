@@ -227,18 +227,104 @@ pub struct SharedResource {
     pub terms: hellas_fetch::HttpResource,
 }
 
-/// What admission authorised for dispatch: the one resource operation the
-/// signed request matched. Generic egress has none, so it can never resolve
-/// a seller credential.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchAuthority {
+/// Immutable reference into the accepted invocation policy. Model identities
+/// are digests so an open catalogue never journals buyer-supplied text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchSelection {
+    pub terms: crate::ContentId,
+    pub input: crate::ContentId,
+    pub admission: usize,
+    pub product: FetchProduct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FetchProduct {
+    Generic,
+    Resource {
+        operation: usize,
+        model: Option<crate::ContentId>,
+        output_cap: u64,
+        request_bytes: u64,
+    },
+}
+
+/// Credential authority obtained from the signed resource before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CredentialSelection {
     pub resource: hellas_auth::authority::ResourceId,
     pub operation: usize,
-    /// The seller's credential headers this request may carry.
     pub replace: Vec<String>,
-    pub profile: Option<hellas_fetch::profile::Profile>,
-    /// The output tokens the request may generate; zero when unmetered.
-    pub output_cap: u64,
+    pub private: Vec<String>,
+}
+
+impl FetchSelection {
+    /// Recover precisely the private header authority carried to the HTTP sender.
+    pub fn dispatch<'a>(
+        &self,
+        policy: &'a super::InvocationPolicy,
+    ) -> Result<(&'a FetchAdmission, Option<CredentialSelection>), CanonicalDecodeError> {
+        let (admission, op) = self.resolve(policy)?;
+        let credentials = match (self.product, admission.resource.as_ref(), op) {
+            (FetchProduct::Generic, None, None) => None,
+            (FetchProduct::Resource { operation, .. }, Some(resource), Some(op)) => {
+                Some(CredentialSelection {
+                    resource: resource.resource,
+                    operation,
+                    replace: op.replace.clone(),
+                    private: resource.terms.private_headers(),
+                })
+            }
+            _ => return Err(error("inconsistent Fetch product")),
+        };
+        Ok((admission, credentials))
+    }
+    pub fn commitment(self) -> Result<hellas_auth::Digest, CanonicalDecodeError> {
+        Ok(hellas_auth::hash_tuple(
+            "hellas.work.fetch-selection.v1",
+            &[&encode(&self)?],
+        ))
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        policy: &'a super::InvocationPolicy,
+    ) -> Result<
+        (
+            &'a FetchAdmission,
+            Option<&'a hellas_fetch::resource::Operation>,
+        ),
+        CanonicalDecodeError,
+    > {
+        if self.terms != crate::ContentId::hash(&policy.canonical_bytes()?) {
+            return Err(error("selected Fetch policy digest mismatch"));
+        }
+        let Some(super::Admission::Fetch { admission }) = policy.admissions.get(self.admission)
+        else {
+            return Err(error("unknown Fetch admission"));
+        };
+        let op = match (self.product, &admission.resource) {
+            (FetchProduct::Generic, None) => None,
+            (FetchProduct::Resource { operation, .. }, Some(resource)) => Some(
+                resource
+                    .terms
+                    .operations
+                    .get(operation)
+                    .ok_or_else(|| error("unknown Fetch operation"))?,
+            ),
+            _ => return Err(error("selected Fetch product differs from its terms")),
+        };
+        Ok((admission, op))
+    }
+    pub fn metered(self) -> Option<(u64, u64)> {
+        match self.product {
+            FetchProduct::Resource {
+                output_cap,
+                request_bytes,
+                ..
+            } if output_cap > 0 => Some((output_cap, request_bytes)),
+            _ => None,
+        }
+    }
 }
 
 /// A signed Fetch request its admission accepted, and what it authorised.
@@ -246,7 +332,7 @@ pub struct FetchAuthority {
 #[derive(Clone, Debug)]
 pub struct Admitted {
     pub input: crate::fetch::FetchInput,
-    pub authority: Option<FetchAuthority>,
+    pub product: FetchProduct,
 }
 
 // One canonical spelling survives the internally tagged admission's serde buffer.
@@ -407,22 +493,20 @@ pub(super) fn check_request(
     }
     let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
         .map_err(|e| error(e.to_string()))?;
-    let authority = match &admission.resource {
+    let product = match &admission.resource {
         Some(resource) => {
-            let selected = resource
-                .terms
-                .select(&request)
-                .map_err(|e| error(e.to_string()))?;
-            let operation = &resource.terms.operations[selected.operation];
-            Some(FetchAuthority {
-                resource: resource.resource,
+            let selected = resource.terms.select(&request)?;
+            FetchProduct::Resource {
                 operation: selected.operation,
-                replace: operation.replace.clone(),
-                profile: operation.profile.clone(),
+                model: selected
+                    .model
+                    .as_ref()
+                    .map(|m| crate::ContentId::hash(m.as_bytes())),
                 output_cap: selected.output_cap,
-            })
+                request_bytes: selected.request_bytes,
+            }
         }
-        None => None,
+        None => FetchProduct::Generic,
     };
     if let FetchRoutePolicy::OpenFetch {
         require_spki_pin,
@@ -446,7 +530,7 @@ pub(super) fn check_request(
             return Err(error("Fetch response bound exceeds deliverable output"));
         }
     }
-    Ok(Admitted { input, authority })
+    Ok(Admitted { input, product })
 }
 
 pub const RESPONSE_EVENTS: &str = "response.events";
@@ -497,30 +581,11 @@ pub fn decode_output(
     if !output.is_success() {
         return Err(error("failed Fetch has no complete response"));
     }
-    let [artifact] = output.artifacts.as_slice() else {
-        return Err(error("Fetch output requires its response events artifact"));
-    };
-    if artifact.name != RESPONSE_EVENTS || artifact.format != RESPONSE_EVENTS_FORMAT {
-        return Err(error("Fetch response artifact identity mismatch"));
-    }
-    let mut remaining = artifact.bytes.as_bytes();
-    let mut events = Vec::new();
-    while !remaining.is_empty() {
-        let header = remaining
-            .get(..4)
-            .ok_or_else(|| error("truncated Fetch event length"))?;
-        let len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
-        remaining = &remaining[4..];
-        let payload = remaining
-            .get(..len)
-            .ok_or_else(|| error("truncated Fetch event body"))?;
-        crate::fetch::decode_fetch_event_payload(payload).map_err(|e| error(e.to_string()))?;
-        events.push(payload.to_vec());
-        remaining = &remaining[len..];
-        if events.len() >= crate::fetch::MAX_FETCH_OUTPUT_EVENTS {
-            return Err(error("Fetch response event bound exceeded"));
-        }
-    }
+    let events = response_frames(output)?
+        .payloads
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
     let (domain, terminal): (String, JsonBytes) =
         crate::protocol::value::decode_canonical_dag_cbor(output.metadata.as_bytes())?;
     domain_is(&domain, OUTPUT_DOMAIN)?;
@@ -530,42 +595,141 @@ pub fn decode_output(
         *provider, events, terminal.0,
     ))
 }
+/// Complete event payloads from an authenticated output, with the partial final
+/// frame still counted against a failed execution's byte and event bounds.
+#[cfg(feature = "fetch")]
+pub struct ResponseFrames<'a> {
+    pub payloads: Vec<&'a [u8]>,
+    count: usize,
+    payload_bytes: u64,
+}
+
+#[cfg(feature = "fetch")]
+pub fn response_frames(
+    output: &super::output::InvocationOutput,
+) -> Result<ResponseFrames<'_>, CanonicalDecodeError> {
+    let mut frames = ResponseFrames {
+        payloads: Vec::new(),
+        count: 0,
+        payload_bytes: 0,
+    };
+    let bytes = match output.artifacts.as_slice() {
+        [] if !output.is_success() => return Ok(frames),
+        [artifact]
+            if artifact.name == RESPONSE_EVENTS && artifact.format == RESPONSE_EVENTS_FORMAT =>
+        {
+            artifact.bytes.as_bytes()
+        }
+        _ => return Err(error("Fetch response artifact identity mismatch")),
+    };
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        frames.count += 1;
+        if frames.count >= crate::fetch::MAX_FETCH_OUTPUT_EVENTS {
+            return Err(error("Fetch response event bound exceeded"));
+        }
+        let Some((header, rest)) = remaining.split_first_chunk::<4>() else {
+            if output.is_success() {
+                return Err(error("truncated Fetch event length"));
+            }
+            break;
+        };
+        let len = u32::from_be_bytes(*header) as usize;
+        frames.payload_bytes += len.min(rest.len()) as u64;
+        if frames.payload_bytes > crate::fetch::MAX_FETCH_OUTPUT_PAYLOAD_BYTES as u64 {
+            return Err(error("Fetch response payload bound exceeded"));
+        }
+        let Some((payload, next)) = rest.split_at_checked(len) else {
+            if output.is_success() {
+                return Err(error("truncated Fetch event body"));
+            }
+            break;
+        };
+        crate::fetch::decode_fetch_event_payload(payload).map_err(|e| error(e.to_string()))?;
+        frames.payloads.push(payload);
+        remaining = next;
+    }
+    Ok(frames)
+}
+/// The complete verified HTTP events of a success or a signed failure prefix.
+#[cfg(feature = "fetch")]
+pub fn http_events(
+    output: &super::output::InvocationOutput,
+) -> Result<
+    impl Iterator<Item = Result<hellas_fetch::http::HttpResponseEvent, CanonicalDecodeError>>,
+    CanonicalDecodeError,
+> {
+    Ok(response_frames(output)?
+        .payloads
+        .into_iter()
+        .map(|payload| {
+            match crate::fetch::decode_fetch_event_payload(payload)
+                .map_err(|e| error(e.to_string()))?
+            {
+                crate::output::OutputEvent::Adaptor(crate::output::AdaptorEvent::Http(http)) => {
+                    Ok(http)
+                }
+                _ => Err(error("non-HTTP event in a Fetch response")),
+            }
+        }))
+}
+
+#[cfg(feature = "fetch")]
+pub fn ending(output: &super::output::InvocationOutput) -> hellas_fetch::outcome::Ending {
+    use super::output::{FailureReason, Outcome};
+    use hellas_fetch::outcome::Ending;
+    match output.outcome {
+        Outcome::Succeeded => Ending::Complete,
+        Outcome::Failed(FailureReason::CallerLimit) => Ending::CallerLimit,
+        Outcome::Failed(FailureReason::Unavailable) => Ending::Unreachable,
+        Outcome::Failed(_) => Ending::Failed,
+    }
+}
 #[cfg(feature = "fetch")]
 pub fn validate_failed_output(
+    prepared: &super::PreparedInvocation,
     admission: &FetchAdmission,
     max_output_bytes: u64,
     output: &super::output::InvocationOutput,
 ) -> Result<(), CanonicalDecodeError> {
-    if output.artifacts.is_empty() {
-        return Ok(());
-    }
-    let [artifact] = output.artifacts.as_slice() else {
-        return Err(error("failed Fetch has unexpected response artifacts"));
-    };
-    if artifact.name != RESPONSE_EVENTS || artifact.format != RESPONSE_EVENTS_FORMAT {
-        return Err(error("failed Fetch response artifact identity mismatch"));
-    }
-    let mut remaining = artifact.bytes.as_bytes();
-    let mut events = 0usize;
-    let mut payload_bytes = 0u64;
-    // A failed live stream can end midway through the last event frame.
-    while !remaining.is_empty() {
-        events += 1;
-        let Some(header) = remaining.get(..4) else {
-            break;
-        };
-        let len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
-        remaining = &remaining[4..];
-        let available = len.min(remaining.len());
-        payload_bytes += available as u64;
-        remaining = &remaining[available..];
-    }
-    if events.saturating_add(1) > admission.limits.max_output_events as usize
-        || events.saturating_add(1) > crate::fetch::MAX_FETCH_OUTPUT_EVENTS
-        || payload_bytes > max_output_bytes
-        || payload_bytes > crate::fetch::MAX_FETCH_OUTPUT_PAYLOAD_BYTES as u64
+    let frames = response_frames(output)?;
+    if frames.count.saturating_add(1) > admission.limits.max_output_events as usize
+        || frames.payload_bytes > max_output_bytes
     {
         return Err(error("failed Fetch prefix exceeds its output bounds"));
+    }
+    let private = admission
+        .resource
+        .as_ref()
+        .map(|r| r.terms.private_headers())
+        .unwrap_or_default();
+    let cap = signed_http_request(prepared)?.max_response_bytes as usize;
+    let mut body_bytes = 0usize;
+    let mut has_head = false;
+    for payload in frames.payloads {
+        use crate::output::{AdaptorEvent, OutputEvent};
+        use hellas_fetch::http::HttpResponseEvent;
+        match crate::fetch::decode_fetch_event_payload(payload).map_err(|e| error(e.to_string()))? {
+            OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                status,
+                headers,
+            })) if !has_head && (200..600).contains(&status) => {
+                hellas_fetch::http::check_signed_headers(&headers, &private)
+                    .map_err(|e| error(e.to_string()))?;
+                has_head = true;
+            }
+            OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64 }))
+                if has_head =>
+            {
+                let bytes =
+                    hellas_fetch::http::decode_base64(&base64).map_err(|e| error(e.to_string()))?;
+                body_bytes = body_bytes.saturating_add(bytes.len());
+                if bytes.is_empty() || body_bytes > cap {
+                    return Err(error("failed HTTP body outside signed size bounds"));
+                }
+            }
+            _ => return Err(error("invalid failed HTTP prefix")),
+        }
     }
     Ok(())
 }
@@ -602,14 +766,30 @@ pub fn validate_output(
     ) {
         return Err(error("cancelled Fetch is not a successful result"));
     }
-    let input_artifact = &prepared.input.artifacts[0];
+    let request = signed_http_request(prepared)?;
+    let private = admission
+        .resource
+        .as_ref()
+        .map(|r| r.terms.private_headers())
+        .unwrap_or_default();
+    crate::http_fetch::HttpFetchResponse::from_resource_output(&request, &response, &private)
+        .map_err(|e| error(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(feature = "fetch")]
+fn signed_http_request(
+    prepared: &super::PreparedInvocation,
+) -> Result<hellas_fetch::http::HttpFetchRequest, CanonicalDecodeError> {
+    let input_artifact = prepared
+        .input
+        .artifacts
+        .first()
+        .ok_or_else(|| error("missing signed Fetch input"))?;
     let input_events: Vec<crate::InputEventEnvelope> =
         crate::protocol::value::decode_canonical_dag_cbor(input_artifact.bytes.as_bytes())?;
     let input =
         crate::fetch::verify_input_events(&input_events).map_err(|e| error(e.to_string()))?;
-    let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
-        .map_err(|e| error(e.to_string()))?;
-    crate::http_fetch::HttpFetchResponse::from_output(&request, &response)
-        .map_err(|e| error(e.to_string()))?;
-    Ok(())
+    hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
+        .map_err(|e| error(e.to_string()))
 }

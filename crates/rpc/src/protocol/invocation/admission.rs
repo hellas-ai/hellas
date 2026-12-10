@@ -1,9 +1,7 @@
 //! Application checks exposed to funding code as neutral resource facts.
 use super::{
     Admission, CapacityDomain, InvocationPolicy, Limits, MAX_INVOCATION_BYTES, PreparedInvocation,
-    compute, error,
-    fetch::{FetchAdmission, FetchAuthority},
-    output,
+    compute, error, fetch::FetchProduct, output,
 };
 use crate::protocol::value::CanonicalDecodeError;
 use crate::{ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, Retention};
@@ -11,6 +9,7 @@ use hellas_auth::PublicKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionFacts {
+    pub(super) fetch: Option<super::fetch::FetchSelection>,
     pub limits: Limits,
     pub capacity_domain: CapacityDomain,
     pub retention: Retention,
@@ -21,6 +20,10 @@ pub struct AdmissionFacts {
     pub max_transcript_payload_bytes: u64,
 }
 impl AdmissionFacts {
+    pub const fn fetch(&self) -> Option<super::fetch::FetchSelection> {
+        self.fetch
+    }
+
     fn for_admission(admission: &Admission, limits: Limits) -> Result<Self, CanonicalDecodeError> {
         let hard = MAX_INVOCATION_BYTES as u64;
         let (input, frame, spool, events, payload) = match admission {
@@ -49,6 +52,7 @@ impl AdmissionFacts {
         };
         let spool = spool.min(hard);
         Ok(Self {
+            fetch: None,
             limits,
             capacity_domain: admission.capacity_domain(),
             retention: admission.retention(),
@@ -176,7 +180,7 @@ impl InvocationPolicy {
         &'a self,
         prepared: &PreparedInvocation,
         caller: &PublicKey,
-    ) -> Result<Vec<(&'a Admission, Option<FetchAuthority>)>, CanonicalDecodeError> {
+    ) -> Result<Vec<(&'a Admission, Option<FetchProduct>)>, CanonicalDecodeError> {
         prepared.validate()?;
         if prepared.application_policy.as_bytes() != self.canonical_bytes()?.as_slice() {
             return Err(error(
@@ -210,7 +214,7 @@ impl InvocationPolicy {
                                 self.limits.max_output_bytes,
                                 caller,
                             )
-                            .map(|admitted| admitted.authority)
+                            .map(|admitted| Some(admitted.product))
                         }
                         #[cfg(not(feature = "fetch"))]
                         {
@@ -244,32 +248,42 @@ impl InvocationPolicy {
         prepared: &PreparedInvocation,
         caller: &PublicKey,
     ) -> Result<AdmissionFacts, CanonicalDecodeError> {
-        self.facts(
-            self.matching_inputs(prepared, caller)?
-                .into_iter()
-                .map(|(admission, _)| admission),
-        )
+        use super::fetch::FetchSelection;
+        let matches = self.matching_inputs(prepared, caller)?;
+        let mut facts = self.facts(matches.iter().map(|(a, _)| *a))?;
+        if let [(entry, Some(product))] = matches.as_slice() {
+            let admission = self
+                .admissions
+                .iter()
+                .position(|a| a == *entry)
+                .ok_or_else(|| error("unknown admission"))?;
+            facts.fetch = Some(FetchSelection {
+                admission,
+                terms: ContentId::hash(prepared.application_policy.as_bytes()),
+                input: prepared.request.input,
+                product: *product,
+            });
+        }
+        Ok(facts)
     }
-    /// The one Fetch admission a signed request matched, its bounds, and the
-    /// operation it authorised.
-    pub fn admit_fetch(
+    /// Restore a selection from a validated funding journal. The journal checks
+    /// the co-signed authorization and the original prepared-input digest.
+    pub fn accepted_fetch(
         &self,
         prepared: &PreparedInvocation,
-        caller: &PublicKey,
-    ) -> Result<(&FetchAdmission, AdmissionFacts, Option<FetchAuthority>), CanonicalDecodeError>
-    {
-        let [(admission, authority)] = self
-            .matching_inputs(prepared, caller)?
-            .try_into()
-            .map_err(|_: Vec<_>| error("invocation application is unknown or not admitted"))?;
-        let Admission::Fetch { admission: fetch } = admission else {
-            return Err(error("invocation is not Fetch"));
-        };
-        Ok((
-            fetch,
-            AdmissionFacts::for_admission(admission, self.limits)?,
-            authority,
-        ))
+        selection: super::fetch::FetchSelection,
+    ) -> Result<AdmissionFacts, CanonicalDecodeError> {
+        prepared.validate()?;
+        selection.resolve(self)?;
+        if selection.input != prepared.request.input
+            || prepared.application_policy.as_bytes() != self.canonical_bytes()?
+        {
+            return Err(error("accepted Fetch selection is for a different request"));
+        }
+        let mut facts =
+            AdmissionFacts::for_admission(&self.admissions[selection.admission], self.limits)?;
+        facts.fetch = Some(selection);
+        Ok(facts)
     }
 }
 impl PreparedInvocation {
@@ -280,8 +294,30 @@ impl PreparedInvocation {
         provider: &PublicKey,
         events: &[OutputEventEnvelope],
     ) -> Result<VerifiedOutput, CanonicalDecodeError> {
-        let matching = policy.matching_inputs(self, caller)?;
-        let capture = policy.facts(matching.iter().map(|(admission, _)| *admission))?;
+        let facts = policy.admit(self, caller)?;
+        self.verify_admitted_output(policy, facts, provider, events)
+    }
+
+    /// Verify the result against facts obtained from admission or a validated journal.
+    pub fn verify_admitted_output(
+        &self,
+        policy: &InvocationPolicy,
+        capture: AdmissionFacts,
+        provider: &PublicKey,
+        events: &[OutputEventEnvelope],
+    ) -> Result<VerifiedOutput, CanonicalDecodeError> {
+        self.validate()?;
+        let matching = if let Some(selected) = capture.fetch {
+            if selected.input != self.request.input {
+                return Err(error("Fetch admission input mismatch"));
+            }
+            selected.resolve(policy)?;
+            vec![&policy.admissions[selected.admission]]
+        } else if capture.capacity_domain == CapacityDomain::Gpu {
+            policy.candidates_for(self.manifest()).collect()
+        } else {
+            return Err(error("missing verified Fetch selection"));
+        };
         // Bound retained input before encoding a second representation of it.
         let retained = events.iter().try_fold(0usize, |sum, event| {
             event
@@ -303,7 +339,7 @@ impl PreparedInvocation {
             capture.max_transcript_payload_bytes as usize,
         )?;
         let mut accepted = false;
-        for (admission, _) in matching {
+        for admission in matching {
             let facts = AdmissionFacts::for_admission(admission, policy.limits)?;
             if facts.check_events(events, &transcript_bytes).is_err() {
                 continue;
@@ -332,6 +368,7 @@ impl PreparedInvocation {
                             )
                         } else {
                             super::fetch::validate_failed_output(
+                                self,
                                 _admission,
                                 policy.limits.max_output_bytes,
                                 &output,

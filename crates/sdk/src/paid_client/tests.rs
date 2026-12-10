@@ -146,20 +146,32 @@ async fn paid_image_burst_is_verified_and_delivered() {
         .unwrap();
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
     assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
-    let verified =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &transcript).unwrap();
+    let verified = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &transcript,
+    )
+    .unwrap();
     assert_eq!(verified.output, expected);
 
     let limit = policy.admit(&prepared, &caller).unwrap().max_spool_bytes as usize;
     let oversized = vec![0; limit + 1];
-    let error =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &oversized).unwrap_err();
+    let error = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &oversized,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("over the authorized limit"));
     assert!(
         verify_transcript(
             &prepared,
             &policy,
-            &caller,
+            policy.admit(&prepared, &caller).unwrap(),
             &ProducerSigningKey::from_secret_bytes([3; 32])
                 .unwrap()
                 .public_key(),
@@ -258,22 +270,34 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
     assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
     assert_eq!(
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &transcript)
-            .unwrap()
-            .output,
+        verify_transcript(
+            &prepared,
+            &policy,
+            policy.admit(&prepared, &caller).unwrap(),
+            &key.public_key(),
+            &transcript
+        )
+        .unwrap()
+        .output,
         expected,
     );
 
     let limit = policy.admit(&prepared, &caller).unwrap().max_spool_bytes as usize;
     let oversized = vec![0; limit + 1];
-    let error =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &oversized).unwrap_err();
+    let error = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &oversized,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("over the authorized limit"));
     assert!(
         verify_transcript(
             &prepared,
             &policy,
-            &caller,
+            policy.admit(&prepared, &caller).unwrap(),
             &ProducerSigningKey::from_secret_bytes([3; 32])
                 .unwrap()
                 .public_key(),

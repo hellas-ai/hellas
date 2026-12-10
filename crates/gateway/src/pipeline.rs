@@ -91,7 +91,6 @@ pub(super) async fn buffered(
     if let Some(accepted) = completed.accepted {
         response.extensions_mut().insert(accepted);
     }
-    selected.observe(response.status().as_u16(), response.headers());
     response
 }
 

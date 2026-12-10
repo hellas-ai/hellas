@@ -149,7 +149,7 @@ async fn handle(
     })
     .instrument(observed.span.clone())
     .await;
-    let (accepted, status, headers, first, mut events) = match result {
+    let opened = match result {
         Ok(value) => value,
         Err(failure) => {
             let error = BackendError::from(failure);
@@ -182,11 +182,23 @@ async fn handle(
     };
     let backend = selected.backend.as_deref().unwrap_or("");
     let route = &state.targets[backend].route;
+    relay(opened, &selected, route, &parts.method, observed)
+}
+
+pub(super) fn relay(
+    opened: Opened,
+    selected: &routing::Selection,
+    route: &crate::HttpRoute,
+    method: &axum::http::Method,
+    mut observed: observation::Observation,
+) -> Response {
+    let (accepted, status, headers, first, mut events) = opened;
+    let backend = selected.backend.as_deref().unwrap_or("");
     let max_response_bytes = route.max_response_bytes;
     observed.backend(backend, selected.affinity);
     observed.bind_response(selected.response_binding(&route.path));
     observed.status(status);
-    let representation_length = if parts.method == axum::http::Method::HEAD || status == 304 {
+    let representation_length = if method == axum::http::Method::HEAD || status == 304 {
         headers
             .iter()
             .find(|(name, _)| name == "content-length")
@@ -206,8 +218,7 @@ async fn handle(
             .get("content-encoding")
             .and_then(|value| value.to_str().ok()),
     );
-    selected.observe(status, &headers);
-    if parts.method == axum::http::Method::HEAD || status == 204 || status == 304 {
+    if method == axum::http::Method::HEAD || status == 204 || status == 304 {
         let First::End(transcript) = first else {
             observed.status(502);
             return json_error(StatusCode::BAD_GATEWAY, "invalid bodyless HTTP completion");
@@ -327,7 +338,7 @@ pub(crate) type Opened = (
 pub(crate) async fn open(
     paid: &crate::route::RouteExecution,
     selection: &mut routing::Selection,
-    request: impl Fn(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
+    request: impl FnMut(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
 ) -> Result<Opened, HttpOpenError> {
     let mut stream = paid.fetch(selection, request).await?;
     let accepted = super::accepted(&mut stream).await;

@@ -11,8 +11,6 @@ use hellas_auth::authority::ResourceId;
 /// Why the owner may not publish or keep a paid Fetch offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PaidResourceError {
-    #[error("a paid Fetch offer must name a configured shared resource")]
-    Unbound,
     #[error("a paid Fetch offer must carry exactly its resource's current terms")]
     Mismatch,
     #[error("a paid offer's response cap exceeds what its output bound can deliver")]
@@ -41,10 +39,10 @@ impl State {
             let Admission::Fetch { admission } = entry else {
                 continue;
             };
-            let binding = admission
-                .resource
-                .as_ref()
-                .ok_or(PaidResourceError::Unbound)?;
+            let Some(binding) = &admission.resource else {
+                // The operator signed the generic product's egress policy.
+                continue;
+            };
             self.catalogue()
                 .find(|resource| resource.resource == binding.resource)
                 .filter(|resource| resource.invocation_policy == *paid)

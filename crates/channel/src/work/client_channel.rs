@@ -106,12 +106,7 @@ impl ClientService {
             .state()
             .job_by_id(work_id)
             .ok_or(DeliverError::NoSuchJob)?;
-        crate::job::check_paid_input(
-            ready.channel(),
-            job.authorization(),
-            ready.invocation_policy(),
-            input,
-        )?;
+        endpoint.state().accepted_facts(job, input)?;
         endpoint.store.restore_client_input(
             work_id,
             input.canonical_bytes().map_err(PaidWorkError::from)?,

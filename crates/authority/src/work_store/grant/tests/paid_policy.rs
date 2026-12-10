@@ -1,55 +1,14 @@
 use super::*;
 use crate::test_support::common_node::{NoBackend, WorkAdmin};
-use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_private::StoreLocation;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchAdmission};
 use std::sync::Arc;
 use {
-    crate::model::grant::admin::WorkControlCommand,
-    hellas_channel::model::paid_policy::OfferPolicy,
-    hellas_channel::model::paid_policy::PaidPolicy,
+    crate::model::grant::admin::WorkControlCommand, hellas_channel::model::paid_policy::PaidPolicy,
 };
 
 fn paid() -> PaidPolicy {
-    use hellas_channel::model::paid_policy::{OneWayTerms, Stake};
-    use hellas_kernel::ChannelTiming;
-    let [a, b] = OneWayTerms {
-        price: 10,
-        jobs: 10,
-        buyer: Stake {
-            deposit: 101,
-            understate: 101,
-            miss: 0,
-        },
-        provider: Stake::default(),
-        violation: 0,
-    }
-    .sides()
-    .unwrap();
-    PaidPolicy {
-        timing: ChannelTiming {
-            admission: 1,
-            dispatch: 4,
-            delivery: 2,
-            grace: 6,
-            response: 8,
-            filing: 0,
-            evidence: 0,
-        }
-        .into(),
-        channel_policy: PaidChannelPolicy::one_way(40, 40),
-        invocation_policy: policy().invocation_policy,
-        fixed_price: 10,
-        offers: OfferPolicy {
-            fee_payer: OneWayTerms::FEE_PAYER,
-            a,
-            b,
-            channel_lifetime_blocks: 200,
-            max_open_offers: 2,
-            min_response_wait_ms: 7_500,
-            redelegate_payout: true,
-        },
-    }
+    crate::test_support::common_node::fixed_price_offer(policy().invocation_policy)
 }
 
 #[test]
@@ -141,16 +100,6 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
             hellas_auth::authority::AuthorityError::StepUp
         ))
     ));
-    // An offer must name the resource it sells.
-    let mut unbound = paid();
-    unbound.invocation_policy = policy().invocation_policy;
-    fetch_admission(&mut unbound.invocation_policy).resource = None;
-    assert!(
-        node.reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(unbound))
-            .await
-            .is_err()
-    );
-    assert!(node.paid_policy().await.unwrap().is_none());
     admin.command(command(0)).await.unwrap();
     let first = node.paid_policy().await.unwrap().unwrap();
     assert_eq!(first.policy, paid());
@@ -265,28 +214,17 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
     assert_eq!(reopened.state().paid_policy(), Some(&current));
 }
 
-async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicy) -> NodeStoreError {
+async fn publish(
+    resource: GrantPolicy,
+    invocation_policy: InvocationPolicy,
+) -> Result<(), NodeStoreError> {
     let dir = tempfile::tempdir().unwrap();
-    let (store, secret) = setup_with_credential(dir.path()).await;
-    let service = crate::grant_service::GrantService::new(
-        store,
-        Arc::new(principal(2).1),
-        NoBackend,
-        vec![],
-        hellas_channel::test_support::context(),
-        crate::test_support::content_store(dir.path()).await,
+    crate::test_support::common_node::publish_fixed_price_offer(
+        dir.path(),
+        resource,
+        invocation_policy,
     )
-    .unwrap();
-    let admin = WorkAdmin::new(service.clone(), &secret, vec![resource]).await;
-    let mut offer = paid();
-    offer.invocation_policy = invocation_policy;
-    let error = service
-        .node()
-        .reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(offer))
-        .await
-        .unwrap_err();
-    assert!(service.node().paid_policy().await.unwrap().is_none());
-    error
+    .await
 }
 
 fn fetch_admission(policy: &mut InvocationPolicy) -> &mut FetchAdmission {
@@ -301,14 +239,59 @@ fn fetch_admission(policy: &mut InvocationPolicy) -> &mut FetchAdmission {
 }
 
 #[tokio::test]
-async fn a_paid_fetch_offer_must_name_its_resource() {
+async fn generic_paid_egress_needs_no_resource_credential() {
     let mut generic = policy().invocation_policy;
-    fetch_admission(&mut generic).resource = None;
-    let error = publish(policy(), generic).await;
-    assert_eq!(
-        error.to_string(),
-        "a paid Fetch offer must name a configured shared resource"
+    let admission = fetch_admission(&mut generic);
+    admission.resource = None;
+    admission.route = hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::open_fetch(
+        true,
+        vec!["glm.test".into()],
     );
+    let mut configured = policy();
+    let mut terms = chat_resource("https://glm.test", 8);
+    terms.operations[0].replace = vec!["authorization".into()];
+    use_http(&mut configured, terms.clone());
+    publish(configured, generic.clone()).await.unwrap();
+    let mut http = http_body(&terms, PROPOSAL_BODY);
+    http.tls.as_mut().unwrap().spki_sha256 = vec!["22".repeat(32)];
+    let caller = hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
+    let runner = hellas_auth::ProducerSigningKey::from_secret_bytes([0x22; 32]).unwrap();
+    let contract = hellas_rpc::FetchContract::http().unwrap();
+    let events = hellas_rpc::fetch::build_input_events_with_retention(
+        "http",
+        "fetch",
+        &serde_json::to_vec(&http).unwrap(),
+        contract.manifest_id(),
+        hellas_rpc::Assurance::ProducerSigned,
+        &caller,
+        hellas_rpc::Retention::Ephemeral,
+    )
+    .unwrap();
+    let input = hellas_rpc::protocol::invocation::fetch::prepare(
+        &events,
+        &contract,
+        runner.public_key(),
+        generic.canonical_bytes().unwrap(),
+        [1; 32],
+    )
+    .unwrap();
+    let ready = hellas_channel::test_support::channel::ready();
+    let a = hellas_channel::job::propose(
+        ready.channel(),
+        hellas_kernel::Side::B,
+        &generic,
+        10,
+        &input,
+        1,
+        hellas_channel::test_support::channel::anchor_at(
+            hellas_channel::test_support::channel::CURSOR,
+        ),
+    )
+    .unwrap();
+    let facts =
+        hellas_channel::job::check_paid_input(ready.channel(), &a, &generic, &input).unwrap();
+    assert_eq!(a.price, 10);
+    assert_eq!(facts.fetch().unwrap().dispatch(&generic).unwrap().1, None);
 }
 
 /// A buyer is held to the resource's current operations, not a copy the
@@ -322,7 +305,7 @@ async fn a_paid_fetch_offer_must_carry_its_resource_terms() {
         .unwrap()
         .terms;
     terms.operations[0].models = Some(vec!["other".into()]);
-    let error = publish(policy(), edited).await;
+    let error = publish(policy(), edited).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "a paid Fetch offer must carry exactly its resource's current terms"
@@ -338,7 +321,7 @@ async fn a_paid_offer_refuses_an_undeliverable_resource() {
     let mut policy = policy();
     use_http(&mut policy, resource);
     let offer = policy.invocation_policy.clone();
-    let error = publish(policy, offer).await;
+    let error = publish(policy, offer).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "a paid offer's response cap exceeds what its output bound can deliver"

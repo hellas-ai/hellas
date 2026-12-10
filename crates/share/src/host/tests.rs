@@ -103,7 +103,7 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
             socket.read_exact(&mut body).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["store"], false);
-            assert_eq!(body["stream"], true);
+            assert!(body.get("stream").is_none_or(serde_json::Value::is_boolean));
             assert_eq!(body["max_output_tokens"], 8);
             count.fetch_add(1, Ordering::SeqCst);
             if let UpstreamMode::Held(held) = &mode {

@@ -1,11 +1,11 @@
 //! The OpenAI Responses stream decoder: vendor SSE bytes in, standard output
 //! events out. The buyer runs it on the seller's signed vendor bytes.
 
+use crate::AdaptorError;
 use crate::{
     OutputEvent, ProviderItem, ReasoningItem, SseDecoder, StopReason, TextChannel,
     ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
-use hellas_executor::FetchAdaptorError;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,33 +144,28 @@ pub struct ResponsesDecoder {
 }
 
 impl ResponsesDecoder {
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OutputEvent>, AdaptorError> {
         let frames = self
             .decoder
             .push(bytes)
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+            .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE framing"))?;
         self.frames(frames)
     }
 
     /// The rest of the stream at EOF, the terminal last.
-    pub fn finish(&mut self) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    pub fn finish(&mut self) -> Result<Vec<OutputEvent>, AdaptorError> {
         let frames = self
             .decoder
             .finish()
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+            .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE framing"))?;
         let mut events = self.frames(frames)?;
-        events.push(
-            self.terminal
-                .take()
-                .ok_or_else(|| fetch_failed("Responses stream ended without a terminal"))?,
-        );
+        events.push(self.terminal.take().ok_or_else(|| {
+            AdaptorError::invalid_response("Responses stream ended without a terminal")
+        })?);
         Ok(events)
     }
 
-    fn frames(
-        &mut self,
-        frames: Vec<WireStreamEvent>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn frames(&mut self, frames: Vec<WireStreamEvent>) -> Result<Vec<OutputEvent>, AdaptorError> {
         let mut events = Vec::new();
         for frame in frames {
             events.extend(self.frame(frame)?);
@@ -178,18 +173,18 @@ impl ResponsesDecoder {
         Ok(events)
     }
 
-    fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, AdaptorError> {
         let value: JsonValue = match frame.data {
             WireEventData::Text(text) if text.trim() == "[DONE]" => return Ok(Vec::new()),
             WireEventData::Text(text) => serde_json::from_str(&text),
             WireEventData::Bytes(bytes) => serde_json::from_slice(&bytes),
             WireEventData::Json(value) => Ok(value),
         }
-        .map_err(|_| fetch_failed("invalid Responses SSE JSON"))?;
+        .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE JSON"))?;
         let event = StreamEvent::deserialize(&value)
-            .map_err(|_| fetch_failed("malformed Responses stream event"))?;
+            .map_err(|_| AdaptorError::invalid_response("malformed Responses stream event"))?;
         if self.terminal.is_some() && !matches!(event, StreamEvent::Ignored) {
-            return Err(fetch_failed(
+            return Err(AdaptorError::invalid_response(
                 "Responses stream continued after its terminal",
             ));
         }
@@ -224,10 +219,9 @@ impl ResponsesDecoder {
                 output_index,
                 delta,
             } => {
-                let call = self
-                    .calls
-                    .get_mut(&output_index)
-                    .ok_or_else(|| fetch_failed("function arguments for an unknown call"))?;
+                let call = self.calls.get_mut(&output_index).ok_or_else(|| {
+                    AdaptorError::invalid_response("function arguments for an unknown call")
+                })?;
                 call.streamed = true;
                 call.arguments.push_str(&delta);
                 Ok(vec![OutputEvent::ToolCallArgumentsDelta(
@@ -266,7 +260,7 @@ impl ResponsesDecoder {
                     Some("max_output_tokens") => StopReason::MaxOutputTokens,
                     Some("content_filter") => StopReason::ContentFilter,
                     _ => {
-                        return Err(fetch_failed(
+                        return Err(AdaptorError::invalid_response(
                             "Responses stream is incomplete for an unknown reason",
                         ));
                     }
@@ -274,7 +268,7 @@ impl ResponsesDecoder {
                 self.finish_with(response, stop_reason)
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
-                Err(FetchAdaptorError::upstream("upstream Responses failure"))
+                Err(AdaptorError::invalid_response("upstream Responses failure"))
             }
             // Only the item's own events (`response.<item type>.*`) are carried.
             StreamEvent::Ignored
@@ -436,7 +430,7 @@ impl ResponsesDecoder {
         &mut self,
         response: TerminalResponse,
         stop_reason: StopReason,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    ) -> Result<Vec<OutputEvent>, AdaptorError> {
         let usage = response
             .usage
             .filter(|usage| usage.output_tokens.is_some())
@@ -448,7 +442,9 @@ impl ResponsesDecoder {
                     .input_tokens_details
                     .and_then(|details| details.cached_tokens),
             })
-            .ok_or_else(|| fetch_failed("Responses terminal has no output token usage"))?;
+            .ok_or_else(|| {
+                AdaptorError::invalid_response("Responses terminal has no output token usage")
+            })?;
         self.terminal = Some(OutputEvent::Finished {
             stop_reason,
             usage: Some(usage),
@@ -459,10 +455,6 @@ impl ResponsesDecoder {
 
 fn decode_arguments(arguments: &str) -> JsonValue {
     serde_json::from_str(arguments).unwrap_or_else(|_| JsonValue::String(arguments.to_string()))
-}
-
-fn fetch_failed(message: &'static str) -> FetchAdaptorError {
-    FetchAdaptorError::failed(message)
 }
 
 #[cfg(test)]
@@ -580,7 +572,7 @@ mod tests {
         bytes.into_bytes()
     }
 
-    fn project_all(chunks: &[&[u8]]) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn project_all(chunks: &[&[u8]]) -> Result<Vec<OutputEvent>, AdaptorError> {
         let mut decoder = ResponsesDecoder::default();
         let mut projected = Vec::new();
         for chunk in chunks {
@@ -590,7 +582,7 @@ mod tests {
         Ok(projected)
     }
 
-    fn project_events(events: &[JsonValue]) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn project_events(events: &[JsonValue]) -> Result<Vec<OutputEvent>, AdaptorError> {
         project_all(&[&sse(events)])
     }
 
@@ -602,8 +594,8 @@ mod tests {
         events
     }
 
-    fn assert_bounded_projector_failure(error: FetchAdaptorError) -> String {
-        const PREFIX: &str = "fetch adaptor failed: ";
+    fn assert_bounded_projector_failure(error: AdaptorError) -> String {
+        const PREFIX: &str = "invalid wire response: ";
         let rendered = error.to_string();
         let diagnostic = rendered
             .strip_prefix(PREFIX)

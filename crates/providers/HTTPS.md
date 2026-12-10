@@ -172,8 +172,10 @@ Results contain one `Adaptor.Http.Head` event followed by base64 body events
 and a signed terminal. Hop-by-hop and framing headers (`connection`,
 `transfer-encoding` and `content-length`) describe the provider's own
 connection, and `set-cookie` belongs to the vendor account, so none is part of
-the signed head; the body bytes are the
-only length truth. `HttpFetchResponse::from_output` reconstructs the body
+the signed head. The provider also omits fields named by Connection and standard
+or configured credential and account headers. Traceparent and tracestate are
+unsigned transport metadata on outbound requests. The body bytes determine the
+response length. `HttpFetchResponse::from_output` reconstructs the body
 and checks ordering and size after transcript signature verification.
 
 ## Provider-owned credential demonstration

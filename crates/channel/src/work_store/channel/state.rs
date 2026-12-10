@@ -1,13 +1,64 @@
 use super::*;
 
+fn check_selection(
+    auth: &WorkAuthorization,
+    selection: Option<FetchSelection>,
+) -> Result<(), ChannelStateError> {
+    let route = match selection {
+        Some(selection) => selection.commitment().map_err(PaidWorkError::from)?,
+        None => hellas_auth::hash_tuple(
+            "hellas.work.compute-route.v1",
+            &[auth.environment_commitment.as_bytes()],
+        ),
+    };
+    if route != auth.route_commitment {
+        return Err(ChannelStateError::Malformed);
+    }
+    Ok(())
+}
+
 impl Channel<PaymentFunding> {
+    pub(crate) fn accepted_facts(
+        &self,
+        job: &JobState,
+        input: &PreparedInvocation,
+    ) -> Result<
+        (
+            hellas_rpc::protocol::invocation::InvocationPolicy,
+            hellas_rpc::protocol::invocation::AdmissionFacts,
+        ),
+        PaidWorkError,
+    > {
+        match job.selection {
+            Some(selection) => {
+                let policy =
+                    hellas_rpc::protocol::invocation::InvocationPolicy::from_canonical_bytes(
+                        input.application_policy.as_bytes(),
+                    )?;
+                if crate::job::prepared_input_digest(self.channel(), input)?
+                    != job.authorization.prepared_input_digest
+                {
+                    return Err(PaidWorkError::Mismatch {
+                        field: "accepted input",
+                    });
+                }
+                let facts = policy.accepted_fetch(input, selection)?;
+                Ok((policy, facts))
+            }
+            None => crate::job::job_facts(self.channel(), &job.authorization, input),
+        }
+    }
+
     pub(super) fn restore_input(
         &mut self,
         work_id: Digest,
         input: bytes::Bytes,
     ) -> Result<(), ChannelStateError> {
         let job = self.book.open_job(work_id, "restoring caller input")?;
-        self.check_authorization(&job.authorization, &input, false)?;
+        let prepared =
+            PreparedInvocation::from_canonical_bytes(&input, crate::content::MAX_CONTENT_BYTES)
+                .map_err(PaidWorkError::from)?;
+        self.accepted_facts(&job, &prepared)?;
         self.book
             .jobs
             .get_mut(&work_id)
@@ -48,19 +99,20 @@ impl Channel<PaymentFunding> {
                 &decoded
             }
         };
-        let (policy, facts) =
-            crate::job::job_facts(&self.funding.channel, &job.authorization, input)?;
+        let (policy, facts) = self.accepted_facts(job, input)?;
         let events = decode_transcript(
             transcript,
             usize::try_from(facts.max_spool_bytes).unwrap_or(usize::MAX),
         )?;
-        if crate::job::paid_terminal_result(
-            &self.funding.channel,
-            &job.authorization,
+        if crate::job::admitted_terminal_result(
+            &crate::job::WorkContext::paid(&self.funding.channel, job.authorization.worker),
+            job.work_id,
             &policy,
             input,
             &events,
-        )? != *result
+            facts,
+        )?
+        .0 != *result
         {
             return Err(ChannelStateError::WrongChannel {
                 field: "result against its transcript",
@@ -174,6 +226,7 @@ impl Channel<PaymentFunding> {
                 return Err(ChannelStateError::WrongChannel { field: "work_id" });
             }
             self.check_authorization(&job.authorization, &job.prepared_input, metadata_only)?;
+            check_selection(&job.authorization, job.selection)?;
             if job
                 .phase
                 .only_role()
@@ -236,6 +289,7 @@ impl Channel<PaymentFunding> {
             let auth = &proposal.authorization;
             let payer = auth.worker.other();
             self.check_authorization(auth, &[], true)?;
+            check_selection(auth, terminal.proposal.selection)?;
             if work_id(self.channel(), auth) != *id
                 || ((terminal.phase != JobPhase::HalfSigned) != proposal.worker_signature.is_some())
                 || !verifier.verify_sig(
@@ -876,6 +930,7 @@ impl Channel<PaymentFunding> {
                 pending,
             } => self.apply_anchored(*height, payload, *pending, *recent),
             ChannelRecord::JobProposed {
+                selection,
                 authorization,
                 client_signature,
                 prepared_input,
@@ -900,6 +955,7 @@ impl Channel<PaymentFunding> {
                     authorization,
                     *client_signature,
                     prepared_input,
+                    *selection,
                     verifier,
                     metadata_only,
                 )?;
@@ -1495,7 +1551,7 @@ impl Channel<PaymentFunding> {
         authorization: &WorkAuthorization,
         prepared_input: &[u8],
         replaying: bool,
-    ) -> Result<(), ChannelStateError> {
+    ) -> Result<Option<FetchSelection>, ChannelStateError> {
         if authorization.channel_id != self.funding.channel.id() {
             return Err(ChannelStateError::WrongChannel {
                 field: "channel_id",
@@ -1505,7 +1561,7 @@ impl Channel<PaymentFunding> {
         self.funding.channel.deadlines(authorization)?;
         if replaying {
             return if prepared_input.is_empty() {
-                Ok(())
+                Ok(None)
             } else {
                 Err(ChannelStateError::Malformed)
             };
@@ -1515,8 +1571,11 @@ impl Channel<PaymentFunding> {
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        crate::job::job_facts(&self.funding.channel, authorization, &input)?;
-        Ok(())
+        Ok(
+            crate::job::job_facts(&self.funding.channel, authorization, &input)?
+                .1
+                .fetch(),
+        )
     }
 
     fn check_close_start<V: SigVerifier>(
@@ -1576,6 +1635,7 @@ impl Channel<PaymentFunding> {
         authorization: &WorkAuthorization,
         client_signature: Sig,
         prepared_input: &bytes::Bytes,
+        selection: Option<FetchSelection>,
         verifier: &V,
         metadata_only: bool,
     ) -> Result<Applied, ChannelStateError> {
@@ -1601,7 +1661,9 @@ impl Channel<PaymentFunding> {
         // whose payment no close could carry.
         self.refuse_if_closing("proposing a job")?;
 
-        self.check_authorization(authorization, prepared_input, metadata_only)?;
+        let checked = self.check_authorization(authorization, prepared_input, metadata_only)?;
+        let selection = if metadata_only { selection } else { checked };
+        check_selection(authorization, selection)?;
         if !verifier.verify_sig(
             client_signature,
             self.channel().signer(authorization.worker.other()),
@@ -1628,6 +1690,7 @@ impl Channel<PaymentFunding> {
             JobState {
                 authorization: *authorization,
                 work_id,
+                selection,
                 prepared_input: prepared_input.clone(),
                 client_signature,
                 provider_signature: None,
@@ -2565,6 +2628,7 @@ mod retained_tests {
             let verifier = hellas_kernel::Secp256k1Verifier::new();
             let id = work_id(state.channel(), &authorization);
             let proposed = ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(fixture::job_consent(id, hellas_kernel::Side::A)),
@@ -2676,6 +2740,7 @@ mod retained_tests {
         state
             .apply(
                 &ChannelRecord::JobProposed {
+                    selection: None,
                     authorization,
                     client_signature: fixture::client()
                         .sign(fixture::job_consent(id, hellas_kernel::Side::A)),

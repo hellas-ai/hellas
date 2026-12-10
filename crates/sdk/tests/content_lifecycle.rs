@@ -49,6 +49,7 @@ async fn child(root: &Path, phase: &str) -> ! {
         fixture::commit(
             store,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(ready.channel().job_consent(work, hellas_kernel::Side::A)),

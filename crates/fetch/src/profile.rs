@@ -44,7 +44,7 @@ impl Profile {
         self.dialect().is_none()
     }
 
-    const fn anthropic(&self) -> bool {
+    pub(crate) const fn anthropic(&self) -> bool {
         matches!(
             self,
             Self::AnthropicMessagesV1 { .. } | Self::AnthropicModelsListV1
@@ -72,11 +72,38 @@ impl Profile {
         } else {
             rules.push(one("accept", &["application/json"], false));
         }
-        rules.push(one("accept-encoding", &["identity"], false));
+        rules.push(one("accept-encoding", &["identity"], !self.listing()));
         if self.anthropic() {
             rules.push(one("anthropic-version", &[ANTHROPIC_VERSION], true));
         }
         rules
+    }
+
+    /// Reads one signed listing page. Pagination and catalogue ownership stay with the caller.
+    pub fn listed_models(&self, body: &[u8]) -> Result<Vec<String>, TemplateError> {
+        if !self.listing() || body.len() > crate::http::MAX_HTTP_RESPONSE_BYTES as usize {
+            return Err(TemplateError::Profile);
+        }
+        let page = crate::json::unique_json(body).map_err(|_| TemplateError::Malformed)?;
+        let entries = page
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or(TemplateError::Malformed)?;
+        if entries.len() > crate::resource::MAX_MODELS {
+            return Err(TemplateError::Model);
+        }
+        let mut models = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let model = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(TemplateError::Model)?;
+            if model.is_empty() || model.len() > 256 || models.iter().any(|id| id == model) {
+                return Err(TemplateError::Model);
+            }
+            models.push(model.to_owned());
+        }
+        Ok(models)
     }
 
     /// A header that changes what the vendor does. A gateway refuses one the
@@ -92,6 +119,14 @@ impl Profile {
     pub(crate) fn validate(&self, operation: &Operation) -> Result<(), TemplateError> {
         match self.dialect() {
             Some(dialect) => {
+                let rule = |name: &str| operation.headers.iter().find(|rule| rule.name == name);
+                if !rule("accept-encoding").is_some_and(|r| r.required &&
+                    matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"]))
+                    || rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
+                        if v.iter().all(|v| matches!(v.as_str(), "application/json" | "text/event-stream"))))
+                {
+                    return Err(TemplateError::Headers);
+                }
                 if self.max_output_tokens() == Some(0) {
                     return Err(TemplateError::GenerationCap);
                 }
@@ -123,11 +158,31 @@ impl Profile {
             // A Responses body goes to the vendor as signed, so its fixed
             // fields must already be neutral.
             Dialect::OpenaiResponses => {
-                check_fixed(request).map_err(TemplateError::Fixed)?;
+                check_fixed(request, true).map_err(TemplateError::Fixed)?;
                 check_responses_tools(request)?;
             }
             Dialect::AnthropicMessages => check_messages_tools(request)?,
-            Dialect::OpenaiChat => {}
+            Dialect::OpenaiChat => {
+                check_fixed(request, false).map_err(TemplateError::Fixed)?;
+                if request
+                    .get("web_search_options")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    return Err(TemplateError::FeeBearingTool(FeeBearingTool::WebSearch));
+                }
+                if let Some(tools) = request.get("tools") {
+                    for tool in tools.as_array().ok_or(TemplateError::Malformed)? {
+                        if !matches!(
+                            tool.get("type").and_then(Value::as_str),
+                            Some("function" | "custom")
+                        ) {
+                            return Err(TemplateError::FeeBearingTool(
+                                FeeBearingTool::Unrecognised,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if request.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
             return Err(TemplateError::GenerationCap);
@@ -177,6 +232,10 @@ impl Profile {
         };
         let mut value = crate::json::unique_json(body).map_err(|_| TemplateError::Malformed)?;
         let object = value.as_object_mut().ok_or(TemplateError::Malformed)?;
+        // Preserve the signed representation when preparation changes no fields.
+        if self.check(object).is_ok() {
+            return Ok(body.to_vec());
+        }
         let field = dialect.cap_field();
         if !(object.contains_key(field)
             || dialect == Dialect::OpenaiChat && object.contains_key("max_completion_tokens"))
@@ -259,11 +318,13 @@ fn refers_to_account(value: &Value) -> Result<(), Fixed> {
 }
 
 /// Refuses the fields every Responses request has fixed (see [`Fixed`]).
-fn check_fixed(request: &Map<String, Value>) -> Result<(), Fixed> {
+fn check_fixed(request: &Map<String, Value>, require_store: bool) -> Result<(), Fixed> {
     let set = |value: Option<&Value>| {
         value.is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
     };
-    if request.get("store") != Some(&Value::Bool(false)) {
+    if (require_store || request.contains_key("store"))
+        && request.get("store") != Some(&Value::Bool(false))
+    {
         return Err(Fixed::Stored);
     }
     if [
@@ -403,7 +464,10 @@ pub enum VendorError {
 /// vendors document count; anything else leaves the status to decide.
 pub fn vendor_error(dialect: Dialect, body: &[u8]) -> Option<VendorError> {
     let value = crate::json::unique_json(body).ok()?;
-    let error = value.get("error")?;
+    error_code(dialect, value.get("error")?)
+}
+
+pub(crate) fn error_code(dialect: Dialect, error: &Value) -> Option<VendorError> {
     let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
     match dialect {
         Dialect::AnthropicMessages => match text("type") {
@@ -428,6 +492,34 @@ mod tests {
 
     fn check(profile: &Profile, body: &Value) -> Result<u64, TemplateError> {
         profile.check(body.as_object().unwrap())
+    }
+
+    #[test]
+    fn listing_pages_are_bounded_and_have_unique_model_ids() {
+        for profile in [Profile::OpenaiModelsListV1, Profile::AnthropicModelsListV1] {
+            assert_eq!(
+                profile
+                    .listed_models(br#"{"data":[{"id":"a"},{"id":"b"}]}"#)
+                    .unwrap(),
+                ["a", "b"]
+            );
+            for bad in [
+                r#"{"data":[{"id":"a"},{"id":"a"}]}"#,
+                r#"{"data":[{"id":"a","id":"b"}]}"#,
+                r#"{"data":[{"id":""}]}"#,
+                r#"{"data":{}}"#,
+            ] {
+                assert!(profile.listed_models(bad.as_bytes()).is_err());
+            }
+            let entries: Vec<_> = (0..=crate::resource::MAX_MODELS)
+                .map(|n| json!({"id":n.to_string()}))
+                .collect();
+            assert!(
+                profile
+                    .listed_models(&serde_json::to_vec(&json!({"data":entries})).unwrap())
+                    .is_err()
+            );
+        }
     }
 
     const RESPONSES: Profile = Profile::OpenaiResponsesV1 {

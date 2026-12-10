@@ -99,6 +99,7 @@ type Admit = dyn Fn(&hellas_channel::work::admission::BackendKey, PublicKey) -> 
 type Run = dyn Fn(
         PreparedInvocation,
         GrantPolicy,
+        hellas_rpc::protocol::invocation::AdmissionFacts,
         (
             hellas_store::content::LocalStore,
             hellas_store::content::Scope,
@@ -318,13 +319,19 @@ impl GrantService {
         let backend = Arc::new(backend);
         let capacity = backend.clone();
         let run = Arc::new(
-            move |input: PreparedInvocation, policy: GrantPolicy, content, admission, progress| {
+            move |input: PreparedInvocation,
+                  policy: GrantPolicy,
+                  facts,
+                  content,
+                  admission,
+                  progress| {
                 let backend = backend.clone();
                 Box::pin(async move {
                     hellas_channel::work::run_admitted(
                         &*backend,
                         input,
                         &policy.invocation_policy,
+                        facts,
                         content,
                         admission,
                         progress,
@@ -531,8 +538,6 @@ impl GrantService {
                     hellas_channel::content::MAX_CONTENT_BYTES,
                 )
                 .map_err(|_| refused(GrantRefusalCode::Malformed))?;
-                // The resource check first, so a refusal names the term it broke.
-                crate::work_store::grant::store::resource_charge(&policy, &input)?;
                 let context = WorkContext {
                     network: store.state().network(),
                     channel: a.channel_id.0,
@@ -546,7 +551,7 @@ impl GrantService {
                     &policy.invocation_policy,
                     &input,
                 )
-                .map_err(|_| refused(GrantRefusalCode::Malformed))?;
+                .map_err(NodeStoreError::from)?;
                 let manifest = input.manifest();
                 let objects = hellas_channel::content::work_closure(
                     &local,
@@ -630,8 +635,14 @@ impl GrantService {
                     work.content_work_locked(&mut store, scope, a, cache.cancellation())?;
                 let content = (local, scope);
                 let application = access.application(&store, now)?;
+                let execution = crate::work_store::grant::ExecutionRecord::capture(
+                    store.state(),
+                    application,
+                    a.grant_id,
+                    now,
+                )?;
                 let signature = store
-                    .accept(application, a, client_signature, &input, &self.signer, now)
+                    .accept_checked(a, client_signature, facts, execution, &self.signer, now)
                     .await?;
                 #[cfg(any(test, feature = "test-support"))]
                 crate::test_support::pause_grant_content_transfer().await;
@@ -716,7 +727,8 @@ impl GrantService {
                 let task = tokio::spawn(async move {
                     let _changed = service.node.store.announce();
                     let execution = async {
-                        (service.run)(input.clone(), policy, content, admission, progress).await
+                        (service.run)(input.clone(), policy, facts, content, admission, progress)
+                            .await
                     };
                     let execution = std::panic::AssertUnwindSafe(execution).catch_unwind();
                     tokio::pin!(execution);
@@ -868,15 +880,10 @@ impl GrantService {
                 .map(|admission| admission.reserved())
                 .unwrap_or_default();
             let observation = match verified.as_ref() {
-                Some((_, _, output)) => accounting::usage(
-                    &live.policy,
-                    live.facts.capacity_domain,
-                    input,
-                    output,
-                    &input.request.runner_public_key,
-                    reserved,
-                ),
-                None => accounting::unverified(&live.policy, input, reserved),
+                Some((_, _, output)) => {
+                    accounting::usage(&live.policy, live.facts, output, reserved)
+                }
+                None => accounting::unverified(live.facts, reserved),
             };
             // Seal progress before persistence, without holding the RAM lock over I/O.
             live.phase = LivePhase::Completing;
@@ -974,25 +981,17 @@ impl GrantService {
                     .map_err(|_| CompletionError::ProviderUnavailable)?,
             )?,
         };
-        let result = hellas_channel::job::grant_terminal_result(
+        let (result, verified) = hellas_channel::job::admitted_terminal_result(
             &context,
             id,
-            &a.into(),
             &live.policy.invocation_policy,
             input,
             &events,
+            live.facts,
         )?;
         let signature = self
             .signer
             .sign_digest(result.digest(context.network, context.channel))?;
-        let verified = input
-            .verify_output(
-                &live.policy.invocation_policy,
-                &PublicKey::Secp256k1(context.client.to_bytes()),
-                &PublicKey::Secp256k1(context.provider.to_bytes()),
-                &events,
-            )
-            .map_err(hellas_channel::model::work::PaidWorkError::from)?;
         Ok((events, SignedResult { result, signature }, verified.output))
     }
     fn stream(&self, access: Access, request: StreamResultRequest) -> PaidResultStream {
@@ -1241,7 +1240,7 @@ fn accepted(id: Digest, signature: Signature) -> WorkAccepted {
         provider_signature: signature.bytes().to_vec(),
     }
 }
-mod accounting;
+pub(crate) mod accounting;
 mod admin;
 pub use admin::WorkAdministration;
 

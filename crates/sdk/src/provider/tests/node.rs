@@ -1381,6 +1381,7 @@ async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
     commit(
         store,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization: job,
             client_signature: client().sign(channel.job_consent(id, Side::A)),
             prepared_input: match bundle().canonical_bytes() {
@@ -4296,6 +4297,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     journal
         .commit(
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: offer
                     .client()
@@ -4550,6 +4552,7 @@ async fn write_half_signed_client_job(
     journal
         .commit(
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: offer
                     .client()

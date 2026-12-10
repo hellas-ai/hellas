@@ -28,8 +28,7 @@ impl Document {
         Ok(())
     }
 
-    /// Route `model` to every operation of upstream `id`, which then admits
-    /// it by name.
+    /// Publish a model on the upstream’s model-bearing operations.
     pub fn add_upstream_model(
         &mut self,
         model: &str,
@@ -47,7 +46,25 @@ impl Document {
         else {
             return Err("backend is not a credentialed HTTP upstream".into());
         };
-        for operation in &mut resource.operations {
+        let model_bearing = |operation: &hellas_fetch::resource::Operation| {
+            operation.max_request_body_bytes > 0
+                && (operation.models.is_some()
+                    || operation.metered()
+                    || !operation.formats.is_empty()
+                    || (operation.method == "POST"
+                        && matches!(
+                            crate::gateway_work::http_route_path(&operation.path),
+                            "/v1/chat/completions" | "/v1/responses" | "/v1/completions"
+                        )))
+        };
+        if !resource.operations.iter().any(model_bearing) {
+            return Err("upstream has no model-bearing operation".into());
+        }
+        for operation in resource
+            .operations
+            .iter_mut()
+            .filter(|op| model_bearing(op))
+        {
             let models = operation.models.get_or_insert_with(Vec::new);
             if !models.iter().any(|known| known == model) {
                 models.push(model.into());
@@ -56,6 +73,7 @@ impl Document {
         let routes = resource
             .operations
             .iter()
+            .filter(|op| model_bearing(op))
             .map(|operation| Route {
                 backends: vec![id.into()],
                 presentation: Presentation::Http {

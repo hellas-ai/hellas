@@ -41,7 +41,7 @@ pub enum Reported {
 }
 
 /// Token counts. `input` excludes the `cached` input.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tokens {
     pub input: u64,
     pub cached: u64,
@@ -49,7 +49,7 @@ pub struct Tokens {
     pub output: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Payment {
     /// The rated tokens, with the request component once.
     Usage(Tokens),
@@ -58,7 +58,7 @@ pub enum Payment {
 }
 
 /// A block on whatever served the exchange.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Health {
     /// The account's quota or credit is gone.
     Account,
@@ -74,10 +74,11 @@ pub enum Health {
     Fault,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     /// The table row that matched.
     pub row: u8,
+    pub observed: Option<Tokens>,
     pub payment: Payment,
     /// Whether the request counts against the downstream quota.
     pub quota: bool,
@@ -85,23 +86,24 @@ pub struct Outcome {
 }
 
 pub fn classify(exchange: &Exchange) -> Outcome {
+    let usage = |reported| match reported {
+        Reported::Terminal { usage, .. } | Reported::Cut(Some(usage)) => Some(usage),
+        Reported::Cut(None) | Reported::Invalid => None,
+    };
     let outcome = |row, payment, quota, health| Outcome {
         row,
+        observed: usage(exchange.usage),
         payment,
         quota,
         health,
     };
     let model = Some(Health::AccountModel { retry_after: None });
-    let usage = |reported| match reported {
-        Reported::Terminal { usage, .. } | Reported::Cut(Some(usage)) => Some(usage),
-        Reported::Cut(None) | Reported::Invalid => None,
-    };
     let status = exchange.status;
     let is = |codes: &[u16]| status.is_some_and(|s| codes.contains(&s));
     if exchange.vendor_error == Some(VendorError::Quota) || is(&[402]) {
         return outcome(1, Payment::Zero, false, Some(Health::Account));
     }
-    if is(&[401]) || (is(&[403]) && exchange.vendor_error == Some(VendorError::Credential)) {
+    if is(&[401]) || exchange.vendor_error == Some(VendorError::Credential) {
         return outcome(2, Payment::Zero, false, Some(Health::SignIn));
     }
     if status.is_none() && exchange.ending == Ending::Unreachable {
@@ -116,7 +118,7 @@ pub fn classify(exchange: &Exchange) -> Outcome {
     if is(&[408, 529]) || status.is_some_and(|s| (500..600).contains(&s)) {
         return outcome(5, Payment::Zero, false, model);
     }
-    if exchange.ending == Ending::CallerLimit {
+    if exchange.ending == Ending::CallerLimit && status.is_some() {
         let payment = match usage(exchange.usage).filter(|_| exchange.metered) {
             Some(tokens) => Payment::Usage(tokens),
             None => Payment::RequestFee,
@@ -296,7 +298,7 @@ mod tests {
         // A credential code on a 400 is not a sign-in; on a 403 it is.
         let mut refused = exchange(Some(400), Complete);
         refused.vendor_error = Some(VendorError::Credential);
-        assert_eq!(classify(&refused).row, 8);
+        assert_eq!(classify(&refused).row, 2);
         refused.status = Some(403);
         assert_eq!(classify(&refused).row, 2);
         // After a head, the status and usage decide, not how the result ended.

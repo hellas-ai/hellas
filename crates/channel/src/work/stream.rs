@@ -133,12 +133,8 @@ impl PaidEndpoint {
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        Ok(crate::job::check_paid_input(
-            self.state().channel(),
-            job.authorization(),
-            self.admitting(now)?.invocation_policy(),
-            &input,
-        )?)
+        self.admitting(now)?;
+        Ok(self.state().accepted_facts(job, &input)?.1)
     }
     async fn reserve_stream(
         &mut self,
@@ -399,12 +395,7 @@ where
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        let facts = crate::job::check_paid_input(
-            ready.channel(),
-            job.authorization(),
-            ready.invocation_policy(),
-            &prepared,
-        )?;
+        let (_, facts) = endpoint.state().accepted_facts(job, &prepared)?;
         (
             endpoint.request_delivery(work_id, &exporter)?,
             prepared,
@@ -479,11 +470,9 @@ where
             stream.finish()?;
             verifier.finish().map_err(PaidWorkError::from)?;
             prepared
-                .verify_output(
+                .verify_admitted_output(
                     ready.invocation_policy(),
-                    &hellas_auth::PublicKey::Secp256k1(
-                        ready.channel().signer(worker.other()).to_bytes(),
-                    ),
+                    facts,
                     &hellas_auth::PublicKey::Secp256k1(ready.channel().signer(worker).to_bytes()),
                     &events,
                 )

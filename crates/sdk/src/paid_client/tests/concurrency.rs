@@ -211,6 +211,7 @@ async fn paid_concurrency(cancel: bool) {
                             Some(&requester.progress()),
                             Some(&requester.accepted()),
                             None,
+                            None,
                         )
                         .await
                         .unwrap();
@@ -276,7 +277,7 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(starts.recv().await.unwrap(), 2);
         gates[2].add_permits(1);
         assert!(matches!(
-            delivery.collect(None, None, None).await,
+            delivery.collect(None, None, None, None).await,
             Err(PaidClientError::InvocationFailed { .. })
         ));
         session

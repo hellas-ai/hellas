@@ -2,7 +2,9 @@ use crate::{
     BackendInfo, Route, WorkExecutionBackend,
     affinity::{Hints, family},
 };
-use axum::http::{HeaderMap, StatusCode};
+#[cfg(test)]
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use hellas_auth::authority::PrincipalId;
 use hellas_rpc::ContentId;
 use hellas_wire::admission::elapsed_since;
@@ -33,12 +35,14 @@ struct Binding {
     touched: SystemTime,
     connection: Option<Weak<()>>,
 }
+type CooldownScope = (String, u64, Option<String>);
+
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<BindingKey, Binding>,
     /// A backend instance's last throttling answer: when it came, how long it
     /// asked for, and its status.
-    cooldown: HashMap<(String, u64), (SystemTime, Duration, u16)>,
+    cooldown: HashMap<CooldownScope, (SystemTime, Duration, u16)>,
     next: usize,
 }
 
@@ -108,6 +112,83 @@ pub(crate) struct Selection {
     pub affinity: &'static str,
     pub model: Option<String>,
 }
+#[derive(Clone)]
+struct HttpObservation {
+    routing: std::sync::Weak<Routing>,
+    backend: String,
+    instance: u64,
+    model: Option<String>,
+}
+
+impl crate::jobs::Job {
+    pub fn verified_http_result(
+        &self,
+        policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+        facts: hellas_rpc::protocol::invocation::AdmissionFacts,
+        output: &hellas_rpc::protocol::invocation::output::InvocationOutput,
+    ) {
+        use hellas_rpc::protocol::invocation::fetch::{ending, http_events};
+        let Some(observation) = self
+            .backend_data
+            .lock()
+            .unwrap()
+            .remove::<HttpObservation>()
+        else {
+            return;
+        };
+        let Some((_, Some(operation))) = facts.fetch().and_then(|s| s.resolve(policy).ok()) else {
+            return;
+        };
+        if operation.replace.is_empty() {
+            return;
+        }
+        let Some(exchange) = http_events(output).ok().and_then(|events| {
+            hellas_fetch::usage::ExchangeReader::verified(
+                operation.profile.as_ref(),
+                true,
+                events,
+                ending(output),
+            )
+        }) else {
+            return;
+        };
+        observation.apply(&exchange, self.now());
+    }
+}
+
+impl HttpObservation {
+    fn apply(self, exchange: &hellas_fetch::usage::ClassifiedExchange, now: SystemTime) {
+        use hellas_fetch::outcome::Health;
+        let model = match exchange.outcome.health {
+            Some(Health::AccountModel { .. }) => self.model,
+            Some(Health::Upstream) => None,
+            _ => return,
+        };
+        let Some(routing) = self.routing.upgrade() else {
+            return;
+        };
+        let status = exchange.status.filter(|s| *s == 429).unwrap_or(503);
+        let delay = exchange
+            .retry_after
+            .as_deref()
+            .and_then(|v| retry_delay(v, now))
+            .unwrap_or(Duration::from_secs(1))
+            .min(Duration::from_secs(3600));
+        let mut state = routing.memory.state.lock().unwrap();
+        let previous = state
+            .cooldown
+            .entry((self.backend, self.instance, model))
+            .or_insert((now, delay, status));
+        if delay
+            > previous
+                .1
+                .saturating_sub(elapsed_since(&mut previous.0, now))
+        {
+            *previous = (now, delay, status);
+        }
+    }
+}
+
 pub(crate) struct Pending {
     routing: Arc<Routing>,
     key: BindingKey,
@@ -135,6 +216,16 @@ impl Selection {
         let id = self.candidates.get(self.cursor)?.clone();
         self.cursor += 1;
         self.backend = Some(id.clone());
+        self.job
+            .backend_data
+            .lock()
+            .unwrap()
+            .insert(HttpObservation {
+                routing: Arc::downgrade(&self.routing),
+                backend: id.clone(),
+                instance: self.routing.instances[&id],
+                model: self.model.clone(),
+            });
         if let Some(key) = self.session
             && let Some(binding) = self
                 .routing
@@ -159,26 +250,6 @@ impl Selection {
             binding.pending = None;
         }
         state.next = state.next.wrapping_add(1);
-    }
-    pub fn observe(&self, status: u16, headers: &HeaderMap) {
-        let now = self.job.now();
-        if let (Some(backend), Some(delay)) = (&self.backend, retry_delay(headers, now))
-            && (status == 429 || status >= 500)
-        {
-            let delay = delay.min(Duration::from_secs(u32::MAX as u64));
-            let mut state = self.routing.memory.state.lock().unwrap();
-            let previous = state
-                .cooldown
-                .entry((backend.clone(), self.routing.instances[backend]))
-                .or_insert((now, delay, status));
-            if delay
-                > previous
-                    .1
-                    .saturating_sub(elapsed_since(&mut previous.0, now))
-            {
-                *previous = (now, delay, status);
-            }
-        }
     }
     pub fn response_binding(&self, path: &str) -> Option<ResponseBinding> {
         if !family(path).ends_with("/responses") {
@@ -419,12 +490,17 @@ impl Routing {
         candidates.sort_by_cached_key(|(position, b)| order(b, *position, count, state.next));
         let mut unavailable = (503, Duration::ZERO);
         candidates.retain(|(_, backend)| {
-            let remaining = state
-                .cooldown
-                .get_mut(&(backend.id.clone(), backend.instance))
-                .map(|(since, delay, status)| {
-                    (*status, delay.saturating_sub(elapsed_since(since, now)))
-                });
+            let remaining = [None, hints.model.clone()]
+                .into_iter()
+                .filter_map(|model| {
+                    state
+                        .cooldown
+                        .get_mut(&(backend.id.clone(), backend.instance, model))
+                        .map(|(since, delay, status)| {
+                            (*status, delay.saturating_sub(elapsed_since(since, now)))
+                        })
+                })
+                .max_by_key(|(_, delay)| *delay);
             if let Some((status, remaining)) = remaining
                 && !remaining.is_zero()
             {
@@ -554,8 +630,7 @@ impl ResponseBinding {
         }
     }
 }
-fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-    let value = headers.get("retry-after")?.to_str().ok()?;
+fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     value
         .parse::<u64>()
         .ok()

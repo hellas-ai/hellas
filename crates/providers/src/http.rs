@@ -209,7 +209,28 @@ impl HttpFetchProvider {
         {
             return Err(fault("HTTP host is outside the plaintext egress policy"));
         }
-        let credentials = self.credentials(&prepared.replace, &request, &url)?;
+        let origin = url.origin().ascii_serialization();
+        let mut private: Vec<_> = self
+            .credentials
+            .iter()
+            .filter(|c| c.origin == origin)
+            .map(|c| c.header_name.clone())
+            .collect();
+        if let Some(authority) = &prepared.credentials {
+            private.extend(authority.private.iter().cloned());
+        }
+        if prepared.credentials.is_some()
+            && request
+                .headers
+                .iter()
+                .any(|(name, _)| private.contains(name))
+        {
+            return Err(fault("request overrides a provider credential header"));
+        }
+        let credentials = match &prepared.credentials {
+            Some(authority) => self.credentials(&authority.replace, &request, &url)?,
+            None => Vec::new(),
+        };
         let port = url
             .port_or_known_default()
             .ok_or_else(|| fault("missing HTTPS port"))?;
@@ -289,11 +310,25 @@ impl HttpFetchProvider {
         // vendor account's cookies. A content-length could contradict the
         // body the events actually carry; HEAD and 304 are the exception,
         // where it sizes the representation.
+        let connection = response
+            .headers()
+            .get_all("connection")
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .map_err(|_| fault("invalid connection options"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let options: Vec<_> = connection
+            .iter()
+            .flat_map(|value| value.split(','))
+            .collect();
         let headers = response
             .headers()
             .iter()
             .filter(|(k, _)| {
-                !hellas_fetch::http::UNSIGNED_RESPONSE_HEADERS.contains(&k.as_str())
+                hellas_fetch::http::attested_header(k.as_str(), &private, &options)
                     && (k.as_str() != "content-length"
                         || representation_length
                         || response.status().as_u16() == 304)
@@ -408,11 +443,19 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
             .map_err(|_| FetchAdaptorError::failed("invalid HTTPS request"))?;
         Ok(FetchAdaptorSession {
             provider_request: PreparedFetchRequest::new(call, call.body.clone()),
-            projector: Box::new(HttpProjector { started: false }),
+            projector: Box::new(HttpProjector {
+                started: false,
+                private: call
+                    .credentials
+                    .as_ref()
+                    .map(|c| c.private.clone())
+                    .unwrap_or_default(),
+            }),
         })
     }
 }
 struct HttpProjector {
+    private: Vec<String>,
     started: bool,
 }
 fn event(event: HttpResponseEvent) -> Result<ProjectedFetch, FetchAdaptorError> {
@@ -434,7 +477,7 @@ impl FetchProjector for HttpProjector {
         if !(100..=599).contains(&head.status) {
             return Err(FetchAdaptorError::failed("invalid HTTP status"));
         }
-        check_headers(&head.headers, false)
+        hellas_fetch::http::check_signed_headers(&head.headers, &self.private)
             .map_err(|_| FetchAdaptorError::failed("invalid HTTP response headers"))?;
         self.started = true;
         Ok(vec![event(HttpResponseEvent::Head {

@@ -82,6 +82,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     fixture::commit(
         &mut journal,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: fixture::client()
                 .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -510,6 +511,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
     fixture::commit(
         &mut journal,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: fixture::client()
                 .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -630,6 +632,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
     journal
         .commit(
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -813,6 +816,7 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         fixture::commit(
             &mut journal,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -963,6 +967,7 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     fixture::commit(
         &mut journal,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: fixture::client()
                 .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -1089,6 +1094,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         fixture::commit(
             &mut journal,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
@@ -1322,7 +1328,7 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
         let mut checkpoint = store.state().checkpoint();
         drop(store);
         if wrong_side {
-            checkpoint[32] = hellas_kernel::Side::A.index() as u8;
+            checkpoint[33] = hellas_kernel::Side::A.index() as u8;
         } else {
             checkpoint[0] ^= 1;
         }

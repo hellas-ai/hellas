@@ -104,6 +104,7 @@ pub(crate) async fn run(
         policy,
         true,
     )?;
+    let facts = policy.admit(&prepared, &key).map_err(JobError::from)?;
     let work_id = prepared
         .request
         .commitment()
@@ -131,6 +132,7 @@ pub(crate) async fn run(
             backend,
             prepared.clone(),
             policy,
+            facts,
             content,
             WorkAdmission::reserved(permit),
             observers
@@ -141,8 +143,11 @@ pub(crate) async fn run(
     .await?
     .map_err(|fault| ExecutionError::Local(fault.to_string()))?;
     let verified = prepared
-        .verify_output(policy, &key, &key, &events)
+        .verify_admitted_output(policy, facts, &key, &events)
         .map_err(JobError::from)?;
+    if let Some(observe) = observers.verified {
+        observe(policy, facts, &verified.output);
+    }
     Ok(Completed {
         work_id,
         output: verified.output,

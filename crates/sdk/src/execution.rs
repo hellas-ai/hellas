@@ -1,5 +1,5 @@
 //! Native work execution and caller-owned attempt tracking.
-use crate::gateway_work::{RequestTerms, WorkRequest};
+use crate::gateway_work::WorkRequest;
 use crate::job::{Job, JobInput};
 use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
 use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
@@ -417,8 +417,19 @@ pub struct PaidReceipt {
     pub settled: Option<u64>,
 }
 
+/// A verified result and the funding policy that admitted its input.
+pub type VerifiedExecution = Arc<
+    dyn Fn(
+            &hellas_rpc::protocol::invocation::InvocationPolicy,
+            hellas_rpc::protocol::invocation::AdmissionFacts,
+            &hellas_rpc::protocol::invocation::output::InvocationOutput,
+        ) + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 pub struct ExecutionObservers {
+    pub verified: Option<VerifiedExecution>,
     pub progress: Option<PaidProgress>,
     pub accepted: Option<crate::transact::Accepted>,
 }
@@ -853,7 +864,6 @@ pub(crate) async fn run_paid(
     let input = request
         .admitted(
             session.descriptor().invocation_policy(),
-            RequestTerms::of(session.descriptor().invocation_policy()),
             session.assurance(),
             true,
         )
@@ -932,6 +942,7 @@ pub(crate) async fn run_paid(
         result.collect(
             observers.progress.as_ref(),
             observers.accepted.as_ref(),
+            observers.verified.as_ref(),
             purchase.as_deref_mut(),
         ),
     )
@@ -1020,12 +1031,7 @@ pub(crate) async fn run_grant(
         .find(|policy| policy.resource == resource)
         .ok_or(pre(ExecutionError::Identity))?;
     let input = request
-        .admitted(
-            &policy.invocation_policy,
-            RequestTerms::of(&policy.invocation_policy),
-            assurance,
-            false,
-        )
+        .admitted(&policy.invocation_policy, assurance, false)
         .map_err(pre)?;
     let prepared = prepare_grant_input(
         &input,
@@ -1063,7 +1069,7 @@ pub(crate) async fn run_grant(
     let collected = within(
         context,
         deadline,
-        result.collect(observers.progress, observers.accepted),
+        result.collect(observers.progress, observers.accepted, observers.verified),
     )
     .await?
     .map_err(committed)?;

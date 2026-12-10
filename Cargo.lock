@@ -3013,7 +3013,6 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "hellas-auth",
- "hellas-executor",
  "hellas-fetch",
  "hellas-rpc",
  "serde",

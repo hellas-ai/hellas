@@ -377,7 +377,10 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
         operator.invocation_policy.limits.execution_timeout_ms,
         123_000
     );
-    assert_eq!(operator.invocation_policy.limits.max_output_bytes, 4 << 20);
+    assert_eq!(
+        operator.invocation_policy.limits.max_output_bytes,
+        hellas_rpc::http_fetch::response_bounds().unwrap().1
+    );
     let compute = configuration.resource("tiny").unwrap();
     assert_eq!(compute.pricing.rates, Some(vec![]));
     assert_eq!(
@@ -401,11 +404,103 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
         .await
         .unwrap();
     let explicit = configured.resource("models").unwrap();
-    assert_eq!(explicit.invocation_policy.limits.max_output_bytes, 4 << 20);
+    assert_eq!(
+        explicit.invocation_policy.limits.max_output_bytes,
+        hellas_rpc::http_fetch::response_bounds().unwrap().1
+    );
     assert_eq!(
         explicit.invocation_policy.limits.execution_timeout_ms,
         123_000
     );
+}
+
+#[test]
+fn publishing_a_model_preserves_its_secret_and_leaves_listing_and_opaque_operations_unkeyed() {
+    use hellas_fetch::{profile::Profile, resource::Operation};
+    let mut original = Document::default();
+    original
+        .add_upstream(
+            "api",
+            "https://example.com/v1",
+            hellas_providers::HttpSecretConfig::bearer("literal".into()),
+        )
+        .unwrap();
+    let BackendKind::Fetch {
+        upstream: Upstream::Http {
+            resource: Some(terms),
+            ..
+        },
+        ..
+    } = &mut original.backends.get_mut("api").unwrap().kind
+    else {
+        unreachable!()
+    };
+    terms.operations.push(Operation::profiled(
+        "/models",
+        Profile::OpenaiModelsListV1,
+        0,
+    ));
+    terms
+        .operations
+        .push(Operation::plain("GET", "/health", 0, &[]));
+    let mut next = original.redacted().0;
+    next.add_upstream_model("published", "api").unwrap();
+    next.retain_secrets(&original);
+    next.validate().unwrap();
+    let BackendKind::Fetch {
+        upstream:
+            Upstream::Http {
+                resource: Some(terms),
+                credentials,
+                ..
+            },
+        ..
+    } = &next.backends["api"].kind
+    else {
+        unreachable!()
+    };
+    assert!(
+        terms
+            .operations
+            .iter()
+            .filter(|op| op.method == "GET")
+            .all(|op| op.models.is_none())
+    );
+    assert_eq!(credentials[0].source.secret.as_deref(), Some("literal"));
+    for trust_change in [false, true] {
+        let mut changed = next.redacted().0;
+        let BackendKind::Fetch {
+            upstream:
+                Upstream::Http {
+                    resource: Some(terms),
+                    credentials,
+                    ..
+                },
+            ..
+        } = &mut changed.backends.get_mut("api").unwrap().kind
+        else {
+            unreachable!()
+        };
+        if trust_change {
+            terms
+                .tls
+                .as_mut()
+                .unwrap()
+                .spki_sha256
+                .push("11".repeat(32));
+        } else {
+            credentials[0].header_name = "x-changed".into();
+        }
+        changed.retain_secrets(&next);
+        let BackendKind::Fetch {
+            upstream: Upstream::Http { credentials, .. },
+            ..
+        } = &changed.backends["api"].kind
+        else {
+            unreachable!()
+        };
+        assert!(credentials[0].source.secret.is_none());
+    }
 }
 
 #[test]

@@ -181,17 +181,27 @@ impl Default for DagCborEncoder {
 /// to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalDecodeError {
+    pub resource: Option<hellas_fetch::resource::TemplateError>,
     message: String,
 }
 
 impl CanonicalDecodeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
+            resource: None,
             message: message.into(),
         }
     }
 }
 
+impl From<hellas_fetch::resource::TemplateError> for CanonicalDecodeError {
+    fn from(error: hellas_fetch::resource::TemplateError) -> Self {
+        Self {
+            resource: Some(error),
+            message: error.to_string(),
+        }
+    }
+}
 impl core::fmt::Display for CanonicalDecodeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.message.fmt(f)

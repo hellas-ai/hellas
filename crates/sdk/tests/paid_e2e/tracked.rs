@@ -1195,6 +1195,7 @@ async fn record_unsigned_proposal(
     channel
         .commit(
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: client_settlement().sign(
                     descriptor

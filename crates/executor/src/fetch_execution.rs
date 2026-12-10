@@ -564,11 +564,15 @@ mod tests {
             .unwrap()
         };
         let limits = policy.limits;
-        let ticket = |input, admission| {
-            Admitted::new(
+        let ticket = |input: hellas_rpc::protocol::invocation::PreparedInvocation, admission| {
+            let policy =
+                InvocationPolicy::from_canonical_bytes(input.application_policy.as_bytes())
+                    .unwrap();
+            let facts = policy.admit(&input, &caller.public_key()).unwrap();
+            Admitted::checked(
                 input,
-                limits,
-                CapacityDomain::Fetch,
+                &policy,
+                facts,
                 (
                     hellas_store::content::LocalStore::Memory(
                         hellas_store::content::MemoryStore::new(
@@ -581,6 +585,7 @@ mod tests {
                 ),
                 admission,
             )
+            .unwrap()
         };
         let factory = Arc::new(Projector {
             head: vec![],
@@ -688,26 +693,29 @@ mod tests {
         stalled.limits.execution_timeout_ms = 1;
         let input = prepare(&stalled);
         let events = executor
-            .execute(Admitted::new(
-                input.clone(),
-                stalled.limits,
-                CapacityDomain::Fetch,
-                (
-                    hellas_store::content::LocalStore::Memory(
-                        hellas_store::content::MemoryStore::new(
-                            hellas_store::content::Reservations::ram(
-                                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+            .execute(
+                Admitted::checked(
+                    input.clone(),
+                    &stalled,
+                    stalled.admit(&input, &caller.public_key()).unwrap(),
+                    (
+                        hellas_store::content::LocalStore::Memory(
+                            hellas_store::content::MemoryStore::new(
+                                hellas_store::content::Reservations::ram(
+                                    hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+                                ),
                             ),
                         ),
+                        hellas_store::content::Scope::Owner,
                     ),
-                    hellas_store::content::Scope::Owner,
-                ),
-                WorkAdmission::payment(
-                    hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
-                        .unwrap()
-                        .public_key(),
-                ),
-            ))
+                    WorkAdmission::payment(
+                        hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
+                            .unwrap()
+                            .public_key(),
+                    ),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let output = input

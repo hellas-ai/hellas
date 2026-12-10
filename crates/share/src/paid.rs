@@ -27,8 +27,12 @@ pub struct PaidTerms {
 impl PaidTerms {
     pub fn for_resource(self, resource: &GrantPolicy) -> Result<PaidPolicy> {
         anyhow::ensure!(
-            resource.http().is_some(),
-            "publishing a shared offer requires an HTTP resource"
+            resource
+                .invocation_policy
+                .admissions
+                .iter()
+                .any(|a| matches!(a, hellas_rpc::protocol::invocation::Admission::Fetch { .. })),
+            "publishing a shared offer requires a Fetch admission"
         );
         let policy = PaidPolicy {
             channel_policy: self.channel_policy,

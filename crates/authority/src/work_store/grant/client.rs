@@ -23,7 +23,7 @@ use hellas_rpc::ProviderEnrollmentBundle;
 use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation};
 use hellas_rpc::protocol::value::{decode_canonical_bounded, encode_bounded};
 
-const NAMESPACE: &str = "hellas.work.grant-client.v2";
+const NAMESPACE: &str = "hellas.work.grant-client.v3";
 const MAX_JOBS: usize = 256;
 /// Each job's reserve for a provider signature and result. Also covers what a
 /// frame adds to the snapshot beyond its own bytes: a new job's field names,
@@ -48,6 +48,8 @@ struct ClientState {
 }
 /// Verified local facts for one grant work ID, read without opening a writer.
 pub struct GrantWorkInspection {
+    pub authorization: GrantJobAuthorizationV1,
+    pub selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
     pub phase: JobPhase,
     pub result: Option<SignedResult>,
     pub pending: bool,
@@ -61,6 +63,7 @@ struct Frame {
 #[derive(Serialize, Deserialize)]
 enum Change {
     Proposed {
+        selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
         #[serde(with = "super::codec::record")]
         authorization: GrantJobAuthorizationV1,
         signature: Signature,
@@ -89,6 +92,7 @@ struct Snapshot {
 }
 #[derive(Serialize, Deserialize)]
 struct StoredJob {
+    selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
     #[serde(with = "super::codec::record")]
     authorization: GrantJobAuthorizationV1,
     client_signature: Signature,
@@ -141,6 +145,8 @@ impl GrantClientStore {
         }
         let state = GrantReplayer { context, channel }.replay(replay)?;
         Ok(state.book.job_by_id(work).map(|job| GrantWorkInspection {
+            authorization: *job.authorization(),
+            selection: job.selection,
             phase: job.phase(),
             result: job.result().map(|(result, signature)| SignedResult {
                 result: *result,
@@ -280,9 +286,7 @@ impl GrantClientStore {
                         == Some(a.work_policy_digest)
             })
             .ok_or(GrantError::OutOfScope)?;
-        // The resource check first, so a refusal names the term it broke.
-        crate::work_store::grant::store::resource_charge(policy, input)?;
-        hellas_channel::job::check_input(
+        let facts = hellas_channel::job::check_input(
             &self.context,
             &a.into(),
             &policy.invocation_policy,
@@ -300,6 +304,7 @@ impl GrantClientStore {
         self.commit(
             now,
             Change::Proposed {
+                selection: facts.fetch(),
                 authorization,
                 signature,
             },
@@ -344,6 +349,41 @@ impl GrantClientStore {
         self.commit(now, Change::Accepted { work, signature }, false)
             .await
     }
+    /// Recover the admitted product from the buyer's co-signed proposal.
+    pub fn accepted_facts(
+        &self,
+        work: Digest,
+        policy: &InvocationPolicy,
+        input: &PreparedInvocation,
+    ) -> Result<hellas_rpc::protocol::invocation::AdmissionFacts, NodeStoreError> {
+        let job = self
+            .book()
+            .job_by_id(work)
+            .ok_or(GrantError::Unauthorized)?;
+        let a = job.authorization();
+        let Some(selection) = job.selection else {
+            return Ok(hellas_channel::job::check_input(
+                &self.context,
+                &a.into(),
+                policy,
+                input,
+            )?);
+        };
+        if hellas_channel::job::policy_digest(self.context.network, self.context.channel, policy)?
+            != a.work_policy_digest
+            || hellas_channel::job::bound_prepared_input_digest(
+                self.context.network,
+                self.context.channel,
+                input,
+            )? != a.prepared_input_digest
+        {
+            return Err(GrantError::OutOfScope.into());
+        }
+        policy
+            .accepted_fetch(input, selection)
+            .map_err(hellas_channel::model::work::PaidWorkError::from)
+            .map_err(Into::into)
+    }
     /// Verifies the signed transcript live, then persists only its bound result.
     pub async fn complete(
         &mut self,
@@ -354,21 +394,16 @@ impl GrantClientStore {
         signed: SignedResult,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        let job = self
-            .book()
-            .job_by_id(work)
-            .ok_or(GrantError::Unauthorized)?;
-        let a = job.authorization();
-        if hellas_channel::job::policy_digest(self.context.network, self.context.channel, policy)?
-            != a.work_policy_digest
-            || hellas_channel::job::grant_terminal_result(
-                &self.context,
-                work,
-                &a.into(),
-                policy,
-                input,
-                events,
-            )? != signed.result
+        let facts = self.accepted_facts(work, policy, input)?;
+        if hellas_channel::job::admitted_terminal_result(
+            &self.context,
+            work,
+            policy,
+            input,
+            events,
+            facts,
+        )?
+        .0 != signed.result
         {
             return Err(GrantError::OutOfScope.into());
         }
@@ -437,6 +472,7 @@ impl GrantClientStore {
                 .book
                 .jobs()
                 .map(|j| StoredJob {
+                    selection: j.selection,
                     authorization: *j.authorization(),
                     client_signature: j.client_signature(),
                     provider_signature: j.provider_signature(),
@@ -467,6 +503,21 @@ impl GrantReplayer {
         }
         Ok(state)
     }
+    fn check_selection(
+        selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
+        result: &SignedResult,
+    ) -> Result<(), NodeStoreError> {
+        if let Some(selected) = selection
+            && selected
+                .commitment()
+                .map_err(|_| NodeStoreError::Malformed)?
+                != result.result.route_commitment
+        {
+            return Err(GrantError::Signature.into());
+        }
+        Ok(())
+    }
+
     fn check_job(
         &self,
         a: &GrantJobAuthorizationV1,
@@ -496,6 +547,7 @@ impl GrantReplayer {
         state.now = frame.now;
         let changed = match &frame.change {
             Change::Proposed {
+                selection,
                 authorization: a,
                 signature,
             } => {
@@ -505,6 +557,7 @@ impl GrantReplayer {
                 }
                 state.book.propose(
                     JobState {
+                        selection: *selection,
                         authorization: *a,
                         work_id: id,
                         prepared_input: bytes::Bytes::new(),
@@ -523,6 +576,11 @@ impl GrantReplayer {
                 state.book.accept(*work, *signature)?
             }
             Change::Result { work, signed } => {
+                let job = state
+                    .book
+                    .job_by_id(*work)
+                    .ok_or(GrantError::Unauthorized)?;
+                Self::check_selection(job.selection, signed)?;
                 if signed.result.work_id != *work {
                     return Err(GrantError::Malformed.into());
                 }
@@ -576,6 +634,7 @@ impl GrantReplayer {
                 verify(self.context.provider, &signature, id)?;
             }
             if let Some(signed) = &j.result {
+                Self::check_selection(j.selection, signed)?;
                 if j.provider_signature.is_none() || signed.result.work_id != id {
                     return Err(NodeStoreError::Malformed);
                 }
@@ -597,6 +656,7 @@ impl GrantReplayer {
             state.book.jobs.insert(
                 id,
                 JobState {
+                    selection: j.selection,
                     authorization: j.authorization,
                     work_id: id,
                     prepared_input: bytes::Bytes::new(),
@@ -743,6 +803,7 @@ mod tests {
                     let work = grant_work_id(network(), &a);
                     let signature = principal(1).1.sign_digest(work).unwrap();
                     let change = Change::Proposed {
+                        selection: None,
                         authorization: a,
                         signature,
                     };

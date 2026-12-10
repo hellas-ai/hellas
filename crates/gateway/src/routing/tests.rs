@@ -294,7 +294,8 @@ fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
         follow("unknown").err().unwrap().status,
         StatusCode::CONFLICT
     );
-    first.observe(
+    verified_status(
+        &first,
         429,
         &HeaderMap::from_iter([("retry-after".parse().unwrap(), "17".parse().unwrap())]),
     );
@@ -456,17 +457,63 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
 }
 
 #[test]
-fn throttling_without_retry_after_does_not_invent_a_cooldown() {
+fn verified_account_refusals_stay_private_and_throttling_is_model_scoped() {
+    let routing = Routing::new(
+        vec![row(&["a"], Some("one")), row(&["a"], Some("two"))],
+        Fake::new(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut one = choose(&routing, Some("one"), None).unwrap();
+    assert_eq!(one.next().as_deref(), Some("a"));
+    for status in [401, 402] {
+        verified_status(&one, status, &HeaderMap::new());
+        assert!(choose(&routing, Some("one"), None).is_ok());
+    }
+    verified_status(&one, 429, &HeaderMap::new());
+    assert_eq!(
+        choose(&routing, Some("one"), None).err().unwrap().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(choose(&routing, Some("two"), None).is_ok());
+}
+
+#[test]
+fn throttling_without_retry_after_uses_a_bounded_default() {
     let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();
     let mut selection = choose(&routing, None, None).unwrap();
     selection.next();
-    for headers in [
-        HeaderMap::new(),
-        HeaderMap::from_iter([("retry-after".parse().unwrap(), "invalid".parse().unwrap())]),
-    ] {
-        selection.observe(429, &headers);
-        assert_eq!(order_of(choose(&routing, None, None).unwrap()), ["a"]);
-    }
+    verified_status(&selection, 429, &HeaderMap::new());
+    assert_eq!(
+        choose(&routing, None, None).err().unwrap().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+fn verified_status(selection: &Selection, status: u16, headers: &HeaderMap) {
+    let backend = selection.backend.clone().unwrap();
+    let observation = HttpObservation {
+        instance: selection.routing.instances[&backend],
+        backend,
+        model: selection.model.clone(),
+        routing: Arc::downgrade(&selection.routing),
+    };
+    let headers = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().into()))
+        .collect();
+    let exchange = hellas_fetch::usage::ExchangeReader::verified(
+        None,
+        true,
+        [Ok::<_, ()>(hellas_fetch::http::HttpResponseEvent::Head {
+            status,
+            headers,
+        })]
+        .into_iter(),
+        hellas_fetch::outcome::Ending::Complete,
+    )
+    .unwrap();
+    observation.apply(&exchange, selection.job.now());
 }
 
 #[test]
@@ -484,7 +531,7 @@ fn a_late_retry_after_applies_only_to_the_backend_instance_that_sent_it() {
     let replaced = Routing::new(routes, replacement, memory).unwrap();
 
     let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), "60".parse().unwrap())]);
-    request.observe(429, &headers);
+    verified_status(&request, 429, &headers);
     assert_eq!(
         choose(&reused, None, None).err().unwrap().status,
         StatusCode::TOO_MANY_REQUESTS
@@ -495,20 +542,17 @@ fn a_late_retry_after_applies_only_to_the_backend_instance_that_sent_it() {
 #[test]
 fn retry_after_uses_only_valid_upstream_durations_and_dates() {
     let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    assert_eq!(retry_delay(&HeaderMap::new(), now), None);
+    assert_eq!(retry_delay("", now), None);
     for (value, expected) in [
         ("invalid", None),
         ("-2", None),
         ("0", Some(Duration::ZERO)),
         ("3", Some(Duration::from_secs(3))),
     ] {
-        let headers =
-            HeaderMap::from_iter([("retry-after".parse().unwrap(), value.parse().unwrap())]);
-        assert_eq!(retry_delay(&headers, now), expected);
+        assert_eq!(retry_delay(value, now), expected);
     }
     let date = httpdate::fmt_http_date(now + Duration::from_secs(60));
-    let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), date.parse().unwrap())]);
-    assert_eq!(retry_delay(&headers, now), Some(Duration::from_secs(60)));
+    assert_eq!(retry_delay(&date, now), Some(Duration::from_secs(60)));
 }
 
 #[test]

@@ -277,6 +277,7 @@ fn party_signer(side: Side) -> hellas_kernel::Secp256k1Signer {
 impl Job {
     fn proposed(&self) -> ChannelRecord {
         ChannelRecord::JobProposed {
+            selection: None,
             authorization: self.authorization,
             client_signature: party_signer(self.authorization.worker.other())
                 .sign(self.consents[self.authorization.worker.other().index()]),
@@ -1538,6 +1539,7 @@ async fn a_half_signed_job_keeps_its_bytes() {
     let error = commit_with_content(
         &mut recovered,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization: different,
             client_signature: client()
                 .sign(channel.job_consent(work_id(&channel, &different), Side::A)),
@@ -1903,6 +1905,7 @@ async fn a_signature_from_the_wrong_party_is_not_evidence() {
             "the provider signing as the client",
             Vec::new(),
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization: job.authorization,
                 client_signature: provider().sign(job.consents[0]),
                 prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
@@ -2361,7 +2364,7 @@ fn the_record_codec_is_exact_and_ordered() {
     assert_eq!(ChannelRecord::decode(&expected), Ok(responded));
     let proposed = job.proposed();
     let bytes = proposed.encode();
-    let mut expected = vec![1_u8];
+    let mut expected = vec![18_u8, 0];
     expected.extend_from_slice(&job.authorization.encode());
     expected.extend_from_slice(client().sign(job.consents[0]).as_bytes());
     expected.push(0); // absent retained tree, before the trailing input body
@@ -2374,7 +2377,7 @@ fn the_record_codec_is_exact_and_ordered() {
     if let ChannelRecord::JobProposed { retained_tree, .. } = &mut with_tree {
         *retained_tree = Some(root);
     }
-    let mut expected_tree = vec![1_u8];
+    let mut expected_tree = vec![18_u8, 0];
     expected_tree.extend_from_slice(&job.authorization.encode());
     expected_tree.extend_from_slice(client().sign(job.consents[0]).as_bytes());
     expected_tree.push(1);
@@ -2542,6 +2545,7 @@ async fn replay_checks_the_signatures_again() {
     let channel = channel();
     let job = job_at(&channel, 1, 0);
     let forged = ChannelRecord::JobProposed {
+        selection: None,
         authorization: job.authorization,
         client_signature: provider().sign(job.consents[0]),
         prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
@@ -2680,6 +2684,7 @@ async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
     let error = commit_with_content(
         &mut fresh,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization: job.authorization,
             client_signature: client().sign(job.consents[0]),
             prepared_input: bundle_bytes(2).into(),
@@ -2700,6 +2705,7 @@ async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
     let error = commit_with_content(
         &mut fresh,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization: job.authorization,
             client_signature: client().sign(job.consents[0]),
             prepared_input: vec![0xff; 8].into(),

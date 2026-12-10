@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_OPERATIONS: usize = 32;
-const MAX_MODELS: usize = 128;
+pub(crate) const MAX_MODELS: usize = 128;
 const MAX_REPLACED: usize = 8;
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
@@ -103,8 +103,10 @@ pub enum HeaderValues {
 }
 
 /// The operation a request matched and the output tokens it may generate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selected {
+    pub model: Option<String>,
+    pub request_bytes: u64,
     pub operation: usize,
     pub output_cap: u64,
 }
@@ -215,6 +217,8 @@ pub fn reserved_header(name: &str) -> bool {
             | "proxy-connection"
             | "te"
             | "trailer"
+            | "traceparent"
+            | "tracestate"
             | "forwarded"
             | "via"
     ) || name.starts_with("x-forwarded-")
@@ -264,7 +268,15 @@ impl HttpResource {
         if self.operations.is_empty() || self.operations.len() > MAX_OPERATIONS {
             return Err(TemplateError::PathMethod);
         }
+        let private = self.private_headers();
         for (index, operation) in self.operations.iter().enumerate() {
+            if operation
+                .headers
+                .iter()
+                .any(|rule| private.contains(&rule.name))
+            {
+                return Err(TemplateError::Headers);
+            }
             operation.validate(self)?;
             if self.operations[..index]
                 .iter()
@@ -274,6 +286,16 @@ impl HttpResource {
             }
         }
         Ok(())
+    }
+
+    /// Account headers shared by all operations at the resource origin.
+    pub fn private_headers(&self) -> Vec<String> {
+        self.operations
+            .iter()
+            .flat_map(|op| op.replace.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// At least one operation sets a seller credential header.
@@ -290,9 +312,13 @@ impl HttpResource {
     /// terms make on the exact signed bytes.
     pub fn select(&self, request: &HttpFetchRequest) -> Result<Selected, TemplateError> {
         let (operation, terms) = self.route(request)?;
+        let body = request.body()?;
+        let (output_cap, model) = terms.check(request, &body)?;
         Ok(Selected {
             operation,
-            output_cap: terms.check(request)?,
+            output_cap,
+            model,
+            request_bytes: body.len() as u64,
         })
     }
 
@@ -534,8 +560,11 @@ impl Operation {
 
     /// The output tokens a matching request may generate, after checking
     /// its caps, headers, model and profile on the exact signed bytes.
-    fn check(&self, request: &HttpFetchRequest) -> Result<u64, TemplateError> {
-        let body = request.body()?;
+    fn check(
+        &self,
+        request: &HttpFetchRequest,
+        body: &[u8],
+    ) -> Result<(u64, Option<String>), TemplateError> {
         if body.len() > self.max_request_body_bytes as usize {
             return Err(TemplateError::BodyCap);
         }
@@ -565,30 +594,34 @@ impl Operation {
             return Err(TemplateError::Headers);
         }
         if self.models.is_none() && self.profile.is_none() {
-            return Ok(0);
+            return Ok((0, None));
         }
         if self.profile.as_ref().is_some_and(Profile::listing) {
             return if body.is_empty() {
-                Ok(0)
+                Ok((0, None))
             } else {
                 Err(TemplateError::Malformed)
             };
         }
-        let value = crate::json::unique_json(&body).map_err(|_| TemplateError::Malformed)?;
+        let value = crate::json::unique_json(body).map_err(|_| TemplateError::Malformed)?;
         let object = value.as_object().ok_or(TemplateError::Malformed)?;
-        if let Some(models) = &self.models {
-            let model = match object.get("model") {
-                Some(serde_json::Value::String(model)) => model,
-                _ => return Err(TemplateError::Model),
-            };
-            if !models.contains(model) {
-                return Err(TemplateError::Model);
-            }
+        let model = object
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 1024)
+            .ok_or(TemplateError::Model)?;
+        if self
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|m| m == model))
+        {
+            return Err(TemplateError::Model);
         }
-        match &self.profile {
-            Some(profile) => profile.check(object),
-            None => Ok(0),
-        }
+        let cap = self
+            .profile
+            .as_ref()
+            .map_or(Ok(0), |profile| profile.check(object))?;
+        Ok((cap, Some(model.to_owned())))
     }
 
     /// Whether a buyer's gateway forwards an incoming header: a listed one
@@ -692,6 +725,27 @@ mod tests {
 
     #[test]
     fn credential_headers_are_only_replaced() {
+        for name in [
+            "traceparent",
+            "tracestate",
+            "openai-organization",
+            "openai-project",
+        ] {
+            let op = Operation::plain("GET", "/", 0, &[name]);
+            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+        }
+        for name in ["traceparent", "tracestate"] {
+            let mut op = chat();
+            op.replace = vec![name.into()];
+            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+        }
+        let mut owner = chat();
+        owner.replace.push("x-private-project".into());
+        let borrower = Operation::plain("GET", "/other", 0, &["x-private-project"]);
+        assert_eq!(
+            resource(vec![owner, borrower]).validate(),
+            Err(TemplateError::Headers)
+        );
         // A credential header cannot be a buyer header rule, nor can a
         // reserved one be replaced, nor can a credential go over plain HTTP.
         let mut listed = chat();
@@ -722,11 +776,12 @@ mod tests {
     fn the_header_policy_is_exact() {
         let terms = resource(vec![chat()]);
         assert_eq!(terms.validate(), Ok(()));
-        let body = r#"{"max_tokens":8}"#;
+        let body = r#"{"model":"m","max_tokens":8}"#;
         let json = ("content-type", "application/json");
+        let identity = ("accept-encoding", "identity");
         assert_eq!(
             terms
-                .select(&request("/v1/chat/completions", &[json], body))
+                .select(&request("/v1/chat/completions", &[json, identity], body))
                 .map(|s| s.output_cap),
             Ok(8)
         );
@@ -734,6 +789,7 @@ mod tests {
             // Missing a required header, an unlisted header, a value off the
             // list, a repeated header and a buyer credential.
             &[][..],
+            &[json],
             &[json, ("x-trace", "1")],
             &[("content-type", "text/plain")],
             &[json, json],
@@ -796,12 +852,19 @@ mod tests {
     #[test]
     fn prepare_completes_the_request_under_its_operation() {
         let terms = resource(vec![chat()]);
-        let mut request = request("/v1/chat/completions", &[], r#"{"stream":true}"#);
+        let mut request = request(
+            "/v1/chat/completions",
+            &[],
+            r#"{"model":"m","stream":true}"#,
+        );
         let selected = terms.prepare(&mut request).unwrap();
         assert_eq!(selected.output_cap, 64);
         assert_eq!(
             request.headers,
-            [("content-type".to_owned(), "application/json".to_owned())]
+            [
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("accept-encoding".into(), "identity".into())
+            ]
         );
         let body: serde_json::Value = serde_json::from_slice(&request.body().unwrap()).unwrap();
         assert_eq!(body["max_tokens"], 64);
@@ -815,8 +878,12 @@ mod tests {
     #[test]
     fn queries_are_exact_on_their_operation() {
         let mut operation = chat();
-        let body = r#"{"max_tokens":4}"#;
-        let raw = request("/v1/chat/completions?format=raw", &[json()], body);
+        let body = r#"{"model":"m","max_tokens":4}"#;
+        let raw = request(
+            "/v1/chat/completions?format=raw",
+            &[json(), ("accept-encoding", "identity")],
+            body,
+        );
         assert_eq!(
             resource(vec![operation.clone()]).select(&raw),
             Err(TemplateError::PathMethod)
@@ -825,7 +892,11 @@ mod tests {
         let terms = resource(vec![operation]);
         assert_eq!(terms.select(&raw).map(|s| s.output_cap), Ok(4));
         for suffix in ["", "?format=other", "?format=raw&extra=1", "?format=%72aw"] {
-            let other = request(&format!("/v1/chat/completions{suffix}"), &[json()], body);
+            let other = request(
+                &format!("/v1/chat/completions{suffix}"),
+                &[json(), ("accept-encoding", "identity")],
+                body,
+            );
             assert_eq!(
                 terms.select(&other),
                 Err(TemplateError::PathMethod),
@@ -837,7 +908,11 @@ mod tests {
     #[test]
     fn the_destination_is_exact() {
         let terms = resource(vec![chat()]);
-        let signed = request("/v1/chat/completions", &[json()], r#"{"max_tokens":4}"#);
+        let signed = request(
+            "/v1/chat/completions",
+            &[json(), ("accept-encoding", "identity")],
+            r#"{"max_tokens":4}"#,
+        );
         for (altered, expected) in [
             (
                 HttpFetchRequest {
@@ -874,24 +949,80 @@ mod tests {
     fn generation_bounds_are_explicit_and_unique() {
         let terms = resource(vec![chat()]);
         for (body, expected) in [
-            (r#"{"stream":true}"#, TemplateError::GenerationCap),
-            (r#"{"max_tokens":65}"#, TemplateError::GenerationCap),
-            (r#"{"max_tokens":4,"n":2}"#, TemplateError::GenerationCap),
             (
-                r#"{"max_tokens":4,"max_completion_tokens":8}"#,
+                r#"{"model":"m","stream":true}"#,
                 TemplateError::GenerationCap,
             ),
             (
-                r#"{"max_tokens":4,"stream":true}"#,
+                r#"{"model":"m","max_tokens":65}"#,
+                TemplateError::GenerationCap,
+            ),
+            (
+                r#"{"model":"m","max_tokens":4,"n":2}"#,
+                TemplateError::GenerationCap,
+            ),
+            (
+                r#"{"model":"m","max_tokens":4,"max_completion_tokens":8}"#,
+                TemplateError::GenerationCap,
+            ),
+            (
+                r#"{"model":"m","max_tokens":4,"stream":true}"#,
                 TemplateError::StreamUsage,
             ),
             (
-                r#"{"max_tokens":1000000,"max_tokens":4}"#,
+                r#"{"model":"m","max_tokens":1000000,"max_tokens":4}"#,
                 TemplateError::Malformed,
             ),
         ] {
-            let signed = request("/v1/chat/completions", &[json()], body);
+            let signed = request(
+                "/v1/chat/completions",
+                &[json(), ("accept-encoding", "identity")],
+                body,
+            );
             assert_eq!(terms.select(&signed), Err(expected), "{body}");
+        }
+    }
+
+    #[cfg(feature = "usage")]
+    #[test]
+    fn chat_checks_account_side_effects_before_and_after_preparation() {
+        let terms = resource(vec![chat()]);
+        for field in [
+            r#""store":true"#,
+            r#""service_tier":"priority""#,
+            r#""web_search_options":{}"#,
+            r#""tools":[{"type":"web_search"}]"#,
+        ] {
+            let body = format!(r#"{{"model":"m","max_tokens":4,{field}}}"#);
+            let mut signed = request(
+                "/v1/chat/completions",
+                &[json(), ("accept-encoding", "identity")],
+                &body,
+            );
+            assert!(terms.select(&signed).is_err(), "{field}");
+            assert!(terms.prepare(&mut signed).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn generation_requires_identity_even_with_custom_header_rules() {
+        let signed = request(
+            "/v1/chat/completions",
+            &[json()],
+            r#"{"model":"m","max_tokens":4}"#,
+        );
+        assert_eq!(
+            resource(vec![chat()]).select(&signed),
+            Err(TemplateError::Headers)
+        );
+        for name in ["accept", "accept-encoding"] {
+            let mut op = chat();
+            op.headers
+                .iter_mut()
+                .find(|rule| rule.name == name)
+                .unwrap()
+                .values = HeaderValues::Any;
+            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
         }
     }
 
@@ -900,7 +1031,13 @@ mod tests {
         let mut operation = chat();
         operation.models = Some(vec!["model-a".into(), "model-b".into()]);
         let terms = resource(vec![operation.clone()]);
-        let select = |body: &str| terms.select(&request("/v1/chat/completions", &[json()], body));
+        let select = |body: &str| {
+            terms.select(&request(
+                "/v1/chat/completions",
+                &[json(), ("accept-encoding", "identity")],
+                body,
+            ))
+        };
         assert_eq!(
             select(r#"{"model":"model-a","max_tokens":4}"#).map(|s| s.output_cap),
             Ok(4)
@@ -970,11 +1107,13 @@ mod tests {
                 fee(FeeBearingTool::Unrecognised),
             ),
         ] {
-            let body = json!({"max_tokens":4,"messages":[],"tools":[tool.clone()]}).to_string();
+            let body = json!({"model":"m","max_tokens":4,"messages":[],"tools":[tool.clone()]})
+                .to_string();
             let signed = request(
                 "/v1/messages",
                 &[
                     json(),
+                    ("accept-encoding", "identity"),
                     ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
                 ],
                 &body,
@@ -993,8 +1132,12 @@ mod tests {
     #[test]
     fn prepare_decodes_a_compressed_body_and_refuses_an_unknown_encoding() {
         let terms = resource(vec![chat()]);
-        let body = br#"{"max_tokens":4}"#;
-        let mut compressed = request("/v1/chat/completions", &[json()], "");
+        let body = br#"{"model":"m","max_tokens":4}"#;
+        let mut compressed = request(
+            "/v1/chat/completions",
+            &[json(), ("accept-encoding", "identity")],
+            "",
+        );
         compressed
             .headers
             .push(("content-encoding".into(), "zstd".into()));
@@ -1010,7 +1153,12 @@ mod tests {
         );
         // A signed compressed body is not plain JSON.
         assert_eq!(terms.select(&compressed), Err(TemplateError::Headers));
-        compressed.headers[1].1 = "unknown".into();
+        compressed
+            .headers
+            .iter_mut()
+            .find(|(n, _)| n == "content-encoding")
+            .unwrap()
+            .1 = "unknown".into();
         let before = compressed.clone();
         assert_eq!(
             terms.prepare(&mut compressed),

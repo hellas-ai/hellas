@@ -3,7 +3,7 @@
 
 use hellas_fetch::http::{
     HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_HEADERS,
-    MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES, check_headers, decode_base64,
+    MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES, check_signed_headers, decode_base64,
 };
 
 /// Admission for the advertised raw response ceiling. Its event count is the
@@ -87,6 +87,14 @@ impl HttpFetchResponse {
         request: &HttpFetchRequest,
         output: &crate::fetch::FetchOutput,
     ) -> Result<Self, HttpRequestError> {
+        Self::from_resource_output(request, output, &[])
+    }
+
+    pub(crate) fn from_resource_output(
+        request: &HttpFetchRequest,
+        output: &crate::fetch::FetchOutput,
+        private: &[String],
+    ) -> Result<Self, HttpRequestError> {
         use crate::output::{AdaptorEvent, OutputEvent, StopReason};
         let (events, terminal) = output.output_event_payloads();
         let mut response = None;
@@ -103,7 +111,7 @@ impl HttpFetchResponse {
                     if !(200..=599).contains(&status) {
                         return Err(HttpRequestError("response status"));
                     }
-                    check_headers(&headers, false)?;
+                    check_signed_headers(&headers, private)?;
                     response = Some(Self {
                         status,
                         headers,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::grant::{
-    budget::{BudgetNode, Usage, Window},
+    budget::{BudgetNode, Meter, Usage, Window},
     grant_work_id,
 };
 use crate::test_support::*;
@@ -70,7 +70,24 @@ async fn reserved_checkpoint_space_covers_maximum_metadata() {
         * 2
         * 8;
     let other_metadata = 64;
-    let growth = canonical_dag_cbor(&execution).unwrap().len()
+    use hellas_fetch::outcome::{Health, Outcome, Payment, Tokens};
+    let tokens = Tokens {
+        input: u64::MAX,
+        cached: u64::MAX,
+        cache_write: u64::MAX,
+        output: u64::MAX,
+    };
+    let exchange = Outcome {
+        row: 13,
+        observed: Some(tokens),
+        payment: Payment::Usage(tokens),
+        quota: true,
+        health: Some(Health::AccountModel {
+            retry_after: Some(u64::MAX),
+        }),
+    };
+    let growth = canonical_dag_cbor(&exchange).unwrap().len()
+        + canonical_dag_cbor(&execution).unwrap().len()
         + canonical_dag_cbor(&terminal).unwrap().len()
         + counters
         + other_metadata;
@@ -270,7 +287,7 @@ async fn another_application_can_reconcile_but_cannot_replace_or_dispatch_the_ad
             client_signature: signature,
             provider_signature: provider,
             charge: Charge([1, 0, 0, 0, 0, 0, 0]),
-            request_bytes: None,
+            selection: None,
             execution: conflicting.clone(),
         },
         Change::Dispatched {
@@ -372,7 +389,7 @@ impl Accepted {
                 client_signature: self.request.signature,
                 provider_signature: self.provider_signature,
                 charge: self.record().reserved,
-                request_bytes: self.record().request_bytes,
+                selection: self.record().selection,
                 execution,
             }],
         }

@@ -12,7 +12,7 @@ use axum::{
 };
 use futures::StreamExt;
 use hellas_adaptors::{
-    BackendError, BackendEvent, BackendFuture, BackendRequest, BackendStream, ExecutionBackend,
+    BackendError, BackendEvent, BackendStream, RawRequest, WireAdaptor,
     seller::{Decoder, Dialect},
 };
 use hellas_fetch::http::HttpResponseEvent;
@@ -40,105 +40,288 @@ pub(super) fn router(
             format.route = format.route.validate()?;
         }
     }
-    let state = DialectState {
-        targets,
-        execution,
-        metrics: Metrics::new(),
-    };
-    Ok(crate::state::text_router(
-        Arc::new(state),
-        |state, selection, client| DialectBackend {
-            state,
-            selection,
-            client,
+    use hellas_adaptors::{
+        anthropic::AnthropicMessagesAdaptor,
+        openai::{
+            chat_completions::OpenAiChatCompletionsAdaptor, completions::OpenAiCompletionsAdaptor,
+            responses::OpenAiResponsesAdaptor,
         },
-    ))
+    };
+    let paths = crate::state::PATHS;
+    Ok(Router::new()
+        .route(
+            paths[0],
+            endpoint(
+                OpenAiChatCompletionsAdaptor,
+                Some(Dialect::OpenaiChat),
+                "chatcmpl",
+            ),
+        )
+        .route(
+            paths[1],
+            endpoint(
+                OpenAiResponsesAdaptor,
+                Some(Dialect::OpenaiResponses),
+                "resp",
+            ),
+        )
+        .route(
+            paths[2],
+            endpoint(
+                AnthropicMessagesAdaptor,
+                Some(Dialect::AnthropicMessages),
+                "msg",
+            ),
+        )
+        .route(paths[3], endpoint(OpenAiCompletionsAdaptor, None, "cmpl"))
+        .with_state(Arc::new(DialectState {
+            targets,
+            execution,
+            metrics: Metrics::new(),
+        })))
 }
 
-struct DialectBackend {
-    state: Arc<DialectState>,
-    selection: Selection,
+struct Candidate<'a> {
+    route: &'a crate::HttpRoute,
+    encoded: Option<hellas_adaptors::seller::Encoded>,
+    dialect: Dialect,
+}
+
+fn candidate<'a>(
+    target: &'a HttpTarget,
     client: Option<Dialect>,
+    raw: &RawRequest,
+    canonical: &hellas_adaptors::CanonicalExecution,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<(crate::WorkFetchRequest, Candidate<'a>), String> {
+    let mut last = "no operation accepts this request".to_string();
+    let own = |f: &&crate::Format| Some(f.seller.dialect) == client;
+    for format in target
+        .formats
+        .iter()
+        .filter(own)
+        .chain(target.formats.iter().filter(|f| !own(f)))
+    {
+        let route = &format.route;
+        let prepare = || -> Result<(crate::WorkFetchRequest, Candidate<'a>), String> {
+            if let Some(models) = &route.models
+                && !models
+                    .iter()
+                    .any(|m| raw.value().get("model").and_then(|v| v.as_str()) == Some(m))
+            {
+                return Err("model outside the offered operation".into());
+            }
+            if let Some(op) = &route.operation
+                && !match query {
+                    None => op.queries.is_empty(),
+                    Some(q) => op.queries.iter().any(|allowed| allowed == q),
+                }
+            {
+                return Err("query outside the offered operation".into());
+            }
+            let same = Some(format.seller.dialect) == client;
+            for name in ["openai-beta", "anthropic-beta", "anthropic-version"] {
+                if headers.contains_key(name)
+                    && route
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| !op.headers.iter().any(|rule| rule.name == name))
+                {
+                    return Err(format!("unsupported semantic header {name}"));
+                }
+            }
+            if !same
+                && ["anthropic-beta", "openai-beta"]
+                    .iter()
+                    .any(|n| headers.contains_key(*n))
+            {
+                return Err("cannot translate a vendor beta header".into());
+            }
+            let encoded = if same && !format.seller.requires_rewrite(canonical) {
+                None
+            } else {
+                Some(
+                    format
+                        .seller
+                        .clone()
+                        .encode(canonical, client)
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+            let body = match &encoded {
+                None => raw.bytes().to_vec(),
+                Some(e) => serde_json::to_vec(&e.body).map_err(|e| e.to_string())?,
+            };
+            let mut headers = headers.clone();
+            headers.remove("content-encoding");
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+            let mut upstream = route
+                .request(body.into(), &headers)
+                .map_err(|e| e.to_string())?;
+            if let Some(q) = query {
+                upstream.url.push('?');
+                upstream.url.push_str(q);
+            }
+            if let Some(op) = &route.operation {
+                let resource = hellas_fetch::HttpResource {
+                    origin: upstream
+                        .parsed_url()
+                        .map_err(|e| e.to_string())?
+                        .origin()
+                        .ascii_serialization(),
+                    tls: route.tls.clone(),
+                    operations: vec![op.clone()],
+                };
+                resource.prepare(&mut upstream).map_err(|e| e.to_string())?;
+            }
+            Ok((
+                target.work(&upstream).map_err(|e| e.to_string())?,
+                Candidate {
+                    route,
+                    encoded,
+                    dialect: format.seller.dialect,
+                },
+            ))
+        };
+        match prepare() {
+            Ok(request) => return Ok(request),
+            Err(reason) => last = reason,
+        }
+    }
+    Err(last)
 }
 
-impl ExecutionBackend for DialectBackend {
-    fn stream<'a>(&'a self, request: BackendRequest) -> BackendFuture<'a, BackendStream> {
-        Box::pin(async move {
-            crate::backend::stateless(request.raw.value())?;
-            // Each candidate seller gets the request in the format of the
-            // operation it chose; one that cannot express it is refused
-            // before anything is sent.
-            let mut encoded = BTreeMap::new();
-            for (id, target) in &self.state.targets {
-                let format = target.format(self.client).expect("validated route");
-                let canonical = &request.execution.canonical;
-                encoded.insert(
-                    id.clone(),
-                    format.seller.clone().encode(canonical, self.client),
-                );
+fn endpoint<A>(
+    adaptor: A,
+    client: Option<Dialect>,
+    surface: &'static str,
+) -> axum::routing::MethodRouter<Arc<DialectState>>
+where
+    A: WireAdaptor + Copy + Send + Sync + 'static,
+    A::ParsedRequest: Send + 'static,
+    A::StreamState: Send + 'static,
+{
+    axum::routing::post(
+        move |axum::extract::State(state): axum::extract::State<Arc<DialectState>>,
+              axum::Extension(mut selection): axum::Extension<Selection>,
+              uri: axum::http::Uri,
+              headers: HeaderMap,
+              body: axum::body::Bytes| async move {
+            let raw = match crate::affinity::decoded_body(&headers, &body)
+                .map_err(str::to_owned)
+                .and_then(|b| RawRequest::from_slice(&b).map_err(|e| e.to_string()))
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    return crate::dispatch::backend_error(
+                        &adaptor,
+                        surface,
+                        BackendError::rejected(e),
+                    );
+                }
+            };
+            let stream = raw.value().get("stream").and_then(|v| v.as_bool()) == Some(true);
+            if let Err(e) = crate::backend::stateless(raw.value()) {
+                return crate::dispatch::backend_error(&adaptor, surface, e);
             }
-            let mut selection = self.selection.clone();
-            // Observed as the same vendor HTTP an untranslated route serves.
-            let first = self.state.targets.values().next().expect("validated route");
-            let mut observed =
-                Observation::new(&self.state.metrics, &first.route.path, selection.job.jobs());
+            let parsed = match adaptor.parse(raw.clone()) {
+                Ok(parsed) => parsed,
+                Err(e) => return crate::dispatch::adaptor_error(&adaptor, surface, e),
+            };
+            let execution = match adaptor.to_execution_request(&parsed) {
+                Ok(request) => request,
+                Err(e) => return crate::dispatch::adaptor_error(&adaptor, surface, e),
+            };
+            let mut selected_candidate = None;
+            let mut observed = Observation::new(&state.metrics, uri.path(), selection.job.jobs());
             observed.model(selection.model.as_deref());
-            let (accepted, status, headers, first, events) =
-                open(&self.state.execution, &mut selection, |id| {
-                    let format = self.state.targets[id]
-                        .format(self.client)
-                        .expect("validated route");
-                    let rejected = |error: String| crate::WorkGatewayError::Rejected(error.into());
-                    let body = match &encoded[id] {
-                        Ok(encoded) => serde_json::to_vec(&encoded.body)
-                            .map_err(|error| rejected(error.to_string()))?,
-                        Err(error) => return Err(rejected(error.to_string())),
-                    };
-                    let mut headers = HeaderMap::new();
-                    headers.insert("content-type", HeaderValue::from_static("application/json"));
-                    // The decoders read the vendor's bytes as sent.
-                    headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-                    let upstream = format
-                        .route
-                        .request(body.into(), &headers)
-                        .map_err(|error| rejected(error.to_string()))?;
-                    self.state.targets[id].work(&upstream)
-                })
-                .await?;
-            let id = selection.backend.clone().unwrap_or_default();
-            let limit = self.state.targets[&id]
-                .format(self.client)
-                .expect("validated route")
-                .route
-                .max_response_bytes as usize;
-            observed.backend(&id, selection.affinity);
+            let opened = match open(&state.execution, &mut selection, |id| {
+                let target = state
+                    .targets
+                    .get(id)
+                    .ok_or(crate::WorkGatewayError::Unsupported)?;
+                let (work, selected) = candidate(
+                    target,
+                    client,
+                    &raw,
+                    &execution.canonical,
+                    &headers,
+                    uri.query(),
+                )
+                .map_err(|e| crate::WorkGatewayError::Rejected(e.into()))?;
+                selected_candidate = Some(selected);
+                Ok(work)
+            })
+            .await
+            {
+                Ok(opened) => opened,
+                Err(e) => return crate::dispatch::backend_error(&adaptor, surface, e.into()),
+            };
+            let id = selection.backend.as_deref().unwrap_or_default();
+            let Some(candidate) = selected_candidate else {
+                return crate::dispatch::backend_error(
+                    &adaptor,
+                    surface,
+                    BackendError::failed("selected operation unavailable"),
+                );
+            };
+            let is_vendor_stream = opened.2.iter().any(|(name, value)| {
+                name == "content-type"
+                    && value
+                        .split(';')
+                        .next()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+            if candidate.encoded.is_none() && (!is_vendor_stream || !(200..300).contains(&opened.1))
+            {
+                return crate::http_fetch::relay(
+                    opened,
+                    &selection,
+                    candidate.route,
+                    &axum::http::Method::POST,
+                    observed,
+                );
+            };
+            let (accepted, status, headers, first, events) = opened;
+            let limit = candidate.route.max_response_bytes as usize;
+            observed.backend(id, selection.affinity);
             let headers = crate::http_fetch::response_headers(headers);
-            let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+            let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
             observed.status(status);
             observed.content(header("content-type"), header("content-encoding"));
-            selection.observe(status, &headers);
-            if header("content-encoding").is_some_and(|value| value != "identity") {
-                return Err(BackendError::failed("the seller's response is encoded"));
+
+            let rejected = |e| crate::dispatch::backend_error(&adaptor, surface, e);
+            if header("content-encoding").is_some_and(|v| v != "identity") {
+                return rejected(BackendError::failed("encoded seller response"));
             }
             let First::Chunk(first) = first else {
-                return Err(BackendError::failed("the seller's response has no body"));
+                return rejected(BackendError::failed("seller response has no body"));
             };
             if !(200..300).contains(&status) {
-                return Err(refusal(status, first, events, limit).await);
+                return rejected(refusal(status, first, events, limit).await);
             }
-            let decoder = encoded
-                .remove(&id)
-                .expect("selected target")
-                .map_err(|_| BackendError::failed("the accepting seller was not sent a request"))?;
             let initial = accepted
                 .as_ref()
                 .map(crate::backend::provenance::provenance_from_execution);
-            Ok(BackendStream::new(
-                decode(first, events, decoder.decoder(), accepted, limit, observed),
+            let stream_out = BackendStream::new(
+                decode(
+                    first,
+                    events,
+                    candidate
+                        .encoded
+                        .map_or_else(|| Decoder::for_dialect(candidate.dialect), |e| e.decoder()),
+                    accepted,
+                    limit,
+                    observed,
+                ),
                 initial,
-            ))
-        })
-    }
+            );
+            let context = crate::dispatch::render_context(surface, selection.job.now());
+            crate::dispatch::render(adaptor, parsed, stream_out, stream, context, surface).await
+        },
+    )
 }
 
 /// A vendor's refusal or failure, with the vendor's message.

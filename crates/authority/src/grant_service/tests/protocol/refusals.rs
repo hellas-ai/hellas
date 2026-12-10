@@ -81,7 +81,10 @@ impl Case {
                 let mut http = HttpFetchRequest {
                     url: "https://glm.test/v1/chat/completions".into(),
                     method: "POST".into(),
-                    headers: vec![("content-type".into(), "application/json".into())],
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("accept-encoding".into(), "identity".into()),
+                    ],
                     body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
                     tls: resource.tls,
                     max_response_bytes: 4096,

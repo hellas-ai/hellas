@@ -124,7 +124,7 @@ async fn server_fixture(
                         return;
                     }
                     let header = format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive\r\n{location}{retry_after}\r\n",
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\n{location}{retry_after}\r\n",
                         bytes.len()
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
@@ -170,6 +170,11 @@ async fn rate_limit_is_returned_with_its_body_and_delay_without_retrying() {
     let mut response = provider().run(prepared(&request)).await.unwrap();
     let head = response.head.http.unwrap();
     assert_eq!(head.status, 429);
+    assert!(
+        head.headers
+            .contains(&("x-public-marker".into(), "visible".into()))
+    );
+    assert!(!head.headers.iter().any(|(_, value)| value == "private"));
     assert!(head.headers.contains(&("retry-after".into(), "7".into())));
     let mut received = Vec::new();
     while let Some(chunk) = response.stream.next().await {
@@ -305,6 +310,22 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
     server.await.unwrap();
 }
 
+fn authority(
+    names: &[&str],
+) -> Option<hellas_rpc::protocol::invocation::fetch::CredentialSelection> {
+    (!names.is_empty()).then(|| {
+        let replace: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        hellas_rpc::protocol::invocation::fetch::CredentialSelection {
+            resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
+                b"test-resource",
+            )),
+            operation: 0,
+            private: replace.clone(),
+            replace,
+        }
+    })
+}
+
 fn prepared(request: &HttpFetchRequest) -> PreparedFetchRequest {
     authorised(request, &[])
 }
@@ -317,7 +338,7 @@ fn authorised(request: &HttpFetchRequest, replace: &[&str]) -> PreparedFetchRequ
         JsonBytes::new(serde_json::to_vec(request).unwrap()),
         InputCommitment::from_digest(Digest::from_bytes([1; 32])),
     )
-    .with_replace(replace.iter().map(|name| (*name).to_owned()).collect());
+    .with_credentials(authority(replace));
     HttpFetchAdaptorFactory::new()
         .unwrap()
         .create(&call)
@@ -693,7 +714,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
         input.body.clone(),
         input.input_commitment,
     )
-    .with_replace(vec!["authorization".into()]);
+    .with_credentials(authority(&["authorization"]));
     let session = HttpFetchAdaptorFactory::new()
         .unwrap()
         .create(&call)
@@ -739,6 +760,20 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     let delivered =
         hellas_rpc::http_fetch::HttpFetchResponse::from_output(&request, &verified).unwrap();
     assert_eq!(delivered.body, b"upstream response");
+    assert!(
+        delivered
+            .headers
+            .contains(&("x-public-marker".into(), "visible".into()))
+    );
+    for name in [
+        "authorization",
+        "openai-project",
+        "set-cookie",
+        "connection",
+        "x-local-marker",
+    ] {
+        assert!(!delivered.headers.iter().any(|(n, _)| n == name), "{name}");
+    }
     let upstream = String::from_utf8(captured.recv().await.unwrap()).unwrap();
     assert!(upstream.contains(&format!("authorization: {SECRET}\r\n")));
     assert_eq!(calls.load(Ordering::SeqCst), 1);

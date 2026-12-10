@@ -799,6 +799,7 @@ pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
         commit(
             store,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization,
                 client_signature: client().sign(ready.channel().job_consent(id, Side::A)),
                 prepared_input: prepared_input.clone().into(),

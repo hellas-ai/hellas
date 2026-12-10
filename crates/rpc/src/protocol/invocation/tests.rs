@@ -512,7 +512,15 @@ fn application_admission_binds_owner_bytes_caller_and_staging_classification() {
     assert_eq!(admitted.retention, Retention::Ephemeral);
     assert_eq!(admitted.max_spool_bytes, 4 << 20);
     assert_eq!(admitted.max_encoded_result_frame, 1 << 20);
-    assert_eq!(p.classify_manifest(prepared.manifest()).unwrap(), admitted);
+    let staged = p.classify_manifest(prepared.manifest()).unwrap();
+    assert!(admitted.fetch.is_some());
+    assert_eq!(
+        staged,
+        AdmissionFacts {
+            fetch: None,
+            ..admitted
+        }
+    );
     assert!(p.admit(&prepared, &runner().public_key()).is_err());
     prepared.application_policy.0.push(0);
     assert!(p.admit(&prepared, &caller()).is_err());
@@ -982,6 +990,35 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
     prepared
         .verify_output(&p, &caller(), &runner().public_key(), &events)
         .unwrap();
+}
+
+#[test]
+fn signed_failure_preserves_complete_http_events_at_each_partial_frame_boundary() {
+    use hellas_fetch::http::HttpResponseEvent;
+    let p = policy();
+    let input = prepared("https://example.com/", false, Retention::Ephemeral);
+    let head = HttpResponseEvent::Head {
+        status: 429,
+        headers: vec![],
+    };
+    for tail in [&[0][..], &[0, 0], &[0, 0, 0], &[0, 0, 0, 20, 0x11]] {
+        let mut cut = http_result(vec![head.clone()]);
+        cut.outcome = output::Outcome::Failed(output::FailureReason::CallerLimit);
+        cut.metadata = JsonBytes(vec![]);
+        cut.artifacts[0].bytes.0.extend_from_slice(tail);
+        let signed = cut.sign(&input.request, &runner(), 64).unwrap();
+        let result = input
+            .verify_output(&p, &caller(), &runner().public_key(), &signed)
+            .unwrap();
+        assert_eq!(
+            fetch::http_events(&result.output)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&head)
+        );
+    }
 }
 
 #[test]
@@ -1673,10 +1710,11 @@ mod signed_resource_cutover {
         }
     }
 
+    type SelectedTerms = (usize, Vec<String>, u64, Option<Profile>);
     fn admit(
         policy: &InvocationPolicy,
         request: &HttpFetchRequest,
-    ) -> Result<Option<fetch::FetchAuthority>, CanonicalDecodeError> {
+    ) -> Result<Option<SelectedTerms>, CanonicalDecodeError> {
         let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
         let contract = FetchContract::http().unwrap();
         let events = crate::fetch::build_input_events_with_retention(
@@ -1697,11 +1735,27 @@ mod signed_resource_cutover {
             [7; 32],
         )
         .unwrap();
-        policy
-            .admit_fetch(&prepared, &caller())
-            .map(|(_, _, authority)| authority)
+        let selection = policy.admit(&prepared, &caller())?.fetch.unwrap();
+        Ok(match selection.product {
+            fetch::FetchProduct::Generic => None,
+            fetch::FetchProduct::Resource {
+                operation,
+                output_cap,
+                ..
+            } => {
+                let (_, op) = selection.resolve(policy)?;
+                let op = op.unwrap();
+                Some((
+                    operation,
+                    op.replace.clone(),
+                    output_cap,
+                    op.profile.clone(),
+                ))
+            }
+        })
     }
 
+    const IDENTITY: (&str, &str) = ("accept-encoding", "identity");
     const JSON: (&str, &str) = ("content-type", "application/json");
     const VERSION: (&str, &str) = (
         "anthropic-version",
@@ -1714,40 +1768,40 @@ mod signed_resource_cutover {
         let chat = request(
             "POST",
             "/v1/chat/completions",
-            &[JSON],
+            &[JSON, IDENTITY],
             r#"{"model":"small","max_tokens":16}"#,
         );
         let authority = admit(&sold, &chat).unwrap().unwrap();
         assert_eq!(
-            (authority.operation, authority.replace, authority.output_cap),
+            (authority.0, authority.1, authority.2),
             (0, vec!["authorization".to_owned()], 16)
         );
         let messages = request(
             "POST",
             "/v1/messages",
-            &[JSON, VERSION],
+            &[JSON, IDENTITY, VERSION],
             r#"{"model":"any","max_tokens":8}"#,
         );
         let authority = admit(&sold, &messages).unwrap().unwrap();
         assert_eq!(
-            (authority.operation, authority.replace, authority.output_cap),
+            (authority.0, authority.1, authority.2),
             (1, vec!["x-api-key".to_owned()], 8)
         );
         let listing = request("GET", "/v1/models", &[], "");
         let authority = admit(&sold, &listing).unwrap().unwrap();
-        assert_eq!((authority.operation, authority.output_cap), (2, 0));
-        assert_eq!(authority.profile, Some(Profile::OpenaiModelsListV1));
+        assert_eq!((authority.0, authority.2), (2, 0));
+        assert_eq!(authority.3, Some(Profile::OpenaiModelsListV1));
         let compat = request("POST", "/compat/v1/embeddings", &[JSON], "{}");
-        assert_eq!(admit(&sold, &compat).unwrap().unwrap().operation, 3);
+        assert_eq!(admit(&sold, &compat).unwrap().unwrap().0, 3);
         // Outside every operation, or past what an operation allows.
         for refused in [
-            request("POST", "/v1/files", &[JSON], "{}"),
-            request("POST", "/compat/v1/a/b", &[JSON], "{}"),
+            request("POST", "/v1/files", &[JSON, IDENTITY], "{}"),
+            request("POST", "/compat/v1/a/b", &[JSON, IDENTITY], "{}"),
             request("GET", "/v1/models", &[], "{}"),
             request(
                 "POST",
                 "/v1/chat/completions",
-                &[JSON],
+                &[JSON, IDENTITY],
                 r#"{"model":"large","max_tokens":16}"#,
             ),
             request(
@@ -1769,7 +1823,7 @@ mod signed_resource_cutover {
         let search = request(
             "POST",
             "/v1/messages",
-            &[JSON, VERSION],
+            &[JSON, IDENTITY, VERSION],
             r#"{"model":"any","max_tokens":8,"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
         );
         assert!(admit(&sold, &search).is_err());
@@ -1783,7 +1837,7 @@ mod signed_resource_cutover {
         let chat = request(
             "POST",
             "/v1/chat/completions",
-            &[JSON],
+            &[JSON, IDENTITY],
             r#"{"model":"small","max_tokens":16}"#,
         );
         assert_eq!(admit(&policy(vec![generic()]), &chat).unwrap(), None);

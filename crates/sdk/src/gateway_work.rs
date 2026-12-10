@@ -317,6 +317,12 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
     }
     pub(crate) fn observers(&self) -> crate::execution::ExecutionObservers {
         crate::execution::ExecutionObservers {
+            verified: Some({
+                let job = self.job.clone();
+                Arc::new(move |policy, facts, output| {
+                    job.verified_http_result(policy, facts, output)
+                })
+            }),
             progress: Some(self.progress()),
             accepted: Some(self.accepted()),
         }
@@ -363,57 +369,71 @@ impl WorkRequest {
     pub fn admitted(
         &self,
         policy: &InvocationPolicy,
-        terms: RequestTerms<'_>,
         assurance: hellas_rpc::Assurance,
         retain: bool,
     ) -> Result<JobInput, JobError> {
-        let request = match self {
+        let (given, service, method, body, assurance) = match self {
+            WorkRequest::Job(
+                JobInput::Fetch {
+                    contract,
+                    service,
+                    method,
+                    request,
+                    assurance,
+                },
+                _,
+            ) => (Some(contract), service, method, request, *assurance),
             WorkRequest::Job(input, _) => {
-                let mut input = input.clone();
-                if let (
-                    Some(http),
-                    JobInput::Fetch {
-                        contract, request, ..
-                    },
-                ) = (terms.http, &mut input)
-                    && contract.schema() == hellas_rpc::FetchSchema::HttpV1
-                {
-                    *request = repair(http, request)?;
-                }
                 input.admits(policy, retain)?;
-                return Ok(input);
+                return Ok(input.clone());
             }
-            WorkRequest::Fetch(request) => request,
+            WorkRequest::Fetch(request) => (
+                None,
+                &request.service,
+                &request.method,
+                &request.body,
+                assurance,
+            ),
         };
-        let mut contracts = Vec::new();
-        for admission in &policy.admissions {
-            if let Admission::Fetch { admission } = admission
-                && !contracts.contains(&admission.contract)
-            {
-                contracts.push(admission.contract.clone());
-            }
-        }
         let mut admitted = None;
         let mut refusal = None;
-        for contract in contracts {
-            let body = match terms.http {
-                Some(http) => repair(http, &request.body)?,
-                None => request.body.clone(),
+        for entry in &policy.admissions {
+            let Admission::Fetch { admission } = entry else {
+                continue;
             };
-            let input = JobInput::Fetch {
-                contract,
-                service: request.service.clone(),
-                method: request.method.clone(),
-                request: body,
-                assurance,
+            if given.is_some_and(|contract| contract != &admission.contract)
+                || matches!(&admission.route, FetchRoutePolicy::SealedRoute {service: s, method: m} if service != s || method != m)
+            {
+                continue;
+            }
+            let prepare = || {
+                let request = match &admission.resource {
+                    Some(resource) => repair(&resource.terms, body)?,
+                    None => body.clone(),
+                };
+                let input = JobInput::Fetch {
+                    contract: admission.contract.clone(),
+                    service: service.clone(),
+                    method: method.clone(),
+                    request,
+                    assurance,
+                };
+                // Check the candidate's own terms and then uniqueness under the full policy.
+                let candidate = InvocationPolicy {
+                    admissions: vec![entry.clone()],
+                    limits: policy.limits,
+                };
+                input.admits(&candidate, retain)?;
+                input.admits(policy, retain)?;
+                Ok(input)
             };
-            match input.admits(policy, retain) {
-                Ok(()) if admitted.is_some() => {
+            match prepare() {
+                Ok(_) if admitted.is_some() => {
                     return Err(JobError::Invalid(
-                        "several Fetch contracts admit this request".into(),
+                        "several Fetch admissions can prepare this request".into(),
                     ));
                 }
-                Ok(()) => admitted = Some(input),
+                Ok(input) => admitted = Some(input),
                 Err(error) => refusal = Some(error),
             }
         }
@@ -423,30 +443,6 @@ impl WorkRequest {
     }
 }
 
-/// The resource terms a recipient completes its request under before it
-/// signs it: the operations a grant or paid offer signs into its policy.
-#[derive(Clone, Copy, Default)]
-pub struct RequestTerms<'a> {
-    pub http: Option<&'a HttpResource>,
-}
-impl<'a> RequestTerms<'a> {
-    pub fn of(policy: &'a InvocationPolicy) -> Self {
-        Self {
-            http: policy
-                .admissions
-                .iter()
-                .find_map(|admission| match admission {
-                    Admission::Fetch { admission } => admission
-                        .resource
-                        .as_deref()
-                        .map(|resource| &resource.terms),
-                    _ => None,
-                }),
-        }
-    }
-}
-
-/// An HTTP body completed under the operation it matches.
 fn repair(resource: &HttpResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
     let mut request =
         HttpFetchRequest::decode(body).map_err(|e| JobError::Invalid(e.to_string()))?;
@@ -745,7 +741,7 @@ impl Backend {
     fn job(&self, request: &WorkRequest) -> Result<Job, ExecutionError> {
         use hellas_rpc::Assurance::ProducerSigned;
         let local_policy;
-        let (policy, terms, assurance, price, paid) = match &self.state {
+        let (policy, assurance, price, paid) = match &self.state {
             BackendState::Unavailable(error) => {
                 return Err(std::io::Error::other(error.clone()).into());
             }
@@ -756,20 +752,11 @@ impl Backend {
                     );
                 };
                 local_policy = crate::execution::local::policy(input, *timeout)?;
-                (
-                    &local_policy,
-                    RequestTerms::default(),
-                    ProducerSigned,
-                    0,
-                    false,
-                )
+                (&local_policy, ProducerSigned, 0, false)
             }
-            BackendState::Fetch { policy, .. } => {
-                (policy, RequestTerms::default(), ProducerSigned, 0, false)
-            }
+            BackendState::Fetch { policy, .. } => (policy, ProducerSigned, 0, false),
             BackendState::Grant(grant) => (
                 &grant.policy.invocation_policy,
-                RequestTerms::of(&grant.policy.invocation_policy),
                 grant.options.target.trust().required_assurance,
                 0,
                 false,
@@ -778,14 +765,13 @@ impl Backend {
                 let policy = paid.policy.as_ref().ok_or(ExecutionError::Identity)?;
                 (
                     policy,
-                    RequestTerms::of(policy),
                     paid.options.assurance,
                     paid.options.expected_price,
                     true,
                 )
             }
         };
-        let input = request.admitted(policy, terms, assurance, paid)?;
+        let input = request.admitted(policy, assurance, paid)?;
         Ok(Job::from_input(price, input)?)
     }
 
@@ -903,7 +889,20 @@ pub fn offered_routes(
         .collect();
     let mut routes = vec![];
     if let Some(first) = formats.first() {
-        routes.push(target(first.route.clone(), formats));
+        let mut key = first.route.clone();
+        key.models = formats
+            .iter()
+            .map(|f| f.route.models.as_ref())
+            .collect::<Option<Vec<_>>>()
+            .map(|sets| {
+                sets.into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            });
+        routes.push(target(key, formats));
     }
     for operation in &terms.operations {
         if operation.formats.is_empty()
@@ -1420,7 +1419,7 @@ impl Backend {
                     };
                     let input = request.admitted(
                         policy,
-                        RequestTerms::of(policy),
+
                         options.assurance,
                         true,
                     )?;

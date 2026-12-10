@@ -367,6 +367,35 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
     fixture.shutdown().await;
 }
 
+#[test]
+fn local_fetch_prepares_the_default_cap_from_its_selected_operation() {
+    let policy = hellas_authority::test_support::policy();
+    let http = hellas_authority::test_support::http_body(
+        policy.http().unwrap(),
+        br#"{"model":"fixture"}"#,
+    );
+    let request = WorkRequest::Fetch(WorkFetchRequest {
+        service: "http".into(),
+        method: "fetch".into(),
+        body: serde_json::to_vec(&http).unwrap(),
+    });
+    let JobInput::Fetch { request: body, .. } = request
+        .admitted(
+            &policy.invocation_policy,
+            hellas_rpc::Assurance::ProducerSigned,
+            true,
+        )
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let signed = HttpFetchRequest::decode(&body).unwrap();
+    assert_eq!(
+        policy.http().unwrap().select(&signed).unwrap().output_cap,
+        8
+    );
+}
+
 #[tokio::test]
 async fn resource_repair_precedes_client_signing() {
     let fixture = Fixture::builder()
@@ -598,6 +627,20 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
     assert_eq!(translated.route.models, Some(vec!["model-a".to_string()]));
     assert_eq!(health.route.path, "/health");
     assert!(health.formats.is_empty() && health.route.models.is_none());
+    let mut split = policy.clone();
+    let mut second = terms(&mut split).operations[0].clone();
+    second.path = "/second/chat/completions".into();
+    second.models = Some(vec!["model-b".into()]);
+    terms(&mut split).operations.push(second);
+    let both = targets(&split);
+    assert_eq!(
+        both[0].route.models.as_ref().unwrap(),
+        &["model-a", "model-b"]
+    );
+    assert_eq!(
+        both[0].formats[1].route.models.as_ref().unwrap(),
+        &["model-b"]
+    );
     // Without a profile the operation is opaque HTTP on its own path.
     let operation = &mut terms(&mut policy).operations[0];
     operation.profile = None;
@@ -1044,7 +1087,6 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     })
     .admitted(
         &policy.invocation_policy,
-        RequestTerms::of(&policy.invocation_policy),
         hellas_rpc::Assurance::ProducerSigned,
         false,
     )

@@ -31,6 +31,7 @@ use crate::work_store::{
 use hellas_auth::Digest;
 use hellas_rpc::ContentRef;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
+use hellas_rpc::protocol::invocation::fetch::{FetchProduct, FetchSelection};
 
 mod book;
 pub mod funding;
@@ -452,6 +453,7 @@ pub enum ChannelRecord {
     /// still be able to execute exactly the job it accepted, and an
     /// authorization carries only the digest of those inputs.
     JobProposed {
+        selection: Option<FetchSelection>,
         /// The body both parties sign.
         authorization: WorkAuthorization,
         /// The client's signature over its `work_id`.
@@ -567,7 +569,7 @@ pub enum ChannelRecord {
 mod tag {
     pub(super) const PROPOSAL_EXCHANGE: u8 = 12;
     pub(super) const ANCHORED: u8 = 0;
-    pub(super) const PROPOSED: u8 = 1;
+    pub(super) const PROPOSED: u8 = 18;
     pub(super) const ACCEPTED: u8 = 2;
     pub(super) const RUNNING: u8 = 3;
     pub(super) const RESULT: u8 = 4;
@@ -611,6 +613,7 @@ const JOB_TAIL_BYTES: usize = 2 * (WorkResult::ENCODED_SIZE + Sig::LENGTH)
 pub struct JobState<F: Funding = PaymentFunding> {
     pub authorization: F::Authorization,
     pub work_id: Digest,
+    pub selection: Option<FetchSelection>,
     pub prepared_input: bytes::Bytes,
     pub client_signature: F::Signature,
     pub provider_signature: Option<F::Signature>,
@@ -750,6 +753,7 @@ pub struct PaymentState {
 /// Authorization and consents held while a paid terminal can still be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchivedProposal {
+    pub selection: Option<FetchSelection>,
     /// Determines the work ID, payer, price and retention deadlines.
     pub authorization: WorkAuthorization,
     payer_signature: Sig,
@@ -760,6 +764,7 @@ impl From<&JobState> for Box<ArchivedProposal> {
     fn from(job: &JobState) -> Self {
         Box::new(ArchivedProposal {
             authorization: job.authorization,
+            selection: job.selection,
             payer_signature: job.client_signature,
             worker_signature: job.provider_signature,
         })

@@ -80,6 +80,236 @@ async fn running_request(node: &mut TestNode, nonce: u64) -> Proposal {
 }
 
 #[tokio::test]
+async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
+    use hellas_auth::test_support::actors::PROVIDER;
+    use hellas_rpc::protocol::invocation::{
+        Admission,
+        fetch::{self, FetchRoutePolicy},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = work_node(directory.path()).build().await;
+    let mut resource = policy();
+    let mut terms = resource.http().unwrap().clone();
+    terms.operations[0].replace = vec!["authorization".into()];
+    use_http(&mut resource, terms);
+    resource.revision.0 += 1;
+    let Admission::Fetch { mut admission } = resource.invocation_policy.admissions[0].clone()
+    else {
+        unreachable!()
+    };
+    admission.resource = None;
+    admission.route = FetchRoutePolicy::sealed_route("generic", "fetch").unwrap();
+    let contract = admission.contract.clone();
+    resource
+        .invocation_policy
+        .admissions
+        .push(Admission::Fetch { admission });
+    node.store
+        .configure_resource(resource.clone(), node.now)
+        .await
+        .unwrap();
+    let mut grant = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
+    grant.revision.0 += 1;
+    grant.policies = vec![resource.clone()];
+    grant.allow_account_backed = true;
+    node.store.define(grant, node.now).await.unwrap();
+    let request = http_body(resource.http().unwrap(), PROPOSAL_BODY);
+    let caller = FRIEND.node_key();
+    let provider = PROVIDER.node_key();
+    for (nonce, service, url, metered) in [
+        (1, "http", request.url.as_str(), true),
+        (2, "generic", request.url.as_str(), false),
+        (3, "generic", "https://other.test/raw", false),
+    ] {
+        let mut proposal = node.proposal(FRIEND, ids::ALLOWANCE, nonce);
+        let mut wire = request.clone();
+        wire.url = url.into();
+        let events = hellas_rpc::fetch::build_input_events_with_retention(
+            service,
+            "fetch",
+            &serde_json::to_vec(&wire).unwrap(),
+            contract.manifest_id(),
+            Assurance::ProducerSigned,
+            &caller,
+            Retention::Ephemeral,
+        )
+        .unwrap();
+        let input = fetch::prepare(
+            &events,
+            &contract,
+            provider.public_key(),
+            resource.invocation_policy.canonical_bytes().unwrap(),
+            [nonce as u8; 32],
+        )
+        .unwrap();
+        let a = &mut proposal.authorization;
+        a.request_commitment = input.request.commitment().unwrap();
+        a.input_content = ContentRef::for_bytes(&input.canonical_bytes().unwrap());
+        a.prepared_input_digest =
+            hellas_channel::job::bound_prepared_input_digest(network(), a.channel_id.0, &input)
+                .unwrap();
+        proposal.signature = caller.sign_digest(grant_work_id(network(), a)).unwrap();
+        proposal.input = input;
+        node.accept(FRIEND, ids::FRIEND_GRANT, &proposal)
+            .await
+            .unwrap();
+        node.dispatch(FRIEND, ids::FRIEND_GRANT, &proposal)
+            .await
+            .unwrap();
+        let record = node
+            .store
+            .state()
+            .admission(proposal.authorization.channel_id, proposal.work())
+            .unwrap();
+        assert_eq!(record.reserved().get(Meter::OutputTokens) > 0, metered);
+        let selected = record.selection.unwrap();
+        let credential = selected.dispatch(&resource.invocation_policy).unwrap().1;
+        assert_eq!(
+            credential.as_ref().map(|c| c.replace.as_slice()),
+            metered.then(|| resource.http().unwrap().operations[0].replace.as_slice())
+        );
+        let facts = resource
+            .invocation_policy
+            .accepted_fetch(&proposal.input, selected)
+            .unwrap();
+        use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
+        let out = InvocationOutput {
+            outcome: Outcome::Failed(FailureReason::CallerLimit),
+            artifacts: vec![],
+            metadata: hellas_rpc::value::JsonBytes(vec![]),
+        };
+        let events = out.sign(&proposal.input.request, &provider, 1024).unwrap();
+        let verified = proposal
+            .input
+            .verify_admitted_output(
+                &resource.invocation_policy,
+                facts,
+                &provider.public_key(),
+                &events,
+            )
+            .unwrap();
+        let UsageObservation::Fetch(exchange) = crate::grant_service::accounting::usage(
+            &resource,
+            facts,
+            &verified.output,
+            record.reserved(),
+        ) else {
+            panic!("exchange")
+        };
+        assert_eq!(exchange.row, 7);
+        assert_eq!(exchange.health.is_some(), metered);
+        node.finish(&proposal, Usage::Observed(Charge::default()), false)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
+    use hellas_auth::test_support::actors::PROVIDER;
+    use hellas_fetch::http::HttpResponseEvent;
+    use hellas_rpc::{
+        fetch::encode_fetch_event_payload,
+        output::{AdaptorEvent, OutputEvent},
+        protocol::invocation::{
+            fetch,
+            output::{FailureReason, OutputStream},
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = priced_node(directory.path(), vec![rate(Meter::Requests, 37, 1)]).await;
+    let request = running_request(&mut node, 1).await;
+    let work = request.work();
+    let channel = request.authorization.channel_id;
+    let key = PROVIDER.node_key();
+    let kernel = |public| match public {
+        hellas_auth::PublicKey::Secp256k1(bytes) => hellas_kernel::Key::from_bytes(bytes),
+        _ => unreachable!(),
+    };
+    let context = hellas_channel::job::WorkContext {
+        network: network(),
+        channel: channel.0,
+        client: kernel(FRIEND.node_key().public_key()),
+        provider: kernel(key.public_key()),
+    };
+    let policy = node
+        .store
+        .state()
+        .policy_for(&request.authorization)
+        .unwrap();
+    let admission = node.store.state().admission(channel, work).unwrap();
+    let selection = admission.selection.unwrap();
+    let facts = policy
+        .invocation_policy
+        .accepted_fetch(&request.input, selection)
+        .unwrap();
+    let head = encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+        HttpResponseEvent::Head {
+            status: 200,
+            headers: vec![],
+        },
+    )))
+    .unwrap();
+    let mut framed = fetch::frame_event(&head).unwrap();
+    framed.extend_from_slice(&[0, 0, 0]);
+    let mut output = OutputStream::new(&request.input.request, &key, 65536).unwrap();
+    output
+        .push(
+            fetch::RESPONSE_EVENTS,
+            fetch::RESPONSE_EVENTS_FORMAT,
+            0,
+            &framed,
+        )
+        .unwrap();
+    let (_, events) = output.fail(FailureReason::Execution).unwrap();
+    let (result, verified) = hellas_channel::job::admitted_terminal_result(
+        &context,
+        work,
+        &policy.invocation_policy,
+        &request.input,
+        &events,
+        facts,
+    )
+    .unwrap();
+    let observation = crate::grant_service::accounting::usage(
+        policy,
+        facts,
+        &verified.output,
+        admission.reserved(),
+    );
+    let UsageObservation::Fetch(exchange) = observation else {
+        panic!("missing exchange")
+    };
+    assert_eq!(
+        (exchange.row, exchange.payment, exchange.quota),
+        (12, hellas_fetch::outcome::Payment::Zero, true)
+    );
+    let signature = key
+        .sign_digest(result.digest(network(), channel.0))
+        .unwrap();
+    node.store
+        .finish(
+            channel,
+            work,
+            GrantOutcome::Failed,
+            Some(crate::work_store::grant::SignedResult { result, signature }),
+            observation,
+            node.now,
+        )
+        .await
+        .unwrap();
+    let check = |node: &TestNode| {
+        counters(node, 0, 0);
+        assert_eq!(node.used(BudgetNode::Machine, Meter::Requests), 1);
+        let record = node.store.state().admission(channel, work).unwrap();
+        assert_eq!(record.selection, Some(selection));
+        assert_eq!(record.exchange, Some(exchange));
+    };
+    check(&node);
+    node.store.rotate().await.unwrap();
+    check(&node.reopen().await);
+}
+
+#[tokio::test]
 async fn an_unpriced_resource_cannot_supply_a_money_budget() {
     let directory = tempfile::tempdir().unwrap();
     let mut node = work_node(directory.path()).build().await;
