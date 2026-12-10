@@ -53,7 +53,7 @@ fn parse_preserves_stream_options_and_raw_request() {
     assert_eq!(request.model, "gpt-4.1-mini");
     assert_eq!(request.messages.len(), 2);
     assert_eq!(request.tools.len(), 1);
-    assert_eq!(request.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(request.reasoning_effort, Some(crate::ReasoningEffort::Low));
     assert_eq!(request.stream, Some(true));
     assert!(request.include_usage);
     assert_eq!(request.raw.value()["metadata"]["trace"], "abc");
@@ -239,6 +239,8 @@ fn stream_tool_call_events_render_openai_chunks() {
             OutputEvent::ToolCallEnd(crate::ToolCallEnd {
                 index: 0,
                 arguments: json!({"query": "tea"}),
+                namespace: None,
+                incomplete: false,
             }),
         )
         .unwrap();
@@ -286,4 +288,69 @@ fn stream_tool_call_events_render_openai_chunks() {
         finish.last().unwrap().data,
         WireEventData::Text("[DONE]".to_string())
     );
+}
+
+#[test]
+fn logprobs_are_requested_and_rendered() {
+    let request = adaptor()
+        .parse(raw(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true,
+            "top_logprobs": 1,
+            "reasoning_effort": "minimal"
+        })))
+        .unwrap();
+    let canonical = adaptor().to_execution_request(&request).unwrap().canonical;
+    assert!(canonical.sampling.logprobs);
+    assert_eq!(
+        canonical.reasoning.unwrap().effort,
+        Some(crate::ReasoningEffort::Minimal)
+    );
+    let tokens = vec![crate::TokenLogprob {
+        token: "ok".into(),
+        logprob: -0.5,
+        bytes: None,
+        top: Vec::new(),
+    }];
+    let expected =
+        json!({"content": [{"token": "ok", "logprob": -0.5, "bytes": null, "top_logprobs": []}]});
+
+    let mut state =
+        adaptor().initial_state(&request, RenderContext::new("chatcmpl-test", "msg-test", 1));
+    adaptor().render_stream_start(&request, &mut state).unwrap();
+    let chunk = adaptor()
+        .render_stream_event(&request, &mut state, OutputEvent::Logprobs(tokens.clone()))
+        .unwrap();
+    let WireEventData::Json(chunk) = &chunk[0].data else {
+        panic!("expected json event");
+    };
+    assert_eq!(chunk["choices"][0]["logprobs"], expected);
+
+    let response = adaptor()
+        .render_response(
+            &request,
+            ExecutionResult {
+                output: vec![
+                    OutputItem::Text {
+                        text: "ok".into(),
+                        channel: TextChannel::Output,
+                    },
+                    OutputItem::Logprobs(tokens),
+                ],
+                usage: None,
+                stop_reason: StopReason::EndOfText,
+                provenance: None,
+                error: None,
+            },
+            RenderContext::new("chatcmpl-test", "msg-test", 1),
+        )
+        .unwrap();
+    let crate::WireBody::Json(body) = response.body else {
+        panic!("expected json body");
+    };
+    assert_eq!(body["choices"][0]["logprobs"], expected);
+
+    let maximal = json!({"model": "m", "messages": [], "reasoning_effort": "maximal"});
+    assert!(adaptor().parse(raw(maximal)).is_err());
 }

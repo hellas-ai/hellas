@@ -22,6 +22,9 @@ pub(super) fn chat_tools(
         if tool.kind != hellas_adaptors::ToolKind::Function {
             return Err(bad("Qwen chat supports function tools"));
         }
+        if tool.namespace.is_some() {
+            return Err(bad("Qwen chat does not support tool namespaces"));
+        }
         tools.push(serde_json::json!({
             "type": "function",
             "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
@@ -68,6 +71,9 @@ pub(super) fn text_chat_messages(
                     InputItem::Message(message) => text_chat_message(message)?,
                     InputItem::Raw(value) => raw_text_chat_message(value)?,
                     InputItem::ToolCall {
+                        namespace: Some(_), ..
+                    } => anyhow::bail!("Qwen chat does not support tool namespaces"),
+                    InputItem::ToolCall {
                         name, arguments, ..
                     } => raw_text_chat_message(&serde_json::json!({
                         "role": "assistant", "content": null,
@@ -79,6 +85,9 @@ pub(super) fn text_chat_messages(
                         name: None,
                         tool_calls: Vec::new(),
                     })?,
+                    InputItem::Reasoning(_) => {
+                        anyhow::bail!("Qwen chat does not replay reasoning items")
+                    }
                 });
             }
         }
@@ -294,6 +303,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn namespaces_and_reasoning_items_are_refused() {
+        for item in [
+            InputItem::ToolCall {
+                id: "call".into(),
+                name: "spawn_agent".into(),
+                namespace: Some("collaboration".into()),
+                arguments: json!({}),
+            },
+            InputItem::Reasoning(hellas_adaptors::ReasoningItem::Responses(
+                json!({"type": "reasoning", "encrypted_content": "gAAA"}),
+            )),
+        ] {
+            assert!(text_chat_messages(&Input::Items(vec![item]), None, false).is_err());
+        }
     }
     use hellas_adaptors::{
         HistoricalToolCall, RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor,

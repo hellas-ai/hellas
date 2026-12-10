@@ -78,3 +78,29 @@ pub(super) fn finish_reason_json(stop_reason: crate::StopReason) -> JsonValue {
     };
     JsonValue::String(value.to_string())
 }
+
+/// Chat and Responses describe each output token alike.
+pub(super) fn logprobs_json(tokens: &[crate::TokenLogprob]) -> Vec<JsonValue> {
+    let token_json =
+        |t: &crate::TokenLogprob| json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes});
+    tokens
+        .iter()
+        .map(|token| {
+            let mut value = token_json(token);
+            value["top_logprobs"] = token.top.iter().map(token_json).collect();
+            value
+        })
+        .collect()
+}
+
+/// Every token log probability in collected output.
+pub(super) fn collected_logprobs(output: &[crate::OutputItem]) -> Vec<crate::TokenLogprob> {
+    output
+        .iter()
+        .filter_map(|item| match item {
+            crate::OutputItem::Logprobs(tokens) => Some(tokens.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}

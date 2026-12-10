@@ -1,6 +1,9 @@
+use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
-use super::{finish_reason_json, project_response_format, usage_json};
+use super::{
+    collected_logprobs, finish_reason_json, logprobs_json, project_response_format, usage_json,
+};
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ExecutionRequest, ExecutionResult, Input,
@@ -26,7 +29,7 @@ pub struct ParsedChatCompletionRequest {
     pub max_tokens: Option<u32>,
     pub stream: Option<bool>,
     pub include_usage: bool,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<crate::ReasoningEffort>,
     pub response_format: Option<JsonValue>,
     pub sampling: ChatSampling,
 }
@@ -35,6 +38,7 @@ pub struct ParsedChatCompletionRequest {
 pub struct ChatSampling {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub logprobs: bool,
     pub top_logprobs: Option<u32>,
     pub parallel_tool_calls: Option<bool>,
     pub stop: Vec<String>,
@@ -116,6 +120,10 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                 "finish_reason": finish_reason,
             }],
         });
+        let logprobs = collected_logprobs(&result.output);
+        if !logprobs.is_empty() {
+            body["choices"][0]["logprobs"] = json!({"content": logprobs_json(&logprobs)});
+        }
         if let Some(usage) = result.usage {
             body["usage"] = usage_json(usage);
         }
@@ -208,8 +216,24 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                     None,
                 ),
             )]),
-            // Responses items and citations have no place in this format.
-            OutputEvent::ProviderItem(_) | OutputEvent::TextAnnotation(_) => Ok(Vec::new()),
+            OutputEvent::Logprobs(tokens) => Ok(vec![WireStreamEvent::json(
+                None,
+                chat_chunk_json(
+                    state,
+                    vec![json!({
+                        "index": 0,
+                        "delta": {},
+                        "logprobs": {"content": logprobs_json(&tokens)},
+                        "finish_reason": null,
+                    })],
+                    None,
+                ),
+            )]),
+            // Responses items, citations and replayable reasoning have no
+            // place in this format.
+            OutputEvent::ProviderItem(_)
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Chat Completions cannot render adaptor-specific events",
             )),
@@ -288,14 +312,17 @@ impl ParsedChatCompletionRequest {
         let max_tokens = max_tokens(object)?;
         let stream = optional_bool(object, "stream")?;
         let include_usage = stream_include_usage(object)?;
-        let reasoning_effort = optional_string(object, "reasoning_effort")?;
-        if let Some(effort) = &reasoning_effort {
-            validate_reasoning_effort(effort)?;
-        }
+        let reasoning_effort = object
+            .get("reasoning_effort")
+            .filter(|effort| !effort.is_null())
+            .map(crate::ReasoningEffort::deserialize)
+            .transpose()
+            .map_err(|err| AdaptorError::invalid_request(format!("`reasoning_effort`: {err}")))?;
         let response_format = object.get("response_format").cloned();
         let sampling = ChatSampling {
             temperature: optional_f32(object, "temperature")?,
             top_p: optional_f32(object, "top_p")?,
+            logprobs: optional_bool(object, "logprobs")?.unwrap_or(false),
             top_logprobs: optional_u32(object, "top_logprobs")?,
             parallel_tool_calls: optional_bool(object, "parallel_tool_calls")?,
             stop: stop_strings(object)?,
@@ -340,9 +367,9 @@ impl ParsedChatCompletionRequest {
         if let Some(response_format) = &self.response_format {
             canonical.response_format = Some(project_response_format(response_format));
         }
-        if let Some(reasoning_effort) = &self.reasoning_effort {
+        if let Some(effort) = self.reasoning_effort {
             canonical.reasoning = Some(ReasoningOptions {
-                value: JsonValue::String(reasoning_effort.clone()),
+                effort: Some(effort),
             });
         }
 
@@ -360,6 +387,7 @@ fn apply_sampling(canonical: &mut CanonicalExecution, request: &ParsedChatComple
     if let Some(top_p) = request.sampling.top_p {
         canonical.sampling.top_p = Some(top_p);
     }
+    canonical.sampling.logprobs = request.sampling.logprobs;
     if let Some(top_logprobs) = request.sampling.top_logprobs {
         canonical.sampling.top_logprobs = Some(top_logprobs);
     }
@@ -410,15 +438,6 @@ fn validate_message_content(value: &JsonValue) -> AdaptorResult<()> {
     }
 }
 
-fn validate_reasoning_effort(value: &str) -> AdaptorResult<()> {
-    match value {
-        "none" | "low" | "medium" | "high" => Ok(()),
-        _ => Err(AdaptorError::invalid_request(
-            "`reasoning_effort` must be one of none, low, medium, high",
-        )),
-    }
-}
-
 fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
     let object = value
         .as_object()
@@ -436,6 +455,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object"})),
                 kind: ToolKind::Function,
+                namespace: None,
                 raw: value.clone(),
             })
         }
@@ -448,6 +468,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
             description: optional_string(object, "description")?,
             parameters: JsonValue::Object(object.clone()),
             kind: ToolKind::BuiltIn(other.to_string()),
+            namespace: None,
             raw: value.clone(),
         }),
     }
@@ -493,6 +514,7 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
                 id,
                 name,
                 arguments,
+                ..
             } => tool_calls.push(json!({
                 "id": id,
                 "type": "function",
@@ -503,7 +525,7 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
             })),
             OutputItem::StructuredJson(value) => content.push_str(&json_to_wire_string(value)),
             OutputItem::Raw(value) => content.push_str(&json_to_wire_string(value)),
-            OutputItem::Annotation(_) => {}
+            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
         }
     }
 

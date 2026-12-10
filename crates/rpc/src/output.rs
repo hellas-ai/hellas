@@ -32,6 +32,11 @@ pub enum OutputEvent {
     /// A provider annotation on output text, such as a URL citation, as the
     /// provider's JSON.
     TextAnnotation(JsonValue),
+    /// A complete reasoning item, replayable to the protocol that made it.
+    ReasoningItem(ReasoningItem),
+    /// Token log probabilities of the output text delivered so far and not
+    /// yet described.
+    Logprobs(Vec<TokenLogprob>),
     Usage(Usage),
     Finished {
         stop_reason: StopReason,
@@ -87,6 +92,24 @@ pub enum TextChannel {
     Reasoning,
 }
 
+/// A vendor's reasoning item as its own JSON, by the protocol that made it.
+/// Only that protocol can take it back: a Responses `reasoning` item carries
+/// its `encrypted_content`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ReasoningItem {
+    Responses(JsonValue),
+}
+
+/// One output token's log probability and its most likely alternatives,
+/// which have no alternatives of their own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: f64,
+    pub bytes: Option<Vec<u8>>,
+    pub top: Vec<TokenLogprob>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallStart {
     pub index: usize,
@@ -104,6 +127,11 @@ pub struct ToolCallArgumentsDelta {
 pub struct ToolCallEnd {
     pub index: usize,
     pub arguments: JsonValue,
+    /// The namespace the called tool belongs to. A vendor may name it only
+    /// when the call completes.
+    pub namespace: Option<String>,
+    /// The vendor stopped the call before it was complete.
+    pub incomplete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

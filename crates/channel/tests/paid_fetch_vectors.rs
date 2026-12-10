@@ -342,10 +342,10 @@ fn golden_fetch_invocation_digests_are_pinned() {
         "4e56b8846ef9ed640603ddbd90bef8ba1f829b6b564abdca67e38f6a3f087e9c",
         "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
         "aa49541c28982ea369fa43f39029f85af2d0b0d59193b364b5afb07dc10cca02",
-        "ad7b130c59fbbd380625a03990c4d6bf2c5246a43dc1c37a704c37ae969209d7",
-        "065dabf3d16e5fcd2b53c9819fe159d816e24310430de4e98464b6a4d47667d0",
-        "dc4141d7e6927046127a5755e2098ae35f896c8246f3fa42bac86670c92df143",
-        "e5fcb9531e3eeba4a1c6ac367243c13e4647bdcd9077346a906d3daebe719443",
+        "35b6f38134628753d6faa2a7f02902a67b6f49b385bddcca99c3008ba729ba8b",
+        "52f4cb2f8620b666c38afb460f169e5f7d5d5cf7abff11e711fc1a1c5240edad",
+        "472acf93224e41814da21f13dbb2027a64d821712d2e8d8b7409e854e1ce34d2",
+        "a4ab51ecbdd661521fd2de42c8b7e4af61105571a649df3766458822c1ed15b6",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

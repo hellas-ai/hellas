@@ -224,6 +224,8 @@ fn stream_tool_call_events_render_anthropic_blocks() {
             OutputEvent::ToolCallEnd(crate::ToolCallEnd {
                 index: 0,
                 arguments: json!({"query": "tea"}),
+                namespace: None,
+                incomplete: false,
             }),
         )
         .unwrap();
@@ -338,6 +340,7 @@ fn tools_and_tool_history_reach_canonical_execution() {
                     id: "toolu_2".into(),
                     name: "bash".into(),
                     arguments: json!({"command": "ls"}),
+                    namespace: None,
                 }],
                 usage: None,
                 stop_reason: StopReason::ToolCall,

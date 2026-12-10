@@ -477,7 +477,7 @@ use crate::output::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
-const EVENT_CODEC: &str = "hellas.fetch.output.event.v4";
+const EVENT_CODEC: &str = "hellas.fetch.output.event.v5";
 const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v4";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -499,11 +499,15 @@ pub enum FetchEventPayload {
     ToolCallEnd {
         index: u64,
         arguments: JsonValue,
+        namespace: Option<String>,
+        incomplete: bool,
     },
     StructuredOutputDelta(StructuredDelta),
     Adaptor(crate::output::AdaptorEvent),
     ProviderItem(crate::output::ProviderItem),
     TextAnnotation(JsonValue),
+    ReasoningItem(crate::output::ReasoningItem),
+    Logprobs(Vec<crate::output::TokenLogprob>),
     Usage(Usage),
     Provenance(Provenance),
 }
@@ -641,11 +645,18 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
                     delta: delta.clone(),
                 })
             }
-            OutputEvent::ToolCallEnd(ToolCallEnd { index, arguments }) => Ok(Self::ToolCallEnd {
+            OutputEvent::ToolCallEnd(ToolCallEnd {
+                index,
+                arguments,
+                namespace,
+                incomplete,
+            }) => Ok(Self::ToolCallEnd {
                 index: (*index)
                     .try_into()
                     .map_err(|_| FetchPayloadError::IndexOutOfRange)?,
                 arguments: arguments.clone(),
+                namespace: namespace.clone(),
+                incomplete: *incomplete,
             }),
             OutputEvent::StructuredOutputDelta(delta) => {
                 Ok(Self::StructuredOutputDelta(delta.clone()))
@@ -653,6 +664,8 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
             OutputEvent::Adaptor(event) => Ok(Self::Adaptor(event.clone())),
             OutputEvent::ProviderItem(item) => Ok(Self::ProviderItem(item.clone())),
             OutputEvent::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation.clone())),
+            OutputEvent::ReasoningItem(item) => Ok(Self::ReasoningItem(item.clone())),
+            OutputEvent::Logprobs(tokens) => Ok(Self::Logprobs(tokens.clone())),
             OutputEvent::Usage(usage) => Ok(Self::Usage(*usage)),
             OutputEvent::Provenance(provenance) => Ok(Self::Provenance(provenance.clone())),
             OutputEvent::Finished { .. } | OutputEvent::Error { .. } => {
@@ -691,19 +704,25 @@ impl TryFrom<FetchEventPayload> for OutputEvent {
                     delta,
                 }))
             }
-            FetchEventPayload::ToolCallEnd { index, arguments } => {
-                Ok(Self::ToolCallEnd(ToolCallEnd {
-                    index: usize::try_from(index)
-                        .map_err(|_| FetchPayloadError::IndexOutOfRange)?,
-                    arguments,
-                }))
-            }
+            FetchEventPayload::ToolCallEnd {
+                index,
+                arguments,
+                namespace,
+                incomplete,
+            } => Ok(Self::ToolCallEnd(ToolCallEnd {
+                index: usize::try_from(index).map_err(|_| FetchPayloadError::IndexOutOfRange)?,
+                arguments,
+                namespace,
+                incomplete,
+            })),
             FetchEventPayload::StructuredOutputDelta(delta) => {
                 Ok(Self::StructuredOutputDelta(delta))
             }
             FetchEventPayload::Adaptor(event) => Ok(Self::Adaptor(event)),
             FetchEventPayload::ProviderItem(item) => Ok(Self::ProviderItem(item)),
             FetchEventPayload::TextAnnotation(annotation) => Ok(Self::TextAnnotation(annotation)),
+            FetchEventPayload::ReasoningItem(item) => Ok(Self::ReasoningItem(item)),
+            FetchEventPayload::Logprobs(tokens) => Ok(Self::Logprobs(tokens)),
             FetchEventPayload::Usage(usage) => Ok(Self::Usage(usage)),
             FetchEventPayload::Provenance(provenance) => Ok(Self::Provenance(provenance)),
         }
@@ -762,6 +781,35 @@ mod payload_tests {
         let decoded = decode_fetch_event_payload(&encoded).unwrap();
 
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn canonical_reasoning_logprobs_and_namespace_round_trip() {
+        for event in [
+            OutputEvent::ReasoningItem(crate::output::ReasoningItem::Responses(
+                serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"gAAA","summary":[]}),
+            )),
+            OutputEvent::Logprobs(vec![crate::output::TokenLogprob {
+                token: "hi".to_string(),
+                logprob: -0.25,
+                bytes: Some(b"hi".to_vec()),
+                top: vec![crate::output::TokenLogprob {
+                    token: "hey".to_string(),
+                    logprob: -1.5,
+                    bytes: None,
+                    top: Vec::new(),
+                }],
+            }]),
+            OutputEvent::ToolCallEnd(ToolCallEnd {
+                index: 1,
+                arguments: serde_json::json!({"task":"x"}),
+                namespace: Some("collaboration".to_string()),
+                incomplete: true,
+            }),
+        ] {
+            let encoded = encode_fetch_event_payload(&event).unwrap();
+            assert_eq!(decode_fetch_event_payload(&encoded).unwrap(), event);
+        }
     }
 
     #[test]
@@ -859,7 +907,7 @@ mod payload_tests {
             channel: TextChannel::Output,
         };
         let actual = hex(&encode_fetch_event_payload(&event).unwrap());
-        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7634a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
+        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7635a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
         assert_eq!(actual, expected);
     }
 }

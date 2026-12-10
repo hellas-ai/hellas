@@ -1,18 +1,19 @@
 pub mod fetch;
 
+use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
-use super::project_response_format;
+use super::{collected_logprobs, logprobs_json, project_response_format};
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, ExecutionRequest,
     ExecutionResult, Input, InputItem, Message, ModelRef, OutputEvent, OutputItem, ProviderItem,
-    RawRequest, ReasoningOptions, RenderContext, StopReason, StructuredDelta, TextChannel,
-    ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse,
-    WireStreamEvent,
+    RawRequest, ReasoningItem, ReasoningOptions, RenderContext, StopReason, StructuredDelta,
+    TextChannel, ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor,
+    WireResponse, WireStreamEvent,
     json::{
         optional_array, optional_bool, optional_f32, optional_string, optional_u32,
-        provenance_json, required_string,
+        provenance_json, required_array, required_string,
     },
 };
 
@@ -32,6 +33,7 @@ pub struct ParsedResponseRequest {
     pub tool_choice: Option<JsonValue>,
     pub response_format: Option<JsonValue>,
     pub reasoning: Option<JsonValue>,
+    pub include: Vec<JsonValue>,
     pub previous_response_id: Option<String>,
 }
 
@@ -44,7 +46,7 @@ pub struct ResponseSampling {
     pub truncation: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResponsesStreamState {
     response_id: String,
     reasoning_id: String,
@@ -64,6 +66,8 @@ pub struct ResponsesStreamState {
     provider_items: Vec<(usize, JsonValue)>,
     /// Annotations on the message's output text.
     annotations: Vec<JsonValue>,
+    /// Log probabilities of the message's output text.
+    logprobs: Vec<crate::TokenLogprob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +76,8 @@ struct ResponseToolCallState {
     output_index: usize,
     id: String,
     name: String,
+    namespace: Option<String>,
+    incomplete: bool,
     arguments: String,
 }
 
@@ -112,6 +118,7 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             tool_calls: Vec::new(),
             provider_items: Vec::new(),
             annotations: Vec::new(),
+            logprobs: Vec::new(),
         }
     }
 
@@ -236,6 +243,13 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             OutputEvent::StructuredOutputDelta(delta) => render_structured_delta(state, delta),
             OutputEvent::ProviderItem(item) => render_provider_item(state, item),
             OutputEvent::TextAnnotation(annotation) => Ok(render_annotation(state, annotation)),
+            OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => {
+                Ok(render_reasoning_item(state, item))
+            }
+            OutputEvent::Logprobs(tokens) => {
+                state.logprobs.extend(tokens);
+                Ok(Vec::new())
+            }
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "OpenAI Responses cannot render another adaptor's signed events",
             )),
@@ -333,6 +347,7 @@ impl ParsedResponseRequest {
         let tool_choice = object.get("tool_choice").cloned();
         let response_format = response_format_value(object);
         let reasoning = object.get("reasoning").cloned();
+        let include = optional_array(object, "include")?.unwrap_or_default();
         let previous_response_id = optional_string(object, "previous_response_id")?;
 
         Ok(Self {
@@ -347,6 +362,7 @@ impl ParsedResponseRequest {
             tool_choice,
             response_format,
             reasoning,
+            include,
             previous_response_id,
         })
     }
@@ -379,11 +395,9 @@ impl ParsedResponseRequest {
             canonical.sampling.truncation = Some(truncation.clone());
         }
 
-        canonical.tools = self
-            .tools
-            .iter()
-            .map(project_tool)
-            .collect::<AdaptorResult<Vec<_>>>()?;
+        for tool in &self.tools {
+            project_tools(tool, &mut canonical.tools)?;
+        }
 
         if let Some(tool_choice) = &self.tool_choice {
             canonical.tool_choice = project_tool_choice(tool_choice);
@@ -391,17 +405,37 @@ impl ParsedResponseRequest {
         if let Some(response_format) = &self.response_format {
             canonical.response_format = Some(project_response_format(response_format));
         }
-        if let Some(reasoning) = &self.reasoning {
-            canonical.reasoning = Some(ReasoningOptions {
-                value: reasoning.clone(),
-            });
+        if let Some(reasoning) = self.reasoning.as_ref().filter(|r| !r.is_null()) {
+            canonical.reasoning = Some(project_reasoning(reasoning)?);
         }
+        canonical.sampling.logprobs = self
+            .include
+            .iter()
+            .any(|value| value == "message.output_text.logprobs");
         if let Some(previous_response_id) = &self.previous_response_id {
             canonical.previous_response_id = Some(previous_response_id.clone());
         }
 
         Ok(ExecutionRequest::new(canonical))
     }
+}
+
+/// `effort`, and a `summary` (or its older name, `generate_summary`) that has
+/// no canonical field yet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponsesReasoning {
+    effort: Option<crate::ReasoningEffort>,
+    #[serde(default, rename = "summary", alias = "generate_summary")]
+    _summary: serde::de::IgnoredAny,
+}
+
+fn project_reasoning(value: &JsonValue) -> AdaptorResult<ReasoningOptions> {
+    let reasoning = ResponsesReasoning::deserialize(value)
+        .map_err(|err| AdaptorError::invalid_request(format!("`reasoning`: {err}")))?;
+    Ok(ReasoningOptions {
+        effort: reasoning.effort,
+    })
 }
 
 fn response_format_value(object: &JsonMap<String, JsonValue>) -> Option<JsonValue> {
@@ -461,8 +495,12 @@ fn project_input_item(value: &JsonValue) -> AdaptorResult<InputItem> {
         "function_call" => Ok(InputItem::ToolCall {
             id: required_string(object, "call_id").or_else(|_| required_string(object, "id"))?,
             name: required_string(object, "name")?,
+            namespace: optional_string(object, "namespace")?,
             arguments: object.get("arguments").cloned().unwrap_or(JsonValue::Null),
         }),
+        "reasoning" => Ok(InputItem::Reasoning(ReasoningItem::Responses(
+            value.clone(),
+        ))),
         _ => Ok(InputItem::Raw(value.clone())),
     }
 }
@@ -517,7 +555,26 @@ fn image_url(object: &JsonMap<String, JsonValue>) -> Option<String> {
         })
 }
 
-fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
+/// A `namespace` groups tools; each tool inside it names the namespace.
+fn project_tools(value: &JsonValue, tools: &mut Vec<ToolSpec>) -> AdaptorResult<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| AdaptorError::invalid_request("tool must be a JSON object"))?;
+    if object.get("type").and_then(JsonValue::as_str) != Some("namespace") {
+        tools.push(project_tool(value, None)?);
+        return Ok(());
+    }
+    let namespace = required_string(object, "name")?;
+    for tool in required_array(object, "tools")? {
+        if tool.get("type").and_then(JsonValue::as_str) == Some("namespace") {
+            return Err(AdaptorError::invalid_request("namespaces do not nest"));
+        }
+        tools.push(project_tool(&tool, Some(namespace.clone()))?);
+    }
+    Ok(())
+}
+
+fn project_tool(value: &JsonValue, namespace: Option<String>) -> AdaptorResult<ToolSpec> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("tool must be a JSON object"))?;
@@ -531,6 +588,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object"})),
             kind: ToolKind::Function,
+            namespace,
             raw: value.clone(),
         }),
         other => Ok(ToolSpec {
@@ -542,6 +600,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
             description: optional_string(object, "description")?,
             parameters: JsonValue::Object(object.clone()),
             kind: ToolKind::BuiltIn(other.to_string()),
+            namespace,
             raw: value.clone(),
         }),
     }
@@ -570,12 +629,20 @@ fn output_items_json(
     let mut text = String::new();
     let mut annotations = Vec::new();
     let mut items = Vec::new();
+    // A complete reasoning item already holds its summary text.
+    let carried_reasoning = output
+        .iter()
+        .any(|item| matches!(item, OutputItem::Reasoning(ReasoningItem::Responses(_))));
     for item in output {
         match item {
             OutputItem::Text {
                 text: part,
                 channel: TextChannel::Output,
             } => text.push_str(part),
+            OutputItem::Text {
+                channel: TextChannel::Reasoning,
+                ..
+            } if carried_reasoning => {}
             OutputItem::Text {
                 text: part,
                 channel: TextChannel::Reasoning,
@@ -588,15 +655,17 @@ fn output_items_json(
             OutputItem::ToolCall {
                 id,
                 name,
+                namespace,
                 arguments,
-            } => items.push(json!({
-                "id": id,
-                "type": "function_call",
-                "call_id": id,
-                "name": name,
-                "arguments": json_to_output_string(arguments),
-                "status": status,
-            })),
+            } => items.push(function_call_json(
+                id,
+                name,
+                namespace.as_deref(),
+                &json_to_output_string(arguments),
+                status,
+            )),
+            OutputItem::Reasoning(ReasoningItem::Responses(item)) => items.push(item.clone()),
+            OutputItem::Logprobs(_) => {}
             OutputItem::StructuredJson(value) => text.push_str(&json_to_output_string(value)),
             OutputItem::Raw(value) => items.push(value.clone()),
             OutputItem::Annotation(value) => annotations.push(value.clone()),
@@ -608,7 +677,11 @@ fn output_items_json(
             message_item_json(
                 message_id,
                 status,
-                vec![output_text_json(&text, &annotations)],
+                vec![output_text_json(
+                    &text,
+                    &annotations,
+                    &collected_logprobs(output),
+                )],
             ),
         );
     }
@@ -638,6 +711,8 @@ fn render_tool_call_start(
         output_index,
         id: id.clone(),
         name: start.name.clone(),
+        namespace: None,
+        incomplete: false,
         arguments: String::new(),
     });
 
@@ -665,7 +740,7 @@ fn ensure_message_item_started(state: &mut ResponsesStreamState) -> Vec<WireStre
     let output_index = next_output_index(state);
     state.message_output_index = Some(output_index);
     let item = message_item_json(&state.message_id, "in_progress", Vec::new());
-    let part = output_text_json("", &[]);
+    let part = output_text_json("", &[], &[]);
     vec![
         response_event(
             "response.output_item.added",
@@ -702,6 +777,42 @@ fn render_reasoning_delta(state: &mut ResponsesStreamState, delta: String) -> Ve
             "summary_index": 0,
             "delta": delta,
         }),
+        state,
+    ));
+    events
+}
+
+/// A complete reasoning item ends the reasoning streamed so far, or stands
+/// alone. It keeps the vendor's own id and fields, `encrypted_content`
+/// included, so the client can send it back.
+fn render_reasoning_item(
+    state: &mut ResponsesStreamState,
+    item: JsonValue,
+) -> Vec<WireStreamEvent> {
+    let mut events = Vec::new();
+    let output_index = match state.reasoning_output_index {
+        Some(output_index) => {
+            events.extend(finish_reasoning_summary(state, output_index));
+            output_index
+        }
+        None => {
+            let output_index = next_output_index(state);
+            events.push(response_event(
+                "response.output_item.added",
+                json!({"output_index": output_index, "item": item}),
+                state,
+            ));
+            output_index
+        }
+    };
+    // Later reasoning starts a new item.
+    state.reasoning_output_index = None;
+    state.reasoning_text.clear();
+    state.reasoning_id = format!("{}_reasoning_{output_index}", state.response_id);
+    state.provider_items.push((output_index, item.clone()));
+    events.push(response_event(
+        "response.output_item.done",
+        json!({"output_index": output_index, "item": item}),
         state,
     ));
     events
@@ -751,6 +862,22 @@ fn finish_reasoning_item(
     let Some(output_index) = state.reasoning_output_index else {
         return Vec::new();
     };
+    let mut events = finish_reasoning_summary(state, output_index);
+    events.push(response_event(
+        "response.output_item.done",
+        json!({
+            "output_index": output_index,
+            "item": reasoning_item_json(&state.reasoning_id, item_status, &state.reasoning_text),
+        }),
+        state,
+    ));
+    events
+}
+
+fn finish_reasoning_summary(
+    state: &mut ResponsesStreamState,
+    output_index: usize,
+) -> Vec<WireStreamEvent> {
     vec![
         response_event(
             "response.reasoning_summary_text.done",
@@ -775,14 +902,6 @@ fn finish_reasoning_item(
             }),
             state,
         ),
-        response_event(
-            "response.output_item.done",
-            json!({
-                "output_index": output_index,
-                "item": reasoning_item_json(&state.reasoning_id, item_status, &state.reasoning_text),
-            }),
-            state,
-        ),
     ]
 }
 
@@ -793,7 +912,7 @@ fn finish_message_item(
     let Some(output_index) = state.message_output_index else {
         return Vec::new();
     };
-    let completed_text = output_text_json(&state.text, &state.annotations);
+    let completed_text = output_text_json(&state.text, &state.annotations, &state.logprobs);
     let item = message_item_json(&state.message_id, item_status, vec![completed_text.clone()]);
     vec![
         response_event(
@@ -841,7 +960,11 @@ fn completed_output_items(state: &ResponsesStreamState, item_status: &str) -> Ve
             message_item_json(
                 &state.message_id,
                 item_status,
-                vec![output_text_json(&state.text, &state.annotations)],
+                vec![output_text_json(
+                    &state.text,
+                    &state.annotations,
+                    &state.logprobs,
+                )],
             ),
         ));
     }
@@ -886,6 +1009,8 @@ fn render_tool_call_end(
         if !end.arguments.is_null() {
             call.arguments = json_to_output_string(&end.arguments);
         }
+        call.namespace = end.namespace;
+        call.incomplete = end.incomplete;
         (
             call.id.clone(),
             call.output_index,
@@ -926,14 +1051,39 @@ fn response_tool_call_mut(
 }
 
 fn response_tool_call_item(call: &ResponseToolCallState, status: &str) -> JsonValue {
-    json!({
-        "id": call.id,
+    let status = if call.incomplete {
+        "incomplete"
+    } else {
+        status
+    };
+    function_call_json(
+        &call.id,
+        &call.name,
+        call.namespace.as_deref(),
+        &call.arguments,
+        status,
+    )
+}
+
+fn function_call_json(
+    id: &str,
+    name: &str,
+    namespace: Option<&str>,
+    arguments: &str,
+    status: &str,
+) -> JsonValue {
+    let mut item = json!({
+        "id": id,
         "type": "function_call",
-        "call_id": call.id,
-        "name": call.name,
-        "arguments": call.arguments,
+        "call_id": id,
+        "name": name,
+        "arguments": arguments,
         "status": status,
-    })
+    });
+    if let Some(namespace) = namespace {
+        item["namespace"] = json!(namespace);
+    }
+    item
 }
 
 /// A provider item keeps its own id and JSON; only its output index and its
@@ -1144,12 +1294,20 @@ fn reasoning_item_json(reasoning_id: &str, status: &str, text: &str) -> JsonValu
     })
 }
 
-fn output_text_json(text: &str, annotations: &[JsonValue]) -> JsonValue {
-    json!({
+fn output_text_json(
+    text: &str,
+    annotations: &[JsonValue],
+    logprobs: &[crate::TokenLogprob],
+) -> JsonValue {
+    let mut part = json!({
         "type": "output_text",
         "text": text,
         "annotations": annotations,
-    })
+    });
+    if !logprobs.is_empty() {
+        part["logprobs"] = JsonValue::Array(logprobs_json(logprobs));
+    }
+    part
 }
 
 fn terminal_item_status(stop_reason: StopReason) -> &'static str {
@@ -1594,6 +1752,7 @@ mod tests {
                         id: "call_1".to_string(),
                         name: "lookup".to_string(),
                         arguments: json!({"query": "tea"}),
+                        namespace: None,
                     }],
                     usage: None,
                     stop_reason: StopReason::ToolCall,
@@ -1888,6 +2047,8 @@ mod tests {
                     OutputEvent::ToolCallEnd(crate::ToolCallEnd {
                         index: 0,
                         arguments: json!({"query": "tea"}),
+                        namespace: None,
+                        incomplete: false,
                     }),
                 )
                 .unwrap(),
@@ -1985,6 +2146,8 @@ mod tests {
                     OutputEvent::ToolCallEnd(crate::ToolCallEnd {
                         index: 0,
                         arguments: json!({"query": "tea"}),
+                        namespace: None,
+                        incomplete: false,
                     }),
                 )
                 .unwrap(),
@@ -2113,5 +2276,178 @@ mod tests {
             completed["response"]["output"][1]["content"][0]["text"],
             "{\"answer\":\"after\"}"
         );
+    }
+
+    #[test]
+    fn projection_carries_namespaces_reasoning_items_and_options() {
+        let reasoning =
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAA"});
+        let parsed = adaptor()
+            .parse(raw(json!({
+                "model": "m",
+                "input": [
+                    reasoning.clone(),
+                    {"type": "function_call", "call_id": "call_1", "name": "spawn_agent",
+                     "namespace": "collaboration", "arguments": "{}"}
+                ],
+                "tools": [{"type": "namespace", "name": "collaboration", "description": "Agents",
+                           "tools": [{"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}]}],
+                "reasoning": {"effort": "xhigh", "summary": "auto"},
+                "include": ["message.output_text.logprobs"]
+            })))
+            .unwrap();
+        let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+        assert_eq!(
+            canonical.input,
+            Input::Items(vec![
+                InputItem::Reasoning(ReasoningItem::Responses(reasoning)),
+                InputItem::ToolCall {
+                    id: "call_1".into(),
+                    name: "spawn_agent".into(),
+                    namespace: Some("collaboration".into()),
+                    arguments: json!("{}"),
+                },
+            ])
+        );
+        assert_eq!(
+            canonical.tools[0].namespace.as_deref(),
+            Some("collaboration")
+        );
+        assert_eq!(
+            canonical.reasoning,
+            Some(ReasoningOptions {
+                effort: Some(crate::ReasoningEffort::Xhigh),
+            })
+        );
+        assert!(canonical.sampling.logprobs);
+
+        for request in [
+            json!({"model": "m", "input": "hi", "reasoning": {"effort": "maximal"}}),
+            json!({"model": "m", "input": "hi", "reasoning": {"budget_tokens": 9}}),
+            json!({"model": "m", "input": "hi", "tools": [{"type": "namespace", "name": "a",
+                   "tools": [{"type": "namespace", "name": "b", "tools": []}]}]}),
+        ] {
+            let parsed = adaptor().parse(raw(request.clone())).unwrap();
+            assert!(
+                adaptor().to_execution_request(&parsed).is_err(),
+                "accepted {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_carries_reasoning_items_logprobs_and_namespaces() {
+        let parsed = adaptor()
+            .parse(raw(json!({"model": "m", "input": "hi"})))
+            .unwrap();
+        let reasoning = json!({"type": "reasoning", "id": "rs_1",
+                               "summary": [{"type": "summary_text", "text": "plan"}],
+                               "encrypted_content": "gAAA"});
+        let logprobs = vec![crate::TokenLogprob {
+            token: "ok".into(),
+            logprob: -0.5,
+            bytes: Some(b"ok".to_vec()),
+            top: vec![crate::TokenLogprob {
+                token: "no".into(),
+                logprob: -2.0,
+                bytes: None,
+                top: Vec::new(),
+            }],
+        }];
+        let events = vec![
+            OutputEvent::TextDelta {
+                index: 0,
+                delta: "plan".into(),
+                channel: TextChannel::Reasoning,
+            },
+            OutputEvent::ReasoningItem(ReasoningItem::Responses(reasoning.clone())),
+            OutputEvent::ToolCallStart(ToolCallStart {
+                index: 0,
+                id: Some("call_1".into()),
+                name: "spawn_agent".into(),
+            }),
+            OutputEvent::ToolCallEnd(crate::ToolCallEnd {
+                index: 0,
+                arguments: json!({}),
+                namespace: Some("collaboration".into()),
+                incomplete: false,
+            }),
+            OutputEvent::TextDelta {
+                index: 1,
+                delta: "ok".into(),
+                channel: TextChannel::Output,
+            },
+            OutputEvent::Logprobs(logprobs.clone()),
+            OutputEvent::Finished {
+                stop_reason: StopReason::ToolCall,
+                usage: None,
+            },
+        ];
+        let mut state = adaptor().initial_state(&parsed, RenderContext::new("resp_1", "msg_1", 1));
+        let mut rendered = adaptor().render_stream_start(&parsed, &mut state).unwrap();
+        for event in events {
+            rendered.extend(
+                adaptor()
+                    .render_stream_event(&parsed, &mut state, event)
+                    .unwrap(),
+            );
+        }
+        event_names(&rendered);
+        let sent: Vec<_> = rendered
+            .into_iter()
+            .map(|event| match event.data {
+                WireEventData::Json(value) => value,
+                _ => panic!("expected JSON event"),
+            })
+            .collect();
+        let done: Vec<_> = sent
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"].clone())
+            .collect();
+        let expected_logprobs = json!([{"token": "ok", "logprob": -0.5, "bytes": [111, 107],
+                                        "top_logprobs": [{"token": "no", "logprob": -2.0, "bytes": null}]}]);
+        for items in [
+            &done,
+            sent.last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap(),
+        ] {
+            assert_eq!(items[0], reasoning);
+            assert_eq!(items[1]["namespace"], "collaboration");
+            assert_eq!(items[2]["content"][0]["logprobs"], expected_logprobs);
+        }
+
+        let response = adaptor()
+            .render_response(
+                &parsed,
+                ExecutionResult {
+                    output: vec![
+                        OutputItem::Text {
+                            text: "plan".into(),
+                            channel: TextChannel::Reasoning,
+                        },
+                        OutputItem::Reasoning(ReasoningItem::Responses(reasoning.clone())),
+                        OutputItem::Text {
+                            text: "ok".into(),
+                            channel: TextChannel::Output,
+                        },
+                        OutputItem::Logprobs(logprobs),
+                    ],
+                    usage: None,
+                    stop_reason: StopReason::EndOfText,
+                    provenance: None,
+                    error: None,
+                },
+                RenderContext::new("resp_1", "msg_1", 1),
+            )
+            .unwrap();
+        let crate::WireBody::Json(body) = response.body else {
+            panic!("expected JSON response");
+        };
+        let output = body["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["content"][0]["logprobs"], expected_logprobs);
+        assert_eq!(output[1], reasoning);
     }
 }
