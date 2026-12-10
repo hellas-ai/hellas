@@ -467,7 +467,8 @@ async fn replay_restores_a_reservation_without_rechecking_limits() {
     assert_eq!(
         lowered
             .ledger
-            .hold(super::super::ledger::hold(fixture.request.work())),
+            .hold(super::super::ledger::hold(fixture.request.work()))
+            .and_then(hellas_admission::Reservation::uniform_charge),
         Some(fixture.record().reserved)
     );
 }

@@ -1,12 +1,14 @@
-//! Pure admission accounting over a tree of keys. An ask names a leaf and is
-//! admitted only when every limit on the root-to-leaf path fits. The caller
-//! passes `now`; nothing here sleeps, locks or performs IO. A reservation ends
-//! exactly once: as a charge unless there is conclusive evidence that nothing
-//! ran, in which case it is released.
+//! Pure capacity decisions over downstream and upstream scopes.
+//! The caller supplies the clock and journals reservations and binding changes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod binding;
 mod pricing;
+mod queue;
+mod reservation;
+pub use queue::Queue;
+pub use reservation::{Candidate, Debit, Reservation, Settlement};
 #[cfg(test)]
 mod tests;
 
@@ -55,13 +57,41 @@ impl From<Id33> for (u8, [u8; 32]) {
     }
 }
 
-/// Grant budget nodes: machine, provider account, pool, delegated subject.
+/// Namespaces for grant, buyer and upstream capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Key {
     Machine,
     Account([u8; 32]),
     Pool([u8; 16]),
     Subject([u8; 16], Id33),
+    Downstream,
+    Grant([u8; 32]),
+    Channel([u8; 32]),
+    Buyer([u8; 32]),
+    Delegated(ScopedId),
+    Upstreams,
+    Upstream([u8; 32]),
+    UpstreamAccount(ScopedId),
+    AccountModel(ScopedId),
+    Model(ScopedId),
+}
+
+/// An account, model or delegated subject in its parent's namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ScopedId(pub [u8; 32]);
+
+impl ScopedId {
+    pub fn child(parent: [u8; 32], local: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(
+            Sha256::new()
+                .chain_update(b"hellas.admission.scope.v1")
+                .chain_update(parent)
+                .chain_update(local)
+                .finalize()
+                .into(),
+        )
+    }
 }
 
 /// Counted quantities. Gauges are deliberately not meters.
@@ -98,15 +128,34 @@ impl Meter {
 pub enum Window {
     /// Live holds plus unexpired occupancy.
     Held,
-    /// Up to `amount` tokens, one more every `every` ms. Admission takes the
-    /// charge; only `release` refunds it.
+    /// Up to `amount` tokens, refilling one every `every` ms.
     Bucket {
         every: Millis,
+        #[serde(default, skip_serializing_if = "BucketBasis::is_exposure")]
+        basis: BucketBasis,
     },
     Hour,
     Day,
     Week,
     Total,
+}
+/// The event that spends a token. Exposure preserves the admission-time debit.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum BucketBasis {
+    /// Each successful admission spends tokens, including work subsequently released.
+    Attempts,
+    /// Admission spends the reservation; conclusive release refunds it.
+    #[default]
+    Exposure,
+    /// Live holds reserve room. Completion spends the settled quantity.
+    Actual,
+}
+impl BucketBasis {
+    fn is_exposure(&self) -> bool {
+        *self == Self::Exposure
+    }
 }
 impl Window {
     /// The windows with persisted counters, in counter order.
@@ -146,7 +195,10 @@ impl Window {
     /// Two limits on one meter must differ in kind; a bucket's rate is not a kind.
     const fn kind(self) -> Self {
         match self {
-            Self::Bucket { .. } => Self::Bucket { every: 0 },
+            Self::Bucket { .. } => Self::Bucket {
+                every: 0,
+                basis: BucketBasis::Exposure,
+            },
             other => other,
         }
     }
@@ -183,7 +235,7 @@ impl std::fmt::Display for Limit {
         write!(f, "{} {meter} ", self.amount)?;
         match self.window {
             Window::Held => f.write_str("at once"),
-            Window::Bucket { every } => write!(f, "refilling one every {every} ms"),
+            Window::Bucket { every, .. } => write!(f, "refilling one every {every} ms"),
             Window::Hour => f.write_str("per hour"),
             Window::Day => f.write_str("per day"),
             Window::Week => f.write_str("per week"),
@@ -240,25 +292,26 @@ pub struct Spec {
     /// The configuring caller's version; never interpreted here.
     pub revision: u64,
     pub limits: Vec<Limit>,
-    /// Most other waiters a failing node keeps before refusing `QueueFull`.
+    /// Maximum waiters counted at this scope.
     pub queue: u16,
     /// Asks through an owner node may use every limit's `reserve`, and go
     /// ahead of ordinary waiters.
     pub owner: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
     pub id: HoldId,
-    pub leaf: Key,
-    pub charge: Charge,
+    /// Existing binding first, otherwise the rendezvous winner.
+    pub preferred: Candidate,
+    pub alternatives: Vec<Candidate>,
     /// `false` is "immediate only"; never encode it as a deadline of now.
     pub wait: bool,
     pub deadline: Option<Millis>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Admit,
+    Admit(usize),
     /// `not_before` is a recheck time, not a promise.
     Wait {
         not_before: Option<Millis>,
@@ -283,6 +336,8 @@ pub enum Why {
     UnknownKey,
     /// The id already holds a reservation.
     Duplicate,
+    InvalidScopes,
+    NeedsSignIn,
 }
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -303,6 +358,8 @@ impl std::fmt::Display for Why {
             Self::QueueFull => f.write_str("the admission queue is full"),
             Self::Deadline => f.write_str("the admission deadline passed"),
             Self::UnknownKey => f.write_str("the budget is not configured"),
+            Self::NeedsSignIn => f.write_str("the account needs sign-in"),
+            Self::InvalidScopes => f.write_str("invalid reservation scopes"),
             Self::Duplicate => f.write_str("the reservation already exists"),
         }
     }
@@ -335,6 +392,8 @@ struct Tokens {
     meter: Meter,
     tokens: u64,
     at: Millis,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    debt: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -342,6 +401,8 @@ pub struct Node {
     counters: [[Counter; 4]; Meter::ALL.len()],
     buckets: Vec<Tokens>,
     block: Option<(Millis, u16)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_sign_in: bool,
 }
 impl Node {
     pub fn spec(&self) -> &Spec {
@@ -383,41 +444,34 @@ impl Node {
                 meter,
                 tokens: amount,
                 at: now,
+                debt: 0,
             });
         let count = now.saturating_sub(t.at) / every;
-        if count >= amount {
-            Tokens {
-                tokens: amount,
-                at: now,
-                ..t
-            }
-        } else {
-            Tokens {
-                tokens: t.tokens.saturating_add(count).min(amount),
-                at: t.at + count * every,
-                ..t
-            }
+        let refill = count.saturating_sub(t.debt);
+        Tokens {
+            tokens: t.tokens.saturating_add(refill).min(amount),
+            debt: t.debt.saturating_sub(count),
+            at: if refill >= amount {
+                now
+            } else {
+                t.at + count * every
+            },
+            ..t
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Held {
-    path: Vec<Key>,
-    charge: Charge,
-}
-
-/// One tree of limits with its live reservations. Waiters live outside it,
-/// so a journal can clone, apply and discard a candidate book freely.
+/// Scope hierarchies and live reservations. The durable owner commits the
+/// selected candidate, binding change and work id together.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
     #[serde(with = "entries")]
     nodes: BTreeMap<Key, Node>,
     #[serde(with = "entries")]
-    holds: BTreeMap<HoldId, Held>,
+    holds: BTreeMap<HoldId, Reservation>,
     /// Charged work that still occupies `Held` capacity until its deadline.
     /// The owner derives it again after a restore; it is never charged.
     #[serde(skip)]
-    occupancy: BTreeMap<HoldId, (Held, Millis)>,
+    occupancy: BTreeMap<HoldId, (Reservation, Millis)>,
     high_water: Millis,
 }
 impl Book {
@@ -430,13 +484,11 @@ impl Book {
     pub fn nodes(&self) -> impl Iterator<Item = (&Key, &Node)> {
         self.nodes.iter()
     }
-    pub fn holds(&self) -> impl Iterator<Item = (HoldId, &[Key], Charge)> {
-        self.holds
-            .iter()
-            .map(|(id, held)| (*id, held.path.as_slice(), held.charge))
+    pub fn holds(&self) -> impl Iterator<Item = (&HoldId, &Reservation)> {
+        self.holds.iter()
     }
-    pub fn hold(&self, id: HoldId) -> Option<Charge> {
-        self.holds.get(&id).map(|held| held.charge)
+    pub fn hold(&self, id: HoldId) -> Option<&Reservation> {
+        self.holds.get(&id)
     }
     /// Root first. An unknown key or a cycle returns the offending key.
     pub fn path(&self, leaf: Key) -> Result<Vec<Key>, Key> {
@@ -462,14 +514,16 @@ impl Book {
         self.holds
             .values()
             .filter(|h| h.path.contains(&key))
-            .fold(0, |n, h| n.saturating_add(h.charge.get(meter)))
+            .fold(0, |n, h| n.saturating_add(h.debit(key).reserved.get(meter)))
     }
     /// Unexpired occupancy through `key`.
     pub fn occupied(&self, key: Key, meter: Meter, now: Millis) -> u64 {
         self.occupancy
             .values()
             .filter(|(h, until)| *until > now && h.path.contains(&key))
-            .fold(0, |n, (h, _)| n.saturating_add(h.charge.get(meter)))
+            .fold(0, |n, (h, _)| {
+                n.saturating_add(h.debit(key).reserved.get(meter))
+            })
     }
     /// Changes limits only. Counters, holds and occupancy are untouched, so a
     /// lowered limit still counts work already admitted.
@@ -499,7 +553,7 @@ impl Book {
             l.reserve <= l.amount
                 && match l.window {
                     Window::Held | Window::Total => l.pace.is_none(),
-                    Window::Bucket { every } => every > 0 && l.pace.is_none(),
+                    Window::Bucket { every, .. } => every > 0 && l.pace.is_none(),
                     Window::Hour | Window::Day | Window::Week => true,
                 }
         };
@@ -528,6 +582,7 @@ impl Book {
                 counters: [[Counter::default(); 4]; Meter::ALL.len()],
                 buckets: Vec::new(),
                 block: None,
+                needs_sign_in: false,
             };
             node.advance(at);
             node
@@ -544,6 +599,7 @@ impl Book {
                 node.buckets.push(Tokens {
                     meter: l.meter,
                     tokens: l.amount,
+                    debt: 0,
                     at,
                 });
             }
@@ -559,132 +615,161 @@ impl Book {
         let now = self.high_water;
         self.occupancy.retain(|_, (_, until)| *until > now);
     }
-    /// Records the ask if `decide` admits it immediately against an empty queue.
-    pub fn admit(&mut self, ask: &Ask, now: Millis) -> Result<(), Refusal> {
-        if self.holds.contains_key(&ask.id) {
+    /// Test every candidate against the live queue and record just the winner.
+    /// The returned index identifies the account to journal with this hold.
+    pub fn admit(&mut self, queue: &Queue, ask: &Ask, now: Millis) -> Result<usize, Refusal> {
+        let immediate = Ask {
+            wait: false,
+            ..ask.clone()
+        };
+        match decide(self, queue, &immediate, now) {
+            Decision::Admit(index) => {
+                let candidate = ask.candidates().nth(index).expect("selected candidate");
+                self.restore(ask.id, candidate, now)?;
+                Ok(index)
+            }
+            Decision::Refuse(r) => Err(r),
+            Decision::Wait { .. } => unreachable!("immediate admission"),
+        }
+    }
+    /// Replay an accepted assignment without reselecting or checking new limits.
+    pub fn restore(
+        &mut self,
+        id: HoldId,
+        candidate: &Candidate,
+        now: Millis,
+    ) -> Result<(), Refusal> {
+        if self.holds.contains_key(&id) {
             return Err(Refusal {
-                at: ask.leaf,
+                at: candidate.leaf,
                 why: Why::Duplicate,
                 retry_at: None,
             });
         }
-        let immediate = Ask {
-            wait: false,
-            ..*ask
-        };
-        match decide(self, &Queue::default(), &immediate, now) {
-            Decision::Admit => self.restore(ask.id, ask.leaf, ask.charge, now),
-            Decision::Refuse(refusal) => Err(refusal),
-            Decision::Wait { .. } => unreachable!("an immediate ask never waits"),
-        }
-    }
-    /// Replay: record a reservation admitted under earlier limits without
-    /// checking them again. Identity and path remain checked.
-    pub fn restore(
-        &mut self,
-        id: HoldId,
-        leaf: Key,
-        charge: Charge,
-        now: Millis,
-    ) -> Result<(), Refusal> {
-        let refuse = |at, why| Refusal {
-            at,
-            why,
-            retry_at: None,
-        };
-        if self.holds.contains_key(&id) {
-            return Err(refuse(leaf, Why::Duplicate));
-        }
-        let path = self.path(leaf).map_err(|at| refuse(at, Why::UnknownKey))?;
+        let held = candidate.expand(self)?.reservation;
         self.advance(now);
-        let now = self.high_water;
-        for key in &path {
-            let node = self
-                .nodes
-                .get_mut(key)
-                .ok_or(refuse(*key, Why::UnknownKey))?;
+        for (key, debit) in held.debits() {
+            let node = self.nodes.get_mut(&key).expect("expanded scope");
             for limit in &node.spec.limits {
-                if let Window::Bucket { every } = limit.window {
-                    let mut t = node.tokens(limit.meter, limit.amount, every, now);
-                    t.tokens = t.tokens.saturating_sub(charge.get(limit.meter));
+                if let Window::Bucket { every, basis } = limit.window
+                    && basis != BucketBasis::Actual
+                {
+                    let mut t = node.tokens(limit.meter, limit.amount, every, self.high_water);
+                    t.tokens = t.tokens.saturating_sub(debit.reserved.get(limit.meter));
                     if let Some(b) = node.buckets.iter_mut().find(|b| b.meter == t.meter) {
                         *b = t;
                     }
                 }
             }
         }
-        self.holds.insert(id, Held { path, charge });
+        self.holds.insert(id, held);
         Ok(())
     }
-    /// Discharges a hold into every counter on its path. Returns whether
-    /// observed usage exceeded the reservation; it is retained even then.
-    pub fn charge(&mut self, id: HoldId, usage: Usage, now: Millis) -> Discharged {
+    /// The caller derives each scope's usage from the same verified outcome.
+    pub fn charge_scopes(
+        &mut self,
+        id: HoldId,
+        now: Millis,
+        usage: impl Fn(Key) -> Usage,
+    ) -> Discharged {
         let Some(held) = self.holds.remove(&id) else {
             return Discharged::Gone;
         };
         self.advance(now);
-        let actual = match usage {
-            Usage::Observed(charge) => charge,
-            Usage::Unknown => held.charge,
-        };
-        for key in &held.path {
-            if let Some(node) = self.nodes.get_mut(key) {
-                for meter in Meter::ALL {
-                    for counter in &mut node.counters[meter.index()] {
-                        counter.used = counter.used.saturating_add(actual.get(meter));
+        let mut overrun = false;
+        for (key, debit) in held.debits() {
+            let observation = usage(key);
+            let actual = debit.actual(observation);
+            overrun |= matches!(observation, Usage::Observed(c) if c.exceeds(debit.reserved));
+            let node = self.nodes.get_mut(&key).expect("held scope");
+            for meter in Meter::ALL {
+                for counter in &mut node.counters[meter.index()] {
+                    counter.used = counter.used.saturating_add(actual.get(meter));
+                }
+            }
+            for limit in &node.spec.limits {
+                if let Window::Bucket {
+                    every,
+                    basis: BucketBasis::Actual,
+                } = limit.window
+                {
+                    let mut t = node.tokens(limit.meter, limit.amount, every, self.high_water);
+                    let spend = actual.get(limit.meter);
+                    t.debt = t.debt.saturating_add(spend.saturating_sub(t.tokens));
+                    t.tokens = t.tokens.saturating_sub(spend);
+                    if let Some(b) = node.buckets.iter_mut().find(|b| b.meter == t.meter) {
+                        *b = t;
                     }
                 }
             }
         }
-        Discharged::Charged {
-            overrun: actual.exceeds(held.charge),
-        }
+        Discharged::Charged { overrun }
     }
-    /// Only on conclusive evidence that nothing ran. Refunds bucket tokens.
+    pub fn charge(&mut self, id: HoldId, usage: Usage, now: Millis) -> Discharged {
+        self.charge_scopes(id, now, |_| usage)
+    }
+    /// Only on conclusive evidence that nothing ran.
     pub fn release(&mut self, id: HoldId) -> Discharged {
         let Some(held) = self.holds.remove(&id) else {
             return Discharged::Gone;
         };
-        for key in &held.path {
-            if let Some(node) = self.nodes.get_mut(key) {
-                for limit in &node.spec.limits {
-                    if let Some(b) = node.buckets.iter_mut().find(|b| b.meter == limit.meter)
-                        && matches!(limit.window, Window::Bucket { .. })
-                    {
-                        b.tokens = b
-                            .tokens
-                            .saturating_add(held.charge.get(limit.meter))
-                            .min(limit.amount);
+        for (key, debit) in held.debits() {
+            let node = self.nodes.get_mut(&key).expect("held scope");
+            for limit in &node.spec.limits {
+                if matches!(
+                    limit.window,
+                    Window::Bucket {
+                        basis: BucketBasis::Exposure,
+                        ..
                     }
+                ) && let Some(b) = node.buckets.iter_mut().find(|b| b.meter == limit.meter)
+                {
+                    b.tokens = b
+                        .tokens
+                        .saturating_add(debit.reserved.get(limit.meter))
+                        .min(limit.amount);
                 }
             }
         }
         Discharged::Released
     }
-    /// Keeps already-charged work counted against `Held` limits until `until`.
+    /// Keeps already-charged scopes occupied until the enforceable deadline.
     pub fn occupy(
         &mut self,
         id: HoldId,
-        leaf: Key,
-        charge: Charge,
+        candidate: &Candidate,
         until: Millis,
     ) -> Result<(), Refusal> {
-        let path = self.path(leaf).map_err(|at| Refusal {
-            at,
-            why: Why::UnknownKey,
-            retry_at: None,
-        })?;
+        let held = candidate.expand(self)?.reservation;
         if until > self.high_water {
-            self.occupancy.insert(id, (Held { path, charge }, until));
+            self.occupancy.insert(id, (held, until));
         }
         Ok(())
     }
-    /// Refuses every ask through `key` with `Blocked(status)` until `until`.
-    /// An unknown key is ignored.
-    pub fn block(&mut self, key: Key, until: Millis, status: u16) {
-        if let Some(node) = self.nodes.get_mut(&key) {
+    /// Keep the furthest deadline, including when health updates replay out of order.
+    pub fn block(&mut self, key: Key, until: Millis, status: u16) -> Result<(), Key> {
+        let node = self.nodes.get_mut(&key).ok_or(key)?;
+        if node.block.is_none_or(|(previous, _)| until > previous) {
             node.block = Some((until, status));
         }
+        Ok(())
+    }
+    /// The caller parses seconds or a date relative to its response clock.
+    pub fn retry_deadline(
+        now: Millis,
+        retry_at: Option<Millis>,
+        default_delay: Millis,
+        max_delay: Millis,
+    ) -> Millis {
+        retry_at
+            .filter(|at| *at > now)
+            .unwrap_or_else(|| now.saturating_add(default_delay))
+            .min(now.saturating_add(max_delay))
+    }
+    /// Only a verified sign-in clears a persistent authentication block.
+    pub fn set_needs_sign_in(&mut self, key: Key, required: bool) -> Result<(), Key> {
+        self.nodes.get_mut(&key).ok_or(key)?.needs_sign_in = required;
+        Ok(())
     }
     pub fn view(&self, queue: &Queue, now: Millis) -> View {
         let now = now.max(self.high_water);
@@ -704,70 +789,39 @@ impl Book {
                         reserved: self.reserved(*key, limit.meter),
                         occupied: self.occupied(*key, limit.meter, now),
                         tokens: match limit.window {
-                            Window::Bucket { every } => {
+                            Window::Bucket { every, .. } => {
                                 Some(node.tokens(limit.meter, limit.amount, every, now).tokens)
                             }
                             _ => None,
                         },
                     })
                     .collect(),
+                needs_sign_in: node.needs_sign_in,
                 block: node.block.filter(|(until, _)| *until > now),
                 holds: self
                     .holds
                     .iter()
-                    .filter(|(_, h)| h.path.last() == Some(key))
+                    .filter(|(_, held)| {
+                        held.path.contains(key)
+                            && !held
+                                .path
+                                .iter()
+                                .any(|child| self.nodes[child].spec.parent == Some(*key))
+                    })
                     .map(|(id, _)| *id)
                     .collect(),
             })
             .collect();
         let waiters = queue
-            .0
+            .waiters()
             .iter()
-            .map(|ask| (*ask, decide(self, queue, ask, now)))
+            .map(|ask| (ask.clone(), decide(self, queue, ask, now)))
             .collect();
         View {
             now,
             nodes,
             waiters,
         }
-    }
-}
-
-/// Volatile FIFO of asks that chose to wait, kept beside the book. Earlier
-/// waiters of the same or higher class count as already reserved. After any
-/// change, re-decide every waiter in order until a pass changes nothing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Queue(Vec<Ask>);
-impl Queue {
-    /// A re-ask keeps its existing place.
-    pub fn enter(&mut self, ask: Ask) {
-        if self.0.iter().all(|w| w.id != ask.id) {
-            self.0.push(ask);
-        }
-    }
-    /// For a waiter that leaves; never for an admitted hold.
-    pub fn withdraw(&mut self, id: HoldId) {
-        self.0.retain(|w| w.id != id);
-    }
-    pub fn waiters(&self) -> &[Ask] {
-        &self.0
-    }
-    fn ahead(&self, book: &Book, id: HoldId, owner: bool) -> Vec<(Vec<Key>, Charge)> {
-        let place = self
-            .0
-            .iter()
-            .position(|w| w.id == id)
-            .unwrap_or(self.0.len());
-        self.0
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.id != id)
-            .filter_map(|(n, w)| {
-                let path = book.path(w.leaf).ok()?;
-                let theirs = book.owner(&path);
-                ((theirs && !owner) || (theirs == owner && n < place)).then_some((path, w.charge))
-            })
-            .collect()
     }
 }
 
@@ -783,7 +837,8 @@ pub struct NodeView {
     pub spec: Spec,
     pub limits: Vec<LimitView>,
     pub block: Option<(Millis, u16)>,
-    /// Holds whose leaf is this node.
+    pub needs_sign_in: bool,
+    /// Holds that have a terminal debit at this node.
     pub holds: Vec<HoldId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,49 +856,141 @@ struct Failure {
     recheck: Option<Millis>,
 }
 
-/// The admission decision. Pure: the same book, queue, ask and time give the
-/// same answer, so every route candidate can be asked independently.
+impl Ask {
+    pub fn immediate(id: HoldId, leaf: Key, charge: Charge) -> Self {
+        Self {
+            id,
+            preferred: Candidate::path(leaf, charge),
+            alternatives: Vec::new(),
+            wait: false,
+            deadline: None,
+        }
+    }
+    fn candidates(&self) -> impl Iterator<Item = &Candidate> {
+        std::iter::once(&self.preferred).chain(&self.alternatives)
+    }
+    fn preferred_scopes(&self, book: &Book) -> Option<reservation::Expanded> {
+        self.candidates()
+            .find_map(|candidate| candidate.expand(book).ok())
+    }
+}
+
+/// Earlier runnable waiters claim just one assignment. Their other candidates
+/// remain available. Owner priority applies only to the contested scope.
 pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
     let now = now.max(book.high_water);
-    let refuse = |at, why, retry_at| Decision::Refuse(Refusal { at, why, retry_at });
-    if ask.deadline.is_some_and(|deadline| deadline < now) {
-        return refuse(ask.leaf, Why::Deadline, None);
-    }
-    let path = match book.path(ask.leaf) {
-        Ok(path) => path,
-        Err(at) => return refuse(at, Why::UnknownKey, None),
+    let refuse = |why| {
+        Decision::Refuse(Refusal {
+            at: ask.preferred.leaf,
+            why,
+            retry_at: None,
+        })
     };
-    let owner = book.owner(&path);
-    let ahead = queue.ahead(book, ask.id, owner);
-    let mut failures = Vec::new();
-    let mut full = None;
-    for key in &path {
-        let node = &book.nodes[key];
-        let before = failures.len();
+    if ask.deadline.is_some_and(|deadline| deadline < now) {
+        return refuse(Why::Deadline);
+    }
+    if book.holds.contains_key(&ask.id) {
+        return refuse(Why::Duplicate);
+    }
+    let occupied = match queue.plan(book, ask, now) {
+        Ok(chosen) => return Decision::Admit(chosen),
+        Err(occupied) => occupied,
+    };
+    let mut first = None;
+    let mut wait: Option<Refusal> = None;
+    for (index, candidate) in ask.candidates().enumerate() {
+        let expanded = match candidate.expand(book) {
+            Ok(x) => x,
+            Err(r) if r.why == Why::UnknownKey => {
+                first.get_or_insert(r);
+                continue;
+            }
+            Err(r) => return Decision::Refuse(r),
+        };
+        let failures = failures(book, &expanded, now, |k, m, _| occupied.get(k, m, false));
+        let Some(f) = failures.first() else {
+            return Decision::Admit(index);
+        };
+        let sign_in = failures.iter().find(|f| f.why == Why::NeedsSignIn);
+        let impossible = sign_in.or_else(|| {
+            failures
+                .iter()
+                .find(|f| matches!(f.why, Why::Impossible(..)))
+        });
+        let retry_at = failures.iter().filter_map(|f| f.recheck).max();
+        let failure = if ask.wait { impossible } else { sign_in }.unwrap_or(f);
+        first.get_or_insert(Refusal {
+            at: failure.at,
+            why: failure.why,
+            retry_at: if impossible.is_some() { None } else { retry_at },
+        });
+        let order = |time: Option<Millis>| (time.is_none(), time);
+        if impossible.is_none()
+            && !retry_at.zip(ask.deadline).is_some_and(|(t, d)| t > d)
+            && wait.is_none_or(|old| order(retry_at) < order(old.retry_at))
+        {
+            wait = Some(Refusal {
+                at: f.at,
+                why: f.why,
+                retry_at,
+            });
+        }
+    }
+    if let Some(retryable) = wait {
+        if !ask.wait {
+            return Decision::Refuse(retryable);
+        }
+        let not_before = retryable.retry_at;
+        if let Some(at) = queue.full_scope(book, ask, now) {
+            return Decision::Refuse(Refusal {
+                at,
+                why: Why::QueueFull,
+                retry_at: not_before,
+            });
+        }
+        return Decision::Wait { not_before };
+    }
+    Decision::Refuse(first.expect("preferred candidate"))
+}
+
+fn failures(
+    book: &Book,
+    candidate: &reservation::Expanded,
+    now: Millis,
+    claimed: impl Fn(Key, Meter, bool) -> u64,
+) -> Vec<Failure> {
+    let mut result = Vec::new();
+    for (key, debit) in candidate.reservation.debits() {
+        let node = &book.nodes[&key];
+        let owner = candidate.owners[&key];
+        if node.needs_sign_in {
+            result.push(Failure {
+                at: key,
+                why: Why::NeedsSignIn,
+                recheck: None,
+            });
+        }
         if let Some((until, status)) = node.block.filter(|(until, _)| *until > now) {
-            failures.push(Failure {
-                at: *key,
+            result.push(Failure {
+                at: key,
                 why: Why::Blocked(status),
                 recheck: Some(until),
             });
         }
         for limit in &node.spec.limits {
-            let queued = ahead
-                .iter()
-                .filter(|(p, _)| p.contains(key))
-                .fold(0u64, |n, (_, c)| n.saturating_add(c.get(limit.meter)));
+            let queued = claimed(key, limit.meter, owner);
             if let Some((impossible, recheck)) = shortfall(
                 book,
-                *key,
+                key,
                 node,
                 limit,
                 owner,
-                ask.charge.get(limit.meter),
+                debit.reserved.get(limit.meter),
                 queued,
                 now,
             ) {
-                failures.push(Failure {
-                    at: *key,
+                result.push(Failure {
+                    at: key,
                     why: if impossible {
                         Why::Impossible(limit.meter, limit.window, limit.amount)
                     } else {
@@ -853,34 +1000,8 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
                 });
             }
         }
-        let waiting = queue
-            .0
-            .iter()
-            .filter(|w| w.id != ask.id && book.path(w.leaf).is_ok_and(|p| p.contains(key)))
-            .count();
-        if failures.len() > before && full.is_none() && waiting >= usize::from(node.spec.queue) {
-            full = Some(*key);
-        }
     }
-    let Some(first) = failures.first() else {
-        return Decision::Admit;
-    };
-    let impossible = failures
-        .iter()
-        .find(|f| matches!(f.why, Why::Impossible(..)));
-    let not_before = failures.iter().filter_map(|f| f.recheck).max();
-    match impossible {
-        Some(f) if ask.wait => return refuse(f.at, f.why, None),
-        Some(_) => return refuse(first.at, first.why, None),
-        None => {}
-    }
-    if !ask.wait || not_before.zip(ask.deadline).is_some_and(|(t, d)| t > d) {
-        return refuse(first.at, first.why, not_before);
-    }
-    if let Some(at) = full {
-        return refuse(at, Why::QueueFull, not_before);
-    }
-    Decision::Wait { not_before }
+    result
 }
 
 /// `None` when the limit fits; otherwise whether it never can and the
@@ -917,16 +1038,23 @@ fn shortfall(
                 .flatten();
             Some((charge > t, recheck))
         }
-        Window::Bucket { every } => {
+        Window::Bucket { every, basis } => {
             let tokens = node.tokens(limit.meter, limit.amount, every, now);
-            let want = need(limit.amount - t);
+            let held = if basis == BucketBasis::Actual {
+                book.reserved(key, limit.meter)
+            } else {
+                0
+            };
+            let want = need((limit.amount - t).saturating_add(held));
             if want.is_some_and(|n| tokens.tokens >= n) {
                 return None;
             }
             let recheck = want.filter(|n| *n <= limit.amount).map(|n| {
-                tokens
-                    .at
-                    .saturating_add((n - tokens.tokens).saturating_mul(every))
+                tokens.at.saturating_add(
+                    (n - tokens.tokens)
+                        .saturating_add(tokens.debt)
+                        .saturating_mul(every),
+                )
             });
             Some((charge > t, recheck))
         }
@@ -971,7 +1099,11 @@ fn shortfall(
 /// time, a window rollover.
 pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
     let now = now.max(book.high_water);
-    let path = book.path(ask.leaf).ok()?;
+    let path: std::collections::BTreeSet<_> = ask
+        .candidates()
+        .filter_map(|c| c.expand(book).ok())
+        .flat_map(|c| c.reservation.path)
+        .collect();
     let mut times = Vec::new();
     for key in &path {
         let node = &book.nodes[key];
@@ -984,7 +1116,7 @@ pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
         );
         for limit in &node.spec.limits {
             match limit.window {
-                Window::Bucket { every } => {
+                Window::Bucket { every, .. } => {
                     let tokens = node.tokens(limit.meter, limit.amount, every, now);
                     if tokens.tokens < limit.amount {
                         times.push(tokens.at.saturating_add(every));
@@ -997,7 +1129,7 @@ pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
     let ask = Ask {
         wait: true,
         deadline: None,
-        ..*ask
+        ..ask.clone()
     };
     if let Decision::Wait {
         not_before: Some(time),

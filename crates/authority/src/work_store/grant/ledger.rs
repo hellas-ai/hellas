@@ -197,13 +197,16 @@ pub(super) fn validate_reservations(
     if jobs.len() != book.holds().count() {
         return Err(LedgerError::UnknownReservation);
     }
-    for (id, held, _) in book.holds() {
-        let subject = jobs.get(&id).ok_or(LedgerError::UnknownReservation)?;
+    for (id, held) in book.holds() {
+        let subject = jobs.get(id).ok_or(LedgerError::UnknownReservation)?;
         let expected: Vec<_> = path(book, *subject)?
             .into_iter()
             .map(BudgetNode::key)
             .collect();
-        if !matches!(subject, BudgetNode::Subject { .. }) || held != expected {
+        if !matches!(subject, BudgetNode::Subject { .. })
+            || held.scopes() != expected
+            || held.uniform_charge().is_none()
+        {
             return Err(LedgerError::InvalidPath);
         }
     }

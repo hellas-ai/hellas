@@ -948,13 +948,7 @@ fn configure_machine(
 }
 /// An immediate grant reservation of `charge` for `work` at `leaf`.
 fn ask(work: Digest, leaf: BudgetNode, charge: Charge) -> Ask {
-    Ask {
-        id: HoldId(*work.as_bytes()),
-        leaf: leaf.key(),
-        charge,
-        wait: false,
-        deadline: None,
-    }
+    Ask::immediate(HoldId(*work.as_bytes()), leaf.key(), charge)
 }
 
 impl super::State {
