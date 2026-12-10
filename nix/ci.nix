@@ -86,8 +86,9 @@ let
   # Every test gate runs under nextest, so the one slow-timeout in
   # .config/nextest.toml bounds every test. Nix builds run on a
   # pseudo-terminal, where nextest would draw a progress bar rather than log
-  # each test.
-  nextest = "cargo nextest run --show-progress counter";
+  # each test. A gate runs every test and fails at the end, so one build
+  # reports all failures rather than the first.
+  nextest = "cargo nextest run --show-progress counter --no-fail-fast";
 
   cargoEnv = toolchain: {
     inherit toolchain;
@@ -124,12 +125,11 @@ let
           pkgs.actionlint
           pkgs.shellcheck
         ];
-    # `checks.<system>.unit`, which package.nix instruments for coverage on
-    # x86_64-linux.
+    # `checks.<system>.unit`. The instrumented run is `checks.x86_64-linux.coverage`.
     unit = mkCargo "check-unit" ''
       ${nextest} --locked --workspace
       # nextest does not run doctests.
-      cargo test --locked --workspace --doc
+      cargo test --locked --workspace --doc --no-fail-fast
     '' (cargoEnv rustToolchain);
     regressions = mkCargo "check-regressions" ''
       ${nextest} --locked ${s.workspace}
