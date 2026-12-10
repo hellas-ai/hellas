@@ -1135,9 +1135,10 @@ pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
 }
 pub fn fetch_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
     use hellas_fetch::http::HttpResponseEvent;
-    use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
+    use hellas_rpc::output::{AdaptorEvent, OutputEvent};
     let events = [
         OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![],
         })),
@@ -1148,11 +1149,8 @@ pub fn fetch_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> 
     .iter()
     .map(|e| hellas_rpc::fetch::encode_fetch_event_payload(e).unwrap())
     .collect::<Vec<_>>();
-    let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: None,
-    })
-    .unwrap();
+    let terminal =
+        hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap();
     invocation::fetch::output(&events, &terminal)
         .unwrap()
         .sign(&input.request, &provider_producer(), 1024)

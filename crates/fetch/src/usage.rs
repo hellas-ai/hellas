@@ -714,7 +714,9 @@ impl ExchangeReader {
         let mut retry_after = None;
         for event in events {
             match event.ok()? {
-                HttpResponseEvent::Head { status, headers } => {
+                HttpResponseEvent::Head {
+                    status, headers, ..
+                } => {
                     let mut values = headers.iter().filter(|(n, _)| n == "retry-after");
                     retry_after = values
                         .next()

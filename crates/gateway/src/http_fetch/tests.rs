@@ -70,6 +70,7 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             let ack = self.ack.clone();
             Ok(Box::pin(async_stream::try_stream! {
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
                     status: 200, headers: vec![("content-type".into(), "application/octet-stream".into())],
                 })));
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64: "AP8K".into() })));
@@ -329,6 +330,7 @@ impl WorkExecutionBackend for Proxied {
             }),
             WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
                 HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
                     status: self.status,
                     // A provider cannot speak for the gateway.
                     headers: vec![("x-hellas-provider".into(), "forged".into())],
@@ -597,6 +599,7 @@ impl WorkExecutionBackend for ContinuationBackend {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::pin(async_stream::try_stream! {
             yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200, headers: vec![("content-type".into(), "application/json".into())],
             })));
             yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body {
@@ -945,6 +948,7 @@ async fn a_refusal_before_the_first_body_byte_is_the_response() {
             let refusal = self.0;
             Ok(Box::pin(async_stream::try_stream! {
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
                     status: 200, headers: vec![("content-type".into(), "text/event-stream".into())],
                 })));
                 Err::<(), _>(refusal())?;

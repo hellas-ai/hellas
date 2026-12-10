@@ -13,7 +13,7 @@ pub const FETCH_EVALUATOR: &str = "hellas/fetch-0.0.2";
 const DOMAIN: &str = "hellas.fetch.contract.v1";
 pub const MAX_FETCH_CONTRACT_BYTES: usize = 8 * 1024;
 
-const HTTP_SCHEMA: &str = "hellas.fetch.schema.http.v1";
+const HTTP_SCHEMA: &str = "hellas.fetch.schema.http.v2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchContract {
@@ -40,8 +40,8 @@ impl FetchContract {
 
     pub fn http() -> Result<Self, CanonicalDecodeError> {
         Self::new(
-            "http-0.0.1",
-            "https-request-roots-and-spki-no-redirect-0.0.1",
+            "http-0.0.2",
+            "https-request-roots-and-spki-no-redirect-0.0.2",
         )
     }
 
@@ -109,7 +109,7 @@ impl Serialize for FetchContract {
         use serde::ser::SerializeStruct as _;
         let mut value = serializer.serialize_struct("FetchContract", 4)?;
         value.serialize_field("adaptor", self.adaptor())?;
-        value.serialize_field("schema", "http_v1")?;
+        value.serialize_field("schema", "http_v2")?;
         value.serialize_field("driver", &self.driver)?;
         value.serialize_field("egress", "request_url")?;
         value.end()
@@ -127,7 +127,7 @@ impl<'de> Deserialize<'de> for FetchContract {
             driver: String,
         }
         let value = Fields::deserialize(deserializer)?;
-        if value.schema != "http_v1" || value.egress != "request_url" {
+        if value.schema != "http_v2" || value.egress != "request_url" {
             return Err(D::Error::custom("unknown Fetch contract"));
         }
         Self::new(value.adaptor, value.driver).map_err(D::Error::custom)
@@ -152,11 +152,11 @@ mod tests {
             .collect();
         assert_eq!(
             hex,
-            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e31781b68656c6c61732e66657463682e736368656d612e687474702e7631782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e310060"
+            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e32781b68656c6c61732e66657463682e736368656d612e687474702e7632782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e320060"
         );
         assert_eq!(
             contract.manifest_id().to_string(),
-            "5c36f02c7d67c5c6ed5c83528b0cd6552bd3d2ed84a544e2b47a68e3f4b5854e"
+            "f17c3a347e085edea8705a91e544158777848e7653ec21922119b5b661dc59dd"
         );
     }
 

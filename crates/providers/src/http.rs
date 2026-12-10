@@ -3,6 +3,7 @@
 //! the headers admission authorised for the request.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_executor::{
@@ -10,11 +11,13 @@ use hellas_executor::{
     FetchProvider, FetchProviderError, FetchProviderFuture, FetchProviderResponse,
     FetchProviderResponseHead, HttpResponseHead, PreparedFetchRequest, ProjectedFetch,
 };
-use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent, check_headers};
-use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
+use hellas_fetch::http::{HttpFetchRequest, HttpFraming, HttpResponseEvent, check_headers, wire};
+use hellas_rpc::output::{AdaptorEvent, OutputEvent};
 use hellas_rpc::{ContentId, FetchContract};
-use reqwest::{
-    Url,
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request,
+    body::Body as _,
     header::{HeaderName, HeaderValue},
 };
 use std::{
@@ -23,6 +26,7 @@ use std::{
     time::Duration,
 };
 use tracing::Instrument;
+use url::Url;
 mod clients;
 mod config;
 mod oauth;
@@ -118,9 +122,6 @@ impl HttpFetchProvider {
             .map_err(|_| fault("invalid credential trust roots"))?;
             check_headers(&[(credential.header_name.clone(), String::new())], true)
                 .map_err(|_| fault("invalid credential header"))?;
-            if hellas_fetch::resource::reserved_header(&credential.header_name) {
-                return Err(fault("invalid credential header"));
-            }
             if let HttpSecret::Value(value) = &credential.header_value {
                 check_headers(&[(credential.header_name.clone(), value.clone())], true)
                     .map_err(|_| fault("invalid credential header"))?;
@@ -262,12 +263,9 @@ impl HttpFetchProvider {
             return Err(fault("HTTPS DNS addresses are outside the egress policy"));
         }
         let client = self.clients.get(&request, &url, addresses)?;
-        let method = request
-            .method
-            .parse()
-            .map_err(|_| fault("invalid HTTP method"))?;
-        let head_request = method == reqwest::Method::HEAD;
-        let mut outbound = client.request(method, url.clone());
+        let mut outbound = Request::builder()
+            .method(request.method.as_str())
+            .uri(url.as_str());
         for (name, value) in &request.headers {
             outbound = outbound.header(
                 HeaderName::from_bytes(name.as_bytes())
@@ -277,99 +275,118 @@ impl HttpFetchProvider {
         }
         for credential in credentials {
             let secret = credential.header_value.resolve(&self.context).await?;
+            if wire::FORBIDDEN_REQUEST.contains(&credential.header_name, &secret) {
+                return Err(fault("forbidden credential header"));
+            }
             let mut value =
                 HeaderValue::from_str(&secret).map_err(|_| fault("invalid credential header"))?;
             value.set_sensitive(true);
             outbound = outbound.header(&credential.header_name, value);
         }
         let mut trace = telemetry::Request::for_method(&url, &request.method);
-        let response = trace
-            .send(outbound.body(request.body().map_err(|_| fault("invalid HTTP body"))?))
-            .instrument(trace.span.clone())
-            .await
-            .map_err(|_| {
-                trace.fail("transport_error");
-                FetchProviderError::unavailable(
-                    "HTTPS transport or certificate verification failed",
-                )
-            })?;
+        let outbound = outbound
+            .body(Full::new(Bytes::from(
+                request.body().map_err(|_| fault("invalid HTTP body"))?,
+            )))
+            .map_err(|_| fault("invalid HTTP request"))?;
+        let deadline = self.context.current() + Duration::from_secs(20 * 60);
+        let response = tokio::select! {
+            response = client.request(outbound).instrument(trace.span.clone()) => response.ok(),
+            () = self.context.sleep_until(deadline) => None,
+        }
+        .ok_or_else(|| {
+            trace.fail("transport_error");
+            FetchProviderError::unavailable("HTTPS transport or certificate verification failed")
+        })?;
         let status = response.status().as_u16();
         trace.status(status);
-        let representation_length = head_request || status == 304;
-        let transfer_encoded = response
-            .headers()
-            .contains_key(reqwest::header::TRANSFER_ENCODING);
-        // Hyper uses Transfer-Encoding for framing even if the origin sent a length.
-        let sign_length =
-            !transfer_encoded && (prepared.credentials.is_none() || representation_length);
-        // An oversized body is refused after its head is signed, so a capped
-        // 429 and a capped 200 stay distinguishable.
-        let oversized = !representation_length
-            && status != 204
-            && !transfer_encoded
+        let null_body = wire::null_body(&request.method, status);
+        let fields = response.headers();
+        let transfer_encoded = fields.contains_key("transfer-encoding");
+        let framing = HttpFraming::from_http1(
+            &request.method,
+            status,
+            fields
+                .get_all("transfer-encoding")
+                .iter()
+                .next_back()
+                .map(|value| value.to_str().unwrap_or("")),
+            fields.contains_key("content-length"),
+        );
+        let oversized = !null_body
+            && framing == HttpFraming::Length
             && response
-                .content_length()
+                .body()
+                .size_hint()
+                .exact()
                 .is_some_and(|bytes| bytes > u64::from(request.max_response_bytes));
-        // A non-2xx status is still a completed HTTP exchange. Return it, with
-        // its exact body, to the authenticated client; do not log it.
-        // Connection can name arbitrary fields that belong only to this hop.
-        let connection = response
-            .headers()
+        let options: Vec<_> = fields
             .get_all("connection")
             .iter()
-            .map(|value| {
-                value
-                    .to_str()
-                    .map_err(|_| fault("invalid connection options"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let options: Vec<_> = connection
-            .iter()
-            .flat_map(|value| value.split(','))
+            .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+            .filter_map(|option| std::str::from_utf8(option).ok())
             .collect();
-        let headers = response
-            .headers()
-            .iter()
-            .filter(|(k, _)| {
-                hellas_fetch::http::attested_header(
-                    k.as_str(),
+        let mut dropped_non_ascii = false;
+        let mut headers = Vec::new();
+        for (name, value) in fields {
+            let name = name.as_str();
+            if (transfer_encoded && name == "content-length")
+                || !hellas_fetch::http::attested_header(
+                    &request.method,
+                    status,
+                    name,
                     prepared
                         .credentials
                         .as_ref()
                         .map(|c| c.response_headers.as_slice()),
                     &private,
                     &options,
-                ) && (k.as_str() != "content-length" || sign_length)
-            })
-            .map(|(k, v)| {
-                Ok((
-                    k.to_string(),
-                    v.to_str()
-                        .map_err(|_| fault("unsupported HTTP response header encoding"))?
-                        .to_string(),
-                ))
-            })
-            .collect::<Result<Vec<_>, FetchProviderError>>()?;
+                )
+            {
+                continue;
+            }
+            if let Ok(value) = value.to_str()
+                && !value.contains('\t')
+            {
+                headers.push((name.to_owned(), value.to_owned()));
+            } else {
+                dropped_non_ascii = true;
+            }
+        }
         check_headers(&headers, false).map_err(|_| fault("HTTP response header limit"))?;
-        let head = HttpResponseHead { status, headers };
+        let head = HttpResponseHead {
+            status,
+            headers,
+            framing,
+            dropped_non_ascii,
+        };
         let limit = request.max_response_bytes as usize;
         let context = self.context.clone();
+        let can_complete = framing.can_complete(&request.method, status, request.tls.is_some());
         let stream = async_stream::try_stream! {
             if oversized {
                 Err(FetchProviderError::caller_limit(
                     "HTTPS response exceeds signed byte limit",
                 ))?;
             }
-            let mut upstream = response.bytes_stream();
+            let mut upstream = response.into_body().into_data_stream();
             let mut received = 0usize;
             loop {
                 let idle = context.sleep(IDLE);
                 let next = tokio::select! {
                     next = upstream.next() => Some(next),
                     () = idle => None,
+                    () = context.sleep_until(deadline) => None,
                 };
-                let Some(chunk) = next.ok_or_else(|| fault("HTTPS response idle timeout"))? else { break; };
+                let Some(chunk) = next.ok_or_else(|| fault("HTTP response timed out"))? else {
+                    // Only TLS close_notify authenticates the end of an unframed response.
+                    if !can_complete { Err(fault("unconfirmed close of HTTP response"))?; }
+                    break;
+                };
                 let chunk = chunk.map_err(|_| fault("HTTPS response stream failed"))?;
+                if null_body && !chunk.is_empty() {
+                    Err(fault("body on a bodyless HTTP response"))?;
+                }
                 received = received.checked_add(chunk.len()).ok_or_else(|| fault("HTTPS response size overflow"))?;
                 if received > limit {
                     Err(FetchProviderError::caller_limit(
@@ -444,12 +461,14 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
         self.0
     }
     fn create(&self, call: &FetchCall) -> Result<FetchAdaptorSession, FetchAdaptorError> {
-        HttpFetchRequest::decode(call.body.as_bytes())
+        let request = HttpFetchRequest::decode(call.body.as_bytes())
             .map_err(|_| FetchAdaptorError::failed("invalid HTTPS request"))?;
         Ok(FetchAdaptorSession {
             provider_request: PreparedFetchRequest::new(call, call.body.clone()),
             projector: Box::new(HttpProjector {
-                started: false,
+                tls: request.tls.is_some(),
+                method: request.method,
+                response: None,
                 response_headers: call
                     .credentials
                     .as_ref()
@@ -466,7 +485,9 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
 struct HttpProjector {
     response_headers: Option<Vec<String>>,
     private: Vec<String>,
-    started: bool,
+    method: String,
+    tls: bool,
+    response: Option<(u16, HttpFraming)>,
 }
 fn event(event: HttpResponseEvent) -> Result<ProjectedFetch, FetchAdaptorError> {
     hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
@@ -478,45 +499,52 @@ impl FetchProjector for HttpProjector {
         &mut self,
         head: FetchProviderResponseHead,
     ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.started {
+        if self.response.is_some() {
             return Err(FetchAdaptorError::failed("invalid HTTP response head"));
         }
         let head = head
             .http
             .ok_or_else(|| FetchAdaptorError::failed("missing HTTP response head"))?;
-        if !(100..=599).contains(&head.status) {
+        if !(200..=599).contains(&head.status) {
             return Err(FetchAdaptorError::failed("invalid HTTP status"));
         }
         hellas_fetch::http::check_attested_headers(
+            &self.method,
+            head.status,
             &head.headers,
             self.response_headers.as_deref(),
             &self.private,
         )
         .map_err(|_| FetchAdaptorError::failed("invalid HTTP response headers"))?;
-        self.started = true;
+        self.response = Some((head.status, head.framing));
         Ok(vec![event(HttpResponseEvent::Head {
+            dropped_non_ascii: head.dropped_non_ascii,
             status: head.status,
             headers: head.headers,
         })?])
     }
     fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if !self.started {
-            return Err(FetchAdaptorError::failed("HTTP body before headers"));
+        let (status, _) = self
+            .response
+            .ok_or_else(|| FetchAdaptorError::failed("HTTP body before headers"))?;
+        if bytes.is_empty() || wire::null_body(&self.method, status) {
+            return Err(FetchAdaptorError::failed("unexpected HTTP body"));
         }
         Ok(vec![event(HttpResponseEvent::Body {
             base64: STANDARD.encode(bytes),
         })?])
     }
     fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if !self.started {
-            return Err(FetchAdaptorError::failed("HTTP response missing"));
+        let (status, framing) = self
+            .response
+            .take()
+            .ok_or_else(|| FetchAdaptorError::failed("HTTP response missing"))?;
+        if !framing.can_complete(&self.method, status, self.tls) {
+            return Err(FetchAdaptorError::failed("invalid HTTP body end mode"));
         }
-        hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        })
-        .map(|payload| vec![ProjectedFetch::Terminal(payload)])
-        .map_err(|_| FetchAdaptorError::failed("HTTP terminal encoding failed"))
+        hellas_rpc::fetch::encode_http_terminal(framing)
+            .map(|payload| vec![ProjectedFetch::Terminal(payload)])
+            .map_err(|_| FetchAdaptorError::failed("HTTP terminal encoding failed"))
     }
 }
 

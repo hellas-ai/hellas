@@ -1,4 +1,4 @@
-use super::{connection_headers, hop_header};
+use super::{connection_headers, wire};
 use axum::{body::Bytes, http::HeaderMap};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_fetch::http::{HttpFetchRequest, credential_header};
@@ -88,12 +88,9 @@ impl HttpRoute {
         );
         for (name, value) in incoming {
             let name = name.as_str();
-            if !hop_header(name)
+            if !wire::FORBIDDEN_REQUEST.contains(name, value.to_str().unwrap_or(""))
                 && !connection.iter().any(|token| token == name)
                 && !credential_header(name)
-                && !matches!(name, "host" | "content-length" | "forwarded")
-                && !name.starts_with("x-hellas-")
-                && !name.starts_with("x-forwarded-")
                 && !self
                     .headers
                     .iter()

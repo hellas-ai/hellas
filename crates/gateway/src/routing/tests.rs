@@ -506,6 +506,7 @@ fn verified_status(selection: &Selection, status: u16, headers: &HeaderMap) {
         None,
         true,
         [Ok::<_, ()>(hellas_fetch::http::HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status,
             headers,
         })]

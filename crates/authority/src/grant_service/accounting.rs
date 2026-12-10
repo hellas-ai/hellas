@@ -123,6 +123,7 @@ mod tests {
     fn head(status: u16, content_type: &str) -> Vec<u8> {
         hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status,
                 headers: vec![
                     ("content-type".into(), content_type.into()),
@@ -143,11 +144,9 @@ mod tests {
     }
 
     fn finished(events: &[Vec<u8>]) -> InvocationOutput {
-        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: hellas_rpc::output::StopReason::EndOfText,
-            usage: None,
-        })
-        .unwrap();
+        let terminal =
+            hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                .unwrap();
         hellas_rpc::protocol::invocation::fetch::output(events, &terminal).unwrap()
     }
 

@@ -64,6 +64,7 @@ impl Reply {
         use base64::Engine as _;
         [
             HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status,
                 headers: vec![("content-type".into(), content_type.into())],
             },
@@ -268,11 +269,8 @@ impl WorkBackend for Backend {
             }
             invocation_fetch::output(
                 &payloads,
-                &encode_fetch_terminal_payload(&OutputEvent::Finished {
-                    stop_reason: StopReason::EndOfText,
-                    usage: None,
-                })
-                .unwrap(),
+                &hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                    .unwrap(),
             )
             .unwrap()
         };

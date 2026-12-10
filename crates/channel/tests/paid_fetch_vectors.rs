@@ -13,10 +13,9 @@ use hellas_kernel::{
     BlockHeight, ChannelTerms, EdgeId, NetworkId, Parties, PartyKeys, Secp256k1Signer, Side,
 };
 use hellas_rpc::fetch::{
-    build_input_events_with_retention, encode_fetch_event_payload, encode_fetch_terminal_payload,
-    input_canonicalization,
+    build_input_events_with_retention, encode_fetch_event_payload, input_canonicalization,
 };
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::{
     Assurance, ContentId, InputEventEnvelope, InputTranscriptBuilder, Operation,
     OutputEventEnvelope, Retention,
@@ -191,6 +190,7 @@ fn input_events() -> Vec<InputEventEnvelope> {
 fn head_payload() -> Vec<u8> {
     encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
         HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![("content-type".into(), "text/plain".into())],
         },
@@ -209,11 +209,8 @@ fn event_payload(body: &str) -> Vec<u8> {
 }
 
 fn terminal_payload() -> Vec<u8> {
-    encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: None,
-    })
-    .expect("a legal terminal payload")
+    hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+        .expect("a legal terminal payload")
 }
 
 fn fixed_price() -> u64 {
@@ -352,14 +349,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "00d2f4540d619b6d63b8b026b7bb71079dfdb00726696d82c1ebb0d96ceea936",
-        "ab01875890fdb3865853aca14c29977d680b437f2ee6d49d6152272225326eb5",
-        "304da08e507e7a703c6cbabf4979097fb88b019a2bf6419788bda4775ecfe013",
-        "41dd1b2a2fec3f97f48b2eaf7669e729b99b5d30d18b33dab07a0d86fc139222",
-        "34a65e1ef1fb89b9ff9d04affed61d55c001a3ad013d63a0172a07bd80461146",
-        "b9bb6975cafeac848f4feed81a0435fa9a7e3d589261a8e5ffd5da2d7307d5e4",
-        "415657cc979e531d5d25dfe2596166d5e0bd1db03391ee59babae5cb1aa5628d",
-        "70ba90f2893ff8ed03bd6cbf5e08a0a34ba3d5d040f877871f16c4dd4974fb82",
+        "9b7a3e91bd0d0e47ecfa65b249dc70de5664b3c892003931d65fdb2f323fdbd7",
+        "d385cdd4e7ad7049c2e878e3fdaa63cfa1da53c5360c6a3d329c63601e6f28e8",
+        "15ec2d92be598764cc2340df6c69c227d8d140e46b8c3f4e771e4f9eab19717a",
+        "bfb13d607011604b23924ed09ad114ac34aadb755ac50553f84a75bb8856544c",
+        "43baad2aa7d1403997f61e99f3738cf359db25fbaad7cb82059189f14061655c",
+        "4baef3099d6e3cb63880a62398a338286d4fd0672f902caa59579b5262a69bb1",
+        "0fa2c5f31e2fa6f642fefe16ddcd5be7bef468dc9f98297577374f7bf288d0ce",
+        "46d4dcfc1d8354397d623757a42978e3fdc62af8d11a0626f03ef5a506130828",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

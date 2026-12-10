@@ -526,8 +526,8 @@ use crate::output::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
-const EVENT_CODEC: &str = "hellas.fetch.output.event.v5";
-const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v4";
+const EVENT_CODEC: &str = "hellas.fetch.output.event.v6";
+const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v5";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchEventPayload {
@@ -563,6 +563,9 @@ pub enum FetchEventPayload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchTerminalPayload {
+    Http {
+        framing: hellas_fetch::http::HttpFraming,
+    },
     Finished {
         stop_reason: StopReason,
         usage: Option<Usage>,
@@ -603,6 +606,13 @@ pub fn encode_fetch_terminal_payload(event: &OutputEvent) -> Result<Vec<u8>, Fet
     canonical_dag_cbor(&(TERMINAL_CODEC, payload)).map_err(FetchPayloadError::Encode)
 }
 
+pub fn encode_http_terminal(
+    framing: hellas_fetch::http::HttpFraming,
+) -> Result<Vec<u8>, FetchPayloadError> {
+    canonical_dag_cbor(&(TERMINAL_CODEC, FetchTerminalPayload::Http { framing }))
+        .map_err(FetchPayloadError::Encode)
+}
+
 pub fn decode_fetch_terminal_payload(
     bytes: &[u8],
 ) -> Result<FetchTerminalPayload, FetchPayloadError> {
@@ -617,7 +627,10 @@ pub fn decode_fetch_terminal_payload(
         stop_reason,
         usage,
         billable_units,
-    } = &payload;
+    } = &payload
+    else {
+        return Ok(payload);
+    };
     if *stop_reason == StopReason::Cancelled {
         return Err(FetchPayloadError::CancelledTerminal);
     }
@@ -645,6 +658,10 @@ fn fetch_billable_units(usage: Option<Usage>) -> u64 {
 impl FetchTerminalPayload {
     pub fn to_output_event(&self) -> OutputEvent {
         match self {
+            Self::Http { .. } => OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            },
             Self::Finished {
                 stop_reason, usage, ..
             } => OutputEvent::Finished {
@@ -656,6 +673,7 @@ impl FetchTerminalPayload {
 
     pub const fn billable_units(&self) -> u64 {
         match self {
+            Self::Http { .. } => 0,
             Self::Finished { billable_units, .. } => *billable_units,
         }
     }
@@ -956,7 +974,7 @@ mod payload_tests {
             channel: TextChannel::Output,
         };
         let actual = hex(&encode_fetch_event_payload(&event).unwrap());
-        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7635a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
+        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7636a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
         assert_eq!(actual, expected);
     }
 }

@@ -2,6 +2,8 @@
 //! stay with the provider.
 
 pub mod path;
+pub mod wire;
+pub use wire::{HttpBodyEnd, HttpFraming};
 
 use crate::HttpTls;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -19,6 +21,7 @@ pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
+pub const MAX_HTTP_RESPONSE_HEADERS: usize = 128;
 /// The largest raw HTTP body a signed request can carry: base64 inside the
 /// request's JSON, with room for its URL, headers and TLS terms.
 pub const MAX_HTTP_REQUEST_BODY_BYTES: usize = (MAX_FETCH_REQUEST_BODY_BYTES - 64 * 1024) / 4 * 3;
@@ -41,21 +44,6 @@ pub fn credential_header(name: &str) -> bool {
         .any(|header| name.eq_ignore_ascii_case(header))
 }
 
-pub fn hop_header(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
 /// Default allowlist materialised on an HTTP resource operation.
 pub const PUBLIC_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
@@ -65,28 +53,32 @@ pub const PUBLIC_RESPONSE_HEADERS: &[&str] = &[
 ];
 
 pub fn attested_header(
+    method: &str,
+    status: u16,
     name: &str,
     allowed: Option<&[String]>,
     private: &[String],
     connection: &[&str],
 ) -> bool {
-    allowed.is_none_or(|names| names.iter().any(|n| n == name))
+    wire::signed_field(method, status, name)
+        && allowed.is_none_or(|names| names.iter().any(|n| n == name))
         && public_header(name, private, connection)
 }
 
 /// Whether a response field may be attested. Connection options are taken
 /// from the original head, before its Connection fields are removed.
 pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
-    (name == "content-length" || !crate::resource::reserved_header(name))
+    !wire::HOP_BY_HOP.contains(name, connection)
+        && !wire::forwarding(name)
+        && name != "host"
         && !matches!(name, "set-cookie" | "set-cookie2")
         && !credential_header(name)
         && !private.iter().any(|header| header == name)
-        && !connection
-            .iter()
-            .any(|option| name.eq_ignore_ascii_case(option.trim()))
 }
 
 pub fn check_attested_headers(
+    method: &str,
+    status: u16,
     headers: &[(String, String)],
     allowed: Option<&[String]>,
     private: &[String],
@@ -94,25 +86,9 @@ pub fn check_attested_headers(
     check_headers(headers, false)?;
     if headers
         .iter()
-        .any(|(name, _)| !attested_header(name, allowed, private, &[]))
+        .any(|(name, _)| !attested_header(method, status, name, allowed, private, &[]))
     {
         return Err(HttpRequestError("unapproved Fetch response header"));
-    }
-    Ok(())
-}
-
-pub fn check_signed_headers(
-    headers: &[(String, String)],
-    private: &[String],
-) -> Result<(), HttpRequestError> {
-    check_headers(headers, false)?;
-    if headers
-        .iter()
-        .any(|(name, _)| !public_header(name, private, &[]))
-    {
-        return Err(HttpRequestError(
-            "private or connection-specific response header",
-        ));
     }
     Ok(())
 }
@@ -224,7 +200,12 @@ pub fn decode_base64(encoded: &str) -> Result<Vec<u8>, HttpRequestError> {
 }
 
 pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), HttpRequestError> {
-    if headers.len() > MAX_HTTP_HEADERS
+    let count = if request {
+        MAX_HTTP_HEADERS
+    } else {
+        MAX_HTTP_RESPONSE_HEADERS
+    };
+    if headers.len() > count
         || headers
             .iter()
             .map(|(k, v)| k.len().saturating_add(v.len()))
@@ -243,26 +224,11 @@ pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), 
             })
             || !value
                 .bytes()
-                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+                .all(|b| (request && b == b'\t') || (0x20..=0x7e).contains(&b))
         {
             return Err(HttpRequestError("header encoding"));
         }
-        if request
-            && matches!(
-                name.as_str(),
-                "host"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-                    | "keep-alive"
-                    | "upgrade"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "proxy-connection"
-                    | "te"
-                    | "trailer"
-            )
-        {
+        if request && wire::FORBIDDEN_REQUEST.contains(name, value) {
             return Err(HttpRequestError("reserved request header"));
         }
     }
@@ -273,6 +239,8 @@ pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HttpResponseEvent {
     Head {
+        /// An eligible field had a value outside the signed ASCII vocabulary.
+        dropped_non_ascii: bool,
         status: u16,
         headers: Vec<(String, String)>,
     },

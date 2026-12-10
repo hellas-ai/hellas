@@ -276,6 +276,7 @@ fn http_events(output: &str) -> Vec<hellas_rpc::output::OutputEvent> {
     use base64::Engine as _;
     use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
     std::iter::once(HttpResponseEvent::Head {
+        dropped_non_ascii: false,
         status: 200,
         headers: vec![],
     })
@@ -298,13 +299,8 @@ fn output_events(
         .iter()
         .map(|event| hellas_rpc::fetch::encode_fetch_event_payload(event).unwrap())
         .collect::<Vec<_>>();
-    let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(
-        &hellas_rpc::output::OutputEvent::Finished {
-            stop_reason: hellas_rpc::output::StopReason::EndOfText,
-            usage: None,
-        },
-    )
-    .unwrap();
+    let terminal =
+        hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap();
     hellas_rpc::protocol::invocation::fetch::output(&payloads, &terminal)
         .unwrap()
         .sign(&input.request, &fixture::provider_producer(), 16 << 10)

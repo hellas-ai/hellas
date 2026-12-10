@@ -89,6 +89,7 @@ pub(super) async fn http(stream: crate::WorkFetchStream, limit: u32) -> Completi
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                 status,
                 headers,
+                ..
             })) if reply.is_none() && (200..=599).contains(&status) => {
                 hellas_fetch::http::check_headers(&headers, false)
                     .map_err(|error| WorkGatewayError::Execution(error.into()))?;

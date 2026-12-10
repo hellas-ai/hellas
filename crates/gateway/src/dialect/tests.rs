@@ -35,6 +35,7 @@ impl crate::WorkExecutionBackend for Vendor {
         let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
         let events = vec![
             http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200,
                 headers: vec![("content-type".into(), "text/event-stream".into())],
             }),

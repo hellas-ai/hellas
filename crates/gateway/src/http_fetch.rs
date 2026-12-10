@@ -24,7 +24,7 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
-use hellas_fetch::http::{HttpResponseEvent, hop_header};
+use hellas_fetch::http::{HttpResponseEvent, wire};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use hellas_rpc::provenance::{ExecutionProvenance, TRANSCRIPT_DIGEST_KEY, TRANSCRIPT_KEY};
 use http_body::Frame;
@@ -198,7 +198,7 @@ pub(super) fn relay(
     observed.backend(backend, selected.affinity);
     observed.bind_response(selected.response_binding(&route.path));
     observed.status(status);
-    let representation_length = if method == axum::http::Method::HEAD || status == 304 {
+    let representation_length = if wire::signed_field(method.as_str(), status, "content-length") {
         headers
             .iter()
             .find(|(name, _)| name == "content-length")
@@ -218,7 +218,7 @@ pub(super) fn relay(
             .get("content-encoding")
             .and_then(|value| value.to_str().ok()),
     );
-    if method == axum::http::Method::HEAD || status == 204 || status == 304 {
+    if wire::null_body(method.as_str(), status) {
         let First::End(transcript) = first else {
             observed.status(502);
             return json_error(StatusCode::BAD_GATEWAY, "invalid bodyless HTTP completion");
@@ -344,7 +344,9 @@ pub(crate) async fn open(
     let accepted = super::accepted(&mut stream).await;
     let (status, headers) = match stream.next().await.transpose()? {
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-            HttpResponseEvent::Head { status, headers },
+            HttpResponseEvent::Head {
+                status, headers, ..
+            },
         )))) if (200..=599).contains(&status) => {
             hellas_fetch::http::check_headers(&headers, false)?;
             (status, headers)
@@ -381,11 +383,10 @@ pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
+    let options: Vec<_> = connection.iter().map(String::as_str).collect();
     for (name, value) in headers {
-        if !hop_header(&name)
-            && !connection.contains(&name)
-            && !matches!(name.as_str(), "content-length" | "set-cookie")
-            && !name.starts_with("x-hellas-")
+        if hellas_fetch::http::public_header(&name, &[], &options)
+            && name != "content-length"
             && let (Ok(name), Ok(value)) = (
                 name.parse::<axum::http::HeaderName>(),
                 value.parse::<HeaderValue>(),

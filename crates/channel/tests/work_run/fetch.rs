@@ -8,10 +8,9 @@ use hellas_channel::work::{
 };
 use hellas_private::StoreLocation;
 use hellas_rpc::fetch::{
-    build_input_events_with_retention, encode_fetch_event_payload, encode_fetch_terminal_payload,
-    verify_input_events,
+    build_input_events_with_retention, encode_fetch_event_payload, verify_input_events,
 };
-use hellas_rpc::output::{OutputEvent, StopReason};
+use hellas_rpc::output::OutputEvent;
 use hellas_rpc::protocol::invocation::{
     Admission, Limits, PreparedInvocation,
     fetch::{self as invocation_fetch, FetchAdmission, FetchLimits, FetchRoutePolicy},
@@ -300,6 +299,7 @@ fn http_payloads(bodies: &[String]) -> Vec<Vec<u8>> {
     use base64::Engine as _;
     use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent};
     std::iter::once(HttpResponseEvent::Head {
+        dropped_non_ascii: false,
         status: 200,
         headers: vec![("content-type".into(), "text/plain".into())],
     })
@@ -314,11 +314,7 @@ fn http_payloads(bodies: &[String]) -> Vec<Vec<u8>> {
 fn signed_output(input: &PreparedInvocation, payloads: &[Vec<u8>]) -> Vec<OutputEventEnvelope> {
     let output = invocation_fetch::output(
         payloads,
-        &encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        })
-        .unwrap(),
+        &hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap(),
     )
     .unwrap();
     let key = provider_producer();

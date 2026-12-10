@@ -3,7 +3,7 @@
 
 use hellas_fetch::http::{
     HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_RESPONSE_BYTES,
-    check_signed_headers, decode_base64,
+    check_attested_headers, decode_base64,
 };
 
 /// Admission for the advertised raw response ceiling. Its event count is the
@@ -11,18 +11,13 @@ use hellas_fetch::http::{
 /// Fragmentation is independently bounded; streaming never buffers to EOF.
 pub fn response_bounds()
 -> Result<(crate::protocol::invocation::fetch::FetchLimits, u64), HttpRequestError> {
-    use crate::fetch::{
-        MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES, encode_fetch_terminal_payload,
-    };
-    use crate::output::{OutputEvent, StopReason};
+    use crate::fetch::{MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES};
     use crate::protocol::invocation::{
         MAX_INVOCATION_BYTES, fetch::FetchLimits, output::fetch_bounds,
     };
-    let terminal = encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: None,
-    })
-    .map_err(|_| HttpRequestError("response bounds codec"))?;
+    let terminal =
+        crate::fetch::encode_http_terminal(crate::output::HttpFraming::ChunkedTerminator)
+            .map_err(|_| HttpRequestError("response bounds codec"))?;
     let bound = |events: u64| {
         let bytes = crate::protocol::invocation::fetch::http_event_bytes(
             MAX_HTTP_RESPONSE_BYTES,
@@ -61,6 +56,8 @@ pub fn response_bounds()
 /// Fetch output. Callers verify signatures and the expected producer first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpFetchResponse {
+    pub framing: hellas_fetch::http::HttpFraming,
+    pub dropped_non_ascii: bool,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -72,24 +69,30 @@ impl HttpFetchResponse {
         output: &crate::fetch::FetchOutput,
     ) -> Result<Self, HttpRequestError> {
         // Standalone decoding has no funding policy. Admission checks the operation’s allowlist.
-        Self::decode(request, output, |headers| {
-            check_signed_headers(headers, &[])
-        })
+        request.validate()?;
+        Self::decode(request, output, None, &[])
     }
 
     pub(crate) fn decode(
         request: &HttpFetchRequest,
         output: &crate::fetch::FetchOutput,
-        check_head: impl Fn(&[(String, String)]) -> Result<(), HttpRequestError>,
+        allowed: Option<&[String]>,
+        private: &[String],
     ) -> Result<Self, HttpRequestError> {
-        use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+        use crate::output::{AdaptorEvent, OutputEvent};
         let (events, terminal) = output.output_event_payloads();
+        let Ok(crate::fetch::FetchTerminalPayload::Http { framing }) =
+            crate::fetch::decode_fetch_terminal_payload(terminal)
+        else {
+            return Err(HttpRequestError("missing HTTP body end mode"));
+        };
         let mut response = None;
         for payload in events {
             let event = crate::fetch::decode_fetch_event_payload(payload)
                 .map_err(|_| HttpRequestError("response event codec"))?;
             match event {
                 OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii,
                     status,
                     headers,
                 })) if response.is_none() => {
@@ -98,8 +101,13 @@ impl HttpFetchResponse {
                     if !(200..=599).contains(&status) {
                         return Err(HttpRequestError("response status"));
                     }
-                    check_head(&headers)?;
+                    check_attested_headers(&request.method, status, &headers, allowed, private)?;
+                    if !framing.can_complete(&request.method, status, request.tls.is_some()) {
+                        return Err(HttpRequestError("invalid HTTP body end mode"));
+                    }
                     response = Some(Self {
+                        framing,
+                        dropped_non_ascii,
                         status,
                         headers,
                         body: Vec::new(),
@@ -110,7 +118,8 @@ impl HttpFetchResponse {
                         .as_mut()
                         .ok_or(HttpRequestError("response body before head"))?;
                     let bytes = decode_base64(&base64)?;
-                    if bytes.is_empty()
+                    if hellas_fetch::http::wire::null_body(&request.method, response.status)
+                        || bytes.is_empty()
                         || response.body.len().saturating_add(bytes.len())
                             > request.max_response_bytes as usize
                     {
@@ -121,36 +130,7 @@ impl HttpFetchResponse {
                 _ => return Err(HttpRequestError("unexpected or duplicate response event")),
             }
         }
-        if !matches!(
-            crate::fetch::decode_fetch_terminal_payload(terminal),
-            Ok(crate::fetch::FetchTerminalPayload::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-                ..
-            })
-        ) {
-            return Err(HttpRequestError("HTTP terminal"));
-        }
         let response = response.ok_or(HttpRequestError("missing response head"))?;
-        if request.method == "HEAD" || matches!(response.status, 204 | 304) {
-            if !response.body.is_empty() {
-                return Err(HttpRequestError("body on a HEAD, 204 or 304 response"));
-            }
-        } else {
-            for (_, value) in response
-                .headers
-                .iter()
-                .filter(|(name, _)| name == "content-length")
-            {
-                for length in value.split(',').map(str::trim) {
-                    if !length.bytes().all(|b| b.is_ascii_digit())
-                        || length.parse::<usize>().ok() != Some(response.body.len())
-                    {
-                        return Err(HttpRequestError("HTTP body differs from Content-Length"));
-                    }
-                }
-            }
-        }
         Ok(response)
     }
 }
@@ -158,8 +138,8 @@ impl HttpFetchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch::{encode_fetch_event_payload, encode_fetch_terminal_payload};
-    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+    use crate::fetch::encode_fetch_event_payload;
+    use crate::output::{AdaptorEvent, OutputEvent};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use hellas_auth::ProducerSigningKey;
     use hellas_fetch::{HttpTls, HttpTrustRoots};
@@ -189,15 +169,12 @@ mod tests {
                         .unwrap()
                 })
                 .collect(),
-            encode_fetch_terminal_payload(&OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-            })
-            .unwrap(),
+            crate::fetch::encode_http_terminal(crate::output::HttpFraming::Length).unwrap(),
         )
     }
     fn head() -> HttpResponseEvent {
         HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![],
         }
@@ -209,14 +186,16 @@ mod tests {
     }
     #[test]
     fn bodyless_responses_ignore_content_length_and_reject_body_events() {
-        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 205), ("GET", 304)] {
             let mut request = request();
             request.method = method.into();
             let head = HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status,
                 headers: vec![("content-length".into(), "123".into())],
             };
-            assert!(HttpFetchResponse::from_output(&request, &output(vec![head.clone()])).is_ok());
+            let result = HttpFetchResponse::from_output(&request, &output(vec![head.clone()]));
+            assert_eq!(result.is_ok(), method == "HEAD" || status == 304);
             assert!(
                 HttpFetchResponse::from_output(&request, &output(vec![head, body(b"x")])).is_err()
             );

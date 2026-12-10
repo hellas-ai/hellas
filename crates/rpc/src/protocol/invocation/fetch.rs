@@ -218,11 +218,11 @@ pub const MAX_FETCH_OUTPUT_EVENTS: usize = 32_768;
 /// including the terminal payload.
 pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
-// Encoded DAG-CBOR sizes for a head with MAX_HTTP_HEADERS empty pairs, an
+// Encoded DAG-CBOR sizes for a head with MAX_HTTP_RESPONSE_HEADERS empty pairs, an
 // empty body event and the HTTP success terminal. The codec test pins them.
-pub(crate) const HTTP_HEAD_BYTES: u64 = 265;
+pub(crate) const HTTP_HEAD_BYTES: u64 = 476;
 pub(crate) const HTTP_BODY_BYTES: u64 = 61;
-pub(crate) const HTTP_TERMINAL_BYTES: u64 = 90;
+pub(crate) const HTTP_TERMINAL_BYTES: u64 = 68;
 
 pub(crate) fn http_event_bytes(raw: u32, events: u32) -> u64 {
     let bodies = raw.min(events.saturating_sub(2));
@@ -657,14 +657,40 @@ pub fn decode_output(
         .into_iter()
         .map(<[u8]>::to_vec)
         .collect();
-    let (domain, terminal): (String, JsonBytes) =
-        crate::protocol::value::decode_canonical_dag_cbor(output.metadata.as_bytes())?;
-    domain_is(&domain, OUTPUT_DOMAIN)?;
+    let terminal = terminal_payload(output)?;
     crate::fetch::decode_fetch_terminal_payload(terminal.as_bytes())
         .map_err(|e| error(e.to_string()))?;
     Ok(crate::fetch::FetchOutput::from_authenticated_payloads(
         *provider, events, terminal.0,
     ))
+}
+#[cfg(feature = "fetch")]
+fn terminal_payload(
+    output: &super::output::InvocationOutput,
+) -> Result<JsonBytes, CanonicalDecodeError> {
+    let (domain, terminal): (String, JsonBytes) =
+        crate::protocol::value::decode_canonical_dag_cbor(output.metadata.as_bytes())?;
+    domain_is(&domain, OUTPUT_DOMAIN)?;
+    Ok(terminal)
+}
+
+/// End mode of an authenticated HTTP exchange, including signed partial failures.
+#[cfg(feature = "fetch")]
+pub fn http_body_end(
+    output: &super::output::InvocationOutput,
+) -> Result<hellas_fetch::http::HttpBodyEnd, CanonicalDecodeError> {
+    use hellas_fetch::http::HttpBodyEnd;
+    if !output.is_success() {
+        return Ok(HttpBodyEnd::Cut);
+    }
+    let terminal = terminal_payload(output)?;
+    let crate::fetch::FetchTerminalPayload::Http { framing } =
+        crate::fetch::decode_fetch_terminal_payload(terminal.as_bytes())
+            .map_err(|e| error(e.to_string()))?
+    else {
+        return Err(error("missing HTTP body end mode"));
+    };
+    Ok(HttpBodyEnd::Complete(framing))
 }
 /// Complete event payloads from an authenticated output, with the partial final
 /// frame still counted against a failed execution's byte and event bounds.
@@ -775,9 +801,10 @@ pub fn validate_failed_output(
         .as_ref()
         .map(|r| r.terms.private_headers())
         .unwrap_or_default();
-    let cap = signed_http_request(prepared)?.max_response_bytes as usize;
+    let request = signed_http_request(prepared)?;
+    let cap = request.max_response_bytes as usize;
     let mut body_bytes = 0usize;
-    let mut has_head = false;
+    let mut status_seen = None;
     for payload in frames.payloads {
         use crate::output::{AdaptorEvent, OutputEvent};
         use hellas_fetch::http::HttpResponseEvent;
@@ -785,13 +812,22 @@ pub fn validate_failed_output(
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                 status,
                 headers,
-            })) if !has_head && (200..600).contains(&status) => {
-                hellas_fetch::http::check_attested_headers(&headers, response_headers, &private)
-                    .map_err(|e| error(e.to_string()))?;
-                has_head = true;
+                ..
+            })) if status_seen.is_none() && (200..600).contains(&status) => {
+                hellas_fetch::http::check_attested_headers(
+                    &request.method,
+                    status,
+                    &headers,
+                    response_headers,
+                    &private,
+                )
+                .map_err(|e| error(e.to_string()))?;
+                status_seen = Some(status);
             }
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64 }))
-                if has_head =>
+                if status_seen.is_some_and(|status| {
+                    !hellas_fetch::http::wire::null_body(&request.method, status)
+                }) =>
             {
                 let bytes =
                     hellas_fetch::http::decode_base64(&base64).map_err(|e| error(e.to_string()))?;
@@ -828,27 +864,14 @@ pub fn validate_output(
     {
         return Err(error("Fetch response exceeds its output bounds"));
     }
-    let terminal =
-        crate::fetch::decode_fetch_terminal_payload(terminal).map_err(|e| error(e.to_string()))?;
-    if matches!(
-        terminal,
-        crate::fetch::FetchTerminalPayload::Finished {
-            stop_reason: crate::output::StopReason::Cancelled,
-            ..
-        }
-    ) {
-        return Err(error("cancelled Fetch is not a successful result"));
-    }
     let request = signed_http_request(prepared)?;
     let private = admission
         .resource
         .as_ref()
         .map(|r| r.terms.private_headers())
         .unwrap_or_default();
-    crate::http_fetch::HttpFetchResponse::decode(&request, &response, |headers| {
-        hellas_fetch::http::check_attested_headers(headers, response_headers, &private)
-    })
-    .map_err(|e| error(e.to_string()))?;
+    crate::http_fetch::HttpFetchResponse::decode(&request, &response, response_headers, &private)
+        .map_err(|e| error(e.to_string()))?;
     Ok(())
 }
 

@@ -3511,8 +3511,8 @@ name = "hellas-providers"
 version = "0.1.0"
 dependencies = [
  "async-stream",
- "axum",
  "base64 0.23.1",
+ "bytes",
  "commonware-runtime",
  "futures",
  "hellas-adaptors",
@@ -3524,6 +3524,10 @@ dependencies = [
  "hellas-providers",
  "hellas-rpc",
  "hellas-wire",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "oauth2",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -3537,6 +3541,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

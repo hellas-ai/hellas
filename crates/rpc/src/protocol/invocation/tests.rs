@@ -60,7 +60,7 @@ fn every_policy_term_changes_the_committed_identity() {
         |p| fetch_mut(p).limits.max_encoded_result_frame += 1,
         |p| fetch_mut(p).limits.max_encoded_prepared_input += 1,
         |p| fetch_mut(p).contract = FetchContract::new("http-0.0.2", "driver").unwrap(),
-        |p| fetch_mut(p).contract = FetchContract::new("http-0.0.1", "another-driver").unwrap(),
+        |p| fetch_mut(p).contract = FetchContract::new("http-0.0.2", "another-driver").unwrap(),
     ];
     for (index, change) in changes.iter().enumerate() {
         let mut changed = base.clone();
@@ -97,7 +97,7 @@ fn policy_is_bounded_canonical_and_has_no_compile_budget() {
     let bytes = p.canonical_bytes().unwrap();
     assert_eq!(
         p.content_id().unwrap().to_string(),
-        "05feda82d6c95e5ee88cfcefd94fc06fbfbee5589241173b8d37d2693ed683cb"
+        "0c0feeafd212d7e83363596596dd66789a04e1035ff93115cd484c02597ecdea"
     );
     assert_eq!(InvocationPolicy::from_canonical_bytes(&bytes).unwrap(), p);
     let mut trailing = bytes.clone();
@@ -460,16 +460,12 @@ fn http_result(events: Vec<hellas_fetch::http::HttpResponseEvent>) -> output::In
             .unwrap()
         })
         .collect();
-    let terminal =
-        crate::fetch::encode_fetch_terminal_payload(&crate::output::OutputEvent::Finished {
-            stop_reason: crate::output::StopReason::EndOfText,
-            usage: None,
-        })
-        .unwrap();
+    let terminal = crate::fetch::encode_http_terminal(crate::output::HttpFraming::Length).unwrap();
     fetch::output(&events, &terminal).unwrap()
 }
 fn http_head() -> hellas_fetch::http::HttpResponseEvent {
     hellas_fetch::http::HttpResponseEvent::Head {
+        dropped_non_ascii: false,
         status: 200,
         headers: vec![],
     }
@@ -831,6 +827,7 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
     );
     for invalid in [
         http_result(vec![hellas_fetch::http::HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![("anthropic-organization-id".into(), "test".into())],
         }]),
@@ -980,25 +977,66 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
 }
 
 #[test]
-fn generic_content_length_distinguishes_a_complete_body_from_a_verified_cut() {
+fn signed_framing_and_the_outcome_distinguish_a_complete_body_from_a_cut() {
+    use hellas_fetch::http::{HttpBodyEnd, HttpFraming, HttpResponseEvent};
     let policy = policy();
     let input = prepared("https://example.com/", false, Retention::Ephemeral);
-    let head = hellas_fetch::http::HttpResponseEvent::Head {
-        status: 200,
-        headers: vec![("content-length".into(), "5".into())],
-    };
     let verify = |output: &output::InvocationOutput| {
         let signed = output.sign(&input.request, &runner(), 64).unwrap();
         input.verify_output(&policy, &caller(), &runner().public_key(), &signed)
     };
-    verify(&http_result(vec![head.clone(), http_body(b"hello")])).unwrap();
-    let mut cut = http_result(vec![head, http_body(b"he")]);
-    assert!(verify(&cut).is_err());
-    cut.outcome = output::Outcome::Failed(output::FailureReason::CallerLimit);
-    cut.metadata = JsonBytes(vec![]);
-    let verified = verify(&cut).unwrap();
-    assert_eq!(verified.output.outcome, cut.outcome);
-    assert!(fetch::decode_output(&verified.output, &runner().public_key()).is_err());
+    let mut result = http_result(vec![http_head(), http_body(b"hi")]);
+    let verified = verify(&result).unwrap();
+    assert_eq!(
+        fetch::http_body_end(&verified.output).unwrap(),
+        HttpBodyEnd::Complete(HttpFraming::Length)
+    );
+    for field in ["content-length", "transfer-encoding"] {
+        let head = HttpResponseEvent::Head {
+            dropped_non_ascii: false,
+            status: 200,
+            headers: vec![(field.into(), "2".into())],
+        };
+        let mut invalid = http_result(vec![head, http_body(b"hi")]);
+        assert!(verify(&invalid).is_err());
+        invalid.outcome = output::Outcome::Failed(output::FailureReason::Execution);
+        invalid.metadata = JsonBytes(vec![]);
+        assert!(verify(&invalid).is_err());
+    }
+    result.outcome = output::Outcome::Failed(output::FailureReason::CallerLimit);
+    result.metadata = JsonBytes(vec![]);
+    let cut = verify(&result).unwrap();
+    assert_eq!(fetch::http_body_end(&cut.output).unwrap(), HttpBodyEnd::Cut);
+    assert!(fetch::decode_output(&cut.output, &runner().public_key()).is_err());
+}
+
+#[test]
+fn signed_null_body_and_interim_heads_obey_http_semantics() {
+    use hellas_fetch::http::HttpResponseEvent;
+    let policy = policy();
+    let input = prepared("https://example.com/", false, Retention::Ephemeral);
+    for status in [101, 103, 204, 205, 304] {
+        let head = HttpResponseEvent::Head {
+            status,
+            headers: vec![],
+            dropped_non_ascii: false,
+        };
+        for (has_body, events) in [
+            (false, vec![head.clone()]),
+            (true, vec![head, http_body(b"x")]),
+        ] {
+            let output = http_result(events);
+            let signed = output.sign(&input.request, &runner(), 64).unwrap();
+            let ok = input
+                .verify_output(&policy, &caller(), &runner().public_key(), &signed)
+                .is_ok();
+            assert_eq!(
+                ok,
+                status >= 200 && !has_body,
+                "status {status}, body {has_body}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1007,6 +1045,7 @@ fn signed_failure_preserves_complete_http_events_at_each_partial_frame_boundary(
     let p = policy();
     let input = prepared("https://example.com/", false, Retention::Ephemeral);
     let head = HttpResponseEvent::Head {
+        dropped_non_ascii: false,
         status: 429,
         headers: vec![],
     };
@@ -1477,16 +1516,17 @@ fn the_step_bound_is_the_largest_admitted_step_loop() {
 #[test]
 fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
     use crate::http_fetch::response_bounds;
-    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+    use crate::output::{AdaptorEvent, OutputEvent};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use hellas_fetch::http::{
-        HttpResponseEvent, MAX_HTTP_HEADERS, MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES,
+        HttpResponseEvent, MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES,
+        MAX_HTTP_RESPONSE_HEADERS,
     };
     let (limits, payload_limit) = response_bounds().unwrap();
     assert!(limits.max_spool_bytes <= MAX_INVOCATION_BYTES as u64);
     assert!(limits.max_output_events <= crate::fetch::MAX_FETCH_OUTPUT_EVENTS as u32);
-    let mut headers = vec![("x".to_owned(), String::new()); MAX_HTTP_HEADERS];
-    headers[0].1 = "\t".repeat(MAX_HTTP_HEADERS_BYTES - MAX_HTTP_HEADERS);
+    let mut headers = vec![("x".to_owned(), String::new()); MAX_HTTP_RESPONSE_HEADERS];
+    headers[0].1 = "\\".repeat(MAX_HTTP_HEADERS_BYTES - MAX_HTTP_RESPONSE_HEADERS);
     hellas_fetch::http::check_headers(&headers, false).unwrap();
     let encode_event = |event| {
         crate::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
@@ -1494,8 +1534,9 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
     };
     assert_eq!(
         encode_event(HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 599,
-            headers: vec![(String::new(), String::new()); MAX_HTTP_HEADERS]
+            headers: vec![(String::new(), String::new()); MAX_HTTP_RESPONSE_HEADERS]
         })
         .len() as u64,
         fetch::HTTP_HEAD_BYTES
@@ -1513,6 +1554,7 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
     );
     assert!(limits.http_response_cap(payload_limit - 1) < MAX_HTTP_RESPONSE_BYTES);
     let mut payloads = vec![encode_event(HttpResponseEvent::Head {
+        dropped_non_ascii: false,
         status: 200,
         headers,
     })];
@@ -1524,11 +1566,8 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
         }));
     }
     assert!(payloads.iter().map(Vec::len).sum::<usize>() as u64 <= payload_limit);
-    let terminal = crate::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: None,
-    })
-    .unwrap();
+    let terminal =
+        crate::fetch::encode_http_terminal(crate::output::HttpFraming::ChunkedTerminator).unwrap();
     assert_eq!(terminal.len() as u64, fetch::HTTP_TERMINAL_BYTES);
     let output = fetch::output(&payloads, &terminal).unwrap();
     let prepared = prepared("https://example.com/", false, Retention::Ephemeral);

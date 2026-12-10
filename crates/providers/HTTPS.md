@@ -169,21 +169,28 @@ admit it is refused. `--save-job DIR` writes a reusable
 [job folder](../../docs/jobs.md) for `hellas transact --job DIR`.
 
 Results contain one `Adaptor.Http.Head` event followed by base64 body events
-and a signed terminal. Each bound operation lists the public response headers it
-attests. Metered operations must list Content-Type and Retry-After. Generic
-egress signs every end-to-end field, including Content-Length, Location and
-ETag. The provider omits hop-by-hop and Connection-nominated fields, forwarding
-and trace fields, `x-hellas-*`, cookies and credential or account fields.
-A successful response with Content-Length must carry exactly the declared
-body bytes, except for HEAD, 204 and 304, which must have an empty body. HEAD
-and 304 may name the representation’s length. If the origin sends both
-Transfer-Encoding and Content-Length, the signed head omits both fields and
-the body events carry the decoded bytes.
-A caller-limit failure preserves the origin's head and any delivered
-prefix in the signed failure transcript. Traceparent and tracestate are
-unsigned transport metadata on outbound requests. The body bytes determine the
-response length. `HttpFetchResponse::from_output` reconstructs the body
-and checks ordering and size after transcript signature verification.
+and a signed terminal. Each bound operation lists its public response headers and must
+include Content-Type, Content-Encoding and Retry-After in that list. Generic
+egress signs end-to-end fields such as Location and ETag. Both omit hop-by-hop
+fields, Connection options, forwarding and trace headers, cookies, credential
+fields and `x-hellas-*`. The head records whether any eligible field had a
+value outside visible ASCII. The provider drops those values. A response head
+can carry 128 fields, with a 16 KiB limit on their combined names and values.
+
+The seller sends the signed request headers, Host, the transport’s length and
+any authorized credential. The buyer chooses Accept and Accept-Encoding.
+Redirects return their actual response. The seller never retries a written
+request or decompresses content. Content-Encoding describes the signed bytes.
+
+A successful HTTP terminal records how the body ended. The client must read
+the declared length, the terminating chunk, or an orderly close for a
+close-delimited body. TLS authenticates an orderly close with close_notify.
+An incomplete TLS close or a close-delimited plaintext response signs a
+failure with the delivered prefix. HEAD, 204, 205 and 304 carry an empty body. Interim responses
+cannot complete the exchange. Origin framing stays out of the signed head,
+except that HEAD and 304 may carry the representation’s Content-Length.
+Transfer-Encoding takes precedence when both fields arrive. The buyer
+verifies the signed end mode, body structure and request cap.
 
 ## Provider-owned credential demonstration
 

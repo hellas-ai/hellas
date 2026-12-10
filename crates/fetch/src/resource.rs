@@ -219,17 +219,6 @@ pub enum Fixed {
     AccountTag,
 }
 
-/// Framing, hop-by-hop, forwarding and Hellas fields. No operation lists or
-/// replaces them.
-pub fn reserved_header(name: &str) -> bool {
-    matches!(
-        name,
-        "host" | "content-length" | "traceparent" | "tracestate" | "forwarded" | "via"
-    ) || crate::http::hop_header(name)
-        || name.starts_with("x-forwarded-")
-        || name.starts_with("x-hellas-")
-}
-
 impl HttpTls {
     pub fn validate(&self) -> Result<(), crate::http::HttpRequestError> {
         use crate::http::{HttpRequestError, decode_base64, decode_pin};
@@ -283,7 +272,10 @@ impl HttpResource {
                 return Err(TemplateError::Headers);
             }
             let mut seen = BTreeSet::new();
-            if operation.response_headers.len() > MAX_HTTP_HEADERS
+            if operation.response_headers.len() > crate::http::MAX_HTTP_RESPONSE_HEADERS
+                || !["content-type", "content-encoding", "retry-after"]
+                    .iter()
+                    .all(|field| operation.response_headers.iter().any(|name| name == field))
                 || operation.response_headers.iter().any(|name| {
                     !seen.insert(name)
                         || !crate::http::public_header(name, &private, &[])
@@ -491,9 +483,8 @@ impl Operation {
         if self.max_response_bytes == 0 || self.max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
             return Err(TemplateError::ResponseCap);
         }
-        let header = |name: &str, value: &str| {
-            check_headers(&[(name.into(), value.into())], true).is_ok() && !reserved_header(name)
-        };
+        let header =
+            |name: &str, value: &str| check_headers(&[(name.into(), value.into())], true).is_ok();
         let mut names = BTreeSet::new();
         if self.headers.len() > MAX_HTTP_HEADERS
             || self.replace.len() > MAX_REPLACED
@@ -1146,8 +1137,8 @@ mod tests {
     }
 
     #[test]
-    fn metered_operations_require_content_type_and_retry_after_in_the_signed_head() {
-        for name in ["content-type", "retry-after"] {
+    fn every_operation_requires_content_type_encoding_and_retry_after_in_its_allowlist() {
+        for name in ["content-type", "content-encoding", "retry-after"] {
             let mut metered = chat();
             metered.response_headers.retain(|h| h != name);
             assert_eq!(
@@ -1156,7 +1147,10 @@ mod tests {
             );
             let mut plain = Operation::plain("GET", "/", 0, &[]);
             plain.response_headers.retain(|h| h != name);
-            resource(vec![plain]).validate().unwrap();
+            assert_eq!(
+                resource(vec![plain]).validate(),
+                Err(TemplateError::Headers)
+            );
         }
     }
 

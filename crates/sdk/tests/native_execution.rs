@@ -58,7 +58,7 @@ use hellas_executor::{
     MockFetchProvider, PreparedFetchRequest, ProjectedFetch,
 };
 use hellas_kernel::{CoinId, Key, Secp256k1Signer};
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{Assurance, ContentId, Retention};
 use hellas_sdk::paid_client::{
@@ -697,6 +697,7 @@ impl FetchProjector for Projector {
         }
         let [head, body] = [
             HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200,
                 headers: vec![],
             },
@@ -710,11 +711,9 @@ impl FetchProjector for Projector {
             ))
             .map_err(|_| FetchAdaptorError::failed("event encodes"))
         });
-        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        })
-        .map_err(|_| FetchAdaptorError::failed("terminal encodes"))?;
+        let terminal =
+            hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                .map_err(|_| FetchAdaptorError::failed("terminal encodes"))?;
         Ok(vec![
             ProjectedFetch::Event(head?),
             ProjectedFetch::Event(body?),

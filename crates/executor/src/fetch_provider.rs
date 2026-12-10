@@ -20,6 +20,8 @@ pub struct FetchProviderResponseHead {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponseHead {
+    pub framing: hellas_rpc::output::HttpFraming,
+    pub dropped_non_ascii: bool,
     pub status: u16,
     pub headers: Vec<(String, String)>,
 }

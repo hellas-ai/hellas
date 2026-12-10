@@ -282,6 +282,7 @@ async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
         .unwrap();
     let head = encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
         HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![],
         },

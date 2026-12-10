@@ -205,10 +205,10 @@ and submits it against the observed daemon revision. Set paid policy through
 Each Fetch admission in a resource's `invocation_policy` carries a required
 `contract` descriptor. The descriptor selects a compiled request/result
 schema and commits the adapter, driver and egress terms. The only schema is
-`http_v1`; unsupported schemas deny. Its contract is:
+`http_v2`; unsupported schemas deny. Its contract is:
 
 ```json
-{"adaptor":"http-0.0.1","schema":"http_v1","driver":"https-request-roots-and-spki-no-redirect-0.0.1","egress":"request_url"}
+{"adaptor":"http-0.0.2","schema":"http_v2","driver":"https-request-roots-and-spki-no-redirect-0.0.2","egress":"request_url"}
 ```
 
 `"egress":"request_url"` takes the URL and, for HTTPS, the TLS terms from the
@@ -281,8 +281,9 @@ egress or the resource ID and operation index. When both products match,
 
 Generic HTTP signs all end-to-end response fields, including Location, ETag
 and WWW-Authenticate. Each bound operation signs its `response_headers`
-allowlist. Metered operations require Content-Type and Retry-After on that
-list. Both products exclude Set-Cookie, credential and account fields,
+allowlist. Each operation must include Content-Type, Content-Encoding and
+Retry-After on that list. The signed terminal identifies how the body ended.
+Both products exclude Set-Cookie, credential and account fields,
 hop-by-hop and Connection-nominated fields, forwarding and trace fields,
 and the reserved `x-hellas-*` prefix.
 
@@ -292,7 +293,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-Existing `http_v1` contracts with request-selected egress keep their contract bytes and manifest ID. Fixed-endpoint contracts and old tagged resource policies must be reissued. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
+The HTTP wire rules use the `http_v2` schema and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
