@@ -2,6 +2,8 @@
 //! changes forwarded bytes. Strict accounting requires a complete profile;
 //! telemetry keeps cumulative maxima from partial, imperfect vendor streams.
 use crate::dialect::Dialect;
+use crate::outcome::{Ending, Exchange, Reported, Tokens};
+use crate::profile::Profile;
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -45,6 +47,22 @@ pub struct StrictUsage {
     pub cache_write: Option<u64>,
     pub output: u64,
 }
+impl StrictUsage {
+    /// The vendor's input count includes what it served from its prompt
+    /// cache. A cached count larger than the input counts all of it uncached.
+    pub fn tokens(self) -> Tokens {
+        let cached = self
+            .cached
+            .filter(|cached| *cached <= self.input)
+            .unwrap_or(0);
+        Tokens {
+            input: self.input - cached,
+            cached,
+            cache_write: self.cache_write.unwrap_or(0),
+            output: self.output,
+        }
+    }
+}
 #[derive(Default)]
 pub struct Usage {
     pub sse: bool,
@@ -60,6 +78,8 @@ pub struct Usage {
     decoded_bytes: usize,
     usage_chunks: usize,
     sentinel: bool,
+    /// The vendor's terminal, and whether its profile bills it.
+    terminal: Option<bool>,
     finished: bool,
     fault: Option<UsageFault>,
     observer: Option<Observer>,
@@ -178,6 +198,44 @@ impl Usage {
             output: self.output.ok_or(UsageFault::Missing)?,
         })
     }
+    /// What a finished strict response reported: its terminal and complete
+    /// usage, or the complete reports before it was cut, or a fault.
+    pub fn reported(&self) -> Reported {
+        if self.fault.is_some() {
+            return Reported::Invalid;
+        }
+        match self.terminal {
+            Some(billable) => match self.strict_usage() {
+                Ok(usage) => Reported::Terminal {
+                    billable,
+                    usage: usage.tokens(),
+                },
+                Err(_) => Reported::Invalid,
+            },
+            None => Reported::Cut(self.prefix()),
+        }
+    }
+    /// The usage reports read before a cut, each complete and in order.
+    fn prefix(&self) -> Option<Tokens> {
+        if self.usage_chunks == 0 {
+            return None;
+        }
+        let mut input = self.input?;
+        let mut cache_write = None;
+        if self.mode == Mode::Strict(Dialect::AnthropicMessages) {
+            input = input.checked_add(self.cached.unwrap_or(0))?;
+            cache_write = self.cache_write;
+        }
+        Some(
+            StrictUsage {
+                input,
+                cached: self.cached,
+                cache_write,
+                output: self.output?,
+            }
+            .tokens(),
+        )
+    }
     /// Usage reports a strict response carries. A Messages stream reports at
     /// its start and again, final, at its end.
     fn reports(&self) -> usize {
@@ -198,6 +256,7 @@ impl Usage {
                 Mode::Strict(Dialect::OpenaiResponses | Dialect::AnthropicMessages)
             ) {
                 self.sentinel = true;
+                self.terminal.get_or_insert(true);
             }
             return;
         }
@@ -224,6 +283,14 @@ impl Usage {
             observer(&value);
         }
         let kind = value.get("type").and_then(Value::as_str);
+        // A whole JSON body is its own terminal; a failed Responses body is
+        // not billed.
+        if strict && !self.sse {
+            self.terminal = Some(
+                !(self.mode == Mode::Strict(Dialect::OpenaiResponses)
+                    && value.get("status").and_then(Value::as_str) == Some("failed")),
+            );
+        }
         let usage = match self.mode {
             Mode::Telemetry => value
                 .get("usage")
@@ -238,6 +305,7 @@ impl Usage {
                 ) {
                     // Usage counts only from the terminal event.
                     self.sentinel = true;
+                    self.terminal = Some(kind != Some("response.failed"));
                     value.pointer("/response/usage")
                 } else {
                     None
@@ -252,11 +320,11 @@ impl Usage {
                 }
                 Some("message_stop") => {
                     self.sentinel = true;
+                    self.terminal = Some(true);
                     None
                 }
                 _ => None,
             },
-            Mode::Strict(Dialect::None) => None,
         };
         let Some(usage) = usage.filter(|u| !u.is_null()) else {
             return;
@@ -555,4 +623,86 @@ fn failed(fault: UsageFault) -> Usage {
     let mut usage = Usage::default();
     usage.fail(fault);
     usage
+}
+
+/// The most of an error body read for its vendor code.
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+/// Reads a signed exchange under its operation's profile into the facts the
+/// outcome classifier takes.
+pub struct ExchangeReader {
+    dialect: Option<Dialect>,
+    status: Option<u16>,
+    retry_after: Option<u64>,
+    decoder: UsageDecoder,
+    error: Vec<u8>,
+    malformed: bool,
+}
+impl ExchangeReader {
+    pub fn new(profile: Option<&Profile>) -> Self {
+        let dialect = profile.and_then(Profile::dialect);
+        Self {
+            dialect,
+            status: None,
+            retry_after: None,
+            decoder: UsageDecoder::new(dialect.map_or(Mode::Telemetry, Mode::Strict), None, None),
+            error: Vec::new(),
+            malformed: false,
+        }
+    }
+    pub fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        if self.status.is_some() {
+            self.malformed = true;
+            return;
+        }
+        self.status = Some(status);
+        let one = |key: &str| -> Option<Option<&str>> {
+            let mut values = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str());
+            let value = values.next();
+            values.next().is_none().then_some(value)
+        };
+        self.retry_after = one("retry-after")
+            .flatten()
+            .and_then(|value| value.trim().parse().ok());
+        match (one("content-type"), one("content-encoding")) {
+            (Some(kind), Some(encoding)) => self.decoder.content(kind, encoding),
+            _ => self.malformed = true,
+        }
+    }
+    pub fn body(&mut self, bytes: &[u8]) {
+        let Some(status) = self.status else {
+            self.malformed = true;
+            return;
+        };
+        self.decoder.push(bytes);
+        if !(200..300).contains(&status) {
+            let room = MAX_ERROR_BYTES.saturating_sub(self.error.len());
+            self.error
+                .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+    }
+    pub fn finish(mut self, ending: Ending) -> Exchange {
+        self.decoder.finish();
+        let vendor_error = match (self.dialect, self.status) {
+            (Some(dialect), Some(status)) if !(200..300).contains(&status) => {
+                crate::profile::vendor_error(dialect, &self.error)
+            }
+            _ => None,
+        };
+        Exchange {
+            metered: self.dialect.is_some(),
+            status: self.status,
+            retry_after: self.retry_after,
+            ending,
+            vendor_error,
+            usage: if self.malformed {
+                Reported::Invalid
+            } else {
+                self.decoder.reported()
+            },
+        }
+    }
 }

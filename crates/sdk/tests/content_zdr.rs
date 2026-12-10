@@ -17,7 +17,7 @@ use hellas_channel::{
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
     Assurance, Retention,
-    protocol::invocation::{Admission, PreparedInvocation},
+    protocol::invocation::{Admission, InvocationPolicy, PreparedInvocation},
 };
 use hellas_sdk::grant_client::{GrantSession, GrantTransport};
 use hellas_store::content::{
@@ -170,17 +170,22 @@ fn content() -> (LocalStore, Scope) {
         Scope::Owner,
     )
 }
+/// The signed request carrying `body` to the resource `policy` admits.
 fn request(
     body: &[u8],
-    policy: &[u8],
+    policy: &InvocationPolicy,
     caller: &hellas_auth::ProducerSigningKey,
     provider: hellas_auth::PublicKey,
 ) -> PreparedInvocation {
-    let contract = hellas_channel::test_support::test_responses_contract();
+    let contract = hellas_rpc::FetchContract::http().unwrap();
+    let Admission::Fetch { admission } = &policy.admissions[0] else {
+        unreachable!()
+    };
+    let request = common::http_body(&admission.resource.as_ref().unwrap().terms, body);
     let events = hellas_rpc::fetch::build_input_events_with_retention(
-        "openai",
-        "responses",
-        body,
+        "http",
+        "fetch",
+        &serde_json::to_vec(&request).unwrap(),
         contract.manifest_id(),
         Assurance::ProducerSigned,
         caller,
@@ -191,7 +196,7 @@ fn request(
         &events,
         &contract,
         provider,
-        policy.to_vec(),
+        policy.canonical_bytes().unwrap(),
         [1; 32],
     )
     .unwrap()
@@ -204,32 +209,90 @@ fn encoded_canary(bytes: &[u8]) -> Vec<u8> {
     header.array(bytes.len() as u64);
     encoded[header.into_bytes().len()..].to_vec()
 }
+// HTTP bodies travel as base64. A run of one secret encodes to the same text
+// wherever a group boundary falls on one of its first three bytes, so these
+// three forms find the run at any offset and in any partial chunk.
+fn base64_forms(secret: &str) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    let run = secret.repeat(4);
+    (0..3)
+        .map(|start| {
+            base64::engine::general_purpose::STANDARD
+                .encode(&run.as_bytes()[start..start + 3 * secret.len()])
+                .into_bytes()
+        })
+        .collect()
+}
 fn canaries(seed: &str) -> Vec<Vec<u8>> {
-    [
+    let secrets = [
         format!("private-prompt-{seed}"),
         format!("private-response-{seed}"),
-        "private-prompt-".into(),
-        "private-response-".into(),
-    ]
-    .into_iter()
-    .flat_map(|text| {
-        let raw = text.into_bytes();
-        [encoded_canary(&raw), raw]
+    ];
+    secrets
+        .iter()
+        .flat_map(|secret| base64_forms(secret))
+        .chain(
+            secrets
+                .iter()
+                .cloned()
+                .chain(["private-prompt-".into(), "private-response-".into()])
+                .map(String::into_bytes),
+        )
+        .flat_map(|raw| [encoded_canary(&raw), raw])
+        .collect()
+}
+fn contains_any(bytes: &[u8], forms: &[Vec<u8>]) -> bool {
+    forms
+        .iter()
+        .any(|form| bytes.windows(form.len()).any(|part| part == form))
+}
+/// The test policy with room for the large request and reply.
+fn policy() -> InvocationPolicy {
+    let mut policy = common::policy().invocation_policy;
+    let Admission::Fetch { admission } = &mut policy.admissions[0] else {
+        unreachable!()
+    };
+    admission.limits.max_request_body_bytes = 1 << 20;
+    admission.limits.max_spool_bytes = 1 << 20;
+    let operation = &mut admission.resource.as_mut().unwrap().terms.operations[0];
+    operation.max_request_body_bytes = 1 << 20;
+    operation.max_response_bytes = 1 << 20;
+    policy
+}
+/// The large chat body both paths sign.
+fn input_body(input_secret: &str) -> Vec<u8> {
+    serde_json::to_vec(
+        &serde_json::json!({"model":"fixture", "input":input_secret.repeat(4096), "max_tokens":8}),
+    )
+    .unwrap()
+}
+/// The reply as an HTTP head and base64 body chunks.
+fn http_events(output: &str) -> Vec<hellas_rpc::output::OutputEvent> {
+    use base64::Engine as _;
+    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+    std::iter::once(HttpResponseEvent::Head {
+        status: 200,
+        headers: vec![],
     })
+    .chain(
+        output
+            .as_bytes()
+            .chunks(16 << 10)
+            .map(|chunk| HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+            }),
+    )
+    .map(|event| OutputEvent::Adaptor(AdaptorEvent::Http(event)))
     .collect()
 }
 fn output_events(
     input: &PreparedInvocation,
     output: String,
 ) -> Vec<hellas_rpc::OutputEventEnvelope> {
-    let payload = hellas_rpc::fetch::encode_fetch_event_payload(
-        &hellas_rpc::output::OutputEvent::TextDelta {
-            index: 0,
-            delta: output,
-            channel: hellas_rpc::output::TextChannel::Output,
-        },
-    )
-    .unwrap();
+    let payloads = http_events(&output)
+        .iter()
+        .map(|event| hellas_rpc::fetch::encode_fetch_event_payload(event).unwrap())
+        .collect::<Vec<_>>();
     let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(
         &hellas_rpc::output::OutputEvent::Finished {
             stop_reason: hellas_rpc::output::StopReason::EndOfText,
@@ -237,7 +300,7 @@ fn output_events(
         },
     )
     .unwrap();
-    hellas_rpc::protocol::invocation::fetch::output(&[payload], &terminal)
+    hellas_rpc::protocol::invocation::fetch::output(&payloads, &terminal)
         .unwrap()
         .sign(&input.request, &fixture::provider_producer(), 16 << 10)
         .unwrap()
@@ -249,11 +312,10 @@ async fn scanner_detects_canonical_payloads_and_partial_content_chunks() {
     let canaries = canaries(&seed);
     let input_secret = format!("private-prompt-{seed}");
     let output_secret = format!("private-response-{seed}");
-    let body = serde_json::to_vec(&serde_json::json!({"model":"fixture", "input":input_secret.repeat(4096), "max_output_tokens":8})).unwrap();
-    let policy = common::policy().invocation_policy;
+    let body = input_body(&input_secret);
     let input = request(
         &body,
-        &policy.canonical_bytes().unwrap(),
+        &policy(),
         &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
         fixture::provider_producer().public_key(),
     );
@@ -265,8 +327,11 @@ async fn scanner_detects_canonical_payloads_and_partial_content_chunks() {
         (input.canonical_bytes().unwrap(), input_secret),
         (transcript, output_secret),
     ] {
-        let encoded = encoded_canary(secret.as_bytes());
-        assert!(bytes.windows(encoded.len()).any(|part| part == encoded));
+        let forms = base64_forms(&secret)
+            .iter()
+            .map(|form| encoded_canary(form))
+            .collect::<Vec<_>>();
+        assert!(contains_any(&bytes, &forms));
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(scan(root.path(), &canaries).await.unwrap_err(), path);
         std::fs::remove_file(&path).unwrap();
@@ -277,10 +342,7 @@ async fn scanner_detects_canonical_payloads_and_partial_content_chunks() {
                 let start = offset;
                 offset += usize::try_from(chunk.data_len).unwrap();
                 let chunk = &bytes[start..offset];
-                chunk
-                    .windows(encoded.len())
-                    .any(|part| part == encoded)
-                    .then_some(chunk)
+                contains_any(chunk, &forms).then_some(chunk)
             })
             .unwrap();
         assert!(chunk.len() < bytes.len());
@@ -316,19 +378,11 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
     let input_secret = format!("private-prompt-{seed}");
     let output_secret = format!("private-response-{seed}");
     let canaries = canaries(seed);
-    let body = serde_json::to_vec(&serde_json::json!({"model":"fixture", "input":input_secret.repeat(4096), "max_output_tokens":8})).unwrap();
+    let body = input_body(&input_secret);
     let output = output_secret.repeat(4096);
     assert!(body.len() > hellas_xet::MAX_CHUNK_SIZE && output.len() > hellas_xet::MAX_CHUNK_SIZE);
     if funding == "grant" {
-        let prefixes = output
-            .as_bytes()
-            .chunks(16 << 10)
-            .map(|chunk| hellas_rpc::output::OutputEvent::TextDelta {
-                index: 0,
-                delta: std::str::from_utf8(chunk).unwrap().into(),
-                channel: hellas_rpc::output::TextChannel::Output,
-            })
-            .collect();
+        let prefixes = http_events(&output);
         let fixture =
             grant_content::Fixture::with_reply(false, Some(Reply::events(prefixes))).await;
         let mut session = GrantSession::open(
@@ -349,7 +403,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         });
         let result = session
             .run(
-                "responses",
+                "chat",
                 fixture.input_from(&body),
                 &content(),
                 None,
@@ -385,16 +439,11 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         ready(root, Some(fixture.root.path()));
         std::future::pending().await
     } else {
-        let mut policy = common::policy().invocation_policy;
-        let Admission::Fetch { admission } = &mut policy.admissions[0] else {
-            unreachable!()
-        };
-        admission.limits.max_request_body_bytes = 1 << 20;
-        admission.limits.max_spool_bytes = 1 << 20;
+        let policy = policy();
         let channel = fixture::ready_of(&fixture::descriptor_with(policy.clone()), fixture::CURSOR);
         let input = request(
             &body,
-            &policy.canonical_bytes().unwrap(),
+            &policy,
             &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
             fixture::provider_producer().public_key(),
         );

@@ -38,15 +38,12 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
                 plain_http_hosts: vec!["127.0.0.1".into()],
                 allow_private_addresses: true,
                 credentials: vec![],
+                resource: None,
             },
         },
     };
     let backend = configured
-        .open_fetch(
-            signer.clone(),
-            hellas_channel::test_support::context(),
-            None,
-        )
+        .open_fetch(signer.clone(), hellas_channel::test_support::context())
         .await
         .unwrap();
     let gateway = ExecutorGateway::new(
@@ -85,7 +82,7 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
                             "path": "/events", "method": "GET", "url": url,
                         }))
                         .unwrap(),
-                        seller: None,
+                        formats: vec![],
                     },
                 )]
                 .into(),

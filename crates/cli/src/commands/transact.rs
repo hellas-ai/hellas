@@ -1090,19 +1090,14 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
 impl FetchArgs {
     /// The named HTTPS contract; checked before any provider is contacted.
     fn contract(&self) -> super::CliResult<hellas_rpc::FetchContract> {
-        let contract = match self.contract.as_str() {
+        Ok(match self.contract.as_str() {
             "http" => hellas_rpc::FetchContract::http()?,
             path => serde_json::from_slice(&super::read_bounded_regular_file(
                 Path::new(path),
                 "contract",
                 hellas_rpc::protocol::fetch_contract::MAX_FETCH_CONTRACT_BYTES,
             )?)?,
-        };
-        ensure!(
-            contract.schema() == hellas_rpc::FetchSchema::HttpV1,
-            "hellas fetch requires an http_v1 contract"
-        );
-        Ok(contract)
+        })
     }
 
     fn request(&self) -> super::CliResult<hellas_fetch::http::HttpFetchRequest> {

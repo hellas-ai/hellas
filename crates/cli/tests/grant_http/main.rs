@@ -512,34 +512,6 @@ fn gateway_client(token: &str) -> reqwest::Client {
         .unwrap()
 }
 /// The HTTP Fetch invocation policy the grant resource fixtures admit.
-fn http_invocation_policy() -> hellas_rpc::protocol::invocation::InvocationPolicy {
-    use hellas_rpc::protocol::invocation::{
-        Admission, InvocationPolicy, Limits,
-        fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy},
-    };
-    InvocationPolicy {
-        admissions: vec![Admission::Fetch {
-            admission: FetchAdmission {
-                resource: None,
-                contract: hellas_rpc::FetchContract::http().unwrap(),
-                route: FetchRoutePolicy::sealed_route("http", "request").unwrap(),
-                limits: FetchLimits {
-                    max_request_body_bytes: 65536,
-                    max_output_events: 256,
-                    max_spool_bytes: 262144,
-                    max_encoded_result_frame: 262144,
-                    max_encoded_prepared_input: 262144,
-                },
-            },
-        }],
-        limits: Limits {
-            max_upload_bytes: 262144,
-            max_output_bytes: 65536,
-            max_steps: 1,
-            execution_timeout_ms: 10_000,
-        },
-    }
-}
 async fn post(client: &reqwest::Client, url: &str, body: Value) -> reqwest::Response {
     client.post(url).json(&body).send().await.unwrap()
 }

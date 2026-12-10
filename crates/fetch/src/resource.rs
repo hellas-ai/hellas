@@ -1,0 +1,1021 @@
+//! A seller's signed HTTP resource: one destination and its ordered
+//! operations. A grant and a paid offer sign the same terms, so a buyer is
+//! held to the same origin, TLS, paths, headers, caps and profile as a friend.
+//! Repair belongs to the signing buyer; a seller only compares the signed
+//! request with these terms.
+use crate::dialect::{Dialect, Quirk};
+use crate::http::{
+    HttpFetchRequest, MAX_HTTP_HEADERS, MAX_HTTP_REQUEST_BODY_BYTES, MAX_HTTP_RESPONSE_BYTES,
+    check_headers, credential_header, path,
+};
+use crate::profile::Profile;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_OPERATIONS: usize = 32;
+const MAX_MODELS: usize = 128;
+const MAX_REPLACED: usize = 8;
+const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTls {
+    pub roots: HttpTrustRoots,
+    /// Additional SHA-256 pins over the leaf certificate's DER SPKI.
+    #[serde(default)]
+    pub spki_sha256: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HttpTrustRoots {
+    WebPki,
+    /// Exact base64 DER trust anchors, without implicit system roots.
+    Certificates {
+        der_base64: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpResource {
+    /// Scheme, host and port.
+    pub origin: String,
+    /// Present exactly when the origin is HTTPS. A plain HTTP origin must be
+    /// one of its provider's `plain_http_hosts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<HttpTls>,
+    /// No two operations admit the same request.
+    pub operations: Vec<Operation>,
+}
+
+/// One kind of request: its route, caps, headers, the seller's credential
+/// headers, the wire formats a buyer may encode it in, and its profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Operation {
+    pub method: String,
+    /// An exact path with at most one `{segment}` standing for one canonical
+    /// path segment.
+    pub path: String,
+    /// Exact serialized queries; without any the request has no query.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+    pub max_request_body_bytes: u32,
+    pub max_response_bytes: u32,
+    /// The only headers a request may carry, each at most once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderRule>,
+    /// Headers the seller sets from its own credentials. Their values are
+    /// private; a request may not carry them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace: Vec<String>,
+    /// Wire formats a buyer may encode the body in.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub formats: BTreeSet<Dialect>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub quirks: BTreeSet<Quirk>,
+    /// Exact model identifiers the JSON body's `model` may name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+    /// The seller's only vendor-aware reader of the exchange. Without one the
+    /// operation is priced per request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderRule {
+    pub name: String,
+    pub values: HeaderValues,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderValues {
+    Any,
+    OneOf(Vec<String>),
+    /// A comma-separated list, each item one of these and named once.
+    ListOf(Vec<String>),
+}
+
+/// The operation a request matched and the output tokens it may generate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selected {
+    pub operation: usize,
+    pub output_cap: u64,
+}
+
+/// Why a signed request or a resource falls outside its terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum TemplateError {
+    #[error("request model is outside the resource policy")]
+    Model,
+    #[error(transparent)]
+    Fixed(Fixed),
+    #[error(
+        "request uses {0}, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
+    )]
+    FeeBearingTool(FeeBearingTool),
+    #[error("request origin (scheme, host and port) differs from the resource's")]
+    Origin,
+    #[error("request path, query or method is outside the resource")]
+    PathMethod,
+    #[error("two operations of the resource admit the same request")]
+    Overlap,
+    #[error(
+        "request TLS terms differ from the resource's: HTTPS needs its exact trust roots and pins, plain HTTP has none"
+    )]
+    Tls,
+    #[error("request headers are outside the operation's header policy")]
+    Headers,
+    #[error("invalid generation bound")]
+    GenerationCap,
+    #[error("invalid streaming usage request")]
+    StreamUsage,
+    #[error("request body exceeds the operation's byte limit")]
+    BodyCap,
+    #[error("response byte limit differs from what the operation allows")]
+    ResponseCap,
+    #[error("the operation's profile does not fit its method, body or formats")]
+    Profile,
+    #[error("malformed resource request")]
+    Malformed,
+}
+impl From<crate::http::HttpRequestError> for TemplateError {
+    fn from(_: crate::http::HttpRequestError) -> Self {
+        Self::Malformed
+    }
+}
+
+/// A fee-bearing built-in tool a request named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeBearingTool {
+    ImageGeneration,
+    CodeInterpreter,
+    FileSearch,
+    WebSearch,
+    HostedShell,
+    CodeExecution,
+    Unrecognised,
+}
+impl std::fmt::Display for FeeBearingTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ImageGeneration => "the image_generation tool",
+            Self::CodeInterpreter => "the code_interpreter tool",
+            Self::FileSearch => "the file_search tool",
+            Self::WebSearch => "the web search tool",
+            Self::HostedShell => "the shell tool without an explicit local environment",
+            Self::CodeExecution => "the code execution tool",
+            Self::Unrecognised => "an unrecognised built-in tool",
+        })
+    }
+}
+
+/// A field every Responses request has fixed. The result depends only on the
+/// signed request, and a recipient spends tokens from the owner's vendor
+/// account and nothing else: it cannot reach state the account holds, raise
+/// the price per token, or tag the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum Fixed {
+    #[error("request must not let the vendor store the response")]
+    Stored,
+    #[error(
+        "request uses a stored response, conversation, prompt, item or background run of the owner's vendor account"
+    )]
+    StoredState,
+    #[error(
+        "request refers to a file, vector store, container or connector held by the owner's vendor account"
+    )]
+    AccountState,
+    #[error("request asks for a service tier other than the account's default")]
+    ServiceTier,
+    #[error("request tags the owner's vendor account with metadata, a user or a safety identifier")]
+    AccountTag,
+}
+
+/// Framing, hop-by-hop, forwarding and Hellas fields. No operation lists or
+/// replaces them.
+pub fn reserved_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "forwarded"
+            | "via"
+    ) || name.starts_with("x-forwarded-")
+        || name.starts_with("x-hellas-")
+}
+
+impl HttpTls {
+    pub fn validate(&self) -> Result<(), crate::http::HttpRequestError> {
+        use crate::http::{HttpRequestError, decode_base64, decode_pin};
+        if let HttpTrustRoots::Certificates { der_base64 } = &self.roots {
+            if der_base64.is_empty() || der_base64.len() > 16 {
+                return Err(HttpRequestError("trust anchor count"));
+            }
+            for der in der_base64 {
+                if der.is_empty() || der.len() > 32768 {
+                    return Err(HttpRequestError("trust anchor size"));
+                }
+                decode_base64(der)?;
+            }
+        }
+        if self.spki_sha256.len() > 16 {
+            return Err(HttpRequestError("SPKI pin count"));
+        }
+        for pin in &self.spki_sha256 {
+            decode_pin(pin)?;
+        }
+        Ok(())
+    }
+}
+
+impl HttpResource {
+    pub fn validate(&self) -> Result<(), TemplateError> {
+        let url = url::Url::parse(&self.origin).map_err(|_| TemplateError::Origin)?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.origin().ascii_serialization() != self.origin
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(TemplateError::Origin);
+        }
+        if (url.scheme() == "https") != self.tls.is_some() {
+            return Err(TemplateError::Tls);
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
+        }
+        if self.operations.is_empty() || self.operations.len() > MAX_OPERATIONS {
+            return Err(TemplateError::PathMethod);
+        }
+        for (index, operation) in self.operations.iter().enumerate() {
+            operation.validate(self)?;
+            if self.operations[..index]
+                .iter()
+                .any(|other| other.overlaps(operation))
+            {
+                return Err(TemplateError::Overlap);
+            }
+        }
+        Ok(())
+    }
+
+    /// At least one operation sets a seller credential header.
+    pub fn account_backed(&self) -> bool {
+        self.operations.iter().any(|op| !op.replace.is_empty())
+    }
+
+    /// At least one operation reads usage from the vendor's bytes.
+    pub fn metered(&self) -> bool {
+        self.operations.iter().any(Operation::metered)
+    }
+
+    /// The one operation the signed request matches, after every check its
+    /// terms make on the exact signed bytes.
+    pub fn select(&self, request: &HttpFetchRequest) -> Result<Selected, TemplateError> {
+        let (operation, terms) = self.route(request)?;
+        Ok(Selected {
+            operation,
+            output_cap: terms.check(request)?,
+        })
+    }
+
+    fn route(&self, request: &HttpFetchRequest) -> Result<(usize, &Operation), TemplateError> {
+        request.validate()?;
+        let url = request.parsed_url()?;
+        if url.origin().ascii_serialization() != self.origin {
+            return Err(TemplateError::Origin);
+        }
+        if request.tls != self.tls {
+            return Err(TemplateError::Tls);
+        }
+        self.operations
+            .iter()
+            .enumerate()
+            .find(|(_, op)| {
+                op.method == request.method
+                    && path::matches(&op.path, url.path())
+                    && match url.query() {
+                        None => op.queries.is_empty(),
+                        Some(query) => op.queries.iter().any(|allowed| allowed == query),
+                    }
+            })
+            .ok_or(TemplateError::PathMethod)
+    }
+
+    /// Completes a request under its operation before signing: a missing
+    /// output cap is the operation's, a required header with one allowed
+    /// value is set, and a profile's fixed fields are written. An explicit
+    /// excessive cap is refused, never reduced.
+    #[cfg(feature = "usage")]
+    pub fn prepare(&self, request: &mut HttpFetchRequest) -> Result<Selected, TemplateError> {
+        let (_, operation) = self.route(request)?;
+        let mut candidate = request.clone();
+        for rule in &operation.headers {
+            if let (true, HeaderValues::OneOf(values)) = (rule.required, &rule.values)
+                && let [value] = values.as_slice()
+                && !candidate.headers.iter().any(|(name, _)| *name == rule.name)
+            {
+                candidate.headers.push((rule.name.clone(), value.clone()));
+            }
+        }
+        if let Some(profile) = &operation.profile
+            && profile.dialect().is_some()
+        {
+            let encoding = crate::profile::request_encoding(&candidate)?;
+            let raw = candidate.body()?;
+            let decoded = crate::usage::decode_request_body(encoding, &raw)
+                .map_err(|_| TemplateError::Malformed)?;
+            let body = profile.prepare(&decoded)?;
+            candidate
+                .headers
+                .retain(|(name, _)| name != "content-encoding");
+            use base64::Engine as _;
+            candidate.body_base64 = base64::engine::general_purpose::STANDARD.encode(body);
+        }
+        let selected = self.select(&candidate)?;
+        *request = candidate;
+        Ok(selected)
+    }
+}
+
+impl Operation {
+    /// An operation under `profile`, with its default headers and, for a
+    /// generation, its own wire format. A listing has no body.
+    pub fn profiled(path: &str, profile: Profile, max_request_body_bytes: u32) -> Self {
+        let listing = profile.listing();
+        Self {
+            method: if listing { "GET" } else { "POST" }.into(),
+            path: path.into(),
+            queries: vec![],
+            max_request_body_bytes: if listing { 0 } else { max_request_body_bytes },
+            max_response_bytes: MAX_HTTP_RESPONSE_BYTES,
+            headers: profile.default_headers(),
+            replace: vec![],
+            formats: profile.dialect().into_iter().collect(),
+            quirks: BTreeSet::new(),
+            models: None,
+            profile: Some(profile),
+        }
+    }
+
+    /// An unprofiled operation, priced per request, admitting any value of
+    /// each named header.
+    pub fn plain(method: &str, path: &str, max_request_body_bytes: u32, headers: &[&str]) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            queries: vec![],
+            max_request_body_bytes,
+            max_response_bytes: MAX_HTTP_RESPONSE_BYTES,
+            headers: headers
+                .iter()
+                .map(|name| HeaderRule {
+                    name: (*name).into(),
+                    values: HeaderValues::Any,
+                    required: false,
+                })
+                .collect(),
+            replace: vec![],
+            formats: BTreeSet::new(),
+            quirks: BTreeSet::new(),
+            models: None,
+            profile: None,
+        }
+    }
+
+    pub fn metered(&self) -> bool {
+        self.profile.as_ref().is_some_and(|p| p.dialect().is_some())
+    }
+
+    fn validate(&self, resource: &HttpResource) -> Result<(), TemplateError> {
+        if !METHODS.contains(&self.method.as_str())
+            || self.path.starts_with("//")
+            || self.path.contains(['?', '#', '\\'])
+            || path::validate_scope(&self.path).is_err()
+            || self.queries.len() > 32
+            || self.queries.iter().map(String::len).sum::<usize>() > 16 * 1024
+        {
+            return Err(TemplateError::PathMethod);
+        }
+        let literal = self.path.replace("{segment}", "segment");
+        let mut queries = BTreeSet::new();
+        for query in &self.queries {
+            let target = format!("{}{literal}?{query}", resource.origin);
+            let url = url::Url::parse(&target).map_err(|_| TemplateError::PathMethod)?;
+            if query.is_empty()
+                || target.len() > 8192
+                || !queries.insert(query)
+                || url.path() != literal
+                || url.query() != Some(query)
+                || url.fragment().is_some()
+            {
+                return Err(TemplateError::PathMethod);
+            }
+        }
+        if self.max_request_body_bytes as usize > MAX_HTTP_REQUEST_BODY_BYTES {
+            return Err(TemplateError::BodyCap);
+        }
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
+            return Err(TemplateError::ResponseCap);
+        }
+        let header = |name: &str, value: &str| {
+            check_headers(&[(name.into(), value.into())], true).is_ok() && !reserved_header(name)
+        };
+        let mut names = BTreeSet::new();
+        if self.headers.len() > MAX_HTTP_HEADERS
+            || self.replace.len() > MAX_REPLACED
+            || self
+                .replace
+                .iter()
+                .any(|name| !header(name, "") || !names.insert(name))
+        {
+            return Err(TemplateError::Headers);
+        }
+        for rule in &self.headers {
+            let values = match &rule.values {
+                HeaderValues::Any => &[][..],
+                HeaderValues::OneOf(values) | HeaderValues::ListOf(values) => {
+                    let mut unique = BTreeSet::new();
+                    if values.is_empty() || values.len() > 32 {
+                        return Err(TemplateError::Headers);
+                    }
+                    for value in values {
+                        let item = matches!(rule.values, HeaderValues::ListOf(_));
+                        if !unique.insert(value)
+                            || (item && (value.contains(',') || value.trim() != value))
+                        {
+                            return Err(TemplateError::Headers);
+                        }
+                    }
+                    values
+                }
+            };
+            if !header(&rule.name, "")
+                || credential_header(&rule.name)
+                || !names.insert(&rule.name)
+                || values.iter().any(|value| !header(&rule.name, value))
+            {
+                return Err(TemplateError::Headers);
+            }
+        }
+        // Credentials require HTTPS.
+        if resource.tls.is_none() && !self.replace.is_empty() {
+            return Err(TemplateError::Tls);
+        }
+        if let Some(models) = &self.models {
+            let mut unique = BTreeSet::new();
+            if models.is_empty()
+                || models.len() > MAX_MODELS
+                || models
+                    .iter()
+                    .any(|model| model.is_empty() || model.len() > 256 || !unique.insert(model))
+            {
+                return Err(TemplateError::Model);
+            }
+        }
+        if !self.quirks.is_empty() && self.formats.is_empty() {
+            return Err(TemplateError::Profile);
+        }
+        // A model is read from plain JSON: such a body is never encoded.
+        let encoded = self
+            .headers
+            .iter()
+            .any(|rule| rule.name == "content-encoding");
+        if (self.models.is_some() || self.profile.is_some()) && encoded {
+            return Err(TemplateError::Headers);
+        }
+        if let Some(profile) = &self.profile {
+            profile.validate(self)?;
+        }
+        HttpFetchRequest {
+            url: format!(
+                "{}{literal}{}",
+                resource.origin,
+                self.queries
+                    .first()
+                    .map_or_else(String::new, |query| format!("?{query}"))
+            ),
+            method: self.method.clone(),
+            headers: vec![],
+            body_base64: String::new(),
+            tls: resource.tls.clone(),
+            max_response_bytes: self.max_response_bytes,
+        }
+        .validate()?;
+        Ok(())
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.method == other.method
+            && path::overlaps(&self.path, &other.path)
+            && (self.queries.is_empty() && other.queries.is_empty()
+                || self
+                    .queries
+                    .iter()
+                    .any(|query| other.queries.contains(query)))
+    }
+
+    /// The output tokens a matching request may generate, after checking
+    /// its caps, headers, model and profile on the exact signed bytes.
+    fn check(&self, request: &HttpFetchRequest) -> Result<u64, TemplateError> {
+        let body = request.body()?;
+        if body.len() > self.max_request_body_bytes as usize {
+            return Err(TemplateError::BodyCap);
+        }
+        // A metered request cannot pick a smaller response cap: cutting the
+        // response short would hide the usage of work the vendor already did.
+        if request.max_response_bytes > self.max_response_bytes
+            || (self.metered() && request.max_response_bytes != self.max_response_bytes)
+        {
+            return Err(TemplateError::ResponseCap);
+        }
+        let mut seen = BTreeSet::new();
+        for (name, value) in &request.headers {
+            let rule = self
+                .headers
+                .iter()
+                .find(|rule| rule.name == *name)
+                .ok_or(TemplateError::Headers)?;
+            if !seen.insert(name.as_str()) || !rule.values.admits(value) {
+                return Err(TemplateError::Headers);
+            }
+        }
+        if self
+            .headers
+            .iter()
+            .any(|rule| rule.required && !seen.contains(rule.name.as_str()))
+        {
+            return Err(TemplateError::Headers);
+        }
+        if self.models.is_none() && self.profile.is_none() {
+            return Ok(0);
+        }
+        if self.profile.as_ref().is_some_and(Profile::listing) {
+            return if body.is_empty() {
+                Ok(0)
+            } else {
+                Err(TemplateError::Malformed)
+            };
+        }
+        let value = crate::json::unique_json(&body).map_err(|_| TemplateError::Malformed)?;
+        let object = value.as_object().ok_or(TemplateError::Malformed)?;
+        if let Some(models) = &self.models {
+            let model = match object.get("model") {
+                Some(serde_json::Value::String(model)) => model,
+                _ => return Err(TemplateError::Model),
+            };
+            if !models.contains(model) {
+                return Err(TemplateError::Model);
+            }
+        }
+        match &self.profile {
+            Some(profile) => profile.check(object),
+            None => Ok(0),
+        }
+    }
+
+    /// Whether a buyer's gateway forwards an incoming header: a listed one
+    /// must fit its rule, an unlisted one is dropped unless it would change
+    /// what the vendor does, which is refused before signing.
+    pub fn forward(&self, name: &str, value: &str) -> Result<bool, TemplateError> {
+        match self.headers.iter().find(|rule| rule.name == name) {
+            Some(rule) if rule.values.admits(value) => Ok(true),
+            // A client's default content negotiation (`accept: */*`) is
+            // dropped; the operation's own value applies.
+            Some(_) if matches!(name, "accept" | "accept-encoding") => Ok(false),
+            Some(_) => Err(TemplateError::Headers),
+            None if self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.semantic_header(name)) =>
+            {
+                Err(TemplateError::Headers)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+impl HeaderValues {
+    pub fn admits(&self, value: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::OneOf(values) => values.iter().any(|allowed| allowed == value),
+            Self::ListOf(values) => {
+                let mut seen = BTreeSet::new();
+                value.split(',').map(str::trim).all(|item| {
+                    !item.is_empty() && seen.insert(item) && values.iter().any(|v| v == item)
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    const ORIGIN: &str = "https://api.vendor.test";
+
+    fn resource(operations: Vec<Operation>) -> HttpResource {
+        HttpResource {
+            origin: ORIGIN.into(),
+            tls: Some(HttpTls {
+                roots: HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            operations,
+        }
+    }
+
+    fn chat() -> Operation {
+        let mut operation = Operation::profiled(
+            "/v1/chat/completions",
+            Profile::OpenaiChatV1 {
+                max_output_tokens: 64,
+            },
+            4096,
+        );
+        operation.replace = vec!["authorization".into()];
+        operation
+    }
+
+    fn request(path: &str, headers: &[(&str, &str)], body: &str) -> HttpFetchRequest {
+        HttpFetchRequest {
+            url: format!("{ORIGIN}{path}"),
+            method: "POST".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into()))
+                .collect(),
+            body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+            tls: Some(HttpTls {
+                roots: HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            max_response_bytes: MAX_HTTP_RESPONSE_BYTES,
+        }
+    }
+
+    #[test]
+    fn overlapping_operations_are_refused() {
+        let mut segment = Operation::plain("POST", "/v1/{segment}/completions", 64, &[]);
+        assert_eq!(
+            resource(vec![chat(), segment.clone()]).validate(),
+            Err(TemplateError::Overlap)
+        );
+        // A distinct method or query does not overlap.
+        segment.method = "PUT".into();
+        assert_eq!(resource(vec![chat(), segment.clone()]).validate(), Ok(()));
+        let mut queried = Operation::plain("POST", "/v1/chat/completions", 64, &[]);
+        queried.queries = vec!["beta=true".into()];
+        assert_eq!(resource(vec![chat(), queried]).validate(), Ok(()));
+    }
+
+    #[test]
+    fn credential_headers_are_only_replaced() {
+        // A credential header cannot be a buyer header rule, nor can a
+        // reserved one be replaced, nor can a credential go over plain HTTP.
+        let mut listed = chat();
+        listed.headers.push(HeaderRule {
+            name: "x-api-key".into(),
+            values: HeaderValues::Any,
+            required: false,
+        });
+        assert_eq!(
+            resource(vec![listed]).validate(),
+            Err(TemplateError::Headers)
+        );
+        let mut reserved = chat();
+        reserved.replace = vec!["host".into()];
+        assert_eq!(
+            resource(vec![reserved]).validate(),
+            Err(TemplateError::Headers)
+        );
+        let mut plain = resource(vec![chat()]);
+        plain.origin = "http://api.vendor.test".into();
+        plain.tls = None;
+        assert_eq!(plain.validate(), Err(TemplateError::Tls));
+        assert!(resource(vec![chat()]).account_backed());
+        assert!(!resource(vec![Operation::plain("GET", "/", 0, &[])]).account_backed());
+    }
+
+    #[test]
+    fn the_header_policy_is_exact() {
+        let terms = resource(vec![chat()]);
+        assert_eq!(terms.validate(), Ok(()));
+        let body = r#"{"max_tokens":8}"#;
+        let json = ("content-type", "application/json");
+        assert_eq!(
+            terms
+                .select(&request("/v1/chat/completions", &[json], body))
+                .map(|s| s.output_cap),
+            Ok(8)
+        );
+        for headers in [
+            // Missing a required header, an unlisted header, a value off the
+            // list, a repeated header and a buyer credential.
+            &[][..],
+            &[json, ("x-trace", "1")],
+            &[("content-type", "text/plain")],
+            &[json, json],
+            &[json, ("authorization", "Bearer buyer")],
+        ] {
+            assert_eq!(
+                terms.select(&request("/v1/chat/completions", headers, body)),
+                Err(TemplateError::Headers),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_value_names_each_allowed_item_once() {
+        let values = HeaderValues::ListOf(vec!["a".into(), "b".into()]);
+        assert!(values.admits("a, b"));
+        assert!(!values.admits("a, a"));
+        assert!(!values.admits("a, c"));
+        assert!(!values.admits(""));
+    }
+
+    /// A gateway drops incidental SDK headers, forwards listed ones and
+    /// refuses an unlisted header that changes what the vendor does.
+    #[test]
+    fn a_gateway_forwards_only_what_the_operation_lists() {
+        let operation = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 8,
+            },
+            4096,
+        );
+        assert_eq!(operation.forward("accept", "text/event-stream"), Ok(true));
+        assert_eq!(operation.forward("accept", "*/*"), Ok(false));
+        assert_eq!(operation.forward("x-stainless-os", "Linux"), Ok(false));
+        assert_eq!(
+            operation.forward("anthropic-beta", "web-search"),
+            Err(TemplateError::Headers)
+        );
+        assert_eq!(
+            operation.forward("anthropic-version", "2020-01-01"),
+            Err(TemplateError::Headers)
+        );
+    }
+
+    #[test]
+    fn a_metered_request_signs_the_operation_response_cap() {
+        let terms = resource(vec![chat()]);
+        let mut capped = request(
+            "/v1/chat/completions",
+            &[("content-type", "application/json")],
+            r#"{"max_tokens":8}"#,
+        );
+        capped.max_response_bytes = 1024;
+        assert_eq!(terms.select(&capped), Err(TemplateError::ResponseCap));
+    }
+
+    #[cfg(feature = "usage")]
+    #[test]
+    fn prepare_completes_the_request_under_its_operation() {
+        let terms = resource(vec![chat()]);
+        let mut request = request("/v1/chat/completions", &[], r#"{"stream":true}"#);
+        let selected = terms.prepare(&mut request).unwrap();
+        assert_eq!(selected.output_cap, 64);
+        assert_eq!(
+            request.headers,
+            [("content-type".to_owned(), "application/json".to_owned())]
+        );
+        let body: serde_json::Value = serde_json::from_slice(&request.body().unwrap()).unwrap();
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    fn json() -> (&'static str, &'static str) {
+        ("content-type", "application/json")
+    }
+
+    #[test]
+    fn queries_are_exact_on_their_operation() {
+        let mut operation = chat();
+        let body = r#"{"max_tokens":4}"#;
+        let raw = request("/v1/chat/completions?format=raw", &[json()], body);
+        assert_eq!(
+            resource(vec![operation.clone()]).select(&raw),
+            Err(TemplateError::PathMethod)
+        );
+        operation.queries = vec!["format=raw".into()];
+        let terms = resource(vec![operation]);
+        assert_eq!(terms.select(&raw).map(|s| s.output_cap), Ok(4));
+        for suffix in ["", "?format=other", "?format=raw&extra=1", "?format=%72aw"] {
+            let other = request(&format!("/v1/chat/completions{suffix}"), &[json()], body);
+            assert_eq!(
+                terms.select(&other),
+                Err(TemplateError::PathMethod),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_destination_is_exact() {
+        let terms = resource(vec![chat()]);
+        let signed = request("/v1/chat/completions", &[json()], r#"{"max_tokens":4}"#);
+        for (altered, expected) in [
+            (
+                HttpFetchRequest {
+                    url: "https://elsewhere.test/v1/chat/completions".into(),
+                    ..signed.clone()
+                },
+                TemplateError::Origin,
+            ),
+            (
+                HttpFetchRequest {
+                    method: "GET".into(),
+                    ..signed.clone()
+                },
+                TemplateError::PathMethod,
+            ),
+            (
+                HttpFetchRequest {
+                    tls: Some(HttpTls {
+                        roots: HttpTrustRoots::Certificates {
+                            der_base64: vec!["AA==".into()],
+                        },
+                        spki_sha256: vec![],
+                    }),
+                    ..signed.clone()
+                },
+                TemplateError::Tls,
+            ),
+        ] {
+            assert_eq!(terms.select(&altered), Err(expected));
+        }
+    }
+
+    #[test]
+    fn generation_bounds_are_explicit_and_unique() {
+        let terms = resource(vec![chat()]);
+        for (body, expected) in [
+            (r#"{"stream":true}"#, TemplateError::GenerationCap),
+            (r#"{"max_tokens":65}"#, TemplateError::GenerationCap),
+            (r#"{"max_tokens":4,"n":2}"#, TemplateError::GenerationCap),
+            (
+                r#"{"max_tokens":4,"max_completion_tokens":8}"#,
+                TemplateError::GenerationCap,
+            ),
+            (
+                r#"{"max_tokens":4,"stream":true}"#,
+                TemplateError::StreamUsage,
+            ),
+            (
+                r#"{"max_tokens":1000000,"max_tokens":4}"#,
+                TemplateError::Malformed,
+            ),
+        ] {
+            let signed = request("/v1/chat/completions", &[json()], body);
+            assert_eq!(terms.select(&signed), Err(expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn models_are_exact_and_bounded() {
+        let mut operation = chat();
+        operation.models = Some(vec!["model-a".into(), "model-b".into()]);
+        let terms = resource(vec![operation.clone()]);
+        let select = |body: &str| terms.select(&request("/v1/chat/completions", &[json()], body));
+        assert_eq!(
+            select(r#"{"model":"model-a","max_tokens":4}"#).map(|s| s.output_cap),
+            Ok(4)
+        );
+        for body in [
+            r#"{"model":"other","max_tokens":4}"#,
+            r#"{"max_tokens":4}"#,
+            r#"{"model":4,"max_tokens":4}"#,
+        ] {
+            assert_eq!(select(body), Err(TemplateError::Model), "{body}");
+        }
+        assert_eq!(
+            select(r#"{"model":"other","model":"model-a","max_tokens":4}"#),
+            Err(TemplateError::Malformed)
+        );
+        for models in [
+            vec!["model-a".to_owned(), "model-a".to_owned()],
+            vec![String::new()],
+            vec!["x".repeat(257)],
+            (0..129).map(|i| format!("model-{i}")).collect(),
+        ] {
+            let mut invalid = operation.clone();
+            invalid.models = Some(models);
+            assert_eq!(
+                resource(vec![invalid]).validate(),
+                Err(TemplateError::Model)
+            );
+        }
+    }
+
+    /// A metered Messages operation refuses server tools that bill the owner
+    /// more than tokens, and tool types it does not know.
+    #[test]
+    fn messages_refuse_fee_bearing_server_tools() {
+        use serde_json::json;
+        let mut messages = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        messages.replace = vec!["x-api-key".into()];
+        let terms = resource(vec![messages]);
+        let fee = |tool| Err(TemplateError::FeeBearingTool(tool));
+        for (tool, expected) in [
+            (json!({"name":"lookup","input_schema":{}}), Ok(4)),
+            (
+                json!({"type":"custom","name":"lookup","input_schema":{}}),
+                Ok(4),
+            ),
+            (json!({"type":"bash_20250124","name":"bash"}), Ok(4)),
+            (
+                json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+                Ok(4),
+            ),
+            (
+                json!({"type":"web_search_20250305","name":"web_search"}),
+                fee(FeeBearingTool::WebSearch),
+            ),
+            (
+                json!({"type":"code_execution_20250825","name":"code_execution"}),
+                fee(FeeBearingTool::CodeExecution),
+            ),
+            (
+                json!({"type":"future_tool_20990101","name":"x"}),
+                fee(FeeBearingTool::Unrecognised),
+            ),
+        ] {
+            let body = json!({"max_tokens":4,"messages":[],"tools":[tool.clone()]}).to_string();
+            let signed = request(
+                "/v1/messages",
+                &[
+                    json(),
+                    ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+                ],
+                &body,
+            );
+            assert_eq!(
+                terms.select(&signed).map(|s| s.output_cap),
+                expected,
+                "{tool}"
+            );
+        }
+    }
+
+    /// A buyer may compress a body before signing; preparation decodes it so
+    /// the seller reads the model and cap from plain JSON.
+    #[cfg(feature = "usage")]
+    #[test]
+    fn prepare_decodes_a_compressed_body_and_refuses_an_unknown_encoding() {
+        let terms = resource(vec![chat()]);
+        let body = br#"{"max_tokens":4}"#;
+        let mut compressed = request("/v1/chat/completions", &[json()], "");
+        compressed
+            .headers
+            .push(("content-encoding".into(), "zstd".into()));
+        compressed.body_base64 = base64::engine::general_purpose::STANDARD
+            .encode(zstd::stream::encode_all(body.as_slice(), 1).unwrap());
+        let mut prepared = compressed.clone();
+        assert_eq!(terms.prepare(&mut prepared).map(|s| s.output_cap), Ok(4));
+        assert!(
+            prepared
+                .headers
+                .iter()
+                .all(|(name, _)| name != "content-encoding")
+        );
+        // A signed compressed body is not plain JSON.
+        assert_eq!(terms.select(&compressed), Err(TemplateError::Headers));
+        compressed.headers[1].1 = "unknown".into();
+        let before = compressed.clone();
+        assert_eq!(
+            terms.prepare(&mut compressed),
+            Err(TemplateError::Malformed)
+        );
+        assert_eq!(compressed, before);
+    }
+}

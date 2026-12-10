@@ -21,12 +21,15 @@ first a backend in the configuration (local, grant or paid; a model package
 then runs there), else a paired contact (a remote Compute grant). A Fetch grant
 uses `NAME@CONTACT`, checked against the models in its signed offer; a grant
 backend with Fetch resources is checked the same way. When the grant's HTTP
-resource declares its vendor protocol (`dialect`), the model is served on all
-four text APIs: the gateway writes each request in the vendor's protocol and
+resource has operations that list wire formats (`formats`), the model is served
+on all four text APIs: the gateway sends a request in the client's own format
+when an operation accepts it, else writes it in the first listed format, and
 reads the signed vendor response back, refusing before anything is sent what
-that protocol cannot express (such as encrypted reasoning for Chat
-Completions). A resource's `quirks` name where its vendor departs from the
-protocol: `no-namespaces` sends namespaced tools under flat `NS__NAME` names. A paid backend serves
+that format cannot express (such as encrypted reasoning for Chat
+Completions). A request in the client's own format still gets the operation's
+preparation, such as asking for usage on a streamed Chat request. An operation's
+`quirks` name where its vendor departs from the format: `no-namespaces` sends
+namespaced tools under flat `NS__NAME` names. A paid backend serves
 other model names on the Fetch routes its provider's quote offers.
 Import contacts and access with `hellas pair … --name CONTACT`. The gateway
 verifies Apple providers against the built-in Gate app ID by default.

@@ -22,21 +22,44 @@ pub fn route(presentation: Presentation) -> Route {
         presentation,
     }
 }
+/// An untranslated HTTP route at `path` across `backends`, keyed by
+/// `model` when named.
+pub fn http_route(backends: &[&str], path: &str, model: Option<&str>) -> Route {
+    let target = crate::HttpTarget {
+        service: "test".into(),
+        method: "test".into(),
+        route: crate::HttpRoute {
+            path: path.into(),
+            method: "POST".into(),
+            url: format!("https://example.com{path}"),
+            tls: None,
+            headers: vec![],
+            max_response_bytes: 4096,
+            models: model.map(|model| vec![model.into()]),
+            operation: None,
+        },
+        formats: vec![],
+    };
+    Route {
+        backends: backends.iter().map(|id| (*id).into()).collect(),
+        presentation: Presentation::Http {
+            targets: backends
+                .iter()
+                .map(|id| ((*id).into(), target.clone()))
+                .collect(),
+        },
+    }
+}
 pub fn selection(work: Arc<dyn WorkExecutionBackend>) -> Selection {
     let routing = Routing::new(
-        vec![route(Presentation::Responses {
-            service: "test".into(),
-            method: "test".into(),
-            models: vec![],
-            overrides: Default::default(),
-        })],
+        vec![http_route(&["test"], "/v1/test", None)],
         work,
         Default::default(),
     )
     .unwrap();
     routing
         .select(
-            crate::responses_fetch::PATH,
+            "/v1/test",
             "POST",
             Default::default(),
             None,

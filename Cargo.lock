@@ -3663,8 +3663,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "futures",
- "hellas-adaptors",
  "hellas-admission",
  "hellas-attestation",
  "hellas-auth",
@@ -3672,6 +3672,7 @@ dependencies = [
  "hellas-chain",
  "hellas-channel",
  "hellas-executor",
+ "hellas-fetch",
  "hellas-kernel",
  "hellas-private",
  "hellas-providers",

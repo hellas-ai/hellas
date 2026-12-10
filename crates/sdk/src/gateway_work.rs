@@ -7,7 +7,7 @@ use crate::grant_client::GrantClientError;
 use crate::job::{Job, JobError, JobInput};
 use futures::{future::BoxFuture, stream::BoxStream};
 use hellas_authority::model::grant::records::GrantPolicy;
-use hellas_authority::model::grant::resource::HttpResource;
+use hellas_fetch::HttpResource;
 use hellas_fetch::http::HttpFetchRequest;
 use hellas_gateway::{
     ComputeEvent, PaymentRequired, WorkEvent, WorkExecutionBackend, WorkFetchRequest,
@@ -15,7 +15,6 @@ use hellas_gateway::{
 };
 use hellas_rpc::output::OutputEvent;
 use hellas_rpc::protocol::invocation::output::{ArtifactChunk, ArtifactPrefix, InvocationOutput};
-use hellas_rpc::protocol::invocation::responses::ResponsesResource;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchRoutePolicy};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -397,21 +396,9 @@ impl WorkRequest {
         let mut admitted = None;
         let mut refusal = None;
         for contract in contracts {
-            let body = match (contract.schema(), terms) {
-                (
-                    hellas_rpc::FetchSchema::HttpV1,
-                    RequestTerms {
-                        http: Some(http), ..
-                    },
-                ) => repair(http, &request.body)?,
-                (
-                    hellas_rpc::FetchSchema::StatelessResponsesV1,
-                    RequestTerms {
-                        responses: Some(responses),
-                        ..
-                    },
-                ) => with_output_cap(responses, &request.body)?,
-                _ => request.body.clone(),
+            let body = match terms.http {
+                Some(http) => repair(http, &request.body)?,
+                None => request.body.clone(),
             };
             let input = JobInput::Fetch {
                 contract,
@@ -437,59 +424,29 @@ impl WorkRequest {
 }
 
 /// The resource terms a recipient completes its request under before it
-/// signs it.
+/// signs it: the operations a grant or paid offer signs into its policy.
 #[derive(Clone, Copy, Default)]
 pub struct RequestTerms<'a> {
     pub http: Option<&'a HttpResource>,
-    pub responses: Option<&'a ResponsesResource>,
 }
 impl<'a> RequestTerms<'a> {
-    pub fn grant(policy: &'a GrantPolicy) -> Self {
+    pub fn of(policy: &'a InvocationPolicy) -> Self {
         Self {
-            http: policy.http.as_ref(),
-            responses: policy.responses.as_ref(),
-        }
-    }
-    /// A paid offer signs its Responses resource's terms into its policy.
-    pub fn paid(policy: &'a InvocationPolicy) -> Self {
-        use hellas_rpc::protocol::invocation::fetch::{SharedResource, SharedTerms};
-        let responses = policy
-            .admissions
-            .iter()
-            .find_map(|admission| match admission {
-                Admission::Fetch { admission } => match admission.resource.as_deref() {
-                    Some(SharedResource {
-                        terms: SharedTerms::Responses(responses),
-                        ..
-                    }) => Some(responses),
+            http: policy
+                .admissions
+                .iter()
+                .find_map(|admission| match admission {
+                    Admission::Fetch { admission } => admission
+                        .resource
+                        .as_deref()
+                        .map(|resource| &resource.terms),
                     _ => None,
-                },
-                _ => None,
-            });
-        Self {
-            http: None,
-            responses,
+                }),
         }
     }
 }
 
-/// A Responses body that names no output cap asks for the resource's signed
-/// cap. A body that names one is sent as written; the provider checks it
-/// against the same cap and refuses a larger one.
-fn with_output_cap(resource: &ResponsesResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
-    let mut request: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(body).map_err(|e| JobError::Invalid(e.to_string()))?;
-    if request.contains_key("max_output_tokens") {
-        return Ok(body.to_vec());
-    }
-    request.insert(
-        "max_output_tokens".into(),
-        resource.max_output_tokens.into(),
-    );
-    Ok(serde_json::to_vec(&request)?)
-}
-
-/// An HTTP body completed under the granted resource's template.
+/// An HTTP body completed under the operation it matches.
 fn repair(resource: &HttpResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
     let mut request =
         HttpFetchRequest::decode(body).map_err(|e| JobError::Invalid(e.to_string()))?;
@@ -812,7 +769,7 @@ impl Backend {
             }
             BackendState::Grant(grant) => (
                 &grant.policy.invocation_policy,
-                RequestTerms::grant(&grant.policy),
+                RequestTerms::of(&grant.policy.invocation_policy),
                 grant.options.target.trust().required_assurance,
                 0,
                 false,
@@ -821,7 +778,7 @@ impl Backend {
                 let policy = paid.policy.as_ref().ok_or(ExecutionError::Identity)?;
                 (
                     policy,
-                    RequestTerms::paid(policy),
+                    RequestTerms::of(policy),
                     paid.options.assurance,
                     paid.options.expected_price,
                     true,
@@ -855,159 +812,108 @@ pub fn grant_routes(
     id: &str,
     model: Option<&str>,
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
-    offered_routes(
-        &policy.paid_invocation_policy(),
-        policy.http.as_ref(),
-        id,
-        model,
-    )
+    offered_routes(&policy.invocation_policy, id, model)
 }
 
-/// Gateway routes for an offered Fetch policy, carried by a grant's access
-/// bundle or a paid provider's quote. A path's model allow-list keys its
-/// route; a path without one serves `model` as named. A resource that
-/// declares its vendor protocol is one route serving every text protocol.
+/// Gateway routes for an offered resource, carried by a grant's access
+/// bundle or a paid provider's quote. The operations that accept a wire
+/// format form one route serving every text protocol; each other operation
+/// is its own route. A route's models key it; one that names none serves
+/// `model` as named. An operation whose path has a segment has no route.
 pub fn offered_routes(
     policy: &InvocationPolicy,
-    resource: Option<&hellas_authority::model::grant::resource::HttpResource>,
     id: &str,
     model: Option<&str>,
 ) -> Result<Vec<hellas_gateway::Route>, WorkGatewayError> {
-    use hellas_rpc::protocol::invocation::fetch::SharedTerms;
-    let offered = |schema| {
-        policy
-            .admissions
-            .iter()
-            .filter_map(move |entry| match entry {
-                Admission::Fetch { admission } if admission.contract.schema() == schema => {
-                    match (&admission.route, admission.resource.as_deref()) {
-                        (FetchRoutePolicy::SealedRoute { service, method }, Some(resource)) => {
-                            Some((service, method, &resource.terms))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-    };
-    let mut http = offered(hellas_rpc::FetchSchema::HttpV1);
-    if let Some(first @ (service, method, terms)) = http.next() {
-        let SharedTerms::Http(template) = terms else {
-            return Err(WorkGatewayError::Unsupported);
-        };
-        if http.any(|other| other != first) {
-            return Err(rejected(std::io::Error::other(
-                "the HTTP resource seals no one route",
-            )));
-        }
-        let route = |path: &String, verb: &String| hellas_gateway::HttpRoute {
-            path: http_route_path(path).into(),
-            method: verb.clone(),
-            url: format!("{}{}", template.origin, path),
-            tls: template.tls.clone(),
-            headers: vec![],
-            max_response_bytes: template.max_response_bytes,
-            models: resource
-                .and_then(|http| http.model_policy.as_ref())
-                .and_then(|policies| policies.iter().find(|policy| policy.path == *path))
-                .map(|policy| policy.models.clone()),
-        };
-        let (routes, seller) = match resource.and_then(seller) {
-            Some((seller, suffix)) => {
-                let path = template
-                    .paths
-                    .iter()
-                    .find(|path| path.ends_with(suffix))
-                    .ok_or_else(|| {
-                        rejected(std::io::Error::other(
-                            "the HTTP resource lists no path for its protocol",
-                        ))
-                    })?;
-                (vec![route(path, &"POST".into())], Some(seller))
+    let mut offered = policy.admissions.iter().filter_map(|entry| match entry {
+        Admission::Fetch { admission } => match (&admission.route, admission.resource.as_deref()) {
+            (FetchRoutePolicy::SealedRoute { service, method }, Some(resource)) => {
+                Some((service, method, &resource.terms))
             }
-            None => (
-                template
-                    .paths
-                    .iter()
-                    .flat_map(|path| template.methods.iter().map(move |verb| route(path, verb)))
-                    .collect(),
-                None,
-            ),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(first @ (service, method, terms)) = offered.next() else {
+        return Ok(vec![]);
+    };
+    if offered.any(|other| other != first) {
+        return Err(rejected(std::io::Error::other(
+            "the HTTP resource seals no one route",
+        )));
+    }
+    let route = |operation: &hellas_fetch::resource::Operation| {
+        let mut route = hellas_gateway::HttpRoute {
+            path: http_route_path(&operation.path).into(),
+            method: operation.method.clone(),
+            url: format!("{}{}", terms.origin, operation.path),
+            tls: terms.tls.clone(),
+            headers: vec![],
+            max_response_bytes: operation.max_response_bytes,
+            models: operation.models.clone(),
+            operation: Some(operation.clone()),
         };
-        return Ok(routes
-            .into_iter()
-            .filter_map(|mut route| {
-                if let Some(name) = model {
-                    match &mut route.models {
-                        Some(models) => {
-                            models.retain(|m| m == name);
-                            if models.is_empty() {
-                                return None;
-                            }
-                        }
-                        None => route.models = Some(vec![name.into()]),
+        // A bodiless request names no model to key it by.
+        if let Some(name) = model.filter(|_| operation.max_request_body_bytes > 0) {
+            match &mut route.models {
+                Some(models) => {
+                    models.retain(|m| m == name);
+                    if models.is_empty() {
+                        return None;
                     }
                 }
-                Some(route)
-            })
-            .map(|route| hellas_gateway::Route {
-                backends: vec![id.into()],
-                presentation: hellas_gateway::Presentation::Http {
-                    targets: [(
-                        id.into(),
-                        hellas_gateway::HttpTarget {
-                            service: service.clone(),
-                            method: method.clone(),
-                            route,
-                            seller,
-                        },
-                    )]
-                    .into(),
-                },
-            })
-            .collect());
-    }
-    let mut responses = offered(hellas_rpc::FetchSchema::StatelessResponsesV1);
-    let Some((service, method, terms)) = responses.next() else {
-        return Ok(vec![]);
+                None => route.models = Some(vec![name.into()]),
+            }
+        }
+        Some(route)
     };
-    let SharedTerms::Responses(resource) = terms else {
-        return Err(WorkGatewayError::Unsupported);
-    };
-    if responses.next().is_some() {
-        return Err(WorkGatewayError::Unsupported);
-    }
-    if model.is_some_and(|name| name != resource.model) {
-        return Ok(vec![]);
-    }
-    Ok(vec![hellas_gateway::Route {
+    let target = |route: hellas_gateway::HttpRoute, formats| hellas_gateway::Route {
         backends: vec![id.into()],
-        presentation: hellas_gateway::Presentation::Responses {
-            service: service.clone(),
-            method: method.clone(),
-            models: vec![resource.model.clone()],
-            overrides: Default::default(),
+        presentation: hellas_gateway::Presentation::Http {
+            targets: [(
+                id.into(),
+                hellas_gateway::HttpTarget {
+                    service: service.clone(),
+                    method: method.clone(),
+                    route,
+                    formats,
+                },
+            )]
+            .into(),
         },
-    }])
-}
-
-/// The protocol a gateway encodes requests in for `http`, and the end of the
-/// path that speaks it, if the resource declares one.
-fn seller(
-    http: &hellas_authority::model::grant::resource::HttpResource,
-) -> Option<(hellas_adaptors::seller::Seller, &'static str)> {
-    use hellas_adaptors::seller::{Dialect, Quirks, Seller};
-    use hellas_fetch::dialect::{Dialect as Declared, Quirk};
-    let (dialect, suffix) = match http.dialect {
-        Declared::None => return None,
-        Declared::OpenaiChat => (Dialect::OpenaiChat, "/chat/completions"),
-        Declared::OpenaiResponses => (Dialect::OpenaiResponses, "/responses"),
-        Declared::AnthropicMessages => (Dialect::AnthropicMessages, "/messages"),
     };
-    let quirks = Quirks {
-        no_namespaces: http.quirks.contains(&Quirk::NoNamespaces),
-    };
-    Some((Seller { dialect, quirks }, suffix))
+    let formats: Vec<_> = terms
+        .operations
+        .iter()
+        .flat_map(|operation| {
+            operation
+                .formats
+                .iter()
+                .map(move |dialect| (operation, *dialect))
+        })
+        .filter_map(|(operation, dialect)| {
+            Some(hellas_gateway::Format {
+                seller: hellas_adaptors::seller::Seller {
+                    dialect,
+                    quirks: operation.quirks.clone(),
+                },
+                route: route(operation)?,
+            })
+        })
+        .collect();
+    let mut routes = vec![];
+    if let Some(first) = formats.first() {
+        routes.push(target(first.route.clone(), formats));
+    }
+    for operation in &terms.operations {
+        if operation.formats.is_empty()
+            && !operation.path.contains('{')
+            && let Some(route) = route(operation)
+        {
+            routes.push(target(route, vec![]));
+        }
+    }
+    Ok(routes)
 }
 
 /// Versioned model APIs have the same local path regardless of upstream prefix.
@@ -1514,7 +1420,7 @@ impl Backend {
                     };
                     let input = request.admitted(
                         policy,
-                        RequestTerms::paid(policy),
+                        RequestTerms::of(policy),
                         options.assurance,
                         true,
                     )?;

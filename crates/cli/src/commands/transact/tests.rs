@@ -280,25 +280,6 @@ fn fetch_runs_only_under_a_contract_the_buyer_names() {
         fetch_args(&["--contract", &http]).contract().unwrap(),
         hellas_rpc::FetchContract::http().unwrap()
     );
-    let responses = root.path().join("responses.json");
-    std::fs::write(
-        &responses,
-        serde_json::to_vec(
-            &hellas_rpc::FetchContract::new(
-                "openai-responses-0.0.6",
-                hellas_rpc::FetchSchema::StatelessResponsesV1,
-                "openai-responses-driver-0.0.3",
-                hellas_rpc::protocol::fetch_contract::FetchEgress::FixedHttps(
-                    "https://api.openai.com/v1/responses".into(),
-                ),
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let responses = responses.display().to_string();
-    assert!(fetch_args(&["--contract", &responses]).contract().is_err());
     let missing = root.path().join("missing.json").display().to_string();
     assert!(fetch_args(&["--contract", &missing]).contract().is_err());
 }

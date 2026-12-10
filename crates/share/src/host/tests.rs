@@ -1,14 +1,12 @@
 use super::*;
 use hellas_authority::model::grant::budget::*;
-use hellas_executor::{FetchProvider, FetchProviderFuture, PreparedFetchRequest};
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use hellas_rpc::ProviderEnrollmentBundle;
 use hellas_sdk::daemon::{Core, testing::Daemon};
 use hellas_sdk::daemon_config::{BackendKind, Document, Listener};
 use hellas_sdk::{
-    FetchRoute, FetchRouteEntry, FetchRoutePolicy, FetchRouteRegistry, NodeIdentity, RootProver,
-    grant_client::UnpinnedOffer,
+    FetchRoute, FetchRouteRegistry, NodeIdentity, RootProver, grant_client::UnpinnedOffer,
 };
 use std::sync::Arc;
 use std::{
@@ -27,32 +25,6 @@ impl RootProver for UnusedRoot {
         _: hellas_auth::Digest,
     ) -> hellas_attestation::RootProofFuture<'a> {
         Box::pin(async move { panic!("software Open must sign with the producer, not the root") })
-    }
-}
-
-struct TlsResponses {
-    client: reqwest::Client,
-    url: reqwest::Url,
-}
-impl FetchProvider for TlsResponses {
-    fn execution_environment(&self) -> hellas_rpc::ContentId {
-        hellas_adaptors::openai::responses::fetch::responses_contract()
-            .unwrap()
-            .manifest_id()
-    }
-    fn run(&self, request: PreparedFetchRequest) -> FetchProviderFuture<'_> {
-        Box::pin(async move {
-            hellas_providers::execute_responses_request(
-                &self.client,
-                self.url.clone(),
-                "fixture-secret",
-                request.body.as_bytes().to_vec(),
-                &request.idempotency_key(),
-                "TLS fixture",
-                std::sync::Arc::new(context()),
-            )
-            .await
-        })
     }
 }
 
@@ -84,7 +56,8 @@ enum UpstreamMode {
     Held(HeldUpstream),
 }
 struct TlsFixture {
-    provider: Arc<TlsResponses>,
+    origin: String,
+    roots: hellas_fetch::HttpTrustRoots,
     calls: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -96,17 +69,16 @@ impl Drop for TlsFixture {
 async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
     let (ca, acceptor) = hellas_providers::test_support::private_ca_acceptor();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "https://localhost:{}/v1/responses",
+    let origin = format!(
+        "https://localhost:{}",
         listener.local_addr().unwrap().port()
-    )
-    .parse()
-    .unwrap();
-    let client = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_der(ca.as_ref().der()).unwrap())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    );
+    let roots = hellas_fetch::HttpTrustRoots::Certificates {
+        der_base64: vec![base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            ca.as_ref().der(),
+        )],
+    };
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let task = tokio::spawn(async move {
@@ -120,7 +92,6 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
             let headers = String::from_utf8(headers).unwrap().to_lowercase();
             assert!(headers.starts_with("post /v1/responses "));
             assert!(headers.contains("authorization: bearer fixture-secret\r\n"));
-            assert!(headers.contains("idempotency-key:"));
             let length: usize = headers
                 .lines()
                 .find_map(|h| h.strip_prefix("content-length: "))
@@ -154,7 +125,8 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
         }
     });
     TlsFixture {
-        provider: Arc::new(TlsResponses { client, url }),
+        origin,
+        roots,
         calls,
         task,
     }
@@ -201,16 +173,27 @@ impl ShareFixtureBuilder {
         let upstream = tls_fixture(self.upstream).await;
         let content = hellas_channel::test_support::channel::content_store(root.path()).await;
         content.finish_recovery().await.unwrap();
-        let document = share_document("fixture").unwrap();
+        let document = share_document("fixture-secret", &upstream.origin, &upstream.roots).unwrap();
         let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
         let mut routes = FetchRouteRegistry::new();
-        routes.register(FetchRoute::new("openai", "responses"), FetchRouteEntry::new(
-            upstream.provider.clone(),
-            Arc::new(hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new().unwrap()),
-            FetchRoutePolicy::default(),
-        ).unwrap()).unwrap();
+        let entry = hellas_providers::HttpProviderConfig {
+            allowed_hosts: vec!["localhost".into()],
+            plain_http_hosts: vec![],
+            allow_private_addresses: true,
+            credentials: vec![hellas_providers::HttpCredentialConfig {
+                origin: upstream.origin.clone(),
+                trust_roots: Some(upstream.roots.clone()),
+                header_name: "authorization".into(),
+                source: hellas_providers::HttpSecretConfig::bearer("fixture-secret".into()),
+            }],
+        }
+        .into_entry(context())
+        .unwrap();
+        routes
+            .register(FetchRoute::new("openai", "fetch"), entry)
+            .unwrap();
         let now = hellas_channel::test_support::now();
-        let mut allowance = Allowance::responses(ALLOWANCE, FRIEND);
+        let mut allowance = Allowance::chat(ALLOWANCE, FRIEND);
         allowance.definition.policies = configuration.resources().to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
         let location = StoreLocation::for_test(root.path());
@@ -448,20 +431,42 @@ fn software_enrollment(identity: &NodeIdentity) -> ProviderEnrollmentBundle {
     )
 }
 
-fn share_document(key: &str) -> anyhow::Result<Document> {
+fn share_document(
+    key: &str,
+    origin: &str,
+    roots: &hellas_fetch::HttpTrustRoots,
+) -> anyhow::Result<Document> {
     use hellas_auth::authority::ResourceId;
-    use hellas_sdk::daemon_config::ResourceKind;
+    use hellas_sdk::daemon_config::{Credential, ResourceKind};
     let account = ResourceId(hellas_auth::Digest::hash(b"test account"));
     let mut document = Document {
         machine: Some(unlimited()),
         budgets: vec![(account, unlimited())],
         ..Default::default()
     };
-    ResponsesUpstream {
+    let mut operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/responses",
+        hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+            max_output_tokens: 8,
+        },
+        16 * 1024,
+    );
+    operation.replace = vec!["authorization".into()];
+    operation.models = Some(vec!["fixture".into()]);
+    SharedUpstream {
         service: "openai".into(),
-        method: "responses".into(),
-        upstream: Upstream::OpenaiResponses {
-            secret: Some(key.into()),
+        method: "fetch".into(),
+        upstream: Upstream::Http {
+            allowed_hosts: vec!["localhost".into()],
+            plain_http_hosts: vec![],
+            allow_private_addresses: true,
+            credentials: vec![Credential {
+                trust_roots: roots.clone(),
+                origin: origin.into(),
+                header_name: "authorization".into(),
+                source: hellas_providers::HttpSecretConfig::bearer(key.into()),
+            }],
+            resource: None,
         },
         max_in_flight: 2.try_into()?,
     }
@@ -472,9 +477,15 @@ fn share_document(key: &str) -> anyhow::Result<Document> {
             backend: "openai".into(),
             resource: ResourceId(hellas_auth::Digest::hash(b"test resource")),
             account,
-            kind: ResourceKind::Responses {
-                responses: responses_resource(),
-                limits: Default::default(),
+            kind: ResourceKind::Http {
+                http: hellas_fetch::HttpResource {
+                    origin: origin.into(),
+                    tls: Some(hellas_fetch::HttpTls {
+                        roots: roots.clone(),
+                        spki_sha256: vec![],
+                    }),
+                    operations: vec![operation],
+                },
             },
             config_change: Default::default(),
             rates: pricing().rates,
@@ -484,31 +495,25 @@ fn share_document(key: &str) -> anyhow::Result<Document> {
     Ok(document)
 }
 #[test]
-fn shared_document_requires_a_valid_key_and_redacts_it_from_the_echo() {
-    assert!(share_document("").is_err());
-    let document = share_document("fixture").unwrap();
+fn a_shared_document_redacts_its_key_from_the_echo() {
+    let document = share_document(
+        "fixture",
+        "https://api.openai.com",
+        &hellas_fetch::HttpTrustRoots::WebPki,
+    )
+    .unwrap();
     let (echo, secrets) = document.redacted();
-    assert_eq!(secrets.0["openai"]["bearer"], "fixture");
+    assert_eq!(secrets.0["openai"]["0"], "fixture");
     assert_eq!(document.resources.len(), 1);
     let BackendKind::Fetch {
-        upstream: hellas_sdk::daemon_config::Upstream::OpenaiResponses { secret },
+        upstream: Upstream::Http { credentials, .. },
         ..
     } = &echo.backends["openai"].kind
     else {
-        panic!("OpenAI fetch backend")
+        panic!("HTTP fetch backend")
     };
-    assert!(secret.is_none());
+    assert!(credentials[0].source.secret.is_none());
     echo.validate().unwrap();
-}
-
-fn responses_resource() -> hellas_rpc::protocol::invocation::responses::ResponsesResource {
-    hellas_rpc::protocol::invocation::responses::ResponsesResource {
-        model: "fixture".into(),
-        max_output_tokens: 8,
-        settings: hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
-            Default::default(),
-        ),
-    }
 }
 
 fn pricing() -> hellas_admission::Pricing {
@@ -628,7 +633,6 @@ fn runtime(
 ) -> hellas_sdk::daemon::Options {
     let home = StoreLocation::for_test(root);
     hellas_sdk::daemon::Options {
-        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),

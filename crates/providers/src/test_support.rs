@@ -1,7 +1,5 @@
-//! Shared process fixtures for sealed upstream clients.
+//! Shared process fixtures for upstream clients.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-mod operator_interception;
-pub use operator_interception::rejects_operator_interception;
 
 /// A fresh private CA and a TLS acceptor serving its `localhost` leaf.
 pub fn private_ca_acceptor() -> (

@@ -57,7 +57,6 @@ async fn fixture() -> Fixture {
 fn options(f: &Fixture) -> Options {
     let home = StoreLocation::for_test(&f.directory.path().join("runtime"));
     Options {
-        open_upstream: None,
         discovery: false,
         endpoint: None,
         remote_control: Default::default(),
@@ -220,7 +219,7 @@ async fn watch_reports_configure_and_cancellation_without_echoing_keys() {
         assert!(matches!(watch.next().await.unwrap().unwrap().update, Some(watch_response::Update::Snapshot(_))));
         let mut document: Document = serde_json::from_value(serde_json::json!({
             "listeners": {}, "limits": { "requests_per_minute": 1 }, "backends": {
-                "openai": { "kind": "fetch", "max_in_flight": 2, "service": "openai", "method": "responses", "upstream": {"kind": "openai_responses", "secret": "input-only-key"} }
+                "openai": { "kind": "fetch", "max_in_flight": 2, "service": "openai", "method": "responses", "upstream": {"kind": "http", "allowed_hosts": ["api.openai.com"], "credentials": [{"origin": "https://api.openai.com", "header_name": "authorization", "secret": "input-only-key", "prefix": "Bearer "}]} }
             }
         })).unwrap();
         assert_eq!(rpc.configure(request(&document, core.watch().0.revision.0)).await.unwrap().revision, 1);
@@ -229,7 +228,7 @@ async fn watch_reports_configure_and_cancellation_without_echoing_keys() {
         assert!(matches!(serde_json::from_slice(&bytes).unwrap(), hellas_gateway::jobs::Event::Revision { revision: Revision(1) }));
         let stored = f.node.configuration().await.unwrap().unwrap();
         assert!(!stored.document.contains("input-only-key"));
-        assert_eq!(stored.secrets.0["openai"]["bearer"], "input-only-key");
+        assert_eq!(stored.secrets.0["openai"]["0"], "input-only-key");
         assert!(!serde_json::to_string(&core.watch().0).unwrap().contains("input-only-key"));
         let mut fresh = rpc.watch(WatchRequest { authorization: ROOT_GRANT.0.to_vec() }).await.unwrap();
         let Some(watch_response::Update::Snapshot(bytes)) = fresh.next().await.unwrap().unwrap().update else { panic!("initial snapshot") };
@@ -296,7 +295,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
             ("first", 5, Completion::Permits(Arc::new(Semaphore::new(0)))),
             ("second", 6, Completion::Immediate),
         ] {
-            let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+            let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
             use_http(&mut allowance.definition.policies[0], template.clone());
             let host = crate::test_support::Host::builder()
                 .with_transport_key(key)
@@ -349,6 +348,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
             );
             providers.push((host, remote));
         }
+        let operation = &template.operations[0];
         document.routes.push(hellas_gateway::Route {
             backends: vec!["first".into(), "second".into()],
             presentation: hellas_gateway::Presentation::Http {
@@ -358,18 +358,19 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
                         (
                             id.into(),
                             hellas_gateway::HttpTarget {
-                                service: "openai".into(),
-                                method: "responses".into(),
+                                service: "http".into(),
+                                method: "fetch".into(),
                                 route: hellas_gateway::HttpRoute {
-                                    path: template.paths[0].clone(),
+                                    path: operation.path.clone(),
                                     method: "POST".into(),
-                                    url: format!("{}{}", template.origin, template.paths[0]),
+                                    url: format!("{}{}", template.origin, operation.path),
                                     tls: template.tls.clone(),
                                     headers: vec![],
-                                    max_response_bytes: template.max_response_bytes,
+                                    max_response_bytes: operation.max_response_bytes,
                                     models: None,
+                                    operation: Some(operation.clone()),
                                 },
-                                seller: None,
+                                formats: vec![],
                             },
                         )
                     })
@@ -394,7 +395,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
         let url = format!(
             "http://{}{}",
             core.http_addresses()["api"],
-            template.paths[0]
+            operation.path
         );
         let send = || {
             let url = url.clone();
@@ -403,7 +404,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
                 let response = reqwest::Client::new()
                     .post(url)
                     .bearer_auth(bearer)
-                    .json(&serde_json::json!({"messages":[], "max_tokens":6, "stream":false}))
+                    .json(&serde_json::json!({"model":"fixture", "messages":[], "max_tokens":6, "stream":false}))
                     .send()
                     .await
                     .unwrap();
@@ -753,22 +754,8 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
         )
         .unwrap();
     document.add_upstream_model("model", "api").unwrap();
-    let http = hellas_authority::model::grant::resource::HttpResource {
-        queries: Default::default(),
-        origin: "https://api.example".into(),
-        paths: vec!["/v1/responses".into()],
-        methods: vec!["POST".into()],
-        account_backed: true,
-        tls: Some(hellas_fetch::HttpTls {
-            roots: hellas_fetch::HttpTrustRoots::WebPki,
-            spki_sha256: vec![],
-        }),
-        dialect: hellas_fetch::dialect::Dialect::None,
-        quirks: Default::default(),
-        max_output_tokens: 0,
-        max_response_bytes: 1 << 20,
-        model_policy: None,
-    };
+    let mut http = hellas_authority::test_support::unmetered_resource("https://api.example");
+    http.operations[0].path = "/v1/responses".into();
     document.resources.push(crate::daemon_config::Resource::new(
         "model".into(),
         "api".into(),

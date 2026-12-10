@@ -69,7 +69,7 @@ pub enum NodeStoreError {
     #[error("admission refused: {}", .0.why)]
     Refused(hellas_admission::Refusal),
     #[error(transparent)]
-    Resource(#[from] hellas_fetch::template::TemplateError),
+    Resource(#[from] hellas_fetch::resource::TemplateError),
     #[error(transparent)]
     Input(#[from] hellas_channel::model::work::PaidWorkError),
     #[error(transparent)]

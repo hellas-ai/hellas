@@ -23,7 +23,7 @@ pub enum FetchRoutePolicy {
     SealedRoute {
         /// The signed `service` component, e.g. `openai`.
         service: String,
-        /// The signed `method` component, e.g. `responses`.
+        /// The signed `method` component, e.g. `fetch`.
         method: String,
     },
     /// Caller-signed HTTPS URLs under the generic HTTP manifest. Host and
@@ -217,21 +217,36 @@ pub struct FetchAdmission {
     pub resource: Option<Box<SharedResource>>,
 }
 
-/// A resource's identity and request terms committed by a paid offer, so a
-/// buyer is held to the same model, cap, origin and paths as a friend.
+/// A resource's identity and signed terms. A grant and a paid offer carry
+/// the same terms, so a buyer is held to the same operations as a friend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedResource {
     #[serde(with = "resource_id")]
     pub resource: hellas_auth::authority::ResourceId,
-    pub terms: SharedTerms,
+    pub terms: hellas_fetch::HttpResource,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SharedTerms {
-    Responses(super::responses::ResponsesResource),
-    Http(hellas_fetch::HttpTemplate),
+/// What admission authorised for dispatch: the one resource operation the
+/// signed request matched. Generic egress has none, so it can never resolve
+/// a seller credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchAuthority {
+    pub resource: hellas_auth::authority::ResourceId,
+    pub operation: usize,
+    /// The seller's credential headers this request may carry.
+    pub replace: Vec<String>,
+    pub profile: Option<hellas_fetch::profile::Profile>,
+    /// The output tokens the request may generate; zero when unmetered.
+    pub output_cap: u64,
+}
+
+/// A signed Fetch request its admission accepted, and what it authorised.
+#[cfg(feature = "fetch")]
+#[derive(Clone, Debug)]
+pub struct Admitted {
+    pub input: crate::fetch::FetchInput,
+    pub authority: Option<FetchAuthority>,
 }
 
 // One canonical spelling survives the internally tagged admission's serde buffer.
@@ -253,25 +268,13 @@ impl FetchAdmission {
     pub fn validate(&self) -> Result<(), CanonicalDecodeError> {
         self.limits.validate()?;
         if let Some(resource) = &self.resource {
-            let schema = match resource.terms {
-                SharedTerms::Responses(_) => crate::FetchSchema::StatelessResponsesV1,
-                SharedTerms::Http(_) => crate::FetchSchema::HttpV1,
-            };
-            if self.contract.schema() != schema
-                || !matches!(self.route, FetchRoutePolicy::SealedRoute { .. })
-            {
-                return Err(error(
-                    "a shared resource requires a sealed route of its own schema",
-                ));
+            if !matches!(self.route, FetchRoutePolicy::SealedRoute { .. }) {
+                return Err(error("a shared resource requires a sealed route"));
             }
-            match &resource.terms {
-                SharedTerms::Responses(terms) => terms.validate(),
-                #[cfg(feature = "fetch")]
-                SharedTerms::Http(terms) => terms.validate(),
-                #[cfg(not(feature = "fetch"))]
-                SharedTerms::Http(_) => return Err(error("Fetch support is disabled")),
-            }
-            .map_err(|e| error(e.to_string()))?;
+            resource
+                .terms
+                .validate()
+                .map_err(|e| error(e.to_string()))?;
         }
         FetchRoutePolicy::from_canonical_body_bytes(&self.route.canonical_body_bytes())?;
         Ok(())
@@ -353,7 +356,7 @@ pub fn validate_input(
     admission: &FetchAdmission,
     max_output_bytes: u64,
     caller: &hellas_auth::PublicKey,
-) -> Result<crate::fetch::FetchInput, CanonicalDecodeError> {
+) -> Result<Admitted, CanonicalDecodeError> {
     admission.validate()?;
     if prepared.canonical_bytes()?.len() > admission.limits.max_encoded_prepared_input as usize {
         return Err(error("Fetch prepared input exceeds limit"));
@@ -368,8 +371,7 @@ pub(super) fn check_request(
     admission: &FetchAdmission,
     max_output_bytes: u64,
     caller: &hellas_auth::PublicKey,
-) -> Result<crate::fetch::FetchInput, CanonicalDecodeError> {
-    use crate::{FetchEgress, FetchSchema};
+) -> Result<Admitted, CanonicalDecodeError> {
     let parameters = Parameters::from_canonical_bytes(prepared.input.parameters.as_bytes())?;
     if parameters.contract != admission.contract
         || parameters.contract.manifest_id() != prepared.request.execution_environment
@@ -403,38 +405,30 @@ pub(super) fn check_request(
     {
         return Err(error("Fetch signed route is not admitted"));
     }
-    match admission.resource.as_ref().map(|resource| &resource.terms) {
-        Some(SharedTerms::Responses(terms)) => {
-            terms
-                .matches(input.body.as_bytes())
+    let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
+        .map_err(|e| error(e.to_string()))?;
+    let authority = match &admission.resource {
+        Some(resource) => {
+            let selected = resource
+                .terms
+                .select(&request)
                 .map_err(|e| error(e.to_string()))?;
+            let operation = &resource.terms.operations[selected.operation];
+            Some(FetchAuthority {
+                resource: resource.resource,
+                operation: selected.operation,
+                replace: operation.replace.clone(),
+                profile: operation.profile.clone(),
+                output_cap: selected.output_cap,
+            })
         }
-        Some(SharedTerms::Http(terms)) => {
-            let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
-                .map_err(|e| error(e.to_string()))?;
-            terms.matches(&request).map_err(|e| error(e.to_string()))?;
-        }
-        None => {}
-    }
-    if parameters.contract.schema() == FetchSchema::HttpV1 {
-        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
-            .map_err(|e| error(e.to_string()))?;
-        if let FetchEgress::FixedHttps(endpoint) = parameters.contract.egress()
-            && request.url != *endpoint
-        {
-            return Err(error("Fetch request differs from the contract endpoint"));
-        }
-    }
+        None => None,
+    };
     if let FetchRoutePolicy::OpenFetch {
         require_spki_pin,
         allowed_hosts,
     } = &admission.route
     {
-        if parameters.contract.schema() != FetchSchema::HttpV1 {
-            return Err(error("open Fetch requires the HTTPS schema"));
-        }
-        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
-            .map_err(|e| error(e.to_string()))?;
         let url = request.parsed_url().map_err(|e| error(e.to_string()))?;
         if (*require_spki_pin
             && request
@@ -452,7 +446,7 @@ pub(super) fn check_request(
             return Err(error("Fetch response bound exceeds deliverable output"));
         }
     }
-    Ok(input)
+    Ok(Admitted { input, authority })
 }
 
 pub const RESPONSE_EVENTS: &str = "response.events";
@@ -608,16 +602,14 @@ pub fn validate_output(
     ) {
         return Err(error("cancelled Fetch is not a successful result"));
     }
-    if admission.contract.schema() == crate::FetchSchema::HttpV1 {
-        let input_artifact = &prepared.input.artifacts[0];
-        let input_events: Vec<crate::InputEventEnvelope> =
-            crate::protocol::value::decode_canonical_dag_cbor(input_artifact.bytes.as_bytes())?;
-        let input =
-            crate::fetch::verify_input_events(&input_events).map_err(|e| error(e.to_string()))?;
-        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
-            .map_err(|e| error(e.to_string()))?;
-        crate::http_fetch::HttpFetchResponse::from_output(&request, &response)
-            .map_err(|e| error(e.to_string()))?;
-    }
+    let input_artifact = &prepared.input.artifacts[0];
+    let input_events: Vec<crate::InputEventEnvelope> =
+        crate::protocol::value::decode_canonical_dag_cbor(input_artifact.bytes.as_bytes())?;
+    let input =
+        crate::fetch::verify_input_events(&input_events).map_err(|e| error(e.to_string()))?;
+    let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
+        .map_err(|e| error(e.to_string()))?;
+    crate::http_fetch::HttpFetchResponse::from_output(&request, &response)
+        .map_err(|e| error(e.to_string()))?;
     Ok(())
 }

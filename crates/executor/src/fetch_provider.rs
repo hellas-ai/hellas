@@ -54,6 +54,8 @@ pub struct FetchCall {
     pub body: JsonBytes,
     /// Commitment over the complete caller-signed input transcript.
     pub input_commitment: InputCommitment,
+    /// Seller credential headers admission authorised for this request.
+    pub replace: Vec<String>,
 }
 
 impl FetchCall {
@@ -68,7 +70,15 @@ impl FetchCall {
             method: method.into(),
             body,
             input_commitment,
+            replace: Vec::new(),
         }
+    }
+
+    /// The seller credential headers the matched operation names.
+    #[must_use]
+    pub fn with_replace(mut self, replace: Vec<String>) -> Self {
+        self.replace = replace;
+        self
     }
 }
 
@@ -81,6 +91,9 @@ pub struct PreparedFetchRequest {
     pub method: String,
     pub body: JsonBytes,
     input_commitment: InputCommitment,
+    /// The only seller credential headers the sender may resolve. Empty for
+    /// generic egress.
+    pub replace: Vec<String>,
 }
 
 impl PreparedFetchRequest {
@@ -91,6 +104,7 @@ impl PreparedFetchRequest {
             method: call.method.clone(),
             body,
             input_commitment: call.input_commitment,
+            replace: call.replace.clone(),
         }
     }
 

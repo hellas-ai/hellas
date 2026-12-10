@@ -204,50 +204,92 @@ and submits it against the observed daemon revision. Set paid policy through
 
 Each Fetch admission in a resource's `invocation_policy` carries a required
 `contract` descriptor. The descriptor selects a compiled request/result
-schema and commits the adapter, driver and egress terms. For example, the current
-`hellas-share` OpenAI Responses contract is:
+schema and commits the adapter, driver and egress terms. The only schema is
+`http_v1`; unsupported schemas deny. Its contract is:
 
 ```json
-{"adaptor":"openai-responses-0.0.6","schema":"stateless_responses_v1","driver":"openai-responses-driver-0.0.3","egress":{"fixed_https":"https://api.openai.com/v1/responses"}}
+{"adaptor":"http-0.0.1","schema":"http_v1","driver":"https-request-roots-and-spki-no-redirect-0.0.1","egress":"request_url"}
 ```
 
-Its manifest ID is `9ec0fa8abfe2ca7dd1eaae7e8463593ee24f3d6c29ec53af6d84a17ffcf631a8`.
-The supported schema names are `http_v1` and `stateless_responses_v1`;
-unsupported schemas deny. The HTTP contract uses
-`"egress":"request_url"` for the signed request's URL and, for HTTPS, TLS terms. A contract hash
-never substitutes for independently configured provider/build trust. This Responses
-driver uses bundled public roots and disables proxy inheritance, redirects and automatic
-HTTP retries. Adapter 0.0.6 forces `stream`, `store` and unobfuscated streams and
-passes every other request field and input item on unchanged; what a request may set
-is the resource's `settings`, checked at admission. It also sends the account's default
-`service_tier` whatever the request asks. Every request, whatever its settings, is
-refused if it asks for vendor storage, an earlier stored response, conversation, prompt,
-item reference or background run, refers to a file, vector store, existing container or
-connector held by the owner's account, or sets `metadata`, `user` or
-`safety_identifier`: the result depends only on the signed request and a recipient
-spends tokens and nothing else from the owner's account. An HTTP resource with
-the `openai-responses` dialect applies the same rules to the body it forwards as
-signed, which must say `"store":false` and the default service tier.
-Built-in tools that bill the owner more than tokens are refused unless the resource
-allows them (see below). Its diagnostics never contain request input. Its new manifest
-requires explicit caller approval and a new resource revision; approvals of older
-adapter or driver versions do not carry forward, so configured resources must be
-published again.
+`"egress":"request_url"` takes the URL and, for HTTPS, the TLS terms from the
+signed request. A contract hash never substitutes for independently configured
+provider/build trust. The driver disables proxy inheritance, redirects and
+automatic HTTP retries.
 
-An embedding host can configure an `external_responses` upstream with a
-`stateless_responses_v1` contract and set `daemon::Options::open_upstream`.
-The callback receives the configured service and method as a `FetchRoute` and
-the exact `FetchContract`. It selects its own trusted implementation and
-credentials for that route and returns a `FetchRouteEntry`. The daemon checks
-the provider and adaptor binding against the contract before serving requests.
+A shared or sold HTTP resource (`kind.http`) signs one destination and its
+operations. `origin` is the scheme, host and port; `tls` is present exactly when
+it is HTTPS (see [HTTPS Fetch](../crates/providers/HTTPS.md)). `operations` is an
+ordered list of at most 32. Each operation binds:
+
+| Field | Meaning |
+|---|---|
+| `method`, `path` | The method and an exact path; one `{segment}` may stand for one path segment. |
+| `queries` | Exact serialized queries; without any, a request has no query. |
+| `max_request_body_bytes`, `max_response_bytes` | Body and response caps. A request may ask for less response; a metered one must ask for exactly the cap, so it cannot cut usage off. |
+| `headers` | The only headers a request may carry, each at most once: `name`, `values` (`"any"`, `{"one_of":[…]}` or `{"list_of":[…]}`, a comma-separated list of allowed items each named once) and `required`. |
+| `replace` | Headers the seller sets from its own credentials (at most eight). A request may not carry them. |
+| `formats`, `quirks` | The wire formats a buyer may encode the body in (`openai-chat`, `openai-responses`, `anthropic-messages`) and where the vendor departs from them (`no-namespaces`). They tell a buyer how to prepare a request; they do not change the bill. |
+| `models` | Exact model names a JSON body's `model` may name. |
+| `profile` | The seller's only vendor-aware reader of the exchange (below). Without one the operation is priced per request. |
+
+No two operations may admit the same request, so the final signed bytes match
+exactly one operation, on the buyer's side and the seller's. Framing,
+hop-by-hop and forwarding headers and `x-hellas-*` are reserved: no operation
+lists or replaces them. Headers are lowercase.
+
+A `profile` is a versioned name, tagged by `kind`:
+
+| `kind` | Operation | Reads |
+|---|---|---|
+| `openai-chat-v1`, `openai-responses-v1`, `anthropic-messages-v1` | `POST` with a body, listing its own format in `formats`; `max_output_tokens` is required and positive | The model and output cap from the request; usage, the vendor terminal and account errors from the response |
+| `openai-models-list-v1`, `anthropic-models-list-v1` | `GET` without a body or `models` | Nothing; the listing request is priced per request |
+
+A generation profile's operation starts from one JSON `content-type`, an optional
+JSON or SSE `accept`, identity `accept-encoding` and, for Anthropic, the pinned
+`anthropic-version: 2023-06-01`; `anthropic-beta` stays absent unless the
+operation lists it. Every request must state its output cap (`max_output_tokens`
+for Responses; `max_tokens`, or an equal `max_completion_tokens`, for Chat and
+Messages), at most the profile's, and `n` may only be 1. A streamed Chat request
+must ask for usage. Missing or excessive caps are refused before reservation;
+the seller never inserts or reduces them. A buyer's client fills them in before
+signing.
+
+The seller forwards a profiled body exactly as signed, so the profile checks the
+signed body. An `openai-responses-v1` request must say `"store":false` and is
+refused if it asks for an earlier stored response, conversation, prompt, item
+reference or background run, refers to a file, vector store, existing container
+or connector held by the owner's account, asks for a service tier other than
+`auto` or `default`, or sets `metadata`, `user` or `safety_identifier`: the
+result depends only on the signed request and a recipient spends tokens and
+nothing else from the owner's account. Built-in tools that bill the owner more
+than tokens are refused: web search and its preview, image generation, code
+interpreter, file search, a `shell` tool without `"environment":{"type":"local"}`,
+and unrecognized tool types, including inside a `namespace` or an
+`additional_tools` input item.
+
+The operator holds credentials on the backend, one per origin and header name
+(see [HTTPS Fetch](../crates/providers/HTTPS.md)). Admission matches a signed
+request to exactly one resource operation, or to generic egress when the
+admission names no resource, and hands only that operation's `replace` names to
+the provider. The provider fills each from the credential for that header at the
+request's origin. It never chooses a credential from the request URL, so generic
+egress runs anonymously even to a credentialed origin. A resource is account
+backed when one of its operations replaces a header. The seller signs every
+end-to-end response header except `set-cookie` and `set-cookie2`.
+
+The sealed shared-Responses upstream is retired: there is no `responses`
+resource kind, `openai_responses` or `external_responses` upstream,
+`stateless_responses_v1` schema, `daemon::Options::open_upstream` or Responses
+gateway presentation. A document that names them is refused. A Responses share
+is an HTTP resource with an `openai-responses-v1` operation, as
+`backend add-responses` writes (below).
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
 descriptor file. It never takes the contract from the provider's quote; a quote
 that does not admit the named contract is refused before funding. The signed
 request includes the contract's canonical bytes; `--save-job DIR` retains the reusable caller-owned input. Provider policy and input must commit the
-same descriptor. Ordinary clients select descriptors from resource policy, without
-linking the `hellas-share` implementation. Missing descriptors and old bundle shapes deny.
+same descriptor. Missing descriptors and old bundle shapes deny.
 
 Every resource also requires a `pricing` block. For example, this fragment rates a
 request at two USD micro-units plus three micro-units per four output tokens:
@@ -262,7 +304,8 @@ rounds up once per job for both reservation and settlement. Unlisted usage meter
 zero. `rates: []` explicitly declares free usage; `rates: null` declares an unpriced
 resource, which cannot be selected by a grant whose budget path contains money limits.
 Rates must name distinct supported usage meters; pricing `UsdMicros` itself is invalid.
-Sealed Responses currently supports `Requests` and `OutputTokens`, not input rates.
+A rate may name `Requests`, and `OutputTokens` on a resource with a generation
+profile; input meters cannot be priced.
 A `UsdMicros` budget limit uses the ordinary Hour/Day/Week/Total windows.
 
 Prices start at revision one. Changing or removing a rate table increments its revision
@@ -401,11 +444,11 @@ configured upstream account when applicable. Its grant carries only
 `work.execute` on the allowance. The node's machine and account limits continue
 to apply.
 
-A metered resource (Responses, or HTTP with a `dialect`) is shared only with
+A metered resource (an HTTP resource with a generation profile) is shared only with
 `--requests-per-day`, `--input-tokens-per-day`, `--cached-input-tokens-per-day` and
 `--cache-write-tokens-per-day`:
 input tokens bound what the owner's account processes, and requests bound refused
-and failed calls, which charge no tokens. Input the vendor serves from its prompt
+calls, which charge no tokens. Input the vendor serves from its prompt
 cache, most of a coding agent's input, has its own quota: it still counts against
 the owner's vendor usage, at a discount the vendor sets, so the owner chooses both
 numbers. Input the vendor writes to its prompt cache (reported by Anthropic Messages)
@@ -559,72 +602,44 @@ Provision an OpenAI Platform Responses resource on the running provider with a p
 
 ```sh
 hellas backend add-responses team --key-file ./platform.key --model configured-model \
-  --max-output-tokens 1024 --max-request-body-bytes 65536 --max-output-events 4096
+  --max-output-tokens 1024 --max-request-body-bytes 65536
 ```
 
-The last three flags default to the protocol's ceilings, sized for coding agents:
-8 MiB request bodies and 32,768 streamed events, including the terminal event, and
-a 31,744-token output cap, the largest those events carry (a full answer streams up
-to one event per token, and 1/32 of the limit is kept for tool-call and terminal
-events). Every output byte bound follows from the event limit. A larger output cap
-also raises what a job without verified usage is charged. `--max-in-flight` (default 16) bounds the account's jobs at once
+It writes an HTTP resource for `https://api.openai.com` with one
+`POST /v1/responses` operation under the `openai-responses-v1` profile, the one
+model, and `authorization` replaced from the key file, and a backend holding that
+credential. `--max-output-tokens` defaults to 32,768 and `--max-request-body-bytes`
+to 8 MiB. A larger output cap also raises what a job without verified usage is
+charged. `--max-in-flight` (default 16) bounds the account's jobs at once
 across every share; each share's own `--max-in-flight` applies within it.
-The same fields are available as `limits.max_request_body_bytes` and
-`limits.max_output_events` on a Responses resource kind.
 
-Embedders use `hellas_share::ResponsesUpstream::configure` to add a Responses
+Embedders use `hellas_share::SharedUpstream::configure` to attach an HTTP
 resource to a daemon document, then open `hellas_sdk::daemon::Core`.
 `hellas_share::prepare_grant` configures the recipient’s budgets and allowances
 and returns a device-bound bundle to store before issuing its credential.
 `hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
 approves a fixed-price job offer for that named resource. Every paid Fetch offer
-names a configured resource and carries exactly its terms: a Responses offer binds
-the model, settings and output-token ceiling, an HTTP offer binds the origin (scheme,
-host and port), paths (each may hold one `{segment}`), queries, methods, TLS terms
-and response cap. A Responses resource with unrestricted settings cannot be sold:
-paid jobs are not metered against an input-token budget. Neither can a metered HTTP resource (with
-a `dialect` or a model allow-list), whose model and output checks apply only to grants,
-nor an HTTP resource whose response cap exceeds what its output bound delivers. The terms file
+names a configured resource and carries exactly its invocation policy, operations
+included, so admission holds a buyer to the same origin, TLS terms, operations,
+models and output caps as a grantee. Paid jobs still pay the fixed price, not
+their usage. An HTTP resource whose response cap exceeds what its output bound
+delivers cannot be sold. The terms file
 supplies `channel_policy`, `fixed_price`, `timing` and `offers`. The iroh listener uses the host's supplied enrollment and root
 prover, including App Attest in Gate.
 
-OpenAI resources require a `responses` block. For example, this resource fragment permits any request settings for one exact model:
-
-```json
-{"responses":{"model":"configured-model","max_output_tokens":1024,"settings":{"unrestricted":{}}}}
-```
-
-Each signed request must include that model and a positive integer `max_output_tokens`
-no larger than the ceiling. Missing or excessive caps are rejected before reservation;
-they are never silently inserted or reduced. `{"unrestricted":{}}` admits any tools,
-any or no reasoning, any text format, parallel tool calls and earlier turns;
-`backend add-responses` uses it unless given `--settings restricted`. Built-in tools
-that can incur separate charges require the resource to set
-`{"unrestricted":{"fee_bearing_tools":"allowed"}}` (`--allow-fee-bearing-tools`).
-This includes web search and its preview, image generation, code interpreter, file
-search, hosted shell, and unrecognized tool types. A `shell` tool must explicitly
-set `"environment":{"type":"local"}` to be admitted without that opt-in. HTTP
-resources with the `openai-responses` dialect apply the default fee policy. `{"restricted":{}}` admits text output only, with sampling
-parameters, tools, parallel calls and automatic truncation disabled. Enable explicit
-fields through `temperature`, `top_p`, `tools`, `parallel_tool_calls` and
-`automatic_truncation`. `output_formats` selects `text`, `json_object` or `json_schema`.
-A nonempty `reasoning_efforts` set requires an explicit supported effort in every
-request, since an omitted effort is the vendor's default; a request may omit the
-summary. Empty sets forbid explicit values. Configure revised limits
+Configure revised limits
 through `Configure` with the next resource revision, then revise the allowance's selection.
 To change or remove a resource with an enabled paid offer, disable the standing
 policy first or provide matching resource and paid terms together at declarative
 startup. Offers already made keep the terms they were signed with, as they do
 after a price change; disabling the standing policy stops them.
-Work reserves each signed `max_output_tokens` against the output-token meter at every
+Work reserves each signed output cap against the output-token meter at every
 shared budget ancestor. After complete transcript verification, it charges the final
 output count and releases the unused reservation. Missing or invalid usage keeps the
 full bound, as does crash recovery of dispatched work. A verified output overrun is
 charged in full and immediately quarantines that resource for every recipient until
 the owner repairs it. Spending and quarantine survive restart and resource policy
-revisions. A Responses resource's `max_output_tokens` may be at most 31/32 of its
-`limits.max_output_events`, so an ordinary long answer cannot end as a failure. The OpenAI `0.0.2` contract preserves verified overruns for settlement;
-the old contract identity is rejected.
+revisions.
 Input tokens are known only after a request ran: built-in vendor tools such as web
 search add input the request does not contain. Admission therefore reserves one token
 per request on each input meter, so a used-up input or cached-input budget refuses the
@@ -642,21 +657,34 @@ refused; tools without a type, `custom` tools and the versioned client tools
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the
-resource, and input tokens cannot be priced. A job that ends without verified usage
-(cut short by a signed limit, a provider fault, a vendor stream without usage, or
-a crash after dispatch) may
+resource, and input tokens cannot be priced.
+
+A completed job is charged by the outcome table in
+[crates/fetch/src/outcome.md](../crates/fetch/src/outcome.md), which the code is
+tested against: the recipient pays when the vendor would have charged the owner,
+plus one request when the recipient caused the error. Exhausted credit,
+authentication failures, an unreachable upstream, 429, 408, 5xx and 529, signed
+failures without a response head, 403 and 404 charge nothing. A vendor refusal of
+the request (400, 409, 413, 415 or 422) charges one request. A metered response
+with a billable vendor terminal and valid usage charges that usage; one cut by the
+recipient's signed cap charges its valid usage, else one request; a stream cut
+before its terminal charges only the complete usage reports before the cut. A
+request-priced operation charges one request for any 1xx, 2xx or 3xx response.
+Until quota and payment are separate meters, a row that pays nothing but counts
+against quota (a stream cut before any usage report) is charged one request.
+
+A job that ends without verified usage (a vendor terminal with missing, repeated,
+malformed or oversized usage, an unreadable result, or a crash after dispatch) may
 still have had all its input processed, so it is charged its output reservation and
 at least its own request size in uncached input tokens. Recovery uses the original
-reservation when an older admission record has no request length. A vendor refusal
-of the request (HTTP 4xx) is charged one request. A grant whose jobs end without
+reservation when an older admission record has no request length. A grant whose jobs end without
 verified usage three times in a UTC day accepts no more that day; a verified job does
 not reset the count, and other grants of the resource are not affected. Until the first
 such job of the day, only the share's concurrency bounds its jobs in flight; after it,
 each job in flight holds one of the remaining places. A share of concurrency N therefore
 has at most max(N, 3) such jobs a day, each up to a context window of unpaid input:
-concurrency is the owner's exposure lever. A job that fails before the upstream produced any
-response (unreachable, or an HTTP 5xx) did no work and is charged one request. A metered
-HTTP request must use the resource's response cap, so it cannot cut usage off.
+concurrency is the owner's exposure lever. A metered
+HTTP request must use the operation's response cap, so it cannot cut usage off.
 
 Provisioning uses the client-side `machines --credential-source FILE
 --provider-config FILE create --spec FILE` command, with matching `list` and

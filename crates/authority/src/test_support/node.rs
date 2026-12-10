@@ -45,7 +45,7 @@ pub struct Allowance {
     pub concurrent: u16,
 }
 impl Allowance {
-    pub fn responses(id: GrantId, actor: Actor) -> Self {
+    pub fn chat(id: GrantId, actor: Actor) -> Self {
         Self {
             definition: super::definition(id, actor.principal()),
             limits: vec![],

@@ -18,7 +18,6 @@ pub use admission::{AdmissionFacts, VerifiedOutput};
 pub mod compute;
 pub mod fetch;
 pub mod policy;
-pub mod responses;
 pub use policy::{Admission, CapacityDomain, InvocationPolicy, Limits, Match};
 pub mod output;
 

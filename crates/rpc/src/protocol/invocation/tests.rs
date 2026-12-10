@@ -77,15 +77,6 @@ fn every_policy_term_changes_the_committed_identity() {
             )
             .unwrap()
         },
-        |p| {
-            fetch_mut(p).contract = FetchContract::new(
-                "http-0.0.1",
-                FetchSchema::HttpV1,
-                "driver",
-                FetchEgress::FixedHttps("https://example.com/".into()),
-            )
-            .unwrap()
-        },
     ];
     for (index, change) in changes.iter().enumerate() {
         let mut changed = base.clone();
@@ -105,51 +96,21 @@ fn every_policy_term_changes_the_committed_identity() {
         prepared.application_policy = JsonBytes(bytes);
         assert_ne!(prepared.policy_digest(), original_policy);
     }
-    let contract = |adaptor: &str, schema, driver: &str, endpoint: &str| {
+    let contract = |adaptor: &str, driver: &str| {
         FetchContract::new(
             adaptor,
-            schema,
+            FetchSchema::HttpV1,
             driver,
-            FetchEgress::FixedHttps(endpoint.into()),
+            FetchEgress::RequestUrl,
         )
         .unwrap()
     };
     let mut base = policy();
-    fetch_mut(&mut base).contract = contract(
-        "adapter-1",
-        FetchSchema::HttpV1,
-        "driver-1",
-        "https://example.com/",
-    );
+    fetch_mut(&mut base).contract = contract("adapter-1", "driver-1");
     let expected = base.content_id().unwrap();
-    for (adaptor, schema, driver, endpoint) in [
-        (
-            "adapter-2",
-            FetchSchema::HttpV1,
-            "driver-1",
-            "https://example.com/",
-        ),
-        (
-            "adapter-1",
-            FetchSchema::StatelessResponsesV1,
-            "driver-1",
-            "https://example.com/",
-        ),
-        (
-            "adapter-1",
-            FetchSchema::HttpV1,
-            "driver-2",
-            "https://example.com/",
-        ),
-        (
-            "adapter-1",
-            FetchSchema::HttpV1,
-            "driver-1",
-            "https://example.net/",
-        ),
-    ] {
+    for (adaptor, driver) in [("adapter-2", "driver-1"), ("adapter-1", "driver-2")] {
         let mut altered = base.clone();
-        fetch_mut(&mut altered).contract = contract(adaptor, schema, driver, endpoint);
+        fetch_mut(&mut altered).contract = contract(adaptor, driver);
         assert_ne!(altered.content_id().unwrap(), expected);
     }
 }
@@ -269,7 +230,9 @@ fn prepared_for(
 fn fetch_invocation_preserves_the_signed_request_and_enforces_egress() {
     let p = prepared("https://example.com/", true, Retention::Ephemeral);
     let mut admission = fetch_admission();
-    let input = fetch::validate_input(&p, &admission, 1024, &caller()).unwrap();
+    let input = fetch::validate_input(&p, &admission, 1024, &caller())
+        .unwrap()
+        .input;
     assert_eq!(input.retention, Retention::Ephemeral);
     assert_eq!(
         Admission::Fetch {
@@ -329,6 +292,7 @@ fn fetch_resource_boundaries_refuse_before_execution() {
     let mut admission = fetch_admission();
     let bytes = fetch::validate_input(&p, &admission, 1024, &caller())
         .unwrap()
+        .input
         .body
         .0
         .len() as u32;
@@ -413,7 +377,9 @@ fn fetch_inner_signature_and_outer_identity_are_both_required() {
 fn retained_fetch_is_refused_even_when_inner_and_outer_requests_agree() {
     let mut p = prepared("https://example.com/", false, Retention::Ephemeral);
     let admission = fetch_admission();
-    let input = fetch::validate_input(&p, &admission, 1024, &caller()).unwrap();
+    let input = fetch::validate_input(&p, &admission, 1024, &caller())
+        .unwrap()
+        .input;
     let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
     let events = crate::fetch::build_input_events_with_retention(
         "http",
@@ -444,39 +410,6 @@ fn retained_fetch_is_refused_even_when_inner_and_outer_requests_agree() {
             .unwrap_err()
             .to_string()
             .contains("ephemeral")
-    );
-}
-
-#[test]
-fn a_fixed_fetch_contract_refuses_a_different_signed_endpoint() {
-    let contract = FetchContract::new(
-        "http-0.0.1",
-        FetchSchema::HttpV1,
-        "driver",
-        FetchEgress::FixedHttps("https://example.com/allowed".into()),
-    )
-    .unwrap();
-    let mut admission = fetch_admission();
-    admission.contract = contract.clone();
-    admission.route = FetchRoutePolicy::sealed_route("http", "fetch").unwrap();
-    let good = prepared_for(
-        contract.clone(),
-        "https://example.com/allowed",
-        false,
-        Retention::Ephemeral,
-    );
-    fetch::validate_input(&good, &admission, 1024, &caller()).unwrap();
-    let wrong = prepared_for(
-        contract,
-        "https://example.com/other",
-        false,
-        Retention::Ephemeral,
-    );
-    assert!(
-        fetch::validate_input(&wrong, &admission, 1024, &caller())
-            .unwrap_err()
-            .to_string()
-            .contains("endpoint")
     );
 }
 
@@ -931,31 +864,25 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
     }
 }
 
+/// A request that two Fetch admissions both match is ambiguous and refused;
+/// one that matches exactly one is bounded by that one alone.
 #[test]
-fn all_applicable_routes_are_checked_without_mixing_their_result_bounds() {
+fn a_fetch_result_is_bounded_by_the_one_admission_it_matches() {
     let base = prepared("https://example.com/", false, Retention::Ephemeral);
     let output = http_result(vec![http_head(), http_body(b"hello")]);
     let events = output.sign(&base.request, &runner(), 64).unwrap();
-    let frame = events
-        .iter()
-        .map(|e| encode(e).unwrap().len())
-        .max()
-        .unwrap();
-    let spool = encode(&events).unwrap().len();
-    let mut first = fetch_admission();
-    first.limits.max_encoded_result_frame = frame as u32 - 1;
-    let mut second = fetch_admission();
-    second.limits.max_spool_bytes = spool as u64 - 1;
+    let mut other = fetch_admission();
+    other.limits.max_spool_bytes -= 1;
     let mut p = policy();
     p.admissions = vec![
-        Admission::Fetch { admission: first },
-        Admission::Fetch { admission: second },
+        Admission::Fetch {
+            admission: fetch_admission(),
+        },
+        Admission::Fetch { admission: other },
     ];
     let mut prepared = base;
     prepared.application_policy = JsonBytes(p.canonical_bytes().unwrap());
-    let facts = p.admit(&prepared, &caller()).unwrap();
-    assert!(facts.max_encoded_result_frame as usize >= frame);
-    assert!(facts.max_spool_bytes as usize >= spool);
+    assert!(p.admit(&prepared, &caller()).is_err());
     assert!(
         prepared
             .verify_output(&p, &caller(), &runner().public_key(), &events)
@@ -1651,4 +1578,215 @@ fn model_identity_is_order_independent_and_binds_metadata_across_programs() {
             .content_closure(&forged, &first.canonical_bytes().unwrap(), None)
             .is_err()
     );
+}
+
+/// One destination sold three ways: generic egress with no credential, and a
+/// signed resource whose operations each replace their own header. Admission
+/// matches exactly one operation and carries its authority to dispatch.
+mod signed_resource_cutover {
+    use super::*;
+    use hellas_fetch::http::HttpFetchRequest;
+    use hellas_fetch::profile::Profile;
+    use hellas_fetch::resource::Operation;
+
+    const ORIGIN: &str = "https://api.vendor.test";
+
+    fn resource() -> hellas_fetch::HttpResource {
+        let mut chat = Operation::profiled(
+            "/v1/chat/completions",
+            Profile::OpenaiChatV1 {
+                max_output_tokens: 64,
+            },
+            4096,
+        );
+        chat.replace = vec!["authorization".into()];
+        chat.models = Some(vec!["small".into()]);
+        let mut messages = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 32,
+            },
+            4096,
+        );
+        messages.replace = vec!["x-api-key".into()];
+        let mut listing = Operation::profiled("/v1/models", Profile::OpenaiModelsListV1, 0);
+        listing.replace = vec!["authorization".into()];
+        let mut compat = Operation::plain("POST", "/compat/v1/{segment}", 4096, &["content-type"]);
+        compat.replace = vec!["authorization".into()];
+        let mut resource = hellas_fetch::HttpResource {
+            origin: ORIGIN.into(),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            operations: vec![chat, messages, listing, compat],
+        };
+        for operation in &mut resource.operations {
+            operation.max_response_bytes = 4096;
+        }
+        resource
+    }
+
+    fn credentialed() -> FetchAdmission {
+        FetchAdmission {
+            route: FetchRoutePolicy::sealed_route("http", "fetch").unwrap(),
+            resource: Some(Box::new(fetch::SharedResource {
+                resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"vendor")),
+                terms: resource(),
+            })),
+            ..fetch_admission()
+        }
+    }
+
+    fn generic() -> FetchAdmission {
+        FetchAdmission {
+            route: FetchRoutePolicy::open_fetch(false, vec!["api.vendor.test".into()]),
+            ..fetch_admission()
+        }
+    }
+
+    fn policy(admissions: Vec<FetchAdmission>) -> InvocationPolicy {
+        InvocationPolicy {
+            admissions: admissions
+                .into_iter()
+                .map(|admission| Admission::Fetch { admission })
+                .collect(),
+            ..super::policy()
+        }
+    }
+
+    fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> HttpFetchRequest {
+        use base64::Engine as _;
+        HttpFetchRequest {
+            url: format!("{ORIGIN}{path}"),
+            method: method.into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into()))
+                .collect(),
+            body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            max_response_bytes: 4096,
+        }
+    }
+
+    fn admit(
+        policy: &InvocationPolicy,
+        request: &HttpFetchRequest,
+    ) -> Result<Option<fetch::FetchAuthority>, CanonicalDecodeError> {
+        let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
+        let contract = FetchContract::http().unwrap();
+        let events = crate::fetch::build_input_events_with_retention(
+            "http",
+            "fetch",
+            &serde_json::to_vec(request).unwrap(),
+            contract.manifest_id(),
+            Assurance::ProducerSigned,
+            &key,
+            Retention::Ephemeral,
+        )
+        .unwrap();
+        let prepared = fetch::prepare(
+            &events,
+            &contract,
+            runner().public_key(),
+            policy.canonical_bytes().unwrap(),
+            [7; 32],
+        )
+        .unwrap();
+        policy
+            .admit_fetch(&prepared, &caller())
+            .map(|(_, _, authority)| authority)
+    }
+
+    const JSON: (&str, &str) = ("content-type", "application/json");
+    const VERSION: (&str, &str) = (
+        "anthropic-version",
+        hellas_fetch::profile::ANTHROPIC_VERSION,
+    );
+
+    #[test]
+    fn each_request_matches_one_operation_and_carries_its_authority() {
+        let sold = policy(vec![credentialed()]);
+        let chat = request(
+            "POST",
+            "/v1/chat/completions",
+            &[JSON],
+            r#"{"model":"small","max_tokens":16}"#,
+        );
+        let authority = admit(&sold, &chat).unwrap().unwrap();
+        assert_eq!(
+            (authority.operation, authority.replace, authority.output_cap),
+            (0, vec!["authorization".to_owned()], 16)
+        );
+        let messages = request(
+            "POST",
+            "/v1/messages",
+            &[JSON, VERSION],
+            r#"{"model":"any","max_tokens":8}"#,
+        );
+        let authority = admit(&sold, &messages).unwrap().unwrap();
+        assert_eq!(
+            (authority.operation, authority.replace, authority.output_cap),
+            (1, vec!["x-api-key".to_owned()], 8)
+        );
+        let listing = request("GET", "/v1/models", &[], "");
+        let authority = admit(&sold, &listing).unwrap().unwrap();
+        assert_eq!((authority.operation, authority.output_cap), (2, 0));
+        assert_eq!(authority.profile, Some(Profile::OpenaiModelsListV1));
+        let compat = request("POST", "/compat/v1/embeddings", &[JSON], "{}");
+        assert_eq!(admit(&sold, &compat).unwrap().unwrap().operation, 3);
+        // Outside every operation, or past what an operation allows.
+        for refused in [
+            request("POST", "/v1/files", &[JSON], "{}"),
+            request("POST", "/compat/v1/a/b", &[JSON], "{}"),
+            request("GET", "/v1/models", &[], "{}"),
+            request(
+                "POST",
+                "/v1/chat/completions",
+                &[JSON],
+                r#"{"model":"large","max_tokens":16}"#,
+            ),
+            request(
+                "POST",
+                "/v1/chat/completions",
+                &[JSON, ("authorization", "Bearer buyer")],
+                r#"{"model":"small","max_tokens":16}"#,
+            ),
+        ] {
+            assert!(admit(&sold, &refused).is_err(), "{}", refused.url);
+        }
+    }
+
+    /// A body asking for a capability that costs the owner more than tokens
+    /// is refused before dispatch.
+    #[test]
+    fn a_fee_bearing_capability_is_refused() {
+        let sold = policy(vec![credentialed()]);
+        let search = request(
+            "POST",
+            "/v1/messages",
+            &[JSON, VERSION],
+            r#"{"model":"any","max_tokens":8,"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
+        );
+        assert!(admit(&sold, &search).is_err());
+    }
+
+    /// Generic egress to the same destination never carries an authority,
+    /// so it can never resolve the seller's credential; one policy holding
+    /// both is ambiguous and refused.
+    #[test]
+    fn generic_egress_is_explicit_and_never_credentialed() {
+        let chat = request(
+            "POST",
+            "/v1/chat/completions",
+            &[JSON],
+            r#"{"model":"small","max_tokens":16}"#,
+        );
+        assert_eq!(admit(&policy(vec![generic()]), &chat).unwrap(), None);
+        assert!(admit(&policy(vec![credentialed(), generic()]), &chat).is_err());
+    }
 }

@@ -19,6 +19,11 @@ pub struct HttpRoute {
     /// Exact model identifiers for this path, when the resource restricts it.
     #[serde(default)]
     pub models: Option<Vec<String>>,
+    /// The signed operation this route reaches. Its header rules decide
+    /// which incoming headers are forwarded; without one, every end-to-end
+    /// header is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<hellas_fetch::resource::Operation>,
 }
 
 fn default_response_bytes() -> u32 {
@@ -94,7 +99,17 @@ impl HttpRoute {
                     .iter()
                     .any(|(configured, _)| configured == name)
             {
-                headers.push((name.into(), value.to_str()?.into()));
+                let value = value.to_str()?;
+                // An incidental client header is dropped; one that would change
+                // what the vendor does, outside the operation, is refused.
+                if let Some(operation) = &self.operation
+                    && !operation
+                        .forward(name, value)
+                        .map_err(|error| crate::routing::RoutingError(error.to_string()))?
+                {
+                    continue;
+                }
+                headers.push((name.into(), value.into()));
             }
         }
         Ok(HttpFetchRequest {

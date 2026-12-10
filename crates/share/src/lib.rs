@@ -6,7 +6,7 @@
 
 mod grant;
 mod host;
-pub use host::ResponsesUpstream;
+pub use host::SharedUpstream;
 mod paid;
 pub use grant::{
     FriendGrant, MeteredQuota, PreparedGrant, QuotaError, ResourceGrant, prepare_grant,

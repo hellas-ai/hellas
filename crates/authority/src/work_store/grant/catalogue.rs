@@ -7,24 +7,15 @@ use crate::model::grant::{
 };
 use hellas_admission::Revision;
 use hellas_auth::authority::ResourceId;
-use hellas_fetch::dialect::Dialect;
 
-/// Why the owner may not publish or keep a paid Responses offer.
+/// Why the owner may not publish or keep a paid Fetch offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PaidResourceError {
     #[error("a paid Fetch offer must name a configured shared resource")]
     Unbound,
     #[error("a paid Fetch offer must carry exactly its resource's current terms")]
     Mismatch,
-    #[error(
-        "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
-    )]
-    Unrestricted,
-    #[error(
-        "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants"
-    )]
-    MeteredHttp,
-    #[error("a paid HTTP offer's response cap exceeds what its output bound can deliver")]
+    #[error("a paid offer's response cap exceeds what its output bound can deliver")]
     Undeliverable,
 }
 
@@ -37,15 +28,11 @@ impl State {
         })
     }
 
-    /// An enabled paid Fetch offer names a configured resource and carries
-    /// exactly its terms, so admission always checks a Responses request's
-    /// model and cap and an HTTP request's origin, port, paths and TLS terms.
-    /// A Responses resource must be restricted: paid jobs never touch grant
-    /// budgets, so nothing would bound their input tokens.
+    /// An enabled paid Fetch offer signs exactly a configured resource's
+    /// invocation policy, operations included, so admission holds a buyer to
+    /// the same operations, models and output caps as a grantee.
     pub(crate) fn check_paid_resource(&self) -> Result<(), NodeStoreError> {
-        use hellas_rpc::protocol::invocation::{
-            Admission, fetch::SharedTerms, responses::ResponsesSettings,
-        };
+        use hellas_rpc::protocol::invocation::Admission;
         let Some(stored) = self.paid_policy().filter(|p| p.enabled) else {
             return Ok(());
         };
@@ -58,31 +45,15 @@ impl State {
                 .resource
                 .as_ref()
                 .ok_or(PaidResourceError::Unbound)?;
-            let resource = self
-                .catalogue()
+            self.catalogue()
                 .find(|resource| resource.resource == binding.resource)
-                .filter(|resource| resource.paid_invocation_policy() == *paid)
+                .filter(|resource| resource.invocation_policy == *paid)
                 .ok_or(PaidResourceError::Mismatch)?;
-            match &binding.terms {
-                SharedTerms::Responses(terms)
-                    if matches!(terms.settings, ResponsesSettings::Unrestricted(_)) =>
-                {
-                    return Err(PaidResourceError::Unrestricted.into());
-                }
-                SharedTerms::Responses(_) => {}
-                SharedTerms::Http(template) => {
-                    // A paid buyer's model and output are checked only for grants.
-                    if resource.http.as_ref().is_some_and(|http| {
-                        http.dialect != Dialect::None || http.model_policy.is_some()
-                    }) {
-                        return Err(PaidResourceError::MeteredHttp.into());
-                    }
-                    // Body events are base64, so three bytes of response take four.
-                    if u64::from(template.max_response_bytes) > paid.limits.max_output_bytes / 4 * 3
-                    {
-                        return Err(PaidResourceError::Undeliverable.into());
-                    }
-                }
+            // Body events are base64, so three bytes of response take four.
+            if binding.terms.operations.iter().any(|operation| {
+                u64::from(operation.max_response_bytes) > paid.limits.max_output_bytes / 4 * 3
+            }) {
+                return Err(PaidResourceError::Undeliverable.into());
             }
         }
         Ok(())

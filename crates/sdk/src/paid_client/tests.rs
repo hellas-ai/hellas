@@ -507,8 +507,8 @@ fn fetch_events(
     hellas_rpc::fetch::build_input_events_with_retention(
         "openai",
         "responses",
-        br#"{"input":"private request"}"#,
-        test_responses_contract().manifest_id(),
+        crate::test_support::BODY,
+        hellas_rpc::FetchContract::http().unwrap().manifest_id(),
         assurance,
         &ProducerSigningKey::from_secret_bytes([7; 32]).unwrap(),
         retention,
@@ -521,7 +521,7 @@ fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvoca
     let invocation_policy = crate::test_support::work_policy();
     let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
         &fetch_events(assurance, hellas_rpc::Retention::Ephemeral),
-        &test_responses_contract(),
+        &hellas_rpc::FetchContract::http().unwrap(),
         ProducerSigningKey::from_secret_bytes([2; 32])
             .unwrap()
             .public_key(),
@@ -569,7 +569,7 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
     assert!(
         hellas_rpc::protocol::invocation::fetch::prepare(
             &fetch_events(Assurance::ProducerSigned, Retention::Retain),
-            &test_responses_contract(),
+            &hellas_rpc::FetchContract::http().unwrap(),
             caller,
             policy.invocation_policy.canonical_bytes().unwrap(),
             [1; 32],
@@ -583,8 +583,6 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
 fn fixed_price() -> u64 {
     10
 }
-
-use hellas_channel::test_support::test_responses_contract;
 
 #[tokio::test]
 async fn client_checks_live_owner_and_own_payout_before_countersigning() {

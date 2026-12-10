@@ -7,7 +7,7 @@ mod affinity;
 mod route;
 mod routing;
 pub use access::GatewayAccess;
-pub use route::{HttpTarget, Presentation, Route};
+pub use route::{Format, HttpTarget, Presentation, Route};
 pub use routing::RoutingState;
 mod archive;
 mod audio;
@@ -26,7 +26,6 @@ mod image;
 mod listener;
 mod pipeline;
 mod provenance_layer;
-mod responses_fetch;
 mod state;
 
 use axum::http::StatusCode;

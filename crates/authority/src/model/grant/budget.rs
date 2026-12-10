@@ -98,8 +98,8 @@ pub(crate) fn overran(mut actual: Charge, reserved: Charge) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageObservation {
     Observed(Charge),
-    /// A metered generation settled without verified usage; the charge raises
-    /// the input to the request's size (`store::unverified_charge`).
+    /// A metered generation settled without verified usage: an accounting
+    /// fault, or no result at all (`store::unverified_charge`).
     Unverified(Charge),
     /// Incomplete usage attributable to the caller or upstream rejection.
     Unknown,

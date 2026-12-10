@@ -3,7 +3,7 @@ use super::*;
 use futures::StreamExt as _;
 use hellas_gateway::{HttpRoute, HttpTarget, Presentation, Route, WorkExecutionBackend as _};
 
-use super::http_fixture::{Mock, Reply, SECRET, access};
+use super::http_fixture::{Mock, Reply, SECRET, access, operation};
 const PATH: &str = "/v1/text-to-speech/voice-a";
 /// The largest response the shared resource's paid terms can deliver: its
 /// output bound holds the base64 body events.
@@ -46,13 +46,25 @@ fn route(mock: &Mock, path: &str, method: &str) -> Route {
                         headers: vec![],
                         max_response_bytes: LIMIT as u32,
                         models: None,
+                        operation: Some(signed_operation()),
                     },
-                    seller: None,
+                    formats: vec![],
                 },
             )]
             .into(),
         },
     }
+}
+/// The operation a paid offer signs, with the exact queries this test sends.
+fn signed_operation() -> hellas_fetch::resource::Operation {
+    let queries = [
+        format!("bytes={}", LIMIT - 1),
+        format!("bytes={LIMIT}"),
+        format!("bytes={}&length", LIMIT + 1),
+        format!("bytes={}", LIMIT + 1),
+    ];
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    operation(PATH, &queries, LIMIT as u32)
 }
 fn audio(size: usize) -> Vec<u8> {
     (0..size).map(|n| (n % 256) as u8).collect()
@@ -83,27 +95,8 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
     run(move |runtime| {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
-            let mut case = paid_fixture_for(
-                runtime,
-                Some(PaidHttp {
-                    backend: mock.backend(&[PATH]),
-                    // The exact queries this test sends; a paid offer binds them.
-                    queries: [(
-                        PATH.into(),
-                        [
-                            (LIMIT - 1, ""),
-                            (LIMIT, ""),
-                            (LIMIT + 1, "&length"),
-                            (LIMIT + 1, ""),
-                        ]
-                        .map(|(bytes, framing)| format!("bytes={bytes}{framing}"))
-                        .into(),
-                    )]
-                    .into(),
-                    max_response_bytes: LIMIT as u32,
-                }),
-            )
-            .await;
+            let mut case =
+                paid_fixture_for(runtime, Some(mock.backend(vec![signed_operation()]))).await;
             let gateway = hellas_sdk::ExecutorGateway::new(
                 [(
                     "test".into(),

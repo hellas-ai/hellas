@@ -4,56 +4,38 @@ use commonware_runtime::Supervisor as _;
 use hellas_executor::ExecutorSpawnConfig;
 use hellas_rpc::protocol::invocation::{
     Admission, InvocationPolicy, Limits,
-    fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy},
+    fetch::{FetchAdmission, FetchRoutePolicy, SharedResource},
 };
 use std::sync::Arc;
 
 impl super::Backend {
+    /// The policy this backend serves its own gateway: its upstream's
+    /// operations when it has credentials for them, else generic egress.
     pub fn fetch_policy(&self) -> Result<InvocationPolicy, crate::daemon::Error> {
         let BackendKind::Fetch {
             service,
             method,
-            upstream,
+            upstream: Upstream::Http { resource, .. },
         } = &self.kind
         else {
             return Err("not a Fetch backend".into());
         };
-        let contract = match upstream {
-            Upstream::Http { .. } => hellas_rpc::FetchContract::http()?,
-            Upstream::ExternalResponses { contract } => {
-                if contract.schema() != hellas_rpc::FetchSchema::StatelessResponsesV1 {
-                    return Err(
-                        "external Responses upstream requires a bounded Responses contract".into(),
-                    );
-                }
-                contract.clone()
-            }
-            Upstream::OpenaiResponses { .. } => {
-                hellas_adaptors::openai::responses::fetch::responses_contract()?
-            }
-        };
-        let (fetch_limits, max_output_bytes) = match upstream {
-            Upstream::Http { .. } => hellas_rpc::http_fetch::response_bounds()?,
-            Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. } => (
-                FetchLimits {
-                    max_request_body_bytes: hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
-                    max_output_events: 65536,
-                    max_spool_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES as u64,
-                    max_encoded_result_frame: hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
-                        as u32,
-                    max_encoded_prepared_input:
-                        hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES as u32,
-                },
-                hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES as u64,
-            ),
-        };
+        let (limits, max_output_bytes) = hellas_rpc::http_fetch::response_bounds()?;
+        let resource = resource.as_ref().map(|terms| {
+            Box::new(SharedResource {
+                resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
+                    format!("hellas.daemon.upstream.v1:{service}/{method}").as_bytes(),
+                )),
+                terms: terms.clone(),
+            })
+        });
         Ok(InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
-                    resource: None,
-                    contract,
+                    resource,
+                    contract: hellas_rpc::FetchContract::http()?,
                     route: FetchRoutePolicy::sealed_route(service, method)?,
-                    limits: fetch_limits,
+                    limits,
                 },
             }],
             limits: Limits {
@@ -68,7 +50,6 @@ impl super::Backend {
         &self,
         signer: Arc<hellas_auth::ProducerSigningKey>,
         context: commonware_runtime::tokio::Context,
-        open_upstream: Option<&crate::daemon::OpenUpstream>,
     ) -> Result<Backend, crate::daemon::Error> {
         let BackendKind::Fetch {
             service,
@@ -81,7 +62,7 @@ impl super::Backend {
         let executor = context.child("executor");
         let policy = self.fetch_policy()?;
         let route = FetchRoute::new(service, method);
-        let entry = upstream.entry(&route, open_upstream, context)?;
+        let entry = upstream.entry(context)?;
         let mut routes = FetchRouteRegistry::new();
         routes.register(route, entry)?;
         let mut config = ExecutorSpawnConfig::new(signer, routes);
@@ -95,68 +76,55 @@ impl super::Backend {
 }
 
 impl Upstream {
+    /// Every header an operation replaces has a credential at its origin.
+    pub(crate) fn credentials_cover(
+        resource: &hellas_fetch::HttpResource,
+        credentials: &[super::Credential],
+    ) -> bool {
+        resource
+            .operations
+            .iter()
+            .flat_map(|operation| &operation.replace)
+            .all(|name| {
+                credentials.iter().any(|credential| {
+                    credential.origin == resource.origin && credential.header_name == *name
+                })
+            })
+    }
+
     fn entry(
         &self,
-        route: &FetchRoute,
-        open_upstream: Option<&crate::daemon::OpenUpstream>,
         context: commonware_runtime::tokio::Context,
     ) -> Result<FetchRouteEntry, crate::daemon::Error> {
-        let capabilities = Default::default();
-        Ok(match self {
-            Self::ExternalResponses { contract } => {
-                let open = open_upstream.ok_or("external upstream is not configured")?;
-                let entry = open(route, contract)?;
-                if entry.execution_environment() != contract.manifest_id() {
-                    return Err(
-                        "external upstream does not implement the configured contract".into(),
-                    );
-                }
-                entry
-            }
-            Self::Http {
-                allowed_hosts,
-                plain_http_hosts,
-                allow_private_addresses,
+        let Self::Http {
+            allowed_hosts,
+            plain_http_hosts,
+            allow_private_addresses,
+            credentials,
+            ..
+        } = self;
+        let credentials = credentials
+            .iter()
+            .map(|credential| {
+                Ok(hellas_providers::HttpCredential {
+                    origin: credential.origin.clone(),
+                    trust_roots: credential.trust_roots.clone(),
+                    header_name: credential.header_name.clone(),
+                    header_value: credential.source.clone().into_secret()?,
+                })
+            })
+            .collect::<Result<_, Box<dyn std::error::Error + Send + Sync>>>()?;
+        Ok(FetchRouteEntry::new(
+            Arc::new(hellas_providers::HttpFetchProvider::new(
+                hellas_providers::HttpEgressPolicy {
+                    allowed_hosts: allowed_hosts.clone(),
+                    plain_http_hosts: plain_http_hosts.clone(),
+                    allow_private_addresses: *allow_private_addresses,
+                },
                 credentials,
-            } => {
-                let credentials = credentials
-                    .iter()
-                    .map(|credential| {
-                        Ok(hellas_providers::HttpCredential {
-                            allowed_origins: credential.allowed_origins.clone(),
-                            allowed_paths: credential.allowed_paths.clone(),
-                            allowed_methods: credential.allowed_methods.clone(),
-                            trust_roots: credential.trust_roots.clone(),
-                            header_name: credential.header_name.clone(),
-                            header_value: credential.source.clone().into_secret()?,
-                        })
-                    })
-                    .collect::<Result<_, Box<dyn std::error::Error + Send + Sync>>>()?;
-                FetchRouteEntry::new(
-                    Arc::new(hellas_providers::HttpFetchProvider::new(
-                        hellas_providers::HttpEgressPolicy {
-                            allowed_hosts: allowed_hosts.clone(),
-                            plain_http_hosts: plain_http_hosts.clone(),
-                            allow_private_addresses: *allow_private_addresses,
-                        },
-                        credentials,
-                        context,
-                    )?),
-                    Arc::new(hellas_providers::HttpFetchAdaptorFactory::new()?),
-                    capabilities,
-                )?
-            }
-            Self::OpenaiResponses { secret } => FetchRouteEntry::new(
-                Arc::new(hellas_providers::OpenAiResponsesFetchProvider::with_bearer(
-                    secret.as_deref().ok_or("missing upstream credential")?,
-                    context,
-                )?),
-                Arc::new(
-                    hellas_adaptors::openai::responses::fetch::OpenAiResponsesAdaptorFactory::new(
-                    )?,
-                ),
-                capabilities,
-            )?,
-        })
+                context,
+            )?),
+            Arc::new(hellas_providers::HttpFetchAdaptorFactory::new()?),
+        )?)
     }
 }

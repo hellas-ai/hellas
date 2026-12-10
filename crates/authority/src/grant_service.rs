@@ -56,8 +56,7 @@ mod content;
 const MAX_COMPUTE_JOB_RAM: usize = 64 << 20;
 /// The most RAM a Fetch job reserves: its prepared input at the request
 /// ceiling twice (staged and decoded), the largest spool an admission can
-/// sign (which holds a Responses answer at the protocol's event limit), and
-/// its transient RAM (see [`fetch_transient_ram`]).
+/// sign, and its transient RAM (see [`fetch_transient_ram`]).
 const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
     hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
 ) as usize
@@ -532,6 +531,8 @@ impl GrantService {
                     hellas_channel::content::MAX_CONTENT_BYTES,
                 )
                 .map_err(|_| refused(GrantRefusalCode::Malformed))?;
+                // The resource check first, so a refusal names the term it broke.
+                crate::work_store::grant::store::resource_charge(&policy, &input)?;
                 let context = WorkContext {
                     network: store.state().network(),
                     channel: a.channel_id.0,

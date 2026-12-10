@@ -21,14 +21,6 @@ pub enum Presentation {
         #[serde(default = "default_tokens")]
         max_tokens: u32,
     },
-    Responses {
-        service: String,
-        method: String,
-        #[serde(default)]
-        models: Vec<String>,
-        #[serde(default)]
-        overrides: serde_json::Map<String, serde_json::Value>,
-    },
     Http {
         targets: BTreeMap<String, HttpTarget>,
     },
@@ -43,10 +35,34 @@ pub struct HttpTarget {
     pub service: String,
     pub method: String,
     pub route: crate::HttpRoute,
-    /// The protocol the target speaks, when the gateway translates for it:
-    /// its route then serves every text protocol rather than its own path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seller: Option<hellas_adaptors::seller::Seller>,
+    /// The wire formats the gateway may encode a text request in, each with
+    /// the route of the operation that accepts it. With any, the target
+    /// serves every text protocol rather than its route's path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<Format>,
+}
+
+/// One wire format a seller's operation accepts, and that operation's route.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Format {
+    pub seller: hellas_adaptors::seller::Seller,
+    pub route: crate::HttpRoute,
+}
+
+impl HttpTarget {
+    /// The format a request arriving in `client` is sent in: the client's
+    /// own when an operation accepts it, so it passes through, else the
+    /// first.
+    pub(crate) fn format(
+        &self,
+        client: Option<hellas_adaptors::seller::Dialect>,
+    ) -> Option<&Format> {
+        self.formats
+            .iter()
+            .find(|format| Some(format.seller.dialect) == client)
+            .or_else(|| self.formats.first())
+    }
 }
 
 impl HttpTarget {
@@ -98,9 +114,6 @@ impl Route {
                 "POST",
                 vec![model.clone()],
             ),
-            Presentation::Responses { models, .. } => {
-                (vec![crate::responses_fetch::PATH], "POST", models.clone())
-            }
             Presentation::Speech { model, .. } => {
                 (vec![crate::speech::PATH], "POST", vec![model.clone()])
             }
@@ -109,9 +122,10 @@ impl Route {
                     return vec![];
                 };
                 let route = &target.route;
-                let (paths, method) = match target.seller {
-                    Some(_) => (crate::state::PATHS.to_vec(), "POST"),
-                    None => (vec![route.path.as_str()], route.method.as_str()),
+                let (paths, method) = if target.formats.is_empty() {
+                    (vec![route.path.as_str()], route.method.as_str())
+                } else {
+                    (crate::state::PATHS.to_vec(), "POST")
                 };
                 (paths, method, route.models.clone().unwrap_or_default())
             }

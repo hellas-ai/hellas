@@ -280,13 +280,14 @@ impl GrantClientStore {
                         == Some(a.work_policy_digest)
             })
             .ok_or(GrantError::OutOfScope)?;
+        // The resource check first, so a refusal names the term it broke.
+        crate::work_store::grant::store::resource_charge(policy, input)?;
         hellas_channel::job::check_input(
             &self.context,
             &a.into(),
             &policy.invocation_policy,
             input,
         )?;
-        crate::work_store::grant::store::resource_charge(policy, input)?;
         if signer.public_key() != PublicKey::Secp256k1(self.context.client.to_bytes()) {
             return Err(GrantError::Signature.into());
         }

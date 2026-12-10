@@ -1039,22 +1039,18 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
     }));
     let state = open(work.clone()).await;
     let routing = crate::routing::Routing::new(
-        vec![crate::Route {
-            backends: vec!["first".into(), "second".into()],
-            presentation: crate::Presentation::Responses {
-                service: "test".into(),
-                method: "test".into(),
-                models: vec![],
-                overrides: Default::default(),
-            },
-        }],
+        vec![crate::test_support::http_route(
+            &["first", "second"],
+            "/v1/test",
+            None,
+        )],
         work.clone(),
         Default::default(),
     )
     .unwrap();
     let (_, mut selection) = routing
         .select(
-            crate::responses_fetch::PATH,
+            "/v1/test",
             "POST",
             Default::default(),
             None,

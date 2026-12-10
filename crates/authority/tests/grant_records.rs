@@ -7,193 +7,65 @@ use hellas_auth::PublicKey;
 use hellas_auth::authority::{GrantId, UnixMillis};
 use hellas_authority::model::grant::records::verify_software_enrollment;
 use hellas_channel::test_support::{channel_client, principal, software_enrollment};
-use hellas_fetch::dialect::Dialect;
-use hellas_fetch::http::HttpFetchRequest;
-use hellas_fetch::template::TemplateError;
 use hellas_kernel::NetworkId;
 use hellas_rpc::*;
 use std::num::NonZeroU64;
 use {
-    hellas_authority::model::grant::records::*, hellas_authority::model::grant::resource::*,
-    hellas_authority::model::grant::*, hellas_rpc::protocol::invocation::InvocationPolicy,
-    hellas_rpc::protocol::invocation::fetch::*,
+    hellas_authority::model::grant::records::*, hellas_authority::model::grant::*,
+    hellas_rpc::protocol::invocation::InvocationPolicy, hellas_rpc::protocol::invocation::fetch::*,
 };
-fn resource() -> HttpResource {
-    HttpResource {
-        queries: Default::default(),
+fn resource() -> hellas_fetch::HttpResource {
+    let mut chat = hellas_fetch::resource::Operation::profiled(
+        "/v1/chat/completions",
+        hellas_fetch::profile::Profile::OpenaiChatV1 {
+            max_output_tokens: 16,
+        },
+        4096,
+    );
+    chat.max_response_bytes = 4096;
+    chat.replace = vec!["authorization".into()];
+    hellas_fetch::HttpResource {
         origin: "https://glm.lan:8443".into(),
-        paths: vec!["/v1/chat/completions".into()],
-        methods: vec!["POST".into()],
-        account_backed: true,
         tls: Some(hellas_fetch::HttpTls {
             roots: hellas_fetch::HttpTrustRoots::Certificates {
                 der_base64: vec![STANDARD.encode(b"fixture DER")],
             },
             spki_sha256: vec![],
         }),
-        dialect: Dialect::OpenaiChat,
-        quirks: Default::default(),
-        max_output_tokens: 16,
-        max_response_bytes: 4096,
-        model_policy: None,
-    }
-}
-fn request(body: serde_json::Value) -> HttpFetchRequest {
-    let r = resource();
-    HttpFetchRequest {
-        url: format!("{}{}", r.origin, r.paths[0]),
-        method: "POST".into(),
-        headers: vec![],
-        body_base64: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
-        tls: r.tls,
-        max_response_bytes: r.max_response_bytes,
+        operations: vec![chat],
     }
 }
 
-#[test]
-fn grants_only_accept_exact_queries_on_their_configured_paths() {
-    let mut resource = resource();
-    let mut request = request(serde_json::json!({"max_tokens": 4}));
-    let url = request.url.clone();
-    request.url = format!("{url}?format=raw");
-    assert_eq!(
-        resource.prepare(&mut request),
-        Err(TemplateError::PathMethod)
-    );
+fn terms(policy: &mut GrantPolicy) -> &mut hellas_fetch::HttpResource {
+    match &mut policy.invocation_policy.admissions[0] {
+        hellas_rpc::protocol::invocation::Admission::Fetch { admission } => {
+            &mut admission.resource.as_mut().unwrap().terms
+        }
+        _ => unreachable!(),
+    }
+}
 
-    resource
-        .queries
-        .insert(resource.paths[0].clone(), vec!["format=raw".into()]);
-    resource.validate().unwrap();
-    assert_eq!(resource.prepare(&mut request), Ok(4));
-    assert_eq!(resource.matches(&request), Ok(4));
-    for suffix in ["", "?format=other", "?format=raw&extra=1", "?format=%72aw"] {
-        request.url = format!("{url}{suffix}");
-        assert_eq!(resource.matches(&request), Err(TemplateError::PathMethod));
-    }
-    resource
-        .queries
-        .insert("/other".into(), vec!["format=raw".into()]);
-    assert!(resource.validate().is_err());
-}
-#[test]
-fn signed_template_is_exact_and_only_client_repairs_generation() {
-    let r = resource();
-    r.validate().unwrap();
-    let mut req = request(serde_json::json!({"stream":true,"messages":[]}));
-    assert_eq!(r.matches(&req), Err(TemplateError::GenerationCap));
-    assert_eq!(r.prepare(&mut req), Ok(16));
-    assert_eq!(r.matches(&req), Ok(16));
-    let body: serde_json::Value = serde_json::from_slice(&req.body().unwrap()).unwrap();
-    assert_eq!(body["stream_options"]["include_usage"], true);
-    for (field, expected) in [
-        (0, TemplateError::Origin),
-        (1, TemplateError::PathMethod),
-        (2, TemplateError::Tls),
-        (3, TemplateError::Headers),
-    ] {
-        let mut altered = req.clone();
-        match field {
-            0 => altered.url = "https://elsewhere.lan/v1/chat/completions".into(),
-            1 => altered.method = "GET".into(),
-            2 => altered.tls.as_mut().unwrap().roots = hellas_fetch::HttpTrustRoots::WebPki,
-            _ => altered
-                .headers
-                .push(("authorization".into(), "caller-key".into())),
-        };
-        assert_eq!(r.matches(&altered), Err(expected));
-    }
-    for body in [
-        serde_json::json!({"max_tokens":17}),
-        serde_json::json!({"max_tokens":4,"n":2}),
-        serde_json::json!({"max_tokens":4,"max_completion_tokens":8}),
-        serde_json::json!({"stream":true,"stream_options":null}),
-    ] {
-        let mut req = request(body);
-        let before = req.clone();
-        assert!(r.prepare(&mut req).is_err());
-        assert_eq!(req, before);
-    }
-}
-/// A Messages body is capped by `max_tokens`, and a stream needs no repair:
-/// it always reports usage.
-#[test]
-fn messages_requests_cap_max_tokens() {
-    let mut r = resource();
-    r.paths = vec!["/v1/messages".into()];
-    r.dialect = Dialect::AnthropicMessages;
-    let mut req = request(serde_json::json!({"stream":true,"messages":[]}));
-    req.url = format!("{}/v1/messages", r.origin);
-    assert_eq!(r.matches(&req), Err(TemplateError::GenerationCap));
-    assert_eq!(r.prepare(&mut req), Ok(16));
-    let body: serde_json::Value = serde_json::from_slice(&req.body().unwrap()).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"stream":true,"messages":[],"max_tokens":16})
-    );
-    let mut over = req.clone();
-    over.body_base64 = STANDARD.encode(br#"{"max_tokens":17}"#);
-    assert_eq!(r.prepare(&mut over), Err(TemplateError::GenerationCap));
-}
-/// A metered Messages grant refuses server tools that bill the owner more
-/// than tokens, and tool types it does not know.
-#[test]
-fn messages_refuse_fee_bearing_server_tools() {
-    use hellas_fetch::template::FeeBearingTool;
-    use serde_json::json;
-    let mut r = resource();
-    r.paths = vec!["/v1/messages".into()];
-    r.dialect = Dialect::AnthropicMessages;
-    let fee = |tool| Err(TemplateError::FeeBearingTool(tool));
-    for (tool, expected) in [
-        (json!({"name":"lookup","input_schema":{}}), Ok(4)),
-        (
-            json!({"type":"custom","name":"lookup","input_schema":{}}),
-            Ok(4),
-        ),
-        (json!({"type":"bash_20250124","name":"bash"}), Ok(4)),
-        (
-            json!({"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}),
-            Ok(4),
-        ),
-        (
-            json!({"type":"web_fetch_20250910","name":"web_fetch"}),
-            Ok(4),
-        ),
-        (
-            json!({"type":"web_search_20250305","name":"web_search"}),
-            fee(FeeBearingTool::WebSearch),
-        ),
-        (
-            json!({"type":"code_execution_20250825","name":"code_execution"}),
-            fee(FeeBearingTool::CodeExecution),
-        ),
-        (
-            json!({"type":"future_tool_20990101","name":"x"}),
-            fee(FeeBearingTool::Unrecognised),
-        ),
-    ] {
-        let mut req = request(json!({"max_tokens":4,"messages":[],"tools":[tool.clone()]}));
-        req.url = format!("{}/v1/messages", r.origin);
-        assert_eq!(r.matches(&req), expected, "{tool}");
-    }
-}
 fn https_offer() -> Offer {
     let network = NetworkId::new("grant-fixture").unwrap();
     let provider = software_enrollment(1, [1; 32]);
     let client_principal = principal(2).0;
     let route = FetchRoutePolicy::sealed_route("http", "request").unwrap();
+    let resource_id =
+        hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource"));
     let policy = GrantPolicy {
         backend_evaluator: None,
         config_change: Default::default(),
-        resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
+        resource: resource_id,
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
         revision: hellas_admission::Revision(1),
         name: "glm".into(),
         invocation_policy: InvocationPolicy {
             admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
                 admission: FetchAdmission {
-                    resource: None,
+                    resource: Some(Box::new(SharedResource {
+                        resource: resource_id,
+                        terms: resource(),
+                    })),
                     contract: hellas_rpc::FetchContract::http().unwrap(),
                     route,
                     limits: FetchLimits {
@@ -212,12 +84,10 @@ fn https_offer() -> Offer {
                 execution_timeout_ms: 10_000,
             },
         },
-        http: Some(resource()),
         pricing: hellas_admission::Pricing {
             revision: hellas_admission::Revision(1),
             rates: None,
         },
-        responses: None,
     };
     let grant = GrantDef {
         id: GrantId([7; 16]),
@@ -372,7 +242,6 @@ fn available_renderer_is_signed_independently_of_a_model_only_rule() {
     );
     policy.backend_evaluator = Some("provider-cuda".into());
     assert!(policy.validate().is_err());
-    policy.http = None;
     let rule = Match {
         model: Some(ContentId::hash(b"model")),
         ..Default::default()
@@ -403,125 +272,9 @@ fn obsolete_invocation_policy_offer_is_refused() {
 }
 
 #[test]
-fn duplicate_request_fields_cannot_bypass_a_token_cap() {
-    let resource = resource();
-    for body in [
-        r#"{"max_tokens":1000000,"max_tokens":4}"#,
-        r#"{"max_tokens":4,"stream":true,"stream_options":{"include_usage":false,"include_usage":true}}"#,
-    ] {
-        let mut signed = request(serde_json::json!({}));
-        signed.body_base64 = STANDARD.encode(body);
-        assert_eq!(resource.matches(&signed), Err(TemplateError::Malformed));
-        let original = signed.clone();
-        assert_eq!(resource.prepare(&mut signed), Err(TemplateError::Malformed));
-        assert_eq!(signed, original);
-    }
-}
-
-#[test]
-fn signed_http_models_are_exact_path_specific_and_bounded() {
-    let mut policy = resource();
-    policy.paths.push("/health".into());
-    policy.methods.push("GET".into());
-    policy.model_policy = Some(vec![PathModelPolicy {
-        path: policy.paths[0].clone(),
-        models: vec!["model-a".into(), "model-b".into()],
-    }]);
-    policy.validate().unwrap();
-    let allowed = request(serde_json::json!({"model":"model-a", "max_tokens":4}));
-    assert_eq!(policy.matches(&allowed), Ok(4));
-    for body in [
-        serde_json::json!({"model":"other", "max_tokens":4}),
-        serde_json::json!({"max_tokens":4}),
-        serde_json::json!({"model":4, "max_tokens":4}),
-    ] {
-        assert_eq!(policy.matches(&request(body)), Err(TemplateError::Model));
-    }
-    let mut duplicate = allowed.clone();
-    duplicate.body_base64 =
-        STANDARD.encode(br#"{"model":"other","model":"model-a","max_tokens":4}"#);
-    assert_eq!(policy.matches(&duplicate), Err(TemplateError::Malformed));
-    let mut health = allowed.clone();
-    health.url = format!("{}/health", policy.origin);
-    health.method = "GET".into();
-    health.body_base64.clear();
-    assert_eq!(policy.matches(&health), Ok(0));
-    let mut invalid = policy.clone();
-    invalid.model_policy.as_mut().unwrap()[0]
-        .models
-        .push("model-a".into());
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-    let mut invalid = policy.clone();
-    let duplicate_policy = invalid.model_policy.as_ref().unwrap()[0].clone();
-    invalid
-        .model_policy
-        .as_mut()
-        .unwrap()
-        .push(duplicate_policy);
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-    let mut invalid = policy.clone();
-    invalid.model_policy.as_mut().unwrap()[0].models = vec!["x".repeat(257)];
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-    let mut invalid = policy.clone();
-    invalid.model_policy.as_mut().unwrap()[0].models = vec![String::new()];
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-    let mut invalid = policy.clone();
-    invalid.model_policy.as_mut().unwrap()[0].models =
-        (0..129).map(|i| format!("model-{i}")).collect();
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-    let mut invalid = policy.clone();
-    invalid.model_policy.as_mut().unwrap()[0].path = "/not-allowed".into();
-    assert_eq!(invalid.validate(), Err(TemplateError::Model));
-}
-
-#[test]
-fn signed_http_models_decode_compressed_bodies_under_a_fixed_limit() {
-    use std::io::Write;
-    let mut policy = resource();
-    policy.model_policy = Some(vec![PathModelPolicy {
-        path: policy.paths[0].clone(),
-        models: vec!["model-a".into()],
-    }]);
-    let body = br#"{"model":"model-a","max_tokens":4}"#;
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gzip.write_all(body).unwrap();
-    for (encoding, bytes) in [
-        ("gzip", gzip.finish().unwrap()),
-        (
-            "zstd",
-            zstd::stream::encode_all(body.as_slice(), 1).unwrap(),
-        ),
-    ] {
-        let mut req = request(serde_json::json!({}));
-        req.headers
-            .push(("content-encoding".into(), encoding.into()));
-        req.body_base64 = STANDARD.encode(bytes);
-        assert_eq!(policy.matches(&req), Ok(4));
-        assert_eq!(policy.prepare(&mut req), Ok(4));
-        assert!(
-            req.headers
-                .iter()
-                .all(|(name, _)| name != "content-encoding")
-        );
-        assert_eq!(policy.matches(&req), Ok(4));
-    }
-    let oversized = vec![b'x'; 8 * 1024 * 1024 + 1];
-    let mut req = request(serde_json::json!({}));
-    req.headers.push(("content-encoding".into(), "zstd".into()));
-    req.body_base64 = STANDARD.encode(zstd::stream::encode_all(oversized.as_slice(), 1).unwrap());
-    assert_eq!(policy.matches(&req), Err(TemplateError::Malformed));
-    req.headers[0].1 = "unknown".into();
-    assert_eq!(policy.matches(&req), Err(TemplateError::Malformed));
-}
-
-#[test]
 fn signed_model_policy_is_authenticated() {
     let mut offer = https_offer();
-    let template = offer.grant.policies[0].http.as_mut().unwrap();
-    template.model_policy = Some(vec![PathModelPolicy {
-        path: template.paths[0].clone(),
-        models: vec!["model-a".into()],
-    }]);
+    terms(&mut offer.grant.policies[0]).operations[0].models = Some(vec!["model-a".into()]);
     let signed = SignedOffer::sign(offer, &principal(1).1).unwrap();
     let mut bytes = signed.encode().unwrap();
     let position = bytes
@@ -572,43 +325,8 @@ fn account_backed_resources_require_consent() {
     let mut offer = https_offer();
     offer.grant.allow_account_backed = false;
     assert_eq!(offer.grant.validate(), Err(GrantError::AccountBacked));
-    offer.grant.policies[0]
-        .http
-        .as_mut()
-        .unwrap()
-        .account_backed = false;
+    terms(&mut offer.grant.policies[0]).operations[0]
+        .replace
+        .clear();
     offer.grant.validate().unwrap();
-}
-
-#[test]
-fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() {
-    use hellas_fetch::template::{FeeBearingTool, Fixed};
-    use serde_json::json;
-
-    let mut policy = resource();
-    policy.paths = vec!["/v1/responses".into()];
-    policy.dialect = Dialect::OpenaiResponses;
-    for (tool, expected) in [
-        (
-            json!({"type":"web_search"}),
-            Err(TemplateError::FeeBearingTool(FeeBearingTool::WebSearch)),
-        ),
-        (
-            json!({"type":"shell","environment":{"type":"container_auto"}}),
-            Err(TemplateError::FeeBearingTool(FeeBearingTool::HostedShell)),
-        ),
-        (
-            json!({"type":"shell","environment":{"type":"container_reference","container_id":"cntr_fixture"}}),
-            Err(TemplateError::Fixed(Fixed::AccountState)),
-        ),
-        (
-            json!({"type":"shell","environment":{"type":"local"}}),
-            Ok(4),
-        ),
-    ] {
-        let mut request =
-            request(json!({"store":false,"max_output_tokens":4,"tools":[tool.clone()]}));
-        request.url = format!("{}{}", policy.origin, policy.paths[0]);
-        assert_eq!(policy.matches(&request), expected, "{tool}");
-    }
 }

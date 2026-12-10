@@ -62,15 +62,7 @@ impl WorkExecutionBackend for Fake {
     }
 }
 fn row(backends: &[&str], model: Option<&str>) -> Route {
-    Route {
-        backends: backends.iter().map(|id| (*id).into()).collect(),
-        presentation: Presentation::Responses {
-            service: "test".into(),
-            method: "responses".into(),
-            models: model.into_iter().map(str::to_owned).collect(),
-            overrides: Default::default(),
-        },
-    }
+    crate::test_support::http_route(backends, "/v1/responses", model)
 }
 fn choose(
     routing: &Arc<Routing>,

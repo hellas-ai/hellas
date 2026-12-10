@@ -7,7 +7,7 @@
 //! every field here is protocol surface; changing any shape is a payload
 //! codec version change (see the codec strings in [`crate::fetch`]).
 
-use hellas_fetch::http::HttpResponseEvent;
+pub use hellas_fetch::http::HttpResponseEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 

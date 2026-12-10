@@ -3,7 +3,7 @@ use super::{NodeStoreError, ledger::LedgerError};
 use crate::model::grant::records::GrantError;
 use hellas_admission::{Limit, Meter, Why, Window};
 use hellas_channel::work_store::ChannelStateError;
-use hellas_fetch::template::TemplateError;
+use hellas_fetch::resource::TemplateError;
 use hellas_rpc::pb::work::{
     GrantLimit, GrantMeter, GrantRefusal, GrantRefusalCode, GrantWindow, WorkRefusalCode,
     WorkRefused,
@@ -136,8 +136,7 @@ impl From<&NodeStoreError> for WorkRefused {
                 | GrantError::UnsupportedKey
                 | GrantError::UnsupportedRoot
                 | GrantError::Limits
-                | GrantError::InputWindow
-                | GrantError::OutputCap => C::Malformed,
+                | GrantError::InputWindow => C::Malformed,
             },
             NodeStoreError::Refused(refusal) => match refusal.why {
                 Why::Limit(_, Window::Held, _) | Why::Impossible(_, Window::Held, _) => {
@@ -153,7 +152,7 @@ impl From<&NodeStoreError> for WorkRefused {
             },
             NodeStoreError::Resource(error) => match error {
                 TemplateError::Model
-                | TemplateError::Settings
+                | TemplateError::BodyCap
                 | TemplateError::Fixed(_)
                 | TemplateError::FeeBearingTool(_) => C::OutOfScope,
                 TemplateError::Origin => C::Origin,
@@ -163,7 +162,9 @@ impl From<&NodeStoreError> for WorkRefused {
                 TemplateError::GenerationCap => C::GenerationCap,
                 TemplateError::StreamUsage => C::StreamUsage,
                 TemplateError::ResponseCap => C::ResponseCap,
-                TemplateError::Malformed => C::Malformed,
+                TemplateError::Overlap | TemplateError::Profile | TemplateError::Malformed => {
+                    C::Malformed
+                }
             },
             NodeStoreError::Channel(
                 ChannelStateError::AcceptanceLate { .. } | ChannelStateError::DispatchLate { .. },

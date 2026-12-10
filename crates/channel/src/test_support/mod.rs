@@ -183,16 +183,6 @@ pub fn all_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
-pub fn test_responses_contract() -> hellas_rpc::FetchContract {
-    hellas_rpc::FetchContract::new(
-        "openai-responses-0.0.2",
-        hellas_rpc::FetchSchema::StatelessResponsesV1,
-        "openai-responses-driver-0.0.1",
-        hellas_rpc::FetchEgress::FixedHttps("https://api.openai.com/v1/responses".into()),
-    )
-    .unwrap()
-}
-
 /// Encode real generic Content frames for a fixture's already signed opening.
 pub fn upload_frames(
     wire: &hellas_rpc::pb::work::AcceptWorkRequest,

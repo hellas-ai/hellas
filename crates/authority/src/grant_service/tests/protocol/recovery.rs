@@ -64,7 +64,16 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                 },
             )
             .unwrap();
-            let output = hellas_rpc::protocol::invocation::fetch::output(&[], &terminal)
+            let head = hellas_rpc::fetch::encode_fetch_event_payload(
+                &hellas_rpc::output::OutputEvent::Adaptor(hellas_rpc::output::AdaptorEvent::Http(
+                    hellas_rpc::output::HttpResponseEvent::Head {
+                        status: 200,
+                        headers: vec![],
+                    },
+                )),
+            )
+            .unwrap();
+            let output = hellas_rpc::protocol::invocation::fetch::output(&[head], &terminal)
                 .unwrap()
                 .sign(&input.request, &key, 1024)
                 .unwrap();

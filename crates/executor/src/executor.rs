@@ -13,7 +13,7 @@ use hellas_channel::work::{
 use hellas_rpc::{
     OutputEventEnvelope,
     protocol::invocation::{
-        Admission, InvocationPolicy, Limits, PreparedInvocation, fetch,
+        InvocationPolicy, Limits, PreparedInvocation, fetch,
         output::{FailureReason, OutputStream},
     },
 };
@@ -403,34 +403,8 @@ impl ExecutorHandle {
                 .map_err(|e| invalid(&e))?;
         let request = hellas_rpc::fetch::verify_input_events(&events).map_err(|e| invalid(&e))?;
         let caller = request.caller_key;
-        let manifest = prepared.manifest();
-        let bounds = policy.admit(&prepared, &caller).map_err(|e| invalid(&e))?;
-        let admissions = policy
-            .admissions
-            .iter()
-            .filter_map(|a| match a {
-                Admission::Fetch { admission }
-                    if fetch::validate_input(
-                        &prepared,
-                        admission,
-                        limits.max_output_bytes,
-                        &caller,
-                    )
-                    .is_ok() =>
-                {
-                    Some((a, admission))
-                }
-                _ => None,
-            })
-            .map(|(a, admission)| {
-                let bounds = InvocationPolicy {
-                    admissions: vec![a.clone()],
-                    limits,
-                }
-                .classify_manifest(manifest)?;
-                Ok((admission, bounds))
-            })
-            .collect::<Result<Vec<_>, hellas_rpc::value::CanonicalDecodeError>>()
+        let (admission, bounds, authority) = policy
+            .admit_fetch(&prepared, &caller)
             .map_err(|e| invalid(&e))?;
         let entry = self
             .inner
@@ -446,14 +420,15 @@ impl ExecutorHandle {
             request.method,
             request.body,
             request.input_commitment,
+        )
+        .with_replace(
+            authority
+                .map(|authority| authority.replace)
+                .unwrap_or_default(),
         );
         let session = entry
             .adaptor_factory
             .create(&call)
-            .map_err(|e| invalid(&e))?;
-        entry
-            .capabilities
-            .validate(&session.request_view)
             .map_err(|e| invalid(&e))?;
         let projected = crate::fetch_execution::project_fetch(
             entry.provider.clone(),
@@ -487,13 +462,11 @@ impl ExecutorHandle {
         };
         let failure_heap = retained(&failure[0]);
         let fits = |logical: u64, envelopes: u64, frame: u64, encoded: u64, heap: u64| {
-            admissions.iter().any(|(admission, bounds)| {
-                logical <= u64::from(admission.limits.max_output_events)
-                    && envelopes <= bounds.max_output_events
-                    && frame.max(failure_frame) <= u64::from(bounds.max_encoded_result_frame)
-                    && encoded.saturating_add(failure_frame) <= bounds.max_spool_bytes
-                    && heap.saturating_add(failure_heap) <= bounds.max_spool_bytes
-            })
+            logical <= u64::from(admission.limits.max_output_events)
+                && envelopes <= bounds.max_output_events
+                && frame.max(failure_frame) <= u64::from(bounds.max_encoded_result_frame)
+                && encoded.saturating_add(failure_frame) <= bounds.max_spool_bytes
+                && heap.saturating_add(failure_heap) <= bounds.max_spool_bytes
         };
         if !fits(1, 1, 0, 9, 0) {
             return Err(invalid(&"Fetch bounds cannot hold a signed failure"));

@@ -1,7 +1,7 @@
 use crate::{HttpRoute, HttpTarget, Presentation, WorkEvent, WorkFetchRequest};
 use axum::{body::Body, http::Request};
 use base64::Engine as _;
-use hellas_adaptors::seller::{Dialect, Quirks, Seller};
+use hellas_adaptors::seller::{Dialect, Quirk, Seller};
 use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use serde_json::{Value, json};
@@ -117,27 +117,42 @@ fn messages(blocks: &[Value]) -> String {
 }
 
 async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
+    formats(vec![seller], reply).await
+}
+
+/// A seller whose operations accept each of `sellers`' formats in turn.
+async fn formats(sellers: Vec<Seller>, reply: String) -> (axum::Router, Arc<Vendor>) {
     let vendor = Arc::new(Vendor {
         reply,
         requests: Mutex::default(),
     });
-    let upstream = path(seller.dialect);
+    let route = |dialect| {
+        let upstream = path(dialect);
+        HttpRoute {
+            path: upstream.into(),
+            method: "POST".into(),
+            url: format!("https://seller.example{upstream}"),
+            tls: None,
+            headers: vec![],
+            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
+            models: Some(vec!["m".into()]),
+            operation: None,
+        }
+    };
     let route = crate::test_support::route(Presentation::Http {
         targets: [(
             "test".into(),
             HttpTarget {
                 service: "http".into(),
                 method: "request".into(),
-                route: HttpRoute {
-                    path: upstream.into(),
-                    method: "POST".into(),
-                    url: format!("https://seller.example{upstream}"),
-                    tls: None,
-                    headers: vec![],
-                    max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-                    models: Some(vec!["m".into()]),
-                },
-                seller: Some(seller),
+                route: route(sellers[0].dialect),
+                formats: sellers
+                    .into_iter()
+                    .map(|seller| crate::Format {
+                        route: route(seller.dialect),
+                        seller,
+                    })
+                    .collect(),
             },
         )]
         .into(),
@@ -186,7 +201,7 @@ fn sent(vendor: &Vendor, dialect: Dialect) -> Value {
 fn seller(dialect: Dialect) -> Seller {
     Seller {
         dialect,
-        quirks: Quirks::default(),
+        quirks: Default::default(),
     }
 }
 
@@ -391,9 +406,7 @@ async fn namespaces_are_flattened_for_a_vendor_that_refuses_them() {
     ]);
     let seller = Seller {
         dialect: Dialect::OpenaiResponses,
-        quirks: Quirks {
-            no_namespaces: true,
-        },
+        quirks: [Quirk::NoNamespaces].into(),
     };
     let (app, vendor) = app(seller, reply).await;
     let (status, body) = post(
@@ -511,4 +524,26 @@ async fn prompt_cache_hints_reach_the_seller() {
             .get("prompt_cache_key")
             .is_none()
     );
+}
+
+/// A seller whose operations accept two formats is sent a request in the
+/// client's own format when one accepts it, and in the first otherwise.
+#[tokio::test]
+async fn the_operation_in_the_clients_format_is_chosen() {
+    let sellers = || {
+        vec![
+            seller(Dialect::OpenaiChat),
+            seller(Dialect::AnthropicMessages),
+        ]
+    };
+    let messages = json!({"model": "m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}]});
+    let (app, vendor) = formats(sellers(), hello(Dialect::AnthropicMessages)).await;
+    let (status, body) = post(app, "/v1/messages", messages).await;
+    assert_eq!(status, 200, "{body}");
+    sent(&vendor, Dialect::AnthropicMessages);
+    let (app, vendor) = formats(sellers(), hello(Dialect::OpenaiChat)).await;
+    let (status, body) = post(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
+    assert_eq!(status, 200, "{body}");
+    sent(&vendor, Dialect::OpenaiChat);
 }

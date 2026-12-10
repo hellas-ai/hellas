@@ -1,5 +1,5 @@
-//! OpenAI Responses as a seller's protocol. The stream decoder is the one the
-//! sealed Fetch projector signs with, [`super::fetch::ResponsesDecoder`].
+//! OpenAI Responses as a seller's protocol. Its stream decoder is
+//! [`super::decoder::ResponsesDecoder`].
 use crate::seller::{arguments_text, image_url, insert_some, plain_text, refused};
 use crate::{
     AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message, ReasoningItem,

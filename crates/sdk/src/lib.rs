@@ -23,7 +23,7 @@ pub use iroh;
 mod remote;
 pub use hellas_gateway as gateway;
 mod provider;
-pub use hellas_executor::{FetchRoute, FetchRouteEntry, FetchRoutePolicy, FetchRouteRegistry};
+pub use hellas_executor::{FetchRoute, FetchRouteEntry, FetchRouteRegistry};
 pub use hellas_kernel as kernel;
 pub use hellas_providers::HttpProviderConfig;
 pub use provider::{ProviderError, ProviderOpen};

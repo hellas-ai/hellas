@@ -124,19 +124,8 @@ pub async fn with_models(
                         crate::image::router(model.clone(), execution)?
                     }
                 },
-                Presentation::Responses {
-                    service,
-                    method,
-                    overrides,
-                    ..
-                } => crate::responses_fetch::router(
-                    service.clone(),
-                    method.clone(),
-                    overrides.clone(),
-                    execution,
-                ),
                 Presentation::Http { targets }
-                    if targets.values().any(|target| target.seller.is_some()) =>
+                    if targets.values().any(|target| !target.formats.is_empty()) =>
                 {
                     crate::dialect::router(targets.clone(), execution)?
                 }

@@ -2,13 +2,13 @@ mod expiry;
 
 use super::*;
 use crate::grant_client::{GrantSession, GrantTransport};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
-use hellas_authority::model::grant::{budget::*, resource::*};
-use hellas_fetch::dialect::Dialect;
+use hellas_authority::model::grant::budget::*;
+use hellas_fetch::HttpResource;
 use hellas_fetch::http::HttpResponseEvent;
+use hellas_fetch::resource::Operation;
 use hellas_gateway::{WorkEvent, WorkExecutionBackend, WorkFetchRequest};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent};
 use std::sync::atomic::Ordering;
@@ -87,12 +87,11 @@ impl FixtureBuilder {
         self
     }
     async fn build(self) -> Fixture {
-        let mut allowance =
-            Allowance::responses(ids::ALLOWANCE, FRIEND).with_limits(vec![Limit::new(
-                Meter::OutputTokens,
-                Window::Total,
-                self.budget,
-            )]);
+        let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND).with_limits(vec![Limit::new(
+            Meter::OutputTokens,
+            Window::Total,
+            self.budget,
+        )]);
         let template = chat_resource("https://private.fixture", 6);
         let resource = &mut allowance.definition.policies[0];
         resource.name = "chat".into();
@@ -102,6 +101,7 @@ impl FixtureBuilder {
             second.resource =
                 hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"second"));
             second.name = "second".into();
+            use_http(&mut second, template.clone());
             allowance.definition.policies.push(second);
         }
         let events = Reply::http(
@@ -262,22 +262,17 @@ impl Fixture {
         self.remote.shutdown().await;
     }
     fn request(&self, cap: Option<u64>) -> WorkFetchRequest {
-        let mut body = serde_json::json!({"messages":[],"stream":true});
+        let mut body = serde_json::json!({"model":"fixture","messages":[],"stream":true});
         if let Some(cap) = cap {
             body["max_tokens"] = cap.into();
         }
-        let template = &self.template;
-        let http = hellas_fetch::http::HttpFetchRequest {
-            url: format!("{}{}", template.origin, template.paths[0]),
-            method: "POST".into(),
-            headers: vec![],
-            body_base64: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
-            tls: template.tls.clone(),
-            max_response_bytes: template.max_response_bytes,
-        };
+        let http = hellas_authority::test_support::http_body(
+            &self.template,
+            &serde_json::to_vec(&body).unwrap(),
+        );
         WorkFetchRequest {
-            service: "openai".into(),
-            method: "responses".into(),
+            service: "http".into(),
+            method: "fetch".into(),
             body: serde_json::to_vec(&http).unwrap(),
         }
     }
@@ -520,13 +515,18 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
         let fixture = Fixture::builder().build().await;
         let mut policy = fixture.host.allowance.policies[0].clone();
         policy.revision.0 += 1;
-        let http = policy.http.as_mut().unwrap();
+        let http = terms(&mut policy);
+        let operation = &mut http.operations[0];
         match change {
             0 => http.origin = "https://changed.fixture".into(),
             1 => http.tls.as_mut().unwrap().spki_sha256.push("00".repeat(32)),
-            2 => http.max_output_tokens = 3,
-            3 => http.paths = vec!["/changed".into()],
-            _ => http.max_response_bytes = 128,
+            2 => {
+                operation.profile = Some(hellas_fetch::profile::Profile::OpenaiChatV1 {
+                    max_output_tokens: 3,
+                })
+            }
+            3 => operation.path = "/changed".into(),
+            _ => operation.max_response_bytes = 128,
         }
         let guard = fixture.backend().channel.session.lock().await;
         let mut stream = fixture
@@ -546,31 +546,29 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
     }
 }
 
-#[tokio::test]
-async fn https_policy_conversion_offers_no_route_for_a_non_http_schema() {
-    let fixture = Fixture::builder().build().await;
-    let mut policy = fixture.host.allowance.policies[0].clone();
-    for admission in &mut policy.invocation_policy.admissions {
-        if let Admission::Fetch { admission } = admission {
-            admission.contract = hellas_channel::test_support::test_responses_contract();
-        }
-    }
-    assert!(grant_routes(&policy, "test", None).unwrap().is_empty());
-    fixture.shutdown().await;
+/// The resource terms `policy` binds.
+fn terms(policy: &mut GrantPolicy) -> &mut HttpResource {
+    policy
+        .invocation_policy
+        .admissions
+        .iter_mut()
+        .find_map(|admission| match admission {
+            Admission::Fetch { admission } => admission.resource.as_deref_mut(),
+            _ => None,
+        })
+        .map(|resource| &mut resource.terms)
+        .unwrap()
 }
 
 #[tokio::test]
 async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths() {
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
-    let template = policy.http.as_mut().unwrap();
-    template.paths.push("/health".into());
-    template.model_policy = Some(vec![
-        hellas_authority::model::grant::resource::PathModelPolicy {
-            path: template.paths[0].clone(),
-            models: vec!["model-a".into()],
-        },
-    ]);
+    let template = terms(&mut policy);
+    template.operations[0].models = Some(vec!["model-a".into()]);
+    template
+        .operations
+        .push(Operation::plain("GET", "/health", 0, &[]));
     let targets = |policy: &GrantPolicy| -> Vec<hellas_gateway::HttpTarget> {
         grant_routes(policy, "test", None)
             .unwrap()
@@ -583,19 +581,27 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
             })
             .collect()
     };
-    // A resource in a vendor protocol is one translated route, on its
-    // protocol's path.
-    let mut translated = targets(&policy);
-    assert_eq!(translated.len(), 1);
-    let translated = translated.remove(0);
+    // The operation in a wire format is one translated route serving every
+    // text protocol; the other operation is its own route.
+    let [translated, health] = &targets(&policy)[..] else {
+        panic!("two routes")
+    };
     assert_eq!(
-        translated.seller.map(|seller| seller.dialect),
-        Some(hellas_adaptors::seller::Dialect::OpenaiChat)
+        translated
+            .formats
+            .iter()
+            .map(|format| format.seller.dialect)
+            .collect::<Vec<_>>(),
+        [hellas_adaptors::seller::Dialect::OpenaiChat]
     );
     assert_eq!(translated.route.path, "/v1/chat/completions");
     assert_eq!(translated.route.models, Some(vec!["model-a".to_string()]));
-    // Opaque HTTP keeps one route per path.
-    policy.http.as_mut().unwrap().dialect = Dialect::None;
+    assert_eq!(health.route.path, "/health");
+    assert!(health.formats.is_empty() && health.route.models.is_none());
+    // Without a profile the operation is opaque HTTP on its own path.
+    let operation = &mut terms(&mut policy).operations[0];
+    operation.profile = None;
+    operation.formats.clear();
     let routes: Vec<_> = targets(&policy)
         .into_iter()
         .map(|target| target.route)
@@ -608,20 +614,15 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
         restricted.models.as_deref(),
         Some(["model-a".to_string()].as_slice())
     );
-    assert!(
-        routes
-            .iter()
-            .find(|route| route.path == "/health")
-            .unwrap()
-            .models
-            .is_none()
-    );
-    let template = policy.http.as_mut().unwrap();
-    template.paths = vec![
-        "/a/v1/chat/completions".into(),
-        "/b/v1/chat/completions".into(),
-    ];
-    template.model_policy = None;
+    let template = terms(&mut policy);
+    let opaque = template.operations[0].clone();
+    template.operations = ["/a/v1/chat/completions", "/b/v1/chat/completions"]
+        .map(|path| Operation {
+            path: path.into(),
+            models: None,
+            ..opaque.clone()
+        })
+        .into();
     let result = hellas_gateway::router::router(
         grant_routes(&policy, "test", None).unwrap(),
         fixture.gateway.clone(),
@@ -645,6 +646,8 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
     let mut replacement = old.clone();
     replacement.resource =
         hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"replacement"));
+    let terms = replacement.http().unwrap().clone();
+    use_http(&mut replacement, terms);
     let guard = fixture.backend().channel.session.lock().await;
     let mut stream = fixture
         .gateway
@@ -695,7 +698,7 @@ impl Http {
                 self.server.address()
             ))
             .bearer_auth(&self.bearer)
-            .json(&serde_json::json!({"model": "m", "stream": true,
+            .json(&serde_json::json!({"model": "fixture", "stream": true,
                 "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
@@ -922,13 +925,16 @@ async fn disconnect_during_control_does_not_propose() {
 #[tokio::test]
 async fn single_signed_model_responses_route_refuses_stored_continuation() {
     let mut template = chat_resource("https://private.fixture", 6);
-    template.paths = vec!["/v1/responses".into()];
-    template.dialect = Dialect::OpenaiResponses;
-    template.model_policy = Some(vec![PathModelPolicy {
-        path: "/v1/responses".into(),
-        models: vec!["m".into()],
-    }]);
-    let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+    let mut operation = Operation::profiled(
+        "/v1/responses",
+        hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+            max_output_tokens: 6,
+        },
+        4096,
+    );
+    operation.models = Some(vec!["m".into()]);
+    template.operations = vec![operation];
+    let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template);
     let backend = Backend {
         finish: Completion::Immediate,
@@ -1010,7 +1016,7 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
 async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     use crate::execution::{ExecutionAttempt, ExecutionTerms, Executor, stop_on};
     let template = chat_resource("https://private.fixture", 6);
-    let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+    let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template.clone());
     let host = crate::test_support::Host::builder()
         .with_allowance(allowance)
@@ -1027,22 +1033,18 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         .await;
     let options = host.options(vec![]);
     let policy = options.target.offer().grant.policies[0].clone();
-    let http = hellas_fetch::http::HttpFetchRequest {
-        url: format!("{}{}", template.origin, template.paths[0]),
-        method: "POST".into(),
-        headers: vec![],
-        body_base64: STANDARD.encode(br#"{"messages":[],"max_tokens":6}"#),
-        tls: template.tls.clone(),
-        max_response_bytes: template.max_response_bytes,
-    };
+    let http = hellas_authority::test_support::http_body(
+        &template,
+        br#"{"model":"fixture","messages":[],"max_tokens":6}"#,
+    );
     let input = WorkRequest::Fetch(WorkFetchRequest {
-        service: "openai".into(),
-        method: "responses".into(),
+        service: "http".into(),
+        method: "fetch".into(),
         body: serde_json::to_vec(&http).unwrap(),
     })
     .admitted(
         &policy.invocation_policy,
-        RequestTerms::grant(&policy),
+        RequestTerms::of(&policy.invocation_policy),
         hellas_rpc::Assurance::ProducerSigned,
         false,
     )
@@ -1186,10 +1188,10 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
             .post(format!(
                 "http://{}{}",
                 server.address(),
-                first.template.paths[0]
+                first.template.operations[0].path
             ))
             .bearer_auth(&bearer)
-            .json(&serde_json::json!({"model": "m", "stream": true,
+            .json(&serde_json::json!({"model": "fixture", "stream": true,
                 "messages": [{"role": "user", "content": "hi"}]}));
         http(&network, request.send())
     };
@@ -1537,41 +1539,4 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
         );
     }
     fixture.shutdown().await;
-}
-
-/// A Responses request without an output cap (the Codex CLI sends none) asks
-/// for the resource's signed cap; a cap the caller names is sent as written,
-/// and the provider's check refuses one above the resource's.
-#[test]
-fn a_missing_responses_output_cap_is_the_resources_cap() {
-    use hellas_fetch::template::TemplateError;
-    use hellas_rpc::protocol::invocation::responses::ResponsesSettings;
-    let resource = ResponsesResource {
-        model: "model-a".into(),
-        max_output_tokens: 64,
-        settings: ResponsesSettings::Unrestricted(Default::default()),
-    };
-    let body = |cap: Option<u32>| {
-        let mut body = serde_json::json!({"model": "model-a", "input": "hi", "stream": true});
-        if let Some(cap) = cap {
-            body["max_output_tokens"] = cap.into();
-        }
-        serde_json::to_vec(&body).unwrap()
-    };
-    let filled = with_output_cap(&resource, &body(None)).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&filled).unwrap()["max_output_tokens"],
-        64
-    );
-    assert_eq!(resource.matches(&filled), Ok(64));
-    for cap in [32, 65] {
-        assert_eq!(
-            with_output_cap(&resource, &body(Some(cap))).unwrap(),
-            body(Some(cap))
-        );
-    }
-    assert_eq!(
-        resource.matches(&body(Some(65))),
-        Err(TemplateError::GenerationCap)
-    );
 }

@@ -1,7 +1,9 @@
 use super::*;
 
+/// A vendor 5xx is free even when it reports usage, and it is not an
+/// accounting fault.
 #[tokio::test]
-async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
+async fn a_vendor_server_error_is_free_and_does_not_fault_the_route() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, secret) = setup_with_credential(dir.path()).await;
     let id = GrantId([1; 16]);
@@ -42,7 +44,7 @@ async fn verified_usage_survives_an_error_status_without_faulting_the_route() {
             .unwrap()
             .counter(Meter::OutputTokens, Window::Total)
             .used,
-        2
+        0
     );
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
@@ -66,7 +68,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     use hellas_channel::test_support::actors::*;
     let dir = tempfile::tempdir().unwrap();
     let mut node = Node::bootstrap(dir.path())
-        .with_allowance(Allowance::responses(ids::ALLOWANCE, FRIEND))
+        .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
         .with_grant(
             ids::FRIEND_GRANT,
             Rights::new(authority(), FRIEND)
@@ -127,9 +129,10 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
     use hellas_channel::test_support::backend::Completion;
     let dir = tempfile::tempdir().unwrap();
     let mut http = chat_resource("https://glm.test", 8);
-    http.paths.push("/health".into());
-    http.methods.push("GET".into());
-    let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+    let mut health = hellas_fetch::resource::Operation::plain("GET", "/health", 0, &[]);
+    health.max_response_bytes = 4096;
+    http.operations.push(health);
+    let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], http.clone());
     let resource = allowance.definition.policies[0].resource;
     let node = Node::bootstrap(dir.path())
@@ -208,12 +211,12 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
                 headers: vec![],
                 body_base64: String::new(),
                 tls: http.tls.clone(),
-                max_response_bytes: http.max_response_bytes,
+                max_response_bytes: 4096,
             };
             let contract = hellas_rpc::FetchContract::http().unwrap();
             let events = hellas_rpc::fetch::build_input_events_with_retention(
-                "openai",
-                "responses",
+                "http",
+                "fetch",
                 &serde_json::to_vec(&request).unwrap(),
                 contract.manifest_id(),
                 Assurance::ProducerSigned,

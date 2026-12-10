@@ -51,7 +51,7 @@ pub(crate) struct Host {
 impl Host {
     pub fn builder() -> HostBuilder {
         HostBuilder {
-            allowance: Allowance::responses(ids::ALLOWANCE, FRIEND),
+            allowance: Allowance::chat(ids::ALLOWANCE, FRIEND),
             capacity: Capacity::new(4),
             transport_key: iroh::SecretKey::from_bytes(&[5; 32]),
             backend: FakeProvider {

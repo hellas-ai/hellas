@@ -18,10 +18,9 @@ pub use catena_lang::codegen::GpuDialect;
 #[cfg(feature = "compute")]
 pub use executor::{DEFAULT_GPU_SESSION_ASSET_BYTES, DEFAULT_GPU_SESSION_PROGRAMS, GpuConfig};
 pub use executor::{Executor, ExecutorHandle, ExecutorSpawnConfig};
-pub use fetch_policy::{FetchAccessError, FetchRoute, FetchRoutePolicy};
+pub use fetch_policy::FetchRoute;
 pub use fetch_projection::{
-    FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchProjector, FetchRequestView,
-    ProjectedFetch,
+    FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchProjector, ProjectedFetch,
 };
 pub use fetch_provider::{
     FetchCall, FetchProvider, FetchProviderError, FetchProviderErrorKind, FetchProviderFuture,

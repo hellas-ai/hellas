@@ -1,5 +1,6 @@
 //! A generic HTTP driver. The URL and TLS contract are in the signed input;
-//! provider credentials are origin-scoped and held in memory.
+//! provider credentials are origin-bound, held in memory, and sent only in
+//! the headers admission authorised for the request.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use commonware_runtime::Clock as _;
@@ -7,8 +8,7 @@ use futures::StreamExt as _;
 use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
     FetchProvider, FetchProviderError, FetchProviderFuture, FetchProviderResponse,
-    FetchProviderResponseHead, FetchRequestView, HttpResponseHead, PreparedFetchRequest,
-    ProjectedFetch,
+    FetchProviderResponseHead, HttpResponseHead, PreparedFetchRequest, ProjectedFetch,
 };
 use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent, check_headers};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
@@ -26,6 +26,9 @@ use tracing::Instrument;
 mod clients;
 mod config;
 mod oauth;
+#[cfg_attr(feature = "otel", path = "http/telemetry/otel.rs")]
+#[cfg_attr(not(feature = "otel"), path = "http/telemetry/noop.rs")]
+mod telemetry;
 pub(crate) mod tls;
 pub use config::{
     HttpCredentialConfig, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
@@ -47,13 +50,12 @@ pub struct HttpEgressPolicy {
     pub allow_private_addresses: bool,
 }
 
-/// In-memory account credential. The exact HTTPS origins are operator-owned;
-/// neither a request URL nor its trust anchors can widen this scope.
+/// In-memory account credential: the value of one header a signed operation
+/// replaces. The exact HTTPS origin is operator-owned; neither a request URL
+/// nor its trust anchors can widen it.
 #[derive(Clone)]
 pub struct HttpCredential {
-    pub allowed_origins: Vec<String>,
-    pub allowed_paths: Vec<String>,
-    pub allowed_methods: Vec<String>,
+    pub origin: String,
     /// Operator-owned trust boundary. Caller pins may only narrow these roots.
     pub trust_roots: hellas_fetch::HttpTrustRoots,
     pub header_name: String,
@@ -63,7 +65,7 @@ pub struct HttpCredential {
 impl std::fmt::Debug for HttpCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpCredential")
-            .field("allowed_origins", &self.allowed_origins)
+            .field("origin", &self.origin)
             .field("header_name", &self.header_name)
             .finish_non_exhaustive()
     }
@@ -104,22 +106,9 @@ impl HttpFetchProvider {
         }
         for (index, credential) in credentials.iter().enumerate() {
             if credentials[..index].iter().any(|other| {
-                credential
-                    .allowed_origins
-                    .iter()
-                    .any(|value| other.allowed_origins.contains(value))
-                    && credential.allowed_paths.iter().any(|value| {
-                        other
-                            .allowed_paths
-                            .iter()
-                            .any(|other| hellas_fetch::http::path::overlaps(value, other))
-                    })
-                    && credential
-                        .allowed_methods
-                        .iter()
-                        .any(|value| other.allowed_methods.contains(value))
+                other.origin == credential.origin && other.header_name == credential.header_name
             }) {
-                return Err(fault("overlapping HTTP credential scopes"));
+                return Err(fault("two credentials for one origin and header"));
             }
             hellas_fetch::HttpTls {
                 roots: credential.trust_roots.clone(),
@@ -127,39 +116,23 @@ impl HttpFetchProvider {
             }
             .validate()
             .map_err(|_| fault("invalid credential trust roots"))?;
-            if credential.allowed_origins.is_empty()
-                || credential.allowed_paths.is_empty()
-                || credential.allowed_methods.is_empty()
-            {
-                return Err(fault(
-                    "credential requires exact origins, paths and methods",
-                ));
-            }
             check_headers(&[(credential.header_name.clone(), String::new())], true)
                 .map_err(|_| fault("invalid credential header"))?;
+            if hellas_fetch::resource::reserved_header(&credential.header_name) {
+                return Err(fault("invalid credential header"));
+            }
             if let HttpSecret::Value(value) = &credential.header_value {
                 check_headers(&[(credential.header_name.clone(), value.clone())], true)
                     .map_err(|_| fault("invalid credential header"))?;
             }
-            for path in &credential.allowed_paths {
-                hellas_fetch::http::path::validate_scope(path)
-                    .map_err(|_| fault("credential paths must be canonical paths with at most one {segment} segment"))?;
-            }
-            if credential.allowed_methods.iter().any(|method| {
-                !matches!(
-                    method.as_str(),
-                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-                )
-            }) {
-                return Err(fault("invalid credential method"));
-            }
-            for origin in &credential.allowed_origins {
-                let parsed = Url::parse(origin).map_err(|_| fault("invalid credential origin"))?;
-                if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != *origin {
-                    return Err(fault(
-                        "credential origins must be exact canonical HTTPS origins",
-                    ));
-                }
+            let parsed =
+                Url::parse(&credential.origin).map_err(|_| fault("invalid credential origin"))?;
+            if parsed.scheme() != "https"
+                || parsed.origin().ascii_serialization() != credential.origin
+            {
+                return Err(fault(
+                    "credential origins must be exact canonical HTTPS origins",
+                ));
             }
         }
         Ok(Self {
@@ -173,41 +146,39 @@ impl HttpFetchProvider {
         })
     }
 
-    fn credential(
+    /// The credentials for exactly the headers admission authorised. Generic
+    /// egress authorises none, whatever its URL.
+    fn credentials(
         &self,
+        replace: &[String],
         request: &HttpFetchRequest,
         url: &Url,
-    ) -> Result<Option<&HttpCredential>, FetchProviderError> {
-        let Some(credential) = self.credentials.iter().find(|credential| {
-            credential
-                .allowed_origins
-                .contains(&url.origin().ascii_serialization())
-                && credential
-                    .allowed_paths
-                    .iter()
-                    .any(|path| hellas_fetch::http::path::matches(path, url.path()))
-                && credential.allowed_methods.contains(&request.method)
-        }) else {
-            return Ok(None);
-        };
-        // A caller-controlled CA could impersonate the allowed origin and
-        // steal its credential. Only the operator selects this trust boundary;
-        // additional caller pins can narrow it, never replace its roots.
-        let tls = request
-            .tls
-            .as_ref()
-            .ok_or_else(|| fault("credentials require HTTPS"))?;
-        if tls.roots != credential.trust_roots {
-            return Err(fault("credential trust roots mismatch"));
-        }
-        if request
-            .headers
+    ) -> Result<Vec<&HttpCredential>, FetchProviderError> {
+        let origin = url.origin().ascii_serialization();
+        replace
             .iter()
-            .any(|(name, _)| name == &credential.header_name)
-        {
-            return Err(fault("request overrides a provider credential header"));
-        }
-        Ok(Some(credential))
+            .map(|name| {
+                let credential = self
+                    .credentials
+                    .iter()
+                    .find(|c| c.header_name == *name && c.origin == origin)
+                    .ok_or_else(|| fault("no credential for an authorised header"))?;
+                // A caller-controlled CA could impersonate the origin and
+                // steal its credential. Only the operator selects this trust
+                // boundary; caller pins can narrow it, never replace its roots.
+                let tls = request
+                    .tls
+                    .as_ref()
+                    .ok_or_else(|| fault("credentials require HTTPS"))?;
+                if tls.roots != credential.trust_roots {
+                    return Err(fault("credential trust roots mismatch"));
+                }
+                if request.headers.iter().any(|(header, _)| header == name) {
+                    return Err(fault("request overrides a provider credential header"));
+                }
+                Ok(credential)
+            })
+            .collect()
     }
 
     async fn execute(
@@ -238,7 +209,7 @@ impl HttpFetchProvider {
         {
             return Err(fault("HTTP host is outside the plaintext egress policy"));
         }
-        let credential = self.credential(&request, &url)?;
+        let credentials = self.credentials(&prepared.replace, &request, &url)?;
         let port = url
             .port_or_known_default()
             .ok_or_else(|| fault("missing HTTPS port"))?;
@@ -286,15 +257,14 @@ impl HttpFetchProvider {
                 HeaderValue::from_str(value).map_err(|_| fault("invalid HTTP header"))?,
             );
         }
-        if let Some(credential) = credential {
+        for credential in credentials {
             let secret = credential.header_value.resolve(&self.context).await?;
             let mut value =
                 HeaderValue::from_str(&secret).map_err(|_| fault("invalid credential header"))?;
             value.set_sensitive(true);
             outbound = outbound.header(&credential.header_name, value);
         }
-        let mut trace =
-            crate::responses_fetch::telemetry::Request::for_method(&url, &request.method);
+        let mut trace = telemetry::Request::for_method(&url, &request.method);
         let response = trace
             .send(outbound.body(request.body().map_err(|_| fault("invalid HTTP body"))?))
             .instrument(trace.span.clone())
@@ -306,40 +276,27 @@ impl HttpFetchProvider {
                 )
             })?;
         trace.status(response.status().as_u16());
-        if !representation_length
+        // An oversized body is refused after its head is signed, so a capped
+        // 429 and a capped 200 stay distinguishable.
+        let oversized = !representation_length
             && response.status().as_u16() != 304
             && response
                 .content_length()
-                .is_some_and(|bytes| bytes > u64::from(request.max_response_bytes))
-        {
-            return Err(FetchProviderError::caller_limit(
-                "HTTPS response exceeds signed byte limit",
-            ));
-        }
+                .is_some_and(|bytes| bytes > u64::from(request.max_response_bytes));
         // A non-2xx status is still a completed HTTP exchange. Return it, with
         // its exact body, to the authenticated client; do not log it.
-        // The signed head carries end-to-end headers only: hop-by-hop and
-        // framing headers describe this connection, not the response, and a
-        // content-length could contradict the body the events actually carry.
-        // HEAD and 304 are the exception: there it sizes the representation.
+        // The signed head carries end-to-end headers only, without the
+        // vendor account's cookies. A content-length could contradict the
+        // body the events actually carry; HEAD and 304 are the exception,
+        // where it sizes the representation.
         let headers = response
             .headers()
             .iter()
             .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "connection"
-                        | "keep-alive"
-                        | "proxy-authenticate"
-                        | "proxy-authorization"
-                        | "proxy-connection"
-                        | "te"
-                        | "trailer"
-                        | "transfer-encoding"
-                        | "upgrade"
-                ) && (k.as_str() != "content-length"
-                    || representation_length
-                    || response.status().as_u16() == 304)
+                !hellas_fetch::http::UNSIGNED_RESPONSE_HEADERS.contains(&k.as_str())
+                    && (k.as_str() != "content-length"
+                        || representation_length
+                        || response.status().as_u16() == 304)
             })
             .map(|(k, v)| {
                 Ok((
@@ -358,6 +315,11 @@ impl HttpFetchProvider {
         let limit = request.max_response_bytes as usize;
         let context = self.context.clone();
         let stream = async_stream::try_stream! {
+            if oversized {
+                Err(FetchProviderError::caller_limit(
+                    "HTTPS response exceeds signed byte limit",
+                ))?;
+            }
             let mut upstream = response.bytes_stream();
             let mut received = 0usize;
             loop {
@@ -445,7 +407,6 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
         HttpFetchRequest::decode(call.body.as_bytes())
             .map_err(|_| FetchAdaptorError::failed("invalid HTTPS request"))?;
         Ok(FetchAdaptorSession {
-            request_view: FetchRequestView::from_call(call),
             provider_request: PreparedFetchRequest::new(call, call.body.clone()),
             projector: Box::new(HttpProjector { started: false }),
         })

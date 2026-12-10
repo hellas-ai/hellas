@@ -1,0 +1,559 @@
+//! Profiles: the seller's only vendor-aware code. A profile reads the model
+//! and output cap from a request and refuses what would cost the owner more
+//! than tokens, reads usage, terminals and errors from the response, or
+//! bounds a model listing request. Each is a versioned name in signed terms.
+use crate::dialect::Dialect;
+use crate::resource::{FeeBearingTool, Fixed, HeaderRule, HeaderValues, Operation, TemplateError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The Messages API version a generation or listing profile pins.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Profile {
+    OpenaiChatV1 { max_output_tokens: u64 },
+    OpenaiResponsesV1 { max_output_tokens: u64 },
+    AnthropicMessagesV1 { max_output_tokens: u64 },
+    OpenaiModelsListV1,
+    AnthropicModelsListV1,
+}
+
+impl Profile {
+    /// The wire format a generation profile reads usage from.
+    pub const fn dialect(&self) -> Option<Dialect> {
+        match self {
+            Self::OpenaiChatV1 { .. } => Some(Dialect::OpenaiChat),
+            Self::OpenaiResponsesV1 { .. } => Some(Dialect::OpenaiResponses),
+            Self::AnthropicMessagesV1 { .. } => Some(Dialect::AnthropicMessages),
+            Self::OpenaiModelsListV1 | Self::AnthropicModelsListV1 => None,
+        }
+    }
+
+    pub const fn max_output_tokens(&self) -> Option<u64> {
+        match self {
+            Self::OpenaiChatV1 { max_output_tokens }
+            | Self::OpenaiResponsesV1 { max_output_tokens }
+            | Self::AnthropicMessagesV1 { max_output_tokens } => Some(*max_output_tokens),
+            Self::OpenaiModelsListV1 | Self::AnthropicModelsListV1 => None,
+        }
+    }
+
+    pub const fn listing(&self) -> bool {
+        self.dialect().is_none()
+    }
+
+    const fn anthropic(&self) -> bool {
+        matches!(
+            self,
+            Self::AnthropicMessagesV1 { .. } | Self::AnthropicModelsListV1
+        )
+    }
+
+    /// The header rules an operation with this profile starts from: one JSON
+    /// content type, an optional JSON or SSE accept, identity response
+    /// encoding, and the pinned Messages version. Beta features stay absent
+    /// unless the operator lists them.
+    pub fn default_headers(&self) -> Vec<HeaderRule> {
+        let one = |name: &str, values: &[&str], required| HeaderRule {
+            name: name.into(),
+            values: HeaderValues::OneOf(values.iter().map(|v| (*v).into()).collect()),
+            required,
+        };
+        let mut rules = vec![];
+        if !self.listing() {
+            rules.push(one("content-type", &["application/json"], true));
+            rules.push(one(
+                "accept",
+                &["application/json", "text/event-stream"],
+                false,
+            ));
+        } else {
+            rules.push(one("accept", &["application/json"], false));
+        }
+        rules.push(one("accept-encoding", &["identity"], false));
+        if self.anthropic() {
+            rules.push(one("anthropic-version", &[ANTHROPIC_VERSION], true));
+        }
+        rules
+    }
+
+    /// A header that changes what the vendor does. A gateway refuses one the
+    /// operation does not list rather than dropping it.
+    pub fn semantic_header(&self, name: &str) -> bool {
+        if self.anthropic() {
+            matches!(name, "anthropic-beta" | "anthropic-version")
+        } else {
+            name == "openai-beta"
+        }
+    }
+
+    pub(crate) fn validate(&self, operation: &Operation) -> Result<(), TemplateError> {
+        match self.dialect() {
+            Some(dialect) => {
+                if self.max_output_tokens() == Some(0) {
+                    return Err(TemplateError::GenerationCap);
+                }
+                if operation.method != "POST"
+                    || operation.max_request_body_bytes == 0
+                    || !operation.formats.contains(&dialect)
+                {
+                    return Err(TemplateError::Profile);
+                }
+            }
+            None => {
+                if operation.method != "GET"
+                    || operation.max_request_body_bytes != 0
+                    || operation.models.is_some()
+                {
+                    return Err(TemplateError::Profile);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks a generation request's signed body and returns its output cap.
+    pub(crate) fn check(&self, request: &Map<String, Value>) -> Result<u64, TemplateError> {
+        let (Some(dialect), Some(max)) = (self.dialect(), self.max_output_tokens()) else {
+            return Ok(0);
+        };
+        match dialect {
+            // A Responses body goes to the vendor as signed, so its fixed
+            // fields must already be neutral.
+            Dialect::OpenaiResponses => {
+                check_fixed(request).map_err(TemplateError::Fixed)?;
+                check_responses_tools(request)?;
+            }
+            Dialect::AnthropicMessages => check_messages_tools(request)?,
+            Dialect::OpenaiChat => {}
+        }
+        if request.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
+            return Err(TemplateError::GenerationCap);
+        }
+        let field = dialect.cap_field();
+        let cap = if dialect == Dialect::OpenaiChat && request.contains_key("max_completion_tokens")
+        {
+            let cap = request["max_completion_tokens"]
+                .as_u64()
+                .ok_or(TemplateError::GenerationCap)?;
+            if request.get(field).is_some_and(|v| v.as_u64() != Some(cap)) {
+                return Err(TemplateError::GenerationCap);
+            }
+            cap
+        } else {
+            request
+                .get(field)
+                .and_then(Value::as_u64)
+                .ok_or(TemplateError::GenerationCap)?
+        };
+        if cap == 0 || cap > max {
+            return Err(TemplateError::GenerationCap);
+        }
+        if let Some(stream) = request.get("stream") {
+            let stream = stream.as_bool().ok_or(TemplateError::StreamUsage)?;
+            if stream
+                && dialect == Dialect::OpenaiChat
+                && request
+                    .get("stream_options")
+                    .and_then(|options| options.get("include_usage"))
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                return Err(TemplateError::StreamUsage);
+            }
+        }
+        Ok(cap)
+    }
+
+    /// The buyer's completion of a generation body: the operation's cap when
+    /// the request names none, an unstored Responses request, and usage on a
+    /// streamed Chat request.
+    #[cfg(feature = "usage")]
+    pub(crate) fn prepare(&self, body: &[u8]) -> Result<Vec<u8>, TemplateError> {
+        let (Some(dialect), Some(max)) = (self.dialect(), self.max_output_tokens()) else {
+            return Ok(body.to_vec());
+        };
+        let mut value = crate::json::unique_json(body).map_err(|_| TemplateError::Malformed)?;
+        let object = value.as_object_mut().ok_or(TemplateError::Malformed)?;
+        let field = dialect.cap_field();
+        if !(object.contains_key(field)
+            || dialect == Dialect::OpenaiChat && object.contains_key("max_completion_tokens"))
+        {
+            object.insert(field.into(), max.into());
+        }
+        if dialect == Dialect::OpenaiResponses {
+            object.entry("store").or_insert(Value::Bool(false));
+        }
+        if dialect == Dialect::OpenaiChat
+            && object.get("stream").and_then(Value::as_bool) == Some(true)
+        {
+            object
+                .entry("stream_options")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or(TemplateError::StreamUsage)?
+                .insert("include_usage".into(), true.into());
+        }
+        serde_json::to_vec(&value).map_err(|_| TemplateError::Malformed)
+    }
+}
+
+/// The request's one `content-encoding`, if it has one.
+#[cfg(feature = "usage")]
+pub(crate) fn request_encoding(
+    request: &crate::http::HttpFetchRequest,
+) -> Result<Option<&str>, TemplateError> {
+    let mut values = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-encoding")
+        .map(|(_, value)| value.as_str());
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(TemplateError::Malformed);
+    }
+    Ok(first)
+}
+
+/// Keys that name state held by the owner's vendor account, refused wherever
+/// they occur in a request: files, vector stores, containers and connectors.
+/// A string `container` names an existing container; an `item_reference`
+/// names a stored item.
+const ACCOUNT_REFERENCE_KEYS: &[&str] = &[
+    "file_id",
+    "file_ids",
+    "vector_store_ids",
+    "container_id",
+    "connector_id",
+];
+
+/// Walks the whole request, except the caller's own JSON Schemas (a function
+/// tool's `parameters`, a format's `schema`), whose property names are not
+/// vendor fields.
+fn refers_to_account(value: &Value) -> Result<(), Fixed> {
+    match value {
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("item_reference") {
+                return Err(Fixed::StoredState);
+            }
+            for (key, value) in object {
+                let set = !matches!(value, Value::Null | Value::Bool(false))
+                    && value.as_array().is_none_or(|items| !items.is_empty());
+                if set
+                    && (ACCOUNT_REFERENCE_KEYS.contains(&key.as_str())
+                        || key == "container" && value.is_string())
+                {
+                    return Err(Fixed::AccountState);
+                }
+                if !matches!(key.as_str(), "parameters" | "schema") {
+                    refers_to_account(value)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(refers_to_account),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses the fields every Responses request has fixed (see [`Fixed`]).
+fn check_fixed(request: &Map<String, Value>) -> Result<(), Fixed> {
+    let set = |value: Option<&Value>| {
+        value.is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
+    };
+    if request.get("store") != Some(&Value::Bool(false)) {
+        return Err(Fixed::Stored);
+    }
+    if [
+        "previous_response_id",
+        "conversation",
+        "prompt",
+        "background",
+    ]
+    .into_iter()
+    .any(|key| set(request.get(key)))
+    {
+        return Err(Fixed::StoredState);
+    }
+    refers_to_account(&Value::Object(request.clone()))?;
+    if request
+        .get("service_tier")
+        .is_some_and(|tier| !tier.is_null() && !matches!(tier.as_str(), Some("auto" | "default")))
+    {
+        return Err(Fixed::ServiceTier);
+    }
+    // A client's `client_metadata` describes the client itself (its name and
+    // installation) and names nothing the account holds; it passes.
+    if ["metadata", "user", "safety_identifier"]
+        .into_iter()
+        .any(|key| request.get(key).is_some_and(|v| !v.is_null()))
+    {
+        return Err(Fixed::AccountTag);
+    }
+    Ok(())
+}
+
+/// Tool types that are token-priced regardless of their settings. The shell
+/// tool is checked separately because its environment determines whether it
+/// runs locally or uses a hosted container.
+const TOKEN_PRICED_TOOLS: &[&str] = &[
+    "function",
+    "custom",
+    "local_shell",
+    "apply_patch",
+    "computer_use_preview",
+    "mcp",
+];
+
+/// Refuses a fee-bearing built-in tool wherever a Responses request declares
+/// tools: its `tools`, and the `tools` of an `additional_tools` input item.
+fn check_responses_tools(request: &Map<String, Value>) -> Result<(), TemplateError> {
+    let added = request
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+        .filter_map(|item| item.get("tools").and_then(Value::as_array));
+    for tools in request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .chain(added)
+    {
+        check_tools(tools)?;
+    }
+    Ok(())
+}
+
+/// A `namespace` groups tools under a name and bills nothing itself; the
+/// tools inside it are checked like any others.
+fn check_tools(tools: &[Value]) -> Result<(), TemplateError> {
+    for tool in tools {
+        let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+        if kind == "namespace" {
+            check_tools(
+                tool.get("tools")
+                    .and_then(Value::as_array)
+                    .map_or(&[], Vec::as_slice),
+            )?;
+            continue;
+        }
+        let fee = match kind {
+            "shell"
+                if tool.pointer("/environment/type").and_then(Value::as_str) == Some("local") =>
+            {
+                continue;
+            }
+            "shell" => FeeBearingTool::HostedShell,
+            "web_search" | "web_search_preview" => FeeBearingTool::WebSearch,
+            "image_generation" => FeeBearingTool::ImageGeneration,
+            "code_interpreter" => FeeBearingTool::CodeInterpreter,
+            "file_search" => FeeBearingTool::FileSearch,
+            kind if TOKEN_PRICED_TOOLS.contains(&kind) => continue,
+            _ => FeeBearingTool::Unrecognised,
+        };
+        return Err(TemplateError::FeeBearingTool(fee));
+    }
+    Ok(())
+}
+
+/// Refuses a Messages server tool that bills the owner more than tokens, and
+/// any tool type not known to be token-priced. Tools without a type are the
+/// caller's own; the versioned Anthropic-defined client tools run on the
+/// caller's side.
+fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateError> {
+    const TOKEN_PRICED: &[&str] = &[
+        "bash_",
+        "text_editor_",
+        "computer_",
+        "memory_",
+        "web_fetch_",
+    ];
+    for tool in request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let fee = match tool.get("type").and_then(Value::as_str) {
+            None | Some("custom") => continue,
+            Some(kind) if TOKEN_PRICED.iter().any(|p| kind.starts_with(p)) => continue,
+            Some(kind) if kind.starts_with("web_search_") => FeeBearingTool::WebSearch,
+            Some(kind) if kind.starts_with("code_execution_") => FeeBearingTool::CodeExecution,
+            Some(_) => FeeBearingTool::Unrecognised,
+        };
+        return Err(TemplateError::FeeBearingTool(fee));
+    }
+    Ok(())
+}
+
+/// What a vendor's error body says about the seller's account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VendorError {
+    /// The account's quota or credit is used up.
+    Quota,
+    /// The credential itself was refused.
+    Credential,
+}
+
+/// Reads a JSON error body under a generation profile. Only codes these
+/// vendors document count; anything else leaves the status to decide.
+pub fn vendor_error(dialect: Dialect, body: &[u8]) -> Option<VendorError> {
+    let value = crate::json::unique_json(body).ok()?;
+    let error = value.get("error")?;
+    let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
+    match dialect {
+        Dialect::AnthropicMessages => match text("type") {
+            "authentication_error" => Some(VendorError::Credential),
+            "invalid_request_error" if text("message").contains("credit balance") => {
+                Some(VendorError::Quota)
+            }
+            _ => None,
+        },
+        Dialect::OpenaiChat | Dialect::OpenaiResponses => match (text("code"), text("type")) {
+            ("insufficient_quota", _) | (_, "insufficient_quota") => Some(VendorError::Quota),
+            ("invalid_api_key" | "account_deactivated", _) => Some(VendorError::Credential),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn check(profile: &Profile, body: &Value) -> Result<u64, TemplateError> {
+        profile.check(body.as_object().unwrap())
+    }
+
+    const RESPONSES: Profile = Profile::OpenaiResponsesV1 {
+        max_output_tokens: 8,
+    };
+
+    /// A Codex CLI turn (the structure of a captured request, text
+    /// shortened) is admitted once its gateway adds the output cap; a
+    /// fee-bearing tool declared inside an `additional_tools` input item or a
+    /// namespace is refused like one in `tools`.
+    #[test]
+    fn a_codex_cli_turn_is_admitted_and_the_tools_it_declares_are_checked() {
+        let mut turn: Value = serde_json::from_str(include_str!(
+            "../../adaptors/tests/fixtures/agents/codex-cli-responses.json"
+        ))
+        .unwrap();
+        assert_eq!(check(&RESPONSES, &turn), Err(TemplateError::GenerationCap));
+        turn["max_output_tokens"] = 8.into();
+        assert_eq!(check(&RESPONSES, &turn), Ok(8));
+        let smuggled: [(fn(&mut Value), _); 5] = [
+            (
+                |turn| {
+                    turn["input"][0]["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"code_interpreter","container":{"type":"auto"}}))
+                },
+                FeeBearingTool::CodeInterpreter,
+            ),
+            (
+                |turn| {
+                    turn["input"][0]["tools"][0]["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"image_generation"}))
+                },
+                FeeBearingTool::ImageGeneration,
+            ),
+            (
+                |turn| {
+                    turn["tools"] =
+                        json!([{"type":"namespace","name":"n","tools":[{"type":"a_future_tool"}]}])
+                },
+                FeeBearingTool::Unrecognised,
+            ),
+            (
+                |turn| {
+                    turn["input"][0]["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"web_search_preview"}))
+                },
+                FeeBearingTool::WebSearch,
+            ),
+            (
+                |turn| {
+                    turn["input"][0]["tools"][0]["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"shell","environment":{"type":"container_auto"}}))
+                },
+                FeeBearingTool::HostedShell,
+            ),
+        ];
+        for (smuggle, tool) in smuggled {
+            let mut request = turn.clone();
+            smuggle(&mut request);
+            assert_eq!(
+                check(&RESPONSES, &request),
+                Err(TemplateError::FeeBearingTool(tool))
+            );
+        }
+    }
+
+    /// A Responses body goes to the vendor as signed: it cannot store,
+    /// continue or reach state held in the seller's account.
+    #[test]
+    fn a_responses_body_cannot_reach_account_state() {
+        let body = json!({"model":"m","input":"hi","max_output_tokens":8,"store":false});
+        assert_eq!(check(&RESPONSES, &body), Ok(8));
+        let mut stored = body.clone();
+        stored["store"] = true.into();
+        assert!(matches!(
+            check(&RESPONSES, &stored),
+            Err(TemplateError::Fixed(_))
+        ));
+        let mut continued = body.clone();
+        continued["previous_response_id"] = "resp_1".into();
+        assert!(matches!(
+            check(&RESPONSES, &continued),
+            Err(TemplateError::Fixed(_))
+        ));
+        let mut shell = body;
+        shell["tools"] = json!([{
+            "type": "shell",
+            "environment": {"type":"container_reference","container_id":"cntr_fixture"}
+        }]);
+        assert_eq!(
+            check(&RESPONSES, &shell),
+            Err(TemplateError::Fixed(Fixed::AccountState))
+        );
+    }
+
+    #[test]
+    fn vendor_errors_name_quota_and_credentials() {
+        let anthropic = |kind: &str, message: &str| {
+            json!({"type":"error","error":{"type":kind,"message":message}}).to_string()
+        };
+        assert_eq!(
+            vendor_error(
+                Dialect::AnthropicMessages,
+                anthropic("authentication_error", "invalid x-api-key").as_bytes()
+            ),
+            Some(VendorError::Credential)
+        );
+        let openai = |code: &str| json!({"error":{"code":code,"message":""}}).to_string();
+        assert_eq!(
+            vendor_error(Dialect::OpenaiChat, openai("insufficient_quota").as_bytes()),
+            Some(VendorError::Quota)
+        );
+        assert_eq!(
+            vendor_error(
+                Dialect::OpenaiChat,
+                openai("rate_limit_exceeded").as_bytes()
+            ),
+            None
+        );
+    }
+}

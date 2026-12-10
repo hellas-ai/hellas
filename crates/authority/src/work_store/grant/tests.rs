@@ -443,7 +443,7 @@ fn work_node(path: &std::path::Path) -> Node {
                 .valid_until(UnixMillis(100_000))
                 .build(),
         )
-        .with_allowance(Allowance::responses(ids::ALLOWANCE, FRIEND))
+        .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
 }
 
 #[tokio::test]
@@ -700,8 +700,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         initial.revision = Revision(2);
         let policy = &mut initial.policies[0];
         policy.revision.0 += 1;
-        use_http(policy, chat_resource("https://meter.test", 8));
-        policy.http.as_mut().unwrap().dialect = hellas_fetch::dialect::Dialect::None;
+        use_http(policy, unmetered_resource("https://meter.test"));
         store
             .configure_resource(policy.clone(), UnixMillis(1000))
             .await
@@ -720,8 +719,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         if revoke {
             def.enabled = false;
         } else {
-            def.policies[0].http.as_mut().unwrap().dialect =
-                hellas_fetch::dialect::Dialect::OpenaiChat;
+            use_http(&mut def.policies[0], chat_resource("https://meter.test", 8));
         }
         if !revoke {
             def.policies[0].revision.0 += 1;

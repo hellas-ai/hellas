@@ -247,14 +247,13 @@ mod tests {
     }
     impl crate::FetchAdaptorFactory for Projector {
         fn execution_environment(&self) -> ContentId {
-            hellas_channel::test_support::test_responses_contract().manifest_id()
+            hellas_rpc::FetchContract::http().unwrap().manifest_id()
         }
         fn create(
             &self,
             call: &FetchCall,
         ) -> Result<crate::FetchAdaptorSession, FetchAdaptorError> {
             Ok(crate::FetchAdaptorSession {
-                request_view: crate::FetchRequestView::from_call(call),
                 provider_request: PreparedFetchRequest::new(call, call.body.clone()),
                 projector: Box::new(self.clone()),
             })
@@ -274,6 +273,8 @@ mod tests {
             finishes,
         )
     }
+    /// An empty signed HTTP request.
+    const BODY: &[u8] = br#"{"url":"https://example.com/v1","method":"POST","headers":[],"body_base64":"","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":4096}"#;
     fn request() -> PreparedFetchRequest {
         PreparedFetchRequest::new(
             &FetchCall::new(
@@ -287,7 +288,7 @@ mod tests {
     }
     fn provider(chunks: Vec<Vec<u8>>) -> Arc<MockFetchProvider> {
         let provider = Arc::new(MockFetchProvider::new(
-            hellas_channel::test_support::test_responses_contract().manifest_id(),
+            hellas_rpc::FetchContract::http().unwrap().manifest_id(),
         ));
         provider.insert("http", "fetch", b"{}".to_vec(), chunks);
         provider
@@ -305,7 +306,7 @@ mod tests {
         struct Broken(bool);
         impl FetchProvider for Broken {
             fn execution_environment(&self) -> ContentId {
-                hellas_channel::test_support::test_responses_contract().manifest_id()
+                hellas_rpc::FetchContract::http().unwrap().manifest_id()
             }
             fn run(&self, _: PreparedFetchRequest) -> FetchProviderFuture<'_> {
                 let output = self.0.then(|| Ok(vec![1]));
@@ -439,7 +440,7 @@ mod tests {
     }
     impl FetchProvider for TrackedProvider {
         fn execution_environment(&self) -> ContentId {
-            hellas_channel::test_support::test_responses_contract().manifest_id()
+            hellas_rpc::FetchContract::http().unwrap().manifest_id()
         }
         fn run(&self, _: PreparedFetchRequest) -> FetchProviderFuture<'_> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -518,7 +519,7 @@ mod tests {
         };
         let key = Arc::new(hellas_auth::ProducerSigningKey::generate());
         let caller = hellas_auth::ProducerSigningKey::generate();
-        let contract = hellas_channel::test_support::test_responses_contract();
+        let contract = hellas_rpc::FetchContract::http().unwrap();
         let mut policy = InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
@@ -545,7 +546,7 @@ mod tests {
             let events = hellas_rpc::fetch::build_input_events_with_nonce(
                 "http",
                 "fetch",
-                b"{}",
+                BODY,
                 contract.manifest_id(),
                 Assurance::ProducerSigned,
                 &caller,
@@ -591,8 +592,7 @@ mod tests {
         routes
             .register(
                 FetchRoute::new("http", "fetch"),
-                FetchRouteEntry::new(provider.clone(), factory.clone(), Default::default())
-                    .unwrap(),
+                FetchRouteEntry::new(provider.clone(), factory.clone()).unwrap(),
             )
             .unwrap();
         let mut config = ExecutorSpawnConfig::new(key.clone(), routes);
@@ -795,20 +795,11 @@ mod tests {
             admission.limits.max_output_events = events_cap;
             admission.limits.max_encoded_result_frame = frame_cap;
             admission.limits.max_spool_bytes = spool_cap;
-            if spool_cap == 4096 {
-                let mut complementary = policy.admissions[0].clone();
-                let Admission::Fetch { admission } = &mut complementary else {
-                    unreachable!()
-                };
-                admission.limits.max_output_events = 1;
-                admission.limits.max_spool_bytes = 1 << 20;
-                policy.admissions.push(complementary);
-            }
             let provider = Arc::new(MockFetchProvider::new(contract.manifest_id()));
             provider.insert(
                 "http",
                 "fetch",
-                b"{}".to_vec(),
+                BODY.to_vec(),
                 [hellas_rpc::fetch::encode_fetch_event_payload(
                     &hellas_rpc::output::OutputEvent::TextDelta {
                         index: 0,
@@ -822,8 +813,7 @@ mod tests {
             routes
                 .register(
                     FetchRoute::new("http", "fetch"),
-                    FetchRouteEntry::new(provider.clone(), factory.clone(), Default::default())
-                        .unwrap(),
+                    FetchRouteEntry::new(provider.clone(), factory.clone()).unwrap(),
                 )
                 .unwrap();
             let executor = Executor::spawn_configured(
@@ -865,92 +855,7 @@ mod tests {
                 Outcome::Failed(FailureReason::OutputLimit)
             );
             assert_eq!(events.len(), 1);
-            assert_eq!(provider.calls("http", "fetch", b"{}".to_vec()), 1);
-        }
-        let mut wide = policy.admissions[0].clone();
-        let Admission::Fetch { admission } = &mut wide else {
-            unreachable!()
-        };
-        admission.limits.max_output_events = 1024;
-        admission.limits.max_spool_bytes = 1 << 20;
-        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(
-            &hellas_rpc::output::OutputEvent::Finished {
-                stop_reason: hellas_rpc::output::StopReason::EndOfText,
-                usage: None,
-            },
-        )
-        .unwrap();
-        let factory = Arc::new(Projector {
-            head: vec![],
-            tail: vec![ProjectedFetch::Terminal(terminal)],
-            finishes: Arc::new(AtomicUsize::new(0)),
-        });
-        for tiny_spool in [false, true] {
-            for reverse in [false, true] {
-                let mut narrow = wide.clone();
-                let Admission::Fetch { admission } = &mut narrow else {
-                    unreachable!()
-                };
-                if tiny_spool {
-                    admission.limits.max_spool_bytes = 1;
-                } else {
-                    admission.limits.max_output_events = 1;
-                }
-                policy.admissions = if reverse {
-                    vec![wide.clone(), narrow]
-                } else {
-                    vec![narrow, wide.clone()]
-                };
-                let provider = Arc::new(MockFetchProvider::new(contract.manifest_id()));
-                provider.insert(
-                    "http",
-                    "fetch",
-                    b"{}".to_vec(),
-                    [hellas_rpc::fetch::encode_fetch_event_payload(
-                        &hellas_rpc::output::OutputEvent::TextDelta {
-                            index: 0,
-                            delta: "ok".into(),
-                            channel: hellas_rpc::output::TextChannel::Output,
-                        },
-                    )
-                    .unwrap()],
-                );
-                let mut routes = FetchRouteRegistry::new();
-                routes
-                    .register(
-                        FetchRoute::new("http", "fetch"),
-                        FetchRouteEntry::new(provider.clone(), factory.clone(), Default::default())
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let executor = Executor::spawn_configured(
-                    ExecutorSpawnConfig::new(key.clone(), routes),
-                    context(),
-                )
-                .await
-                .unwrap();
-                let input = prepare(&policy);
-                let events = executor
-                    .execute(ticket(
-                        input.clone(),
-                        WorkAdmission::payment(
-                            hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
-                                .unwrap()
-                                .public_key(),
-                        ),
-                    ))
-                    .await
-                    .unwrap();
-                let verified = input
-                    .verify_output(&policy, &caller.public_key(), &key.public_key(), &events)
-                    .unwrap();
-                assert!(
-                    verified.output.is_success(),
-                    "later complete Fetch admission was ignored"
-                );
-                assert_eq!(events.len(), 2);
-                assert_eq!(provider.calls("http", "fetch", b"{}".to_vec()), 1);
-            }
+            assert_eq!(provider.calls("http", "fetch", BODY.to_vec()), 1);
         }
     }
 

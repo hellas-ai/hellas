@@ -278,6 +278,8 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
             changed.resource =
                 hellas_auth::authority::ResourceId(Digest::hash(b"replacement resource"));
             changed.name = "replacement".into();
+            let terms = changed.http().unwrap().clone();
+            crate::test_support::use_http(&mut changed, terms);
         } else {
             changed.revision.0 += 1;
             changed.config_change = crate::model::grant::records::ConfigChange::Release;

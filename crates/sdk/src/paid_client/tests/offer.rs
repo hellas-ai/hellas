@@ -67,6 +67,11 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let now = hellas_channel::test_support::now();
         let grant = definition(GrantId([1; 16]), principal(1).0);
         let grant_policy = grant.policies[0].invocation_policy.clone();
+        let grant_request = serde_json::to_vec(&hellas_authority::test_support::http_body(
+            grant.policies[0].http().unwrap(),
+            hellas_authority::test_support::PROPOSAL_BODY,
+        ))
+        .unwrap();
         let grant_runner = hellas_auth::PublicKey::Secp256k1(
             hellas_authority::model::grant::records::grant_producer(&bundle)
                 .unwrap()
@@ -246,7 +251,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             needs_recovery: false,
         };
         let error = session.run(Some(fixture.proposal().prepared_input), &hellas_channel::test_support::channel::program_content().await, false, None).await.err().expect("interrupted before acknowledgement");
-        assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(status)) if status.code() == hellas_wire::WireCode::Cancelled));
+        assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(ref status)) if status.code() == hellas_wire::WireCode::Cancelled), "{error:?}");
         let first = session.with_state(|state| {
             assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
             assert_eq!(state.ledger(hellas_kernel::Side::A).credited_cumulative(), crate::test_support::PRICE);
@@ -266,7 +271,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
         let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
-        let job = crate::job::Job::fetch(crate::test_support::PRICE, hellas_channel::test_support::test_responses_contract(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
+        let job = crate::job::Job::fetch(crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
         let hints = hellas_store::content::SourceHints::new([(
             job.manifest().root(),
             vec!["https://example.test/model".parse().unwrap()],
@@ -331,9 +336,9 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         };
         let grant_input = hellas_rpc::protocol::invocation::fetch::prepare(
             &hellas_rpc::fetch::build_input_events_with_retention(
-                "openai",
-                "responses",
-                crate::test_support::BODY,
+                "http",
+                "fetch",
+                &grant_request,
                 admission.contract.manifest_id(),
                 Assurance::ProducerSigned,
                 &principal(1).1,
@@ -348,7 +353,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         .unwrap();
         let result = authorized
             .run(
-                "responses",
+                "chat",
                 grant_input,
                 &hellas_channel::test_support::channel::program_content().await,
                 None,

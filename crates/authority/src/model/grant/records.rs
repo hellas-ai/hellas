@@ -4,7 +4,7 @@ use super::{budget::*, *};
 use hellas_auth::authority::ContactCard;
 use hellas_auth::{ProducerSigningKey, PublicKey, Signature};
 use hellas_kernel::NetworkId;
-use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchRoutePolicy};
+use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchAdmission};
 use hellas_rpc::protocol::value::{BoundedCborError, canonical_dag_cbor, decode_canonical_bounded};
 use hellas_rpc::{
     PlatformCredential, PlatformEnrollment, ProviderEnrollmentBundle, RootKind, RootProof,
@@ -104,39 +104,35 @@ pub struct GrantPolicy {
     /// The provider's registered render target for this resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_evaluator: Option<String>,
+    /// A Fetch admission bound to this resource carries its signed terms, so
+    /// a grant and a paid offer sign the same operations.
     #[serde(with = "policy_bytes")]
     pub invocation_policy: InvocationPolicy,
-    pub http: Option<super::resource::HttpResource>,
-    pub responses: Option<hellas_rpc::protocol::invocation::responses::ResponsesResource>,
     pub pricing: hellas_admission::Pricing,
 }
 impl GrantPolicy {
-    /// The paid channel signs only its invocation policy. Include the same
-    /// request terms that the grant signs in its resource terms.
-    pub fn paid_invocation_policy(&self) -> InvocationPolicy {
-        use hellas_rpc::protocol::invocation::fetch::{SharedResource, SharedTerms};
-        let mut policy = self.invocation_policy.clone();
-        for entry in &mut policy.admissions {
-            let Admission::Fetch { admission } = entry else {
-                continue;
-            };
-            let terms = match admission.contract.schema() {
-                hellas_rpc::FetchSchema::StatelessResponsesV1 => {
-                    self.responses.clone().map(SharedTerms::Responses)
-                }
-                hellas_rpc::FetchSchema::HttpV1 => self
-                    .http
-                    .as_ref()
-                    .map(|http| SharedTerms::Http(http.template())),
-            };
-            admission.resource = terms.map(|terms| {
-                Box::new(SharedResource {
-                    resource: self.resource,
-                    terms,
-                })
-            });
-        }
-        policy
+    fn fetch_admissions(&self) -> impl Iterator<Item = &FetchAdmission> {
+        self.invocation_policy
+            .admissions
+            .iter()
+            .filter_map(|a| match a {
+                Admission::Fetch { admission } => Some(admission),
+                Admission::Compute(_) => None,
+            })
+    }
+
+    /// The signed HTTP resource this policy's Fetch admissions are bound to.
+    pub fn http(&self) -> Option<&hellas_fetch::HttpResource> {
+        self.fetch_admissions()
+            .find_map(|a| a.resource.as_ref())
+            .map(|resource| &resource.terms)
+    }
+
+    /// Consent metadata: some admitted request uses a provider credential.
+    /// Generic egress never does.
+    pub fn account_backed(&self) -> bool {
+        self.http()
+            .is_some_and(hellas_fetch::HttpResource::account_backed)
     }
 
     pub fn render_evaluators(&self) -> std::collections::BTreeSet<&str> {
@@ -196,51 +192,15 @@ impl GrantPolicy {
         }) {
             return Err(GrantError::Limits);
         }
-        let fetch: Vec<_> = self
-            .invocation_policy
-            .admissions
-            .iter()
-            .filter_map(|a| match a {
-                Admission::Fetch { admission } => Some(admission),
-                _ => None,
-            })
-            .collect();
-        let responses = fetch
-            .iter()
-            .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1);
-        let http = fetch
-            .iter()
-            .any(|a| a.contract.schema() == hellas_rpc::FetchSchema::HttpV1);
-        if responses != self.responses.is_some()
-            || http != self.http.is_some()
-            || fetch.iter().any(|a| a.resource.is_some())
-        {
+        // Every bound admission carries this resource's one set of terms.
+        let terms = self.http();
+        if self.fetch_admissions().any(|a| {
+            a.resource
+                .as_ref()
+                .is_some_and(|r| r.resource != self.resource || Some(&r.terms) != terms)
+        }) {
             return Err(GrantError::Malformed);
         }
-        if (self.responses.is_some() || self.http.is_some())
-            && fetch
-                .iter()
-                .any(|a| !matches!(a.route, FetchRoutePolicy::SealedRoute { .. }))
-        {
-            return Err(GrantError::OutOfScope);
-        }
-        if let Some(resource) = &self.responses {
-            resource.validate().map_err(|_| GrantError::Malformed)?;
-            // Each output token can stream as an event; a cap the event limit
-            // cannot carry lets an ordinary long answer end as a failure.
-            if fetch.iter().any(|a| {
-                resource.max_output_tokens
-                    > hellas_rpc::protocol::invocation::responses::max_output_cap(
-                        a.limits.max_output_events,
-                    )
-            }) {
-                return Err(GrantError::OutputCap);
-            }
-        }
-        if let Some(resource) = &self.http {
-            resource.validate().map_err(|_| GrantError::Malformed)?;
-        }
-
         Ok(())
     }
     /// A limit this resource can enforce. Input tokens are known only after
@@ -263,13 +223,7 @@ impl GrantPolicy {
             Meter::InputTokens
             | Meter::CachedInputTokens
             | Meter::CacheWriteTokens
-            | Meter::OutputTokens => {
-                self.responses.is_some()
-                    || self
-                        .http
-                        .as_ref()
-                        .is_some_and(|r| r.dialect != hellas_fetch::dialect::Dialect::None)
-            }
+            | Meter::OutputTokens => self.http().is_some_and(hellas_fetch::HttpResource::metered),
             Meter::DeviceMillis | Meter::UsdMicros => false,
         }
     }
@@ -308,14 +262,7 @@ impl GrantDef {
             if !names.insert(&policy.name) || !policies.insert(policy.resource) {
                 return Err(GrantError::Malformed);
             }
-            let account_backed = policy.invocation_policy.admissions.iter().any(|a| match a {
-                Admission::Compute(_) => false,
-                Admission::Fetch { admission } => {
-                    admission.contract.schema() == hellas_rpc::FetchSchema::StatelessResponsesV1
-                        || policy.http.as_ref().is_none_or(|r| r.account_backed)
-                }
-            });
-            if !self.allow_account_backed && account_backed {
+            if !self.allow_account_backed && policy.account_backed() {
                 return Err(GrantError::AccountBacked);
             }
         }

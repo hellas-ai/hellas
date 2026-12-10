@@ -153,6 +153,7 @@ fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
         tls: Some(public_tls()),
         headers: vec![("anthropic-version".into(), "2023-06-01".into())],
         models: None,
+        operation: None,
     };
     let incoming = HeaderMap::from_iter([
         (
@@ -196,6 +197,50 @@ fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
     assert_eq!(response["x-ratelimit-remaining-tokens"], "0");
 }
 
+/// A route to a signed operation forwards the headers its rules list, drops
+/// incidental client headers and refuses one that would change what the
+/// vendor does.
+#[test]
+fn a_signed_operation_decides_which_client_headers_are_sent() {
+    let operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/messages",
+        hellas_fetch::profile::Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        },
+        4096,
+    );
+    let route = HttpRoute {
+        max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
+        path: "/v1/messages".into(),
+        method: "POST".into(),
+        url: "https://api.example.com/v1/messages".into(),
+        tls: Some(public_tls()),
+        headers: vec![],
+        models: None,
+        operation: Some(operation),
+    };
+    let header = |name: &'static str, value: &'static str| {
+        (name.parse().unwrap(), HeaderValue::from_static(value))
+    };
+    let incoming = HeaderMap::from_iter([
+        header("content-type", "application/json"),
+        header("anthropic-version", "2023-06-01"),
+        header("x-stainless-os", "Linux"),
+        header("user-agent", "sdk/1"),
+    ]);
+    let request = route.request(Bytes::new(), &incoming).unwrap();
+    assert_eq!(
+        request.headers,
+        vec![
+            ("content-type".into(), "application/json".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+        ]
+    );
+    let mut beta = incoming.clone();
+    beta.insert("anthropic-beta", HeaderValue::from_static("web-search"));
+    assert!(route.request(Bytes::new(), &beta).is_err());
+}
+
 #[test]
 fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
     for name in hellas_fetch::http::CREDENTIAL_HEADERS
@@ -211,6 +256,7 @@ fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
             tls: Some(public_tls()),
             headers: vec![(name.into(), "secret".into())],
             models: None,
+            operation: None,
         };
         assert!(config.validate().is_err());
     }
@@ -740,8 +786,9 @@ fn http(path: &str, models: Option<Vec<String>>) -> crate::Route {
                             headers: vec![],
                             max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
                             models: models.clone(),
+                            operation: None,
                         },
-                        seller: None,
+                        formats: vec![],
                     },
                 )
             })

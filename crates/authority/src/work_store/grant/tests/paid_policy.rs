@@ -2,6 +2,7 @@ use super::*;
 use crate::test_support::common_node::{NoBackend, WorkAdmin};
 use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_private::StoreLocation;
+use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, fetch::FetchAdmission};
 use std::sync::Arc;
 use {
     crate::model::grant::admin::WorkControlCommand,
@@ -37,7 +38,7 @@ fn paid() -> PaidPolicy {
         }
         .into(),
         channel_policy: PaidChannelPolicy::one_way(40, 40),
-        invocation_policy: policy().paid_invocation_policy(),
+        invocation_policy: policy().invocation_policy,
         fixed_price: 10,
         offers: OfferPolicy {
             fee_payer: OneWayTerms::FEE_PAYER,
@@ -140,10 +141,12 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
             hellas_auth::authority::AuthorityError::StepUp
         ))
     ));
-    let mut unbounded = paid();
-    unbounded.invocation_policy = policy().invocation_policy;
+    // An offer must name the resource it sells.
+    let mut unbound = paid();
+    unbound.invocation_policy = policy().invocation_policy;
+    fetch_admission(&mut unbound.invocation_policy).resource = None;
     assert!(
-        node.reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(unbounded))
+        node.reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(unbound))
             .await
             .is_err()
     );
@@ -156,6 +159,8 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
     let mut sibling = policy();
     sibling.name = "sibling".into();
     sibling.resource = ResourceId(Digest::hash(b"sibling"));
+    let terms = sibling.http().unwrap().clone();
+    crate::test_support::use_http(&mut sibling, terms);
     let replacement = crate::test_support::common_node::configuration(vec![sibling]);
     assert!(
         node.configure_startup(before.clone(), &replacement)
@@ -260,7 +265,7 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
     assert_eq!(reopened.state().paid_policy(), Some(&current));
 }
 
-async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicyFor) -> NodeStoreError {
+async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicy) -> NodeStoreError {
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
     let service = crate::grant_service::GrantService::new(
@@ -272,12 +277,9 @@ async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicyFor) 
         crate::test_support::content_store(dir.path()).await,
     )
     .unwrap();
-    let admin = WorkAdmin::new(service.clone(), &secret, vec![resource.clone()]).await;
+    let admin = WorkAdmin::new(service.clone(), &secret, vec![resource]).await;
     let mut offer = paid();
-    offer.invocation_policy = match invocation_policy {
-        InvocationPolicyFor::Grant => resource.invocation_policy.clone(),
-        InvocationPolicyFor::Paid => resource.paid_invocation_policy(),
-    };
+    offer.invocation_policy = invocation_policy;
     let error = service
         .node()
         .reconcile_paid_policy(&admin.caller, GrantId([0; 16]), Some(offer))
@@ -286,58 +288,59 @@ async fn publish(resource: GrantPolicy, invocation_policy: InvocationPolicyFor) 
     assert!(service.node().paid_policy().await.unwrap().is_none());
     error
 }
-enum InvocationPolicyFor {
-    Grant,
-    Paid,
+
+fn fetch_admission(policy: &mut InvocationPolicy) -> &mut FetchAdmission {
+    policy
+        .admissions
+        .iter_mut()
+        .find_map(|entry| match entry {
+            Admission::Fetch { admission } => Some(admission),
+            _ => None,
+        })
+        .unwrap()
 }
 
 #[tokio::test]
-async fn a_paid_responses_offer_must_name_its_resource() {
-    let error = publish(policy(), InvocationPolicyFor::Grant).await;
+async fn a_paid_fetch_offer_must_name_its_resource() {
+    let mut generic = policy().invocation_policy;
+    fetch_admission(&mut generic).resource = None;
+    let error = publish(policy(), generic).await;
     assert_eq!(
         error.to_string(),
         "a paid Fetch offer must name a configured shared resource"
     );
 }
 
+/// A buyer is held to the resource's current operations, not a copy the
+/// offer edited.
 #[tokio::test]
-async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
-    let mut unrestricted = policy();
-    unrestricted.responses.as_mut().unwrap().settings =
-        hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
-            Default::default(),
-        );
-    let error = publish(unrestricted, InvocationPolicyFor::Paid).await;
+async fn a_paid_fetch_offer_must_carry_its_resource_terms() {
+    let mut edited = policy().invocation_policy;
+    let terms = &mut fetch_admission(&mut edited)
+        .resource
+        .as_mut()
+        .unwrap()
+        .terms;
+    terms.operations[0].models = Some(vec!["other".into()]);
+    let error = publish(policy(), edited).await;
     assert_eq!(
         error.to_string(),
-        "a paid offer needs a resource with restricted settings: paid jobs are not metered against an input-token budget"
+        "a paid Fetch offer must carry exactly its resource's current terms"
     );
 }
 
-/// A paid HTTP offer is refused when the resource's request checks apply only
-/// to grants (a metered resource) or when it promises more than it can deliver.
+/// A metered resource sells under the same terms as a grant; one that
+/// promises more response than the offer can deliver is refused.
 #[tokio::test]
-async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
-    use hellas_fetch::dialect::Dialect;
-    let http = |dialect, max_response_bytes| {
-        let mut resource = chat_resource("https://glm.test", 8);
-        resource.dialect = dialect;
-        resource.max_response_bytes = max_response_bytes;
-        let mut policy = policy();
-        use_http(&mut policy, resource);
-        policy
-    };
-    for (resource, expected) in [
-        (
-            http(Dialect::OpenaiChat, 4096),
-            "a paid offer cannot sell a metered HTTP resource: its model allow-list and output cap are checked only for grants",
-        ),
-        (
-            http(Dialect::None, 1 << 20),
-            "a paid HTTP offer's response cap exceeds what its output bound can deliver",
-        ),
-    ] {
-        let error = publish(resource, InvocationPolicyFor::Paid).await;
-        assert_eq!(error.to_string(), expected);
-    }
+async fn a_paid_offer_refuses_an_undeliverable_resource() {
+    let mut resource = chat_resource("https://glm.test", 8);
+    resource.operations[0].max_response_bytes = 1 << 20;
+    let mut policy = policy();
+    use_http(&mut policy, resource);
+    let offer = policy.invocation_policy.clone();
+    let error = publish(policy, offer).await;
+    assert_eq!(
+        error.to_string(),
+        "a paid offer's response cap exceeds what its output bound can deliver"
+    );
 }

@@ -1,4 +1,4 @@
-//! HTTP transport metadata only; the sealed Fetch transcript stays unchanged.
+//! HTTP transport metadata only; the signed Fetch transcript stays unchanged.
 use futures::{Stream, StreamExt};
 use hellas_executor::FetchProviderError;
 use hellas_wire::metadata::Metadata;
@@ -9,9 +9,6 @@ pub(crate) struct Request {
     complete: bool,
 }
 impl Request {
-    pub fn new(endpoint: &reqwest::Url) -> Self {
-        Self::for_method(endpoint, "POST")
-    }
     pub fn for_method(endpoint: &reqwest::Url, method: &str) -> Self {
         Self {
             complete: false,
@@ -125,7 +122,7 @@ mod tests {
         let client = reqwest::Client::new();
         for active in [true, false] {
             let trace = if active {
-                tracing::dispatcher::with_default(&dispatch, || Request::new(&url))
+                tracing::dispatcher::with_default(&dispatch, || Request::for_method(&url, "POST"))
             } else {
                 Request {
                     span: Span::none(),

@@ -373,7 +373,7 @@ async fn an_execution_credential_cannot_bind_a_provider() {
     let directory = tempfile::tempdir().unwrap();
     let authority = common::authority();
     let world = common::Node::bootstrap(directory.path())
-        .with_allowance(common::Allowance::responses(ids::ALLOWANCE, FRIEND))
+        .with_allowance(common::Allowance::chat(ids::ALLOWANCE, FRIEND))
         .with_grant(
             ids::FRIEND_GRANT,
             common::Rights::new(authority, FRIEND)
@@ -566,7 +566,7 @@ async fn configured_machine_changes_reach_work_admission() {
         signer: Arc::new(PROVIDER.node_key()),
         ..common::backend::Backend::default()
     };
-    let allowance = common::Allowance::responses(ids::ALLOWANCE, FRIEND);
+    let allowance = common::Allowance::chat(ids::ALLOWANCE, FRIEND);
     let policies = allowance.definition.policies.clone();
     let world = common::Node::bootstrap(directory.path())
         .with_allowance(allowance)

@@ -919,22 +919,16 @@ impl State {
             .map(|charge| policy.pricing.settle(charge))
             .transpose()
             .map_err(|_| NodeStoreError::Malformed)?;
-        let strict_accounting =
-            policy
-                .invocation_policy
-                .admissions
-                .iter()
-                .any(|admission| match admission {
-                    hellas_rpc::protocol::invocation::Admission::Compute(_) => false,
-                    hellas_rpc::protocol::invocation::Admission::Fetch { admission } => {
-                        admission.contract.manifest_id() == auth.environment_commitment
-                            && (admission.contract.schema()
-                                == hellas_rpc::FetchSchema::StatelessResponsesV1
-                                || policy.http.as_ref().is_some_and(|r| {
-                                    r.dialect != hellas_fetch::dialect::Dialect::None
-                                }))
-                    }
-                });
+        let strict_accounting = policy
+            .http()
+            .is_some_and(hellas_fetch::HttpResource::metered)
+            && policy.invocation_policy.admissions.iter().any(|admission| {
+                matches!(
+                    admission,
+                    hellas_rpc::protocol::invocation::Admission::Fetch { admission }
+                        if admission.contract.manifest_id() == auth.environment_commitment
+                )
+            });
         let provider_key = grant_producer(self.provider()?)?;
         let book = &mut self
             .channels
@@ -952,7 +946,8 @@ impl State {
         } else if !matches!(job.phase(), JobPhase::Running | JobPhase::Streaming) {
             return Err(NodeStoreError::Malformed);
         }
-        if usage.is_some_and(|c| c.get(Meter::Requests) != 1) {
+        // A request the classifier does not count is charged nothing.
+        if usage.is_some_and(|c| c.get(Meter::Requests) > 1) {
             return Err(NodeStoreError::Malformed);
         }
         if let Some(r) = &result {

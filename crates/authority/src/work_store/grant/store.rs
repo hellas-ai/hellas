@@ -329,8 +329,9 @@ impl NodeStore {
             provider: grant_producer(self.state.provider()?)?,
         };
         let policy = self.state.policy_for(&a)?;
-        hellas_channel::job::check_input(&context, &(&a).into(), &policy.invocation_policy, input)?;
+        // The resource check first, so a refusal names the term it broke.
         let charge = resource_charge(policy, input)?;
+        hellas_channel::job::check_input(&context, &(&a).into(), &policy.invocation_policy, input)?;
         let request_bytes = metered_request_bytes(policy, input, charge)?;
         let charge = policy
             .pricing
@@ -658,16 +659,9 @@ pub(crate) fn resource_charge(
 ) -> Result<Charge, NodeStoreError> {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
-    let output = match signed_request(policy, input)? {
-        Some(SignedRequest::Responses(body)) => policy
-            .responses
-            .as_ref()
-            .map_or(Ok(0), |resource| resource.matches(body.as_bytes()))?,
-        Some(SignedRequest::Http(request)) => policy
-            .http
-            .as_ref()
-            .map_or(Ok(0), |resource| resource.matches(&request))?,
-        None => 0,
+    let output = match (policy.http(), signed_request(policy, input)?) {
+        (Some(resource), Some(request)) => resource.select(&request)?.output_cap,
+        _ => 0,
     };
     if output > 0 {
         charge.set(Meter::OutputTokens, output);
@@ -701,21 +695,12 @@ fn metered_request_bytes(
     if reserved.get(Meter::InputTokens) == 0 {
         return Ok(None);
     }
-    let request_bytes = match signed_request(policy, input)? {
-        Some(SignedRequest::Responses(body)) => body.as_bytes().len(),
-        // A compressed body is counted at its decoded size.
-        Some(SignedRequest::Http(request)) => {
-            let body = request.body().map_err(|_| GrantError::Malformed)?;
-            hellas_fetch::usage::decode_request_body(
-                crate::model::grant::resource::request_encoding(&request)?,
-                &body,
-            )
-            .map_err(|_| GrantError::Malformed)?
-            .len()
-        }
-        None => return Ok(None),
+    // A metered operation refuses compressed bodies, so this is its size.
+    let Some(request) = signed_request(policy, input)? else {
+        return Ok(None);
     };
-    Ok(Some(request_bytes as u64))
+    let body = request.body().map_err(|_| GrantError::Malformed)?;
+    Ok(Some(body.len() as u64))
 }
 
 pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> Charge {
@@ -727,16 +712,14 @@ pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> C
     charge
 }
 
-enum SignedRequest {
-    Responses(hellas_rpc::JsonBytes),
-    Http(hellas_fetch::http::HttpFetchRequest),
-}
-
-/// The signed request of a Fetch job under a Responses or HTTP resource.
-fn signed_request(
+/// The signed request of a Fetch job under an HTTP resource.
+pub(crate) fn signed_request(
     policy: &GrantPolicy,
     input: &PreparedInvocation,
-) -> Result<Option<SignedRequest>, NodeStoreError> {
+) -> Result<Option<hellas_fetch::http::HttpFetchRequest>, NodeStoreError> {
+    if policy.http().is_none() {
+        return Ok(None);
+    }
     let fetch = policy
         .invocation_policy
         .candidates_for(input.manifest())
@@ -750,18 +733,7 @@ fn signed_request(
             .map_err(|_| GrantError::Malformed)?;
     let signed =
         hellas_rpc::fetch::verify_input_events(&events).map_err(|_| GrantError::Malformed)?;
-    let parameters = hellas_rpc::protocol::invocation::fetch::Parameters::from_canonical_bytes(
-        input.input.parameters.as_bytes(),
-    )
-    .map_err(|_| GrantError::Malformed)?;
-    Ok(match parameters.contract.schema() {
-        hellas_rpc::FetchSchema::StatelessResponsesV1 if policy.responses.is_some() => {
-            Some(SignedRequest::Responses(signed.body))
-        }
-        hellas_rpc::FetchSchema::HttpV1 if policy.http.is_some() => Some(SignedRequest::Http(
-            hellas_fetch::http::HttpFetchRequest::decode(signed.body.as_bytes())
-                .map_err(|_| GrantError::Malformed)?,
-        )),
-        _ => None,
-    })
+    hellas_fetch::http::HttpFetchRequest::decode(signed.body.as_bytes())
+        .map(Some)
+        .map_err(|_| GrantError::Malformed.into())
 }

@@ -83,7 +83,7 @@ pub struct ShareArgs {
     #[arg(long = "limit", value_parser = parse_limit)]
     pub limits: Vec<hellas_authority::model::grant::budget::Limit>,
     /// Requests per day; required, with the two input quotas, for a metered
-    /// resource (Responses, or HTTP with accounting).
+    /// resource (one with a generation profile).
     #[arg(long)]
     pub requests_per_day: Option<std::num::NonZeroU64>,
     /// Uncached input tokens per day; required for a metered resource.

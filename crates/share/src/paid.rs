@@ -27,15 +27,15 @@ pub struct PaidTerms {
 impl PaidTerms {
     pub fn for_resource(self, resource: &GrantPolicy) -> Result<PaidPolicy> {
         anyhow::ensure!(
-            resource.responses.is_some(),
-            "publishing a shared offer requires a Responses resource"
+            resource.http().is_some(),
+            "publishing a shared offer requires an HTTP resource"
         );
         let policy = PaidPolicy {
             channel_policy: self.channel_policy,
             fixed_price: self.fixed_price,
             timing: self.timing,
             offers: self.offers,
-            invocation_policy: resource.paid_invocation_policy(),
+            invocation_policy: resource.invocation_policy.clone(),
         };
         policy.check()?;
         Ok(policy)

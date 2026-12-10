@@ -6,9 +6,6 @@ pub(crate) struct Request {
     pub span: Span,
 }
 impl Request {
-    pub fn new(_: &reqwest::Url) -> Self {
-        Self { span: Span::none() }
-    }
     pub fn for_method(_: &reqwest::Url, _: &str) -> Self {
         Self { span: Span::none() }
     }

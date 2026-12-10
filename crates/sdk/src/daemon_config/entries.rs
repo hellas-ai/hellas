@@ -28,6 +28,8 @@ impl Document {
         Ok(())
     }
 
+    /// Route `model` to every operation of upstream `id`, which then admits
+    /// it by name.
     pub fn add_upstream_model(
         &mut self,
         model: &str,
@@ -36,24 +38,25 @@ impl Document {
         let BackendKind::Fetch {
             service,
             method,
-            upstream: Upstream::Http { credentials, .. },
-        } = &self.backends.get(id).ok_or("unknown upstream")?.kind
+            upstream:
+                Upstream::Http {
+                    resource: Some(resource),
+                    ..
+                },
+        } = &mut self.backends.get_mut(id).ok_or("unknown upstream")?.kind
         else {
-            return Err("backend is not an HTTP upstream".into());
+            return Err("backend is not a credentialed HTTP upstream".into());
         };
-        let [api] = credentials.as_slice() else {
-            return Err("model API needs one credential scope".into());
-        };
-        if api.allowed_paths.iter().any(|path| !path.contains("/v1/")) {
-            return Err("model API needs a /v1/ path".into());
+        for operation in &mut resource.operations {
+            let models = operation.models.get_or_insert_with(Vec::new);
+            if !models.iter().any(|known| known == model) {
+                models.push(model.into());
+            }
         }
-        let [origin] = api.allowed_origins.as_slice() else {
-            return Err("model API needs one origin".into());
-        };
-        let routes = api
-            .allowed_paths
+        let routes = resource
+            .operations
             .iter()
-            .map(|upstream_path| Route {
+            .map(|operation| Route {
                 backends: vec![id.into()],
                 presentation: Presentation::Http {
                     targets: [(
@@ -62,18 +65,16 @@ impl Document {
                             service: service.clone(),
                             method: method.clone(),
                             route: HttpRoute {
-                                path: crate::gateway_work::http_route_path(upstream_path).into(),
-                                method: "POST".into(),
-                                url: format!("{origin}{upstream_path}"),
-                                tls: Some(HttpTls {
-                                    roots: api.trust_roots.clone(),
-                                    spki_sha256: vec![],
-                                }),
+                                path: crate::gateway_work::http_route_path(&operation.path).into(),
+                                method: operation.method.clone(),
+                                url: format!("{}{}", resource.origin, operation.path),
+                                tls: resource.tls.clone(),
                                 headers: vec![],
-                                max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
+                                max_response_bytes: operation.max_response_bytes,
                                 models: Some(vec![model.into()]),
+                                operation: Some(operation.clone()),
                             },
-                            seller: None,
+                            formats: vec![],
                         },
                     )]
                     .into(),
@@ -136,7 +137,7 @@ impl Document {
 }
 
 impl Upstream {
-    fn openai_http(
+    pub(super) fn openai_http(
         url: &str,
         source: hellas_providers::HttpSecretConfig,
     ) -> Result<Self, crate::daemon::Error> {
@@ -153,20 +154,37 @@ impl Upstream {
         }
         let base = parsed.path().trim_end_matches('/');
         let base = base.strip_suffix("/v1").unwrap_or(base);
+        let origin = parsed.origin().ascii_serialization();
+        let operations = ["responses", "chat/completions", "completions"]
+            .map(|path| {
+                let mut operation = hellas_fetch::resource::Operation::plain(
+                    "POST",
+                    &format!("{base}/v1/{path}"),
+                    hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES as u32,
+                    &["content-type", "accept"],
+                );
+                operation.replace = vec!["authorization".into()];
+                operation
+            })
+            .into();
         Ok(Self::Http {
             plain_http_hosts: vec![],
             allowed_hosts: vec![parsed.host_str().ok_or("upstream has no host")?.into()],
             allow_private_addresses: false,
             credentials: vec![Credential {
                 trust_roots: hellas_fetch::HttpTrustRoots::WebPki,
-                allowed_origins: vec![parsed.origin().ascii_serialization()],
-                allowed_paths: ["responses", "chat/completions", "completions"]
-                    .map(|path| format!("{base}/v1/{path}"))
-                    .into(),
-                allowed_methods: vec!["POST".into()],
+                origin: origin.clone(),
                 header_name: "authorization".into(),
                 source,
             }],
+            resource: Some(hellas_fetch::HttpResource {
+                origin,
+                tls: Some(HttpTls {
+                    roots: hellas_fetch::HttpTrustRoots::WebPki,
+                    spki_sha256: vec![],
+                }),
+                operations,
+            }),
         })
     }
 }

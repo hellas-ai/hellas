@@ -166,9 +166,7 @@ async fn crash_recovery_charges_metered_work_once_and_consumes_unverified_slots(
                 .request_bytes = None;
             node.store.rotate().await.unwrap();
         }
-        let input_bytes =
-            br#"{"model":"fixture","input":"never-journal-this-body","max_output_tokens":8}"#.len()
-                as u64;
+        let input_bytes = crate::test_support::PROPOSAL_BODY.len() as u64;
         let (expected_input, expected_cached) = if checkpoint {
             (2 * input_bytes + 1, 1)
         } else {

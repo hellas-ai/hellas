@@ -158,19 +158,26 @@ including the gateway bearer, are not forwarded. JSON gzip/zstd bodies are
 decoded once before model selection.
 The seller injects its key through the ordinary Fetch credential machinery.
 
-For a hosted grant, provision an HTTP resource for the exact translated path of
-each granted voice and an explicit list of permitted serialized queries per path.
-For example, an HTTP resource can contain these fields:
+For a hosted grant, provision an HTTP resource with one operation for the exact
+translated path of each granted voice and its permitted serialized queries.
+For example, an HTTP resource can contain this operation:
 
 ```toml
-paths = ["/v1/text-to-speech/default"]
-queries = { "/v1/text-to-speech/default" = ["output_format=UPSTREAM_WAV_FORMAT"] }
+[[operations]]
+method = "POST"
+path = "/v1/text-to-speech/default"
+queries = ["output_format=UPSTREAM_WAV_FORMAT"]
+max_request_body_bytes = 65536
+max_response_bytes = 8388608
+headers = [{ name = "content-type", values = { one_of = ["application/json"] }, required = true }]
+replace = ["x-hosted-key"]
 ```
 
-Use the exact encoded query produced by the configured format mapping. Entries
-with a query list require one entire listed query. Other paths remain query-free.
-Set the resource's TLS, response cap and account backing to agree with the
-upstream configuration. Add the speech route explicitly when using a grant.
+Use the exact encoded query produced by the configured format mapping. An
+operation with queries requires one entire listed query; one without any is
+query-free. Set the resource's origin and TLS to agree with the upstream
+configuration; `replace` names the header the seller fills from its credential.
+Add the speech route explicitly when using a grant.
 
 ## Seller scope
 
@@ -186,9 +193,7 @@ method = "speech"
 kind = "http"
 allowed_hosts = ["audio.example"]
 [[backends.audio.upstream.credentials]]
-allowed_origins = ["https://audio.example"]
-allowed_paths = ["/v1/text-to-speech/{segment}"]
-allowed_methods = ["POST"]
+origin = "https://audio.example"
 header_name = "x-hosted-key"
 secret = "SELLER_SECRET"
 ```

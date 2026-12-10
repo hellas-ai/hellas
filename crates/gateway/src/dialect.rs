@@ -30,12 +30,15 @@ pub(super) fn router(
     execution: Arc<RouteExecution>,
 ) -> crate::GatewayResult<Router> {
     for target in targets.values_mut() {
-        if target.seller.is_none() {
+        if target.formats.is_empty() {
             return Err(
                 RoutingError("every target of a translated route needs a protocol".into()).into(),
             );
         }
         target.route = target.route.validate()?;
+        for format in &mut target.formats {
+            format.route = format.route.validate()?;
+        }
     }
     let state = DialectState {
         targets,
@@ -62,13 +65,17 @@ impl ExecutionBackend for DialectBackend {
     fn stream<'a>(&'a self, request: BackendRequest) -> BackendFuture<'a, BackendStream> {
         Box::pin(async move {
             crate::backend::stateless(request.raw.value())?;
-            // Each candidate seller gets the request in its own protocol;
-            // one that cannot express it is refused before anything is sent.
+            // Each candidate seller gets the request in the format of the
+            // operation it chose; one that cannot express it is refused
+            // before anything is sent.
             let mut encoded = BTreeMap::new();
             for (id, target) in &self.state.targets {
-                let seller = target.seller.expect("validated route");
+                let format = target.format(self.client).expect("validated route");
                 let canonical = &request.execution.canonical;
-                encoded.insert(id.clone(), seller.encode(canonical, self.client));
+                encoded.insert(
+                    id.clone(),
+                    format.seller.clone().encode(canonical, self.client),
+                );
             }
             let mut selection = self.selection.clone();
             // Observed as the same vendor HTTP an untranslated route serves.
@@ -78,7 +85,9 @@ impl ExecutionBackend for DialectBackend {
             observed.model(selection.model.as_deref());
             let (accepted, status, headers, first, events) =
                 open(&self.state.execution, &mut selection, |id| {
-                    let target = &self.state.targets[id];
+                    let format = self.state.targets[id]
+                        .format(self.client)
+                        .expect("validated route");
                     let rejected = |error: String| crate::WorkGatewayError::Rejected(error.into());
                     let body = match &encoded[id] {
                         Ok(encoded) => serde_json::to_vec(&encoded.body)
@@ -89,15 +98,19 @@ impl ExecutionBackend for DialectBackend {
                     headers.insert("content-type", HeaderValue::from_static("application/json"));
                     // The decoders read the vendor's bytes as sent.
                     headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-                    let upstream = target
+                    let upstream = format
                         .route
                         .request(body.into(), &headers)
                         .map_err(|error| rejected(error.to_string()))?;
-                    target.work(&upstream)
+                    self.state.targets[id].work(&upstream)
                 })
                 .await?;
             let id = selection.backend.clone().unwrap_or_default();
-            let limit = self.state.targets[&id].route.max_response_bytes as usize;
+            let limit = self.state.targets[&id]
+                .format(self.client)
+                .expect("validated route")
+                .route
+                .max_response_bytes as usize;
             observed.backend(&id, selection.affinity);
             let headers = crate::http_fetch::response_headers(headers);
             let header = |name| headers.get(name).and_then(|value| value.to_str().ok());

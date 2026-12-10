@@ -11,7 +11,7 @@ use hellas_rpc::fetch::{
     build_input_events_with_retention, encode_fetch_event_payload, encode_fetch_terminal_payload,
     verify_input_events,
 };
-use hellas_rpc::output::{OutputEvent, StopReason, TextChannel};
+use hellas_rpc::output::{OutputEvent, StopReason};
 use hellas_rpc::protocol::invocation::{
     Admission, Limits, PreparedInvocation,
     fetch::{self as invocation_fetch, FetchAdmission, FetchLimits, FetchRoutePolicy},
@@ -19,7 +19,8 @@ use hellas_rpc::protocol::invocation::{
 };
 use hellas_rpc::{Assurance, Retention};
 
-const PROMPT: &[u8] = br#"{"input":"private-customer-prompt-never-on-provider-disk"}"#;
+/// An HTTP request whose body is `{"input":"private-customer-prompt-never-on-provider-disk"}`.
+const PROMPT: &[u8] = br#"{"url":"https://api.openai.com/v1/responses","method":"POST","headers":[],"body_base64":"eyJpbnB1dCI6InByaXZhdGUtY3VzdG9tZXItcHJvbXB0LW5ldmVyLW9uLXByb3ZpZGVyLWRpc2sifQ==","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":8388608}"#;
 const RESPONSE: &str = "private-provider-response-never-on-provider-disk";
 
 use hellas_channel::test_support::transport;
@@ -158,7 +159,7 @@ fn policy() -> InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
                 resource: None,
-                contract: test_responses_contract(),
+                contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::sealed_route("openai", "responses").unwrap(),
                 limits: FetchLimits {
                     max_request_body_bytes: 4096,
@@ -246,7 +247,7 @@ fn input_under(
     retention: Retention,
     assurance: Assurance,
 ) -> PreparedInvocation {
-    let environment = test_responses_contract();
+    let environment = hellas_rpc::FetchContract::http().unwrap();
     let events = build_input_events_with_retention(
         "openai",
         "responses",
@@ -291,6 +292,22 @@ fn request(input: &PreparedInvocation) -> hellas_rpc::fetch::FetchInput {
         )
         .unwrap();
     verify_input_events(&events).unwrap()
+}
+/// An HTTP answer: its head, then each body chunk.
+fn http_payloads(bodies: &[String]) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent};
+    std::iter::once(HttpResponseEvent::Head {
+        status: 200,
+        headers: vec![("content-type".into(), "text/plain".into())],
+    })
+    .chain(bodies.iter().map(|body| HttpResponseEvent::Body {
+        base64: base64::engine::general_purpose::STANDARD.encode(body),
+    }))
+    .map(|event| {
+        encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event))).unwrap()
+    })
+    .collect()
 }
 fn signed_output(input: &PreparedInvocation, payloads: &[Vec<u8>]) -> Vec<OutputEventEnvelope> {
     let output = invocation_fetch::output(
@@ -414,16 +431,8 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
         {
             let _request = request(input.invocation());
-            let payloads: Vec<_> = (0..256)
-                .map(|index| {
-                    encode_fetch_event_payload(&OutputEvent::TextDelta {
-                        index,
-                        delta: RESPONSE.repeat(400),
-                        channel: TextChannel::Output,
-                    })
-                    .unwrap()
-                })
-                .collect();
+            let bodies: Vec<_> = (0..255).map(|_| RESPONSE.repeat(300)).collect();
+            let payloads = http_payloads(&bodies);
             Ok(signed_output(input.invocation(), &payloads))
         }
     }
@@ -703,12 +712,8 @@ impl WorkBackend for FetchBackend {
         assert_eq!(request.retention, Retention::Ephemeral);
         Ok(signed_output(
             input.invocation(),
-            &[encode_fetch_event_payload(&OutputEvent::TextDelta {
-                index: 0,
-                delta: RESPONSE.into(),
-                channel: TextChannel::Output,
-            })
-            .unwrap()],
+            // One application event: the answer's head.
+            &http_payloads(&[]),
         ))
     }
 }
@@ -997,7 +1002,7 @@ async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable(
     let Admission::Fetch { admission } = &mut policy.admissions[0] else {
         unreachable!()
     };
-    admission.limits.max_output_events = 1; // one application event plus its terminal
+    admission.limits.max_output_events = 1; // the head, not its terminal
     let mut bounded = prepared.clone();
     bounded.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
     assert!(
@@ -1091,8 +1096,6 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
     assert_no_bodies(provider_dir.path());
 }
 
-use hellas_channel::test_support::test_responses_contract;
-
 #[tokio::test]
 async fn the_generic_proposal_helper_ignores_unneeded_cached_root_openings_for_fetch() {
     use hellas_channel::work::propose_work;
@@ -1108,11 +1111,14 @@ async fn the_generic_proposal_helper_ignores_unneeded_cached_root_openings_for_f
         if cached {
             let reference = hellas_channel::content::upload_object(
                 &memory,
-                &test_responses_contract().canonical_bytes(),
+                &hellas_rpc::FetchContract::http().unwrap().canonical_bytes(),
             )
             .await
             .unwrap();
-            assert_eq!(reference.id(), test_responses_contract().manifest().root());
+            assert_eq!(
+                reference.id(),
+                hellas_rpc::FetchContract::http().unwrap().manifest().root()
+            );
         }
         let content = (LocalStore::Memory(memory), Scope::Owner);
         let (transport, server) = transport::transport_pair();

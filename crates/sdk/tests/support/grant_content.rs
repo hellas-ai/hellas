@@ -68,6 +68,9 @@ impl Fixture {
             admission.limits.max_spool_bytes = 1 << 20;
             admission.limits.max_output_events =
                 (admission.limits.max_spool_bytes / 1024 + 1) as u32;
+            let operation = &mut admission.resource.as_mut().unwrap().terms.operations[0];
+            operation.max_request_body_bytes = 1 << 20;
+            operation.max_response_bytes = 1 << 20;
         }
         let mut store = store;
         common::common_node::provision(
@@ -188,12 +191,14 @@ impl Fixture {
         }
     }
 
+    /// The signed request carrying `body` to the grant's resource.
     pub(super) fn input_from(&self, body: &[u8]) -> PreparedInvocation {
-        let contract = hellas_channel::test_support::test_responses_contract();
+        let contract = hellas_rpc::FetchContract::http().unwrap();
+        let request = common::http_body(self.grant.policies[0].http().unwrap(), body);
         let events = hellas_rpc::fetch::build_input_events_with_retention(
-            "openai",
-            "responses",
-            body,
+            "http",
+            "fetch",
+            &serde_json::to_vec(&request).unwrap(),
             contract.manifest_id(),
             Assurance::ProducerSigned,
             &principal(1).1,

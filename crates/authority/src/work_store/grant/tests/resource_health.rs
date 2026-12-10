@@ -3,18 +3,18 @@ use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
 
 #[derive(Clone, Copy, Debug)]
 enum Profile {
-    Responses,
-    Http,
+    Chat,
+    Glm,
 }
 async fn fixture(path: &std::path::Path, profile: Profile) -> TestNode {
-    fixture_with(path, profile, Allowance::responses(ids::ALLOWANCE, FRIEND)).await
+    fixture_with(path, profile, Allowance::chat(ids::ALLOWANCE, FRIEND)).await
 }
 async fn fixture_with(
     path: &std::path::Path,
     profile: Profile,
     mut allowance: Allowance,
 ) -> TestNode {
-    if matches!(profile, Profile::Http) {
+    if matches!(profile, Profile::Glm) {
         use_http(
             &mut allowance.definition.policies[0],
             chat_resource("https://glm.test", 8),
@@ -81,7 +81,7 @@ fn assert_spent(node: &TestNode, output: u64) {
 
 #[tokio::test]
 async fn an_observed_overrun_quarantines_the_resource() {
-    for profile in [Profile::Responses, Profile::Http] {
+    for profile in [Profile::Chat, Profile::Glm] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = fixture(directory.path(), profile).await;
         settle(
@@ -105,7 +105,7 @@ async fn an_observed_overrun_quarantines_the_resource() {
 
 #[tokio::test]
 async fn unverified_results_pause_their_own_grant_and_a_success_does_not_reset_the_count() {
-    for profile in [Profile::Responses, Profile::Http] {
+    for profile in [Profile::Chat, Profile::Glm] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = fixture(directory.path(), profile).await;
         // Fail, succeed cheaply, fail, fail: the success does not wipe the faults.
@@ -161,8 +161,8 @@ async fn unverified_jobs_today_limit_jobs_in_flight_and_concurrency_does_otherwi
         (16, 0, 16, Next::Unverified),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let allowance = Allowance::responses(ids::ALLOWANCE, FRIEND).with_concurrency(n);
-        let mut node = fixture_with(directory.path(), Profile::Responses, allowance).await;
+        let allowance = Allowance::chat(ids::ALLOWANCE, FRIEND).with_concurrency(n);
+        let mut node = fixture_with(directory.path(), Profile::Chat, allowance).await;
         // All start before any ends, as an agent's parallel jobs do.
         let mut started = Vec::new();
         for nonce in 1..=k + in_flight {
@@ -201,7 +201,7 @@ async fn unverified_jobs_today_limit_jobs_in_flight_and_concurrency_does_otherwi
 #[tokio::test]
 async fn an_explicit_no_fault_terminal_stays_clear_on_replay() {
     let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Responses).await;
+    let mut node = fixture(directory.path(), Profile::Chat).await;
     settle(&mut node, 1, Usage::Unknown, false).await;
     let node = node.reopen().await;
     let health = node
@@ -215,7 +215,7 @@ async fn an_explicit_no_fault_terminal_stays_clear_on_replay() {
 #[tokio::test]
 async fn only_explicit_repair_clears_persisted_quarantine() {
     let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Responses).await;
+    let mut node = fixture(directory.path(), Profile::Chat).await;
     settle(
         &mut node,
         1,
@@ -277,7 +277,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
 #[tokio::test]
 async fn accepted_policy_history_survives_current_policy_changes() {
     let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Responses).await;
+    let mut node = fixture(directory.path(), Profile::Chat).await;
     let request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
     let original = node
         .store

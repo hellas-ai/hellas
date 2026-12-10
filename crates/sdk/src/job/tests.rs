@@ -79,9 +79,9 @@ async fn folder_round_trip_preserves_semantics_and_exact_signed_input() {
         &key.public_key(),
     )
     .unwrap();
-    assert_eq!(request.retention, hellas_rpc::Retention::Ephemeral);
-    assert_eq!(request.service, "http");
-    assert_eq!(request.caller_key, key.public_key());
+    assert_eq!(request.input.retention, hellas_rpc::Retention::Ephemeral);
+    assert_eq!(request.input.service, "http");
+    assert_eq!(request.input.caller_key, key.public_key());
     assert_ne!(nonce, loaded.purchase_nonce(Digest::from_bytes([9; 32]), 2));
     assert_ne!(
         direct.canonical_bytes().unwrap(),

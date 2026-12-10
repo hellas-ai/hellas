@@ -1,7 +1,9 @@
 //! Application checks exposed to funding code as neutral resource facts.
 use super::{
     Admission, CapacityDomain, InvocationPolicy, Limits, MAX_INVOCATION_BYTES, PreparedInvocation,
-    compute, error, output,
+    compute, error,
+    fetch::{FetchAdmission, FetchAuthority},
+    output,
 };
 use crate::protocol::value::CanonicalDecodeError;
 use crate::{ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, Retention};
@@ -168,11 +170,13 @@ impl InvocationPolicy {
         }
         facts.ok_or_else(|| error("invocation application is unknown or not admitted"))
     }
+    /// The admissions the signed input satisfies. A Fetch request satisfies
+    /// exactly one: one economic match, or generic egress named explicitly.
     fn matching_inputs<'a>(
         &'a self,
         prepared: &PreparedInvocation,
         caller: &PublicKey,
-    ) -> Result<Vec<&'a Admission>, CanonicalDecodeError> {
+    ) -> Result<Vec<(&'a Admission, Option<FetchAuthority>)>, CanonicalDecodeError> {
         prepared.validate()?;
         if prepared.application_policy.as_bytes() != self.canonical_bytes()?.as_slice() {
             return Err(error(
@@ -193,7 +197,7 @@ impl InvocationPolicy {
                 match admission {
                     Admission::Compute(_) => {
                         compute::Plan::from_canonical_bytes(prepared.input.parameters.as_bytes())
-                            .and_then(|plan| plan.validate_bounds(&self.limits).map(|_| ()))
+                            .and_then(|plan| plan.validate_bounds(&self.limits).map(|_| None))
                     }
                     Admission::Fetch {
                         admission: _admission,
@@ -206,7 +210,7 @@ impl InvocationPolicy {
                                 self.limits.max_output_bytes,
                                 caller,
                             )
-                            .map(|_| ())
+                            .map(|admitted| admitted.authority)
                         }
                         #[cfg(not(feature = "fetch"))]
                         {
@@ -217,7 +221,7 @@ impl InvocationPolicy {
                 }
             };
             match result {
-                Ok(()) => admitted.push(admission),
+                Ok(authority) => admitted.push((admission, authority)),
                 Err(error) => last = Some(error),
             }
         }
@@ -226,6 +230,13 @@ impl InvocationPolicy {
                 last.unwrap_or_else(|| error("invocation application is unknown or not admitted"))
             );
         }
+        if admitted.len() > 1
+            && admitted
+                .iter()
+                .any(|(admission, _)| matches!(admission, Admission::Fetch { .. }))
+        {
+            return Err(error("more than one Fetch admission matches the request"));
+        }
         Ok(admitted)
     }
     pub fn admit(
@@ -233,7 +244,32 @@ impl InvocationPolicy {
         prepared: &PreparedInvocation,
         caller: &PublicKey,
     ) -> Result<AdmissionFacts, CanonicalDecodeError> {
-        self.facts(self.matching_inputs(prepared, caller)?.into_iter())
+        self.facts(
+            self.matching_inputs(prepared, caller)?
+                .into_iter()
+                .map(|(admission, _)| admission),
+        )
+    }
+    /// The one Fetch admission a signed request matched, its bounds, and the
+    /// operation it authorised.
+    pub fn admit_fetch(
+        &self,
+        prepared: &PreparedInvocation,
+        caller: &PublicKey,
+    ) -> Result<(&FetchAdmission, AdmissionFacts, Option<FetchAuthority>), CanonicalDecodeError>
+    {
+        let [(admission, authority)] = self
+            .matching_inputs(prepared, caller)?
+            .try_into()
+            .map_err(|_: Vec<_>| error("invocation application is unknown or not admitted"))?;
+        let Admission::Fetch { admission: fetch } = admission else {
+            return Err(error("invocation is not Fetch"));
+        };
+        Ok((
+            fetch,
+            AdmissionFacts::for_admission(admission, self.limits)?,
+            authority,
+        ))
     }
 }
 impl PreparedInvocation {
@@ -245,7 +281,7 @@ impl PreparedInvocation {
         events: &[OutputEventEnvelope],
     ) -> Result<VerifiedOutput, CanonicalDecodeError> {
         let matching = policy.matching_inputs(self, caller)?;
-        let capture = policy.facts(matching.iter().copied())?;
+        let capture = policy.facts(matching.iter().map(|(admission, _)| *admission))?;
         // Bound retained input before encoding a second representation of it.
         let retained = events.iter().try_fold(0usize, |sum, event| {
             event
@@ -267,7 +303,7 @@ impl PreparedInvocation {
             capture.max_transcript_payload_bytes as usize,
         )?;
         let mut accepted = false;
-        for admission in matching {
+        for (admission, _) in matching {
             let facts = AdmissionFacts::for_admission(admission, policy.limits)?;
             if facts.check_events(events, &transcript_bytes).is_err() {
                 continue;

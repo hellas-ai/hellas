@@ -237,9 +237,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
         max_response_bytes: 4096,
     };
     let credential = HttpCredential {
-        allowed_origins: vec![format!("https://{address}")],
-        allowed_paths: vec!["/resource".into()],
-        allowed_methods: vec!["GET".into()],
+        origin: format!("https://{address}"),
         trust_roots: HttpTrustRoots::WebPki,
         header_name: "authorization".into(),
         header_value: "secret".into(),
@@ -270,7 +268,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
     let provider =
         HttpFetchProvider::new(policy.clone(), vec![credential.clone()], context()).unwrap();
     let mut cleartext_credential = credential;
-    cleartext_credential.allowed_origins = vec![format!("http://{address}")];
+    cleartext_credential.origin = format!("http://{address}");
     assert!(HttpFetchProvider::new(policy, vec![cleartext_credential], context()).is_err());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -284,24 +282,42 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
                 .contains("authorization")
         );
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: account=vendor\r\nX-Request-Id: 7\r\nConnection: close\r\n\r\nok",
+            )
             .await
             .unwrap();
     });
-    assert_eq!(
-        collect(provider.run(prepared(&request)).await.unwrap()).await,
-        b"ok"
+    // An authorised credential header is refused over plaintext before any
+    // connection; without one, nothing is resolved.
+    assert!(
+        provider
+            .run(authorised(&request, &["authorization"]))
+            .await
+            .is_err()
     );
+    let response = provider.run(prepared(&request)).await.unwrap();
+    // The vendor account's cookies never reach the signed head.
+    let headers = &response.head.http.as_ref().unwrap().headers;
+    assert!(headers.iter().any(|(name, _)| name == "x-request-id"));
+    assert!(headers.iter().all(|(name, _)| name != "set-cookie"));
+    assert_eq!(collect(response).await, b"ok");
     server.await.unwrap();
 }
 
 fn prepared(request: &HttpFetchRequest) -> PreparedFetchRequest {
+    authorised(request, &[])
+}
+
+/// A request whose admission authorised the provider to fill `replace`.
+fn authorised(request: &HttpFetchRequest, replace: &[&str]) -> PreparedFetchRequest {
     let call = FetchCall::new(
         "http",
         "request",
         JsonBytes::new(serde_json::to_vec(request).unwrap()),
         InputCommitment::from_digest(Digest::from_bytes([1; 32])),
-    );
+    )
+    .with_replace(replace.iter().map(|name| (*name).to_owned()).collect());
     HttpFetchAdaptorFactory::new()
         .unwrap()
         .create(&call)
@@ -381,7 +397,8 @@ async fn repeated_requests_reuse_https_but_still_validate_each_request() {
     assert!(provider.run(prepared(&forbidden)).await.is_err());
     forbidden.url = request.url.clone();
     forbidden.max_response_bytes = 1;
-    let error = provider.run(prepared(&forbidden)).await.err().unwrap();
+    let mut capped = provider.run(prepared(&forbidden)).await.unwrap();
+    let error = capped.stream.next().await.unwrap().unwrap_err();
     assert_eq!(
         error.kind(),
         hellas_executor::FetchProviderErrorKind::CallerLimit
@@ -391,11 +408,13 @@ async fn repeated_requests_reuse_https_but_still_validate_each_request() {
 }
 
 #[tokio::test]
-async fn a_known_oversized_response_is_refused_before_its_head() {
+async fn a_known_oversized_response_signs_its_head_then_stops() {
     use hellas_executor::FetchProviderErrorKind;
-    let (mut request, _, _, task) = server(200, b"ok".to_vec(), None).await;
+    let (mut request, _, _, task) = server(429, b"ok".to_vec(), None).await;
     request.max_response_bytes = 1;
-    let error = provider().run(prepared(&request)).await.err().unwrap();
+    let mut response = provider().run(prepared(&request)).await.unwrap();
+    assert_eq!(response.head.http.as_ref().unwrap().status, 429);
+    let error = response.stream.next().await.unwrap().unwrap_err();
     assert_eq!(error.kind(), FetchProviderErrorKind::CallerLimit);
     task.abort();
 }
@@ -528,7 +547,9 @@ async fn signed_response_size_and_default_private_address_denial_are_enforced() 
     assert!(public.run(prepared(&request)).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     request.max_response_bytes = 16;
-    let error = provider().run(prepared(&request)).await.err().unwrap();
+    let mut response = provider().run(prepared(&request)).await.unwrap();
+    assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+    let error = response.stream.next().await.unwrap().unwrap_err();
     assert_eq!(
         error.kind(),
         hellas_executor::FetchProviderErrorKind::CallerLimit
@@ -537,17 +558,19 @@ async fn signed_response_size_and_default_private_address_denial_are_enforced() 
 }
 
 #[test]
-fn credentials_only_cover_declared_requests_and_reject_changed_roots() {
-    let credential = HttpCredential {
+fn credentials_follow_the_authority_not_the_url() {
+    let credential = |header_name: &str| HttpCredential {
         trust_roots: HttpTrustRoots::WebPki,
-        allowed_origins: vec!["https://api.example.com".into()],
-        allowed_paths: vec!["/path".into()],
-        allowed_methods: vec!["POST".into()],
-        header_name: "authorization".into(),
-        header_value: "Bearer PRIVATE".into(),
+        origin: "https://api.example.com".into(),
+        header_name: header_name.into(),
+        header_value: "PRIVATE".into(),
     };
-    let provider =
-        HttpFetchProvider::new(HttpEgressPolicy::default(), vec![credential], context()).unwrap();
+    let provider = HttpFetchProvider::new(
+        HttpEgressPolicy::default(),
+        vec![credential("authorization"), credential("x-api-key")],
+        context(),
+    )
+    .unwrap();
     let mut request = HttpFetchRequest {
         url: "https://api.example.com/path".into(),
         method: "POST".into(),
@@ -559,41 +582,29 @@ fn credentials_only_cover_declared_requests_and_reject_changed_roots() {
         }),
         max_response_bytes: 1024,
     };
-    assert!(
+    let names = |replace: &[&str], request: &HttpFetchRequest| {
+        let replace: Vec<String> = replace.iter().map(|name| (*name).to_owned()).collect();
         provider
-            .credential(&request, &request.parsed_url().unwrap(),)
-            .unwrap()
-            .is_some()
-    );
-    request.method = "DELETE".into();
-    assert!(
-        provider
-            .credential(&request, &request.parsed_url().unwrap(),)
-            .unwrap()
-            .is_none()
-    );
-    request.method = "POST".into();
-    request.url = "https://api.example.com/other".into();
-    assert!(
-        provider
-            .credential(&request, &request.parsed_url().unwrap(),)
-            .unwrap()
-            .is_none()
-    );
-    request.url = "https://attacker.example/".into();
-    assert!(
-        provider
-            .credential(&request, &request.parsed_url().unwrap(),)
-            .unwrap()
-            .is_none()
-    );
+            .credentials(&replace, request, &request.parsed_url().unwrap())
+            .map(|found| {
+                found
+                    .iter()
+                    .map(|credential| credential.header_name.clone())
+                    .collect::<Vec<_>>()
+            })
+    };
+    // Generic egress to the credentialed origin gets nothing.
+    assert_eq!(names(&[], &request).unwrap(), Vec::<String>::new());
+    assert_eq!(names(&["x-api-key"], &request).unwrap(), ["x-api-key"]);
+    assert!(names(&["x-goog-api-key"], &request).is_err());
+    request.url = "https://attacker.example/path".into();
+    assert!(names(&["authorization"], &request).is_err());
     request.url = "https://api.example.com/path".into();
+    request.headers = vec![("x-api-key".into(), "buyer".into())];
+    assert!(names(&["x-api-key"], &request).is_err());
+    request.headers.clear();
     request.tls.as_mut().unwrap().roots = HttpTrustRoots::Certificates { der_base64: vec![] };
-    assert!(
-        provider
-            .credential(&request, &request.parsed_url().unwrap(),)
-            .is_err()
-    );
+    assert!(names(&["authorization"], &request).is_err());
 }
 
 #[test]
@@ -647,9 +658,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
         },
         vec![HttpCredential {
             trust_roots: request.tls.as_ref().unwrap().roots.clone(),
-            allowed_origins: vec![url.origin().ascii_serialization()],
-            allowed_paths: vec!["/resource".into()],
-            allowed_methods: vec!["GET".into()],
+            origin: url.origin().ascii_serialization(),
             header_name: "authorization".into(),
             header_value: HttpSecret::Value(SECRET.into()),
         }],
@@ -658,7 +667,12 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     .unwrap();
     let mut substituted = request.clone();
     substituted.tls.as_mut().unwrap().roots = HttpTrustRoots::WebPki;
-    assert!(provider.run(prepared(&substituted)).await.is_err());
+    assert!(
+        provider
+            .run(authorised(&substituted, &["authorization"]))
+            .await
+            .is_err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let buyer = ProducerSigningKey::from_secret_bytes([71; 32]).unwrap();
     let seller = ProducerSigningKey::from_secret_bytes([72; 32]).unwrap();
@@ -678,7 +692,8 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
         &input.method,
         input.body.clone(),
         input.input_commitment,
-    );
+    )
+    .with_replace(vec!["authorization".into()]);
     let session = HttpFetchAdaptorFactory::new()
         .unwrap()
         .create(&call)
@@ -742,22 +757,25 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     // Reusing the TLS pool cannot bypass caller-header refusal.
     let mut forbidden = request.clone();
     forbidden.headers = vec![("authorization".into(), "buyer override".into())];
-    assert!(provider.run(prepared(&forbidden)).await.is_err());
+    assert!(
+        provider
+            .run(authorised(&forbidden, &["authorization"]))
+            .await
+            .is_err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
-async fn scope_selection_request(path: &str, expected: Option<&str>) {
+async fn authorised_headers(replace: &[&str]) -> String {
     let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
-    let (mut request, _, _, server) =
+    let (request, _, _, server) =
         server_fixture(200, b"ok".to_vec(), None, None, Some(capture), false).await;
     let url = request.parsed_url().unwrap();
-    let credential = |path: &str, secret: &str| HttpCredential {
-        allowed_origins: vec![url.origin().ascii_serialization()],
-        allowed_paths: vec![path.into()],
-        allowed_methods: vec!["GET".into()],
+    let credential = |header_name: &str, secret: &str| HttpCredential {
+        origin: url.origin().ascii_serialization(),
         trust_roots: request.tls.as_ref().unwrap().roots.clone(),
-        header_name: "authorization".into(),
+        header_name: header_name.into(),
         header_value: secret.into(),
     };
     let provider = HttpFetchProvider::new(
@@ -767,59 +785,51 @@ async fn scope_selection_request(path: &str, expected: Option<&str>) {
             allow_private_addresses: true,
         },
         vec![
-            credential("/resource", "Bearer FIRST"),
-            credential("/other", "Bearer SECOND"),
+            credential("authorization", "Bearer FIRST"),
+            credential("x-api-key", "SECOND"),
         ],
         context(),
     )
     .unwrap();
-    request.url = format!("{}{path}", url.origin().ascii_serialization());
     assert_eq!(
-        collect(provider.run(prepared(&request)).await.unwrap()).await,
+        collect(provider.run(authorised(&request, replace)).await.unwrap()).await,
         b"ok"
     );
     let headers = String::from_utf8(captured.recv().await.unwrap()).unwrap();
-    match expected {
-        Some(secret) => assert!(headers.contains(&format!("authorization: {secret}\r\n"))),
-        None => assert!(!headers.contains("authorization:")),
-    }
     server.abort();
+    headers
 }
 
 #[tokio::test]
-async fn scope_selection_uses_the_credential_covering_the_request() {
-    scope_selection_request("/other", Some("Bearer SECOND")).await;
-}
-
-#[tokio::test]
-async fn scope_selection_leaves_uncovered_requests_anonymous() {
-    scope_selection_request("/public", None).await;
+async fn only_the_authorised_headers_are_sent() {
+    let headers = authorised_headers(&["x-api-key"]).await;
+    assert!(headers.contains("x-api-key: SECOND\r\n"));
+    assert!(!headers.contains("authorization:"));
+    let headers = authorised_headers(&[]).await;
+    assert!(!headers.contains("x-api-key:") && !headers.contains("authorization:"));
 }
 
 #[test]
-fn scope_overlap_is_rejected_even_with_different_headers_or_roots() {
+fn one_credential_per_origin_and_header() {
     let credential = HttpCredential {
-        allowed_origins: vec!["https://example.com".into()],
-        allowed_paths: vec!["/resource".into()],
-        allowed_methods: vec!["GET".into()],
+        origin: "https://example.com".into(),
         trust_roots: HttpTrustRoots::WebPki,
         header_name: "authorization".into(),
         header_value: "Bearer FIRST".into(),
     };
     let mut other = credential.clone();
-    other.header_name = "x-api-key".into();
     let certificate = generate_simple_self_signed(vec!["example.com".into()]).unwrap();
     other.trust_roots = HttpTrustRoots::Certificates {
         der_base64: vec![STANDARD.encode(certificate.cert.der())],
     };
-    assert!(
-        HttpFetchProvider::new(
-            HttpEgressPolicy::default(),
-            vec![credential, other],
-            context()
-        )
-        .is_err()
-    );
+    let new =
+        |credentials| HttpFetchProvider::new(HttpEgressPolicy::default(), credentials, context());
+    assert!(new(vec![credential.clone(), other.clone()]).is_err());
+    other.header_name = "x-api-key".into();
+    assert!(new(vec![credential.clone(), other]).is_ok());
+    let mut reserved = credential;
+    reserved.header_name = "host".into();
+    assert!(new(vec![reserved]).is_err());
 }
 
 #[tokio::test]
@@ -835,63 +845,6 @@ async fn an_unknown_oversized_response_ends_with_typed_caller_limit() {
         hellas_executor::FetchProviderErrorKind::CallerLimit
     );
     task.abort();
-}
-
-#[test]
-fn segment_templates_scope_credentials_without_prefix_or_encoding_escapes() {
-    let credential = HttpCredential {
-        trust_roots: HttpTrustRoots::WebPki,
-        allowed_origins: vec!["https://upstream.example".into()],
-        allowed_paths: vec!["/v1/items/{segment}".into()],
-        allowed_methods: vec!["POST".into()],
-        header_name: "x-upstream-key".into(),
-        header_value: "local-mock-seller-secret".into(),
-    };
-    let provider = HttpFetchProvider::new(
-        HttpEgressPolicy::default(),
-        vec![credential.clone()],
-        context(),
-    )
-    .unwrap();
-    for (path, covered) in [
-        ("/v1/items/default", true),
-        ("/v1/items/two%20words", true),
-        ("/v1/items/a/stream", false),
-        ("/v1/items/%2F", false),
-        ("/v1/items/%252F", false),
-        ("/v1/items/%64efault", false),
-        ("/v1/catalog", false),
-    ] {
-        let request = HttpFetchRequest {
-            url: format!("https://upstream.example{path}"),
-            method: "POST".into(),
-            headers: vec![],
-            body_base64: String::new(),
-            tls: Some(HttpTls {
-                roots: HttpTrustRoots::WebPki,
-                spki_sha256: vec![],
-            }),
-            max_response_bytes: 1024,
-        };
-        assert_eq!(
-            provider
-                .credential(&request, &request.parsed_url().unwrap())
-                .unwrap()
-                .is_some(),
-            covered,
-            "{path}"
-        );
-    }
-    let mut exact = credential.clone();
-    exact.allowed_paths = vec!["/v1/items/default".into()];
-    assert!(
-        HttpFetchProvider::new(
-            HttpEgressPolicy::default(),
-            vec![credential, exact],
-            context()
-        )
-        .is_err()
-    );
 }
 
 /// A TLS token endpoint answering each refresh with the next status and body
@@ -1012,9 +965,7 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
             allow_private_addresses: true,
         },
         vec![HttpCredential {
-            allowed_origins: vec![origin],
-            allowed_paths: vec!["/resource".into()],
-            allowed_methods: vec!["GET".into()],
+            origin,
             trust_roots: request.tls.as_ref().unwrap().roots.clone(),
             header_name: "authorization".into(),
             header_value: oauth_source(&file, roots, url),
@@ -1024,7 +975,13 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
     .unwrap();
     let mut sent = Vec::new();
     for _ in 0..3 {
-        collect(provider.run(prepared(&request)).await.unwrap()).await;
+        collect(
+            provider
+                .run(authorised(&request, &["authorization"]))
+                .await
+                .unwrap(),
+        )
+        .await;
         let headers = String::from_utf8(captured.recv().await.unwrap()).unwrap();
         let header = headers
             .lines()

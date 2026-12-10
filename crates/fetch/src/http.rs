@@ -3,7 +3,7 @@
 
 pub mod path;
 
-use crate::{HttpTls, HttpTrustRoots};
+use crate::HttpTls;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,22 @@ pub fn credential_header(name: &str) -> bool {
         .iter()
         .any(|header| name.eq_ignore_ascii_case(header))
 }
+
+/// Response headers a seller never signs: hop-by-hop headers describe its own
+/// connection, and cookies belong to the vendor account it used.
+pub const UNSIGNED_RESPONSE_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "set-cookie",
+    "set-cookie2",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,29 +130,6 @@ impl HttpFetchRequest {
             return Err(HttpRequestError("body length"));
         }
         decode_base64(&self.body_base64)
-    }
-}
-
-impl HttpTls {
-    pub fn validate(&self) -> Result<(), HttpRequestError> {
-        if let HttpTrustRoots::Certificates { der_base64 } = &self.roots {
-            if der_base64.is_empty() || der_base64.len() > 16 {
-                return Err(HttpRequestError("trust anchor count"));
-            }
-            for der in der_base64 {
-                if der.is_empty() || der.len() > 32768 {
-                    return Err(HttpRequestError("trust anchor size"));
-                }
-                decode_base64(der)?;
-            }
-        }
-        if self.spki_sha256.len() > 16 {
-            return Err(HttpRequestError("SPKI pin count"));
-        }
-        for pin in &self.spki_sha256 {
-            decode_pin(pin)?;
-        }
-        Ok(())
     }
 }
 
@@ -226,6 +219,7 @@ pub enum HttpResponseEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HttpTrustRoots;
 
     fn request() -> HttpFetchRequest {
         HttpFetchRequest {

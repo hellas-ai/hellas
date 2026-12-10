@@ -1,7 +1,6 @@
 //! Fetch is one application inside the generic paid invocation and result records.
 //! The inner request nonce and outer invocation nonce are fixed for these vectors.
 use hellas_auth::ProducerSigningKey;
-use hellas_channel::test_support::test_responses_contract;
 use hellas_channel::{
     job,
     model::work::{
@@ -17,7 +16,7 @@ use hellas_rpc::fetch::{
     build_input_events_with_retention, encode_fetch_event_payload, encode_fetch_terminal_payload,
     input_canonicalization,
 };
-use hellas_rpc::output::{OutputEvent, StopReason, TextChannel, Usage};
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
 use hellas_rpc::{
     Assurance, ContentId, InputEventEnvelope, InputTranscriptBuilder, Operation,
     OutputEventEnvelope, Retention,
@@ -37,7 +36,8 @@ const NONCE: [u8; 32] = [7; 32];
 const PROPOSAL_NONCE: u64 = 0x0102_0304_0506_0708;
 const SERVICE: &str = "openai";
 const METHOD: &str = "responses";
-const REQUEST_BODY: &[u8] = br#"{"model":"gpt-5.2","input":"paid fetch"}"#;
+/// An HTTP request whose body is `{"model":"gpt-5.2","input":"paid fetch"}`.
+const REQUEST_BODY: &[u8] = br#"{"url":"https://api.openai.com/v1/responses","method":"POST","headers":[],"body_base64":"eyJtb2RlbCI6ImdwdC01LjIiLCJpbnB1dCI6InBhaWQgZmV0Y2gifQ==","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":4096}"#;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -130,7 +130,7 @@ fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
 }
 
 fn environment() -> hellas_rpc::FetchContract {
-    test_responses_contract()
+    hellas_rpc::FetchContract::http().unwrap()
 }
 
 fn route() -> FetchRoutePolicy {
@@ -187,24 +187,30 @@ fn input_events() -> Vec<InputEventEnvelope> {
     )
 }
 
-fn event_payload(delta: &str) -> Vec<u8> {
-    encode_fetch_event_payload(&OutputEvent::TextDelta {
-        index: 0,
-        delta: delta.to_string(),
-        channel: TextChannel::Output,
-    })
+fn head_payload() -> Vec<u8> {
+    encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+        HttpResponseEvent::Head {
+            status: 200,
+            headers: vec![("content-type".into(), "text/plain".into())],
+        },
+    )))
+    .expect("a legal event payload")
+}
+
+fn event_payload(body: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+        HttpResponseEvent::Body {
+            base64: base64::engine::general_purpose::STANDARD.encode(body),
+        },
+    )))
     .expect("a legal event payload")
 }
 
 fn terminal_payload() -> Vec<u8> {
     encode_fetch_terminal_payload(&OutputEvent::Finished {
         stop_reason: StopReason::EndOfText,
-        usage: Some(Usage {
-            input_tokens: Some(12),
-            output_tokens: Some(2),
-            total_tokens: Some(14),
-            cached_input_tokens: None,
-        }),
+        usage: None,
     })
     .expect("a legal terminal payload")
 }
@@ -280,7 +286,11 @@ fn authorization() -> WorkAuthorization {
 }
 fn output() -> InvocationOutput {
     invocation_fetch::output(
-        &[event_payload("paid "), event_payload("fetch")],
+        &[
+            head_payload(),
+            event_payload("paid "),
+            event_payload("fetch"),
+        ],
         &terminal_payload(),
     )
     .unwrap()
@@ -338,14 +348,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "f0c12dd9f31848e98f2954978f843751cae96064cd92f13a5e33a6e8e6d8cdf6",
-        "4e56b8846ef9ed640603ddbd90bef8ba1f829b6b564abdca67e38f6a3f087e9c",
-        "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "aa49541c28982ea369fa43f39029f85af2d0b0d59193b364b5afb07dc10cca02",
-        "35b6f38134628753d6faa2a7f02902a67b6f49b385bddcca99c3008ba729ba8b",
-        "52f4cb2f8620b666c38afb460f169e5f7d5d5cf7abff11e711fc1a1c5240edad",
-        "472acf93224e41814da21f13dbb2027a64d821712d2e8d8b7409e854e1ce34d2",
-        "a4ab51ecbdd661521fd2de42c8b7e4af61105571a649df3766458822c1ed15b6",
+        "00d2f4540d619b6d63b8b026b7bb71079dfdb00726696d82c1ebb0d96ceea936",
+        "bde99e0f3777e16c51cbe76d67c538345eb7376746c8bc8f25a5b76e121bce44",
+        "bd2d78f06f7f81787c6f74092cec48bd5d763b7f38ebd7f9474a87b12b1e115e",
+        "9506f83730cc1fc9d90422007f798e8ebbb7339e320871ab4bc315a6cb3c880f",
+        "68da42c9b9537c1427d22c8a95a59395ea2979b1ecc226e057790cb9eb8fc454",
+        "b9bb6975cafeac848f4feed81a0435fa9a7e3d589261a8e5ffd5da2d7307d5e4",
+        "532d434618b5a50089161e357e0348281acd766172e8b9a1c8c21cee5c4c0ad5",
+        "e26b5fae51159b8d51afd61b71acb99fa450877ce8f54910a6458c1a3a7e0167",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
@@ -649,7 +659,11 @@ fn artifact_chunk_boundaries_preserve_normalized_output_but_bind_exact_transcrip
         b.terminal_transcript_commitment
     );
     assert_ne!(a.transcript_content, b.transcript_content);
-    let changed = invocation_fetch::output(&[event_payload("other")], &terminal_payload()).unwrap();
+    let changed = invocation_fetch::output(
+        &[head_payload(), event_payload("other")],
+        &terminal_payload(),
+    )
+    .unwrap();
     let c = result(
         &input,
         &changed.sign(&input.request, &producer_key(), 1024).unwrap(),

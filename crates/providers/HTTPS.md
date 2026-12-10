@@ -25,7 +25,8 @@ response ceiling is at most 8 MiB.
 All final HTTP statuses, including errors and redirects, are returned to the
 client as signed responses; they are never logged with their bodies. Redirects
 are not followed. A transport failure or an oversized response is not a
-successful paid result, and is never retried automatically.
+successful paid result, and is never retried automatically. An oversized
+response still signs its head, so its status stays evidence.
 
 `roots.mode` is either `web_pki` (bundled public trust roots) or `certificates`
 with `der_base64`, a nonempty array of exact DER trust anchors. System roots
@@ -64,7 +65,7 @@ verify what it asked for and that the provider signed the transcript, but not
 that the bytes came from the upstream: the provider and its network path could
 change them.
 
-The operator configures credential scopes separately:
+The operator configures one credential per origin and header name:
 
 ```json
 {
@@ -73,33 +74,23 @@ The operator configures credential scopes separately:
   "allow_private_addresses": false,
   "credentials": [
     {
-      "allowed_origins": ["https://api.example.com"],
-      "allowed_paths": ["/v1/messages"],
-      "allowed_methods": ["POST"],
+      "origin": "https://api.example.com",
       "header_name": "authorization",
-      "secret_env": "ACCOUNT_ONE_API_KEY",
+      "secret_env": "ACCOUNT_API_KEY",
       "prefix": "Bearer "
-    },
-    {
-      "allowed_origins": ["https://api.example.com"],
-      "allowed_paths": ["/v1/embeddings"],
-      "allowed_methods": ["POST"],
-      "header_name": "x-api-key",
-      "secret_env": "ACCOUNT_TWO_API_KEY",
-      "prefix": ""
     }
   ]
 }
 ```
 
-The provider selects the credential whose declared origin, path and method cover
-this request. Owner, paid and granted Fetch use the same selection. A request
-outside every declared scope runs anonymously. Overlapping scopes in one backend
-are rejected at configuration; two accounts covering the same request need two
-backends. TLS roots and header names cannot disambiguate overlapping scopes.
-A public resource's `account_backed` consent flag must agree with whether any of
-its allowed requests intersects a credential scope; a mismatch is rejected.
-Automatically generated model resources set this flag from their backend scopes.
+The provider never selects a credential from the request URL. A signed
+resource's operation names the headers it `replace`s; admission matches the
+request to exactly one operation and hands those names to the provider, which
+fills each from the credential for that header at the request's origin.
+Generic egress has no operation, so it runs anonymously even to a credentialed
+origin. A request that already carries an authorised header is refused. A
+resource is account backed exactly when one of its operations replaces a
+header.
 Secrets are read from the provider process's environment and held in
 memory. Alternatively, replace `secret_env` with `secret_file` and `secret_field`
 to read a private JSON login file on each request. The loader rejects symlinks,
@@ -141,13 +132,12 @@ rotating refresh token log each other out.
   claim, and `https://auth.openai.com` publishes
   `https://auth.openai.com/api/accounts/oauth/token`.
 
-Resolved secrets are injected only for an exact authorized origin, path and method,
-with the operator's configured roots (public WebPKI by default). Callers cannot
-override that account's header or
-change trust roots to impersonate its origin. Restrict paths to the inference
-endpoints the account is intended to expose. Path restrictions do not cover
-query strings: if an API selects models or pricing through query parameters,
-a caller can still steer cost within an allowed path.
+Resolved secrets are injected only into a request that matched an operation
+naming the header, at the credential's exact origin, with the operator's
+configured roots (public WebPKI by default). Callers cannot override that
+account's header or change trust roots to impersonate its origin. Give the
+account only the operations it is intended to expose; an operation's exact
+`queries` bound query strings too.
 
 DNS answers are resolved and checked on every request. Connections are reused
 only for the same origin, DNS address set and TLS roots/pins.
@@ -181,17 +171,18 @@ admit it is refused. `--save-job DIR` writes a reusable
 Results contain one `Adaptor.Http.Head` event followed by base64 body events
 and a signed terminal. Hop-by-hop and framing headers (`connection`,
 `transfer-encoding` and `content-length`) describe the provider's own
-connection, so they are not part of the signed head; the body bytes are the
+connection, and `set-cookie` belongs to the vendor account, so none is part of
+the signed head; the body bytes are the
 only length truth. `HttpFetchResponse::from_output` reconstructs the body
 and checks ordering and size after transcript signature verification.
 
 ## Provider-owned credential demonstration
 
 Generic HTTPS preserves provider-side API-key injection. The buyer signs the
-HTTP request. The provider matches its declared credential scopes and inserts
-the selected secret header immediately before sending HTTPS.
+HTTP request. The provider inserts the header the matched operation authorises
+immediately before sending HTTPS.
 The key is absent from the buyer input transcript and normal response transcript. Credentialed requests require the operator's configured
-trust roots, an exact permitted origin/path/method,
+trust roots, the credential's exact origin,
 and no caller override of the credential header. Redirects are not followed.
 Scope credentials to upstreams you trust: an upstream receives the header and could
 include it in its response; a transparent proxy cannot promise to hide a secret
@@ -206,6 +197,6 @@ nix develop --command cargo test -p hellas-providers provider_injects_secret -- 
 It runs the production HTTP provider and adaptor against a local TLS server,
 checks that the server receives the key, verifies the signed input and output,
 and confirms neither transcript contains the key. It also checks that warmed
-connection pools cannot bypass credential scope or header-override checks. The
+connection pools cannot bypass trust-root or header-override checks. The
 fixture configures its CA as the operator credential's trust root; a buyer
 substitution of those roots is refused.

@@ -853,7 +853,7 @@ pub(crate) async fn run_paid(
     let input = request
         .admitted(
             session.descriptor().invocation_policy(),
-            RequestTerms::paid(session.descriptor().invocation_policy()),
+            RequestTerms::of(session.descriptor().invocation_policy()),
             session.assurance(),
             true,
         )
@@ -1022,7 +1022,7 @@ pub(crate) async fn run_grant(
     let input = request
         .admitted(
             &policy.invocation_policy,
-            RequestTerms::grant(policy),
+            RequestTerms::of(&policy.invocation_policy),
             assurance,
             false,
         )

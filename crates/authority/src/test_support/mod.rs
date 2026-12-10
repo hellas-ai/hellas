@@ -11,7 +11,7 @@ use {
     crate::model::grant::*,
     hellas_rpc::protocol::invocation::{
         Admission, InvocationPolicy, Limits, PreparedInvocation,
-        fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy},
+        fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy, SharedResource},
     },
 };
 tokio::task_local! {
@@ -127,19 +127,23 @@ pub async fn try_session(
     .await
 }
 pub fn policy() -> GrantPolicy {
-    let route = FetchRoutePolicy::sealed_route("openai", "responses").unwrap();
+    let route = FetchRoutePolicy::sealed_route("http", "fetch").unwrap();
+    let resource = hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource"));
     GrantPolicy {
         backend_evaluator: None,
         config_change: Default::default(),
-        resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
+        resource,
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
         revision: hellas_admission::Revision(1),
-        name: "responses".into(),
+        name: "chat".into(),
         invocation_policy: InvocationPolicy {
             admissions: vec![Admission::Fetch {
                 admission: FetchAdmission {
-                    resource: None,
-                    contract: test_responses_contract(),
+                    resource: Some(Box::new(SharedResource {
+                        resource,
+                        terms: chat_resource("https://chat.test", 8),
+                    })),
+                    contract: hellas_rpc::FetchContract::http().unwrap(),
                     route,
                     limits: FetchLimits {
                         max_request_body_bytes: 4096,
@@ -157,21 +161,10 @@ pub fn policy() -> GrantPolicy {
                 execution_timeout_ms: 10_000,
             },
         },
-        http: None,
         pricing: hellas_admission::Pricing {
             revision: hellas_admission::Revision(1),
             rates: None,
         },
-        responses: Some(
-            hellas_rpc::protocol::invocation::responses::ResponsesResource {
-                model: "fixture".into(),
-                max_output_tokens: 8,
-                settings:
-                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Restricted(
-                        Default::default(),
-                    ),
-            },
-        ),
     }
 }
 pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
@@ -189,33 +182,73 @@ pub fn definition(id: GrantId, client: PrincipalId) -> GrantDef {
     }
 }
 
-pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpResource {
-    resource::HttpResource {
-        queries: Default::default(),
+/// One OpenAI chat operation at `origin` for the model "fixture", metered
+/// under its profile.
+pub fn chat_resource(origin: &str, max_output_tokens: u64) -> hellas_fetch::HttpResource {
+    let mut operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/chat/completions",
+        hellas_fetch::profile::Profile::OpenaiChatV1 { max_output_tokens },
+        4096,
+    );
+    operation.max_response_bytes = 4096;
+    operation.models = Some(vec!["fixture".into()]);
+    hellas_fetch::HttpResource {
         origin: origin.into(),
-        paths: vec!["/v1/chat/completions".into()],
-        methods: vec!["POST".into()],
-        account_backed: false,
         tls: origin.starts_with("https:").then(|| hellas_fetch::HttpTls {
             roots: hellas_fetch::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
-        dialect: hellas_fetch::dialect::Dialect::OpenaiChat,
-        quirks: Default::default(),
-        max_output_tokens,
-        max_response_bytes: 4096,
-        model_policy: None,
+        operations: vec![operation],
     }
 }
 
-pub fn use_http(policy: &mut GrantPolicy, resource: resource::HttpResource) {
+/// `chat_resource` without its profile: priced per request.
+pub fn unmetered_resource(origin: &str) -> hellas_fetch::HttpResource {
+    let mut resource = chat_resource(origin, 8);
+    resource.operations[0].profile = None;
+    resource.operations[0].formats.clear();
+    resource
+}
+
+/// A request for `resource`'s first operation carrying `body`, with the
+/// operation's required single-value headers.
+pub fn http_body(
+    resource: &hellas_fetch::HttpResource,
+    body: &[u8],
+) -> hellas_fetch::http::HttpFetchRequest {
+    use base64::Engine as _;
+    let operation = &resource.operations[0];
+    hellas_fetch::http::HttpFetchRequest {
+        url: format!("{}{}", resource.origin, operation.path),
+        method: operation.method.clone(),
+        headers: operation
+            .headers
+            .iter()
+            .filter(|rule| rule.required)
+            .filter_map(|rule| match &rule.values {
+                hellas_fetch::resource::HeaderValues::OneOf(values) => {
+                    Some((rule.name.clone(), values[0].clone()))
+                }
+                _ => None,
+            })
+            .collect(),
+        body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+        tls: resource.tls.clone(),
+        max_response_bytes: operation.max_response_bytes,
+    }
+}
+
+/// Binds every Fetch admission of `policy` to `resource`'s terms.
+pub fn use_http(policy: &mut GrantPolicy, resource: hellas_fetch::HttpResource) {
     for admission in &mut policy.invocation_policy.admissions {
         if let Admission::Fetch { admission } = admission {
             admission.contract = hellas_rpc::FetchContract::http().unwrap();
+            admission.resource = Some(Box::new(SharedResource {
+                resource: policy.resource,
+                terms: resource.clone(),
+            }));
         }
     }
-    policy.responses = None;
-    policy.http = Some(resource);
 }
 pub const JOURNAL_AUTHORIZATION: hellas_auth::authority::GrantId = GrantId([237; 16]);
 pub async fn setup(
@@ -297,6 +330,10 @@ pub fn proposal(
 ) -> (GrantJobAuthorizationV1, Signature, PreparedInvocation) {
     proposal_for(store, GrantId([1; 16]), nonce, principal(1).1)
 }
+/// The chat body every test proposal signs.
+pub const PROPOSAL_BODY: &[u8] =
+    br#"{"model":"fixture","input":"never-journal-this-body","max_tokens":8}"#;
+
 pub fn proposal_for(
     store: &NodeStore,
     id: GrantId,
@@ -306,27 +343,12 @@ pub fn proposal_for(
     let def = store.state().grant(id).unwrap();
     let client = channel_client(subject_of(&key));
     let channel = store.state().channel_id(id, client).unwrap();
-    let environment = if def.policies[0].http.is_some() {
-        hellas_rpc::FetchContract::http().unwrap()
-    } else {
-        test_responses_contract()
-    };
-    let body = if let Some(resource) = &def.policies[0].http {
-        serde_json::to_vec(&hellas_fetch::http::HttpFetchRequest {
-            url: format!("{}{}", resource.origin, resource.paths[0]),
-            method: "POST".into(),
-            headers: vec![],
-            body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
-            tls: resource.tls.clone(),
-            max_response_bytes: resource.max_response_bytes,
-        })
-        .unwrap()
-    } else {
-        br#"{"model":"fixture","input":"never-journal-this-body","max_output_tokens":8}"#.to_vec()
-    };
+    let environment = hellas_rpc::FetchContract::http().unwrap();
+    let body =
+        serde_json::to_vec(&http_body(def.policies[0].http().unwrap(), PROPOSAL_BODY)).unwrap();
     let events = hellas_rpc::fetch::build_input_events_with_retention(
-        "openai",
-        "responses",
+        "http",
+        "fetch",
         &body,
         environment.manifest_id(),
         Assurance::ProducerSigned,
@@ -565,8 +587,8 @@ pub mod compute;
 
 pub use hellas_channel::test_support::{
     all_files, backend, channel, channel_client, device, enrollment, grant_upload_requests, holder,
-    network, node_key, passkey, passkey_of, principal, software_enrollment, subject_of,
-    test_responses_contract, transport, upload_failure,
+    network, node_key, passkey, passkey_of, principal, software_enrollment, subject_of, transport,
+    upload_failure,
 };
 
 /// Hold the node writer to exercise cancellation and deadlines under contention.

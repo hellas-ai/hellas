@@ -339,7 +339,7 @@ impl Accepted {
                     .valid_until(UnixMillis(10_000))
                     .build(),
             )
-            .with_allowance(Allowance::responses(ids::ALLOWANCE, FRIEND))
+            .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
             .build()
             .await;
         let before = node.snapshot();

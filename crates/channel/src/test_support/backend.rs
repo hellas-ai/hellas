@@ -48,16 +48,17 @@ impl Reply {
             replacement: None,
         }
     }
+    /// `count` events of an HTTP answer: its head, then `text` as each body chunk.
     pub fn text(text: &str, count: usize) -> Self {
-        Self::events(
-            (0..count)
-                .map(|_| OutputEvent::TextDelta {
-                    index: 0,
-                    delta: text.into(),
-                    channel: TextChannel::Output,
-                })
-                .collect(),
-        )
+        use base64::Engine as _;
+        let mut events = Self::http(200, "text/plain", "");
+        events.truncate(count.min(1));
+        events.extend((1..count).map(|_| {
+            OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(text),
+            }))
+        }));
+        Self::events(events)
     }
     pub fn http(status: u16, content_type: &str, body: &str) -> Vec<OutputEvent> {
         use base64::Engine as _;
@@ -119,7 +120,6 @@ pub struct Backend {
     pub cancelled: Arc<Notify>,
     pub stop_on_cancel: bool,
     pub reply: Reply,
-    pub usage: Option<Usage>,
     pub inspect: Option<fn(&FetchInput)>,
     pub inspect_content: Option<ContentInspection>,
     pub signer: Arc<hellas_auth::ProducerSigningKey>,
@@ -137,7 +137,6 @@ impl Default for Backend {
             cancelled: Arc::new(Notify::new()),
             stop_on_cancel: false,
             reply: Reply::text("private-grant-result", 1),
-            usage: None,
             inspect: None,
             inspect_content: None,
             signer: Arc::new(principal(2).1),
@@ -271,7 +270,7 @@ impl WorkBackend for Backend {
                 &payloads,
                 &encode_fetch_terminal_payload(&OutputEvent::Finished {
                     stop_reason: StopReason::EndOfText,
-                    usage: self.usage,
+                    usage: None,
                 })
                 .unwrap(),
             )

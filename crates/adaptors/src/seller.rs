@@ -7,39 +7,18 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// A vendor protocol a seller speaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Dialect {
-    OpenaiChat,
-    OpenaiResponses,
-    AnthropicMessages,
-}
+pub use hellas_fetch::dialect::{Dialect, Quirk};
 
-/// Where a vendor departs from its dialect.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Quirks {
-    /// The vendor refuses tool namespaces: each namespaced tool is sent under
-    /// a flat name, and its calls come back under their namespace.
-    pub no_namespaces: bool,
-}
-
-impl Quirks {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// The protocol a seller speaks, as its vendor speaks it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The protocol a seller speaks, as its vendor speaks it: one wire format of
+/// the signed operation and the operation's quirks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seller {
     pub dialect: Dialect,
-    #[serde(default, skip_serializing_if = "Quirks::is_empty")]
-    pub quirks: Quirks,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub quirks: BTreeSet<Quirk>,
 }
 
 /// A request encoded for one seller, and what decoding its response needs.
@@ -68,7 +47,8 @@ impl Seller {
             canonical.input =
                 crate::openai::chat_completions::project_raw_messages(canonical.input)?;
         }
-        let names = if dialect != Dialect::OpenaiResponses || quirks.no_namespaces {
+        let names = if dialect != Dialect::OpenaiResponses || quirks.contains(&Quirk::NoNamespaces)
+        {
             flatten_namespaces(&mut canonical)?
         } else {
             BTreeMap::new()
@@ -97,7 +77,7 @@ impl Encoded {
                 Box::<crate::openai::chat_completions::seller::Decoder>::default()
             }
             Dialect::OpenaiResponses => {
-                Box::<crate::openai::responses::fetch::ResponsesDecoder>::default()
+                Box::<crate::openai::responses::decoder::ResponsesDecoder>::default()
             }
             Dialect::AnthropicMessages => Box::<crate::anthropic::seller::Decoder>::default(),
         };
@@ -116,7 +96,7 @@ pub(crate) trait StreamDecoder: Send {
     fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>>;
 }
 
-impl StreamDecoder for crate::openai::responses::fetch::ResponsesDecoder {
+impl StreamDecoder for crate::openai::responses::decoder::ResponsesDecoder {
     fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
         self.push(bytes)
             .map_err(|error| AdaptorError::invalid_response(error.to_string()))

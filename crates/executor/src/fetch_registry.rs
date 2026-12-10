@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use crate::fetch_policy::{FetchRoute, FetchRoutePolicy};
+use crate::fetch_policy::FetchRoute;
 use crate::fetch_projection::FetchAdaptorFactory;
 use crate::fetch_provider::FetchProvider;
 use hellas_rpc::ContentId;
@@ -10,8 +10,7 @@ use hellas_rpc::ContentId;
 /// The route table: the single source of fetch dispatch truth.
 ///
 /// A route maps `(service, method)` — the pair a caller commits to in the
-/// input transcript — to exactly one provider driver, trusted adaptor, and
-/// route-wide capability policy. Providers never inspect `service`/`method`;
+/// input transcript — to exactly one provider driver and trusted adaptor. Providers never inspect `service`/`method`;
 /// they only receive requests for the route they were registered under. The
 /// adaptor supplies its own trusted execution-environment commitment, so a
 /// route cannot advertise a different implementation or config.
@@ -25,22 +24,17 @@ pub struct FetchRouteEntry {
     execution_environment: ContentId,
     pub(crate) provider: Arc<dyn FetchProvider>,
     pub(crate) adaptor_factory: Arc<dyn FetchAdaptorFactory>,
-    /// Route-wide self-protection, independent of caller: what this upstream
-    /// can safely satisfy. Admission validates against the intersection of
-    /// this and the caller's grant.
-    pub capabilities: FetchRoutePolicy,
 }
 
 impl FetchRouteEntry {
     /// Binds one provider-local credential source to a trusted adaptor.
     ///
-    /// Credentials and capabilities remain local policy. The bound manifest
+    /// Credentials remain local policy. The bound manifest
     /// identity is always derived from the same adaptor object that constructs
     /// the request and interprets the response.
     pub fn new(
         provider: Arc<dyn FetchProvider>,
         adaptor_factory: Arc<dyn FetchAdaptorFactory>,
-        capabilities: FetchRoutePolicy,
     ) -> Result<Self, FetchRouteBindingError> {
         let execution_environment = adaptor_factory.execution_environment();
         let provider_environment = provider.execution_environment();
@@ -54,7 +48,6 @@ impl FetchRouteEntry {
             execution_environment,
             provider,
             adaptor_factory,
-            capabilities,
         })
     }
 
@@ -142,11 +135,7 @@ mod tests {
         let adaptor_environment = ContentId::from_bytes([2; 32]);
         let provider = Arc::new(MockFetchProvider::new(provider_environment));
 
-        let result = FetchRouteEntry::new(
-            provider,
-            Arc::new(FixedAdaptor(adaptor_environment)),
-            FetchRoutePolicy::default(),
-        );
+        let result = FetchRouteEntry::new(provider, Arc::new(FixedAdaptor(adaptor_environment)));
 
         assert!(matches!(result, Err(FetchRouteBindingError { .. })));
     }
