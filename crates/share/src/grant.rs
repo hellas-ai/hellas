@@ -40,14 +40,17 @@ pub struct ResourceGrant {
 /// The daily bounds a metered share always carries: input tokens bound what
 /// the owner's account processes, requests bound refused and failed calls,
 /// which charge no tokens. Input the vendor serves from its prompt cache has
-/// its own quota, since the vendor discounts it: Hellas counts it separately
-/// and leaves the ratio to the owner.
+/// its own quota, since the vendor discounts it, and so does input written to
+/// that cache, which the vendor bills at a premium: Hellas counts both
+/// separately and leaves the ratios to the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeteredQuota {
     pub requests_per_day: NonZeroU64,
     /// Uncached input tokens.
     pub input_tokens_per_day: NonZeroU64,
     pub cached_input_tokens_per_day: NonZeroU64,
+    /// Input written to the vendor's prompt cache, billed above plain input.
+    pub cache_write_tokens_per_day: NonZeroU64,
 }
 
 /// Why a share's resource selection was refused.
@@ -60,7 +63,7 @@ impl std::fmt::Display for QuotaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Missing => {
-                "a metered resource is shared with requests, input tokens and cached input tokens per day"
+                "a metered resource is shared with requests, input tokens, cached input tokens and cache write tokens per day"
             }
             Self::Unmetered => "a daily quota applies only to a metered resource",
         })
@@ -266,6 +269,11 @@ where
                     Meter::CachedInputTokens,
                     Window::Day,
                     quota.cached_input_tokens_per_day.get(),
+                ),
+                Limit::new(
+                    Meter::CacheWriteTokens,
+                    Window::Day,
+                    quota.cache_write_tokens_per_day.get(),
                 ),
             ]),
             (true, None) => return Err(QuotaError::Missing.into()),

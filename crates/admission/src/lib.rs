@@ -57,15 +57,19 @@ pub enum Meter {
     /// Input the vendor served from its prompt cache; `InputTokens` then
     /// counts only the rest.
     CachedInputTokens,
+    /// Input the vendor wrote to its prompt cache, billed above plain input.
+    /// `InputTokens` does not count it.
+    CacheWriteTokens,
 }
 impl Meter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Requests,
         Self::InputTokens,
         Self::OutputTokens,
         Self::DeviceMillis,
         Self::UsdMicros,
         Self::CachedInputTokens,
+        Self::CacheWriteTokens,
     ];
     pub const fn index(self) -> usize {
         self as usize
@@ -156,6 +160,7 @@ impl std::fmt::Display for Limit {
             Meter::DeviceMillis => "device milliseconds",
             Meter::UsdMicros => "USD micros",
             Meter::CachedInputTokens => "cached input tokens",
+            Meter::CacheWriteTokens => "cache write tokens",
         };
         write!(f, "{} {meter} ", self.amount)?;
         match self.window {

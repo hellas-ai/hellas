@@ -9,7 +9,8 @@ use std::num::NonZeroU64;
 pub struct Pricing {
     pub revision: Revision,
     /// None is unpriced; an empty table explicitly rates all usage at zero.
-    /// Unlisted usage meters have zero price. A rate may never price money itself.
+    /// Unlisted usage meters have zero price. A rate may never price money itself,
+    /// and each meter has at most one rate.
     pub rates: Option<Vec<UnitPrice>>,
 }
 
@@ -35,8 +36,7 @@ impl Pricing {
             return Err(PricingError::Invalid);
         }
         if let Some(rates) = &self.rates
-            && (rates.len() > 4
-                || !hellas_rpc::protocol::value::all_distinct(rates.iter().map(|r| r.meter))
+            && (!hellas_rpc::protocol::value::all_distinct(rates.iter().map(|r| r.meter))
                 || rates.iter().any(|r| r.meter == Meter::UsdMicros))
         {
             return Err(PricingError::Invalid);

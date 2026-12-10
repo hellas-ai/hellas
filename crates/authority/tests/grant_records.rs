@@ -130,6 +130,49 @@ fn messages_requests_cap_max_tokens() {
     over.body_base64 = STANDARD.encode(br#"{"max_tokens":17}"#);
     assert_eq!(r.prepare(&mut over), Err(TemplateError::GenerationCap));
 }
+/// A metered Messages grant refuses server tools that bill the owner more
+/// than tokens, and tool types it does not know.
+#[test]
+fn messages_refuse_fee_bearing_server_tools() {
+    use hellas_rpc::protocol::invocation::responses::FeeBearingTool;
+    use serde_json::json;
+    let mut r = resource();
+    r.paths = vec!["/v1/messages".into()];
+    r.dialect = Dialect::AnthropicMessages;
+    let fee = |tool| Err(TemplateError::FeeBearingTool(tool));
+    for (tool, expected) in [
+        (json!({"name":"lookup","input_schema":{}}), Ok(4)),
+        (
+            json!({"type":"custom","name":"lookup","input_schema":{}}),
+            Ok(4),
+        ),
+        (json!({"type":"bash_20250124","name":"bash"}), Ok(4)),
+        (
+            json!({"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}),
+            Ok(4),
+        ),
+        (
+            json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+            Ok(4),
+        ),
+        (
+            json!({"type":"web_search_20250305","name":"web_search"}),
+            fee(FeeBearingTool::WebSearch),
+        ),
+        (
+            json!({"type":"code_execution_20250825","name":"code_execution"}),
+            fee(FeeBearingTool::CodeExecution),
+        ),
+        (
+            json!({"type":"future_tool_20990101","name":"x"}),
+            fee(FeeBearingTool::Unrecognised),
+        ),
+    ] {
+        let mut req = request(json!({"max_tokens":4,"messages":[],"tools":[tool.clone()]}));
+        req.url = format!("{}/v1/messages", r.origin);
+        assert_eq!(r.matches(&req), expected, "{tool}");
+    }
+}
 fn https_offer() -> Offer {
     let network = NetworkId::new("grant-fixture").unwrap();
     let provider = software_enrollment(1, [1; 32]);
@@ -558,7 +601,8 @@ fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() 
             Ok(4),
         ),
     ] {
-        let mut request = request(json!({"store":false,"max_output_tokens":4,"tools":[tool]}));
+        let mut request =
+            request(json!({"store":false,"max_output_tokens":4,"tools":[tool.clone()]}));
         request.url = format!("{}{}", policy.origin, policy.paths[0]);
         assert_eq!(policy.matches(&request), expected, "{tool}");
     }

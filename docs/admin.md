@@ -402,13 +402,15 @@ configured upstream account when applicable. Its grant carries only
 to apply.
 
 A metered resource (Responses, or HTTP with a `dialect`) is shared only with
-`--requests-per-day`, `--input-tokens-per-day` and `--cached-input-tokens-per-day`:
+`--requests-per-day`, `--input-tokens-per-day`, `--cached-input-tokens-per-day` and
+`--cache-write-tokens-per-day`:
 input tokens bound what the owner's account processes, and requests bound refused
 and failed calls, which charge no tokens. Input the vendor serves from its prompt
 cache, most of a coding agent's input, has its own quota: it still counts against
 the owner's vendor usage, at a discount the vendor sets, so the owner chooses both
-numbers. Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
-`requests`, `input-tokens`, `cached-input-tokens`, `output-tokens`, `device-millis` and `usd-micros`;
+numbers. Input the vendor writes to its prompt cache (reported by Anthropic Messages)
+is billed above plain input and has its own quota too. Repeat `--limit METER:WINDOW:AMOUNT` for different meter/window pairs. Meters are
+`requests`, `input-tokens`, `cached-input-tokens`, `cache-write-tokens`, `output-tokens`, `device-millis` and `usd-micros`;
 windows are `hour`, `day`, `week` and `total`. Duplicate pairs are refused.
 Omitting all limits bounds concurrency and job duration only. `--max-job`
 defaults to the resource's execution timeout and cannot exceed the node's
@@ -632,8 +634,11 @@ vendor's reported cached input (`input_tokens_details.cached_tokens`, or
 the rest of its `input_tokens` as input tokens; a missing cached count, or one larger
 than the input, charges all input as uncached. An `anthropic-messages` resource reads
 `message_start` and the final `message_delta` of a stream and charges
-`cache_read_input_tokens` as cached input tokens; its `input_tokens` and
-`cache_creation_input_tokens` count as input tokens. The request that crosses the limit is served and
+`cache_read_input_tokens` as cached input tokens, `cache_creation_input_tokens` as
+cache write tokens and `input_tokens` as input tokens. Its server tools that bill
+more than tokens (web search, code execution) and tool types it does not know are
+refused; tools without a type, `custom` tools and the versioned client tools
+(`bash_*`, `text_editor_*`, `computer_*`, `memory_*`) and `web_fetch_*` are admitted. The request that crosses the limit is served and
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the

@@ -68,6 +68,7 @@ pub enum FeeBearingTool {
     FileSearch,
     WebSearch,
     HostedShell,
+    CodeExecution,
     Unrecognised,
 }
 impl std::fmt::Display for FeeBearingTool {
@@ -78,6 +79,7 @@ impl std::fmt::Display for FeeBearingTool {
             Self::FileSearch => "the file_search tool",
             Self::WebSearch => "the web search tool",
             Self::HostedShell => "the shell tool without an explicit local environment",
+            Self::CodeExecution => "the code execution tool",
             Self::Unrecognised => "an unrecognised built-in tool",
         })
     }

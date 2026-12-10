@@ -178,6 +178,7 @@ pub(super) fn usage(
         return incomplete(status);
     };
     charge_input(&mut charge, usage.input, usage.cached);
+    charge.set(Meter::CacheWriteTokens, usage.cache_write.unwrap_or(0));
     charge.set(Meter::OutputTokens, usage.output);
     UsageObservation::Observed(charge)
 }
@@ -308,7 +309,7 @@ mod tests {
         ] {
             assert_eq!(
                 observed(&policy, &body, &failed(reason)),
-                UsageObservation::Unverified(Charge([1, body.len() as u64, 8, 0, 0, 0])),
+                UsageObservation::Unverified(Charge([1, body.len() as u64, 8, 0, 0, 0, 0])),
                 "{reason:?}"
             );
         }
@@ -317,7 +318,7 @@ mod tests {
         for reason in [FailureReason::UpstreamRejected, FailureReason::Unavailable] {
             assert_eq!(
                 observed(&policy, &body, &failed(reason)),
-                UsageObservation::Observed(Charge([1, 0, 0, 0, 0, 0])),
+                UsageObservation::Observed(Charge([1, 0, 0, 0, 0, 0, 0])),
                 "{reason:?}"
             );
         }
@@ -394,7 +395,7 @@ mod tests {
             }));
             assert_eq!(
                 metered(&policy, &events),
-                Usage::Observed(Charge([1, charged, output, 0, 0, charged_cached]))
+                Usage::Observed(Charge([1, charged, output, 0, 0, charged_cached, 0]))
             );
         }
         assert_eq!(
@@ -520,7 +521,8 @@ mod tests {
     }
 
     /// A Messages seller is charged from the vendor bytes it signed: cache
-    /// reads as cached input, the rest of the input, and the final output.
+    /// reads as cached input, cache writes on their own meter, the rest of
+    /// the input, and the final output.
     #[test]
     fn a_messages_response_is_metered_from_its_signed_stream() {
         let mut policy = crate::test_support::policy();
@@ -576,7 +578,7 @@ mod tests {
                 &key.public_key(),
                 crate::work_store::grant::store::resource_charge(&policy, &input).unwrap(),
             ),
-            UsageObservation::Observed(Charge([1, 6, 7, 0, 0, 10]))
+            UsageObservation::Observed(Charge([1, 4, 7, 0, 0, 10, 2]))
         );
     }
 
@@ -587,7 +589,7 @@ mod tests {
         let observation = http_observation(&policy, &input, &key, FailureReason::CallerLimit);
         assert_eq!(
             observation,
-            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0, 0]))
         );
     }
 
@@ -598,7 +600,7 @@ mod tests {
         let observation = http_observation(&policy, &input, &key, FailureReason::Execution);
         assert_eq!(
             observation,
-            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0]))
+            UsageObservation::Unverified(Charge([1, 16, 8, 0, 0, 0, 0]))
         );
     }
 

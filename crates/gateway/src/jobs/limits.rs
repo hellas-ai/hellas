@@ -77,7 +77,7 @@ impl RequestLimit {
             &Ask {
                 id,
                 leaf: Key::Machine,
-                charge: Charge([1, 0, 0, 0, 0, 0]),
+                charge: Charge([1, 0, 0, 0, 0, 0, 0]),
                 wait: false,
                 deadline: None,
             },

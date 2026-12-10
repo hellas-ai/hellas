@@ -94,6 +94,10 @@ pub struct ShareArgs {
     /// usage, at a discount the vendor sets.
     #[arg(long)]
     pub cached_input_tokens_per_day: Option<std::num::NonZeroU64>,
+    /// Input tokens per day the vendor writes to its prompt cache; required
+    /// for a metered resource. The vendor may bill them above plain input.
+    #[arg(long)]
+    pub cache_write_tokens_per_day: Option<std::num::NonZeroU64>,
     /// Jobs the contact may run at once, for example one per agent and
     /// subagent. Each job in flight may end without verified usage before the
     /// first such job settles, so this is the share's exposure to unpaid input.
@@ -247,12 +251,13 @@ fn parse_limit(value: &str) -> Result<hellas_authority::model::grant::budget::Li
         "requests" => Meter::Requests,
         "input-tokens" => Meter::InputTokens,
         "cached-input-tokens" => Meter::CachedInputTokens,
+        "cache-write-tokens" => Meter::CacheWriteTokens,
         "output-tokens" => Meter::OutputTokens,
         "device-millis" => Meter::DeviceMillis,
         "usd-micros" => Meter::UsdMicros,
         _ => {
             return Err(
-                "meter is requests, input-tokens, cached-input-tokens, output-tokens, device-millis or usd-micros"
+                "meter is requests, input-tokens, cached-input-tokens, cache-write-tokens, output-tokens, device-millis or usd-micros"
                     .into(),
             );
         }

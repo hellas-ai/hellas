@@ -57,11 +57,13 @@ pub enum UsageFault {
 }
 type Observer = Arc<dyn Fn(&Value) + Send + Sync>;
 /// A complete usage report under a strict profile. `input` includes the
-/// `cached` input the vendor served from its prompt cache.
+/// `cached` input the vendor served from its prompt cache, but not the input
+/// it wrote to that cache (`cache_write`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrictUsage {
     pub input: u64,
     pub cached: Option<u64>,
+    pub cache_write: Option<u64>,
     pub output: u64,
 }
 #[derive(Default)]
@@ -181,17 +183,19 @@ impl Usage {
             return Err(UsageFault::Missing);
         }
         let mut input = self.input.ok_or(UsageFault::Missing)?;
-        // Messages input counts exclude cache reads and writes.
+        let mut cache_write = None;
+        // Messages input counts exclude cache reads and writes; only
+        // Messages reports writes.
         if self.mode == Mode::Strict(Dialect::AnthropicMessages) {
-            input = [self.cached, self.cache_write]
-                .into_iter()
-                .flatten()
-                .try_fold(input, u64::checked_add)
+            input = input
+                .checked_add(self.cached.unwrap_or(0))
                 .ok_or(UsageFault::Malformed)?;
+            cache_write = self.cache_write;
         }
         Ok(StrictUsage {
             input,
             cached: self.cached,
+            cache_write,
             output: self.output.ok_or(UsageFault::Missing)?,
         })
     }

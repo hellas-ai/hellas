@@ -256,7 +256,7 @@ its tests and fails at the end, so one build reports every failure.
 
 ## Node home format
 
-This cutover uses `hellas.node.identity.v2`, journal v7 and checkpoint v8.
+This cutover uses `hellas.node.identity.v2`, journal v8 and checkpoint v9.
 Earlier home formats are rejected at the identity marker before journal replay,
 regardless of checkpoint rotation. There is no automatic migration or reset.
 Use a new, separately provisioned home for this greenfield format; retain older

@@ -260,7 +260,10 @@ impl GrantPolicy {
         }
         match meter {
             Meter::Requests => true,
-            Meter::InputTokens | Meter::CachedInputTokens | Meter::OutputTokens => {
+            Meter::InputTokens
+            | Meter::CachedInputTokens
+            | Meter::CacheWriteTokens
+            | Meter::OutputTokens => {
                 self.responses.is_some()
                     || self
                         .http
@@ -273,7 +276,10 @@ impl GrantPolicy {
 }
 /// Input meters, known only after a request ran.
 fn input(meter: Meter) -> bool {
-    matches!(meter, Meter::InputTokens | Meter::CachedInputTokens)
+    matches!(
+        meter,
+        Meter::InputTokens | Meter::CachedInputTokens | Meter::CacheWriteTokens
+    )
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

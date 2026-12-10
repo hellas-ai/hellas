@@ -30,19 +30,22 @@ where
                     request.requests_per_day,
                     request.input_tokens_per_day,
                     request.cached_input_tokens_per_day,
+                    request.cache_write_tokens_per_day,
                 ) {
                     (
                         Some(requests_per_day),
                         Some(input_tokens_per_day),
                         Some(cached_input_tokens_per_day),
+                        Some(cache_write_tokens_per_day),
                     ) => Some(hellas_share::MeteredQuota {
                         requests_per_day,
                         input_tokens_per_day,
                         cached_input_tokens_per_day,
+                        cache_write_tokens_per_day,
                     }),
-                    (None, None, None) => None,
+                    (None, None, None, None) => None,
                     _ => anyhow::bail!(
-                        "--requests-per-day, --input-tokens-per-day and --cached-input-tokens-per-day are given together"
+                        "--requests-per-day, --input-tokens-per-day, --cached-input-tokens-per-day and --cache-write-tokens-per-day are given together"
                     ),
                 },
                 max_in_flight: request.max_in_flight,
