@@ -292,7 +292,7 @@ pub struct Spec {
     /// The configuring caller's version; never interpreted here.
     pub revision: u64,
     pub limits: Vec<Limit>,
-    /// Maximum waiters counted at this scope.
+    /// Maximum queue depth when this scope prevents admission.
     pub queue: u16,
     /// Asks through an owner node may use every limit's `reserve`, and go
     /// ahead of ordinary waiters.
@@ -401,6 +401,8 @@ pub struct Node {
     counters: [[Counter; 4]; Meter::ALL.len()],
     buckets: Vec<Tokens>,
     block: Option<(Millis, u16)>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    block_since: Millis,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     needs_sign_in: bool,
 }
@@ -582,6 +584,7 @@ impl Book {
                 counters: [[Counter::default(); 4]; Meter::ALL.len()],
                 buckets: Vec::new(),
                 block: None,
+                block_since: 0,
                 needs_sign_in: false,
             };
             node.advance(at);
@@ -678,10 +681,11 @@ impl Book {
         self.advance(now);
         let mut overrun = false;
         for (key, debit) in held.debits() {
-            let observation = usage(key);
-            let actual = debit.actual(observation);
-            overrun |= matches!(observation, Usage::Observed(c) if c.exceeds(debit.reserved));
-            let node = self.nodes.get_mut(&key).expect("held scope");
+            let Some(node) = self.nodes.get_mut(&key) else {
+                continue;
+            };
+            let actual = debit.actual(usage(key));
+            overrun |= actual.exceeds(debit.reserved);
             for meter in Meter::ALL {
                 for counter in &mut node.counters[meter.index()] {
                     counter.used = counter.used.saturating_add(actual.get(meter));
@@ -714,7 +718,9 @@ impl Book {
             return Discharged::Gone;
         };
         for (key, debit) in held.debits() {
-            let node = self.nodes.get_mut(&key).expect("held scope");
+            let Some(node) = self.nodes.get_mut(&key) else {
+                continue;
+            };
             for limit in &node.spec.limits {
                 if matches!(
                     limit.window,
@@ -746,12 +752,39 @@ impl Book {
         }
         Ok(())
     }
-    /// Keep the furthest deadline, including when health updates replay out of order.
-    pub fn block(&mut self, key: Key, until: Millis, status: u16) -> Result<(), Key> {
+    /// Merge overlapping reports into one outage. A gap starts a new wait budget.
+    pub fn block(
+        &mut self,
+        key: Key,
+        since: Millis,
+        until: Millis,
+        status: u16,
+    ) -> Result<(), Key> {
         let node = self.nodes.get_mut(&key).ok_or(key)?;
-        if node.block.is_none_or(|(previous, _)| until > previous) {
-            node.block = Some((until, status));
+        if since >= until {
+            return Ok(());
         }
+        match node.block {
+            Some(_) if until < node.block_since => {}
+            Some((end, _)) if since <= end => {
+                node.block_since = node.block_since.min(since);
+                if until > end {
+                    node.block = Some((until, status));
+                }
+            }
+            _ => {
+                node.block_since = since;
+                node.block = Some((until, status));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a verified recovery in health-event order, independently of requests.
+    pub fn clear_block(&mut self, key: Key) -> Result<(), Key> {
+        let node = self.nodes.get_mut(&key).ok_or(key)?;
+        node.block = None;
+        node.block_since = 0;
         Ok(())
     }
     /// The caller parses seconds or a date relative to its response clock.
@@ -762,7 +795,7 @@ impl Book {
         max_delay: Millis,
     ) -> Millis {
         retry_at
-            .filter(|at| *at > now)
+            .filter(|at| *at >= now)
             .unwrap_or_else(|| now.saturating_add(default_delay))
             .min(now.saturating_add(max_delay))
     }
@@ -803,10 +836,11 @@ impl Book {
                     .iter()
                     .filter(|(_, held)| {
                         held.path.contains(key)
-                            && !held
-                                .path
-                                .iter()
-                                .any(|child| self.nodes[child].spec.parent == Some(*key))
+                            && !held.path.iter().any(|child| {
+                                self.nodes
+                                    .get(child)
+                                    .is_some_and(|n| n.spec.parent == Some(*key))
+                            })
                     })
                     .map(|(id, _)| *id)
                     .collect(),
@@ -850,6 +884,7 @@ pub struct LimitView {
     pub tokens: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
 struct Failure {
     at: Key,
     why: Why,
@@ -869,14 +904,15 @@ impl Ask {
     fn candidates(&self) -> impl Iterator<Item = &Candidate> {
         std::iter::once(&self.preferred).chain(&self.alternatives)
     }
-    fn preferred_scopes(&self, book: &Book) -> Option<reservation::Expanded> {
+    fn preferred_scopes(&self, book: &Book, now: Millis) -> Option<reservation::Expanded> {
         self.candidates()
-            .find_map(|candidate| candidate.expand(book).ok())
+            .filter_map(|candidate| candidate.expand(book).ok())
+            .find(|candidate| may_wait(&failures(book, candidate, now, |_, _, _| 0), self.deadline))
     }
 }
 
-/// Earlier runnable waiters claim just one assignment. Their other candidates
-/// remain available. Owner priority applies only to the contested scope.
+/// A waiting request claims its first fitting assignment, or its preferred
+/// assignment while it waits. Owner priority applies per scope.
 pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
     let now = now.max(book.high_water);
     let refuse = |why| {
@@ -898,6 +934,7 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
     };
     let mut first = None;
     let mut wait: Option<Refusal> = None;
+    let mut preferred_failures = Vec::new();
     for (index, candidate) in ask.candidates().enumerate() {
         let expanded = match candidate.expand(book) {
             Ok(x) => x,
@@ -907,8 +944,10 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
             }
             Err(r) => return Decision::Refuse(r),
         };
-        let failures = failures(book, &expanded, now, |k, m, _| occupied.get(k, m, false));
-        let Some(f) = failures.first() else {
+        let failures = failures(book, &expanded, now, |k, m, owner| {
+            occupied.get(k, m, owner)
+        });
+        let Some(&f) = failures.first() else {
             return Decision::Admit(index);
         };
         let sign_in = failures.iter().find(|f| f.why == Why::NeedsSignIn);
@@ -918,17 +957,20 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
                 .find(|f| matches!(f.why, Why::Impossible(..)))
         });
         let retry_at = failures.iter().filter_map(|f| f.recheck).max();
-        let failure = if ask.wait { impossible } else { sign_in }.unwrap_or(f);
+        let failure = if ask.wait { impossible } else { sign_in }.unwrap_or(&f);
         first.get_or_insert(Refusal {
             at: failure.at,
             why: failure.why,
             retry_at: if impossible.is_some() { None } else { retry_at },
         });
         let order = |time: Option<Millis>| (time.is_none(), time);
-        if impossible.is_none()
-            && !retry_at.zip(ask.deadline).is_some_and(|(t, d)| t > d)
-            && wait.is_none_or(|old| order(retry_at) < order(old.retry_at))
-        {
+        if impossible.is_none() && !retry_at.zip(ask.deadline).is_some_and(|(t, d)| t > d) {
+            if ask.wait && preferred_failures.is_empty() {
+                preferred_failures = failures;
+            }
+            if wait.is_some_and(|old| order(retry_at) >= order(old.retry_at)) {
+                continue;
+            }
             wait = Some(Refusal {
                 at: f.at,
                 why: f.why,
@@ -941,7 +983,7 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
             return Decision::Refuse(retryable);
         }
         let not_before = retryable.retry_at;
-        if let Some(at) = queue.full_scope(book, ask, now) {
+        if let Some(at) = queue.full_scope(book, ask, now, &preferred_failures) {
             return Decision::Refuse(Refusal {
                 at,
                 why: Why::QueueFull,
@@ -951,6 +993,13 @@ pub fn decide(book: &Book, queue: &Queue, ask: &Ask, now: Millis) -> Decision {
         return Decision::Wait { not_before };
     }
     Decision::Refuse(first.expect("preferred candidate"))
+}
+
+fn may_wait(failures: &[Failure], deadline: Option<Millis>) -> bool {
+    failures.iter().all(|f| {
+        !matches!(f.why, Why::Impossible(..) | Why::NeedsSignIn)
+            && !f.recheck.zip(deadline).is_some_and(|(at, end)| at > end)
+    })
 }
 
 fn failures(

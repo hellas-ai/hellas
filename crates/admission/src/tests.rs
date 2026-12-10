@@ -267,6 +267,13 @@ fn earlier_waiters_count_as_reserved_and_a_re_ask_keeps_its_place() {
     queue.enter(b.clone());
     queue.enter(a.clone());
     assert_eq!(queue.waiters(), &[a.clone(), b.clone()]);
+    let mut refreshed = a.clone();
+    refreshed.deadline = Some(H);
+    refreshed
+        .alternatives
+        .push(Candidate::path(SHARED, requests(1)));
+    queue.enter(refreshed.clone());
+    assert_eq!(queue.waiters(), &[refreshed, b.clone()]);
     book.release(id(1));
     assert_eq!(
         decide(&book, &queue, &b, 0),
@@ -296,6 +303,133 @@ fn earlier_waiters_count_as_reserved_and_a_re_ask_keeps_its_place() {
         Decision::Wait { not_before: None }
     );
     assert_eq!(refusal(decide(&book, &queue, &b, 0)).why, Why::QueueFull);
+}
+
+#[test]
+fn a_large_waiter_retains_its_claim_while_smaller_requests_arrive() {
+    let mut book = tree(vec![held(100)]);
+    let mut queue = empty();
+    for n in [1, 2] {
+        book.admit(&queue, &now(n, SHARED, requests(30)), 0)
+            .unwrap();
+    }
+    let oldest = wait(3, SHARED, requests(50), None);
+    assert_eq!(
+        decide(&book, &queue, &oldest, 0),
+        Decision::Wait { not_before: None }
+    );
+    queue.enter(oldest.clone());
+    let later = wait(4, SHARED, requests(30), None);
+    assert_eq!(
+        decide(&book, &queue, &later, 0),
+        Decision::Wait { not_before: None }
+    );
+    queue.enter(later.clone());
+    for n in 5..12 {
+        assert_eq!(
+            book.admit(&queue, &now(n, SHARED, requests(30)), 0)
+                .unwrap_err()
+                .why,
+            over(held(100))
+        );
+    }
+    book.release(id(1));
+    assert!(book.admit(&queue, &later, 1).is_err());
+    assert_eq!(book.admit(&queue, &oldest, 1), Ok(0));
+}
+
+#[test]
+fn a_cooling_assignment_keeps_its_claim_on_shared_capacity() {
+    let mut book = tree(vec![held(1)]);
+    let a = Key::Upstream([10; 32]);
+    let b = Key::Upstream([11; 32]);
+    for key in [a, b] {
+        book.configure(key, Some(spec(None, vec![held(1)])))
+            .unwrap();
+    }
+    book.block(a, 0, 10, 429).unwrap();
+    let mut oldest = wait(1, SHARED, requests(1), None);
+    oldest.preferred.additional.push(a);
+    let mut newcomer = now(2, SHARED, requests(1));
+    newcomer.preferred.additional.push(b);
+    let mut queue = empty();
+    queue.enter(oldest.clone());
+    assert!(book.admit(&queue, &newcomer, 1).is_err());
+    assert_eq!(book.admit(&queue, &now(3, b, requests(1)), 1), Ok(0));
+    assert_eq!(book.admit(&queue, &oldest, 10), Ok(0));
+}
+
+#[test]
+fn an_invalid_alternative_cannot_bypass_a_preferred_claim() {
+    let mut book = tree(vec![held(1)]);
+    let mut queue = empty();
+    queue.enter(wait(1, SHARED, requests(1), None));
+    let mut newcomer = now(2, SHARED, requests(1));
+    let mut invalid = newcomer.preferred.clone();
+    invalid
+        .overrides
+        .insert(Key::Downstream, Debit::observed(requests(1)));
+    newcomer.alternatives.push(invalid);
+    assert!(book.admit(&queue, &newcomer, 0).is_err());
+    assert!(book.hold(newcomer.id).is_none());
+}
+
+#[test]
+fn queue_depth_applies_only_to_the_scope_preventing_admission() {
+    let mut book = tree(vec![held(1)]);
+    book.configure(Key::Machine, Some(Spec::default())).unwrap();
+    book.configure(
+        ACCOUNT,
+        Some(Spec {
+            queue: 1,
+            ..spec(Some(Key::Machine), vec![held(1)])
+        }),
+    )
+    .unwrap();
+    let mut queue = empty();
+    book.admit(&queue, &now(1, SHARED, requests(1)), 0).unwrap();
+    let first = wait(2, SHARED, requests(1), None);
+    assert_eq!(
+        decide(&book, &queue, &first, 0),
+        Decision::Wait { not_before: None }
+    );
+    queue.enter(first);
+    let blocked = refusal(decide(
+        &book,
+        &queue,
+        &wait(3, SHARED, requests(1), None),
+        0,
+    ));
+    assert_eq!((blocked.at, blocked.why), (ACCOUNT, Why::QueueFull));
+}
+
+#[test]
+fn restoring_a_hold_with_a_missing_scope_allows_discharge() {
+    let mut book = tree(vec![held(2)]);
+    for n in [1, 2] {
+        book.admit(&empty(), &now(n, SHARED, requests(1)), 0)
+            .unwrap();
+    }
+    book.nodes.remove(&SHARED);
+    let mut restored: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+    let view = restored.view(&empty(), 0);
+    assert_eq!(
+        view.nodes.iter().find(|n| n.key == ACCOUNT).unwrap().holds,
+        [id(1), id(2)]
+    );
+    assert_eq!(restored.release(id(1)), Discharged::Released);
+    assert_eq!(
+        restored.charge(id(2), Usage::Unknown, 0),
+        Discharged::Charged { overrun: false }
+    );
+    assert_eq!(
+        restored
+            .node(ACCOUNT)
+            .unwrap()
+            .counter(Meter::Requests, Window::Total)
+            .used,
+        1
+    );
 }
 
 /// Worked example (e) and finding 12: lowering a limit keeps holds and
@@ -415,7 +549,7 @@ fn a_block_refuses_with_its_status_and_wakes_at_expiry() {
     let mut book = tree(vec![held(1)]);
     book.admit(&empty(), &now(1, SHARED, requests(1)), 0)
         .unwrap();
-    book.block(ACCOUNT, 5000, 503).unwrap();
+    book.block(ACCOUNT, 0, 5000, 503).unwrap();
     let ask = wait(2, SHARED, requests(1), None);
     assert_eq!(
         decide(&book, &empty(), &ask, 0),
@@ -572,7 +706,7 @@ fn the_view_reports_usage_holds_blocks_and_waiters() {
     let mut book = tree(vec![held(1)]);
     book.admit(&empty(), &now(1, SHARED, requests(1)), 0)
         .unwrap();
-    book.block(SHARED, 10, 429).unwrap();
+    book.block(SHARED, 0, 10, 429).unwrap();
     let mut queue = empty();
     queue.enter(wait(2, OWNER, requests(1), None));
     let view = book.view(&queue, 0);
@@ -981,13 +1115,14 @@ proptest! {
         prop_assert_eq!(book.reserved(model, Meter::OutputTokens), reserved);
         let journal = serde_json::to_string(&book).unwrap();
         let mut restored: Book = serde_json::from_str(&journal).unwrap();
-        restored.charge_scopes(id(1), 3, |key| {
+        let settlement = restored.charge_scopes(id(1), 3, |key| {
             if key == model {
                 Usage::Observed(tokens(observed))
             } else {
                 Usage::Unknown
             }
         });
+        prop_assert_eq!(settlement, Discharged::Charged { overrun: false });
         prop_assert_eq!(
             restored
                 .node(model)
@@ -1064,7 +1199,7 @@ proptest! {
         let mut book = tree(vec![]);
         let max = *delays.iter().max().unwrap();
         for delay in delays {
-            book.block(ACCOUNT, delay, 429).unwrap();
+            book.block(ACCOUNT, 0, delay, 429).unwrap();
         }
         let ask = now(1, SHARED, requests(1));
         prop_assert_eq!(
@@ -1072,13 +1207,14 @@ proptest! {
             Some(max)
         );
         book.set_needs_sign_in(ACCOUNT, true).unwrap();
-        book.block(ACCOUNT, max + 1, 503).unwrap();
+        book.block(ACCOUNT, 0, max + 1, 503).unwrap();
         prop_assert_eq!(
             refusal(decide(&book, &empty(), &ask, max + 2)).why,
             Why::NeedsSignIn
         );
         book.set_needs_sign_in(ACCOUNT, false).unwrap();
         prop_assert_eq!(decide(&book, &empty(), &ask, max + 2), Decision::Admit(0));
+        prop_assert_eq!(Book::retry_deadline(2, Some(2), max, 50), 2);
         for invalid in [None, Some(0), Some(1)] {
             prop_assert_eq!(Book::retry_deadline(2, invalid, max, 50), 2 + max.min(50));
         }
