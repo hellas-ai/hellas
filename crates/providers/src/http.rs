@@ -306,10 +306,7 @@ impl HttpFetchProvider {
                 .is_some_and(|bytes| bytes > u64::from(request.max_response_bytes));
         // A non-2xx status is still a completed HTTP exchange. Return it, with
         // its exact body, to the authenticated client; do not log it.
-        // The signed head carries end-to-end headers only, without the
-        // vendor account's cookies. A content-length could contradict the
-        // body the events actually carry; HEAD and 304 are the exception,
-        // where it sizes the representation.
+        // Connection can name arbitrary fields that belong only to this hop.
         let connection = response
             .headers()
             .get_all("connection")
@@ -336,7 +333,8 @@ impl HttpFetchProvider {
                         .map(|c| c.response_headers.as_slice()),
                     &private,
                     &options,
-                ) && (k.as_str() != "content-length"
+                ) && (prepared.credentials.is_none()
+                    || k.as_str() != "content-length"
                     || representation_length
                     || response.status().as_u16() == 304)
             })

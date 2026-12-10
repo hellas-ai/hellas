@@ -276,13 +276,14 @@ the provider. The provider fills each from the credential for that header at the
 request's origin. It never chooses a credential from the request URL, so generic
 egress runs anonymously even to a credentialed origin. A resource is account
 backed when one of its operations replaces a header. The buyer signs either generic
-egress or the resource ID and operation index. With a mixed offer, `hellas fetch`
-buys generic egress by default. Use `--fetch-resource ID` to buy the resource.
+egress or the resource ID and operation index. When both products match,
+`hellas fetch` requires `--generic` or `--fetch-resource ID` and lists the choices.
 
-Generic HTTP attests Content-Type, Content-Encoding, Retry-After, and the
-representation length on HEAD or 304. Each bound operation signs its own
-`response_headers` list. The sender excludes cookies, credentials, account
-identifiers and connection-specific fields even when listed.
+Generic HTTP signs all end-to-end response fields, including Location, ETag
+and WWW-Authenticate. Each bound operation signs its `response_headers`
+allowlist. Metered operations require Content-Type and Retry-After on that
+list. Both products exclude Set-Cookie, credential and account fields,
+hop-by-hop fields and fields named by Connection.
 
 The sealed shared-Responses upstream is retired: there is no `responses`
 resource kind, `openai_responses` or `external_responses` upstream,

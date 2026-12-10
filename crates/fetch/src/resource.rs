@@ -224,22 +224,9 @@ pub enum Fixed {
 pub fn reserved_header(name: &str) -> bool {
     matches!(
         name,
-        "host"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "upgrade"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "traceparent"
-            | "tracestate"
-            | "forwarded"
-            | "via"
-    ) || name.starts_with("x-forwarded-")
+        "host" | "content-length" | "traceparent" | "tracestate" | "forwarded" | "via"
+    ) || crate::http::hop_header(name)
+        || name.starts_with("x-forwarded-")
         || name.starts_with("x-hellas-")
 }
 
@@ -299,6 +286,7 @@ impl HttpResource {
             if operation.response_headers.len() > MAX_HTTP_HEADERS
                 || operation.response_headers.iter().any(|name| {
                     !seen.insert(name)
+                        || (name != "content-length" && reserved_header(name))
                         || !crate::http::public_header(name, &private, &[])
                         || check_headers(&[(name.clone(), String::new())], false).is_err()
                 })
@@ -1156,6 +1144,21 @@ mod tests {
         );
         op.headers.retain(|r| r.name != "anthropic-version");
         assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+    }
+
+    #[test]
+    fn metered_operations_require_content_type_and_retry_after_in_the_signed_head() {
+        for name in ["content-type", "retry-after"] {
+            let mut metered = chat();
+            metered.response_headers.retain(|h| h != name);
+            assert_eq!(
+                resource(vec![metered]).validate(),
+                Err(TemplateError::Headers)
+            );
+            let mut plain = Operation::plain("GET", "/", 0, &[]);
+            plain.response_headers.retain(|h| h != name);
+            resource(vec![plain]).validate().unwrap();
+        }
     }
 
     #[test]

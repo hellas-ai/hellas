@@ -272,12 +272,21 @@ pub(super) struct TargetArgs {
     backend: Option<String>,
 }
 
+#[derive(Debug, Default, Args)]
+struct FetchProductArgs {
+    /// Buy the named resource operation.
+    #[arg(long)]
+    fetch_resource: Option<ResourceId>,
+    /// Buy generic HTTP egress without a seller credential.
+    #[arg(long, conflicts_with = "fetch_resource")]
+    generic: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct FetchArgs {
     url: String,
-    /// Buy the named resource operation when the offer also sells generic HTTP.
-    #[arg(long)]
-    fetch_resource: Option<ResourceId>,
+    #[command(flatten)]
+    product: FetchProductArgs,
     #[command(flatten)]
     client: ClientArgs,
     /// Pay the provider named by --provider its quoted price per job, at most MAX.
@@ -1020,7 +1029,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
                 &policy,
                 &contract,
                 request,
-                args.fetch_resource,
+                &args.product,
                 args.max_response_bytes.is_none(),
                 price,
                 assurance,
@@ -1069,7 +1078,7 @@ fn quoted_fetch_job(
     policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
     contract: &hellas_rpc::FetchContract,
     mut request: hellas_fetch::http::HttpFetchRequest,
-    resource: Option<ResourceId>,
+    product: &FetchProductArgs,
     default_cap: bool,
     price: u64,
     assurance: Assurance,
@@ -1082,18 +1091,40 @@ fn quoted_fetch_job(
         }
         _ => None,
     });
-    let mut matching = candidates
-        .clone()
-        .filter(|a| a.resource.as_ref().map(|r| r.resource) == resource);
-    let admission = match matching.next() {
-        Some(a) if matching.next().is_none() => a,
-        None if resource.is_none() && candidates.clone().count() == 1 => candidates
-            .clone()
-            .next()
-            .context("missing Fetch admission")?,
-        _ => bail!(
-            "the offer must name one matching Fetch product; specify its --fetch-resource when required"
-        ),
+    let matching: Vec<_> = candidates
+        .filter(|admission| {
+            admission.route.check_destination(&request).is_ok()
+                && match &admission.resource {
+                    Some(binding) => {
+                        !product.generic
+                            && product
+                                .fetch_resource
+                                .is_none_or(|id| id == binding.resource)
+                            && binding.terms.route(&request).is_ok()
+                    }
+                    None => product.fetch_resource.is_none(),
+                }
+        })
+        .collect();
+    let admission = match matching.as_slice() {
+        [only] => *only,
+        [] => bail!("no matching Fetch product for this request"),
+        many => {
+            let mut choices = std::collections::BTreeSet::new();
+            for candidate in many {
+                choices.insert(match &candidate.resource {
+                    Some(binding) => format!("--fetch-resource {}", binding.resource),
+                    None => "--generic".to_owned(),
+                });
+            }
+            if choices.len() == 1 {
+                bail!("several admissions match the same Fetch product");
+            }
+            bail!(
+                "several Fetch products match this request; choose {}",
+                choices.into_iter().collect::<Vec<_>>().join(" or ")
+            );
+        }
     };
     let (service, method) = match &admission.route {
         hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::OpenFetch { .. } => {
@@ -1116,9 +1147,9 @@ fn quoted_fetch_job(
         }
     } else {
         if default_cap {
-            request.max_response_bytes = (policy.limits.max_output_bytes / 4 * 3)
-                .min(u64::from(hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES))
-                as u32;
+            request.max_response_bytes = admission
+                .limits
+                .http_response_cap(policy.limits.max_output_bytes);
         }
         hellas_rpc::fetch::FetchTarget::Generic
     };

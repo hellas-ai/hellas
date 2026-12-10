@@ -205,9 +205,10 @@ fn prepared_for(
 
 #[test]
 fn fetch_invocation_preserves_the_signed_request_and_enforces_egress() {
+    let output_bytes = policy().limits.max_output_bytes;
     let p = prepared("https://example.com/", true, Retention::Ephemeral);
     let mut admission = fetch_admission();
-    let input = fetch::validate_input(&p, &admission, 1024, &caller())
+    let input = fetch::validate_input(&p, &admission, output_bytes, &caller())
         .unwrap()
         .input;
     assert_eq!(input.retention, Retention::Ephemeral);
@@ -240,12 +241,12 @@ fn fetch_invocation_preserves_the_signed_request_and_enforces_egress() {
             .unwrap();
     assert_eq!(input, crate::fetch::verify_input_events(&events).unwrap());
     admission.route = FetchRoutePolicy::open_fetch(true, vec!["example.com".into()]);
-    fetch::validate_input(&p, &admission, 1024, &caller()).unwrap();
+    fetch::validate_input(&p, &admission, output_bytes, &caller()).unwrap();
     assert!(
         fetch::validate_input(
             &prepared("https://example.net/", true, Retention::Ephemeral),
             &admission,
-            1024,
+            output_bytes,
             &caller()
         )
         .is_err()
@@ -254,53 +255,57 @@ fn fetch_invocation_preserves_the_signed_request_and_enforces_egress() {
         fetch::validate_input(
             &prepared("https://example.com/", false, Retention::Ephemeral),
             &admission,
-            1024,
+            output_bytes,
             &caller()
         )
         .is_err()
     );
     admission.route = FetchRoutePolicy::sealed_route("http", "another-method").unwrap();
-    assert!(fetch::validate_input(&p, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&p, &admission, output_bytes, &caller()).is_err());
 }
 
 #[test]
 fn fetch_resource_boundaries_refuse_before_execution() {
+    let output_bytes = policy().limits.max_output_bytes;
     let p = prepared("https://example.com/", false, Retention::Ephemeral);
     let mut admission = fetch_admission();
-    let bytes = fetch::validate_input(&p, &admission, 1024, &caller())
+    let bytes = fetch::validate_input(&p, &admission, output_bytes, &caller())
         .unwrap()
         .input
         .body
         .0
         .len() as u32;
     admission.limits.max_request_body_bytes = bytes;
-    fetch::validate_input(&p, &admission, 1024, &caller()).unwrap();
+    fetch::validate_input(&p, &admission, output_bytes, &caller()).unwrap();
     admission.limits.max_request_body_bytes = bytes - 1;
-    assert!(fetch::validate_input(&p, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&p, &admission, output_bytes, &caller()).is_err());
     admission.limits.max_request_body_bytes = bytes;
     admission.limits.max_encoded_prepared_input = p.canonical_bytes().unwrap().len() as u32;
-    fetch::validate_input(&p, &admission, 1024, &caller()).unwrap();
+    fetch::validate_input(&p, &admission, output_bytes, &caller()).unwrap();
     admission.limits.max_encoded_prepared_input -= 1;
-    assert!(fetch::validate_input(&p, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&p, &admission, output_bytes, &caller()).is_err());
     admission = fetch_admission();
-    fetch::validate_input(&p, &admission, 88, &caller()).unwrap();
-    assert!(fetch::validate_input(&p, &admission, 85, &caller()).is_err());
+    let needed = fetch::http_event_bytes(64, admission.limits.max_output_events)
+        + fetch::HTTP_TERMINAL_BYTES;
+    fetch::validate_input(&p, &admission, needed, &caller()).unwrap();
+    assert!(fetch::validate_input(&p, &admission, needed - 1, &caller()).is_err());
 }
 
 #[test]
 fn fetch_inner_signature_and_outer_identity_are_both_required() {
+    let output_bytes = policy().limits.max_output_bytes;
     let p = prepared("https://example.com/", false, Retention::Ephemeral);
     let admission = fetch_admission();
     let wrong_client = ProducerSigningKey::from_secret_bytes([10; 32])
         .unwrap()
         .public_key();
-    assert!(fetch::validate_input(&p, &admission, 1024, &wrong_client).is_err());
+    assert!(fetch::validate_input(&p, &admission, output_bytes, &wrong_client).is_err());
     let mut assurance = p.clone();
     assurance.request.assurance = Assurance::AppleAppAttest;
-    assert!(fetch::validate_input(&assurance, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&assurance, &admission, output_bytes, &caller()).is_err());
     let mut retention = p.clone();
     retention.request.retain = true;
-    assert!(fetch::validate_input(&retention, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&retention, &admission, output_bytes, &caller()).is_err());
     let mut forged = p.clone();
     let mut events: Vec<crate::InputEventEnvelope> =
         crate::protocol::value::decode_canonical_dag_cbor(
@@ -327,11 +332,11 @@ fn fetch_inner_signature_and_outer_identity_are_both_required() {
     forged.input.artifacts[0].bytes = JsonBytes(encode(&events).unwrap());
     forged.request.input = forged.input.content_id().unwrap();
     forged.validate().unwrap();
-    assert!(fetch::validate_input(&forged, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&forged, &admission, output_bytes, &caller()).is_err());
     let mut role = p.clone();
     role.input.artifacts[0].name = "another-role".into();
     role.request.input = role.input.content_id().unwrap();
-    assert!(fetch::validate_input(&role, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&role, &admission, output_bytes, &caller()).is_err());
     let mut contract = p.clone();
     contract.input.parameters = JsonBytes(
         fetch::Parameters {
@@ -341,14 +346,15 @@ fn fetch_inner_signature_and_outer_identity_are_both_required() {
         .unwrap(),
     );
     contract.request.input = contract.input.content_id().unwrap();
-    assert!(fetch::validate_input(&contract, &admission, 1024, &caller()).is_err());
+    assert!(fetch::validate_input(&contract, &admission, output_bytes, &caller()).is_err());
 }
 
 #[test]
 fn retained_fetch_is_refused_even_when_inner_and_outer_requests_agree() {
+    let output_bytes = policy().limits.max_output_bytes;
     let mut p = prepared("https://example.com/", false, Retention::Ephemeral);
     let admission = fetch_admission();
-    let input = fetch::validate_input(&p, &admission, 1024, &caller())
+    let input = fetch::validate_input(&p, &admission, output_bytes, &caller())
         .unwrap()
         .input;
     let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
@@ -378,7 +384,7 @@ fn retained_fetch_is_refused_even_when_inner_and_outer_requests_agree() {
     p.request.retain = true;
     p.validate().unwrap();
     assert!(
-        fetch::validate_input(&p, &admission, 1024, &caller())
+        fetch::validate_input(&p, &admission, output_bytes, &caller())
             .unwrap_err()
             .to_string()
             .contains("ephemeral")
@@ -826,7 +832,7 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
     for invalid in [
         http_result(vec![hellas_fetch::http::HttpResponseEvent::Head {
             status: 200,
-            headers: vec![("x-unlisted-vendor-field".into(), "test".into())],
+            headers: vec![("anthropic-organization-id".into(), "test".into())],
         }]),
         http_result(vec![http_body(b"hello")]),
         http_result(vec![http_head(), http_head()]),
@@ -912,13 +918,13 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
             bytes == 8
         );
     }
-    p.limits.max_output_bytes = 128;
+    p.limits.max_output_bytes = 1 << 16;
     let mut prepared = prepared("https://example.com/", false, Retention::Ephemeral);
     prepared.application_policy = JsonBytes(p.canonical_bytes().unwrap());
     let payload =
         crate::fetch::encode_fetch_event_payload(&crate::output::OutputEvent::TextDelta {
             index: 0,
-            delta: "x".repeat(129),
+            delta: "x".repeat(p.limits.max_output_bytes as usize),
             channel: crate::output::TextChannel::Output,
         })
         .unwrap();
@@ -937,15 +943,14 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
             .verify_output(&p, &caller(), &runner().public_key(), &events)
             .is_err()
     );
-    let good = http_result(vec![http_head(), http_body(b"hi")]);
+    let good = http_result(vec![http_head(), http_body(b"h"), http_body(b"i")]);
     let decoded = fetch::decode_output(&good, &runner().public_key()).unwrap();
-    p.limits.max_output_bytes = decoded
+    let prefix_bytes = decoded
         .output_event_payloads()
         .0
         .iter()
         .map(|payload| payload.len() as u64)
-        .sum();
-    prepared.application_policy = JsonBytes(p.canonical_bytes().unwrap());
+        .sum::<u64>();
     let mut failed = good;
     failed.outcome = output::Outcome::Failed(output::FailureReason::Execution);
     failed.metadata = JsonBytes(vec![]);
@@ -953,7 +958,13 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
     prepared
         .verify_output(&p, &caller(), &runner().public_key(), &events)
         .unwrap();
-    fetch_mut(&mut p).limits.max_output_events = 2;
+    let admission = fetch_mut(&mut p);
+    fetch::validate_failed_output(&prepared, admission, None, prefix_bytes, &failed).unwrap();
+    assert!(
+        fetch::validate_failed_output(&prepared, admission, None, prefix_bytes - 1, &failed)
+            .is_err()
+    );
+    admission.limits.max_output_events = 3;
     prepared.application_policy = JsonBytes(p.canonical_bytes().unwrap());
     assert!(
         prepared
@@ -1000,13 +1011,13 @@ fn signed_failure_preserves_complete_http_events_at_each_partial_frame_boundary(
 #[test]
 fn public_application_hooks_enforce_encoded_input_frame_spool_and_event_bounds() {
     let base = prepared("https://example.com/", false, Retention::Ephemeral);
-    let result = http_result(vec![http_head(), http_body(b"hi")]);
+    let result = http_result(vec![http_head(), http_body(b"h"), http_body(b"i")]);
     let events = result.sign(&base.request, &runner(), 64).unwrap();
     for mutate in [
         (|p: &mut InvocationPolicy| fetch_mut(p).limits.max_encoded_result_frame = 1)
             as fn(&mut InvocationPolicy),
         |p| fetch_mut(p).limits.max_spool_bytes = 1,
-        |p| fetch_mut(p).limits.max_output_events = 1,
+        |p| fetch_mut(p).limits.max_output_events = 3,
     ] {
         let mut p = policy();
         mutate(&mut p);
@@ -1459,6 +1470,26 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
         crate::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
             .unwrap()
     };
+    assert_eq!(
+        encode_event(HttpResponseEvent::Head {
+            status: 599,
+            headers: vec![(String::new(), String::new()); MAX_HTTP_HEADERS]
+        })
+        .len() as u64,
+        fetch::HTTP_HEAD_BYTES
+    );
+    assert_eq!(
+        encode_event(HttpResponseEvent::Body {
+            base64: String::new()
+        })
+        .len() as u64,
+        fetch::HTTP_BODY_BYTES
+    );
+    assert_eq!(
+        limits.http_response_cap(payload_limit),
+        MAX_HTTP_RESPONSE_BYTES
+    );
+    assert!(limits.http_response_cap(payload_limit - 1) < MAX_HTTP_RESPONSE_BYTES);
     let mut payloads = vec![encode_event(HttpResponseEvent::Head {
         status: 200,
         headers,
@@ -1476,6 +1507,7 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
         usage: None,
     })
     .unwrap();
+    assert_eq!(terminal.len() as u64, fetch::HTTP_TERMINAL_BYTES);
     let output = fetch::output(&payloads, &terminal).unwrap();
     let prepared = prepared("https://example.com/", false, Retention::Ephemeral);
     let runner = runner();

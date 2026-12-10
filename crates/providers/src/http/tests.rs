@@ -124,7 +124,7 @@ async fn server_fixture(
                         return;
                     }
                     let header = format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nAnthropic-Organization-Id: private\r\nX-Vendor-Account: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\n{location}{retry_after}\r\n",
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nAnthropic-Organization-Id: private\r\nX-Vendor-Account: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\nETag: v1\r\nWWW-Authenticate: Bearer\r\nX-RateLimit-Remaining: 2\r\nX-Request-Id: abc\r\n{location}{retry_after}\r\n",
                         bytes.len()
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
@@ -171,12 +171,9 @@ async fn rate_limit_is_returned_with_its_body_and_delay_without_retrying() {
     let head = response.head.http.unwrap();
     assert_eq!(head.status, 429);
     assert!(
-        !head
-            .headers
-            .iter()
-            .any(|(name, _)| name == "x-public-marker")
+        head.headers
+            .contains(&("x-public-marker".into(), "visible".into()))
     );
-    assert!(!head.headers.iter().any(|(_, value)| value == "private"));
     assert!(head.headers.contains(&("retry-after".into(), "7".into())));
     let mut received = Vec::new();
     while let Some(chunk) = response.stream.next().await {
@@ -306,7 +303,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
     let response = provider.run(prepared(&request)).await.unwrap();
     // The vendor account's cookies never reach the signed head.
     let headers = &response.head.http.as_ref().unwrap().headers;
-    assert!(headers.iter().all(|(name, _)| name != "x-request-id"));
+    assert!(headers.contains(&("x-request-id".into(), "7".into())));
     assert!(headers.iter().all(|(name, _)| name != "set-cookie"));
     assert_eq!(collect(response).await, b"ok");
     server.await.unwrap();
@@ -519,7 +516,7 @@ async fn redirects_are_returned_without_following_them() {
 }
 
 #[tokio::test]
-async fn signed_heads_keep_representation_length_only_for_head_and_not_modified() {
+async fn generic_signed_heads_keep_end_to_end_fields() {
     fn content_length(headers: &[(String, String)]) -> Option<&str> {
         headers
             .iter()
@@ -528,7 +525,7 @@ async fn signed_heads_keep_representation_length_only_for_head_and_not_modified(
     }
     let (not_modified, _, _, not_modified_task) = server(304, vec![], None).await;
     let (get, _, _, get_task) = server(200, b"representation".to_vec(), None).await;
-    for (request, expected) in [(not_modified, Some("0")), (get, None)] {
+    for (request, expected) in [(not_modified, Some("0")), (get, Some("14"))] {
         let head = provider()
             .run(prepared(&request))
             .await
@@ -539,7 +536,8 @@ async fn signed_heads_keep_representation_length_only_for_head_and_not_modified(
         assert_eq!(content_length(&head.headers), expected);
     }
     // A HEAD response reaches the signed events with its length intact.
-    let (mut head_request, _, _, head_task) = server(200, b"representation".to_vec(), None).await;
+    let (mut head_request, _, _, head_task) =
+        server(302, b"representation".to_vec(), Some("/next".into())).await;
     head_request.method = "HEAD".into();
     let call = FetchCall::new(
         "http",
@@ -563,6 +561,26 @@ async fn signed_heads_keep_representation_length_only_for_head_and_not_modified(
         panic!("expected an HTTP head event");
     };
     assert_eq!(content_length(&headers), Some("14"));
+    for (name, value) in [
+        ("location", "/next"),
+        ("etag", "v1"),
+        ("www-authenticate", "Bearer"),
+        ("x-ratelimit-remaining", "2"),
+        ("x-request-id", "abc"),
+        ("x-public-marker", "visible"),
+    ] {
+        assert!(headers.contains(&(name.into(), value.into())), "{name}");
+    }
+    for name in [
+        "connection",
+        "set-cookie",
+        "x-local-marker",
+        "authorization",
+        "openai-project",
+        "anthropic-organization-id",
+    ] {
+        assert!(!headers.iter().any(|(key, _)| key == name), "{name}");
+    }
     head_task.abort();
     not_modified_task.abort();
     get_task.abort();
@@ -791,6 +809,8 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
         "openai-project",
         "x-vendor-account",
         "anthropic-organization-id",
+        "etag",
+        "x-request-id",
         "set-cookie",
         "connection",
         "x-local-marker",

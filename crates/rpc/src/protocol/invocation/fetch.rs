@@ -39,6 +39,32 @@ pub enum FetchRoutePolicy {
 }
 
 impl FetchRoutePolicy {
+    /// Checks the destination restrictions on an open HTTP route.
+    pub fn check_destination(
+        &self,
+        request: &hellas_fetch::http::HttpFetchRequest,
+    ) -> Result<(), CanonicalDecodeError> {
+        if let Self::OpenFetch {
+            require_spki_pin,
+            allowed_hosts,
+        } = self
+        {
+            let url = request.parsed_url().map_err(|e| error(e.to_string()))?;
+            if (*require_spki_pin
+                && request
+                    .tls
+                    .as_ref()
+                    .is_none_or(|tls| tls.spki_sha256.is_empty()))
+                || (!allowed_hosts.is_empty()
+                    && !allowed_hosts
+                        .iter()
+                        .any(|host| Some(host.as_str()) == url.host_str()))
+            {
+                return Err(error("Fetch host or TLS pin is not admitted"));
+            }
+        }
+        Ok(())
+    }
     /// Builds a route with nonempty service and method components bounded by
     /// `MAX_FETCH_ROUTE_COMPONENT_BYTES`.
     pub fn sealed_route(
@@ -181,6 +207,32 @@ pub enum RouteError {
     RouteComponentLimit { field: &'static str, actual: usize },
 }
 
+/// Maximum signed envelopes in one successful Fetch output transcript,
+/// including its terminal envelope.
+///
+/// Each envelope has its own wire frame; this bound limits retained state and
+/// transcript verification work rather than the size of a terminal frame.
+pub const MAX_FETCH_OUTPUT_EVENTS: usize = 32_768;
+
+/// Maximum cumulative payload bytes across all signed Fetch output envelopes,
+/// including the terminal payload.
+pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+// Encoded DAG-CBOR sizes for a head with MAX_HTTP_HEADERS empty pairs, an
+// empty body event and the HTTP success terminal. The codec test pins them.
+pub(crate) const HTTP_HEAD_BYTES: u64 = 265;
+pub(crate) const HTTP_BODY_BYTES: u64 = 61;
+pub(crate) const HTTP_TERMINAL_BYTES: u64 = 90;
+
+pub(crate) fn http_event_bytes(raw: u32, events: u32) -> u64 {
+    let bodies = raw.min(events.saturating_sub(2));
+    // Each body may need its own base64 padding and a wider CBOR string length.
+    HTTP_HEAD_BYTES
+        + 2 * hellas_fetch::http::MAX_HTTP_HEADERS_BYTES as u64
+        + 4 * u64::from(raw).div_ceil(3)
+        + u64::from(bodies) * (HTTP_BODY_BYTES + 8)
+}
+
 /// Fetch-specific bounds; upload, output bytes and execution time belong to the
 /// common invocation limits signed by the provider's owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +245,27 @@ pub struct FetchLimits {
     pub max_encoded_prepared_input: u32,
 }
 impl FetchLimits {
+    pub(super) fn admits_http_response(&self, raw: u32, output_bytes: u64) -> bool {
+        let events = self.max_output_events.min(MAX_FETCH_OUTPUT_EVENTS as u32);
+        events >= 3
+            && http_event_bytes(raw, events) + HTTP_TERMINAL_BYTES
+                <= output_bytes.min(MAX_FETCH_OUTPUT_PAYLOAD_BYTES as u64)
+    }
+
+    /// Largest raw HTTP body deliverable with these event and payload limits.
+    pub fn http_response_cap(&self, output_bytes: u64) -> u32 {
+        let (mut low, mut high) = (0, hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES);
+        while low < high {
+            let cap = low + (high - low).div_ceil(2);
+            if self.admits_http_response(cap, output_bytes) {
+                low = cap;
+            } else {
+                high = cap - 1;
+            }
+        }
+        low
+    }
+
     pub fn validate(&self) -> Result<(), CanonicalDecodeError> {
         if self.max_request_body_bytes == 0
             || self.max_output_events == 0
@@ -520,27 +593,13 @@ pub(super) fn check_request(
         (crate::fetch::FetchTarget::Generic, None) => FetchProduct::Generic,
         _ => return Err(error("signed Fetch product is not admitted")),
     };
-    if let FetchRoutePolicy::OpenFetch {
-        require_spki_pin,
-        allowed_hosts,
-    } = &admission.route
+    admission.route.check_destination(&request)?;
+    if matches!(admission.route, FetchRoutePolicy::OpenFetch { .. })
+        && !admission
+            .limits
+            .admits_http_response(request.max_response_bytes, max_output_bytes)
     {
-        let url = request.parsed_url().map_err(|e| error(e.to_string()))?;
-        if (*require_spki_pin
-            && request
-                .tls
-                .as_ref()
-                .is_none_or(|tls| tls.spki_sha256.is_empty()))
-            || (!allowed_hosts.is_empty()
-                && !allowed_hosts
-                    .iter()
-                    .any(|host| Some(host.as_str()) == url.host_str()))
-        {
-            return Err(error("Fetch host or TLS pin is not admitted"));
-        }
-        if u64::from(request.max_response_bytes) > max_output_bytes / 4 * 3 {
-            return Err(error("Fetch response bound exceeds deliverable output"));
-        }
+        return Err(error("Fetch response bound exceeds deliverable output"));
     }
     Ok(Admitted { input, product })
 }

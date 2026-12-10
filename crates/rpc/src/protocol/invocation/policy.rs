@@ -184,7 +184,9 @@ impl InvocationPolicy {
             if let Admission::Fetch { admission } = admission
                 && let Some(binding) = &admission.resource
                 && binding.terms.operations.iter().any(|op| {
-                    u64::from(op.max_response_bytes) > self.limits.max_output_bytes / 4 * 3
+                    !admission
+                        .limits
+                        .admits_http_response(op.max_response_bytes, self.limits.max_output_bytes)
                 })
             {
                 return Err(error("Fetch response bound exceeds deliverable output"));

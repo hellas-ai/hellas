@@ -35,5 +35,7 @@ terminal; only complete, ordered usage reports before the cut are billed.
 Usage that is missing, repeated, malformed or over its bound at a terminal
 is an accounting fault: it pays nothing and counts against the grant's
 unverified allowance. The seller signs response fields on the operation's
-allowlist. Generic egress attests Content-Type, Content-Encoding, Retry-After,
-and Content-Length for HEAD or 304. Credential and connection fields are private.
+allowlist, which must include Content-Type and Retry-After for metered
+operations. Generic egress signs all end-to-end response fields. Both products
+exclude credentials, account fields, Set-Cookie, hop-by-hop fields and fields
+named by Connection.

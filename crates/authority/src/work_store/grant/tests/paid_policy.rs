@@ -319,8 +319,10 @@ async fn a_paid_fetch_offer_must_carry_its_resource_terms() {
 async fn grants_and_paid_offers_refuse_an_undeliverable_resource() {
     let mut resource = chat_resource("https://glm.test", 8);
     let mut grant = policy();
-    let limit = grant.invocation_policy.limits.max_output_bytes;
-    resource.operations[0].max_response_bytes = (limit / 4 * 3) as u32;
+    let (limits, output_bytes) = hellas_rpc::http_fetch::response_bounds().unwrap();
+    fetch_admission(&mut grant.invocation_policy).limits = limits;
+    grant.invocation_policy.limits.max_output_bytes = output_bytes;
+    resource.operations[0].max_response_bytes = hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES;
     use_http(&mut grant, resource);
     grant.validate().unwrap();
     publish(grant.clone(), grant.invocation_policy.clone())

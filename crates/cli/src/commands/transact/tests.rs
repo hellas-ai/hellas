@@ -23,26 +23,46 @@ fn a_mixed_quote_signs_the_requested_http_product() {
     admission.resource = None;
     admission.route = FetchRoutePolicy::open_fetch(false, Vec::new());
     policy.admissions.push(Admission::Fetch { admission });
-    for (id, expected) in [
-        (None, FetchTarget::Generic),
+    let quote = |request, product: FetchProductArgs| {
+        quoted_fetch_job(
+            &policy,
+            &FetchContract::http().unwrap(),
+            request,
+            &product,
+            false,
+            20,
+            Assurance::ProducerSigned,
+        )
+    };
+    let error = quote(request.clone(), FetchProductArgs::default())
+        .err()
+        .expect("overlapping products require a choice")
+        .to_string();
+    assert!(
+        error.contains("--generic")
+            && error.contains(&format!("--fetch-resource {}", grant.resource))
+    );
+    let mut elsewhere = request.clone();
+    elsewhere.url = "https://other.example/file".into();
+    let job = quote(elsewhere, FetchProductArgs::default()).unwrap();
+    assert!(matches!(
+        job.input(),
+        JobInput::Fetch {
+            target: FetchTarget::Generic,
+            ..
+        }
+    ));
+    for (product, expected) in [
+        (fetch_args(&["--generic"]).product, FetchTarget::Generic),
         (
-            Some(grant.resource),
+            fetch_args(&["--fetch-resource", &grant.resource.to_string()]).product,
             FetchTarget::Resource {
                 resource: grant.resource,
                 operation: 0,
             },
         ),
     ] {
-        let job = quoted_fetch_job(
-            &policy,
-            &FetchContract::http().unwrap(),
-            request.clone(),
-            id,
-            false,
-            20,
-            Assurance::ProducerSigned,
-        )
-        .unwrap();
+        let job = quote(request.clone(), product).unwrap();
         let JobInput::Fetch { target, .. } = job.input() else {
             unreachable!()
         };

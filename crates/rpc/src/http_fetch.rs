@@ -2,8 +2,8 @@
 //! Fetch output carries. The exchange vocabulary lives in `hellas_fetch::http`.
 
 use hellas_fetch::http::{
-    HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_HEADERS,
-    MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES, check_signed_headers, decode_base64,
+    HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_RESPONSE_BYTES,
+    check_signed_headers, decode_base64,
 };
 
 /// Admission for the advertised raw response ceiling. Its event count is the
@@ -12,38 +12,22 @@ use hellas_fetch::http::{
 pub fn response_bounds()
 -> Result<(crate::protocol::invocation::fetch::FetchLimits, u64), HttpRequestError> {
     use crate::fetch::{
-        MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES, encode_fetch_event_payload,
-        encode_fetch_terminal_payload,
+        MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES, encode_fetch_terminal_payload,
     };
-    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+    use crate::output::{OutputEvent, StopReason};
     use crate::protocol::invocation::{
         MAX_INVOCATION_BYTES, fetch::FetchLimits, output::fetch_bounds,
     };
-    let encode = |event| {
-        encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
-            .map_err(|_| HttpRequestError("response bounds codec"))
-    };
-    // Header syntax allows ASCII and tab; JSON escaping costs at most two
-    // bytes per source byte. Empty pairs account for separators and quotes.
-    let head = encode(HttpResponseEvent::Head {
-        status: 599,
-        headers: vec![(String::new(), String::new()); MAX_HTTP_HEADERS],
-    })?
-    .len() as u64
-        + 2 * MAX_HTTP_HEADERS_BYTES as u64;
-    let body = encode(HttpResponseEvent::Body {
-        base64: String::new(),
-    })?
-    .len() as u64;
     let terminal = encode_fetch_terminal_payload(&OutputEvent::Finished {
         stop_reason: StopReason::EndOfText,
         usage: None,
     })
     .map_err(|_| HttpRequestError("response bounds codec"))?;
     let bound = |events: u64| {
-        let bodies = events - 2; // response head and terminal
-        // Allow base64 padding on every separate upstream delivery.
-        let bytes = head + 4 * u64::from(MAX_HTTP_RESPONSE_BYTES).div_ceil(3) + bodies * (body + 4);
+        let bytes = crate::protocol::invocation::fetch::http_event_bytes(
+            MAX_HTTP_RESPONSE_BYTES,
+            events as u32,
+        );
         let bounds = fetch_bounds(bytes, events - 1, &terminal)
             .map_err(|_| HttpRequestError("response bounds codec"))?;
         Ok::<_, HttpRequestError>((bytes, bounds))
@@ -69,7 +53,7 @@ pub fn response_bounds()
             max_encoded_result_frame: bounds.frame as u32,
             max_encoded_prepared_input: MAX_INVOCATION_BYTES as u32,
         },
-        bytes,
+        bytes + terminal.len() as u64,
     ))
 }
 

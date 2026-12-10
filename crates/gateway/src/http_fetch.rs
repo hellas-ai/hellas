@@ -24,7 +24,7 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
-use hellas_fetch::http::HttpResponseEvent;
+use hellas_fetch::http::{HttpResponseEvent, hop_header};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use hellas_rpc::provenance::{ExecutionProvenance, TRANSCRIPT_DIGEST_KEY, TRANSCRIPT_KEY};
 use http_body::Frame;
@@ -395,21 +395,6 @@ pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
         }
     }
     result
-}
-
-fn hop_header(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
 }
 
 fn connection_headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {

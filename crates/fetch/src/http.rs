@@ -41,7 +41,22 @@ pub fn credential_header(name: &str) -> bool {
         .any(|header| name.eq_ignore_ascii_case(header))
 }
 
-/// Public response metadata of the generic HTTP product.
+pub fn hop_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// Default allowlist materialised on an HTTP resource operation.
 pub const PUBLIC_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     "content-encoding",
@@ -55,16 +70,14 @@ pub fn attested_header(
     private: &[String],
     connection: &[&str],
 ) -> bool {
-    allowed.map_or_else(
-        || PUBLIC_RESPONSE_HEADERS.contains(&name),
-        |names| names.iter().any(|n| n == name),
-    ) && public_header(name, private, connection)
+    allowed.is_none_or(|names| names.iter().any(|n| n == name))
+        && public_header(name, private, connection)
 }
 
 /// Whether a response field may be attested. Connection options are taken
 /// from the original head, before its Connection fields are removed.
 pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
-    (name == "content-length" || !crate::resource::reserved_header(name))
+    !hop_header(name)
         && !matches!(name, "set-cookie" | "set-cookie2")
         && !credential_header(name)
         && !private.iter().any(|header| header == name)

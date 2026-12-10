@@ -170,12 +170,10 @@ admit it is refused. `--save-job DIR` writes a reusable
 
 Results contain one `Adaptor.Http.Head` event followed by base64 body events
 and a signed terminal. Each bound operation lists the public response headers it
-attests. Generic egress allows Content-Type, Content-Encoding and Retry-After,
-plus Content-Length on HEAD or 304. Hop-by-hop and framing headers (`connection`,
-`transfer-encoding` and `content-length`) describe the provider's own
-connection, and `set-cookie` belongs to the vendor account, so none is part of
-the signed head. The provider also omits fields named by Connection and standard
-or configured credential and account headers. Traceparent and tracestate are
+attests. Metered operations must list Content-Type and Retry-After. Generic
+egress signs every end-to-end field, including Content-Length, Location and
+ETag. The provider omits hop-by-hop fields, fields named by Connection,
+Set-Cookie and standard or configured credential and account fields. Traceparent and tracestate are
 unsigned transport metadata on outbound requests. The body bytes determine the
 response length. `HttpFetchResponse::from_output` reconstructs the body
 and checks ordering and size after transcript signature verification.

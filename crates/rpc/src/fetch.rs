@@ -23,16 +23,9 @@ const INPUT_EVENT_KINDS: [&str; 9] = [
     "input.end",
 ];
 
-/// Maximum signed envelopes in one successful Fetch output transcript,
-/// including its terminal envelope.
-///
-/// Each envelope has its own wire frame; this bound limits retained state and
-/// transcript verification work rather than the size of a terminal frame.
-pub const MAX_FETCH_OUTPUT_EVENTS: usize = 32_768;
-
-/// Maximum cumulative payload bytes across all signed Fetch output envelopes,
-/// including the terminal payload.
-pub const MAX_FETCH_OUTPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub use crate::protocol::invocation::fetch::{
+    MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES,
+};
 
 /// Raw upstream bytes one streamed output event may cost a built-in driver:
 /// the vendor's frame for the event (about 200 bytes for a one-token delta)

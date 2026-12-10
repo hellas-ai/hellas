@@ -124,6 +124,14 @@ impl Profile {
         }
         match self.dialect() {
             Some(dialect) => {
+                if !["content-type", "retry-after"].iter().all(|name| {
+                    operation
+                        .response_headers
+                        .iter()
+                        .any(|header| header == name)
+                }) {
+                    return Err(TemplateError::Headers);
+                }
                 if !rule("accept-encoding").is_some_and(|r| r.required &&
                     matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"]))
                     || rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
