@@ -58,7 +58,7 @@ hellas-authority = { workspace = true }
 hellas-chain = { workspace = true, default-features = false, features = [
     "chain-dir",
     "client",
-    "proof-verify",
+    "client-core",
     "work-watcher",
 ] }
 hellas-channel = { workspace = true }

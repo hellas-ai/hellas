@@ -198,7 +198,6 @@ let
       checks = [
         "telemetry-collector"
         "chain-features"
-        "chain-block-view"
         "chain-indexer-lint"
         "chain-validator-lint"
         "chain-work-watcher"

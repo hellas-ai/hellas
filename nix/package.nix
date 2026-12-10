@@ -135,10 +135,8 @@ let
       executor-fetch = "-p hellas-executor";
       kernel = "-p hellas-kernel --all-features";
       chain-client-core = chain "client-core";
-      chain-proof-verify = chain "proof-verify";
       chain-full-node = chain "full-node";
       chain-test-support = chain "test-support,indexer-api";
-      chain-block-view = chain "block-view";
       chain-indexer = chain "indexer";
       chain-indexer-api = chain "indexer-api,integration-tests";
       chain-work-watcher = chain "work-watcher";
@@ -310,7 +308,11 @@ let
         CARGO_LLVM_COV_TARGET_DIR = "target";
         NEXTEST_SHOW_PROGRESS = "counter";
         buildPhaseCargoCommand = ''
-          cargo llvm-cov nextest --locked --workspace --no-report --no-fail-fast
+          # The decision-plan test compiles a model bundle; instrumented, the
+          # compiler inside it takes over five minutes and is the long pole of
+          # the job. Plain `unit` still runs it.
+          cargo llvm-cov nextest --locked --workspace --no-report --no-fail-fast \
+            -E 'not test(=commands::transact::decide::tests::decision_plan_validates_against_the_compiled_bundle)'
           # nextest does not run doctests; the compile_fail ones pin type safety.
           cargo test --locked --workspace --doc --no-fail-fast
           mkdir -p "$out"

@@ -156,9 +156,11 @@ let
     ) (cargoEnv rustToolchain);
     # Compile consumers without validator feature unification masking missing
     # module gates or imports used only by the indexer API.
+    # The client-core line lints the light client, proof verifier and
+    # finalized-block codec without the execution layer: it fails if the
+    # codec grows a dependency back on a database or mempool.
     chain-features = mkCargo "check-chain-features" ''
       cargo clippy ${s.chain-client-core} --all-targets -- -D warnings
-      cargo clippy ${s.chain-proof-verify} --all-targets -- -D warnings
       cargo clippy ${s.chain-full-node} --all-targets -- -D warnings
       cargo check ${s.chain-test-support} --lib
       cargo check ${s.sdk-all} --all-targets
@@ -292,15 +294,7 @@ let
       cargo clippy ${s.chain-indexer} --all-targets -- -D warnings
       cargo clippy ${s.chain-indexer-api} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
-    # The finalized-block codec without a database or a mempool: the
-    # feature an endpoint enables to read the block its channel opened
-    # in. Every other gate reaches this code through `indexer`, which
-    # also enables the execution layer the split was made to avoid — so
-    # only this line fails if the codec grows a dependency back on it.
-    chain-block-view =
-      mkCargo "check-chain-block-view" "cargo clippy ${s.chain-block-view} --all-targets -- -D warnings"
-        (cargoEnv rustToolchain);
-    # The settlement watcher's block source: the codec above plus the
+    # The settlement watcher's block source: the finalized-block codec plus the
     # paid endpoint's journal. It is the only dimension that compiles
     # `hellas-chain` and `hellas-channel` together, so it is the only
     # one that fails when the two disagree about what a finalized block
