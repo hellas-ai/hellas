@@ -77,7 +77,7 @@ pub fn attested_header(
 /// Whether a response field may be attested. Connection options are taken
 /// from the original head, before its Connection fields are removed.
 pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
-    !hop_header(name)
+    (name == "content-length" || !crate::resource::reserved_header(name))
         && !matches!(name, "set-cookie" | "set-cookie2")
         && !credential_header(name)
         && !private.iter().any(|header| header == name)

@@ -37,5 +37,5 @@ is an accounting fault: it pays nothing and counts against the grant's
 unverified allowance. The seller signs response fields on the operation's
 allowlist, which must include Content-Type and Retry-After for metered
 operations. Generic egress signs all end-to-end response fields. Both products
-exclude credentials, account fields, Set-Cookie, hop-by-hop fields and fields
-named by Connection.
+exclude credentials, account fields, Set-Cookie, hop-by-hop and Connection-nominated
+fields, forwarding and trace fields, and the reserved `x-hellas-*` prefix.

@@ -172,8 +172,15 @@ Results contain one `Adaptor.Http.Head` event followed by base64 body events
 and a signed terminal. Each bound operation lists the public response headers it
 attests. Metered operations must list Content-Type and Retry-After. Generic
 egress signs every end-to-end field, including Content-Length, Location and
-ETag. The provider omits hop-by-hop fields, fields named by Connection,
-Set-Cookie and standard or configured credential and account fields. Traceparent and tracestate are
+ETag. The provider omits hop-by-hop and Connection-nominated fields, forwarding
+and trace fields, `x-hellas-*`, cookies and credential or account fields.
+A successful response with Content-Length must carry exactly the declared
+body bytes, except for HEAD, 204 and 304, which must have an empty body. HEAD
+and 304 may name the representation’s length. If the origin sends both
+Transfer-Encoding and Content-Length, the signed head omits both fields and
+the body events carry the decoded bytes.
+A caller-limit failure preserves the origin's head and any delivered
+prefix in the signed failure transcript. Traceparent and tracestate are
 unsigned transport metadata on outbound requests. The body bytes determine the
 response length. `HttpFetchResponse::from_output` reconstructs the body
 and checks ordering and size after transcript signature verification.

@@ -283,7 +283,8 @@ Generic HTTP signs all end-to-end response fields, including Location, ETag
 and WWW-Authenticate. Each bound operation signs its `response_headers`
 allowlist. Metered operations require Content-Type and Retry-After on that
 list. Both products exclude Set-Cookie, credential and account fields,
-hop-by-hop fields and fields named by Connection.
+hop-by-hop and Connection-nominated fields, forwarding and trace fields,
+and the reserved `x-hellas-*` prefix.
 
 The sealed shared-Responses upstream is retired: there is no `responses`
 resource kind, `openai_responses` or `external_responses` upstream,

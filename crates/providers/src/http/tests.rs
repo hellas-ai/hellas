@@ -33,7 +33,7 @@ async fn server_with_pause(
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
 ) {
-    server_fixture(status, bytes, location, pause, None, false).await
+    server_fixture(status, bytes, location, pause, None, None).await
 }
 
 async fn server_fixture(
@@ -42,7 +42,7 @@ async fn server_fixture(
     location: Option<String>,
     pause: Option<Arc<tokio::sync::Notify>>,
     capture: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
-    chunked: bool,
+    wire_response: Option<&'static [u8]>,
 ) -> (
     HttpFetchRequest,
     Arc<AtomicUsize>,
@@ -116,15 +116,13 @@ async fn server_fixture(
                     } else {
                         ""
                     };
-                    if chunked {
-                        let _ = socket.write_all(format!("HTTP/1.1 {status} Test\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",bytes.len()).as_bytes()).await;
-                        let _ = socket.write_all(&bytes).await;
-                        let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                    if let Some(reply) = wire_response {
+                        let _ = socket.write_all(reply).await;
                         let _ = socket.shutdown().await;
                         return;
                     }
                     let header = format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nAnthropic-Organization-Id: private\r\nX-Vendor-Account: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\nETag: v1\r\nWWW-Authenticate: Bearer\r\nX-RateLimit-Remaining: 2\r\nX-Request-Id: abc\r\n{location}{retry_after}\r\n",
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nX-Hellas-Provider: private\r\nX-Hellas-Commitment-Bin: private\r\nVia: proxy\r\nForwarded: by=proxy\r\nX-Forwarded-For: proxy\r\nTraceparent: origin-trace\r\nTracestate: origin=trace\r\nAuthorization: private\r\nOpenAI-Project: private\r\nAnthropic-Organization-Id: private\r\nX-Vendor-Account: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\nETag: v1\r\nWWW-Authenticate: Bearer\r\nX-RateLimit-Remaining: 2\r\nX-Request-Id: abc\r\n{location}{retry_after}\r\n",
                         bytes.len()
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
@@ -575,6 +573,13 @@ async fn generic_signed_heads_keep_end_to_end_fields() {
         "connection",
         "set-cookie",
         "x-local-marker",
+        "x-hellas-provider",
+        "x-hellas-commitment-bin",
+        "via",
+        "forwarded",
+        "x-forwarded-for",
+        "traceparent",
+        "tracestate",
         "authorization",
         "openai-project",
         "anthropic-organization-id",
@@ -594,7 +599,12 @@ async fn signed_response_size_and_default_private_address_denial_are_enforced() 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     request.max_response_bytes = 16;
     let mut response = provider().run(prepared(&request)).await.unwrap();
-    assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+    let head = response.head.http.unwrap();
+    assert_eq!(head.status, 200);
+    assert!(
+        head.headers
+            .contains(&("content-length".into(), "100".into()))
+    );
     let error = response.stream.next().await.unwrap().unwrap_err();
     assert_eq!(
         error.kind(),
@@ -676,14 +686,168 @@ fn special_addresses_never_qualify_as_public_egress() {
     assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
 }
 
+async fn signed_exchange(
+    provider: &HttpFetchProvider,
+    request: &HttpFetchRequest,
+    replace: &[&str],
+) -> (
+    hellas_rpc::http_fetch::HttpFetchResponse,
+    Vec<hellas_rpc::InputEventEnvelope>,
+    Vec<hellas_rpc::OutputEventEnvelope>,
+) {
+    use hellas_auth::ProducerSigningKey;
+    use hellas_rpc::fetch::{FetchTarget, build_input_events_with_retention, verify_input_events};
+    use hellas_rpc::protocol::invocation::{fetch, output};
+    use hellas_rpc::{Assurance, Retention};
+    let buyer = ProducerSigningKey::from_secret_bytes([71; 32]).unwrap();
+    let seller = ProducerSigningKey::from_secret_bytes([72; 32]).unwrap();
+    let credentials = authority(replace);
+    let target = credentials
+        .as_ref()
+        .map_or(FetchTarget::Generic, |selection| FetchTarget::Resource {
+            resource: selection.resource,
+            operation: selection.operation,
+        });
+    let contract = hellas_rpc::FetchContract::http().unwrap();
+    let input_events = build_input_events_with_retention(
+        target,
+        "http",
+        "request",
+        &serde_json::to_vec(request).unwrap(),
+        contract.manifest_id(),
+        Assurance::ProducerSigned,
+        &buyer,
+        Retention::Ephemeral,
+    )
+    .unwrap();
+    let input = verify_input_events(&input_events).unwrap();
+    let call = FetchCall::new(
+        &input.service,
+        &input.method,
+        input.body.clone(),
+        input.input_commitment,
+    )
+    .with_credentials(credentials);
+    let session = HttpFetchAdaptorFactory::new()
+        .unwrap()
+        .create(&call)
+        .unwrap();
+    let mut projector = session.projector;
+    let response = provider.run(session.provider_request).await.unwrap();
+    let mut projected = projector.begin(response.head).unwrap();
+    let mut stream = response.stream;
+    while let Some(chunk) = stream.next().await {
+        projected.extend(projector.project(&chunk.unwrap()).unwrap());
+    }
+    projected.extend(projector.finish().unwrap());
+    let terminal = match projected.pop().unwrap() {
+        ProjectedFetch::Terminal(bytes) => bytes,
+        _ => panic!("terminal"),
+    };
+    let events = projected
+        .into_iter()
+        .map(|event| {
+            let ProjectedFetch::Event(bytes) = event else {
+                panic!("event")
+            };
+            bytes
+        })
+        .collect::<Vec<_>>();
+    let policy = (target == FetchTarget::Generic).then(|| {
+        let mut policy = hellas_channel::test_support::channel::fetch_policy();
+        let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
+            policy.admissions.as_mut_slice()
+        else {
+            panic!("expected one Fetch admission")
+        };
+        admission.route = fetch::FetchRoutePolicy::open_fetch(true, vec!["localhost".into()]);
+        policy
+    });
+    let prepared = fetch::prepare(
+        &input_events,
+        &contract,
+        seller.public_key(),
+        policy
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.canonical_bytes().unwrap()),
+        [7; 32],
+    )
+    .unwrap();
+    let output_events = fetch::output(&events, &terminal)
+        .unwrap()
+        .sign(&prepared.request, &seller, 1024)
+        .unwrap();
+    let verified = match policy {
+        Some(policy) => {
+            prepared
+                .verify_output(
+                    &policy,
+                    &buyer.public_key(),
+                    &seller.public_key(),
+                    &output_events,
+                )
+                .unwrap()
+                .output
+        }
+        None => output::verify(
+            &prepared.request,
+            &seller.public_key(),
+            &output_events,
+            1 << 20,
+        )
+        .unwrap(),
+    };
+    let verified = fetch::decode_output(&verified, &seller.public_key()).unwrap();
+    let delivered =
+        hellas_rpc::http_fetch::HttpFetchResponse::from_output(request, &verified).unwrap();
+    (delivered, input_events, output_events)
+}
+
+#[tokio::test]
+async fn signed_204_accepts_an_origin_length_without_a_body() {
+    let (mut request, _, _, server) = server_fixture(
+        204,
+        vec![],
+        None,
+        None,
+        None,
+        Some(b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n"),
+    )
+    .await;
+    request.max_response_bytes = 2;
+    let (delivered, _, _) = signed_exchange(&provider(), &request, &[]).await;
+    assert_eq!(delivered.status, 204);
+    assert!(delivered.body.is_empty());
+    assert!(
+        delivered
+            .headers
+            .contains(&("content-length".into(), "100".into()))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn signed_chunked_response_uses_the_decoded_bytes_and_omits_the_overridden_length() {
+    let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n";
+    let (mut request, _, _, server) =
+        server_fixture(200, vec![], None, None, None, Some(reply)).await;
+    request.max_response_bytes = 2;
+    let (delivered, _, _) = signed_exchange(&provider(), &request, &[]).await;
+    assert_eq!(delivered.status, 200);
+    assert_eq!(delivered.body, b"ok");
+    assert!(
+        !delivered
+            .headers
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "content-length" | "transfer-encoding"))
+    );
+    server.abort();
+}
+
 /// Offline demonstration: the TLS upstream sees the provider's credential;
 /// the secret is absent from the signed buyer request.
 #[tokio::test]
 async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
-    use hellas_auth::ProducerSigningKey;
-    use hellas_rpc::fetch::{build_input_events_with_retention, verify_input_events};
-    use hellas_rpc::protocol::invocation::{InvocationRequest, fetch, output};
-    use hellas_rpc::{Assurance, Retention};
     const SECRET: &str = "Bearer provider-only-demo-key";
     let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
     let (request, calls, _, server) = server_fixture(
@@ -692,7 +856,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
         None,
         None,
         Some(capture),
-        false,
+        None,
     )
     .await;
     let url = request.parsed_url().unwrap();
@@ -728,76 +892,8 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
             .is_err()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let buyer = ProducerSigningKey::from_secret_bytes([71; 32]).unwrap();
-    let seller = ProducerSigningKey::from_secret_bytes([72; 32]).unwrap();
-    let input_events = build_input_events_with_retention(
-        hellas_rpc::fetch::FetchTarget::Resource {
-            resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
-                b"test-resource",
-            )),
-            operation: 0,
-        },
-        "http",
-        "request",
-        &serde_json::to_vec(&request).unwrap(),
-        hellas_rpc::FetchContract::http().unwrap().manifest_id(),
-        Assurance::ProducerSigned,
-        &buyer,
-        Retention::Ephemeral,
-    )
-    .unwrap();
-    let input = verify_input_events(&input_events).unwrap();
-    let call = FetchCall::new(
-        &input.service,
-        &input.method,
-        input.body.clone(),
-        input.input_commitment,
-    )
-    .with_credentials(authority(&["authorization"]));
-    let session = HttpFetchAdaptorFactory::new()
-        .unwrap()
-        .create(&call)
-        .unwrap();
-    let mut projector = session.projector;
-    let response = provider.run(session.provider_request).await.unwrap();
-    let mut projected = projector.begin(response.head).unwrap();
-    let mut stream = response.stream;
-    while let Some(chunk) = stream.next().await {
-        projected.extend(projector.project(&chunk.unwrap()).unwrap());
-    }
-    projected.extend(projector.finish().unwrap());
-    let terminal = match projected.pop().unwrap() {
-        ProjectedFetch::Terminal(bytes) => bytes,
-        _ => panic!("terminal"),
-    };
-    let events = projected
-        .into_iter()
-        .map(|event| {
-            let ProjectedFetch::Event(bytes) = event else {
-                panic!("event")
-            };
-            bytes
-        })
-        .collect::<Vec<_>>();
-    let invocation = InvocationRequest {
-        execution_environment: input.execution_environment,
-        input: hellas_rpc::ContentId::hash(b"provider secret fixture"),
-        runner_public_key: seller.public_key(),
-        nonce: [7; 32],
-        assurance: input.assurance,
-        retain: false,
-    };
-    let output_events = fetch::output(&events, &terminal)
-        .unwrap()
-        .sign(&invocation, &seller, 1024)
-        .unwrap();
-    let verified = fetch::decode_output(
-        &output::verify(&invocation, &seller.public_key(), &output_events, 1 << 20).unwrap(),
-        &seller.public_key(),
-    )
-    .unwrap();
-    let delivered =
-        hellas_rpc::http_fetch::HttpFetchResponse::from_output(&request, &verified).unwrap();
+    let (delivered, input_events, output_events) =
+        signed_exchange(&provider, &request, &["authorization"]).await;
     assert_eq!(delivered.body, b"upstream response");
     assert!(
         delivered
@@ -848,7 +944,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
 async fn authorised_headers(replace: &[&str]) -> String {
     let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
     let (request, _, _, server) =
-        server_fixture(200, b"ok".to_vec(), None, None, Some(capture), false).await;
+        server_fixture(200, b"ok".to_vec(), None, None, Some(capture), None).await;
     let url = request.parsed_url().unwrap();
     let credential = |header_name: &str, secret: &str| HttpCredential {
         origin: url.origin().ascii_serialization(),
@@ -912,8 +1008,15 @@ fn one_credential_per_origin_and_header() {
 
 #[tokio::test]
 async fn an_unknown_oversized_response_ends_with_typed_caller_limit() {
-    let (mut request, _, _, task) =
-        server_fixture(200, b"ok".to_vec(), None, None, None, true).await;
+    let (mut request, _, _, task) = server_fixture(
+        200,
+        vec![],
+        None,
+        None,
+        None,
+        Some(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"),
+    )
+    .await;
     request.max_response_bytes = 1;
     let mut response = provider().run(prepared(&request)).await.unwrap();
     assert_eq!(response.head.http.unwrap().status, 200);
@@ -1034,7 +1137,7 @@ async fn oauth_refreshes_ahead_of_expiry_and_persists_rotation() {
     let (roots, url, mut forms, token_server) = token_endpoint(replies).await;
     let (capture, mut captured) = tokio::sync::mpsc::unbounded_channel();
     let (request, _, _, upstream) =
-        server_fixture(200, b"ok".to_vec(), None, None, Some(capture), false).await;
+        server_fixture(200, b"ok".to_vec(), None, None, Some(capture), None).await;
     let origin = request.parsed_url().unwrap().origin().ascii_serialization();
     let provider = HttpFetchProvider::new(
         HttpEgressPolicy {

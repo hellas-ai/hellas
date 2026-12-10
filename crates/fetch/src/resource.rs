@@ -286,7 +286,6 @@ impl HttpResource {
             if operation.response_headers.len() > MAX_HTTP_HEADERS
                 || operation.response_headers.iter().any(|name| {
                     !seen.insert(name)
-                        || (name != "content-length" && reserved_header(name))
                         || !crate::http::public_header(name, &private, &[])
                         || check_headers(&[(name.clone(), String::new())], false).is_err()
                 })

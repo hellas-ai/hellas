@@ -266,10 +266,7 @@ impl HttpFetchProvider {
             .method
             .parse()
             .map_err(|_| fault("invalid HTTP method"))?;
-        // HEAD and 304 responses describe the selected representation, so
-        // their Content-Length is end-to-end metadata rather than this
-        // connection's framing.
-        let representation_length = method == reqwest::Method::HEAD;
+        let head_request = method == reqwest::Method::HEAD;
         let mut outbound = client.request(method, url.clone());
         for (name, value) in &request.headers {
             outbound = outbound.header(
@@ -296,11 +293,20 @@ impl HttpFetchProvider {
                     "HTTPS transport or certificate verification failed",
                 )
             })?;
-        trace.status(response.status().as_u16());
+        let status = response.status().as_u16();
+        trace.status(status);
+        let representation_length = head_request || status == 304;
+        let transfer_encoded = response
+            .headers()
+            .contains_key(reqwest::header::TRANSFER_ENCODING);
+        // Hyper uses Transfer-Encoding for framing even if the origin sent a length.
+        let sign_length =
+            !transfer_encoded && (prepared.credentials.is_none() || representation_length);
         // An oversized body is refused after its head is signed, so a capped
         // 429 and a capped 200 stay distinguishable.
         let oversized = !representation_length
-            && response.status().as_u16() != 304
+            && status != 204
+            && !transfer_encoded
             && response
                 .content_length()
                 .is_some_and(|bytes| bytes > u64::from(request.max_response_bytes));
@@ -333,10 +339,7 @@ impl HttpFetchProvider {
                         .map(|c| c.response_headers.as_slice()),
                     &private,
                     &options,
-                ) && (prepared.credentials.is_none()
-                    || k.as_str() != "content-length"
-                    || representation_length
-                    || response.status().as_u16() == 304)
+                ) && (k.as_str() != "content-length" || sign_length)
             })
             .map(|(k, v)| {
                 Ok((
@@ -348,10 +351,7 @@ impl HttpFetchProvider {
             })
             .collect::<Result<Vec<_>, FetchProviderError>>()?;
         check_headers(&headers, false).map_err(|_| fault("HTTP response header limit"))?;
-        let head = HttpResponseHead {
-            status: response.status().as_u16(),
-            headers,
-        };
+        let head = HttpResponseHead { status, headers };
         let limit = request.max_response_bytes as usize;
         let context = self.context.clone();
         let stream = async_stream::try_stream! {

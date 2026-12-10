@@ -980,6 +980,28 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
 }
 
 #[test]
+fn generic_content_length_distinguishes_a_complete_body_from_a_verified_cut() {
+    let policy = policy();
+    let input = prepared("https://example.com/", false, Retention::Ephemeral);
+    let head = hellas_fetch::http::HttpResponseEvent::Head {
+        status: 200,
+        headers: vec![("content-length".into(), "5".into())],
+    };
+    let verify = |output: &output::InvocationOutput| {
+        let signed = output.sign(&input.request, &runner(), 64).unwrap();
+        input.verify_output(&policy, &caller(), &runner().public_key(), &signed)
+    };
+    verify(&http_result(vec![head.clone(), http_body(b"hello")])).unwrap();
+    let mut cut = http_result(vec![head, http_body(b"he")]);
+    assert!(verify(&cut).is_err());
+    cut.outcome = output::Outcome::Failed(output::FailureReason::CallerLimit);
+    cut.metadata = JsonBytes(vec![]);
+    let verified = verify(&cut).unwrap();
+    assert_eq!(verified.output.outcome, cut.outcome);
+    assert!(fetch::decode_output(&verified.output, &runner().public_key()).is_err());
+}
+
+#[test]
 fn signed_failure_preserves_complete_http_events_at_each_partial_frame_boundary() {
     use hellas_fetch::http::HttpResponseEvent;
     let p = policy();

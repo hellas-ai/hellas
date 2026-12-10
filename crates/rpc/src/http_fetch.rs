@@ -131,7 +131,27 @@ impl HttpFetchResponse {
         ) {
             return Err(HttpRequestError("HTTP terminal"));
         }
-        response.ok_or(HttpRequestError("missing response head"))
+        let response = response.ok_or(HttpRequestError("missing response head"))?;
+        if request.method == "HEAD" || matches!(response.status, 204 | 304) {
+            if !response.body.is_empty() {
+                return Err(HttpRequestError("body on a HEAD, 204 or 304 response"));
+            }
+        } else {
+            for (_, value) in response
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "content-length")
+            {
+                for length in value.split(',').map(str::trim) {
+                    if !length.bytes().all(|b| b.is_ascii_digit())
+                        || length.parse::<usize>().ok() != Some(response.body.len())
+                    {
+                        return Err(HttpRequestError("HTTP body differs from Content-Length"));
+                    }
+                }
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -187,6 +207,22 @@ mod tests {
             base64: STANDARD.encode(bytes),
         }
     }
+    #[test]
+    fn bodyless_responses_ignore_content_length_and_reject_body_events() {
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
+            let mut request = request();
+            request.method = method.into();
+            let head = HttpResponseEvent::Head {
+                status,
+                headers: vec![("content-length".into(), "123".into())],
+            };
+            assert!(HttpFetchResponse::from_output(&request, &output(vec![head.clone()])).is_ok());
+            assert!(
+                HttpFetchResponse::from_output(&request, &output(vec![head, body(b"x")])).is_err()
+            );
+        }
+    }
+
     #[test]
     fn even_signed_http_responses_must_obey_structure_and_request_limit() {
         let good = output(vec![head(), body(&[0, 255, 3])]);
