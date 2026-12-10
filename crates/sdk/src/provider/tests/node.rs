@@ -4047,7 +4047,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     let id = hellas_auth::authority::GrantId([99; 16]);
     let definition = GrantDef {
         id,
-        revision: hellas_auth::authority::Revision(1),
+        revision: hellas_admission::Revision(1),
         policies: vec![GrantPolicy {
             backend_evaluator: None,
             config_change: Default::default(),
@@ -4055,12 +4055,12 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
                 b"test resource",
             )),
             account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-            revision: hellas_auth::authority::Revision(1),
+            revision: hellas_admission::Revision(1),
             name: "native".into(),
             invocation_policy: work_policy(),
             http: None,
-            pricing: hellas_authority::model::grant::pricing::Pricing {
-                revision: hellas_auth::authority::Revision(1),
+            pricing: hellas_admission::Pricing {
+                revision: hellas_admission::Revision(1),
                 rates: None,
             },
             responses: None,
@@ -4094,7 +4094,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         channel_id: channel,
         generation: store.state().generation(id).unwrap(),
         grant_id: id,
-        grant_revision: hellas_auth::authority::Revision(1),
+        grant_revision: hellas_admission::Revision(1),
         resource_id: store.state().grant(id).unwrap().policies[0].resource,
         resource_revision: store.state().grant(id).unwrap().policies[0].revision,
         pricing_revision: store.state().grant(id).unwrap().policies[0]

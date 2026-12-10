@@ -61,7 +61,7 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             self.requests.fetch_add(1, Ordering::Relaxed);
 
             assert_eq!((&*request.service, &*request.method), ("http", "request"));
-            let http = hellas_rpc::http_fetch::HttpFetchRequest::decode(&request.body).unwrap();
+            let http = hellas_fetch::http::HttpFetchRequest::decode(&request.body).unwrap();
             assert_eq!(http.url, "https://example.com/v1/responses?x=%2F&x=y");
             assert_eq!(http.body().unwrap(), b"opaque request");
             if self.busy {
@@ -146,7 +146,7 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
 #[test]
 fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
     let route = HttpRoute {
-        max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+        max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
         path: "/v1/messages".into(),
         method: "POST".into(),
         url: "https://api.example.com/v1/messages".into(),
@@ -198,13 +198,13 @@ fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
 
 #[test]
 fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
-    for name in hellas_rpc::http_fetch::CREDENTIAL_HEADERS
+    for name in hellas_fetch::http::CREDENTIAL_HEADERS
         .iter()
         .copied()
         .chain(["host", "connection"])
     {
         let config = HttpRoute {
-            max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
             path: "/v1/messages".into(),
             method: "POST".into(),
             url: "https://example.com/v1/messages".into(),
@@ -738,7 +738,7 @@ fn http(path: &str, models: Option<Vec<String>>) -> crate::Route {
                             url: format!("https://example.com{path}"),
                             tls: Some(public_tls()),
                             headers: vec![],
-                            max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
                             models: models.clone(),
                         },
                         seller: None,
@@ -779,7 +779,7 @@ async fn failover_uses_each_backends_own_destination_without_caller_credentials(
         ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
             self.calls.lock().unwrap().push(id.into());
             assert_eq!(request.service, id);
-            let upstream: hellas_rpc::http_fetch::HttpFetchRequest =
+            let upstream: hellas_fetch::http::HttpFetchRequest =
                 serde_json::from_slice(&request.body).unwrap();
             assert_eq!(
                 upstream.url,

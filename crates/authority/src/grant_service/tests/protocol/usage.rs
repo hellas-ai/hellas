@@ -202,7 +202,7 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
     for nonce in 1..=4 {
         let mut proposal = world.proposal(FRIEND, ids::ALLOWANCE, nonce).await;
         if nonce <= 3 {
-            let request = hellas_rpc::http_fetch::HttpFetchRequest {
+            let request = hellas_fetch::http::HttpFetchRequest {
                 url: "https://glm.test/health".into(),
                 method: "GET".into(),
                 headers: vec![],

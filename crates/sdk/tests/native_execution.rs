@@ -362,7 +362,8 @@ pub(crate) struct PaidHttp {
 /// restricted Responses resource, or an HTTP resource over the upstream's one
 /// credential scope.
 fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resource {
-    use hellas_authority::model::grant::resource::{Dialect, HttpResource};
+    use hellas_authority::model::grant::resource::HttpResource;
+    use hellas_fetch::dialect::Dialect;
     use hellas_rpc::protocol::invocation::responses::{ResponsesResource, ResponsesSettings};
     use hellas_sdk::daemon_config::{
         BackendKind, Resource, ResourceKind, ResponsesLimits, Upstream,
@@ -385,7 +386,7 @@ fn shared_resource(http: Option<&PaidHttp>) -> hellas_sdk::daemon_config::Resour
                     queries: http.queries.clone(),
                     methods: scope.allowed_methods.clone(),
                     account_backed: true,
-                    tls: Some(hellas_rpc::HttpTls {
+                    tls: Some(hellas_fetch::HttpTls {
                         roots: scope.trust_roots.clone(),
                         spki_sha256: vec![],
                     }),
@@ -588,7 +589,7 @@ async fn start_provider_for(
     if node.configuration().await.unwrap().is_none() {
         node.configure_startup(
             hellas_authority::model::grant::configuration::ConfigurationDocument {
-                revision: auth::Revision(0),
+                revision: hellas_admission::Revision(0),
                 document: serde_json::to_string(&echo).unwrap(),
                 secrets,
             },
@@ -1291,7 +1292,7 @@ async fn paid_fixture_with_heartbeat(
     let authority = provider.administration().unwrap().node();
     let caller = hellas_authority::test_support::session(&authority, &secret).await;
     let command = || hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {
-        expected_revision: auth::Revision(0),
+        expected_revision: hellas_admission::Revision(0),
         policy: Box::new(policy.clone()),
     };
     provider
@@ -1331,7 +1332,7 @@ async fn paid_fixture_with_heartbeat(
                 &daily,
                 auth::GrantId([0; 16]),
                 hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {
-                    expected_revision: auth::Revision(1),
+                    expected_revision: hellas_admission::Revision(1),
                     policy: Box::new(policy.clone())
                 }
             )

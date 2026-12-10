@@ -30,6 +30,7 @@ hellas-auth.workspace = true
 hellas-authority.workspace = true
 hellas-channel.workspace = true
 hellas-client = { workspace = true, features = ["iroh", "models"] }
+hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-presentation.workspace = true
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch"] }

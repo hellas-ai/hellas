@@ -12,6 +12,7 @@ base64.workspace = true
 futures-core = { workspace = true }
 futures-util = "0.3"
 hellas-executor.workspace = true
+hellas-fetch.workspace = true
 hellas-rpc = { workspace = true, default-features = false, features = [
     "fetch",
 ] }

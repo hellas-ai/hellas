@@ -295,7 +295,7 @@ async fn control_commands_require_the_current_revision() {
     let expected = store.state().grant(ALLOWANCE).unwrap().revision;
     let service = service(store, directory.path()).await;
     let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
-    assert_err!(admin.command(WorkControlCommand::Revise { id: ALLOWANCE, expected_revision: auth::Revision(0), terms: terms() }).await,
+    assert_err!(admin.command(WorkControlCommand::Revise { id: ALLOWANCE, expected_revision: hellas_admission::Revision(0), terms: terms() }).await,
         NodeStoreError::Grant(GrantError::Revision(actual)) if actual == expected);
     assert_err!(
         admin

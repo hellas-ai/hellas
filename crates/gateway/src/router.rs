@@ -313,6 +313,6 @@ pub(crate) fn request_limit(path: &str) -> usize {
     } else if path == crate::decision::PATH {
         crate::decision::MAX_REQUEST_BYTES
     } else {
-        hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES
+        hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES
     }
 }

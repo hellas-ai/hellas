@@ -160,7 +160,8 @@ async fn tls_fixture(mode: UpstreamMode) -> TlsFixture {
     }
 }
 
-use hellas_auth::authority::{CredentialSecret, GrantId, Revision};
+use hellas_admission::Revision;
+use hellas_auth::authority::{CredentialSecret, GrantId};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use {
     hellas_authority::test_support::Allowance, hellas_authority::test_support::Capacity,
@@ -510,9 +511,9 @@ fn responses_resource() -> hellas_rpc::protocol::invocation::responses::Response
     }
 }
 
-fn pricing() -> hellas_authority::model::grant::pricing::Pricing {
-    use hellas_auth::authority::Revision;
-    use hellas_authority::model::grant::pricing::{Pricing, UnitPrice};
+fn pricing() -> hellas_admission::Pricing {
+    use hellas_admission::Revision;
+    use hellas_admission::{Pricing, UnitPrice};
     Pricing {
         revision: Revision(1),
         rates: Some(vec![

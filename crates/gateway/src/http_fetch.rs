@@ -24,7 +24,8 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_fetch::http::HttpResponseEvent;
+use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use hellas_rpc::provenance::{ExecutionProvenance, TRANSCRIPT_DIGEST_KEY, TRANSCRIPT_KEY};
 use http_body::Frame;
 use std::{collections::BTreeMap, sync::Arc};
@@ -59,7 +60,7 @@ pub(crate) enum HttpOpenError {
     #[error(transparent)]
     Paid(#[from] super::WorkGatewayError),
     #[error(transparent)]
-    Http(#[from] hellas_rpc::http_fetch::HttpRequestError),
+    Http(#[from] hellas_fetch::http::HttpRequestError),
 }
 
 impl From<HttpOpenError> for BackendError {
@@ -116,19 +117,18 @@ async fn handle(
     let mut observed =
         observation::Observation::new(&state.metrics, request.uri().path(), selected.job.jobs());
     let (parts, body) = request.into_parts();
-    let body = match axum::body::to_bytes(body, hellas_rpc::http_fetch::MAX_HTTP_REQUEST_BODY_BYTES)
-        .await
-    {
-        Ok(body) => body,
-        Err(_) => {
-            observed.status(413);
-            observed.complete();
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "HTTP request exceeds Fetch limit",
-            );
-        }
-    };
+    let body =
+        match axum::body::to_bytes(body, hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(_) => {
+                observed.status(413);
+                observed.complete();
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "HTTP request exceeds Fetch limit",
+                );
+            }
+        };
     observed.model(selected.model.as_deref());
     let result = open(&state.paid, &mut selected, |id| {
         let target = state
@@ -263,7 +263,7 @@ async fn handle(
             };
             match event {
                 OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64 })) => {
-                    let bytes = hellas_rpc::http_fetch::decode_base64(&base64)
+                    let bytes = hellas_fetch::http::decode_base64(&base64)
                         .map_err(|_| std::io::Error::other("invalid HTTP response encoding"))?;
                     size = size.saturating_add(bytes.len());
                     if size > max_response_bytes as usize {
@@ -335,7 +335,7 @@ pub(crate) async fn open(
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head { status, headers },
         )))) if (200..=599).contains(&status) => {
-            hellas_rpc::http_fetch::check_headers(&headers, false)?;
+            hellas_fetch::http::check_headers(&headers, false)?;
             (status, headers)
         }
         _ => return Err(HttpOpenError::MissingHead),
@@ -346,7 +346,7 @@ pub(crate) async fn open(
             Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
                 HttpResponseEvent::Body { base64 },
             )))) => {
-                let bytes = hellas_rpc::http_fetch::decode_base64(&base64)?;
+                let bytes = hellas_fetch::http::decode_base64(&base64)?;
                 if !bytes.is_empty() {
                     break First::Chunk(bytes);
                 }

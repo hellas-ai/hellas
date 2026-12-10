@@ -20,6 +20,7 @@ futures.workspace = true
 hellas-adaptors.workspace = true
 hellas-auth.workspace = true
 hellas-executor = { workspace = true, default-features = false }
+hellas-fetch.workspace = true
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch"] }
 hellas-wire.workspace = true

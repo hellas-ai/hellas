@@ -23,6 +23,7 @@ commonware-runtime.workspace = true
 futures = { workspace = true }
 futures-core = { workspace = true }
 hellas-adaptors.workspace = true
+hellas-admission.workspace = true
 hellas-attestation = { workspace = true, features = ["apple-app-attest"] }
 hellas-auth = { workspace = true }
 hellas-authority = { workspace = true }
@@ -34,6 +35,7 @@ hellas-chain = { workspace = true, default-features = false, features = [
 hellas-channel = { workspace = true }
 hellas-client = { workspace = true, features = ["iroh", "work"] }
 hellas-executor = { workspace = true, default-features = false }
+hellas-fetch.workspace = true
 hellas-gateway = { workspace = true }
 hellas-kernel = { workspace = true, default-features = false, features = [
     "secp256k1",

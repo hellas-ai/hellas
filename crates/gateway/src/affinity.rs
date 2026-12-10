@@ -18,7 +18,7 @@ pub(crate) fn decoded_body<'a>(
         .map(|v| v.to_str())
         .transpose()
         .map_err(|_| "invalid request encoding")?;
-    hellas_authority::model::http_usage::decode_request_body(encoding, body)
+    hellas_fetch::usage::decode_request_body(encoding, body)
 }
 
 #[derive(Default)]
@@ -65,7 +65,7 @@ impl Hints {
         let value = if bytes.is_empty() {
             Value::Null
         } else {
-            match hellas_rpc::json::unique_json(&bytes) {
+            match hellas_fetch::json::unique_json(&bytes) {
                 Ok(value) => value,
                 Err(_) if !json_content && !looks_json => Value::Null,
                 Err(_) => return Err("model routing requires a JSON request"),
@@ -100,8 +100,7 @@ impl Hints {
         let conversation = value.get("conversation");
         Ok((
             Self {
-                model: hellas_authority::model::http_usage::request_model(&value)?
-                    .map(str::to_owned),
+                model: hellas_fetch::usage::request_model(&value)?.map(str::to_owned),
                 session,
                 previous: field(value.get("previous_response_id"))?,
                 conversation: field(

@@ -19,7 +19,7 @@ pub enum GatewayError {
     #[error(transparent)]
     Routing(#[from] crate::RoutingError),
     #[error(transparent)]
-    HttpRequest(#[from] hellas_rpc::http_fetch::HttpRequestError),
+    HttpRequest(#[from] hellas_fetch::http::HttpRequestError),
     #[error(transparent)]
     Header(#[from] axum::http::header::ToStrError),
     #[error(transparent)]

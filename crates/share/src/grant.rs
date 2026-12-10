@@ -1,9 +1,10 @@
 //! Budget, allowance and grant reconciliation for a device-bound friend credential.
 use anyhow::{Context, Result, ensure};
+use hellas_admission::Revision;
 use hellas_auth::authority::{
     AuthorityId, AuthorityInspection, Credential, CredentialHolder, Grant, GrantCommand, GrantId,
     GrantSpec, InspectionQuery, InspectionRecords, OperationId, Permission, PrincipalId,
-    ResourceId, Revision, UnixMillis,
+    ResourceId, UnixMillis,
 };
 use hellas_authority::model::grant::{
     admin::{AllowanceTerms, WorkControlCommand, WorkControlReply},

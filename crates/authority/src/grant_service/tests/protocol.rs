@@ -1,6 +1,7 @@
 use futures::StreamExt;
+use hellas_admission::Revision;
 use hellas_auth::Digest;
-use hellas_auth::authority::{GrantId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, UnixMillis};
 
 mod cache;
 mod configuration;

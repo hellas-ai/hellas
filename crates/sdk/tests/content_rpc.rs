@@ -155,7 +155,7 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
         &caller,
         GrantId([0; 16]),
         secret.id(),
-        hellas_auth::authority::Revision(1),
+        hellas_admission::Revision(1),
     )
     .await
     .unwrap();

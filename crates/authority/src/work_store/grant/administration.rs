@@ -1,7 +1,8 @@
 use super::{NodeStore, NodeStoreError, state::Change};
 use crate::model::grant::{budget::BudgetDef, records::GrantDef};
+use hellas_admission::Revision;
 use hellas_auth::authority::{AuthenticatedCaller, CallerRecord, GrantId as Authorization};
-use hellas_auth::authority::{GrantId, ResourceId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, ResourceId, UnixMillis};
 use serde::{Deserialize, Serialize};
 
 pub const WORK_ALLOWANCE_READ: &str = "work.allowance.read";

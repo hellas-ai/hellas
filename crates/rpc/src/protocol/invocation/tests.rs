@@ -230,13 +230,13 @@ fn prepared_for(
     retention: Retention,
 ) -> PreparedInvocation {
     let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
-    let request = crate::http_fetch::HttpFetchRequest {
+    let request = hellas_fetch::http::HttpFetchRequest {
         url: url.into(),
         method: "GET".into(),
         headers: vec![],
         body_base64: String::new(),
-        tls: Some(crate::HttpTls {
-            roots: crate::HttpTrustRoots::WebPki,
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
             spki_sha256: if pinned {
                 vec!["11".repeat(32)]
             } else {
@@ -539,7 +539,7 @@ fn compute_result(values: &[u64], stop: compute::StopReason) -> output::Invocati
         ),
     }
 }
-fn http_result(events: Vec<crate::output::HttpResponseEvent>) -> output::InvocationOutput {
+fn http_result(events: Vec<hellas_fetch::http::HttpResponseEvent>) -> output::InvocationOutput {
     let events: Vec<_> = events
         .into_iter()
         .map(|event| {
@@ -557,15 +557,15 @@ fn http_result(events: Vec<crate::output::HttpResponseEvent>) -> output::Invocat
         .unwrap();
     fetch::output(&events, &terminal).unwrap()
 }
-fn http_head() -> crate::output::HttpResponseEvent {
-    crate::output::HttpResponseEvent::Head {
+fn http_head() -> hellas_fetch::http::HttpResponseEvent {
+    hellas_fetch::http::HttpResponseEvent::Head {
         status: 200,
         headers: vec![],
     }
 }
-fn http_body(bytes: &[u8]) -> crate::output::HttpResponseEvent {
+fn http_body(bytes: &[u8]) -> hellas_fetch::http::HttpResponseEvent {
     use base64::Engine;
-    crate::output::HttpResponseEvent::Body {
+    hellas_fetch::http::HttpResponseEvent::Body {
         base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     }
 }
@@ -1503,17 +1503,18 @@ fn the_step_bound_is_the_largest_admitted_step_loop() {
 
 #[test]
 fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
-    use crate::http_fetch::{
-        MAX_HTTP_HEADERS, MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES, response_bounds,
-    };
-    use crate::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+    use crate::http_fetch::response_bounds;
+    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use hellas_fetch::http::{
+        HttpResponseEvent, MAX_HTTP_HEADERS, MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES,
+    };
     let (limits, payload_limit) = response_bounds().unwrap();
     assert!(limits.max_spool_bytes <= MAX_INVOCATION_BYTES as u64);
     assert!(limits.max_output_events <= crate::fetch::MAX_FETCH_OUTPUT_EVENTS as u32);
     let mut headers = vec![("x".to_owned(), String::new()); MAX_HTTP_HEADERS];
     headers[0].1 = "\t".repeat(MAX_HTTP_HEADERS_BYTES - MAX_HTTP_HEADERS);
-    crate::http_fetch::check_headers(&headers, false).unwrap();
+    hellas_fetch::http::check_headers(&headers, false).unwrap();
     let encode_event = |event| {
         crate::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
             .unwrap()

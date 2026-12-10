@@ -1,7 +1,7 @@
 //! Document edits shared by the command line and embedding applications.
 use super::*;
+use hellas_fetch::HttpTls;
 use hellas_gateway::{HttpRoute, HttpTarget, Presentation, Route};
-use hellas_rpc::HttpTls;
 
 impl Document {
     pub fn add_upstream(
@@ -70,7 +70,7 @@ impl Document {
                                     spki_sha256: vec![],
                                 }),
                                 headers: vec![],
-                                max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                                max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
                                 models: Some(vec![model.into()]),
                             },
                             seller: None,
@@ -158,7 +158,7 @@ impl Upstream {
             allowed_hosts: vec![parsed.host_str().ok_or("upstream has no host")?.into()],
             allow_private_addresses: false,
             credentials: vec![Credential {
-                trust_roots: hellas_rpc::HttpTrustRoots::WebPki,
+                trust_roots: hellas_fetch::HttpTrustRoots::WebPki,
                 allowed_origins: vec![parsed.origin().ascii_serialization()],
                 allowed_paths: ["responses", "chat/completions", "completions"]
                     .map(|path| format!("{base}/v1/{path}"))

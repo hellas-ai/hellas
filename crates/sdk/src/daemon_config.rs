@@ -160,7 +160,7 @@ pub enum Upstream {
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     #[serde(default = "web_pki")]
-    pub trust_roots: hellas_rpc::HttpTrustRoots,
+    pub trust_roots: hellas_fetch::HttpTrustRoots,
     pub allowed_origins: Vec<String>,
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
@@ -279,7 +279,7 @@ impl Document {
             {
                 for (index, credential) in credentials.iter().enumerate() {
                     for path in &credential.allowed_paths {
-                        hellas_rpc::http_fetch::path::validate_scope(path)
+                        hellas_fetch::http::path::validate_scope(path)
                             .map_err(|_| "invalid HTTP credential path scope")?;
                     }
                     if credentials[..index].iter().any(|other| {
@@ -288,9 +288,10 @@ impl Document {
                             .iter()
                             .any(|value| other.allowed_origins.contains(value))
                             && credential.allowed_paths.iter().any(|value| {
-                                other.allowed_paths.iter().any(|other| {
-                                    hellas_rpc::http_fetch::path::overlaps(value, other)
-                                })
+                                other
+                                    .allowed_paths
+                                    .iter()
+                                    .any(|other| hellas_fetch::http::path::overlaps(value, other))
                             })
                             && credential
                                 .allowed_methods
@@ -372,6 +373,6 @@ impl Document {
 #[cfg(test)]
 mod tests;
 
-fn web_pki() -> hellas_rpc::HttpTrustRoots {
-    hellas_rpc::HttpTrustRoots::WebPki
+fn web_pki() -> hellas_fetch::HttpTrustRoots {
+    hellas_fetch::HttpTrustRoots::WebPki
 }

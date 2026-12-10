@@ -309,7 +309,7 @@ mod tests {
     use super::*;
     use crate::daemon::{Bound as ListenerBound, Options};
     use crate::daemon_config::{Document, Listener};
-    use hellas_auth::authority::Revision;
+    use hellas_admission::Revision;
     use hellas_channel::test_support::actors::{PROVIDER, ROOT};
     use std::collections::BTreeMap;
 

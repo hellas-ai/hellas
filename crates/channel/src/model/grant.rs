@@ -3,10 +3,11 @@ use crate::model::work::{
     EncodedNetwork, PaidWorkError, PrivateRecord, record_body, record_buffer, tag,
     versioned_record_digest, xh,
 };
+use hellas_admission::Revision;
 use hellas_auth::Digest;
 use hellas_auth::authority::{
     AuthenticatedCaller, CallerRecord, CredentialHolder, GrantId, NodeKey, PrincipalId, ResourceId,
-    Revision, UnixMillis,
+    UnixMillis,
 };
 use hellas_kernel::{Encode, NetworkId};
 use hellas_rpc::{ContentId, RequestCommitment};

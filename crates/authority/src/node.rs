@@ -3,6 +3,7 @@ use crate::authenticator::Authenticator;
 use crate::operations::validate_scope;
 use crate::work_store::grant::{NodeStore, NodeStoreError};
 use commonware_runtime::Clock as _;
+use hellas_admission::Revision;
 use hellas_auth::authority::*;
 use hellas_auth::{Digest, ProducerSigningKey};
 use hellas_channel::endpoint_lock::{EndpointGuard, EndpointLock};

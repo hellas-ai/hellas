@@ -1,5 +1,6 @@
 use crate::work_store::grant::NodeStore;
-use hellas_auth::authority::{GrantId, PrincipalId, Revision, UnixMillis};
+use hellas_admission::Revision;
+use hellas_auth::authority::{GrantId, PrincipalId, UnixMillis};
 use hellas_auth::{Digest, ProducerSigningKey, Signature};
 use hellas_private::StoreLocation;
 use hellas_rpc::*;
@@ -132,7 +133,7 @@ pub fn policy() -> GrantPolicy {
         config_change: Default::default(),
         resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-        revision: hellas_auth::authority::Revision(1),
+        revision: hellas_admission::Revision(1),
         name: "responses".into(),
         invocation_policy: InvocationPolicy {
             admissions: vec![Admission::Fetch {
@@ -157,8 +158,8 @@ pub fn policy() -> GrantPolicy {
             },
         },
         http: None,
-        pricing: crate::model::grant::pricing::Pricing {
-            revision: hellas_auth::authority::Revision(1),
+        pricing: hellas_admission::Pricing {
+            revision: hellas_admission::Revision(1),
             rates: None,
         },
         responses: Some(
@@ -195,11 +196,11 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpReso
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: false,
-        tls: origin.starts_with("https:").then(|| hellas_rpc::HttpTls {
-            roots: hellas_rpc::HttpTrustRoots::WebPki,
+        tls: origin.starts_with("https:").then(|| hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
-        dialect: resource::Dialect::OpenaiChat,
+        dialect: hellas_fetch::dialect::Dialect::OpenaiChat,
         quirks: Default::default(),
         max_output_tokens,
         max_response_bytes: 4096,
@@ -311,7 +312,7 @@ pub fn proposal_for(
         test_responses_contract()
     };
     let body = if let Some(resource) = &def.policies[0].http {
-        serde_json::to_vec(&hellas_rpc::http_fetch::HttpFetchRequest {
+        serde_json::to_vec(&hellas_fetch::http::HttpFetchRequest {
             url: format!("{}{}", resource.origin, resource.paths[0]),
             method: "POST".into(),
             headers: vec![],

@@ -10,9 +10,10 @@ use crate::model::grant::{
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
+use hellas_admission::Revision;
 use hellas_admission::{Ask, Book, Discharged};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
-use hellas_auth::authority::{ResourceId, Revision, UnixMillis};
+use hellas_auth::authority::{ResourceId, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{
@@ -930,7 +931,7 @@ impl State {
                             && (admission.contract.schema()
                                 == hellas_rpc::FetchSchema::StatelessResponsesV1
                                 || policy.http.as_ref().is_some_and(|r| {
-                                    r.dialect != crate::model::grant::resource::Dialect::None
+                                    r.dialect != hellas_fetch::dialect::Dialect::None
                                 }))
                     }
                 });

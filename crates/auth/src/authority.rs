@@ -31,6 +31,8 @@ pub use sessions::{
 pub use state::{AuthoritySnapshot, AuthorityState};
 pub use types::*;
 
+use hellas_admission::Revision;
+
 pub const GRANT_ISSUE: &str = "grant.issue";
 pub const GRANT_REVOKE: &str = "grant.revoke";
 pub const GRANT_ADMINISTER: &str = "grant.administer";

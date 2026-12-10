@@ -759,11 +759,11 @@ async fn resources_require_a_backend_allowed_by_the_iroh_listener() {
         paths: vec!["/v1/responses".into()],
         methods: vec!["POST".into()],
         account_backed: true,
-        tls: Some(hellas_rpc::HttpTls {
-            roots: hellas_rpc::HttpTrustRoots::WebPki,
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
-        dialect: hellas_authority::model::grant::resource::Dialect::None,
+        dialect: hellas_fetch::dialect::Dialect::None,
         quirks: Default::default(),
         max_output_tokens: 0,
         max_response_bytes: 1 << 20,

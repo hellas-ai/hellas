@@ -123,20 +123,6 @@ pub struct ResourceId(pub Digest);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GrantId(pub [u8; 16]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Revision(pub u64);
-
-impl Revision {
-    pub fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-
-    /// A new record starts at one; updates advance exactly once without wrapping.
-    pub fn follows(self, previous: Option<Self>) -> bool {
-        previous.unwrap_or(Self(0)).next() == Some(self)
-    }
-}
-
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]

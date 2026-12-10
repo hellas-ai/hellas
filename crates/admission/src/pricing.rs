@@ -1,7 +1,7 @@
 //! Operator prices in USD micro-units. These are Hellas rates, not vendor invoices.
-use super::budget::{Charge, Meter};
-use hellas_auth::authority::Revision;
+use crate::{Charge, Meter, Revision};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +35,9 @@ impl Pricing {
         if self.revision.0 == 0 {
             return Err(PricingError::Invalid);
         }
+        let mut meters = BTreeSet::new();
         if let Some(rates) = &self.rates
-            && (!hellas_rpc::protocol::value::all_distinct(rates.iter().map(|r| r.meter))
+            && (!rates.iter().all(|r| meters.insert(r.meter))
                 || rates.iter().any(|r| r.meter == Meter::UsdMicros))
         {
             return Err(PricingError::Invalid);

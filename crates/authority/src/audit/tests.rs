@@ -116,7 +116,7 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
             &caller,
             root,
             crate::model::grant::configuration::ConfigurationDocument {
-                revision: hellas_auth::authority::Revision(0),
+                revision: hellas_admission::Revision(0),
                 document: "{}".into(),
                 secrets: Default::default()
             },

@@ -1,8 +1,4 @@
-use hellas_auth::authority::Revision;
-use hellas_authority::model::grant::{
-    budget::{Charge, Meter},
-    pricing::{Pricing, PricingError, UnitPrice},
-};
+use hellas_admission::{Charge, Meter, Pricing, PricingError, Revision, UnitPrice};
 use std::num::NonZeroU64;
 
 fn price(meter: Meter, usd_micros: u64, units: u64) -> UnitPrice {

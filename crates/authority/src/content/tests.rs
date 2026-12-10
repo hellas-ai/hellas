@@ -1,6 +1,7 @@
 use super::*;
 use crate::{grant_service::GrantService, test_support as common};
 use futures::StreamExt;
+use hellas_admission::Revision;
 use hellas_auth::authority::*;
 use hellas_channel::model::work::PrivateRecord;
 use hellas_channel::test_support::{

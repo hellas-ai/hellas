@@ -1036,7 +1036,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
             };
             if args.max_response_bytes.is_none() {
                 request.max_response_bytes = (policy.limits.max_output_bytes / 4 * 3)
-                    .min(u64::from(hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES))
+                    .min(u64::from(hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES))
                     as u32;
             }
             let mut job = Job::fetch(
@@ -1105,10 +1105,10 @@ impl FetchArgs {
         Ok(contract)
     }
 
-    fn request(&self) -> super::CliResult<hellas_rpc::http_fetch::HttpFetchRequest> {
+    fn request(&self) -> super::CliResult<hellas_fetch::http::HttpFetchRequest> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use hellas_rpc::http_fetch::*;
-        use hellas_rpc::{HttpTls, HttpTrustRoots};
+        use hellas_fetch::http::*;
+        use hellas_fetch::{HttpTls, HttpTrustRoots};
         let headers = self
             .headers
             .iter()
@@ -1123,7 +1123,7 @@ impl FetchArgs {
             Some(value) => super::read_bounded_regular_file(
                 Path::new(value.strip_prefix('@').context("--data must name @FILE")?),
                 "request body",
-                hellas_rpc::http_fetch::MAX_HTTP_REQUEST_BODY_BYTES,
+                hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES,
             )?,
             None => Vec::new(),
         };
@@ -1152,7 +1152,7 @@ impl FetchArgs {
             tls: None,
             max_response_bytes: self
                 .max_response_bytes
-                .unwrap_or(hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES),
+                .unwrap_or(hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES),
         };
         if request.parsed_url()?.scheme() == "https"
             || !self.tls_roots.is_empty()
@@ -1177,7 +1177,7 @@ fn http_body(job: &Job, completed: &Completed) -> super::CliResult<Vec<u8>> {
         bail!("not an HTTPS Fetch job");
     };
     ensure!(is_https(job), "not an HTTPS Fetch contract");
-    let request = hellas_rpc::http_fetch::HttpFetchRequest::decode(request)?;
+    let request = hellas_fetch::http::HttpFetchRequest::decode(request)?;
     let output = hellas_rpc::protocol::invocation::fetch::decode_output(
         &completed.output,
         &completed.provider_key,

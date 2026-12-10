@@ -1,8 +1,8 @@
 //! Shared speech request and the hosted audio interface translation.
 use super::RequestError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::HttpFetchRequest;
-use hellas_rpc::{HttpTls, HttpTrustRoots};
+use hellas_fetch::http::HttpFetchRequest;
+use hellas_fetch::{HttpTls, HttpTrustRoots};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub const PATH: &str = "/v1/audio/speech";
@@ -71,7 +71,7 @@ fn public_tls() -> HttpTls {
     }
 }
 fn response_limit() -> u32 {
-    hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES
+    hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES
 }
 impl HostedSpeech {
     pub fn validate(&self) -> Result<(), RequestError> {
@@ -88,7 +88,7 @@ impl HostedSpeech {
                 "hosted speech requires a model id and explicit wav/mp3 format mappings",
             ));
         }
-        let url = hellas_rpc::http_fetch::path::substitute(&self.url, "segment")
+        let url = hellas_fetch::http::path::substitute(&self.url, "segment")
             .map_err(|e| invalid(e.to_string()))?;
         self.prepared(url.into(), vec![]).map(|_| ())
     }
@@ -100,7 +100,7 @@ impl HostedSpeech {
             .formats
             .get(&request.response_format)
             .ok_or_else(|| invalid("unsupported hosted speech response_format"))?;
-        let mut url = hellas_rpc::http_fetch::path::substitute(&self.url, &request.voice)
+        let mut url = hellas_fetch::http::path::substitute(&self.url, &request.voice)
             .map_err(|e| invalid(e.to_string()))?;
         url.query_pairs_mut().append_pair("output_format", output);
         let body = serde_json::to_vec(

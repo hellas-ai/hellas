@@ -6,8 +6,9 @@ use crate::work_store::grant::{
     WORK_ALLOWANCE_CONFIGURE, WORK_ALLOWANCE_READ, WORK_BUDGET_CONFIGURE, WORK_GENERATION_RESET,
     WORK_OFFER_EXPORT, WORK_RESOURCE_REPAIR, WorkMutation,
 };
+use hellas_admission::Revision;
 use hellas_auth::authority::{AuthenticatedCaller, GrantId as Authorization};
-use hellas_auth::authority::{GrantId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, UnixMillis};
 use std::num::NonZeroU64;
 
 /// One Work administration service assembled with the host's validated

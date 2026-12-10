@@ -48,8 +48,6 @@ pub mod edge_index;
 pub mod fetch;
 #[cfg(feature = "fetch")]
 pub mod http_fetch;
-#[cfg(feature = "fetch")]
-pub mod json;
 pub mod observe;
 #[cfg(feature = "execute")]
 pub mod open;
@@ -59,8 +57,6 @@ use hellas_wire::peers;
 pub mod protocol;
 #[cfg(feature = "execute")]
 pub mod signature_wire;
-#[cfg(feature = "fetch")]
-pub mod sse;
 #[cfg(feature = "execute")]
 pub mod stream;
 pub mod telemetry;
@@ -75,7 +71,6 @@ pub use tokens::{
     encode_token_ids, normalize_stop_token_ids,
 };
 
-pub use protocol::invocation::http_template::{HttpTemplate, HttpTls, HttpTrustRoots};
 pub use protocol::{
     AppleAppAttestEnrollment, Application, ApplicationError, Assurance, CanonicalizationId,
     ContentId, ContentRef, DagCborDecodeError, DagCborDecoder, DagCborEncodeError, DagCborEncoder,

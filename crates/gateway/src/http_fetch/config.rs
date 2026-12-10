@@ -1,8 +1,8 @@
 use super::{connection_headers, hop_header};
 use axum::{body::Bytes, http::HeaderMap};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::{HttpFetchRequest, credential_header};
-use hellas_rpc::{HttpTls, HttpTrustRoots};
+use hellas_fetch::http::{HttpFetchRequest, credential_header};
+use hellas_fetch::{HttpTls, HttpTrustRoots};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct HttpRoute {
 }
 
 fn default_response_bytes() -> u32 {
-    hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES
+    hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES
 }
 
 pub(super) fn public_tls() -> HttpTls {

@@ -159,7 +159,7 @@ mod tests {
     /// depth limit, is refused from its bytes before any tree is built.
     #[test]
     fn pathological_bodies_are_refused_before_parsing() {
-        let ceiling = crate::fetch::MAX_FETCH_REQUEST_BODY_BYTES;
+        let ceiling = crate::http::MAX_FETCH_REQUEST_BODY_BYTES;
         let mut flat = b"{\"model\":\"m\",\"pad\":[".to_vec();
         while flat.len() < ceiling - 4 {
             flat.extend_from_slice(b"0,");

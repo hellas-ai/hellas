@@ -318,7 +318,7 @@ async fn a_paid_offer_refuses_a_resource_with_unrestricted_settings() {
 /// to grants (a metered resource) or when it promises more than it can deliver.
 #[tokio::test]
 async fn a_paid_http_offer_refuses_metered_or_undeliverable_resources() {
-    use crate::model::grant::resource::Dialect;
+    use hellas_fetch::dialect::Dialect;
     let http = |dialect, max_response_bytes| {
         let mut resource = chat_resource("https://glm.test", 8);
         resource.dialect = dialect;

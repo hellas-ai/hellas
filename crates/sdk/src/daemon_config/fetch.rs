@@ -36,9 +36,9 @@ impl super::Backend {
             Upstream::Http { .. } => hellas_rpc::http_fetch::response_bounds()?,
             Upstream::OpenaiResponses { .. } | Upstream::ExternalResponses { .. } => (
                 FetchLimits {
-                    max_request_body_bytes: hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+                    max_request_body_bytes: hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
                     max_output_events: 65536,
-                    max_spool_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as u64,
+                    max_spool_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES as u64,
                     max_encoded_result_frame: hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
                         as u32,
                     max_encoded_prepared_input:

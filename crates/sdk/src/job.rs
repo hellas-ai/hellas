@@ -173,12 +173,12 @@ impl JobInput {
                         "Fetch route components must be nonempty and bounded",
                     ));
                 }
-                if request.len() > hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+                if request.len() > hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES {
                     return Err(invalid("Fetch request exceeds byte limit"));
                 }
                 serde_json::from_slice::<serde_json::Value>(request)?;
                 if contract.schema() == hellas_rpc::FetchSchema::HttpV1 {
-                    hellas_rpc::http_fetch::HttpFetchRequest::decode(request)
+                    hellas_fetch::http::HttpFetchRequest::decode(request)
                         .map_err(|e| invalid(e.to_string()))?;
                 }
                 contract.manifest()
@@ -528,7 +528,7 @@ impl Job {
                     fetch.method,
                     read(
                         &fetch.request,
-                        hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES,
+                        hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES,
                     )
                     .await?,
                     fetch.assurance,

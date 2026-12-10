@@ -1,7 +1,7 @@
 //! Bounded extraction shared by telemetry and quota settlement. Parsing never
 //! changes forwarded bytes. Strict accounting requires a complete profile;
 //! telemetry keeps cumulative maxima from partial, imperfect vendor streams.
-use serde::{Deserialize, Serialize};
+use crate::dialect::Dialect;
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -12,30 +12,9 @@ use std::{
 /// Decoded bytes a usage observer reads from one response: a compressed
 /// response may decode to four times the HTTP response cap. A power of two,
 /// since it also bounds a zstd frame window.
-pub const MAX_DECODED_BYTES: usize = 4 * hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES as usize;
+pub const MAX_DECODED_BYTES: usize = 4 * crate::http::MAX_HTTP_RESPONSE_BYTES as usize;
 const _: () = assert!(MAX_DECODED_BYTES.is_power_of_two());
 const MAX_PENDING_BYTES: usize = 512 * 1024;
-/// The vendor protocol an HTTP resource speaks. It selects how usage is read
-/// from the signed vendor bytes and how a request bounds its output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Dialect {
-    /// Opaque HTTP: unmetered.
-    None,
-    OpenaiChat,
-    OpenaiResponses,
-    AnthropicMessages,
-}
-impl Dialect {
-    /// The request field that bounds generated tokens.
-    pub fn cap_field(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::OpenaiChat | Self::AnthropicMessages => Some("max_tokens"),
-            Self::OpenaiResponses => Some("max_output_tokens"),
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -77,7 +56,7 @@ pub struct Usage {
     mode: Mode,
     /// A non-SSE body, held whole until EOF.
     pending: Vec<u8>,
-    frames: hellas_rpc::sse::SseDecoder,
+    frames: crate::sse::SseDecoder,
     decoded_bytes: usize,
     usage_chunks: usize,
     sentinel: bool,
@@ -146,7 +125,7 @@ impl Usage {
             }
         }
     }
-    fn events(&mut self, events: Vec<hellas_rpc::sse::SseEvent>) {
+    fn events(&mut self, events: Vec<crate::sse::SseEvent>) {
         for event in events {
             if self.fault.is_some() {
                 return;
@@ -225,7 +204,7 @@ impl Usage {
         // Frames after the end are read, but only usage there is refused.
         let after_end = self.sentinel;
         let value = if strict {
-            hellas_rpc::json::unique_json(bytes).ok()
+            crate::json::unique_json(bytes).ok()
         } else {
             serde_json::from_slice::<Value>(bytes).ok()
         };
@@ -531,7 +510,7 @@ pub fn decode_request_body<'a>(
     encoding: Option<&str>,
     body: &'a [u8],
 ) -> Result<Cow<'a, [u8]>, &'static str> {
-    const LIMIT: usize = hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES;
+    const LIMIT: usize = crate::http::MAX_FETCH_REQUEST_BODY_BYTES;
     let decode = |reader: &mut dyn Read| {
         hellas_private::read_bounded(reader, LIMIT).map_err(|error| {
             if error

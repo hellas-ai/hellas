@@ -1,9 +1,10 @@
 //! Body-free decision events. The host's configured log sink owns their retention;
 //! successful mutations retain their separate atomic journal audit records.
 use crate::work_store::grant::NodeStoreError;
+use hellas_admission::Revision;
 use hellas_auth::authority::{
     AuthenticatedCaller, AuthorityError, AuthorityId, AuthorityState, CallerRecord, CredentialId,
-    GrantId, Revision, UnixMillis,
+    GrantId, UnixMillis,
 };
 use hellas_rpc::pb::work::{GrantRefusalCode, WorkRefused};
 

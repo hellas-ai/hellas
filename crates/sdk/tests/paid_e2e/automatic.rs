@@ -279,7 +279,7 @@ fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantP
     .remove(0);
     http.name = "http".into();
     let mut template = hellas_authority::test_support::chat_resource("https://provider.fixture", 4);
-    template.dialect = hellas_authority::model::grant::resource::Dialect::None;
+    template.dialect = hellas_fetch::dialect::Dialect::None;
     hellas_authority::test_support::use_http(&mut http, template);
     vec![compute, http]
 }
@@ -561,7 +561,7 @@ impl Provider {
                 &caller,
                 auth::GrantId([0; 16]),
                 hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {
-                    expected_revision: auth::Revision(revision),
+                    expected_revision: hellas_admission::Revision(revision),
                     policy: Box::new(policy),
                 },
             )
@@ -2107,7 +2107,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             .unwrap()
             .unwrap()
             .revision,
-        auth::Revision(3)
+        hellas_admission::Revision(3)
     );
     assert_eq!(
         granted(

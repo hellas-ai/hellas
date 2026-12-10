@@ -5,7 +5,8 @@ use arc_swap::ArcSwap;
 use axum::{Router, extract::Request, response::Response};
 use commonware_runtime::Supervisor as _;
 use futures::FutureExt;
-use hellas_auth::authority::{AuthenticatedCaller, AuthenticatedSession, GrantId, Revision};
+use hellas_admission::Revision;
+use hellas_auth::authority::{AuthenticatedCaller, AuthenticatedSession, GrantId};
 use hellas_authority::{model::grant::configuration::ConfigurationDocument, node::NodeCoordinator};
 use hellas_gateway::{
     WorkExecutionBackend,

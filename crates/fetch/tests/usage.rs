@@ -1,4 +1,5 @@
-use hellas_authority::model::http_usage::*;
+use hellas_fetch::dialect::Dialect;
+use hellas_fetch::usage::*;
 use std::io::Write;
 fn counts(input: u64, output: u64) -> StrictUsage {
     StrictUsage {

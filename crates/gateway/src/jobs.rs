@@ -62,7 +62,7 @@ pub struct Info {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     Revision {
-        revision: hellas_auth::authority::Revision,
+        revision: hellas_admission::Revision,
     },
     Backend {
         id: String,

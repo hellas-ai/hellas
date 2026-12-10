@@ -59,10 +59,10 @@ const MAX_COMPUTE_JOB_RAM: usize = 64 << 20;
 /// sign (which holds a Responses answer at the protocol's event limit), and
 /// its transient RAM (see [`fetch_transient_ram`]).
 const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
-    hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+    hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
 ) as usize
     + hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
-    + hellas_rpc::json::parsed_json_bytes(hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES)
+    + hellas_fetch::json::parsed_json_bytes(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES)
     + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES;
 /// RAM a running Fetch job needs besides its input and spool: its request
 /// parsed at the body limit and the upstream stream buffer.
@@ -74,7 +74,7 @@ fn fetch_transient_ram(
         .candidates_for(manifest)
         .filter_map(|admission| match admission {
             hellas_rpc::protocol::invocation::Admission::Fetch { admission } => Some(
-                hellas_rpc::json::parsed_json_bytes(
+                hellas_fetch::json::parsed_json_bytes(
                     admission.limits.max_request_body_bytes as usize,
                 ) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES,
             ),

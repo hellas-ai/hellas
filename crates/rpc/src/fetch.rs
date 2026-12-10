@@ -7,6 +7,7 @@ use crate::{
     verify_input_event_envelopes,
 };
 use hellas_auth::{ProducerSigningKey, PublicKey};
+use hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES;
 use k256::elliptic_curve::Generate as _;
 
 const INPUT_CANONICALIZATION: &[u8] = b"hellas.fetch.input.v3";
@@ -41,15 +42,6 @@ const UPSTREAM_BYTES_PER_EVENT: usize = 512;
 /// response: enough for the largest event count. It is part of the driver
 /// contract, so changing it needs a new driver identity.
 pub const MAX_FETCH_STREAM_BYTES: usize = MAX_FETCH_OUTPUT_EVENTS * UPSTREAM_BYTES_PER_EVENT;
-
-/// Maximum UTF-8 JSON bytes in the signed Fetch `request.body` event.
-///
-/// This is checked before callers allocate/sign a transcript and again after
-/// verifiers authenticate it, so every Fetch implementation shares the same
-/// v0.0.1 admission bound. It fits a coding agent's request near a 272k-token
-/// context (history, encrypted reasoning and tool output); each resource signs
-/// its own lower limit. Every other request-size bound derives from it.
-pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// What a prepared Fetch invocation adds to its body: signatures, route,
 /// manifest, contract and the canonical invocation policy.
@@ -356,7 +348,8 @@ fn validate_service_method(service: &[u8], method: &[u8]) -> Result<(), FetchPro
 }
 
 fn validate_json(field: &'static str, bytes: &[u8]) -> Result<(), FetchProtocolError> {
-    crate::json::valid_json(bytes).map_err(|source| FetchProtocolError::Json { field, source })
+    hellas_fetch::json::valid_json(bytes)
+        .map_err(|source| FetchProtocolError::Json { field, source })
 }
 
 fn expect_input_event(
@@ -442,7 +435,7 @@ pub enum FetchProtocolError {
     Json {
         field: &'static str,
         #[source]
-        source: crate::json::JsonError,
+        source: hellas_fetch::json::JsonError,
     },
     #[error("fetch stream verification failed: {0}")]
     Stream(#[from] StreamVerifyError),

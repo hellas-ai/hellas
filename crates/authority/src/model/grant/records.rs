@@ -108,7 +108,7 @@ pub struct GrantPolicy {
     pub invocation_policy: InvocationPolicy,
     pub http: Option<super::resource::HttpResource>,
     pub responses: Option<hellas_rpc::protocol::invocation::responses::ResponsesResource>,
-    pub pricing: super::pricing::Pricing,
+    pub pricing: hellas_admission::Pricing,
 }
 impl GrantPolicy {
     /// The paid channel signs only its invocation policy. Include the same
@@ -268,7 +268,7 @@ impl GrantPolicy {
                     || self
                         .http
                         .as_ref()
-                        .is_some_and(|r| r.dialect != super::resource::Dialect::None)
+                        .is_some_and(|r| r.dialect != hellas_fetch::dialect::Dialect::None)
             }
             Meter::DeviceMillis | Meter::UsdMicros => false,
         }

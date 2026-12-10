@@ -5,7 +5,8 @@ use super::{
     budget::{BudgetDef, BudgetNode, Limit},
     records::{GrantError, GrantPolicy, MAX_WORK_POLICIES},
 };
-use hellas_auth::authority::{ResourceId, Revision};
+use hellas_admission::Revision;
+use hellas_auth::authority::ResourceId;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU16};
 

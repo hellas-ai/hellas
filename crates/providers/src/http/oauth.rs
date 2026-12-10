@@ -28,7 +28,7 @@ pub struct OAuthRefresh {
     pub scope: Option<String>,
     /// Trust roots for the token endpoint; public WebPKI by default.
     #[serde(default)]
-    pub trust_roots: Option<hellas_rpc::HttpTrustRoots>,
+    pub trust_roots: Option<hellas_fetch::HttpTrustRoots>,
 }
 
 type Client = oauth2::basic::BasicClient<
@@ -58,10 +58,10 @@ impl OAuthRefresh {
     pub(super) fn refresher(self) -> Result<Refresher, FetchProviderError> {
         let token_url =
             oauth2::TokenUrl::new(self.token_url).map_err(|_| fault("invalid token URL"))?;
-        let tls = super::tls::config(&hellas_rpc::HttpTls {
+        let tls = super::tls::config(&hellas_fetch::HttpTls {
             roots: self
                 .trust_roots
-                .unwrap_or(hellas_rpc::HttpTrustRoots::WebPki),
+                .unwrap_or(hellas_fetch::HttpTrustRoots::WebPki),
             spki_sha256: vec![],
         })
         .map_err(fault)?;

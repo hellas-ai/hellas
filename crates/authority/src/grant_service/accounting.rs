@@ -3,10 +3,12 @@ use crate::model::grant::{
     budget::{Charge, Meter, UsageObservation},
     records::GrantPolicy,
 };
-use crate::model::http_usage::{Dialect, Mode, UsageDecoder};
 use crate::work_store::grant::store::unverified_charge;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+use hellas_fetch::dialect::Dialect;
+use hellas_fetch::http::HttpResponseEvent;
+use hellas_fetch::usage::{Mode, UsageDecoder};
+use hellas_rpc::output::{AdaptorEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
 /// `reserved` is what admission reserved for the job.
@@ -107,8 +109,7 @@ pub(super) fn usage(
     let Ok(signed) = hellas_rpc::fetch::verify_input_events(&signed_events) else {
         return UsageObservation::Unknown;
     };
-    let Ok(request) = hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
-    else {
+    let Ok(request) = hellas_fetch::http::HttpFetchRequest::decode(signed.body.as_bytes()) else {
         return UsageObservation::Unknown;
     };
     if matches!(request.method.as_str(), "GET" | "HEAD")
@@ -241,8 +242,8 @@ fn failed_status(output: &InvocationOutput) -> Option<u16> {
 mod tests {
     use super::*;
     use crate::model::grant::budget::Usage;
+    use hellas_fetch::http::HttpFetchRequest;
     use hellas_rpc::Assurance;
-    use hellas_rpc::http_fetch::HttpFetchRequest;
 
     fn transcript(usage: Option<hellas_rpc::output::Usage>) -> InvocationOutput {
         let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
@@ -334,7 +335,7 @@ mod tests {
         request.max_response_bytes = 1;
         assert_eq!(
             http.http.as_ref().unwrap().matches(&request),
-            Err(hellas_rpc::protocol::invocation::fetch::TemplateError::ResponseCap)
+            Err(hellas_fetch::template::TemplateError::ResponseCap)
         );
     }
 
@@ -434,8 +435,8 @@ mod tests {
             method: "POST".into(),
             headers: vec![],
             body_base64: STANDARD.encode(br#"{"max_tokens":8}"#),
-            tls: Some(hellas_rpc::HttpTls {
-                roots: hellas_rpc::HttpTrustRoots::WebPki,
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
                 spki_sha256: vec![],
             }),
             max_response_bytes: 4096,
@@ -528,7 +529,7 @@ mod tests {
         let mut policy = crate::test_support::policy();
         let mut resource = crate::test_support::chat_resource("https://anthropic.test", 8);
         resource.paths = vec!["/v1/messages".into()];
-        resource.dialect = crate::model::grant::resource::Dialect::AnthropicMessages;
+        resource.dialect = hellas_fetch::dialect::Dialect::AnthropicMessages;
         crate::test_support::use_http(&mut policy, resource);
         let (input, key) = http_request(&policy, "https://anthropic.test/v1/messages");
         let event =

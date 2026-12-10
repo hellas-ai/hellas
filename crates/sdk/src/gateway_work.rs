@@ -8,11 +8,11 @@ use crate::job::{Job, JobError, JobInput};
 use futures::{future::BoxFuture, stream::BoxStream};
 use hellas_authority::model::grant::records::GrantPolicy;
 use hellas_authority::model::grant::resource::HttpResource;
+use hellas_fetch::http::HttpFetchRequest;
 use hellas_gateway::{
     ComputeEvent, PaymentRequired, WorkEvent, WorkExecutionBackend, WorkFetchRequest,
     WorkGatewayBusy, WorkGatewayError, WorkOutputStream, WorkShutdownError,
 };
-use hellas_rpc::http_fetch::HttpFetchRequest;
 use hellas_rpc::output::OutputEvent;
 use hellas_rpc::protocol::invocation::output::{ArtifactChunk, ArtifactPrefix, InvocationOutput};
 use hellas_rpc::protocol::invocation::responses::ResponsesResource;
@@ -997,7 +997,7 @@ fn seller(
     http: &hellas_authority::model::grant::resource::HttpResource,
 ) -> Option<(hellas_adaptors::seller::Seller, &'static str)> {
     use hellas_adaptors::seller::{Dialect, Quirks, Seller};
-    use hellas_authority::model::grant::resource::{Dialect as Declared, Quirk};
+    use hellas_fetch::dialect::{Dialect as Declared, Quirk};
     let (dialect, suffix) = match http.dialect {
         Declared::None => return None,
         Declared::OpenaiChat => (Dialect::OpenaiChat, "/chat/completions"),

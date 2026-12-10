@@ -163,7 +163,7 @@ impl OfferHost {
                             allowed_hosts: vec!["localhost".into()],
                             allow_private_addresses: true,
                             credentials: vec![Credential {
-                                trust_roots: hellas_rpc::HttpTrustRoots::Certificates {
+                                trust_roots: hellas_fetch::HttpTrustRoots::Certificates {
                                     der_base64: vec![https.root_der.clone()],
                                 },
                                 allowed_origins: vec![https.origin.clone()],
@@ -215,7 +215,7 @@ impl OfferHost {
                 &caller,
                 root_grant,
                 hellas_authority::model::grant::configuration::ConfigurationDocument {
-                    revision: hellas_auth::authority::Revision(0),
+                    revision: hellas_admission::Revision(0),
                     document: serde_json::to_string(&echo).unwrap(),
                     secrets,
                 },
@@ -1072,7 +1072,7 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     else {
         panic!()
     };
-    assert_eq!(current.revision, auth::Revision(1));
+    assert_eq!(current.revision, hellas_admission::Revision(1));
     // Resume after the allowance was paused, and revise limits and max job on
     // the same identifiers rather than creating fresh counters.
     admin(
@@ -1121,7 +1121,7 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     else {
         panic!()
     };
-    assert_eq!(current.revision, auth::Revision(3));
+    assert_eq!(current.revision, hellas_admission::Revision(3));
     let WorkControlReply::Budget { definition, .. } = admin(
         &host.provider,
         &host.provider_profile,
@@ -1134,7 +1134,7 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     else {
         panic!()
     };
-    assert_eq!(definition.revision, auth::Revision(2));
+    assert_eq!(definition.revision, hellas_admission::Revision(2));
     let total = definition
         .limits
         .iter()
@@ -1184,13 +1184,13 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     assert_eq!(access.offers[0].offer().grant.id, allowance);
     // The access file works directly through the CLI, without an HTTP
     // gateway or any chain funding. Retry must not consume it twice.
-    let request = hellas_rpc::http_fetch::HttpFetchRequest {
+    let request = hellas_fetch::http::HttpFetchRequest {
         url: format!("{}/v1/chat/completions", host.https.origin),
         method: "POST".into(),
         headers: vec![("content-type".into(), "application/json".into())],
         body_base64: STANDARD.encode(br#"{"model":"m","messages":[],"max_tokens":8}"#),
-        tls: Some(hellas_rpc::HttpTls {
-            roots: hellas_rpc::HttpTrustRoots::Certificates {
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::Certificates {
                 der_base64: vec![host.https.root_der.clone()],
             },
             spki_sha256: vec![],
@@ -1265,7 +1265,7 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     let hellas_sdk::job::JobInput::Fetch { request, .. } = &mut changed_input else {
         unreachable!()
     };
-    let mut changed_request: hellas_rpc::http_fetch::HttpFetchRequest =
+    let mut changed_request: hellas_fetch::http::HttpFetchRequest =
         serde_json::from_slice(request).unwrap();
     changed_request.body_base64 = STANDARD.encode(br#"{"model":"m","messages":[],"max_tokens":7}"#);
     *request = serde_json::to_vec(&changed_request).unwrap();
