@@ -5,6 +5,53 @@ use hellas_private::Durability::Crash;
 use hellas_private::StoreLocation;
 
 #[test]
+fn a_mixed_quote_signs_the_requested_http_product() {
+    use hellas_rpc::{
+        FetchContract,
+        fetch::FetchTarget,
+        protocol::invocation::{Admission, fetch::FetchRoutePolicy},
+    };
+    let grant = hellas_authority::test_support::policy();
+    let request = hellas_authority::test_support::http_body(
+        grant.http().unwrap(),
+        hellas_authority::test_support::PROPOSAL_BODY,
+    );
+    let mut policy = grant.invocation_policy;
+    let Admission::Fetch { mut admission } = policy.admissions[0].clone() else {
+        unreachable!()
+    };
+    admission.resource = None;
+    admission.route = FetchRoutePolicy::open_fetch(false, Vec::new());
+    policy.admissions.push(Admission::Fetch { admission });
+    for (id, expected) in [
+        (None, FetchTarget::Generic),
+        (
+            Some(grant.resource),
+            FetchTarget::Resource {
+                resource: grant.resource,
+                operation: 0,
+            },
+        ),
+    ] {
+        let job = quoted_fetch_job(
+            &policy,
+            &FetchContract::http().unwrap(),
+            request.clone(),
+            id,
+            false,
+            20,
+            Assurance::ProducerSigned,
+        )
+        .unwrap();
+        let JobInput::Fetch { target, .. } = job.input() else {
+            unreachable!()
+        };
+        assert_eq!(*target, expected);
+        job.input().admits(&policy, false).unwrap();
+    }
+}
+
+#[test]
 fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
     let base = ["hellas", "transact", "--job", "job"];
     let grant = ["--access", "shared.access"];
@@ -72,6 +119,7 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
 fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
     let request = fetch_args(&[]).request().unwrap();
     let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),
@@ -290,6 +338,7 @@ async fn helper_and_hand_written_folder_produce_identical_signed_input() {
     let request = args.request().unwrap();
     let contract = hellas_rpc::FetchContract::http().unwrap();
     let helper = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         contract.clone(),
         "http".into(),
@@ -320,6 +369,7 @@ adaptor = "{}"
 [payment]
 price = 20
 [fetch]
+target = "generic"
 contract = "contract.json"
 service = "http"
 method = "request"
@@ -403,6 +453,7 @@ fn fetch_body_and_headers_are_bounded_and_validated_before_signing() {
 fn output_claims_only_provider_signature_and_job_binding() {
     let args = fetch_args(&[]);
     let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),

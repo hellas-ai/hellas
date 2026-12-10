@@ -22,15 +22,18 @@ and egress without an account applies only payment and quota.
 | 8 | 400, 409, 413, 415, 422 | request fee | yes | none |
 | 9 | 403 | zero | no | account-model |
 | 10 | 404 or other unlisted status | zero | no | account-model |
-| 11 | metered 2xx with a vendor terminal and valid usage | usage if billable | yes | none if billable |
+| 11 | metered 2xx with a vendor terminal and valid usage | usage if billable | yes | by vendor code |
 | 12 | metered 2xx cut before its vendor terminal | prefix usage | yes | account-model |
 | 13 | metered 2xx with invalid usage | zero | yes | fault |
-| 14 | request-priced 1xx, 2xx or 3xx | request fee | yes | none |
+| 14 | request-priced 2xx or 3xx | request fee | yes | none |
 
-A caller limit with valid reported usage pays that usage; without it, the
-request fee. A metered 2xx is cut when its stream ends before the profile's
+A terminal with valid usage records a model block only for a recognised model, server or rate-limit error. A non-billable terminal alone has no health effect.
+
+A caller limit pays billable terminal usage or valid prefix usage. Otherwise
+it pays the request fee. A metered 2xx is cut when its stream ends before the profile's
 terminal; only complete, ordered usage reports before the cut are billed.
 Usage that is missing, repeated, malformed or over its bound at a terminal
 is an accounting fault: it pays nothing and counts against the grant's
-unverified allowance. The seller signs every end-to-end response header
-except cookie, credential, account and private Hellas fields. Connection options and hop-by-hop fields are excluded. Content-Length can describe the representation on HEAD or 304.
+unverified allowance. The seller signs response fields on the operation's
+allowlist. Generic egress attests Content-Type, Content-Encoding, Retry-After,
+and Content-Length for HEAD or 304. Credential and connection fields are private.

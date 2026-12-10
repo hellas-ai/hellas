@@ -33,6 +33,7 @@ pub const CREDENTIAL_HEADERS: &[&str] = &[
     "openai-organization",
     "openai-project",
     "chatgpt-account-id",
+    "anthropic-organization-id",
 ];
 pub fn credential_header(name: &str) -> bool {
     CREDENTIAL_HEADERS
@@ -40,32 +41,51 @@ pub fn credential_header(name: &str) -> bool {
         .any(|header| name.eq_ignore_ascii_case(header))
 }
 
-/// Response headers a seller never signs: hop-by-hop headers describe its own
-/// connection, and cookies belong to the vendor account it used.
-pub const UNSIGNED_RESPONSE_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "set-cookie",
-    "set-cookie2",
+/// Public response metadata of the generic HTTP product.
+pub const PUBLIC_RESPONSE_HEADERS: &[&str] = &[
+    "content-type",
+    "content-encoding",
+    "content-length",
+    "retry-after",
 ];
+
+pub fn attested_header(
+    name: &str,
+    allowed: Option<&[String]>,
+    private: &[String],
+    connection: &[&str],
+) -> bool {
+    allowed.map_or_else(
+        || PUBLIC_RESPONSE_HEADERS.contains(&name),
+        |names| names.iter().any(|n| n == name),
+    ) && public_header(name, private, connection)
+}
 
 /// Whether a response field may be attested. Connection options are taken
 /// from the original head, before its Connection fields are removed.
-pub fn attested_header(name: &str, private: &[String], connection: &[&str]) -> bool {
-    !UNSIGNED_RESPONSE_HEADERS.contains(&name)
+pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
+    (name == "content-length" || !crate::resource::reserved_header(name))
+        && !matches!(name, "set-cookie" | "set-cookie2")
         && !credential_header(name)
-        && !name.starts_with("x-hellas-")
         && !private.iter().any(|header| header == name)
         && !connection
             .iter()
             .any(|option| name.eq_ignore_ascii_case(option.trim()))
+}
+
+pub fn check_attested_headers(
+    headers: &[(String, String)],
+    allowed: Option<&[String]>,
+    private: &[String],
+) -> Result<(), HttpRequestError> {
+    check_headers(headers, false)?;
+    if headers
+        .iter()
+        .any(|(name, _)| !attested_header(name, allowed, private, &[]))
+    {
+        return Err(HttpRequestError("unapproved Fetch response header"));
+    }
+    Ok(())
 }
 
 pub fn check_signed_headers(
@@ -75,7 +95,7 @@ pub fn check_signed_headers(
     check_headers(headers, false)?;
     if headers
         .iter()
-        .any(|(name, _)| !attested_header(name, private, &[]))
+        .any(|(name, _)| !public_header(name, private, &[]))
     {
         return Err(HttpRequestError(
             "private or connection-specific response header",

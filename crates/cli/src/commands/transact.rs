@@ -275,6 +275,9 @@ pub(super) struct TargetArgs {
 #[derive(Debug, Args)]
 pub struct FetchArgs {
     url: String,
+    /// Buy the named resource operation when the offer also sells generic HTTP.
+    #[arg(long)]
+    fetch_resource: Option<ResourceId>,
     #[command(flatten)]
     client: ClientArgs,
     /// Pay the provider named by --provider its quoted price per job, at most MAX.
@@ -994,7 +997,7 @@ fn present_job(
 }
 
 pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
-    let mut request = args.request()?;
+    let request = args.request()?;
     let contract = args.contract()?;
     let assurance = args.client.assurance.unwrap_or_default();
     let target = args.target;
@@ -1013,38 +1016,13 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
             .await?;
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
-            let admission = policy
-                .admissions
-                .iter()
-                .find_map(|a| match a {
-                    hellas_rpc::protocol::invocation::Admission::Fetch { admission }
-                        if admission.contract == contract =>
-                    {
-                        Some(admission)
-                    }
-                    _ => None,
-                })
-                .context("provider does not admit the named contract. Nothing was paid.")?;
-            let (service, method) = match &admission.route {
-                hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::OpenFetch { .. } => {
-                    ("http".into(), "request".into())
-                }
-                hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::SealedRoute {
-                    service,
-                    method,
-                } => (service.clone(), method.clone()),
-            };
-            if args.max_response_bytes.is_none() {
-                request.max_response_bytes = (policy.limits.max_output_bytes / 4 * 3)
-                    .min(u64::from(hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES))
-                    as u32;
-            }
-            let mut job = Job::fetch(
+            let mut job = quoted_fetch_job(
+                &policy,
+                &contract,
+                request,
+                args.fetch_resource,
+                args.max_response_bytes.is_none(),
                 price,
-                contract.clone(),
-                service,
-                method,
-                serde_json::to_vec(&request)?,
                 assurance,
             )?;
             job.require_apple_app_id = args.client.require_apple_app_id.clone();
@@ -1087,6 +1065,74 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
     .await
 }
 
+fn quoted_fetch_job(
+    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+    contract: &hellas_rpc::FetchContract,
+    mut request: hellas_fetch::http::HttpFetchRequest,
+    resource: Option<ResourceId>,
+    default_cap: bool,
+    price: u64,
+    assurance: Assurance,
+) -> super::CliResult<Job> {
+    let candidates = policy.admissions.iter().filter_map(|a| match a {
+        hellas_rpc::protocol::invocation::Admission::Fetch { admission }
+            if &admission.contract == contract =>
+        {
+            Some(admission)
+        }
+        _ => None,
+    });
+    let mut matching = candidates
+        .clone()
+        .filter(|a| a.resource.as_ref().map(|r| r.resource) == resource);
+    let admission = match matching.next() {
+        Some(a) if matching.next().is_none() => a,
+        None if resource.is_none() && candidates.clone().count() == 1 => candidates
+            .clone()
+            .next()
+            .context("missing Fetch admission")?,
+        _ => bail!(
+            "the offer must name one matching Fetch product; specify its --fetch-resource when required"
+        ),
+    };
+    let (service, method) = match &admission.route {
+        hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::OpenFetch { .. } => {
+            ("http".into(), "request".into())
+        }
+        hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::SealedRoute {
+            service,
+            method,
+        } => (service.clone(), method.clone()),
+    };
+    let product = if let Some(binding) = &admission.resource {
+        let (operation, terms) = binding.terms.route(&request)?;
+        if default_cap {
+            request.max_response_bytes = terms.max_response_bytes;
+        }
+        binding.terms.prepare(&mut request)?;
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: binding.resource,
+            operation,
+        }
+    } else {
+        if default_cap {
+            request.max_response_bytes = (policy.limits.max_output_bytes / 4 * 3)
+                .min(u64::from(hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES))
+                as u32;
+        }
+        hellas_rpc::fetch::FetchTarget::Generic
+    };
+    Job::fetch(
+        product,
+        price,
+        contract.clone(),
+        service,
+        method,
+        serde_json::to_vec(&request)?,
+        assurance,
+    )
+    .map_err(Into::into)
+}
 impl FetchArgs {
     /// The named HTTPS contract; checked before any provider is contacted.
     fn contract(&self) -> super::CliResult<hellas_rpc::FetchContract> {
@@ -1164,14 +1210,13 @@ impl FetchArgs {
 }
 
 fn is_https(job: &Job) -> bool {
-    matches!(job.input(), JobInput::Fetch { contract, .. } if contract.schema() == hellas_rpc::FetchSchema::HttpV1)
+    matches!(job.input(), JobInput::Fetch { .. })
 }
 
 fn http_body(job: &Job, completed: &Completed) -> super::CliResult<Vec<u8>> {
     let JobInput::Fetch { request, .. } = job.input() else {
         bail!("not an HTTPS Fetch job");
     };
-    ensure!(is_https(job), "not an HTTPS Fetch contract");
     let request = hellas_fetch::http::HttpFetchRequest::decode(request)?;
     let output = hellas_rpc::protocol::invocation::fetch::decode_output(
         &completed.output,

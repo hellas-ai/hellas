@@ -435,12 +435,15 @@ adaptor = "http-0.0.1"
 price = 20
 
 [fetch]
+target = "generic"
 contract = "contract.json"
 service = "http"
 method = "request"
 request = "request.json"
 assurance = "producer-signed"
 ```
+
+For a bound operation, set `target = { resource = { resource = "RESOURCE_ID", operation = 0 } }` with its index in the signed policy. The target is included in the signed transcript and saved job identity.
 
 Use the exact evaluator/adaptor pair from the contract's manifest. The Fetch
 helper requires `--contract`: `http`, the HTTPS contract built into this

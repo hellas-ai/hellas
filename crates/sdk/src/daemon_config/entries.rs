@@ -50,12 +50,7 @@ impl Document {
             operation.max_request_body_bytes > 0
                 && (operation.models.is_some()
                     || operation.metered()
-                    || !operation.formats.is_empty()
-                    || (operation.method == "POST"
-                        && matches!(
-                            crate::gateway_work::http_route_path(&operation.path),
-                            "/v1/chat/completions" | "/v1/responses" | "/v1/completions"
-                        )))
+                    || !operation.formats.is_empty())
         };
         if !resource.operations.iter().any(model_bearing) {
             return Err("upstream has no model-bearing operation".into());
@@ -65,9 +60,13 @@ impl Document {
             .iter_mut()
             .filter(|op| model_bearing(op))
         {
-            let models = operation.models.get_or_insert_with(Vec::new);
-            if !models.iter().any(|known| known == model) {
-                models.push(model.into());
+            match &mut operation.models {
+                Some(hellas_fetch::resource::ModelPolicy::Only(models)) => {
+                    if !models.iter().any(|known| known == model) {
+                        models.push(model.into());
+                    }
+                }
+                _ => operation.models = Some(vec![model.into()].into()),
             }
         }
         let routes = resource
@@ -181,6 +180,7 @@ impl Upstream {
                     hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES as u32,
                     &["content-type", "accept"],
                 );
+                operation.models = Some(hellas_fetch::resource::ModelPolicy::Any);
                 operation.replace = vec!["authorization".into()];
                 operation
             })

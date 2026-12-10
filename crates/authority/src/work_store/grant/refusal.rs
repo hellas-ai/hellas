@@ -154,7 +154,8 @@ impl From<&NodeStoreError> for WorkRefused {
                 TemplateError::Model
                 | TemplateError::BodyCap
                 | TemplateError::Fixed(_)
-                | TemplateError::FeeBearingTool(_) => C::OutOfScope,
+                | TemplateError::FeeBearingTool(_)
+                | TemplateError::AudioOutput => C::OutOfScope,
                 TemplateError::Origin => C::Origin,
                 TemplateError::PathMethod => C::PathMethod,
                 TemplateError::Tls => C::Tls,

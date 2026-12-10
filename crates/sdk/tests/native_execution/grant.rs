@@ -236,6 +236,10 @@ async fn local_grant_session_executes_without_http() {
         br#"{"model":"fixture","input":"fixture","max_tokens":8}"#,
     );
     let input = hellas_sdk::job::JobInput::Fetch {
+        target: hellas_rpc::fetch::FetchTarget::Resource {
+            resource: grant.policies[0].resource,
+            operation: 0,
+        },
         contract: hellas_rpc::FetchContract::http().unwrap(),
         service: "http".into(),
         method: "fetch".into(),
@@ -565,6 +569,7 @@ fn attempt_identity_and_exclusive_lock_are_enforced() {
         .as_ref()
         .map_or_else(|| root.path().join("attempt"), std::path::PathBuf::from);
     let input = hellas_sdk::job::JobInput::Fetch {
+        target: hellas_rpc::fetch::FetchTarget::Generic,
         contract: hellas_rpc::FetchContract::http().unwrap(),
         service: "fixture".into(),
         method: "responses".into(),

@@ -220,11 +220,10 @@ impl Document {
             ) = (&old_backend.kind, &mut backend.kind)
             {
                 for (old_op, new_op) in before.operations.iter().zip(&mut after.operations) {
-                    if let Some(published) = &new_op.models
+                    if let Some(published) = new_op.listed_models()
                         && !published.is_empty()
                         && old_op
-                            .models
-                            .as_deref()
+                            .listed_models()
                             .unwrap_or_default()
                             .iter()
                             .all(|m| published.contains(m))

@@ -4,7 +4,7 @@ pub mod commitment;
 pub mod content;
 pub mod digest;
 pub mod fetch_contract;
-pub use fetch_contract::{FETCH_EVALUATOR, FetchContract, FetchEgress, FetchSchema};
+pub use fetch_contract::{FETCH_EVALUATOR, FetchContract};
 pub mod identity;
 pub mod invocation;
 pub mod manifest;

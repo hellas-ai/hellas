@@ -307,11 +307,12 @@ impl PreparedInvocation {
         events: &[OutputEventEnvelope],
     ) -> Result<VerifiedOutput, CanonicalDecodeError> {
         self.validate()?;
+        let mut _operation = None;
         let matching = if let Some(selected) = capture.fetch {
             if selected.input != self.request.input {
                 return Err(error("Fetch admission input mismatch"));
             }
-            selected.resolve(policy)?;
+            _operation = selected.resolve(policy)?.1;
             vec![&policy.admissions[selected.admission]]
         } else if capture.capacity_domain == CapacityDomain::Gpu {
             policy.candidates_for(self.manifest()).collect()
@@ -362,6 +363,7 @@ impl PreparedInvocation {
                             super::fetch::validate_output(
                                 self,
                                 _admission,
+                                _operation.map(|op| op.response_headers.as_slice()),
                                 policy.limits.max_output_bytes,
                                 provider,
                                 &output,
@@ -370,6 +372,7 @@ impl PreparedInvocation {
                             super::fetch::validate_failed_output(
                                 self,
                                 _admission,
+                                _operation.map(|op| op.response_headers.as_slice()),
                                 policy.limits.max_output_bytes,
                                 &output,
                             )

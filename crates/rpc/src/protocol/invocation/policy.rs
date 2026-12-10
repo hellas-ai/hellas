@@ -181,6 +181,14 @@ impl InvocationPolicy {
         let mut seen = BTreeSet::new();
         for admission in &self.admissions {
             admission.validate()?;
+            if let Admission::Fetch { admission } = admission
+                && let Some(binding) = &admission.resource
+                && binding.terms.operations.iter().any(|op| {
+                    u64::from(op.max_response_bytes) > self.limits.max_output_bytes / 4 * 3
+                })
+            {
+                return Err(error("Fetch response bound exceeds deliverable output"));
+            }
             if !seen.insert(encode(admission)?) {
                 return Err(error("duplicate invocation admission"));
             }

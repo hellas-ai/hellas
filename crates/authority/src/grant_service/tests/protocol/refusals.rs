@@ -30,7 +30,7 @@ impl Case {
     async fn arrange(self, path: &std::path::Path) -> RefusalWorld {
         let mut resource = chat_resource("https://glm.test", 8);
         if self == Self::Model {
-            resource.operations[0].models = Some(vec!["allowed".into()]);
+            resource.operations[0].models = Some(vec!["allowed".into()].into());
         }
         let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
         use_http(&mut allowance.definition.policies[0], resource.clone());
@@ -109,6 +109,10 @@ impl Case {
                 }
                 let contract = hellas_rpc::FetchContract::http().unwrap();
                 let events = hellas_rpc::fetch::build_input_events_with_retention(
+                    hellas_rpc::fetch::FetchTarget::Resource {
+                        resource: request.authorization.resource_id,
+                        operation: 0,
+                    },
                     "http",
                     "fetch",
                     &serde_json::to_vec(&http).unwrap(),

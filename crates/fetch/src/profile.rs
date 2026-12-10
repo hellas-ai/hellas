@@ -117,9 +117,13 @@ impl Profile {
     }
 
     pub(crate) fn validate(&self, operation: &Operation) -> Result<(), TemplateError> {
+        let rule = |name: &str| operation.headers.iter().find(|r| r.name == name);
+        if self.anthropic() && !rule("anthropic-version").is_some_and(|r| r.required &&
+            matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == [ANTHROPIC_VERSION])) {
+            return Err(TemplateError::Headers);
+        }
         match self.dialect() {
             Some(dialect) => {
-                let rule = |name: &str| operation.headers.iter().find(|rule| rule.name == name);
                 if !rule("accept-encoding").is_some_and(|r| r.required &&
                     matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"]))
                     || rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
@@ -164,6 +168,14 @@ impl Profile {
             Dialect::AnthropicMessages => check_messages_tools(request)?,
             Dialect::OpenaiChat => {
                 check_fixed(request, false).map_err(TemplateError::Fixed)?;
+                if request.contains_key("audio")
+                    || request.get("modalities").is_some_and(|v| {
+                        !v.as_array()
+                            .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("text"))
+                    })
+                {
+                    return Err(TemplateError::AudioOutput);
+                }
                 if request
                     .get("web_search_options")
                     .is_some_and(|v| !v.is_null())
@@ -452,33 +464,46 @@ fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateErro
 }
 
 /// What a vendor's error body says about the seller's account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VendorError {
+    AccountModel,
+    Credential,
     /// The account's quota or credit is used up.
     Quota,
-    /// The credential itself was refused.
-    Credential,
 }
 
 /// Reads a JSON error body under a generation profile. Only codes these
 /// vendors document count; anything else leaves the status to decide.
-pub fn vendor_error(dialect: Dialect, body: &[u8]) -> Option<VendorError> {
+#[cfg(test)]
+fn vendor_error(dialect: Dialect, status: u16, body: &[u8]) -> Option<VendorError> {
     let value = crate::json::unique_json(body).ok()?;
-    error_code(dialect, value.get("error")?)
+    error_code(dialect, status, value.get("error")?)
 }
 
-pub(crate) fn error_code(dialect: Dialect, error: &Value) -> Option<VendorError> {
+#[cfg(any(feature = "usage", test))]
+pub(crate) fn error_code(dialect: Dialect, status: u16, error: &Value) -> Option<VendorError> {
     let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
     match dialect {
         Dialect::AnthropicMessages => match text("type") {
             "authentication_error" => Some(VendorError::Credential),
-            "invalid_request_error" if text("message").contains("credit balance") => {
+            "billing_error" => Some(VendorError::Quota),
+            "overloaded_error" | "rate_limit_error" | "api_error" => {
+                Some(VendorError::AccountModel)
+            }
+            "invalid_request_error"
+                if status == 400
+                    && text("message")
+                        == "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." =>
+            {
                 Some(VendorError::Quota)
             }
             _ => None,
         },
         Dialect::OpenaiChat | Dialect::OpenaiResponses => match (text("code"), text("type")) {
             ("insufficient_quota", _) | (_, "insufficient_quota") => Some(VendorError::Quota),
+            ("rate_limit_exceeded" | "server_error" | "model_not_found", _) => {
+                Some(VendorError::AccountModel)
+            }
             ("invalid_api_key" | "account_deactivated", _) => Some(VendorError::Credential),
             _ => None,
         },
@@ -631,21 +656,27 @@ mod tests {
         assert_eq!(
             vendor_error(
                 Dialect::AnthropicMessages,
+                400,
                 anthropic("authentication_error", "invalid x-api-key").as_bytes()
             ),
             Some(VendorError::Credential)
         );
         let openai = |code: &str| json!({"error":{"code":code,"message":""}}).to_string();
         assert_eq!(
-            vendor_error(Dialect::OpenaiChat, openai("insufficient_quota").as_bytes()),
+            vendor_error(
+                Dialect::OpenaiChat,
+                400,
+                openai("insufficient_quota").as_bytes()
+            ),
             Some(VendorError::Quota)
         );
         assert_eq!(
             vendor_error(
                 Dialect::OpenaiChat,
+                400,
                 openai("rate_limit_exceeded").as_bytes()
             ),
-            None
+            Some(VendorError::AccountModel)
         );
     }
 }

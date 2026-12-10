@@ -169,7 +169,9 @@ admit it is refused. `--save-job DIR` writes a reusable
 [job folder](../../docs/jobs.md) for `hellas transact --job DIR`.
 
 Results contain one `Adaptor.Http.Head` event followed by base64 body events
-and a signed terminal. Hop-by-hop and framing headers (`connection`,
+and a signed terminal. Each bound operation lists the public response headers it
+attests. Generic egress allows Content-Type, Content-Encoding and Retry-After,
+plus Content-Length on HEAD or 304. Hop-by-hop and framing headers (`connection`,
 `transfer-encoding` and `content-length`) describe the provider's own
 connection, and `set-cookie` belongs to the vendor account, so none is part of
 the signed head. The provider also omits fields named by Connection and standard

@@ -13,8 +13,6 @@ use hellas_auth::authority::ResourceId;
 pub enum PaidResourceError {
     #[error("a paid Fetch offer must carry exactly its resource's current terms")]
     Mismatch,
-    #[error("a paid offer's response cap exceeds what its output bound can deliver")]
-    Undeliverable,
 }
 
 impl State {
@@ -47,12 +45,6 @@ impl State {
                 .find(|resource| resource.resource == binding.resource)
                 .filter(|resource| resource.invocation_policy == *paid)
                 .ok_or(PaidResourceError::Mismatch)?;
-            // Body events are base64, so three bytes of response take four.
-            if binding.terms.operations.iter().any(|operation| {
-                u64::from(operation.max_response_bytes) > paid.limits.max_output_bytes / 4 * 3
-            }) {
-                return Err(PaidResourceError::Undeliverable.into());
-            }
         }
         Ok(())
     }

@@ -544,6 +544,7 @@ mod tests {
         };
         let prepare = |policy: &InvocationPolicy| {
             let events = hellas_rpc::fetch::build_input_events_with_nonce(
+                hellas_rpc::fetch::FetchTarget::Generic,
                 "http",
                 "fetch",
                 BODY,

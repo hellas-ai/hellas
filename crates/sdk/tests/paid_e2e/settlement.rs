@@ -457,6 +457,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             }
             let mut case = paid_fixture(runtime).await;
             let job = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
                 hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),
@@ -1635,6 +1636,7 @@ fn cli_buys_a_paid_job_end_to_end() {
             std::fs::create_dir_all(&state).unwrap();
             let (passkey, chain_path) = write_cli_home(&case, &state);
             let job = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
                 hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),

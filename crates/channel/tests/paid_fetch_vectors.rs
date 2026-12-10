@@ -172,6 +172,7 @@ fn signed_input(
         )
         .unwrap();
     builder.push("request.body", body.to_vec()).unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     builder.finish().unwrap().0
 }
@@ -352,13 +353,13 @@ fn golden_fetch_invocation_digests_are_pinned() {
     ];
     let expected = [
         "00d2f4540d619b6d63b8b026b7bb71079dfdb00726696d82c1ebb0d96ceea936",
-        "bde99e0f3777e16c51cbe76d67c538345eb7376746c8bc8f25a5b76e121bce44",
-        "bd2d78f06f7f81787c6f74092cec48bd5d763b7f38ebd7f9474a87b12b1e115e",
-        "3955dae9bcfafa98110bd4d2918c9c1455c9f383b75f4d4057b266188d9127a2",
-        "68da42c9b9537c1427d22c8a95a59395ea2979b1ecc226e057790cb9eb8fc454",
+        "ab01875890fdb3865853aca14c29977d680b437f2ee6d49d6152272225326eb5",
+        "304da08e507e7a703c6cbabf4979097fb88b019a2bf6419788bda4775ecfe013",
+        "41dd1b2a2fec3f97f48b2eaf7669e729b99b5d30d18b33dab07a0d86fc139222",
+        "34a65e1ef1fb89b9ff9d04affed61d55c001a3ad013d63a0172a07bd80461146",
         "b9bb6975cafeac848f4feed81a0435fa9a7e3d589261a8e5ffd5da2d7307d5e4",
-        "532d434618b5a50089161e357e0348281acd766172e8b9a1c8c21cee5c4c0ad5",
-        "b857f4a53ac8d6eb86a6f75b0f4a96ca5694292bd223a24ca46ea2d9d5186dcc",
+        "415657cc979e531d5d25dfe2596166d5e0bd1db03391ee59babae5cb1aa5628d",
+        "70ba90f2893ff8ed03bd6cbf5e08a0a34ba3d5d040f877871f16c4dd4974fb82",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
@@ -542,6 +543,7 @@ fn request_caller_assurance_route_contract_and_retention_are_checked() {
         assert!(job::check_paid_input(&channel(), &auth, &policy, &input).is_err());
     }
     let retained = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         SERVICE,
         METHOD,
         REQUEST_BODY,
@@ -706,6 +708,7 @@ fn failed_terminals_are_authenticated_but_never_payable() {
 #[test]
 fn the_real_input_constructor_passes_the_whole_pipeline() {
     let events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         SERVICE,
         METHOD,
         REQUEST_BODY,

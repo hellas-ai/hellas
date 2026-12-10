@@ -154,6 +154,10 @@ impl Fixture {
     fn input(&self) -> PreparedInvocation {
         let contract = &hellas_rpc::FetchContract::http().unwrap();
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Resource {
+                resource: self.grant.policies[0].resource,
+                operation: 0,
+            },
             "http",
             "fetch",
             &request(),
@@ -265,6 +269,10 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
             delivery_deadline_ms: UnixMillis(live + 45_000),
         };
         let tracking_input = crate::job::JobInput::Fetch {
+            target: hellas_rpc::fetch::FetchTarget::Resource {
+                resource: a.resource_id,
+                operation: 0,
+            },
             contract: hellas_rpc::FetchContract::http().unwrap(),
             service: "http".into(),
             method: "fetch".into(),

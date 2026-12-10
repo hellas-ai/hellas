@@ -227,9 +227,10 @@ ordered list of at most 32. Each operation binds:
 | `queries` | Exact serialized queries; without any, a request has no query. |
 | `max_request_body_bytes`, `max_response_bytes` | Body and response caps. A request may ask for less response; a metered one must ask for exactly the cap, so it cannot cut usage off. |
 | `headers` | The only headers a request may carry, each at most once: `name`, `values` (`"any"`, `{"one_of":[…]}` or `{"list_of":[…]}`, a comma-separated list of allowed items each named once) and `required`. |
+| `response_headers` | Public response field names this operation can attest. |
 | `replace` | Headers the seller sets from its own credentials (at most eight). A request may not carry them. |
 | `formats`, `quirks` | The wire formats a buyer may encode the body in (`openai-chat`, `openai-responses`, `anthropic-messages`) and where the vendor departs from them (`no-namespaces`). They tell a buyer how to prepare a request; they do not change the bill. |
-| `models` | Exact model names a JSON body's `model` may name. |
+| `models` | `"any"` accepts a model name from an open catalogue. A list admits only its named models. |
 | `profile` | The seller's only vendor-aware reader of the exchange (below). Without one the operation is priced per request. |
 
 No two operations may admit the same request, so the final signed bytes match
@@ -247,7 +248,7 @@ A `profile` is a versioned name, tagged by `kind`:
 A generation profile's operation starts from one JSON `content-type`, an optional
 JSON or SSE `accept`, identity `accept-encoding` and, for Anthropic, the pinned
 `anthropic-version: 2023-06-01`; `anthropic-beta` stays absent unless the
-operation lists it. Every request must state its output cap (`max_output_tokens`
+operation lists each approved combination in `one_of`. For example, `["a,b","c"]` permits `b,a` and `c`. Every request must state its output cap (`max_output_tokens`
 for Responses; `max_tokens`, or an equal `max_completion_tokens`, for Chat and
 Messages), at most the profile's, and `n` may only be 1. A streamed Chat request
 must ask for usage. Missing or excessive caps are refused before reservation;
@@ -274,8 +275,14 @@ admission names no resource, and hands only that operation's `replace` names to
 the provider. The provider fills each from the credential for that header at the
 request's origin. It never chooses a credential from the request URL, so generic
 egress runs anonymously even to a credentialed origin. A resource is account
-backed when one of its operations replaces a header. The seller signs every
-end-to-end response header except `set-cookie` and `set-cookie2`.
+backed when one of its operations replaces a header. The buyer signs either generic
+egress or the resource ID and operation index. With a mixed offer, `hellas fetch`
+buys generic egress by default. Use `--fetch-resource ID` to buy the resource.
+
+Generic HTTP attests Content-Type, Content-Encoding, Retry-After, and the
+representation length on HEAD or 304. Each bound operation signs its own
+`response_headers` list. The sender excludes cookies, credentials, account
+identifiers and connection-specific fields even when listed.
 
 The sealed shared-Responses upstream is retired: there is no `responses`
 resource kind, `openai_responses` or `external_responses` upstream,
@@ -283,7 +290,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-Existing `http_v1` contracts with request-selected egress keep their contract bytes and manifest ID. Fixed-endpoint contracts and old tagged resource policies must be reissued. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
+Existing `http_v1` contracts with request-selected egress keep their contract bytes and manifest ID. Fixed-endpoint contracts and old tagged resource policies must be reissued. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact

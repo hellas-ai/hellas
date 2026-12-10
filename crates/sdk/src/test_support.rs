@@ -274,6 +274,7 @@ impl PaidFixture {
 
     pub fn proposal(&self) -> JobProposal {
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Generic,
             "openai",
             "responses",
             BODY,

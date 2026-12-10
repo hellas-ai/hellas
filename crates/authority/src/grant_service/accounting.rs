@@ -92,6 +92,14 @@ mod tests {
             },
         };
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            if policy.http().is_some() {
+                hellas_rpc::fetch::FetchTarget::Resource {
+                    resource: policy.resource,
+                    operation: 0,
+                }
+            } else {
+                hellas_rpc::fetch::FetchTarget::Generic
+            },
             "http",
             "fetch",
             &serde_json::to_vec(&request).unwrap(),

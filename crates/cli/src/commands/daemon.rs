@@ -334,7 +334,7 @@ impl ModelContext {
                 resource
                     .operations
                     .iter()
-                    .filter_map(|operation| operation.models.as_ref())
+                    .filter_map(|operation| operation.listed_models())
                     .any(|models| models.iter().any(|model| model == name))
             }) {
                 matches.push((policy, None));
@@ -610,7 +610,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                 max_request_body_bytes.get(),
             );
             operation.replace = vec!["authorization".into()];
-            operation.models = Some(vec![model]);
+            operation.models = Some(vec![model].into());
             let http = hellas_fetch::HttpResource {
                 origin: ORIGIN.into(),
                 tls: Some(hellas_fetch::HttpTls {
@@ -1546,7 +1546,7 @@ mod tests {
                     max_output_tokens: 17
                 })
             );
-            assert_eq!(operation.models, Some(vec!["fixture".to_owned()]));
+            assert_eq!(operation.models, Some(vec!["fixture".to_owned()].into()));
             assert_eq!(operation.replace, ["authorization"]);
             assert_eq!(operation.max_request_body_bytes, body_cap);
             let policy = doc.resources[0]
@@ -1582,6 +1582,10 @@ mod tests {
                 max_response_bytes: operation.max_response_bytes,
             };
             let events = hellas_rpc::fetch::build_input_events_with_retention(
+                hellas_rpc::fetch::FetchTarget::Resource {
+                    resource: policy.resource,
+                    operation: 0,
+                },
                 "account",
                 "fetch",
                 &serde_json::to_vec(&request).unwrap(),

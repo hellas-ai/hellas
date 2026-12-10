@@ -74,8 +74,8 @@ pub use tokens::{
 pub use protocol::{
     AppleAppAttestEnrollment, Application, ApplicationError, Assurance, CanonicalizationId,
     ContentId, ContentRef, DagCborDecodeError, DagCborDecoder, DagCborEncodeError, DagCborEncoder,
-    EventCommitment, FETCH_EVALUATOR, FetchContract, FetchEgress, FetchSchema, InputCommitment,
-    InputEventBody, InputEventBodyParts, InputEventEnvelope, InputTranscriptBuilder, JsonBytes,
+    EventCommitment, FETCH_EVALUATOR, FetchContract, InputCommitment, InputEventBody,
+    InputEventBodyParts, InputEventEnvelope, InputTranscriptBuilder, JsonBytes,
     MAX_APPLICATION_ID_BYTES, OPEN_EXPORTER_LEN, OPEN_NONCE_LEN, OPEN_PROOF_DOMAIN,
     OPEN_PROVIDER_ROLE, Operation, OutputEventBody, OutputEventBodyParts, OutputEventEnvelope,
     OutputTranscriptBuilder, PlatformCredential, PlatformEnrollment, ProgramManifest,

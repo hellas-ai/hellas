@@ -255,6 +255,7 @@ pub struct CredentialSelection {
     pub operation: usize,
     pub replace: Vec<String>,
     pub private: Vec<String>,
+    pub response_headers: Vec<String>,
 }
 
 impl FetchSelection {
@@ -272,6 +273,7 @@ impl FetchSelection {
                     operation,
                     replace: op.replace.clone(),
                     private: resource.terms.private_headers(),
+                    response_headers: op.response_headers.clone(),
                 })
             }
             _ => return Err(error("inconsistent Fetch product")),
@@ -336,7 +338,7 @@ pub struct Admitted {
 }
 
 // One canonical spelling survives the internally tagged admission's serde buffer.
-mod resource_id {
+pub(crate) mod resource_id {
     use hellas_auth::authority::ResourceId;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -493,9 +495,18 @@ pub(super) fn check_request(
     }
     let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
         .map_err(|e| error(e.to_string()))?;
-    let product = match &admission.resource {
-        Some(resource) => {
+    let product = match (input.target, &admission.resource) {
+        (
+            crate::fetch::FetchTarget::Resource {
+                resource: id,
+                operation,
+            },
+            Some(resource),
+        ) if id == resource.resource => {
             let selected = resource.terms.select(&request)?;
+            if operation != selected.operation {
+                return Err(error("signed Fetch operation differs from its request"));
+            }
             FetchProduct::Resource {
                 operation: selected.operation,
                 model: selected
@@ -506,7 +517,8 @@ pub(super) fn check_request(
                 request_bytes: selected.request_bytes,
             }
         }
-        None => FetchProduct::Generic,
+        (crate::fetch::FetchTarget::Generic, None) => FetchProduct::Generic,
+        _ => return Err(error("signed Fetch product is not admitted")),
     };
     if let FetchRoutePolicy::OpenFetch {
         require_spki_pin,
@@ -689,6 +701,7 @@ pub fn ending(output: &super::output::InvocationOutput) -> hellas_fetch::outcome
 pub fn validate_failed_output(
     prepared: &super::PreparedInvocation,
     admission: &FetchAdmission,
+    response_headers: Option<&[String]>,
     max_output_bytes: u64,
     output: &super::output::InvocationOutput,
 ) -> Result<(), CanonicalDecodeError> {
@@ -714,7 +727,7 @@ pub fn validate_failed_output(
                 status,
                 headers,
             })) if !has_head && (200..600).contains(&status) => {
-                hellas_fetch::http::check_signed_headers(&headers, &private)
+                hellas_fetch::http::check_attested_headers(&headers, response_headers, &private)
                     .map_err(|e| error(e.to_string()))?;
                 has_head = true;
             }
@@ -737,6 +750,7 @@ pub fn validate_failed_output(
 pub fn validate_output(
     prepared: &super::PreparedInvocation,
     admission: &FetchAdmission,
+    response_headers: Option<&[String]>,
     max_output_bytes: u64,
     provider: &hellas_auth::PublicKey,
     output: &super::output::InvocationOutput,
@@ -772,8 +786,10 @@ pub fn validate_output(
         .as_ref()
         .map(|r| r.terms.private_headers())
         .unwrap_or_default();
-    crate::http_fetch::HttpFetchResponse::from_resource_output(&request, &response, &private)
-        .map_err(|e| error(e.to_string()))?;
+    crate::http_fetch::HttpFetchResponse::decode(&request, &response, |headers| {
+        hellas_fetch::http::check_attested_headers(headers, response_headers, &private)
+    })
+    .map_err(|e| error(e.to_string()))?;
     Ok(())
 }
 

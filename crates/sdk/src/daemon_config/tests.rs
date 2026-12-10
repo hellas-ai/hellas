@@ -311,7 +311,7 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
         4096,
     );
     operation.replace = vec!["authorization".into()];
-    operation.models = Some(vec!["one".into()]);
+    operation.models = Some(vec!["one".into()].into());
     let mut resource = Resource::new(
         "operator".into(),
         "operator".into(),
@@ -365,7 +365,7 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
     assert!(
         operations
             .iter()
-            .all(|operation| operation.models.as_deref() == Some(&["one".into(), "two".into()][..]))
+            .all(|operation| operation.listed_models() == Some(&["one".into(), "two".into()][..]))
     );
     assert_eq!(
         model.invocation_policy.limits.execution_timeout_ms,
@@ -415,6 +415,29 @@ async fn model_and_operator_inputs_keep_their_terms_in_one_configuration() {
 }
 
 #[test]
+fn credential_roots_must_match_the_origin_and_resource_before_publication() {
+    let mut doc = Document::default();
+    doc.add_upstream(
+        "api",
+        "https://example.com/v1",
+        hellas_providers::HttpSecretConfig::bearer("secret".into()),
+    )
+    .unwrap();
+    doc.validate().unwrap();
+    let BackendKind::Fetch {
+        upstream: Upstream::Http { credentials, .. },
+        ..
+    } = &mut doc.backends.get_mut("api").unwrap().kind
+    else {
+        unreachable!()
+    };
+    credentials[0].trust_roots = hellas_fetch::HttpTrustRoots::Certificates {
+        der_base64: vec!["AQ==".into()],
+    };
+    assert!(doc.validate().is_err());
+}
+
+#[test]
 fn publishing_a_model_preserves_its_secret_and_leaves_listing_and_opaque_operations_unkeyed() {
     use hellas_fetch::{profile::Profile, resource::Operation};
     let mut original = Document::default();
@@ -443,6 +466,12 @@ fn publishing_a_model_preserves_its_secret_and_leaves_listing_and_opaque_operati
     terms
         .operations
         .push(Operation::plain("GET", "/health", 0, &[]));
+    terms
+        .operations
+        .push(Operation::plain("POST", "/legacy/v1/completions", 512, &[]));
+    let mut custom = Operation::plain("POST", "/partner/generate", 512, &[]);
+    custom.models = Some(hellas_fetch::resource::ModelPolicy::Any);
+    terms.operations.push(custom);
     let mut next = original.redacted().0;
     next.add_upstream_model("published", "api").unwrap();
     next.retain_secrets(&original);
@@ -465,6 +494,25 @@ fn publishing_a_model_preserves_its_secret_and_leaves_listing_and_opaque_operati
             .iter()
             .filter(|op| op.method == "GET")
             .all(|op| op.models.is_none())
+    );
+    assert!(
+        terms
+            .operations
+            .iter()
+            .find(|op| op.path == "/legacy/v1/completions")
+            .unwrap()
+            .models
+            .is_none()
+    );
+    assert_eq!(
+        terms
+            .operations
+            .iter()
+            .find(|op| op.path == "/partner/generate")
+            .unwrap()
+            .listed_models()
+            .unwrap(),
+        &["published"]
     );
     assert_eq!(credentials[0].source.secret.as_deref(), Some("literal"));
     for trust_change in [false, true] {
@@ -833,7 +881,7 @@ fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
         },
         MAX_HTTP_REQUEST_BODY_BYTES as u32,
     );
-    operation.models = Some(vec!["m".into()]);
+    operation.models = Some(vec!["m".into()].into());
     let http = hellas_fetch::HttpResource {
         origin: "https://api.openai.com".into(),
         tls: Some(hellas_fetch::HttpTls {
@@ -868,6 +916,10 @@ fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
         Ok(8)
     );
     let job = crate::job::Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: policy.resource,
+            operation: 0,
+        },
         0,
         hellas_rpc::FetchContract::http().unwrap(),
         "openai".into(),
@@ -878,6 +930,10 @@ fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
     .unwrap();
     job.input().admits(&policy.invocation_policy, true).unwrap();
     let error = hellas_rpc::fetch::build_input_events(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: policy.resource,
+            operation: 0,
+        },
         "openai",
         "responses",
         &vec![b' '; CEILING + 1],

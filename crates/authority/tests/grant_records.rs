@@ -274,7 +274,7 @@ fn obsolete_invocation_policy_offer_is_refused() {
 #[test]
 fn signed_model_policy_is_authenticated() {
     let mut offer = https_offer();
-    terms(&mut offer.grant.policies[0]).operations[0].models = Some(vec!["model-a".into()]);
+    terms(&mut offer.grant.policies[0]).operations[0].models = Some(vec!["model-a".into()].into());
     let signed = SignedOffer::sign(offer, &principal(1).1).unwrap();
     let mut bytes = signed.encode().unwrap();
     let position = bytes

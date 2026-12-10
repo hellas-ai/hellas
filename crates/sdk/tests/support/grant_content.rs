@@ -71,6 +71,7 @@ impl Fixture {
             let operation = &mut admission.resource.as_mut().unwrap().terms.operations[0];
             operation.max_request_body_bytes = 1 << 20;
             operation.max_response_bytes = 1 << 20;
+            grant.policies[0].invocation_policy.limits.max_output_bytes = 2 << 20;
         }
         let mut store = store;
         common::common_node::provision(
@@ -196,6 +197,10 @@ impl Fixture {
         let contract = hellas_rpc::FetchContract::http().unwrap();
         let request = common::http_body(self.grant.policies[0].http().unwrap(), body);
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Resource {
+                resource: self.grant.policies[0].resource,
+                operation: 0,
+            },
             "http",
             "fetch",
             &serde_json::to_vec(&request).unwrap(),

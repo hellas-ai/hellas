@@ -51,6 +51,7 @@ pub struct Job {
 #[derive(Clone)]
 pub enum JobInput {
     Fetch {
+        target: hellas_rpc::fetch::FetchTarget,
         contract: FetchContract,
         service: String,
         method: String,
@@ -91,6 +92,7 @@ struct Payment {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FetchFiles {
+    target: hellas_rpc::fetch::FetchTarget,
     contract: String,
     service: String,
     method: String,
@@ -130,6 +132,7 @@ impl JobInput {
     pub fn tracking_digest(&self) -> Digest {
         let bytes = match self {
             Self::Fetch {
+                target,
                 contract,
                 service,
                 method,
@@ -138,6 +141,7 @@ impl JobInput {
             } => hellas_rpc::canonical_dag_cbor(&(
                 "fetch",
                 serde_bytes::Bytes::new(&contract.canonical_bytes()),
+                target,
                 service,
                 method,
                 assurance.to_byte(),
@@ -176,11 +180,8 @@ impl JobInput {
                 if request.len() > hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES {
                     return Err(invalid("Fetch request exceeds byte limit"));
                 }
-                serde_json::from_slice::<serde_json::Value>(request)?;
-                if contract.schema() == hellas_rpc::FetchSchema::HttpV1 {
-                    hellas_fetch::http::HttpFetchRequest::decode(request)
-                        .map_err(|e| invalid(e.to_string()))?;
-                }
+                hellas_fetch::http::HttpFetchRequest::decode(request)
+                    .map_err(|e| invalid(e.to_string()))?;
                 contract.manifest()
             }
             JobInput::Compute {
@@ -241,6 +242,7 @@ impl JobInput {
     ) -> Result<PreparedInvocation> {
         let prepared = match self {
             JobInput::Fetch {
+                target,
                 contract,
                 service,
                 method,
@@ -248,6 +250,7 @@ impl JobInput {
                 assurance,
             } => {
                 let events = hellas_rpc::fetch::build_input_events_with_nonce(
+                    *target,
                     service,
                     method,
                     request,
@@ -336,6 +339,7 @@ impl Job {
         })
     }
     pub fn fetch(
+        target: hellas_rpc::fetch::FetchTarget,
         price: u64,
         contract: FetchContract,
         service: String,
@@ -346,6 +350,7 @@ impl Job {
         Self::from_input(
             price,
             JobInput::Fetch {
+                target,
                 contract,
                 service,
                 method,
@@ -428,6 +433,7 @@ impl Job {
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let bytes = match self.input.as_ref() {
             JobInput::Fetch {
+                target,
                 contract,
                 service,
                 method,
@@ -438,6 +444,7 @@ impl Job {
                 self.price,
                 "fetch",
                 serde_bytes::Bytes::new(&contract.canonical_bytes()),
+                target,
                 service,
                 method,
                 assurance.to_byte(),
@@ -522,6 +529,7 @@ impl Job {
                     .await?,
                 )?;
                 let mut job = Self::fetch(
+                    fetch.target,
                     doc.payment.price,
                     contract,
                     fetch.service,
@@ -665,6 +673,7 @@ impl Job {
         };
         match self.input.as_ref() {
             JobInput::Fetch {
+                target,
                 contract,
                 service,
                 method,
@@ -674,6 +683,7 @@ impl Job {
                 write("contract.json", &serde_json::to_vec_pretty(contract)?)?;
                 write("request.json", request)?;
                 doc.fetch = Some(FetchFiles {
+                    target: *target,
                     contract: "contract.json".into(),
                     service: service.clone(),
                     method: method.clone(),

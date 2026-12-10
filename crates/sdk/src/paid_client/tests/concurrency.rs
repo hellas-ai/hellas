@@ -175,6 +175,7 @@ async fn paid_concurrency(cancel: bool) {
             needs_recovery: false,
         }));
         let job = crate::job::Job::fetch(
+            hellas_rpc::fetch::FetchTarget::Generic,
             PRICE,
             hellas_rpc::FetchContract::http().unwrap(),
             "openai".into(),

@@ -195,7 +195,6 @@ impl ChannelStore {
     ) -> Result<Option<(Scope, crate::content::tree::JobTree)>, WorkStoreError> {
         let (work, transcript, given) = match record {
             ChannelRecord::JobProposed {
-                selection: None,
                 authorization,
                 retained_tree,
                 ..

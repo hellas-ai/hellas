@@ -328,10 +328,17 @@ impl HttpFetchProvider {
             .headers()
             .iter()
             .filter(|(k, _)| {
-                hellas_fetch::http::attested_header(k.as_str(), &private, &options)
-                    && (k.as_str() != "content-length"
-                        || representation_length
-                        || response.status().as_u16() == 304)
+                hellas_fetch::http::attested_header(
+                    k.as_str(),
+                    prepared
+                        .credentials
+                        .as_ref()
+                        .map(|c| c.response_headers.as_slice()),
+                    &private,
+                    &options,
+                ) && (k.as_str() != "content-length"
+                    || representation_length
+                    || response.status().as_u16() == 304)
             })
             .map(|(k, v)| {
                 Ok((
@@ -445,6 +452,10 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
             provider_request: PreparedFetchRequest::new(call, call.body.clone()),
             projector: Box::new(HttpProjector {
                 started: false,
+                response_headers: call
+                    .credentials
+                    .as_ref()
+                    .map(|c| c.response_headers.clone()),
                 private: call
                     .credentials
                     .as_ref()
@@ -455,6 +466,7 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
     }
 }
 struct HttpProjector {
+    response_headers: Option<Vec<String>>,
     private: Vec<String>,
     started: bool,
 }
@@ -477,8 +489,12 @@ impl FetchProjector for HttpProjector {
         if !(100..=599).contains(&head.status) {
             return Err(FetchAdaptorError::failed("invalid HTTP status"));
         }
-        hellas_fetch::http::check_signed_headers(&head.headers, &self.private)
-            .map_err(|_| FetchAdaptorError::failed("invalid HTTP response headers"))?;
+        hellas_fetch::http::check_attested_headers(
+            &head.headers,
+            self.response_headers.as_deref(),
+            &self.private,
+        )
+        .map_err(|_| FetchAdaptorError::failed("invalid HTTP response headers"))?;
         self.started = true;
         Ok(vec![event(HttpResponseEvent::Head {
             status: head.status,

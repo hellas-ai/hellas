@@ -119,9 +119,17 @@ pub fn classify(exchange: &Exchange) -> Outcome {
         return outcome(5, Payment::Zero, false, model);
     }
     if exchange.ending == Ending::CallerLimit && status.is_some() {
-        let payment = match usage(exchange.usage).filter(|_| exchange.metered) {
-            Some(tokens) => Payment::Usage(tokens),
-            None => Payment::RequestFee,
+        let payment = match exchange.usage {
+            Reported::Terminal {
+                billable: true,
+                usage,
+            }
+            | Reported::Cut(Some(usage))
+                if exchange.metered =>
+            {
+                Payment::Usage(usage)
+            }
+            _ => Payment::RequestFee,
         };
         return outcome(6, payment, true, None);
     }
@@ -135,7 +143,7 @@ pub fn classify(exchange: &Exchange) -> Outcome {
         return outcome(9, Payment::Zero, false, model);
     }
     let success = (200..300).contains(&status);
-    if !success && (exchange.metered || !(100..400).contains(&status)) {
+    if !success && (exchange.metered || !(300..400).contains(&status)) {
         return outcome(10, Payment::Zero, false, model);
     }
     if !exchange.metered {
@@ -148,7 +156,16 @@ pub fn classify(exchange: &Exchange) -> Outcome {
             } else {
                 Payment::Zero
             };
-            outcome(11, payment, true, if billable { None } else { model })
+            outcome(
+                11,
+                payment,
+                true,
+                if exchange.vendor_error == Some(VendorError::AccountModel) {
+                    model
+                } else {
+                    None
+                },
+            )
         }
         Reported::Cut(usage) => {
             let payment = usage.map_or(Payment::Zero, Payment::Usage);
@@ -247,7 +264,7 @@ mod tests {
             assert_eq!(row[2], payment, "{row:?}");
             assert_eq!(row[3], if outcome.quota { "yes" } else { "no" }, "{row:?}");
             let health = match outcome.health {
-                None if outcome.row == 11 => "none if billable",
+                None if outcome.row == 11 => "by vendor code",
                 None => "none",
                 Some(Health::Account) => "account",
                 Some(Health::SignIn) => "sign-in",
@@ -286,6 +303,20 @@ mod tests {
             usage: TOKENS,
         };
         assert_eq!(classify(&failed).payment, Payment::Zero);
+        assert_eq!(classify(&failed).health, None);
+        failed.vendor_error = Some(VendorError::AccountModel);
+        assert_eq!(
+            classify(&failed).health,
+            Some(Health::AccountModel { retry_after: None })
+        );
+        failed.vendor_error = None;
+        failed.ending = CallerLimit;
+        let cut = classify(&failed);
+        assert_eq!(
+            (cut.row, cut.payment, cut.quota, cut.observed),
+            (6, Payment::RequestFee, true, Some(TOKENS))
+        );
+        failed.ending = Complete;
         // A cut stream with no complete report pays nothing.
         failed.usage = Reported::Cut(None);
         assert_eq!(classify(&failed).row, 12);
@@ -295,7 +326,9 @@ mod tests {
         assert_eq!(classify(&moved).row, 10);
         moved.metered = false;
         assert_eq!(classify(&moved).row, 14);
-        // A credential code on a 400 is not a sign-in; on a 403 it is.
+        moved.status = Some(103);
+        assert_eq!(classify(&moved).row, 10);
+        // A verified credential code takes precedence at either status.
         let mut refused = exchange(Some(400), Complete);
         refused.vendor_error = Some(VendorError::Credential);
         assert_eq!(classify(&refused).row, 2);

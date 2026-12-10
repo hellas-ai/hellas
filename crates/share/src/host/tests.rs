@@ -452,7 +452,7 @@ fn share_document(
         16 * 1024,
     );
     operation.replace = vec!["authorization".into()];
-    operation.models = Some(vec!["fixture".into()]);
+    operation.models = Some(vec!["fixture".into()].into());
     SharedUpstream {
         service: "openai".into(),
         method: "fetch".into(),

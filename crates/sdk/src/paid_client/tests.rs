@@ -529,6 +529,7 @@ fn fetch_events(
     retention: hellas_rpc::Retention,
 ) -> Vec<hellas_rpc::InputEventEnvelope> {
     hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         crate::test_support::BODY,

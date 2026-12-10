@@ -1114,6 +1114,7 @@ pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
     .unwrap();
     let caller = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     let events = hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         "http",
         "fetch",
         &body,

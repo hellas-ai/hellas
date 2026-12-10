@@ -67,7 +67,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     use crate::test_support::ids;
     use hellas_channel::test_support::actors::*;
     let dir = tempfile::tempdir().unwrap();
-    let mut node = Node::bootstrap(dir.path())
+    let node = Node::bootstrap(dir.path())
         .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
         .with_grant(
             ids::FRIEND_GRANT,
@@ -76,28 +76,49 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
                     crate::grant_service::WORK_EXECUTE,
                     crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
                 )
-                .valid_until(UnixMillis(100_000))
+                .valid_until(UnixMillis(u64::MAX))
                 .build(),
         )
         .build()
         .await;
-    let request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
+    let backend = Backend {
+        reply: Reply::usage(200, false),
+        signer: Arc::new(PROVIDER.node_key()),
+        ..Backend::default()
+    };
+    let world = node.serve(backend.clone());
+    let work = world.work(FRIEND, ids::FRIEND_GRANT).await;
+    let request = world.proposal(FRIEND, ids::ALLOWANCE, 1).await;
     let resource = request.authorization.resource_id;
-    node.accept(FRIEND, ids::FRIEND_GRANT, &request)
+    let id = accepted_id(
+        crate::test_support::accept_grant(&work, &request.request(), &FRIEND.node_key()).await,
+    );
+    backend.started.notified().await;
+    world
+        .service
+        .node()
+        .writer()
+        .await
+        .unwrap()
+        .tick(UnixMillis(request.authorization.terminal_deadline_ms.0 + 1))
         .await
         .unwrap();
-    node.dispatch(FRIEND, ids::FRIEND_GRANT, &request)
-        .await
+    backend.finish.release();
+    world.service.drain().await.unwrap();
+    let state = world.snapshot().await;
+    let exchange = state
+        .admission(request.authorization.channel_id, id)
+        .unwrap()
+        .exchange
         .unwrap();
-    // Late output cannot complete the job; its verified usage still settles.
-    node.now = UnixMillis(request.authorization.terminal_deadline_ms.0 + 1);
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
-    let state = node.snapshot();
+    assert_eq!(exchange.row, 11);
+    assert_eq!(exchange.observed.unwrap().output, 2);
+    assert_eq!(
+        state
+            .ledger()
+            .reserved(BudgetNode::Machine.key(), Meter::Requests),
+        0
+    );
     assert_eq!(
         state
             .ledger()
@@ -215,6 +236,10 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
             };
             let contract = hellas_rpc::FetchContract::http().unwrap();
             let events = hellas_rpc::fetch::build_input_events_with_retention(
+                hellas_rpc::fetch::FetchTarget::Resource {
+                    resource,
+                    operation: 1,
+                },
                 "http",
                 "fetch",
                 &serde_json::to_vec(&request).unwrap(),

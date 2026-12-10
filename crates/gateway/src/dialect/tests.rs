@@ -551,7 +551,7 @@ async fn same_protocol_preserves_raw_bytes_and_checks_beta_before_dispatch() {
         op.headers.push(HeaderRule {
             name: "anthropic-beta".into(),
             required: false,
-            values: HeaderValues::ListOf(vec!["allowed".into()]),
+            values: HeaderValues::OneOf(vec!["allowed".into()]),
         });
         route.operation = Some(op);
         route.tls = Some(hellas_fetch::HttpTls {

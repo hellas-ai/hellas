@@ -249,6 +249,7 @@ fn input_under(
 ) -> PreparedInvocation {
     let environment = hellas_rpc::FetchContract::http().unwrap();
     let events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         PROMPT,
@@ -268,6 +269,7 @@ fn input_under(
     .unwrap();
     if retention == Retention::Retain {
         let events = build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Generic,
             "openai",
             "responses",
             PROMPT,

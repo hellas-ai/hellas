@@ -191,7 +191,7 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> hellas_fetch::Http
         4096,
     );
     operation.max_response_bytes = 4096;
-    operation.models = Some(vec!["fixture".into()]);
+    operation.models = Some(vec!["fixture".into()].into());
     hellas_fetch::HttpResource {
         origin: origin.into(),
         tls: origin.starts_with("https:").then(|| hellas_fetch::HttpTls {
@@ -347,6 +347,10 @@ pub fn proposal_for(
     let body =
         serde_json::to_vec(&http_body(def.policies[0].http().unwrap(), PROPOSAL_BODY)).unwrap();
     let events = hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: def.policies[0].resource,
+            operation: 0,
+        },
         "http",
         "fetch",
         &body,

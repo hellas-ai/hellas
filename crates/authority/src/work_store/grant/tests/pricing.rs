@@ -3,6 +3,13 @@ use hellas_admission::{Pricing, UnitPrice};
 use std::num::NonZeroU64;
 use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
 
+fn kernel(public: hellas_auth::PublicKey) -> hellas_kernel::Key {
+    match public {
+        hellas_auth::PublicKey::Secp256k1(bytes) => hellas_kernel::Key::from_bytes(bytes),
+        _ => unreachable!(),
+    }
+}
+
 fn rate(meter: Meter, usd_micros: u64, units: u64) -> UnitPrice {
     UnitPrice {
         meter,
@@ -80,7 +87,7 @@ async fn running_request(node: &mut TestNode, nonce: u64) -> Proposal {
 }
 
 #[tokio::test]
-async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
+async fn open_egress_and_bound_operation_reserve_dispatch_and_read_the_signed_product() {
     use hellas_auth::test_support::actors::PROVIDER;
     use hellas_rpc::protocol::invocation::{
         Admission,
@@ -98,7 +105,7 @@ async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
         unreachable!()
     };
     admission.resource = None;
-    admission.route = FetchRoutePolicy::sealed_route("generic", "fetch").unwrap();
+    admission.route = FetchRoutePolicy::open_fetch(false, Vec::new());
     let contract = admission.contract.clone();
     resource
         .invocation_policy
@@ -118,13 +125,21 @@ async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
     let provider = PROVIDER.node_key();
     for (nonce, service, url, metered) in [
         (1, "http", request.url.as_str(), true),
-        (2, "generic", request.url.as_str(), false),
-        (3, "generic", "https://other.test/raw", false),
+        (2, "http", request.url.as_str(), false),
+        (3, "http", "https://other.test/raw", false),
     ] {
         let mut proposal = node.proposal(FRIEND, ids::ALLOWANCE, nonce);
         let mut wire = request.clone();
         wire.url = url.into();
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            if metered {
+                hellas_rpc::fetch::FetchTarget::Resource {
+                    resource: resource.resource,
+                    operation: 0,
+                }
+            } else {
+                hellas_rpc::fetch::FetchTarget::Generic
+            },
             service,
             "fetch",
             &serde_json::to_vec(&wire).unwrap(),
@@ -179,15 +194,22 @@ async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
             metadata: hellas_rpc::value::JsonBytes(vec![]),
         };
         let events = out.sign(&proposal.input.request, &provider, 1024).unwrap();
-        let verified = proposal
-            .input
-            .verify_admitted_output(
-                &resource.invocation_policy,
-                facts,
-                &provider.public_key(),
-                &events,
-            )
-            .unwrap();
+        let channel = proposal.authorization.channel_id;
+        let context = hellas_channel::job::WorkContext {
+            network: network(),
+            channel: channel.0,
+            client: kernel(caller.public_key()),
+            provider: kernel(provider.public_key()),
+        };
+        let (result, verified) = hellas_channel::job::admitted_terminal_result(
+            &context,
+            proposal.work(),
+            &resource.invocation_policy,
+            &proposal.input,
+            &events,
+            facts,
+        )
+        .unwrap();
         let UsageObservation::Fetch(exchange) = crate::grant_service::accounting::usage(
             &resource,
             facts,
@@ -198,8 +220,28 @@ async fn disjoint_services_reserve_dispatch_and_read_their_selected_product() {
         };
         assert_eq!(exchange.row, 7);
         assert_eq!(exchange.health.is_some(), metered);
-        node.finish(&proposal, Usage::Observed(Charge::default()), false)
-            .await;
+        let signature = provider
+            .sign_digest(result.digest(network(), channel.0))
+            .unwrap();
+        node.store
+            .finish(
+                channel,
+                proposal.work(),
+                GrantOutcome::Failed,
+                Some(crate::work_store::grant::SignedResult { result, signature }),
+                UsageObservation::Fetch(exchange),
+                node.now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            node.store
+                .state()
+                .admission(channel, proposal.work())
+                .unwrap()
+                .seller_health(),
+            exchange.health.map(|health| (selected, health))
+        );
     }
 }
 
@@ -221,10 +263,6 @@ async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
     let work = request.work();
     let channel = request.authorization.channel_id;
     let key = PROVIDER.node_key();
-    let kernel = |public| match public {
-        hellas_auth::PublicKey::Secp256k1(bytes) => hellas_kernel::Key::from_bytes(bytes),
-        _ => unreachable!(),
-    };
     let context = hellas_channel::job::WorkContext {
         network: network(),
         channel: channel.0,

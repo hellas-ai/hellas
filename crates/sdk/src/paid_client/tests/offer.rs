@@ -271,7 +271,8 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
         let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
-        let job = crate::job::Job::fetch(crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
+        let job = crate::job::Job::fetch(hellas_rpc::fetch::FetchTarget::Generic,
+crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
         let hints = hellas_store::content::SourceHints::new([(
             job.manifest().root(),
             vec!["https://example.test/model".parse().unwrap()],
@@ -336,6 +337,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         };
         let grant_input = hellas_rpc::protocol::invocation::fetch::prepare(
             &hellas_rpc::fetch::build_input_events_with_retention(
+                hellas_rpc::fetch::FetchTarget::Resource {resource: admission.resource.as_ref().unwrap().resource, operation: 0},
                 "http",
                 "fetch",
                 &grant_request,

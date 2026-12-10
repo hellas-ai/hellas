@@ -910,7 +910,9 @@ impl State {
         let strict_accounting = admission.reserved.get(Meter::InputTokens) > 0;
         let mut usage = usage;
         if let UsageObservation::Fetch(exchange) = observation {
-            if result.is_none() {
+            if result.is_none()
+                && !(outcome == GrantOutcome::Failed && now > auth.terminal_deadline_ms)
+            {
                 return Err(NodeStoreError::Malformed);
             }
             admission.exchange = Some(exchange);

@@ -7,7 +7,6 @@ use crate::grant_client::GrantClientError;
 use crate::job::{Job, JobError, JobInput};
 use futures::{future::BoxFuture, stream::BoxStream};
 use hellas_authority::model::grant::records::GrantPolicy;
-use hellas_fetch::HttpResource;
 use hellas_fetch::http::HttpFetchRequest;
 use hellas_gateway::{
     ComputeEvent, PaymentRequired, WorkEvent, WorkExecutionBackend, WorkFetchRequest,
@@ -372,9 +371,10 @@ impl WorkRequest {
         assurance: hellas_rpc::Assurance,
         retain: bool,
     ) -> Result<JobInput, JobError> {
-        let (given, service, method, body, assurance) = match self {
+        let (given, target, service, method, body, assurance) = match self {
             WorkRequest::Job(
                 JobInput::Fetch {
+                    target,
                     contract,
                     service,
                     method,
@@ -382,12 +382,20 @@ impl WorkRequest {
                     assurance,
                 },
                 _,
-            ) => (Some(contract), service, method, request, *assurance),
+            ) => (
+                Some(contract),
+                Some(*target),
+                service,
+                method,
+                request,
+                *assurance,
+            ),
             WorkRequest::Job(input, _) => {
                 input.admits(policy, retain)?;
                 return Ok(input.clone());
             }
             WorkRequest::Fetch(request) => (
+                None,
                 None,
                 &request.service,
                 &request.method,
@@ -395,6 +403,12 @@ impl WorkRequest {
                 assurance,
             ),
         };
+        use hellas_rpc::fetch::FetchTarget;
+        // A gateway service names its bound route. An explicitly addressed job can
+        // select generic egress even when that service sells a credentialed product.
+        let routed_resource = target.is_none() && policy.admissions.iter().any(|entry| matches!(entry,
+            Admission::Fetch { admission } if admission.resource.is_some() && matches!(&admission.route,
+                FetchRoutePolicy::SealedRoute {service: s, method: m} if s == service && m == method)));
         let mut admitted = None;
         let mut refusal = None;
         for entry in &policy.admissions {
@@ -406,12 +420,35 @@ impl WorkRequest {
             {
                 continue;
             }
+            if routed_resource && admission.resource.is_none() {
+                continue;
+            }
             let prepare = || {
-                let request = match &admission.resource {
-                    Some(resource) => repair(&resource.terms, body)?,
-                    None => body.clone(),
+                let (request, selected) = match &admission.resource {
+                    Some(resource) => {
+                        let mut request = HttpFetchRequest::decode(body)
+                            .map_err(|e| JobError::Invalid(e.to_string()))?;
+                        let op = resource
+                            .terms
+                            .prepare(&mut request)
+                            .map_err(|e| JobError::Invalid(e.to_string()))?;
+                        (
+                            serde_json::to_vec(&request)?,
+                            FetchTarget::Resource {
+                                resource: resource.resource,
+                                operation: op.operation,
+                            },
+                        )
+                    }
+                    None => (body.clone(), FetchTarget::Generic),
                 };
+                if target.is_some_and(|t| t != selected) {
+                    return Err(JobError::Invalid(
+                        "requested Fetch product is outside the offer".into(),
+                    ));
+                }
                 let input = JobInput::Fetch {
+                    target: selected,
                     contract: admission.contract.clone(),
                     service: service.clone(),
                     method: method.clone(),
@@ -441,15 +478,6 @@ impl WorkRequest {
             refusal.unwrap_or_else(|| JobError::Invalid("the policy admits no Fetch".into()))
         })
     }
-}
-
-fn repair(resource: &HttpResource, body: &[u8]) -> Result<Vec<u8>, JobError> {
-    let mut request =
-        HttpFetchRequest::decode(body).map_err(|e| JobError::Invalid(e.to_string()))?;
-    resource
-        .prepare(&mut request)
-        .map_err(|e| JobError::Invalid(e.to_string()))?;
-    Ok(serde_json::to_vec(&request)?)
 }
 
 /// A runtime backend and its shared scheduling state.
@@ -775,14 +803,14 @@ impl Backend {
         Ok(Job::from_input(price, input)?)
     }
 
-    /// The Fetch schemas and routes admitted by this backend, each once.
-    pub fn fetch_routes(&self) -> Vec<(hellas_rpc::FetchSchema, FetchRoutePolicy)> {
+    /// The Fetch routes admitted by this backend, each once.
+    pub fn fetch_routes(&self) -> Vec<FetchRoutePolicy> {
         let policy = self.policy();
         let mut routes = Vec::new();
         if let Some(policy) = policy {
             for admission in &policy.admissions {
                 if let Admission::Fetch { admission } = admission {
-                    let route = (admission.contract.schema(), admission.route.clone());
+                    let route = admission.route.clone();
                     if !routes.contains(&route) {
                         routes.push(route);
                     }
@@ -836,7 +864,7 @@ pub fn offered_routes(
             tls: terms.tls.clone(),
             headers: vec![],
             max_response_bytes: operation.max_response_bytes,
-            models: operation.models.clone(),
+            models: operation.listed_models().map(<[String]>::to_vec),
             operation: Some(operation.clone()),
         };
         // A bodiless request names no model to key it by.

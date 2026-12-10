@@ -292,13 +292,12 @@ fn other_contract_job() -> hellas_sdk::job::Job {
     let admitted = hellas_rpc::FetchContract::http().unwrap();
     let other = hellas_rpc::FetchContract::new(
         admitted.adaptor(),
-        admitted.schema(),
         "https-request-roots-and-spki-no-redirect-9.9.9",
-        admitted.egress().clone(),
     )
     .unwrap();
     assert_ne!(other, admitted);
     hellas_sdk::job::Job::fetch(
+        shared_http_target(),
         PRICE,
         other,
         "openai".into(),
@@ -410,6 +409,13 @@ fn paid_terms(http: Option<&hellas_sdk::daemon_config::Backend>) -> InvocationPo
         .fetch_policy(&backend)
         .unwrap()
         .invocation_policy
+}
+
+fn shared_http_target() -> hellas_rpc::fetch::FetchTarget {
+    hellas_rpc::fetch::FetchTarget::Resource {
+        resource: shared_resource(&upstream(None)).resource,
+        operation: 0,
+    }
 }
 
 fn work_policy() -> InvocationPolicy {
@@ -1334,6 +1340,7 @@ async fn paid_fixture_with_heartbeat(
     // The client: one job, paid, then settled.
     let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     let events = hellas_rpc::fetch::build_input_events_with_retention(
+        shared_http_target(),
         "openai",
         "responses",
         BODY,
@@ -1824,6 +1831,7 @@ async fn paid_finish(case: PaidScenario) {
     eprintln!("H4 offline recovery complete; running paid job");
     let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     let job = hellas_sdk::job::Job::fetch(
+        shared_http_target(),
         PRICE,
         hellas_rpc::FetchContract::http().unwrap(),
         "openai".into(),

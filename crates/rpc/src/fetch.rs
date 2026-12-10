@@ -10,8 +10,8 @@ use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES;
 use k256::elliptic_curve::Generate as _;
 
-const INPUT_CANONICALIZATION: &[u8] = b"hellas.fetch.input.v3";
-const INPUT_EVENT_KINDS: [&str; 8] = [
+const INPUT_CANONICALIZATION: &[u8] = b"hellas.fetch.input.v4";
+const INPUT_EVENT_KINDS: [&str; 9] = [
     "assurance",
     "execution.environment",
     "request.nonce",
@@ -19,6 +19,7 @@ const INPUT_EVENT_KINDS: [&str; 8] = [
     "method",
     "request.retain",
     "request.body",
+    "request.target",
     "input.end",
 ];
 
@@ -57,8 +58,58 @@ pub const fn prepared_input_bytes(body_bytes: u32) -> u32 {
 /// `method`).
 pub use crate::protocol::fetch_contract::MAX_FETCH_ROUTE_COMPONENT_BYTES;
 
+/// The product the buyer authorizes at this destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FetchTarget {
+    Generic,
+    Resource {
+        #[serde(with = "crate::protocol::invocation::fetch::resource_id")]
+        resource: hellas_auth::authority::ResourceId,
+        operation: usize,
+    },
+}
+
+impl FetchTarget {
+    fn payload(self) -> Result<Vec<u8>, FetchProtocolError> {
+        match self {
+            Self::Generic => Ok(vec![0]),
+            Self::Resource {
+                resource,
+                operation,
+            } if operation < hellas_fetch::resource::MAX_OPERATIONS => {
+                let mut bytes = vec![1, operation as u8];
+                bytes.extend_from_slice(resource.0.as_bytes());
+                Ok(bytes)
+            }
+            _ => Err(FetchProtocolError::InvalidTarget),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, FetchProtocolError> {
+        match bytes {
+            [0] => Ok(Self::Generic),
+            [1, operation, id @ ..]
+                if usize::from(*operation) < hellas_fetch::resource::MAX_OPERATIONS =>
+            {
+                let digest = id
+                    .try_into()
+                    .map_err(|_| FetchProtocolError::InvalidTarget)?;
+                Ok(Self::Resource {
+                    resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::from_bytes(
+                        digest,
+                    )),
+                    operation: usize::from(*operation),
+                })
+            }
+            _ => Err(FetchProtocolError::InvalidTarget),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchInput {
+    pub target: FetchTarget,
     pub input_commitment: InputCommitment,
     pub assurance: Assurance,
     pub caller_key: PublicKey,
@@ -99,6 +150,7 @@ pub fn input_canonicalization() -> CanonicalizationId {
 }
 
 pub fn build_input_events(
+    target: FetchTarget,
     service: &str,
     method: &str,
     payload: &[u8],
@@ -107,6 +159,7 @@ pub fn build_input_events(
     key: &ProducerSigningKey,
 ) -> Result<Vec<InputEventEnvelope>, FetchProtocolError> {
     build_input_events_with_retention(
+        target,
         service,
         method,
         payload,
@@ -117,7 +170,9 @@ pub fn build_input_events(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_input_events_with_retention(
+    target: FetchTarget,
     service: &str,
     method: &str,
     payload: &[u8],
@@ -127,6 +182,7 @@ pub fn build_input_events_with_retention(
     retention: Retention,
 ) -> Result<Vec<InputEventEnvelope>, FetchProtocolError> {
     build_input_events_with_nonce(
+        target,
         service,
         method,
         payload,
@@ -142,6 +198,7 @@ pub fn build_input_events_with_retention(
 /// signed input without retaining the Fetch body in a journal.
 #[allow(clippy::too_many_arguments)]
 pub fn build_input_events_with_nonce(
+    target: FetchTarget,
     service: &str,
     method: &str,
     payload: &[u8],
@@ -169,6 +226,7 @@ pub fn build_input_events_with_nonce(
     builder.push("method", method.as_bytes().to_vec())?;
     builder.push("request.retain", vec![u8::from(retention.should_retain())])?;
     builder.push("request.body", payload.to_vec())?;
+    builder.push("request.target", target.payload()?)?;
     builder.push("input.end", Vec::new())?;
     let (events, _) = builder.finish()?;
     Ok(events)
@@ -178,7 +236,7 @@ pub fn verify_input_events(
     events: &[InputEventEnvelope],
 ) -> Result<FetchInput, FetchProtocolError> {
     // Shape and byte bounds are deliberately checked before signature
-    // verification. The Fetch input language has exactly eight events, so an
+    // verification. The Fetch input language has exactly nine events, so an
     // adversarial peer must never be able to buy an unbounded signature loop
     // by appending otherwise well-formed envelopes.
     let parts = input_parts(events)?;
@@ -188,6 +246,7 @@ pub fn verify_input_events(
         verify_input_event_envelopes(scheme_id(Operation::Fetch, assurance), &caller_key, events)?;
     validate_json("request.body", parts.body)?;
     Ok(FetchInput {
+        target: parts.target,
         input_commitment,
         assurance,
         caller_key,
@@ -226,6 +285,7 @@ pub fn validate_input_event_pb_shape(
 }
 
 struct FetchInputParts<'a> {
+    target: FetchTarget,
     assurance: Assurance,
     execution_environment: ContentId,
     service: &'a str,
@@ -251,7 +311,7 @@ impl FetchInputPayload for PbInputEventEnvelope {
 }
 
 fn input_parts(events: &[InputEventEnvelope]) -> Result<FetchInputParts<'_>, FetchProtocolError> {
-    if events.len() != 8 {
+    if events.len() != INPUT_EVENT_KINDS.len() {
         return Err(FetchProtocolError::WrongInputEventCount {
             actual: events.len(),
         });
@@ -265,13 +325,13 @@ fn input_parts(events: &[InputEventEnvelope]) -> Result<FetchInputParts<'_>, Fet
 fn input_payload_parts<T: FetchInputPayload>(
     events: &[T],
 ) -> Result<FetchInputParts<'_>, FetchProtocolError> {
-    if events.len() != 8 {
+    if events.len() != INPUT_EVENT_KINDS.len() {
         return Err(FetchProtocolError::WrongInputEventCount {
             actual: events.len(),
         });
     }
     let payload = |index: usize| events[index].fetch_payload();
-    if !payload(7).is_empty() {
+    if !payload(8).is_empty() {
         return Err(FetchProtocolError::NonEmptyInputEnd);
     }
     let execution_environment =
@@ -316,6 +376,7 @@ fn input_payload_parts<T: FetchInputPayload>(
         .map_err(|_| FetchProtocolError::UnknownAssurance(*assurance))?;
     validate_request_body_limit(payload(6))?;
     Ok(FetchInputParts {
+        target: FetchTarget::decode(payload(7))?,
         assurance,
         execution_environment,
         service,
@@ -393,6 +454,8 @@ fn validate_request_body_limit(payload: &[u8]) -> Result<(), FetchProtocolError>
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchProtocolError {
+    #[error("invalid signed Fetch target")]
+    InvalidTarget,
     #[error("fetch service must not be empty")]
     EmptyService,
     #[error("fetch method must not be empty")]
@@ -401,7 +464,7 @@ pub enum FetchProtocolError {
         "fetch {field} contains {actual} bytes, over the {MAX_FETCH_ROUTE_COMPONENT_BYTES}-byte limit"
     )]
     RouteComponentLimit { field: &'static str, actual: usize },
-    #[error("fetch input transcript must contain exactly 8 events, got {actual}")]
+    #[error("fetch input transcript must contain exactly 9 events, got {actual}")]
     WrongInputEventCount { actual: usize },
     #[error("fetch assurance must be exactly one byte, got {actual}")]
     WrongAssuranceLength { actual: usize },

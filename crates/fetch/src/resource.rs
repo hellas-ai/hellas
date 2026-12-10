@@ -66,6 +66,8 @@ pub struct Operation {
     /// The only headers a request may carry, each at most once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderRule>,
+    /// Response fields the seller may sign for this operation.
+    pub response_headers: Vec<String>,
     /// Headers the seller sets from its own credentials. Their values are
     /// private; a request may not carry them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -77,11 +79,25 @@ pub struct Operation {
     pub quirks: BTreeSet<Quirk>,
     /// Exact model identifiers the JSON body's `model` may name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<Vec<String>>,
+    pub models: Option<ModelPolicy>,
     /// The seller's only vendor-aware reader of the exchange. Without one the
     /// operation is priced per request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+}
+
+/// A model field with an open catalogue or a signed list of names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPolicy {
+    Any,
+    #[serde(untagged)]
+    Only(Vec<String>),
+}
+impl From<Vec<String>> for ModelPolicy {
+    fn from(names: Vec<String>) -> Self {
+        Self::Only(names)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +150,8 @@ pub enum TemplateError {
     Tls,
     #[error("request headers are outside the operation's header policy")]
     Headers,
+    #[error("generation only admits text output")]
+    AudioOutput,
     #[error("invalid generation bound")]
     GenerationCap,
     #[error("invalid streaming usage request")]
@@ -179,7 +197,7 @@ impl std::fmt::Display for FeeBearingTool {
     }
 }
 
-/// A field every Responses request has fixed. The result depends only on the
+/// A fixed generation request field. The result depends only on the
 /// signed request, and a recipient spends tokens from the owner's vendor
 /// account and nothing else: it cannot reach state the account holds, raise
 /// the price per token, or tag the account.
@@ -277,6 +295,16 @@ impl HttpResource {
             {
                 return Err(TemplateError::Headers);
             }
+            let mut seen = BTreeSet::new();
+            if operation.response_headers.len() > MAX_HTTP_HEADERS
+                || operation.response_headers.iter().any(|name| {
+                    !seen.insert(name)
+                        || !crate::http::public_header(name, &private, &[])
+                        || check_headers(&[(name.clone(), String::new())], false).is_err()
+                })
+            {
+                return Err(TemplateError::Headers);
+            }
             operation.validate(self)?;
             if self.operations[..index]
                 .iter()
@@ -322,7 +350,8 @@ impl HttpResource {
         })
     }
 
-    fn route(&self, request: &HttpFetchRequest) -> Result<(usize, &Operation), TemplateError> {
+    /// Locate the operation by its signed destination, method and path before buyer preparation.
+    pub fn route(&self, request: &HttpFetchRequest) -> Result<(usize, &Operation), TemplateError> {
         request.validate()?;
         let url = request.parsed_url()?;
         if url.origin().ascii_serialization() != self.origin {
@@ -393,6 +422,10 @@ impl Operation {
             max_request_body_bytes: if listing { 0 } else { max_request_body_bytes },
             max_response_bytes: MAX_HTTP_RESPONSE_BYTES,
             headers: profile.default_headers(),
+            response_headers: crate::http::PUBLIC_RESPONSE_HEADERS
+                .iter()
+                .map(|s| (*s).into())
+                .collect(),
             replace: vec![],
             formats: profile.dialect().into_iter().collect(),
             quirks: BTreeSet::new(),
@@ -418,6 +451,10 @@ impl Operation {
                     required: false,
                 })
                 .collect(),
+            response_headers: crate::http::PUBLIC_RESPONSE_HEADERS
+                .iter()
+                .map(|s| (*s).into())
+                .collect(),
             replace: vec![],
             formats: BTreeSet::new(),
             quirks: BTreeSet::new(),
@@ -426,6 +463,12 @@ impl Operation {
         }
     }
 
+    pub fn listed_models(&self) -> Option<&[String]> {
+        match self.models.as_ref() {
+            Some(ModelPolicy::Only(names)) => Some(names),
+            _ => None,
+        }
+    }
     pub fn metered(&self) -> bool {
         self.profile.as_ref().is_some_and(|p| p.dialect().is_some())
     }
@@ -475,6 +518,12 @@ impl Operation {
             return Err(TemplateError::Headers);
         }
         for rule in &self.headers {
+            if rule.name == "anthropic-beta"
+                && !matches!(&rule.values, HeaderValues::OneOf(combinations)
+                if combinations.iter().all(|value| beta_features(value).is_some()))
+            {
+                return Err(TemplateError::Headers);
+            }
             let values = match &rule.values {
                 HeaderValues::Any => &[][..],
                 HeaderValues::OneOf(values) | HeaderValues::ListOf(values) => {
@@ -505,7 +554,7 @@ impl Operation {
         if resource.tls.is_none() && !self.replace.is_empty() {
             return Err(TemplateError::Tls);
         }
-        if let Some(models) = &self.models {
+        if let Some(models) = self.listed_models() {
             let mut unique = BTreeSet::new();
             if models.is_empty()
                 || models.len() > MAX_MODELS
@@ -582,7 +631,7 @@ impl Operation {
                 .iter()
                 .find(|rule| rule.name == *name)
                 .ok_or(TemplateError::Headers)?;
-            if !seen.insert(name.as_str()) || !rule.values.admits(value) {
+            if !seen.insert(name.as_str()) || !rule.admits(value) {
                 return Err(TemplateError::Headers);
             }
         }
@@ -611,8 +660,7 @@ impl Operation {
             .filter(|id| !id.is_empty() && id.len() <= 1024)
             .ok_or(TemplateError::Model)?;
         if self
-            .models
-            .as_ref()
+            .listed_models()
             .is_some_and(|models| !models.iter().any(|m| m == model))
         {
             return Err(TemplateError::Model);
@@ -629,7 +677,7 @@ impl Operation {
     /// what the vendor does, which is refused before signing.
     pub fn forward(&self, name: &str, value: &str) -> Result<bool, TemplateError> {
         match self.headers.iter().find(|rule| rule.name == name) {
-            Some(rule) if rule.values.admits(value) => Ok(true),
+            Some(rule) if rule.admits(value) => Ok(true),
             // A client's default content negotiation (`accept: */*`) is
             // dropped; the operation's own value applies.
             Some(_) if matches!(name, "accept" | "accept-encoding") => Ok(false),
@@ -643,6 +691,37 @@ impl Operation {
             }
             None => Ok(false),
         }
+    }
+}
+
+fn beta_features(value: &str) -> Option<BTreeSet<&str>> {
+    let mut features = BTreeSet::new();
+    for feature in value.split(',').map(str::trim) {
+        if feature.is_empty()
+            || !feature
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !features.insert(feature)
+        {
+            return None;
+        }
+    }
+    Some(features)
+}
+
+impl HeaderRule {
+    fn admits(&self, value: &str) -> bool {
+        if self.name == "anthropic-beta" {
+            let HeaderValues::OneOf(combinations) = &self.values else {
+                return false;
+            };
+            return beta_features(value).is_some_and(|requested| {
+                combinations
+                    .iter()
+                    .any(|v| beta_features(v).as_ref() == Some(&requested))
+            });
+        }
+        self.values.admits(value)
     }
 }
 
@@ -732,6 +811,16 @@ mod tests {
             "openai-project",
         ] {
             let op = Operation::plain("GET", "/", 0, &[name]);
+            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+        }
+        for name in [
+            "traceparent",
+            "via",
+            "anthropic-organization-id",
+            "set-cookie",
+        ] {
+            let mut op = chat();
+            op.response_headers.push(name.into());
             assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
         }
         for name in ["traceparent", "tracestate"] {
@@ -1005,6 +1094,71 @@ mod tests {
     }
 
     #[test]
+    fn chat_only_sells_text_output() {
+        let terms = resource(vec![chat()]);
+        for (options, allowed) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"modalities":"text"}), false),
+            (serde_json::json!({"modalities":["text"]}), true),
+            (serde_json::json!({"modalities":["audio"]}), false),
+            (serde_json::json!({"modalities":["text","audio"]}), false),
+            (
+                serde_json::json!({"audio":{"voice":"alloy","format":"wav"}}),
+                false,
+            ),
+        ] {
+            let mut body = serde_json::json!({"model":"m","max_tokens":4});
+            body.as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let signed = request(
+                "/v1/chat/completions",
+                &[json(), ("accept-encoding", "identity")],
+                &body.to_string(),
+            );
+            assert_eq!(terms.select(&signed).is_ok(), allowed);
+            #[cfg(feature = "usage")]
+            assert_eq!(terms.prepare(&mut signed.clone()).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn messages_pins_version_and_accepts_only_signed_beta_combinations() {
+        let mut op = Operation::profiled(
+            "/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 8,
+            },
+            4096,
+        );
+        op.headers.push(HeaderRule {
+            name: "anthropic-beta".into(),
+            required: false,
+            values: HeaderValues::OneOf(vec!["a,b".into(), "c".into()]),
+        });
+        assert!(resource(vec![op.clone()]).validate().is_ok());
+        assert_eq!(op.forward("anthropic-beta", "b, a"), Ok(true));
+        for forbidden in ["a,c", "a", "a,b,b"] {
+            assert_eq!(
+                op.forward("anthropic-beta", forbidden),
+                Err(TemplateError::Headers)
+            );
+        }
+        let version = op
+            .headers
+            .iter_mut()
+            .find(|r| r.name == "anthropic-version")
+            .unwrap();
+        version.required = false;
+        assert_eq!(
+            resource(vec![op.clone()]).validate(),
+            Err(TemplateError::Headers)
+        );
+        op.headers.retain(|r| r.name != "anthropic-version");
+        assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+    }
+
+    #[test]
     fn generation_requires_identity_even_with_custom_header_rules() {
         let signed = request(
             "/v1/chat/completions",
@@ -1029,7 +1183,7 @@ mod tests {
     #[test]
     fn models_are_exact_and_bounded() {
         let mut operation = chat();
-        operation.models = Some(vec!["model-a".into(), "model-b".into()]);
+        operation.models = Some(vec!["model-a".into(), "model-b".into()].into());
         let terms = resource(vec![operation.clone()]);
         let select = |body: &str| {
             terms.select(&request(
@@ -1060,7 +1214,7 @@ mod tests {
             (0..129).map(|i| format!("model-{i}")).collect(),
         ] {
             let mut invalid = operation.clone();
-            invalid.models = Some(models);
+            invalid.models = Some(models.into());
             assert_eq!(
                 resource(vec![invalid]).validate(),
                 Err(TemplateError::Model)

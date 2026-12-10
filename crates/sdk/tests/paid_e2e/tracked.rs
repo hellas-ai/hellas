@@ -135,6 +135,7 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
 
 pub(super) fn job() -> hellas_sdk::job::Job {
     hellas_sdk::job::Job::fetch(
+        shared_http_target(),
         PRICE,
         hellas_rpc::FetchContract::http().unwrap(),
         "openai".into(),
@@ -875,6 +876,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
             // While input bytes are present, a different caller job must not attach
             // to this acceptance even if its marker names this channel and nonce.
             let other = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
                 hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),

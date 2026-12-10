@@ -258,6 +258,7 @@ async fn generic_paid_egress_needs_no_resource_credential() {
     let runner = hellas_auth::ProducerSigningKey::from_secret_bytes([0x22; 32]).unwrap();
     let contract = hellas_rpc::FetchContract::http().unwrap();
     let events = hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         "http",
         "fetch",
         &serde_json::to_vec(&http).unwrap(),
@@ -304,7 +305,7 @@ async fn a_paid_fetch_offer_must_carry_its_resource_terms() {
         .as_mut()
         .unwrap()
         .terms;
-    terms.operations[0].models = Some(vec!["other".into()]);
+    terms.operations[0].models = Some(vec!["other".into()].into());
     let error = publish(policy(), edited).await.unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -315,15 +316,23 @@ async fn a_paid_fetch_offer_must_carry_its_resource_terms() {
 /// A metered resource sells under the same terms as a grant; one that
 /// promises more response than the offer can deliver is refused.
 #[tokio::test]
-async fn a_paid_offer_refuses_an_undeliverable_resource() {
+async fn grants_and_paid_offers_refuse_an_undeliverable_resource() {
     let mut resource = chat_resource("https://glm.test", 8);
-    resource.operations[0].max_response_bytes = 1 << 20;
-    let mut policy = policy();
-    use_http(&mut policy, resource);
-    let offer = policy.invocation_policy.clone();
-    let error = publish(policy, offer).await.unwrap_err();
+    let mut grant = policy();
+    let limit = grant.invocation_policy.limits.max_output_bytes;
+    resource.operations[0].max_response_bytes = (limit / 4 * 3) as u32;
+    use_http(&mut grant, resource);
+    grant.validate().unwrap();
+    publish(grant.clone(), grant.invocation_policy.clone())
+        .await
+        .unwrap();
+    let mut offer = grant.invocation_policy.clone();
+    offer.limits.max_output_bytes -= 1;
     assert_eq!(
-        error.to_string(),
-        "a paid offer's response cap exceeds what its output bound can deliver"
+        offer.validate().unwrap_err().to_string(),
+        "Fetch response bound exceeds deliverable output"
     );
+    assert!(publish(grant.clone(), offer.clone()).await.is_err());
+    grant.invocation_policy = offer;
+    assert!(grant.validate().is_err());
 }

@@ -1,6 +1,6 @@
 use super::fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy};
 use super::*;
-use crate::{Assurance, FetchContract, FetchEgress, FetchSchema, Retention};
+use crate::{Assurance, FetchContract, Retention};
 use hellas_auth::ProducerSigningKey;
 
 fn fetch_admission() -> FetchAdmission {
@@ -59,24 +59,8 @@ fn every_policy_term_changes_the_committed_identity() {
         |p| fetch_mut(p).limits.max_spool_bytes += 1,
         |p| fetch_mut(p).limits.max_encoded_result_frame += 1,
         |p| fetch_mut(p).limits.max_encoded_prepared_input += 1,
-        |p| {
-            fetch_mut(p).contract = FetchContract::new(
-                "http-0.0.2",
-                FetchSchema::HttpV1,
-                "driver",
-                FetchEgress::RequestUrl,
-            )
-            .unwrap()
-        },
-        |p| {
-            fetch_mut(p).contract = FetchContract::new(
-                "http-0.0.1",
-                FetchSchema::HttpV1,
-                "another-driver",
-                FetchEgress::RequestUrl,
-            )
-            .unwrap()
-        },
+        |p| fetch_mut(p).contract = FetchContract::new("http-0.0.2", "driver").unwrap(),
+        |p| fetch_mut(p).contract = FetchContract::new("http-0.0.1", "another-driver").unwrap(),
     ];
     for (index, change) in changes.iter().enumerate() {
         let mut changed = base.clone();
@@ -96,15 +80,7 @@ fn every_policy_term_changes_the_committed_identity() {
         prepared.application_policy = JsonBytes(bytes);
         assert_ne!(prepared.policy_digest(), original_policy);
     }
-    let contract = |adaptor: &str, driver: &str| {
-        FetchContract::new(
-            adaptor,
-            FetchSchema::HttpV1,
-            driver,
-            FetchEgress::RequestUrl,
-        )
-        .unwrap()
-    };
+    let contract = |adaptor: &str, driver: &str| FetchContract::new(adaptor, driver).unwrap();
     let mut base = policy();
     fetch_mut(&mut base).contract = contract("adapter-1", "driver-1");
     let expected = base.content_id().unwrap();
@@ -207,6 +183,7 @@ fn prepared_for(
         max_response_bytes: 64,
     };
     let events = crate::fetch::build_input_events_with_retention(
+        crate::fetch::FetchTarget::Generic,
         "http",
         "fetch",
         &serde_json::to_vec(&request).unwrap(),
@@ -358,13 +335,7 @@ fn fetch_inner_signature_and_outer_identity_are_both_required() {
     let mut contract = p.clone();
     contract.input.parameters = JsonBytes(
         fetch::Parameters {
-            contract: FetchContract::new(
-                "another-adaptor",
-                FetchSchema::HttpV1,
-                "driver",
-                FetchEgress::RequestUrl,
-            )
-            .unwrap(),
+            contract: FetchContract::new("another-adaptor", "driver").unwrap(),
         }
         .canonical_bytes()
         .unwrap(),
@@ -382,6 +353,7 @@ fn retained_fetch_is_refused_even_when_inner_and_outer_requests_agree() {
         .input;
     let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
     let events = crate::fetch::build_input_events_with_retention(
+        crate::fetch::FetchTarget::Generic,
         "http",
         "fetch",
         input.body.as_bytes(),
@@ -852,6 +824,10 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
         .unwrap()
     );
     for invalid in [
+        http_result(vec![hellas_fetch::http::HttpResponseEvent::Head {
+            status: 200,
+            headers: vec![("x-unlisted-vendor-field".into(), "test".into())],
+        }]),
         http_result(vec![http_body(b"hello")]),
         http_result(vec![http_head(), http_head()]),
         http_result(vec![http_head(), http_body(&[1; 65])]),
@@ -1637,7 +1613,7 @@ mod signed_resource_cutover {
             4096,
         );
         chat.replace = vec!["authorization".into()];
-        chat.models = Some(vec!["small".into()]);
+        chat.models = Some(vec!["small".into()].into());
         let mut messages = Operation::profiled(
             "/v1/messages",
             Profile::AnthropicMessagesV1 {
@@ -1715,9 +1691,23 @@ mod signed_resource_cutover {
         policy: &InvocationPolicy,
         request: &HttpFetchRequest,
     ) -> Result<Option<SelectedTerms>, CanonicalDecodeError> {
+        let binding = credentialed().resource.unwrap();
+        let operation = binding.terms.route(request).map_or(0, |(index, _)| index);
+        let target = crate::fetch::FetchTarget::Resource {
+            resource: binding.resource,
+            operation,
+        };
+        admit_target(policy, request, target)
+    }
+    fn admit_target(
+        policy: &InvocationPolicy,
+        request: &HttpFetchRequest,
+        target: crate::fetch::FetchTarget,
+    ) -> Result<Option<SelectedTerms>, CanonicalDecodeError> {
         let key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
         let contract = FetchContract::http().unwrap();
         let events = crate::fetch::build_input_events_with_retention(
+            target,
             "http",
             "fetch",
             &serde_json::to_vec(request).unwrap(),
@@ -1830,8 +1820,7 @@ mod signed_resource_cutover {
     }
 
     /// Generic egress to the same destination never carries an authority,
-    /// so it can never resolve the seller's credential; one policy holding
-    /// both is ambiguous and refused.
+    /// so the same policy can sell it alongside the credentialed operation.
     #[test]
     fn generic_egress_is_explicit_and_never_credentialed() {
         let chat = request(
@@ -1840,7 +1829,23 @@ mod signed_resource_cutover {
             &[JSON, IDENTITY],
             r#"{"model":"small","max_tokens":16}"#,
         );
-        assert_eq!(admit(&policy(vec![generic()]), &chat).unwrap(), None);
-        assert!(admit(&policy(vec![credentialed(), generic()]), &chat).is_err());
+        let both = policy(vec![credentialed(), generic()]);
+        assert_eq!(
+            admit_target(&both, &chat, crate::fetch::FetchTarget::Generic).unwrap(),
+            None
+        );
+        assert_eq!(admit(&both, &chat).unwrap().unwrap().0, 0);
+        let binding = credentialed().resource.unwrap();
+        assert!(
+            admit_target(
+                &both,
+                &chat,
+                crate::fetch::FetchTarget::Resource {
+                    resource: binding.resource,
+                    operation: 1
+                }
+            )
+            .is_err()
+        );
     }
 }

@@ -87,13 +87,16 @@ impl HttpFetchResponse {
         request: &HttpFetchRequest,
         output: &crate::fetch::FetchOutput,
     ) -> Result<Self, HttpRequestError> {
-        Self::from_resource_output(request, output, &[])
+        // Standalone decoding has no funding policy. Admission checks the operation’s allowlist.
+        Self::decode(request, output, |headers| {
+            check_signed_headers(headers, &[])
+        })
     }
 
-    pub(crate) fn from_resource_output(
+    pub(crate) fn decode(
         request: &HttpFetchRequest,
         output: &crate::fetch::FetchOutput,
-        private: &[String],
+        check_head: impl Fn(&[(String, String)]) -> Result<(), HttpRequestError>,
     ) -> Result<Self, HttpRequestError> {
         use crate::output::{AdaptorEvent, OutputEvent, StopReason};
         let (events, terminal) = output.output_event_payloads();
@@ -111,7 +114,7 @@ impl HttpFetchResponse {
                     if !(200..=599).contains(&status) {
                         return Err(HttpRequestError("response status"));
                     }
-                    check_signed_headers(&headers, private)?;
+                    check_head(&headers)?;
                     response = Some(Self {
                         status,
                         headers,

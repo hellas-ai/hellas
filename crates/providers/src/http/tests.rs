@@ -124,7 +124,7 @@ async fn server_fixture(
                         return;
                     }
                     let header = format!(
-                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\n{location}{retry_after}\r\n",
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: keep-alive, X-Local-Marker\r\nX-Local-Marker: private\r\nAuthorization: private\r\nOpenAI-Project: private\r\nAnthropic-Organization-Id: private\r\nX-Vendor-Account: private\r\nSet-Cookie: private\r\nX-Public-Marker: visible\r\n{location}{retry_after}\r\n",
                         bytes.len()
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
@@ -171,8 +171,10 @@ async fn rate_limit_is_returned_with_its_body_and_delay_without_retrying() {
     let head = response.head.http.unwrap();
     assert_eq!(head.status, 429);
     assert!(
-        head.headers
-            .contains(&("x-public-marker".into(), "visible".into()))
+        !head
+            .headers
+            .iter()
+            .any(|(name, _)| name == "x-public-marker")
     );
     assert!(!head.headers.iter().any(|(_, value)| value == "private"));
     assert!(head.headers.contains(&("retry-after".into(), "7".into())));
@@ -304,7 +306,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
     let response = provider.run(prepared(&request)).await.unwrap();
     // The vendor account's cookies never reach the signed head.
     let headers = &response.head.http.as_ref().unwrap().headers;
-    assert!(headers.iter().any(|(name, _)| name == "x-request-id"));
+    assert!(headers.iter().all(|(name, _)| name != "x-request-id"));
     assert!(headers.iter().all(|(name, _)| name != "set-cookie"));
     assert_eq!(collect(response).await, b"ok");
     server.await.unwrap();
@@ -321,6 +323,11 @@ fn authority(
             )),
             operation: 0,
             private: replace.clone(),
+            response_headers: hellas_fetch::http::PUBLIC_RESPONSE_HEADERS
+                .iter()
+                .map(|s| (*s).into())
+                .chain(["x-public-marker".into(), "x-vendor-account".into()])
+                .collect(),
             replace,
         }
     })
@@ -677,12 +684,20 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
             allowed_hosts: vec!["localhost".into()],
             allow_private_addresses: true,
         },
-        vec![HttpCredential {
-            trust_roots: request.tls.as_ref().unwrap().roots.clone(),
-            origin: url.origin().ascii_serialization(),
-            header_name: "authorization".into(),
-            header_value: HttpSecret::Value(SECRET.into()),
-        }],
+        vec![
+            HttpCredential {
+                trust_roots: request.tls.as_ref().unwrap().roots.clone(),
+                origin: url.origin().ascii_serialization(),
+                header_name: "authorization".into(),
+                header_value: HttpSecret::Value(SECRET.into()),
+            },
+            HttpCredential {
+                trust_roots: request.tls.as_ref().unwrap().roots.clone(),
+                origin: url.origin().ascii_serialization(),
+                header_name: "x-vendor-account".into(),
+                header_value: HttpSecret::Value("private".into()),
+            },
+        ],
         context(),
     )
     .unwrap();
@@ -698,6 +713,12 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     let buyer = ProducerSigningKey::from_secret_bytes([71; 32]).unwrap();
     let seller = ProducerSigningKey::from_secret_bytes([72; 32]).unwrap();
     let input_events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
+                b"test-resource",
+            )),
+            operation: 0,
+        },
         "http",
         "request",
         &serde_json::to_vec(&request).unwrap(),
@@ -768,6 +789,8 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     for name in [
         "authorization",
         "openai-project",
+        "x-vendor-account",
+        "anthropic-organization-id",
         "set-cookie",
         "connection",
         "x-local-marker",

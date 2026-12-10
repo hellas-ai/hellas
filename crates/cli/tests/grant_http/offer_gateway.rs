@@ -129,7 +129,7 @@ impl OfferHost {
             65536,
         );
         operation.max_response_bytes = 65536;
-        operation.models = Some(vec!["m".into()]);
+        operation.models = Some(vec!["m".into()].into());
         operation.replace = vec!["authorization".into()];
         let http = hellas_fetch::HttpResource {
             origin: https.origin.clone(),
@@ -1204,7 +1204,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         }),
         max_response_bytes: 65536,
     };
+    let policy = &access.offers[0].offer().grant.policies[0];
     let job = hellas_sdk::job::Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: policy.resource,
+            operation: policy.http().unwrap().route(&request).unwrap().0,
+        },
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),

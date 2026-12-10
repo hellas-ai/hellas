@@ -87,7 +87,12 @@ impl Upstream {
             .flat_map(|operation| &operation.replace)
             .all(|name| {
                 credentials.iter().any(|credential| {
-                    credential.origin == resource.origin && credential.header_name == *name
+                    credential.origin == resource.origin
+                        && credential.header_name == *name
+                        && resource
+                            .tls
+                            .as_ref()
+                            .is_some_and(|tls| credential.trust_roots == tls.roots)
                 })
             })
     }

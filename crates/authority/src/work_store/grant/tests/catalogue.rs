@@ -91,6 +91,10 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
         let contract = hellas_rpc::FetchContract::http().unwrap();
         let request = serde_json::to_vec(&http_body(&resource, body)).unwrap();
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Resource {
+                resource: template.resource_id,
+                operation: 0,
+            },
             "http",
             "fetch",
             &request,

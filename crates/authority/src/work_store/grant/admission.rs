@@ -114,6 +114,16 @@ impl AdmissionRecord {
     pub fn dispatched(&self) -> Option<&ExecutionRecord> {
         self.dispatched.as_ref()
     }
+    /// Replayable health decision for the seller that dispatched this work. The
+    /// account owner resolves the selection against the account pinned to the job.
+    pub fn seller_health(
+        &self,
+    ) -> Option<(
+        hellas_rpc::protocol::invocation::fetch::FetchSelection,
+        hellas_fetch::outcome::Health,
+    )> {
+        Some((self.selection?, self.exchange?.health?))
+    }
     pub fn reserved(&self) -> Charge {
         self.reserved
     }

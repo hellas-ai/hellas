@@ -594,7 +594,7 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
     let template = terms(&mut policy);
-    template.operations[0].models = Some(vec!["model-a".into()]);
+    template.operations[0].models = Some(vec!["model-a".into()].into());
     template
         .operations
         .push(Operation::plain("GET", "/health", 0, &[]));
@@ -630,7 +630,7 @@ async fn https_policy_conversion_keeps_models_and_refuses_colliding_local_paths(
     let mut split = policy.clone();
     let mut second = terms(&mut split).operations[0].clone();
     second.path = "/second/chat/completions".into();
-    second.models = Some(vec!["model-b".into()]);
+    second.models = Some(vec!["model-b".into()].into());
     terms(&mut split).operations.push(second);
     let both = targets(&split);
     assert_eq!(
@@ -975,7 +975,8 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
         },
         4096,
     );
-    operation.models = Some(vec!["m".into()]);
+    operation.max_response_bytes = 4096;
+    operation.models = Some(vec!["m".into()].into());
     template.operations = vec![operation];
     let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template);

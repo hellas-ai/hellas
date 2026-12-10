@@ -85,6 +85,7 @@ pub struct Usage {
     fault: Option<UsageFault>,
     observer: Option<Observer>,
     error_profile: Option<Dialect>,
+    status: u16,
     vendor_error: Option<crate::profile::VendorError>,
 }
 impl Usage {
@@ -302,10 +303,10 @@ impl Usage {
             } else {
                 None
             };
-            if let Some(code) = error.and_then(|e| crate::profile::error_code(profile, e))
-                && (self.vendor_error.is_none() || code == crate::profile::VendorError::Quota)
+            if let Some(code) =
+                error.and_then(|e| crate::profile::error_code(profile, self.status, e))
             {
-                self.vendor_error = Some(code);
+                self.vendor_error = self.vendor_error.max(Some(code));
             }
         }
         // A whole JSON body is its own terminal; a failed Responses body is
@@ -526,13 +527,14 @@ impl UsageDecoder {
             Self::Zstd(d) => d.get_mut().observe(observer),
         }
     }
-    pub fn content(&mut self, value: Option<&str>, encoding: Option<&str>) {
+    pub fn content(&mut self, status: u16, value: Option<&str>, encoding: Option<&str>) {
         let Self::Identity(mut usage) = std::mem::take(self) else {
             let mut usage = Usage::default();
             usage.fail(UsageFault::Malformed);
             *self = Self::Identity(usage);
             return;
         };
+        usage.status = status;
         usage.sse = value.is_some_and(|v| {
             v.split(';')
                 .next()
@@ -755,7 +757,7 @@ impl ExchangeReader {
             .flatten()
             .and_then(|value| value.trim().parse().ok());
         match (one("content-type"), one("content-encoding")) {
-            (Some(kind), Some(encoding)) => self.decoder.content(kind, encoding),
+            (Some(kind), Some(encoding)) => self.decoder.content(status, kind, encoding),
             _ => self.malformed = true,
         }
     }
@@ -801,6 +803,51 @@ mod error_evidence_tests {
     use super::*;
     use crate::outcome::{Health, Payment, classify};
     use flate2::{Compression, write::GzEncoder};
+
+    #[test]
+    fn anthropic_credit_refusal_requires_the_complete_status_type_and_message() {
+        let message = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        for (status, kind, text, row) in [
+            (400, "invalid_request_error", message, 1),
+            (
+                400,
+                "invalid_request_error",
+                "unexpected field: credit balance",
+                8,
+            ),
+            (
+                400,
+                "invalid_request_error",
+                "Your credit balance is too low",
+                8,
+            ),
+            (400, "other_error", message, 8),
+            (422, "invalid_request_error", message, 8),
+        ] {
+            let profile = Profile::AnthropicMessagesV1 {
+                max_output_tokens: 8,
+            };
+            let mut reader = ExchangeReader::new(Some(&profile));
+            reader.head(
+                status,
+                &[("content-type".into(), "application/json".into())],
+            );
+            reader.body(
+                &serde_json::to_vec(
+                    &serde_json::json!({"type":"error","error":{"type":kind, "message":text}}),
+                )
+                .unwrap(),
+            );
+            let outcome = classify(&reader.finish(Ending::Complete));
+            assert_eq!(outcome.row, row);
+            if row == 8 {
+                assert_eq!(
+                    (outcome.payment, outcome.quota, outcome.health),
+                    (Payment::RequestFee, true, None)
+                );
+            }
+        }
+    }
 
     #[test]
     fn listing_errors_have_the_same_outcome_for_identity_and_gzip() {

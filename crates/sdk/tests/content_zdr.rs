@@ -183,6 +183,10 @@ fn request(
     };
     let request = common::http_body(&admission.resource.as_ref().unwrap().terms, body);
     let events = hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: admission.resource.as_ref().unwrap().resource,
+            operation: 0,
+        },
         "http",
         "fetch",
         &serde_json::to_vec(&request).unwrap(),
@@ -257,6 +261,7 @@ fn policy() -> InvocationPolicy {
     let operation = &mut admission.resource.as_mut().unwrap().terms.operations[0];
     operation.max_request_body_bytes = 1 << 20;
     operation.max_response_bytes = 1 << 20;
+    policy.limits.max_output_bytes = 2 << 20;
     policy
 }
 /// The large chat body both paths sign.
