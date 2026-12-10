@@ -128,6 +128,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                                     max_response_bytes: template.max_response_bytes,
                                     models: None,
                                 },
+                                seller: None,
                             },
                         )
                     })

@@ -390,6 +390,7 @@ mod tests {
         let mut request = request();
         request.reasoning = Some(hellas_adaptors::ReasoningOptions {
             effort: Some(hellas_adaptors::ReasoningEffort::High),
+            ..Default::default()
         });
         assert!(presentation().prepare(&request).is_err());
         request.input = Input::Text("hello".into());

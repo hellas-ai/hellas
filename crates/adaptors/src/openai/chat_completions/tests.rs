@@ -311,7 +311,7 @@ fn logprobs_are_requested_and_rendered() {
         token: "ok".into(),
         logprob: -0.5,
         bytes: None,
-        top: Vec::new(),
+        top_logprobs: Vec::new(),
     }];
     let expected =
         json!({"content": [{"token": "ok", "logprob": -0.5, "bytes": null, "top_logprobs": []}]});

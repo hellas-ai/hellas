@@ -200,6 +200,7 @@ pub fn chat_resource(origin: &str, max_output_tokens: u64) -> resource::HttpReso
             spki_sha256: vec![],
         }),
         dialect: resource::Dialect::OpenaiChat,
+        quirks: Default::default(),
         max_output_tokens,
         max_response_bytes: 4096,
         model_policy: None,

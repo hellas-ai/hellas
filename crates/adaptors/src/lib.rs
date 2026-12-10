@@ -32,6 +32,7 @@ pub mod execution;
 mod json;
 pub mod openai;
 pub mod request;
+pub mod seller;
 pub mod wire;
 
 pub use adaptor::WireAdaptor;
@@ -41,10 +42,10 @@ pub use backend::{
 };
 pub use error::{AdaptorError, AdaptorResult};
 pub use execution::{
-    CanonicalExecution, ContentPart, ExecutionErrorInfo, ExecutionRequest, ExecutionResult,
-    HistoricalToolCall, Input, InputItem, Message, ModelRef, OutputItem, Provenance,
-    ReasoningEffort, ReasoningOptions, ResponseFormat, SamplingOptions, ToolChoice, ToolKind,
-    ToolSpec,
+    CacheBreakpoint, CanonicalExecution, ContentPart, ExecutionErrorInfo, ExecutionRequest,
+    ExecutionResult, HistoricalToolCall, Input, InputItem, Message, ModelRef, OutputItem,
+    Provenance, ReasoningEffort, ReasoningOptions, ReasoningSummary, ResponseFormat,
+    SamplingOptions, ToolChoice, ToolKind, ToolNamespace, ToolSpec,
 };
 // The streaming vocabulary the adaptors produce and consume is protocol
 // surface owned by hellas-rpc (it is committed inside signed fetch

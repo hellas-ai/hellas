@@ -43,6 +43,27 @@ pub struct HttpTarget {
     pub service: String,
     pub method: String,
     pub route: crate::HttpRoute,
+    /// The protocol the target speaks, when the gateway translates for it:
+    /// its route then serves every text protocol rather than its own path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller: Option<hellas_adaptors::seller::Seller>,
+}
+
+impl HttpTarget {
+    /// The Work Fetch job that sends `upstream` to this target.
+    pub(crate) fn work(
+        &self,
+        upstream: &hellas_rpc::http_fetch::HttpFetchRequest,
+    ) -> Result<WorkFetchRequest, WorkGatewayError> {
+        upstream
+            .validate()
+            .map_err(|e| WorkGatewayError::Rejected(e.into()))?;
+        Ok(WorkFetchRequest {
+            service: self.service.clone(),
+            method: self.method.clone(),
+            body: serde_json::to_vec(upstream).map_err(|e| WorkGatewayError::Rejected(e.into()))?,
+        })
+    }
 }
 
 fn default_tokens() -> u32 {
@@ -88,11 +109,11 @@ impl Route {
                     return vec![];
                 };
                 let route = &target.route;
-                (
-                    vec![route.path.as_str()],
-                    route.method.as_str(),
-                    route.models.clone().unwrap_or_default(),
-                )
+                let (paths, method) = match target.seller {
+                    Some(_) => (crate::state::PATHS.to_vec(), "POST"),
+                    None => (vec![route.path.as_str()], route.method.as_str()),
+                };
+                (paths, method, route.models.clone().unwrap_or_default())
             }
         };
         paths

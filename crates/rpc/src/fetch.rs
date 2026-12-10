@@ -793,11 +793,11 @@ mod payload_tests {
                 token: "hi".to_string(),
                 logprob: -0.25,
                 bytes: Some(b"hi".to_vec()),
-                top: vec![crate::output::TokenLogprob {
+                top_logprobs: vec![crate::output::TokenLogprob {
                     token: "hey".to_string(),
                     logprob: -1.5,
                     bytes: None,
-                    top: Vec::new(),
+                    top_logprobs: Vec::new(),
                 }],
             }]),
             OutputEvent::ToolCallEnd(ToolCallEnd {

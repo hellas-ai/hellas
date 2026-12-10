@@ -96,7 +96,7 @@ impl Https {
                     let (content_type, bytes) = if streaming {
                         assert_eq!(body["stream_options"]["include_usage"], true);
                         let mut bytes =
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
                                 .to_owned();
                         bytes.push_str(&format!(
                             "data: {}\n\n",

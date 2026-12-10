@@ -73,6 +73,7 @@ impl Document {
                                 max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
                                 models: Some(vec![model.into()]),
                             },
+                            seller: None,
                         },
                     )]
                     .into(),

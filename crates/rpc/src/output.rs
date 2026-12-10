@@ -94,20 +94,24 @@ pub enum TextChannel {
 
 /// A vendor's reasoning item as its own JSON, by the protocol that made it.
 /// Only that protocol can take it back: a Responses `reasoning` item carries
-/// its `encrypted_content`.
+/// its `encrypted_content`, a Messages `thinking` block its `signature`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ReasoningItem {
     Responses(JsonValue),
+    /// A `thinking` or `redacted_thinking` content block.
+    Messages(JsonValue),
 }
 
 /// One output token's log probability and its most likely alternatives,
-/// which have no alternatives of their own.
+/// which have no alternatives of their own. The field names are the OpenAI
+/// ones, which Chat and Responses share.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenLogprob {
     pub token: String,
     pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
-    pub top: Vec<TokenLogprob>,
+    #[serde(default)]
+    pub top_logprobs: Vec<TokenLogprob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

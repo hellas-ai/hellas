@@ -8,7 +8,7 @@
 //! the canonical signed bytes, which the caller must obtain out of band. The
 //! gateway neither retains nor serves that copy.
 mod config;
-mod observation;
+pub(crate) mod observation;
 use crate::routing;
 pub use crate::routing::RoutingError;
 
@@ -49,7 +49,7 @@ struct HttpState {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum HttpOpenError {
+pub(crate) enum HttpOpenError {
     #[error("missing authenticated HTTP response head")]
     MissingHead,
     #[error("unexpected HTTP Fetch event before the response body")]
@@ -62,9 +62,18 @@ enum HttpOpenError {
     Http(#[from] hellas_rpc::http_fetch::HttpRequestError),
 }
 
+impl From<HttpOpenError> for BackendError {
+    fn from(failure: HttpOpenError) -> Self {
+        match failure {
+            HttpOpenError::Paid(error) => error.into(),
+            failure => BackendError::Unavailable(chain(&failure)),
+        }
+    }
+}
+
 /// What the response status waits for after the head: the first body bytes,
 /// or the verified end of a body that has none (with its transcript, if any).
-enum First {
+pub(crate) enum First {
     Chunk(Vec<u8>),
     End(Option<Vec<u8>>),
 }
@@ -121,7 +130,7 @@ async fn handle(
         }
     };
     observed.model(selected.model.as_deref());
-    let result = open(&state, &mut selected, |id| {
+    let result = open(&state.paid, &mut selected, |id| {
         let target = state
             .targets
             .get(id)
@@ -136,25 +145,14 @@ async fn handle(
                 .push(if upstream.url.contains('?') { '&' } else { '?' });
             upstream.url.push_str(query);
         }
-        upstream
-            .validate()
-            .map_err(|e| super::WorkGatewayError::Rejected(e.into()))?;
-        Ok(WorkFetchRequest {
-            service: target.service.clone(),
-            method: target.method.clone(),
-            body: serde_json::to_vec(&upstream)
-                .map_err(|e| super::WorkGatewayError::Rejected(e.into()))?,
-        })
+        target.work(&upstream)
     })
     .instrument(observed.span.clone())
     .await;
     let (accepted, status, headers, first, mut events) = match result {
         Ok(value) => value,
         Err(failure) => {
-            let error = match failure {
-                HttpOpenError::Paid(error) => BackendError::from(error),
-                failure => BackendError::Unavailable(chain(&failure)),
-            };
+            let error = BackendError::from(failure);
             // A refusal says why; a failure's cause stays in the log.
             let message = match error {
                 BackendError::Rejected(_)
@@ -316,7 +314,7 @@ fn provenanced(mut response: Response, accepted: Option<ExecutionProvenance>) ->
 
 /// The provider's acceptance, if reported, the upstream response head and
 /// what follows it up to the first body bytes.
-type Opened = (
+pub(crate) type Opened = (
     Option<ExecutionProvenance>,
     u16,
     Vec<(String, String)>,
@@ -326,12 +324,12 @@ type Opened = (
 
 /// Opens the job and reads it until its status can be committed: a refusal
 /// or failure that arrives before the first body byte is the response.
-async fn open(
-    state: &HttpState,
+pub(crate) async fn open(
+    paid: &crate::route::RouteExecution,
     selection: &mut routing::Selection,
     request: impl Fn(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
 ) -> Result<Opened, HttpOpenError> {
-    let mut stream = state.paid.fetch(selection, request).await?;
+    let mut stream = paid.fetch(selection, request).await?;
     let accepted = super::accepted(&mut stream).await;
     let (status, headers) = match stream.next().await.transpose()? {
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
@@ -365,7 +363,7 @@ async fn open(
     Ok((accepted, status, headers, first, stream))
 }
 
-fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
+pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
     let mut result = HeaderMap::new();
     let connection = connection_headers(
         headers

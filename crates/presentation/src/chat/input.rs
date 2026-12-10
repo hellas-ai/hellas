@@ -146,7 +146,7 @@ fn text_chat_message(message: &Message) -> anyhow::Result<ChatMessage> {
     let mut content = String::new();
     for part in &message.content {
         match part {
-            ContentPart::Text { text } => content.push_str(text),
+            ContentPart::Text { text, .. } => content.push_str(text),
             _ => anyhow::bail!("text chat requires text content parts"),
         }
     }

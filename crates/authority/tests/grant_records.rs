@@ -28,6 +28,7 @@ fn resource() -> HttpResource {
             spki_sha256: vec![],
         }),
         dialect: Dialect::OpenaiChat,
+        quirks: Default::default(),
         max_output_tokens: 16,
         max_response_bytes: 4096,
         model_policy: None,

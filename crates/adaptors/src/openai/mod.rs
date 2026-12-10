@@ -5,6 +5,7 @@ pub mod completions;
 pub mod images;
 pub mod responses;
 
+use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
 /// A refusal or failure as the OpenAI APIs report it.
@@ -55,6 +56,68 @@ pub(super) fn project_response_format(value: &JsonValue) -> crate::ResponseForma
     }
 }
 
+/// An optional string field at `pointer`.
+pub(super) fn text_field(
+    object: &JsonValue,
+    pointer: &str,
+) -> crate::AdaptorResult<Option<String>> {
+    match object.pointer(pointer) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(crate::AdaptorError::invalid_request(format!(
+            "`{}` must be a string",
+            pointer[1..].replace('/', ".")
+        ))),
+    }
+}
+
+/// A tool choice other than a named tool, in either OpenAI protocol.
+pub(super) fn tool_choice_json(
+    choice: &crate::ToolChoice,
+    own: bool,
+) -> crate::AdaptorResult<Option<JsonValue>> {
+    match choice {
+        crate::ToolChoice::None => Ok(Some(json!("none"))),
+        crate::ToolChoice::Required => Ok(Some(json!("required"))),
+        crate::ToolChoice::Raw(value) if own => Ok(Some(value.clone())),
+        crate::ToolChoice::Raw(_) => Err(crate::seller::refused("another protocol's tool choice")),
+        crate::ToolChoice::Auto | crate::ToolChoice::Tool { .. } => Ok(None),
+    }
+}
+
+/// A response format in either OpenAI protocol; Chat nests a JSON schema.
+pub(super) fn response_format_json(
+    format: &crate::ResponseFormat,
+    own: bool,
+    chat: bool,
+) -> crate::AdaptorResult<JsonValue> {
+    Ok(match format {
+        crate::ResponseFormat::Text => json!({"type": "text"}),
+        crate::ResponseFormat::JsonObject => json!({"type": "json_object"}),
+        crate::ResponseFormat::JsonSchema {
+            name,
+            schema,
+            strict,
+        } => {
+            let schema = json!({
+                "name": name.as_deref().unwrap_or("response"), "schema": schema, "strict": strict,
+            });
+            match chat {
+                true => json!({"type": "json_schema", "json_schema": schema}),
+                false => {
+                    let mut format = schema;
+                    format["type"] = json!("json_schema");
+                    format
+                }
+            }
+        }
+        crate::ResponseFormat::Raw(value) if own => value.clone(),
+        crate::ResponseFormat::Raw(_) => {
+            return Err(crate::seller::refused("another protocol's response format"));
+        }
+    })
+}
+
 pub(super) fn usage_json(usage: crate::Usage) -> JsonValue {
     let prompt_tokens = usage.input_tokens.unwrap_or(0);
     let completion_tokens = usage.output_tokens.unwrap_or(0);
@@ -80,16 +143,15 @@ pub(super) fn finish_reason_json(stop_reason: crate::StopReason) -> JsonValue {
 }
 
 /// Chat and Responses describe each output token alike.
-pub(super) fn logprobs_json(tokens: &[crate::TokenLogprob]) -> Vec<JsonValue> {
-    let token_json =
-        |t: &crate::TokenLogprob| json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes});
-    tokens
+pub(super) fn logprobs_json(tokens: &[crate::TokenLogprob]) -> JsonValue {
+    serde_json::to_value(tokens).expect("log probabilities serialize")
+}
+
+/// Log probabilities as a vendor reported them; malformed entries are skipped.
+pub(super) fn parse_logprobs(values: &[JsonValue]) -> Vec<crate::TokenLogprob> {
+    values
         .iter()
-        .map(|token| {
-            let mut value = token_json(token);
-            value["top_logprobs"] = token.top.iter().map(token_json).collect();
-            value
-        })
+        .filter_map(|value| crate::TokenLogprob::deserialize(value).ok())
         .collect()
 }
 

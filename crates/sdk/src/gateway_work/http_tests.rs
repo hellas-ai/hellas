@@ -85,6 +85,7 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
                             "path": "/events", "method": "GET", "url": url,
                         }))
                         .unwrap(),
+                        seller: None,
                     },
                 )]
                 .into(),
