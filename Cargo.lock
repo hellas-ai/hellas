@@ -3615,6 +3615,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-runtime",
  "ctor",
+ "flate2",
  "futures",
  "futures-core",
  "hellas-adaptors",
@@ -3660,6 +3661,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

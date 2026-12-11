@@ -162,25 +162,9 @@ fn candidate<'a>(
             headers.remove("content-encoding");
             headers.insert("content-type", HeaderValue::from_static("application/json"));
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-            let mut upstream = route
-                .request(body.into(), &headers)
+            let upstream = route
+                .prepared(body.into(), &headers, query)
                 .map_err(|e| e.to_string())?;
-            if let Some(q) = query {
-                upstream.url.push('?');
-                upstream.url.push_str(q);
-            }
-            if let Some(op) = &route.operation {
-                let resource = hellas_fetch::HttpResource {
-                    origin: upstream
-                        .parsed_url()
-                        .map_err(|e| e.to_string())?
-                        .origin()
-                        .ascii_serialization(),
-                    tls: route.tls.clone(),
-                    operations: vec![op.clone()],
-                };
-                resource.prepare(&mut upstream).map_err(|e| e.to_string())?;
-            }
             Ok((
                 target.work(&upstream).map_err(|e| e.to_string())?,
                 Candidate {

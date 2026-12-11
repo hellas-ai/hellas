@@ -250,7 +250,9 @@ whose mapping was lost require full context rather than being sent to a guessed
 account. Full-history requests can establish new affinity after a restart.
 
 Model routing reads JSON, gzip or zstd requests with an 8 MiB decoded limit and
-an 8 MiB zstd window limit. It forwards the original encoded bytes. An unsupported
+an 8 MiB zstd window limit. A route to a signed operation that does not list
+`content-encoding` signs and sends the decoded body without that header; a
+route without an operation forwards the original encoded bytes. An unsupported
 model receives 404; malformed or unsupported routing input receives 400. These
 checks precede upstream execution. Model-less, empty-body auxiliary requests use
 an eligible backend; account-specific quota endpoints are not aggregated.

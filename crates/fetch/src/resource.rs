@@ -355,7 +355,8 @@ impl HttpResource {
 
     /// Completes a request under its operation before signing: a missing
     /// output cap is the operation's, a required header with one allowed
-    /// value is set, and a profile's fixed fields are written. An explicit
+    /// value is set, a body in an encoding the operation does not sign is
+    /// decoded, and a profile's fixed fields are written. An explicit
     /// excessive cap is refused, never reduced.
     #[cfg(feature = "usage")]
     pub fn prepare(&self, request: &mut HttpFetchRequest) -> Result<Selected, TemplateError> {
@@ -369,18 +370,27 @@ impl HttpResource {
                 candidate.headers.push((rule.name.clone(), value.clone()));
             }
         }
-        if let Some(profile) = &operation.profile
-            && profile.dialect().is_some()
+        use base64::Engine as _;
+        // An operation that does not sign a request encoding signs the
+        // decoded body, so the seller reads and the vendor gets plain bytes.
+        if !operation
+            .headers
+            .iter()
+            .any(|rule| rule.name == "content-encoding")
+            && let Some(encoding) = crate::profile::request_encoding(&candidate)?
         {
-            let encoding = crate::profile::request_encoding(&candidate)?;
-            let raw = candidate.body()?;
-            let decoded = crate::usage::decode_request_body(encoding, &raw)
-                .map_err(|_| TemplateError::Malformed)?;
-            let body = profile.prepare(&decoded)?;
+            let decoded = crate::usage::decode_request_body(Some(encoding), &candidate.body()?)
+                .map_err(|_| TemplateError::Malformed)?
+                .into_owned();
             candidate
                 .headers
                 .retain(|(name, _)| name != "content-encoding");
-            use base64::Engine as _;
+            candidate.body_base64 = base64::engine::general_purpose::STANDARD.encode(decoded);
+        }
+        if let Some(profile) = &operation.profile
+            && profile.dialect().is_some()
+        {
+            let body = profile.prepare(&candidate.body()?)?;
             candidate.body_base64 = base64::engine::general_purpose::STANDARD.encode(body);
         }
         let selected = self.select(&candidate)?;
@@ -1432,5 +1442,47 @@ mod tests {
             Err(TemplateError::Malformed)
         );
         assert_eq!(compressed, before);
+    }
+
+    /// An unprofiled model operation that does not sign a request encoding
+    /// gets the decoded body too; a body that decodes past the request
+    /// bound is refused.
+    #[cfg(feature = "usage")]
+    #[test]
+    fn prepare_decodes_for_a_plain_model_operation_and_bounds_decompression() {
+        use std::io::Write as _;
+        let mut plain = Operation::plain("POST", "/v1/chat/completions", 4096, &["content-type"]);
+        plain.models = Some(ModelPolicy::Any);
+        let terms = resource(vec![plain]);
+        let gzip = |body: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        };
+        let compressed = |bytes: Vec<u8>| {
+            let mut request = request("/v1/chat/completions", &[json()], "");
+            request
+                .headers
+                .push(("content-encoding".into(), "gzip".into()));
+            request.body_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            request
+        };
+        let body = br#"{"model":"m","messages":[]}"#;
+        let mut prepared = compressed(gzip(body));
+        assert_eq!(
+            terms.prepare(&mut prepared).map(|s| s.model),
+            Ok(Some("m".into()))
+        );
+        assert_eq!(
+            prepared.headers,
+            [("content-type".into(), "application/json".into())]
+        );
+        assert_eq!(prepared.body().unwrap(), body);
+        let mut bomb = compressed(gzip(&vec![
+            b' ';
+            crate::http::MAX_FETCH_REQUEST_BODY_BYTES + 1
+        ]));
+        assert_eq!(terms.prepare(&mut bomb), Err(TemplateError::Malformed));
     }
 }

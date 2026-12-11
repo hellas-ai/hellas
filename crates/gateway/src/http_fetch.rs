@@ -135,16 +135,10 @@ async fn handle(
             .targets
             .get(id)
             .ok_or(super::WorkGatewayError::Unsupported)?;
-        let mut upstream = target
+        let upstream = target
             .route
-            .request(body.clone(), &parts.headers)
+            .prepared(body.clone(), &parts.headers, parts.uri.query())
             .map_err(|e| super::WorkGatewayError::Rejected(e.into()))?;
-        if let Some(query) = parts.uri.query() {
-            upstream
-                .url
-                .push(if upstream.url.contains('?') { '&' } else { '?' });
-            upstream.url.push_str(query);
-        }
         target.work(&upstream)
     })
     .instrument(observed.span.clone())

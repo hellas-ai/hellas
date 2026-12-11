@@ -98,8 +98,10 @@ impl HttpRoute {
             {
                 let value = value.to_str()?;
                 // An incidental client header is dropped; one that would change
-                // what the vendor does, outside the operation, is refused.
+                // what the vendor does, outside the operation, is refused. The
+                // body's encoding travels with it to preparation.
                 if let Some(operation) = &self.operation
+                    && name != "content-encoding"
                     && !operation
                         .forward(name, value)
                         .map_err(|error| crate::routing::RoutingError(error.to_string()))?
@@ -117,5 +119,34 @@ impl HttpRoute {
             tls: self.tls.clone(),
             max_response_bytes: self.max_response_bytes,
         })
+    }
+
+    /// The request this route signs: the client's request at `query`, then,
+    /// on a signed operation, completed by that operation's preparation,
+    /// which owns the final representation.
+    pub(crate) fn prepared(
+        &self,
+        body: Bytes,
+        incoming: &HeaderMap,
+        query: Option<&str>,
+    ) -> crate::GatewayResult<HttpFetchRequest> {
+        let mut request = self.request(body, incoming)?;
+        if let Some(query) = query {
+            request
+                .url
+                .push(if request.url.contains('?') { '&' } else { '?' });
+            request.url.push_str(query);
+        }
+        if let Some(operation) = &self.operation {
+            let resource = hellas_fetch::HttpResource {
+                origin: request.parsed_url()?.origin().ascii_serialization(),
+                tls: self.tls.clone(),
+                operations: vec![operation.clone()],
+            };
+            resource
+                .prepare(&mut request)
+                .map_err(|error| crate::routing::RoutingError(error.to_string()))?;
+        }
+        Ok(request)
     }
 }

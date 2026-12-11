@@ -616,6 +616,157 @@ async fn granted_upstream_routes_preserve_the_direct_local_paths() {
     );
 }
 
+/// A gzip or zstd request on a configured upstream's model route is signed
+/// as its decoded JSON without `content-encoding`, valid under the terms the
+/// upstream sells, and sent; one that decodes past the bound is refused
+/// before anything is sent.
+#[tokio::test]
+async fn compressed_requests_on_a_configured_upstream_are_signed_decoded() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt as _;
+    struct Upstream(Mutex<Vec<hellas_fetch::http::HttpFetchRequest>>);
+    impl hellas_gateway::WorkExecutionBackend for Upstream {
+        fn backends(&self) -> Vec<hellas_gateway::BackendInfo> {
+            vec![hellas_gateway::BackendInfo {
+                instance: 1,
+                id: "api".into(),
+                evaluator: None,
+                max_in_flight: 1,
+                in_flight: 0,
+                down: false,
+                error: None,
+            }]
+        }
+        fn fetch(
+            &self,
+            _: &str,
+            _: Arc<hellas_gateway::jobs::Job>,
+            request: hellas_gateway::WorkFetchRequest,
+        ) -> Result<hellas_gateway::WorkFetchStream, hellas_gateway::WorkGatewayError> {
+            use hellas_fetch::http::HttpResponseEvent;
+            use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&request.body).unwrap());
+            let http = |event| {
+                hellas_gateway::WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)))
+            };
+            let events = vec![
+                http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                }),
+                http(HttpResponseEvent::Body {
+                    base64: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        "{}",
+                    ),
+                }),
+                hellas_gateway::WorkEvent::Output(OutputEvent::Finished {
+                    stop_reason: StopReason::EndOfText,
+                    usage: None,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        }
+        fn run(
+            &self,
+            _: &str,
+            _: Arc<hellas_gateway::jobs::Job>,
+            _: hellas_client::model::ComputeJob,
+        ) -> Result<
+            hellas_gateway::WorkOutputStream<hellas_gateway::ComputeEvent>,
+            hellas_gateway::WorkGatewayError,
+        > {
+            Err(hellas_gateway::WorkGatewayError::Unsupported)
+        }
+        fn drain(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<(), hellas_gateway::WorkShutdownError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let mut document = Document::default();
+    document
+        .add_upstream(
+            "api",
+            "https://example.com/v1",
+            hellas_providers::HttpSecretConfig::bearer("key".into()),
+        )
+        .unwrap();
+    document.add_upstream_model("model", "api").unwrap();
+    let BackendKind::Fetch {
+        upstream:
+            super::Upstream::Http {
+                resource: Some(terms),
+                ..
+            },
+        ..
+    } = &document.backends["api"].kind
+    else {
+        panic!("a credentialed upstream")
+    };
+    let upstream = Arc::new(Upstream(Mutex::default()));
+    let app = hellas_gateway::router::router(
+        document.routes.clone(),
+        upstream.clone(),
+        Arc::new(hellas_gateway::jobs::Jobs::new(
+            Default::default(),
+            hellas_channel::test_support::context(),
+        )),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let post = |encoding: &'static str, body: Vec<u8>| {
+        app.clone().oneshot(
+            axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        )
+    };
+    let gzip = |body: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    };
+    let json = br#"{"model":"model","messages":[{"role":"user","content":"hi"}]}"#;
+    for (encoding, body) in [
+        ("gzip", gzip(json)),
+        (
+            "zstd",
+            zstd::stream::encode_all(json.as_slice(), 1).unwrap(),
+        ),
+    ] {
+        let response = post(encoding, body).await.unwrap();
+        assert_eq!(response.status(), 200, "{encoding}");
+        let sent = upstream.0.lock().unwrap().pop().expect("sent upstream");
+        assert_eq!(sent.body().unwrap(), json, "{encoding}");
+        assert!(
+            sent.headers
+                .iter()
+                .all(|(name, _)| name != "content-encoding"),
+            "{encoding}"
+        );
+        assert_eq!(
+            terms.select(&sent).map(|selected| selected.model),
+            Ok(Some("model".into())),
+            "{encoding}"
+        );
+    }
+    let bomb = gzip(&vec![
+        b' ';
+        hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES + 1
+    ]);
+    assert_eq!(post("gzip", bomb).await.unwrap().status(), 400);
+    assert!(upstream.0.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_resource_replaces_only_headers_its_backend_holds() {
     let mut document = Document::default();
