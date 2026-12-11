@@ -206,7 +206,7 @@ pub enum Fixed {
     #[error("request must not let the vendor store the response")]
     Stored,
     #[error(
-        "request uses a stored response, conversation, prompt, item or background run of the owner's vendor account"
+        "request uses a stored response, message, conversation, prompt, item or background run of the owner's vendor account"
     )]
     StoredState,
     #[error(
@@ -1273,6 +1273,123 @@ mod tests {
                 expected,
                 "{tool}"
             );
+        }
+    }
+
+    /// A metered Messages operation refuses every reference to an object held
+    /// by the owner's workspace, wherever content blocks nest, and accepts
+    /// inline documents and images and a caller's own schemas and inputs.
+    #[test]
+    fn messages_refuse_references_to_workspace_objects() {
+        use serde_json::{Value, json};
+        let mut messages = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        messages.replace = vec!["x-api-key".into()];
+        let terms = resource(vec![messages]);
+        let select = |extra: Value| {
+            let mut body = json!({"model":"m","max_tokens":4,"messages":[]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            terms
+                .select(&request(
+                    "/v1/messages",
+                    &[
+                        json(),
+                        ("accept-encoding", "identity"),
+                        ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+                    ],
+                    &body.to_string(),
+                ))
+                .map(|s| s.output_cap)
+        };
+        let user = |content: Value| json!({"messages":[{"role":"user","content":content}]});
+        let file = json!({"type":"file","file_id":"file_011"});
+        let held = Err(TemplateError::Fixed(Fixed::AccountState));
+        for (extra, expected) in [
+            (user(json!([{"type":"document","source":file}])), held),
+            (user(json!([{"type":"image","source":file}])), held),
+            (
+                user(json!([{"type":"container_upload","file_id":"file_011"}])),
+                held,
+            ),
+            (
+                user(
+                    json!([{"type":"tool_result","tool_use_id":"toolu_1","content":[
+                        {"type":"document","source":file}
+                    ]}]),
+                ),
+                held,
+            ),
+            (
+                user(
+                    json!([{"type":"document","source":{"type":"content","content":[
+                        {"type":"image","source":file}
+                    ]}}]),
+                ),
+                held,
+            ),
+            (
+                json!({"messages":[{"role":"assistant","content":[
+                    {"type":"code_execution_tool_result","tool_use_id":"srvtoolu_1","content":{
+                        "type":"code_execution_result","stdout":"","stderr":"","return_code":0,
+                        "content":[{"type":"code_execution_output","file_id":"file_011"}]
+                    }}
+                ]}]}),
+                held,
+            ),
+            (
+                json!({"messages":[{"role":"assistant","content":[
+                    {"type":"bash_code_execution_tool_result","tool_use_id":"srvtoolu_1","content":{
+                        "type":"bash_code_execution_result","stdout":"","stderr":"","return_code":0,
+                        "content":[{"type":"bash_code_execution_output","file_id":"file_011"}]
+                    }}
+                ]}]}),
+                held,
+            ),
+            (json!({"container":"container_011"}), held),
+            (
+                json!({"container":{"skills":[{"type":"custom","skill_id":"skill_011","version":"latest"}]}}),
+                held,
+            ),
+            (
+                json!({"diagnostics":{"previous_message_id":"msg_011"}}),
+                Err(TemplateError::Fixed(Fixed::StoredState)),
+            ),
+            // Inline documents and images, and the caller's own schema and
+            // tool input, name nothing the workspace holds.
+            (
+                user(json!([
+                    {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},
+                    {"type":"document","source":{"type":"text","media_type":"text/plain","data":"notes"}},
+                    {"type":"document","source":{"type":"url","url":"https://example.test/a.pdf"}},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0K"}},
+                    {"type":"image","source":{"type":"url","url":"https://example.test/a.png"}},
+                ])),
+                Ok(4),
+            ),
+            (
+                json!({
+                    "tools":[{"name":"attach","input_schema":{"type":"object","properties":{
+                        "file_id":{"type":"string"},"container":{"type":"string"}
+                    }}}],
+                    "messages":[
+                        {"role":"user","content":"attach it"},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"attach",
+                            "input":{"file_id":"file_011","container":"c"}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}
+                    ],
+                    "diagnostics":{"previous_message_id":null}
+                }),
+                Ok(4),
+            ),
+        ] {
+            assert_eq!(select(extra.clone()), expected, "{extra}");
         }
     }
 

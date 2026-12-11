@@ -268,6 +268,14 @@ interpreter, file search, a `shell` tool without `"environment":{"type":"local"}
 and unrecognized tool types, including inside a `namespace` or an
 `additional_tools` input item.
 
+An `anthropic-messages-v1` request is refused if it names an object held by the
+owner's workspace: a `file` image or document source, a `container_upload`
+block or code execution output file in any content block, a `container` to
+reuse (by id or with skills), or `diagnostics.previous_message_id`. Server tools
+that bill more than tokens (web search, code execution) and unrecognized tool
+types are refused. A caller's tool schemas and inputs and inline documents and
+images are not checked for these names.
+
 The operator holds credentials on the backend, one per origin and header name
 (see [HTTPS Fetch](../crates/providers/HTTPS.md)). Admission matches a signed
 request to exactly one resource operation, or to generic egress when the

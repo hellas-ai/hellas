@@ -165,7 +165,10 @@ impl Profile {
                 check_fixed(request, true).map_err(TemplateError::Fixed)?;
                 check_responses_tools(request)?;
             }
-            Dialect::AnthropicMessages => check_messages_tools(request)?,
+            Dialect::AnthropicMessages => {
+                check_messages_state(request).map_err(TemplateError::Fixed)?;
+                check_messages_tools(request)?;
+            }
             Dialect::OpenaiChat => {
                 check_fixed(request, false).map_err(TemplateError::Fixed)?;
                 if request.contains_key("audio")
@@ -366,6 +369,64 @@ fn check_fixed(request: &Map<String, Value>, require_store: bool) -> Result<(), 
         return Err(Fixed::AccountTag);
     }
     Ok(())
+}
+
+/// Refuses a Messages request that names an object held by the owner's
+/// workspace under the pinned API version: a container to reuse (by id, or
+/// with its skills), a previous message to compare caching against, and,
+/// in any content block, a `file` image or document source, a
+/// `container_upload` or a code execution output file. Only content blocks
+/// are read, so a caller's tool schemas and tool inputs pass whatever their
+/// property names.
+fn check_messages_state(request: &Map<String, Value>) -> Result<(), Fixed> {
+    if request.get("container").is_some_and(|v| !v.is_null()) {
+        return Err(Fixed::AccountState);
+    }
+    if request
+        .get("diagnostics")
+        .and_then(|d| d.get("previous_message_id"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(Fixed::StoredState);
+    }
+    let messages = request.get("messages").and_then(Value::as_array);
+    for content in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content"))
+        .chain(request.get("system"))
+    {
+        held_in_content(content)?;
+    }
+    Ok(())
+}
+
+/// Content is a string, one block or a list of blocks. A block nests more
+/// in its `content` (tool and server tool results, a content document) and
+/// its `source`.
+fn held_in_content(content: &Value) -> Result<(), Fixed> {
+    let block = match content {
+        Value::Array(blocks) => return blocks.iter().try_for_each(held_in_content),
+        Value::Object(block) => block,
+        _ => return Ok(()),
+    };
+    let kind = block.get("type").and_then(Value::as_str);
+    let source = block
+        .get("source")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str);
+    if matches!(kind, Some("image" | "document")) && source == Some("file")
+        || matches!(
+            kind,
+            Some("container_upload" | "code_execution_output" | "bash_code_execution_output")
+        )
+    {
+        return Err(Fixed::AccountState);
+    }
+    ["content", "source"]
+        .into_iter()
+        .filter_map(|key| block.get(key))
+        .try_for_each(held_in_content)
 }
 
 /// Tool types that are token-priced regardless of their settings. The shell
