@@ -121,22 +121,28 @@ fn candidate<'a>(
                 return Err("query outside the offered operation".into());
             }
             let same = Some(format.seller.dialect) == client;
-            for name in ["openai-beta", "anthropic-beta", "anthropic-version"] {
-                if headers.contains_key(name)
-                    && route
-                        .operation
-                        .as_ref()
-                        .is_some_and(|op| !op.headers.iter().any(|rule| rule.name == name))
-                {
-                    return Err(format!("unsupported semantic header {name}"));
+            let mut headers = headers.clone();
+            if same {
+                for name in ["openai-beta", "anthropic-beta", "anthropic-version"] {
+                    if headers.contains_key(name)
+                        && route
+                            .operation
+                            .as_ref()
+                            .is_some_and(|op| !op.headers.iter().any(|rule| rule.name == name))
+                    {
+                        return Err(format!("unsupported semantic header {name}"));
+                    }
                 }
-            }
-            if !same
-                && ["anthropic-beta", "openai-beta"]
+            } else {
+                if ["anthropic-beta", "openai-beta"]
                     .iter()
                     .any(|n| headers.contains_key(*n))
-            {
-                return Err("cannot translate a vendor beta header".into());
+                {
+                    return Err("cannot translate a vendor beta header".into());
+                }
+                // Ingress checked the client's version against its own
+                // protocol; the destination's comes from its operation.
+                headers.remove("anthropic-version");
             }
             let encoded = if same && !format.seller.requires_rewrite(canonical) {
                 None
@@ -153,7 +159,6 @@ fn candidate<'a>(
                 None => raw.bytes().to_vec(),
                 Some(e) => serde_json::to_vec(&e.body).map_err(|e| e.to_string())?,
             };
-            let mut headers = headers.clone();
             headers.remove("content-encoding");
             headers.insert("content-type", HeaderValue::from_static("application/json"));
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
@@ -222,6 +227,13 @@ where
                     );
                 }
             };
+            if let Err(e) = source_version(client, &headers) {
+                return crate::dispatch::backend_error(
+                    &adaptor,
+                    surface,
+                    BackendError::rejected(e),
+                );
+            }
             let stream = raw.value().get("stream").and_then(|v| v.as_bool()) == Some(true);
             if let Err(e) = crate::backend::stateless(raw.value()) {
                 return crate::dispatch::backend_error(&adaptor, surface, e);
@@ -337,6 +349,22 @@ where
             )
         },
     )
+}
+
+/// The client's API version, checked once against its own protocol: only a
+/// Messages client names one, and only the version the Messages profile pins.
+fn source_version(client: Option<Dialect>, headers: &HeaderMap) -> Result<(), &'static str> {
+    let mut versions = headers.get_all("anthropic-version").iter();
+    match (versions.next(), versions.next()) {
+        (None, _) => Ok(()),
+        (Some(version), None)
+            if client == Some(Dialect::AnthropicMessages)
+                && version.as_bytes() == hellas_fetch::profile::ANTHROPIC_VERSION.as_bytes() =>
+        {
+            Ok(())
+        }
+        _ => Err("unsupported anthropic-version"),
+    }
 }
 
 /// A vendor's refusal or failure, with the vendor's message.

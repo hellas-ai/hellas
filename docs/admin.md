@@ -248,7 +248,10 @@ A `profile` is a versioned name, tagged by `kind`:
 A generation profile's operation starts from one JSON `content-type`, an optional
 JSON or SSE `accept`, identity `accept-encoding` and, for Anthropic, the pinned
 `anthropic-version: 2023-06-01`; `anthropic-beta` stays absent unless the
-operation lists each approved combination in `one_of`. For example, `["a,b","c"]` permits `b,a` and `c`. Every request must state its output cap (`max_output_tokens`
+operation lists each approved combination in `one_of`. For example, `["a,b","c"]` permits `b,a` and `c`.
+A gateway translating a Messages client to another protocol accepts only the
+pinned `anthropic-version` from the client and sends the destination
+operation's own headers; it refuses any beta header it would have to translate. Every request must state its output cap (`max_output_tokens`
 for Responses; `max_tokens`, or an equal `max_completion_tokens`, for Chat and
 Messages), at most the profile's, and `n` may only be 1. A streamed Chat request
 must ask for usage. Missing or excessive caps are refused before reservation;

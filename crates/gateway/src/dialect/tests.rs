@@ -616,3 +616,74 @@ async fn failed_translation_tries_the_next_signed_format_before_proposing() {
         json!(["END"])
     );
 }
+
+/// A Messages client sends its normal version header. Under production
+/// operation policies for Chat and Responses, which list no
+/// `anthropic-version`, the request is translated and sent with the
+/// destination's headers only; an unsupported version or a beta is refused
+/// before anything is sent.
+#[tokio::test]
+async fn messages_clients_reach_openai_operations_with_their_version_header() {
+    use hellas_fetch::{profile::Profile, resource::Operation};
+    for dialect in [Dialect::OpenaiChat, Dialect::OpenaiResponses] {
+        let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+            let profile = match dialect {
+                Dialect::OpenaiChat => Profile::OpenaiChatV1 {
+                    max_output_tokens: 16,
+                },
+                _ => Profile::OpenaiResponsesV1 {
+                    max_output_tokens: 16,
+                },
+            };
+            let mut op = Operation::profiled(path(dialect), profile, 4096);
+            op.replace = vec!["authorization".into()];
+            route.operation = Some(op);
+            route.tls = Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            });
+        })
+        .await;
+        let send = |name: &'static str, value: &'static str| {
+            let request = Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .header(
+                    "anthropic-version",
+                    hellas_fetch::profile::ANTHROPIC_VERSION,
+                )
+                .header(name, value)
+                .body(Body::from(
+                    json!({"model": "m", "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+                ))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        for (name, value) in [
+            ("anthropic-version", "2020-01-01"),
+            ("anthropic-beta", "files-api-2025-04-14"),
+        ] {
+            let response = send(name, value).await.unwrap();
+            assert_eq!(response.status(), 400, "{dialect:?} {name}");
+            assert!(vendor.requests.lock().unwrap().is_empty());
+        }
+        let response = send("user-agent", "claude-cli/2").await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{dialect:?}: {body:?}");
+        assert!(String::from_utf8_lossy(&body).contains("Hello"));
+        assert_eq!(sent(&vendor, dialect)["model"], "m");
+        let requests = vendor.requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("anthropic-")),
+            "{:?}",
+            requests[0].headers
+        );
+    }
+}
