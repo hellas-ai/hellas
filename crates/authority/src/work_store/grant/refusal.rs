@@ -1,4 +1,5 @@
-//! Structured grant refusals. Diagnostics never select client recovery policy.
+//! Structured grant refusals. Diagnostics never select client recovery
+//! policy; the one fact a client acts on is a stale nonce's high-water mark.
 use super::{NodeStoreError, ledger::LedgerError};
 use crate::model::grant::records::GrantError;
 use hellas_admission::{Limit, Meter, Why, Window};
@@ -35,6 +36,7 @@ pub fn refused(code: GrantRefusalCode) -> WorkRefused {
             current_revision: 0,
             terminal: None,
             limit: None,
+            proposal_nonce_high_water: 0,
         }),
     }
 }
@@ -168,12 +170,34 @@ impl From<&NodeStoreError> for WorkRefused {
                     C::Malformed
                 }
             },
-            NodeStoreError::Channel(
-                ChannelStateError::AcceptanceLate { .. } | ChannelStateError::DispatchLate { .. },
-            ) => C::Expired,
-            NodeStoreError::Channel(ChannelStateError::Indeterminate) => C::Indeterminate,
-            NodeStoreError::Channel(_)
-            | NodeStoreError::Input(_)
+            NodeStoreError::Channel(error) => match error {
+                // The only channel rule an acceptance can break once
+                // `precheck_acceptance` has answered a known work id.
+                ChannelStateError::StaleNonce { .. } => C::StaleNonce,
+                ChannelStateError::AcceptanceLate { .. } | ChannelStateError::DispatchLate { .. } => {
+                    C::Expired
+                }
+                ChannelStateError::Indeterminate => C::Indeterminate,
+                // A held or ended job with this work id is answered by
+                // `precheck_acceptance` before an acceptance commits.
+                ChannelStateError::Conflict { .. }
+                | ChannelStateError::Terminated { .. }
+                | ChannelStateError::WrongPhase { .. }
+                | ChannelStateError::WrongRole { .. }
+                // Records a grant journal never holds.
+                | ChannelStateError::WrongChannel { .. }
+                | ChannelStateError::Record(_)
+                | ChannelStateError::BadSignature { .. }
+                | ChannelStateError::OverCredit { .. }
+                | ChannelStateError::ReceiptLate { .. }
+                | ChannelStateError::PaymentLate { .. }
+                | ChannelStateError::CursorBehind { .. }
+                | ChannelStateError::CursorNotContiguous { .. }
+                | ChannelStateError::Closing { .. }
+                | ChannelStateError::MissingSettlement
+                | ChannelStateError::Malformed => C::Malformed,
+            },
+            NodeStoreError::Input(_)
             | NodeStoreError::PaidResource(_)
             | NodeStoreError::Malformed => C::Malformed,
         };
@@ -200,6 +224,12 @@ impl From<&NodeStoreError> for WorkRefused {
                         }
                     }
                     _ => None,
+                },
+                proposal_nonce_high_water: match error {
+                    NodeStoreError::Channel(ChannelStateError::StaleNonce {
+                        high_water, ..
+                    }) => *high_water,
+                    _ => 0,
                 },
             }),
             ..refused(code)

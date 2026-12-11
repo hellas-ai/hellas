@@ -1197,6 +1197,7 @@ fn terminal_refusal(id: Digest, terminal: &GrantTerminal) -> WorkRefused {
         grant: Some(GrantRefusal {
             code: code as i32,
             current_revision: 0,
+            proposal_nonce_high_water: 0,
             terminal: Some(Box::new(GrantTerminalMetadata {
                 work_id: id.as_bytes().to_vec(),
                 state: state as i32,

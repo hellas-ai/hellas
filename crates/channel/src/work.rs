@@ -380,6 +380,7 @@ const fn channel_refusal(error: &ChannelStateError) -> WorkRefusal {
         | ChannelStateError::BadSignature { .. }
         | ChannelStateError::WrongRole { .. }
         | ChannelStateError::WrongChannel { .. }
+        | ChannelStateError::StaleNonce { .. }
         | ChannelStateError::CursorBehind { .. }
         | ChannelStateError::CursorNotContiguous { .. }
         | ChannelStateError::MissingSettlement

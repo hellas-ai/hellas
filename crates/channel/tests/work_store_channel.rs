@@ -718,8 +718,9 @@ async fn proposal_nonces_advance_monotonically() {
     assert!(
         matches!(
             error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "proposal_nonce"
+            WorkStoreError::Channel(ChannelStateError::StaleNonce {
+                nonce: 1,
+                high_water: 2
             })
         ),
         "unexpected error: {error}",
@@ -1554,9 +1555,7 @@ async fn a_half_signed_job_keeps_its_bytes() {
     assert!(
         matches!(
             error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "proposal_nonce"
-            })
+            WorkStoreError::Channel(ChannelStateError::StaleNonce { .. })
         ),
         "unexpected error: {error}"
     );
