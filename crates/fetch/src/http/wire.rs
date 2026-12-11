@@ -1,8 +1,8 @@
 //! HTTP/1 wire semantics shared by the Fetch sender, projector and verifier.
 use serde::{Deserialize, Serialize};
 
-pub struct ForbiddenRequest(&'static [&'static str]);
-pub struct HopByHop(&'static [&'static str]);
+pub struct ForbiddenRequest(pub(crate) &'static [&'static str]);
+pub struct HopByHop(pub(crate) &'static [&'static str]);
 
 /// Forbidden request fields in [Fetch §2.2.2](https://fetch.spec.whatwg.org/#forbidden-request-header).
 /// The caller owns Accept-Encoding and Cookie is governed by the credential policy.

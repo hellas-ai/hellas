@@ -416,10 +416,21 @@ impl WorkRequest {
                 FetchRoutePolicy::SealedRoute {service: s, method: m} if s == service && m == method)));
         let mut admitted = None;
         let mut refusal = None;
+        // The buyer classifies the result under its own contract, so it
+        // admits only an offer of that contract.
+        let local = hellas_rpc::FetchContract::http()?.manifest_id();
         for entry in &policy.admissions {
             let Admission::Fetch { admission } = entry else {
                 continue;
             };
+            if admission.contract.manifest_id() != local {
+                refusal = Some(JobError::Invalid(format!(
+                    "the offer's Fetch contract {} is not this node's {}; nothing was paid",
+                    admission.contract.adaptor(),
+                    hellas_fetch::HTTP_ADAPTOR,
+                )));
+                continue;
+            }
             if given.is_some_and(|contract| contract != &admission.contract)
                 || matches!(&admission.route, FetchRoutePolicy::SealedRoute {service: s, method: m} if service != s || method != m)
             {

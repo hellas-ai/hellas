@@ -618,33 +618,53 @@ fn vendor_error(dialect: Dialect, status: u16, body: &[u8]) -> Option<VendorErro
     error_code(dialect, status, value.get("error")?)
 }
 
+/// Anthropic `error.type` values that report on the seller's account.
+#[cfg(any(feature = "usage", test))]
+pub(crate) const ANTHROPIC_ERRORS: &[(&str, VendorError)] = &[
+    ("authentication_error", VendorError::Credential),
+    ("billing_error", VendorError::Quota),
+    ("overloaded_error", VendorError::AccountModel),
+    ("rate_limit_error", VendorError::AccountModel),
+    ("api_error", VendorError::AccountModel),
+];
+
+/// The one 400 `invalid_request_error` message that reports exhausted credit.
+#[cfg(any(feature = "usage", test))]
+pub(crate) const ANTHROPIC_CREDIT_REFUSAL: &str = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+
+/// OpenAI `error.code` values that report on the seller's account. An
+/// `error.type` of `insufficient_quota` also counts, before the code.
+#[cfg(any(feature = "usage", test))]
+pub(crate) const OPENAI_ERRORS: &[(&str, VendorError)] = &[
+    ("insufficient_quota", VendorError::Quota),
+    ("rate_limit_exceeded", VendorError::AccountModel),
+    ("server_error", VendorError::AccountModel),
+    ("model_not_found", VendorError::AccountModel),
+    ("invalid_api_key", VendorError::Credential),
+    ("account_deactivated", VendorError::Credential),
+];
+
 #[cfg(any(feature = "usage", test))]
 pub(crate) fn error_code(dialect: Dialect, status: u16, error: &Value) -> Option<VendorError> {
     let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
+    let find = |table: &[(&str, VendorError)], code: &str| {
+        table.iter().find(|(c, _)| *c == code).map(|(_, e)| *e)
+    };
     match dialect {
         Dialect::AnthropicMessages => match text("type") {
-            "authentication_error" => Some(VendorError::Credential),
-            "billing_error" => Some(VendorError::Quota),
-            "overloaded_error" | "rate_limit_error" | "api_error" => {
-                Some(VendorError::AccountModel)
-            }
             "invalid_request_error"
-                if status == 400
-                    && text("message")
-                        == "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." =>
+                if status == 400 && text("message") == ANTHROPIC_CREDIT_REFUSAL =>
             {
                 Some(VendorError::Quota)
             }
-            _ => None,
+            kind => find(ANTHROPIC_ERRORS, kind),
         },
-        Dialect::OpenaiChat | Dialect::OpenaiResponses => match (text("code"), text("type")) {
-            ("insufficient_quota", _) | (_, "insufficient_quota") => Some(VendorError::Quota),
-            ("rate_limit_exceeded" | "server_error" | "model_not_found", _) => {
-                Some(VendorError::AccountModel)
+        Dialect::OpenaiChat | Dialect::OpenaiResponses => {
+            if text("type") == "insufficient_quota" {
+                return Some(VendorError::Quota);
             }
-            ("invalid_api_key" | "account_deactivated", _) => Some(VendorError::Credential),
-            _ => None,
-        },
+            find(OPENAI_ERRORS, text("code"))
+        }
     }
 }
 

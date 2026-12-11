@@ -38,9 +38,13 @@ impl FetchContract {
         })
     }
 
+    /// The HTTP contract. Its adaptor version, [`hellas_fetch::HTTP_ADAPTOR`],
+    /// covers the outcome table, the vendor profiles' error codes and the
+    /// wire rules, so buyer and seller classify an exchange alike exactly
+    /// when their manifest ids match.
     pub fn http() -> Result<Self, CanonicalDecodeError> {
         Self::new(
-            "http-0.0.2",
+            hellas_fetch::HTTP_ADAPTOR,
             "https-request-roots-and-spki-no-redirect-0.0.2",
         )
     }

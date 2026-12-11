@@ -284,6 +284,46 @@ mod tests {
         }
     }
 
+    /// What [`crate::HTTP_ADAPTOR`] covers: each row's input and outcome,
+    /// the documented table, the profiles' error codes and the wire sets.
+    fn adaptor_semantics() -> String {
+        use crate::http::wire;
+        use crate::profile::{ANTHROPIC_CREDIT_REFUSAL, ANTHROPIC_ERRORS, OPENAI_ERRORS};
+        let mut text = String::new();
+        for exchange in fixtures() {
+            text += &format!("{exchange:?} => {:?}\n", classify(&exchange));
+        }
+        text += include_str!("outcome.md");
+        text += &format!("{ANTHROPIC_ERRORS:?}\n{ANTHROPIC_CREDIT_REFUSAL}\n{OPENAI_ERRORS:?}\n");
+        text += &format!(
+            "{:?}\n{:?}\n{:?}\n{:?}\n",
+            wire::FORBIDDEN_REQUEST.0,
+            wire::HOP_BY_HOP.0,
+            wire::FRAMING,
+            wire::NULL_BODY
+        );
+        text
+    }
+
+    /// Signed policies name the adaptor version, so a classifier change is
+    /// safe only under a new one. FNV-1a keeps the pin stable across
+    /// toolchains.
+    #[test]
+    fn the_adaptor_version_pins_its_semantics() {
+        let text = adaptor_semantics();
+        let digest = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            digest,
+            crate::HTTP_ADAPTOR_DIGEST,
+            "the outcome table, profile error codes or wire rules changed under {}: \
+             bump the adaptor version (HTTP_ADAPTOR in crates/fetch/src/lib.rs), then pin \
+             HTTP_ADAPTOR_DIGEST = {digest:#018x}. Covered:\n{text}",
+            crate::HTTP_ADAPTOR,
+        );
+    }
+
     #[test]
     fn precedence_and_defaults_follow_the_evidence() {
         use Ending::*;

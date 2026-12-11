@@ -29,6 +29,10 @@ and egress without an account applies only payment and quota.
 
 A terminal with valid usage records a model block only for a recognised model, server or rate-limit error. A non-billable terminal alone has no health effect.
 
+This table, the profiles' vendor error codes and the wire rules are the
+semantics of the Fetch adaptor version that signed policies and offers name
+(`hellas_fetch::HTTP_ADAPTOR`); a change to any of them needs a new version.
+
 The classifier never decodes a response. A profiled response in an encoding
 other than identity, which its operation does not request, is unreadable: its
 vendor error and usage are not read, rows 6 and 8 do not match it, so an error

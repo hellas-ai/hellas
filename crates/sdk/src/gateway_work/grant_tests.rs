@@ -396,6 +396,37 @@ fn local_fetch_prepares_the_default_cap_from_its_selected_operation() {
     );
 }
 
+/// An offer under another Fetch adaptor version classifies outcomes by
+/// other rules, so the buyer refuses it before preparing any work.
+#[test]
+fn an_offer_of_another_fetch_contract_is_refused_before_work() {
+    let mut policy = hellas_authority::test_support::policy();
+    let http = hellas_authority::test_support::http_body(
+        policy.http().unwrap(),
+        br#"{"model":"fixture"}"#,
+    );
+    let request = WorkRequest::Fetch(WorkFetchRequest {
+        service: "http".into(),
+        method: "fetch".into(),
+        body: serde_json::to_vec(&http).unwrap(),
+    });
+    let local = hellas_rpc::FetchContract::http().unwrap();
+    for entry in &mut policy.invocation_policy.admissions {
+        if let hellas_rpc::protocol::invocation::Admission::Fetch { admission } = entry {
+            admission.contract =
+                hellas_rpc::FetchContract::new("http-9.9.9", local.driver()).unwrap();
+        }
+    }
+    let Err(error) = request.admitted(
+        &policy.invocation_policy,
+        hellas_rpc::Assurance::ProducerSigned,
+        true,
+    ) else {
+        panic!("an offer of another Fetch contract was admitted");
+    };
+    assert!(error.to_string().contains("http-9.9.9"), "{error}");
+}
+
 #[tokio::test]
 async fn resource_repair_precedes_client_signing() {
     let fixture = Fixture::builder()
