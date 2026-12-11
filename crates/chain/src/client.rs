@@ -6,7 +6,6 @@ use crate::{
 use hellas_kernel::Encode as _;
 use hellas_rpc::{
     SubmitTxOutcome as DomainSubmitTxOutcome,
-    call::StreamingCall,
     observe::{LEVEL, TARGET, Timing},
     pb::{chain::*, services::light_client::LightClientClientImpl},
 };
@@ -15,6 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod finalized;
 mod objects;
+mod read;
+
+use read::ReadClient;
 
 pub use finalized::FinalizedBlocks;
 
@@ -75,8 +77,8 @@ impl Connection {
     where
         F: Future<Output = Result<T, QueryError>>,
     {
-        match read(ReadClient(self.client().await?)).await {
-            Err(QueryError::Refused(_)) => read(ReadClient(self.client().await?)).await,
+        match read(ReadClient::new(self.client().await?)).await {
+            Err(QueryError::Refused(_)) => read(ReadClient::new(self.client().await?)).await,
             result => result,
         }
     }
@@ -90,38 +92,6 @@ impl Connection {
             result => result,
         }
     }
-}
-
-/// A light-client client that can only read. [`Connection::read`] may run
-/// its operation twice, so the operation gets one of these rather than a
-/// full client: it cannot submit, and running it again changes nothing.
-pub(crate) struct ReadClient(LightClientClientImpl<MuxTransport>);
-
-macro_rules! reads {
-    ($($method:ident($request:ty) -> $response:ty;)*) => {
-        impl ReadClient {$(
-            pub(crate) async fn $method(
-                &self,
-                request: $request,
-            ) -> Result<$response, hellas_wire::WireStatus> {
-                self.0.$method(request).await
-            }
-        )*}
-    };
-}
-
-reads! {
-    get_object_proofs(GetObjectProofsRequest) -> GetObjectProofsResponse;
-    get_objects(GetObjectProofsRequest) -> GetObjectsResponse;
-    get_finalization(GetFinalizationRequest) -> GetFinalizationResponse;
-    get_latest_block(GetLatestBlockRequest) -> GetLatestBlockResponse;
-    get_finalized_block(GetFinalizedBlockRequest) -> GetFinalizedBlockResponse;
-    get_applied_finalized_block(GetFinalizedBlockRequest) -> GetFinalizedBlockResponse;
-    get_validators(GetValidatorsRequest) -> GetValidatorsResponse;
-    get_consensus_info(GetConsensusInfoRequest) -> GetConsensusInfoResponse;
-    get_relay_info(GetRelayInfoRequest) -> GetRelayInfoResponse;
-    subscribe_finalized(GetLatestBlockRequest) -> StreamingCall<GetFinalizedBlockResponse>;
-    subscribe_activity(SubscribeActivityRequest) -> StreamingCall<ActivityEvent>;
 }
 
 /// Wire-backed light client that connects to a remote validator or relay.
