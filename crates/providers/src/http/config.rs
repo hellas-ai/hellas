@@ -1,10 +1,12 @@
-//! Operator-owned credential scopes reference environment variables, private
-//! credential files or secret stores. Only a document that redacts it, such as
-//! the daemon's, carries a literal secret.
+//! Operator-owned credential scopes reference environment variables the
+//! operator names, one-line key files, secret stores or a Hellas sign-in.
+//! Only a document that redacts it, such as the daemon's, carries a literal
+//! secret.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
 use hellas_executor::{FetchProviderError, FetchRouteEntry};
+use hellas_private::Zeroizing;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -32,21 +34,82 @@ pub struct HttpCredentialConfig {
     pub source: HttpSecretConfig,
 }
 
+/// The start of the error that refuses a credential field Hellas no longer reads.
+pub const RETIRED: &str = "retired credential field";
+
+pub(super) fn retired(field: &str) -> String {
+    format!(
+        "{RETIRED} `{field}`: Hellas does not read other tools' login files; sign in with `hellas upstreams login` or name a one-line `key_file`"
+    )
+}
+
 /// The one operator-owned credential source used by HTTP routes, Fetch
 /// upstreams and provisioning.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SecretFields")]
 pub struct HttpSecretConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
+    /// An environment variable the operator names, such as one a CI runner
+    /// or systemd `EnvironmentFile` sets for this process.
     pub secret_env: Option<String>,
     pub secret_store: Option<HttpSecretStore>,
-    /// A private JSON credential file maintained by the account's login tool.
-    pub secret_file: Option<PathBuf>,
-    pub secret_field: Option<String>,
-    pub oauth: Option<super::OAuthRefresh>,
+    /// A private file holding the key on one line, written by the operator.
+    /// It is re-read whenever it is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    pub oauth: Option<super::OAuthLogin>,
     #[serde(default)]
     pub prefix: String,
+}
+
+/// The accepted fields, plus the login-file fields they replaced so that an
+/// old configuration is refused by name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretFields {
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    secret_env: Option<String>,
+    #[serde(default)]
+    secret_store: Option<HttpSecretStore>,
+    #[serde(default)]
+    key_file: Option<PathBuf>,
+    #[serde(default)]
+    oauth: Option<serde_json::Value>,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    secret_file: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    secret_field: Option<serde::de::IgnoredAny>,
+}
+
+impl TryFrom<SecretFields> for HttpSecretConfig {
+    type Error = String;
+    fn try_from(fields: SecretFields) -> Result<Self, String> {
+        for (name, present) in [
+            ("secret_file", fields.secret_file.is_some()),
+            ("secret_field", fields.secret_field.is_some()),
+        ] {
+            if present {
+                return Err(retired(name));
+            }
+        }
+        Ok(Self {
+            secret: fields.secret,
+            secret_env: fields.secret_env,
+            secret_store: fields.secret_store,
+            key_file: fields.key_file,
+            oauth: fields
+                .oauth
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| format!("oauth: {error}"))?,
+            prefix: fields.prefix,
+        })
+    }
 }
 
 impl HttpSecretConfig {
@@ -54,6 +117,15 @@ impl HttpSecretConfig {
     pub fn bearer(key: String) -> Self {
         Self {
             secret: Some(key),
+            prefix: "Bearer ".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A one-line key file sent as `Bearer KEY`, re-read when it is replaced.
+    pub fn bearer_file(path: PathBuf) -> Self {
+        Self {
+            key_file: Some(path),
             prefix: "Bearer ".into(),
             ..Default::default()
         }
@@ -75,8 +147,14 @@ pub enum HttpSecretStore {
     },
 }
 impl HttpSecretStore {
+    /// Native service names start with `hellas`, so no other app's entry is read.
     fn into_entry(self) -> Result<(hellas_private::SecretStore, String), FetchProviderError> {
         let (store, key) = match self {
+            Self::Native { service, .. } if !service.starts_with("hellas") => {
+                return Err(super::fault(
+                    "native secret store service must start with hellas",
+                ));
+            }
             Self::Native { service, key } => (hellas_private::SecretStore::native(service), key),
             Self::HeadlessFiles {
                 directory,
@@ -103,11 +181,14 @@ pub enum HttpSecret {
         key: String,
         prefix: String,
     },
-    JsonFile {
-        path: PathBuf,
-        field: String,
+    File {
+        file: Arc<hellas_private::KeyFile>,
         prefix: String,
-        oauth: Option<Arc<super::oauth::Refresher>>,
+    },
+    OAuth {
+        refresher: Arc<super::oauth::Refresher>,
+        binding: super::oauth::Binding,
+        prefix: String,
     },
 }
 
@@ -127,9 +208,9 @@ impl HttpSecret {
     pub async fn resolve(
         &self,
         context: &commonware_runtime::tokio::Context,
-    ) -> Result<String, FetchProviderError> {
+    ) -> Result<Zeroizing<String>, FetchProviderError> {
         match self {
-            Self::Value(value) => Ok(value.clone()),
+            Self::Value(value) => Ok(Zeroizing::new(value.clone())),
             Self::Store { store, key, prefix } => {
                 let store = store.clone();
                 let key = key.clone();
@@ -142,59 +223,28 @@ impl HttpSecret {
                     .ok()
                     .filter(|secret| !secret.is_empty())
                     .ok_or_else(|| super::fault("secret store entry must be nonempty UTF-8"))?;
-                Ok(format!("{prefix}{secret}"))
+                Ok(Zeroizing::new(format!("{prefix}{secret}")))
             }
-            Self::JsonFile {
-                path,
-                field,
+            Self::File { file, prefix } => {
+                let file = file.clone();
+                let key = tokio::task::spawn_blocking(move || file.read())
+                    .await
+                    .map_err(|_| super::fault("key file reader failed"))?
+                    .map_err(|_| {
+                        super::fault("key file unavailable, not private, or not one line")
+                    })?;
+                Ok(Zeroizing::new(format!("{prefix}{}", key.as_str())))
+            }
+            Self::OAuth {
+                refresher,
+                binding,
                 prefix,
-                oauth,
-            } => {
-                let secret = match oauth {
-                    Some(oauth) => oauth.access_token(path, field, context).await?,
-                    None => text_field(&read_credential(path.clone()).await?, field)
-                        .ok_or_else(|| super::fault("credential field unavailable"))?
-                        .to_owned(),
-                };
-                Ok(format!("{prefix}{secret}"))
-            }
+            } => Ok(Zeroizing::new(format!(
+                "{prefix}{}",
+                refresher.access_token(binding, context).await?.as_str()
+            ))),
         }
     }
-}
-
-/// A nonempty string at a top-level key or JSON pointer.
-pub(super) fn text_field<'a>(object: &'a serde_json::Value, field: &str) -> Option<&'a str> {
-    if field.starts_with('/') {
-        object.pointer(field)
-    } else {
-        object.get(field)
-    }
-    .and_then(serde_json::Value::as_str)
-    .filter(|text| !text.is_empty())
-}
-
-pub(super) async fn read_credential(
-    path: PathBuf,
-) -> Result<serde_json::Value, FetchProviderError> {
-    tokio::task::spawn_blocking(move || {
-        let file = hellas_private::open_nofollow(&path)
-            .map_err(|_| super::fault("credential file unavailable"))?;
-        if !hellas_private::is_private(&file).unwrap_or(false) {
-            return Err(super::fault("credential file must be owner-only"));
-        }
-        let mut bytes = Vec::new();
-        file.take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| super::fault("credential file read failed"))?;
-        if bytes.len() > 65536 {
-            return Err(super::fault("credential file exceeds limit"));
-        }
-        let object: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| super::fault("credential file is not JSON"))?;
-        Ok(object)
-    })
-    .await
-    .map_err(|_| super::fault("credential loader failed"))?
 }
 
 impl HttpSecretConfig {
@@ -202,17 +252,17 @@ impl HttpSecretConfig {
         let secret = match (
             self.secret,
             self.secret_env,
-            self.secret_file,
-            self.secret_field,
             self.secret_store,
+            self.key_file,
+            self.oauth,
         ) {
-            (Some(secret), None, None, None, None) if self.oauth.is_none() => {
+            (Some(secret), None, None, None, None) => {
                 if secret.is_empty() {
                     return Err(super::fault("account secret is empty"));
                 }
                 HttpSecret::Value(format!("{}{secret}", self.prefix))
             }
-            (None, Some(name), None, None, None) if self.oauth.is_none() => {
+            (None, Some(name), None, None, None) => {
                 let secret = std::env::var(name).map_err(|_| {
                     super::fault("account secret environment variable is unavailable")
                 })?;
@@ -221,18 +271,7 @@ impl HttpSecretConfig {
                 }
                 HttpSecret::Value(format!("{}{secret}", self.prefix))
             }
-            (None, None, Some(path), Some(field), None) if !field.is_empty() => {
-                HttpSecret::JsonFile {
-                    path,
-                    field,
-                    prefix: self.prefix,
-                    oauth: self
-                        .oauth
-                        .map(|oauth| oauth.refresher().map(Arc::new))
-                        .transpose()?,
-                }
-            }
-            (None, None, None, None, Some(reference)) if self.oauth.is_none() => {
+            (None, None, Some(reference), None, None) => {
                 let (store, key) = reference.into_entry()?;
                 HttpSecret::Store {
                     store,
@@ -240,9 +279,14 @@ impl HttpSecretConfig {
                     prefix: self.prefix,
                 }
             }
+            (None, None, None, Some(path), None) => HttpSecret::File {
+                file: Arc::new(hellas_private::KeyFile::new(path)),
+                prefix: self.prefix,
+            },
+            (None, None, None, None, Some(login)) => login.secret(self.prefix)?,
             _ => {
                 return Err(super::fault(
-                    "configure exactly one of secret, secret_env, secret_file with secret_field, or secret_store",
+                    "configure exactly one of secret, secret_env, secret_store, key_file or oauth",
                 ));
             }
         };
@@ -308,7 +352,7 @@ mod tests {
         for token in ["first", "rotated"] {
             store.set("token", token.as_bytes()).unwrap();
             assert_eq!(
-                source.resolve(&context).await.unwrap(),
+                source.resolve(&context).await.unwrap().as_str(),
                 format!("Bearer {token}")
             );
         }
@@ -321,13 +365,9 @@ mod tests {
         assert!(source.resolve(&context).await.is_err());
         for (name, extra) in [
             ("secret_env", serde_json::json!("IGNORED")),
-            ("secret_file", serde_json::json!("ignored")),
-            ("secret_field", serde_json::json!("token")),
+            ("key_file", serde_json::json!("ignored")),
             ("secret", serde_json::json!("literal")),
-            (
-                "oauth",
-                serde_json::json!({"token_url":"https://example.com/token","client_id":"id","refresh_token_field":"refresh"}),
-            ),
+            ("oauth", serde_json::json!({"login":"xai","account":"work"})),
         ] {
             let mut ambiguous = value.clone();
             ambiguous[name] = extra;
@@ -341,6 +381,11 @@ mod tests {
         let mut unknown = value;
         unknown["secret_store"]["fallback"] = serde_json::json!(true);
         assert!(serde_json::from_value::<HttpSecretConfig>(unknown).is_err());
+        for (service, accepted) in [("hellas-gate", true), ("other-app", false)] {
+            let native = serde_json::json!({"secret_store": {"backend":"native", "service":service, "key":"token"}});
+            let config = serde_json::from_value::<HttpSecretConfig>(native).unwrap();
+            assert_eq!(config.into_secret().is_ok(), accepted, "{service}");
+        }
     }
 
     #[tokio::test]
@@ -362,20 +407,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.unwrap(), "Bearer native-token");
+        assert_eq!(result.unwrap().as_str(), "Bearer native-token");
     }
 
     #[test]
     fn flattened_source_preserves_http_scope_and_rejects_ambiguous_sources() {
         let value = serde_json::json!({
             "origin":"https://example.com", "header_name":"authorization",
-            "secret_file":"account.json", "secret_field":"token", "prefix":"Bearer "
+            "key_file":"account.key", "prefix":"Bearer "
         });
         let config: HttpCredentialConfig = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.origin, "https://example.com");
         assert!(matches!(
             config.source.into_secret().unwrap(),
-            HttpSecret::JsonFile { .. }
+            HttpSecret::File { .. }
         ));
         let mut unknown = value.clone();
         unknown["implicit_fallback"] = serde_json::json!(true);
@@ -388,69 +433,66 @@ mod tests {
         assert!(missing.into_secret().is_err());
     }
 
-    #[tokio::test]
-    async fn nested_file_credentials_follow_rotation_and_reject_missing_fields() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("account.json");
-        let source = HttpSecret::JsonFile {
-            path: path.clone(),
-            field: "/tokens/access_token".into(),
-            prefix: "Bearer ".into(),
-            oauth: None,
-        };
-        let context = hellas_channel::test_support::context();
-        for token in ["first", "rotated"] {
-            hellas_private::write_atomically(
-                &path,
-                ".tmp",
-                &serde_json::to_vec(&serde_json::json!({"tokens":{"access_token":token}})).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                source.resolve(&context).await.unwrap(),
-                format!("Bearer {token}")
-            );
+    #[test]
+    fn login_file_fields_are_refused_by_name() {
+        for (old, field) in [
+            (
+                serde_json::json!({"secret_file":"/private/auth.json","secret_field":"/tokens/access_token","oauth":{"token_url":"https://auth.example/token","client_id":"id","refresh_token_field":"refresh"}}),
+                "`secret_file`",
+            ),
+            (serde_json::json!({"secret_field":"key"}), "`secret_field`"),
+            (
+                serde_json::json!({"oauth":{"login":"xai","token_url":"https://auth.x.ai/oauth2/token"}}),
+                "`oauth.token_url`",
+            ),
+        ] {
+            let error = serde_json::from_value::<HttpSecretConfig>(old)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(RETIRED) && error.contains(field), "{error}");
+            assert!(error.contains("hellas upstreams login") && error.contains("key_file"));
         }
-        hellas_private::write_atomically(
-            &path,
-            ".tmp",
-            b"{\"tokens\":{\"refresh_token\":\"private\"}}",
+        let login: HttpSecretConfig = serde_json::from_value(
+            serde_json::json!({"oauth":{"login":"openai","account":"codex"},"prefix":"Bearer "}),
         )
         .unwrap();
-        assert!(source.resolve(&context).await.is_err());
+        assert_eq!(
+            serde_json::to_value(&login).unwrap()["oauth"],
+            serde_json::json!({"login":"openai","account":"codex"})
+        );
+        assert!(matches!(
+            login.into_secret().unwrap(),
+            HttpSecret::OAuth { .. }
+        ));
+        let unnamed: HttpSecretConfig =
+            serde_json::from_value(serde_json::json!({"oauth":{"login":"xai"}})).unwrap();
+        assert!(unnamed.into_secret().is_err());
     }
 
     #[tokio::test]
-    async fn file_credentials_follow_atomic_rotation_and_reject_missing_or_public_secrets() {
+    async fn key_files_follow_atomic_rotation_and_reject_missing_or_public_keys() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("account.json");
-        let source = HttpSecret::JsonFile {
-            path: path.clone(),
-            field: "access_token".into(),
-            prefix: "Bearer ".into(),
-            oauth: None,
-        };
+        let path = directory.path().join("account.key");
+        let source = HttpSecretConfig::bearer_file(path.clone())
+            .into_secret()
+            .unwrap();
         let context = hellas_channel::test_support::context();
         assert!(source.resolve(&context).await.is_err());
         for value in ["first", "rotated"] {
-            hellas_private::write_atomically(
-                &path,
-                ".tmp",
-                &serde_json::to_vec(&serde_json::json!({"access_token":value})).unwrap(),
-            )
-            .unwrap();
+            hellas_private::write_secret_file(&path, ".tmp", format!("{value}\n").as_bytes())
+                .unwrap();
             assert_eq!(
-                source.resolve(&context).await.unwrap(),
+                source.resolve(&context).await.unwrap().as_str(),
                 format!("Bearer {value}")
             );
         }
-        hellas_private::write_atomically(&path, ".tmp", b"{\"refresh_token\":\"DO-NOT-LEAK\"}")
-            .unwrap();
+        hellas_private::write_secret_file(&path, ".tmp", b"DO-NOT-LEAK\nsecond line").unwrap();
         let error = source.resolve(&context).await.unwrap_err().to_string();
         assert!(!error.contains("DO-NOT-LEAK"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            hellas_private::write_secret_file(&path, ".tmp", b"public").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(source.resolve(&context).await.is_err());
         }

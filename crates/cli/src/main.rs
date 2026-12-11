@@ -69,6 +69,12 @@ struct Cli {
     #[arg(long = "log-file", global = true)]
     log_file: Option<PathBuf>,
 
+    /// A private one-line Hugging Face token file (or `credential:NAME`,
+    /// `-` for stdin, `/dev/fd/N`), sent only to HF origins. Without it, Hub
+    /// requests are anonymous.
+    #[arg(long, global = true, value_name = "FILE")]
+    hf_token_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -105,6 +111,11 @@ enum Commands {
     },
     /// Give a contact metered access to a node you administer.
     Share(commands::admin::ShareArgs),
+    /// Sign in to or out of an upstream that a configuration serves with OAuth.
+    Upstreams {
+        #[command(subcommand)]
+        command: commands::upstreams::UpstreamsCommand,
+    },
     /// Become the owner of a fresh node with the invite its `serve` printed.
     Pair {
         /// The `hellas-invite:...` line, copied from the node's own console.
@@ -318,12 +329,28 @@ async fn async_main(context: Context) {
 }
 
 async fn dispatch(
-    cli: Cli,
+    mut cli: Cli,
     home: StoreLocation,
     selected_chain: hellas_chain::genesis::ChainProfile,
     context: &Context,
     #[cfg(feature = "otel")] metrics: Option<(SocketAddr, metrics::MetricsBundle)>,
 ) -> anyhow::Result<()> {
+    // Standard input supplies one input per invocation: a command reading
+    // its own input there claims it before any secret flag is read.
+    if let Commands::Job(job) = &mut cli.command {
+        job.claim_stdin()?;
+    }
+    if let Some(path) = &cli.hf_token_file {
+        let token = match commands::daemon::key_input(path)? {
+            commands::daemon::KeyInput::Value(value) => hellas_store::hf::Token::Value(value),
+            commands::daemon::KeyInput::File(path) => {
+                hellas_store::hf::Token::File(hellas_private::KeyFile::new(path))
+            }
+        };
+        if hellas_store::hf::set_token(token).is_err() {
+            anyhow::bail!("the Hugging Face token is set once");
+        }
+    }
     let content_dir = home.child("content");
     let home = match &cli.command {
         Commands::Serve { args, .. } if let Some(dir) = &args.secrets_dir => {
@@ -357,6 +384,9 @@ async fn dispatch(
         #[cfg(unix)]
         Commands::Machines(args) => {
             return machines::run(args, context).await;
+        }
+        Commands::Upstreams { command } => {
+            return commands::upstreams::run(command, context).await;
         }
         Commands::Program {
             model_id,
@@ -522,6 +552,9 @@ async fn dispatch(
         #[cfg(unix)]
         Commands::Machines(_) => {
             unreachable!("management commands handled before identity load")
+        }
+        Commands::Upstreams { .. } => {
+            unreachable!("upstream sign-in is handled before identity load")
         }
         Commands::Identity { command } => match command {
             IdentityCommand::Init => Ok(()),

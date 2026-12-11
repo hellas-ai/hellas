@@ -97,7 +97,7 @@ impl RunPod {
         let mut request = self
             .client
             .request(method, format!("{}{path}", self.base))
-            .bearer_auth(token);
+            .bearer_auth(token.as_str());
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -377,7 +377,7 @@ mod tests {
     }
 
     fn source(path: &std::path::Path) -> HttpSecretConfig {
-        serde_json::from_value(json!({"secret_file":path,"secret_field":"token"})).unwrap()
+        serde_json::from_value(json!({ "key_file": path })).unwrap()
     }
 
     fn receive(socket: &mut std::net::TcpStream) -> (String, Value) {
@@ -416,8 +416,8 @@ mod tests {
     #[tokio::test]
     async fn create_list_destroy_use_one_source_and_never_send_bootstrap_secrets() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"first"}"#).unwrap();
+        let path = directory.path().join("credential.key");
+        hellas_private::write_atomically(&path, ".tmp", b"first\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -478,7 +478,7 @@ mod tests {
                 .unwrap()
                 .contains("never-project")
         );
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"rotated"}"#).unwrap();
+        hellas_private::write_atomically(&path, ".tmp", b"rotated\n").unwrap();
         assert_eq!(provider.list().await.unwrap().len(), 1);
         provider.destroy(&created.id).await.unwrap();
         server.join().unwrap();
@@ -515,8 +515,8 @@ mod tests {
     #[tokio::test]
     async fn changed_template_after_allocation_returns_resource_id_for_recovery() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        let path = directory.path().join("credential.key");
+        hellas_private::write_atomically(&path, ".tmp", b"key\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -553,8 +553,8 @@ mod tests {
     #[tokio::test]
     async fn bad_request_retains_reconciliation_advice_without_exposing_provider_detail() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        let path = directory.path().join("credential.key");
+        hellas_private::write_atomically(&path, ".tmp", b"key\n").unwrap();
         let body = r#"{"detail":"private-detail"}"#;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -593,8 +593,8 @@ mod tests {
     #[tokio::test]
     async fn redirects_and_oversized_responses_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credential.json");
-        hellas_private::write_atomically(&path, ".tmp", br#"{"token":"key"}"#).unwrap();
+        let path = directory.path().join("credential.key");
+        hellas_private::write_atomically(&path, ".tmp", b"key\n").unwrap();
         for redirect in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();

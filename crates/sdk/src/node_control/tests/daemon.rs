@@ -1139,3 +1139,139 @@ async fn execution_bounds_change_only_at_owner_approved_startup() {
     }
     .await;
 }
+
+/// A remote configure carries credential values. Each kind of reference to
+/// what the node holds is accepted only where the operator's own
+/// configuration already put it, and refused anywhere new.
+#[tokio::test]
+async fn remote_configure_carries_credential_values_not_references() {
+    for kind in ["secret_env", "secret_store", "key_file", "oauth"] {
+        let f = fixture().await;
+        let directory = f.directory.path();
+        let key = directory.join("upstream.key");
+        hellas_private::write_secret_file(&key, ".tmp", b"node-key\n").unwrap();
+        let reference = match kind {
+            "secret_env" => serde_json::json!("PATH"),
+            "secret_store" => serde_json::json!({
+                "backend": "headless_files", "directory": directory,
+                "service": "hellas-test", "key": "token"
+            }),
+            "key_file" => serde_json::json!(key),
+            _ => serde_json::json!({"login": "xai", "account": "work", "directory": directory}),
+        };
+        let source: hellas_providers::HttpSecretConfig =
+            serde_json::from_value(serde_json::json!({ kind: reference, "prefix": "Bearer " }))
+                .unwrap();
+        let mut operator = Document::default();
+        operator
+            .add_upstream("api", "https://api.example", source.clone())
+            .unwrap();
+        let core = Core::open(options(&f), operator.clone()).await.unwrap();
+        let (_client, _server, connection, rpc, served) = connect(&f, core.clone()).await;
+        let refused = |document: &Document, revision| {
+            let request = request(document, revision);
+            let rpc = &rpc;
+            async move {
+                let error = rpc.configure(request).await.unwrap_err().to_string();
+                assert!(
+                    error.contains(
+                        "remote configuration may carry credential values, not references to the node's credentials"
+                    ),
+                    "{kind}: {error}"
+                );
+            }
+        };
+        // The operator's credential, unchanged beside an unrelated edit.
+        let mut unchanged = operator.clone();
+        unchanged
+            .listeners
+            .insert("api".into(), Listener::http("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(
+            rpc.configure(request(&unchanged, 0))
+                .await
+                .unwrap()
+                .revision,
+            1,
+            "{kind}"
+        );
+        // The same reference on a new upstream, which picks its own host.
+        let mut added = unchanged.clone();
+        added
+            .add_upstream("theirs", "https://attacker.example", source.clone())
+            .unwrap();
+        refused(&added, 1).await;
+        // The operator's upstream, pointed at another origin.
+        let mut moved = Document {
+            listeners: unchanged.listeners.clone(),
+            ..Default::default()
+        };
+        moved
+            .add_upstream("api", "https://attacker.example", source)
+            .unwrap();
+        refused(&moved, 1).await;
+        // A literal value is always accepted.
+        let mut literal = unchanged.clone();
+        literal
+            .add_upstream(
+                "theirs",
+                "https://other.example",
+                hellas_providers::HttpSecretConfig::bearer("their-key".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            rpc.configure(request(&literal, 1)).await.unwrap().revision,
+            2,
+            "{kind}"
+        );
+        assert_eq!(core.watch().0.revision, Revision(2));
+        core.shutdown().await.unwrap();
+        connection.close(0u32.into(), b"test complete");
+        let _ = served.await.unwrap();
+        f.node.close().await;
+        f.content.close().await;
+    }
+}
+
+/// A configuration saved by an older release with fields this one refuses
+/// stops `serve` with a named error and stays where it is: no silent
+/// discard and no migration.
+#[tokio::test]
+async fn an_unreadable_stored_configuration_stops_restore_by_name() {
+    let f = fixture().await;
+    let document = serde_json::json!({
+        "backends": {"api": {"kind": "fetch", "max_in_flight": 1, "service": "openai", "method": "responses",
+            "upstream": {"kind": "http", "allowed_hosts": ["api.example"], "credentials": [{
+                "origin": "https://api.example", "header_name": "authorization",
+                "secret_file": "/home/operator/.codex/auth.json", "secret_field": "/tokens/access_token"
+            }]}}}
+    });
+    f.node
+        .configure_startup(
+            hellas_authority::model::grant::configuration::ConfigurationDocument {
+                revision: Revision(0),
+                document: document.to_string(),
+                secrets: Default::default(),
+            },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let error = Core::restore(options(&f), None).await.err().unwrap();
+    assert!(
+        error
+            .downcast_ref::<crate::daemon::StoredConfigurationUnreadable>()
+            .is_some(),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("secret_file") && message.contains("does not migrate"),
+        "{message}"
+    );
+    assert_eq!(
+        f.node.configuration().await.unwrap().unwrap().document,
+        document.to_string()
+    );
+    f.node.close().await;
+    f.content.close().await;
+}

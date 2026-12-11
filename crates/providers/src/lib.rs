@@ -5,7 +5,7 @@ mod http;
 pub use http::{
     HttpCredential, HttpCredentialConfig, HttpEgressPolicy, HttpFetchAdaptorFactory,
     HttpFetchProvider, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
-    OAuthRefresh,
+    LOGIN_SERVICE, Login, LoginProvider, MAX_TOKEN_LIFETIME, OAuthLogin, RETIRED, sign_in,
 };
 
 #[cfg(any(test, feature = "test-support"))]

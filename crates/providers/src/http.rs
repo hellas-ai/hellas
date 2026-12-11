@@ -36,8 +36,11 @@ mod telemetry;
 pub(crate) mod tls;
 pub use config::{
     HttpCredentialConfig, HttpProviderConfig, HttpSecret, HttpSecretConfig, HttpSecretStore,
+    RETIRED,
 };
-pub use oauth::OAuthRefresh;
+pub use oauth::{
+    LOGIN_SERVICE, Login, LoginProvider, MAX_LIFETIME as MAX_TOKEN_LIFETIME, OAuthLogin, sign_in,
+};
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);

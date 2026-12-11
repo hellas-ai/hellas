@@ -11,6 +11,14 @@
 mod secrets;
 pub use secrets::{MAX_SECRET_BYTES, SecretError, SecretStore};
 
+pub use zeroize::Zeroizing;
+
+mod input;
+pub use input::{
+    KeyFile, MAX_KEY_BYTES, claim_stdin, is_stdin, is_stream_input, one_line_secret,
+    read_secret_input,
+};
+
 mod regular;
 pub use regular::{
     ReadDirectory, ReadLimit, open_regular_file, open_regular_file_nofollow,

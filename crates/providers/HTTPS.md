@@ -91,46 +91,37 @@ Generic egress has no operation, so it runs anonymously even to a credentialed
 origin. A request that already carries an authorised header is refused. A
 resource is account backed exactly when one of its operations replaces a
 header.
-Secrets are read from the provider process's environment and held in
-memory. Alternatively, replace `secret_env` with `secret_file` and `secret_field`
-to read a private JSON login file on each request. The loader rejects symlinks,
-non-regular files, files that are not owner-only, and files over 64 KiB; atomic
-token rotation is picked up without restarting the provider.
-`secret_field` and `refresh_token_field` accept a top-level key or a JSON
-Pointer starting with `/` (`~1` for a `/` inside a key), for example
-`/tokens/access_token`. This lets the provider read native login files directly.
+`secret_env` names the variable the provider process reads; nothing else in
+its environment is read. Alternatively, `key_file` names a private file
+holding the key on one line. The loader rejects non-regular files, files that
+are not owner-only and files over 16 KiB; an atomically replaced file is
+picked up on the next request. Atomic rename is the supported rotation: the
+file is recognised by device, inode, size and modification time, so a key
+rewritten in place at the same length within one timestamp tick is not
+noticed until the file changes again. `secret_store` names an entry in a secret
+store whose native service starts with `hellas`.
 
-For subscription logins whose access token lasts hours, add `oauth`:
+`oauth = { login = "xai", account = "NAME" }` uses a sign-in kept in Hellas's
+own secret store (see `hellas upstreams login` in the
+[gateway guide](../../docs/http-gateway.md#sign-in)). The provider keeps the
+access token in memory and refreshes it when it is within 30 seconds of expiry,
+from `expires_in` (clamped to between one minute and 24 hours) or the token's
+JWT `exp` (at most 24 hours away), writing the new tokens back to the same
+store entry. One refresher per entry serves the whole process. The rotated
+refresh token is saved before anything else can fail; if the store refuses
+it, the new tokens stay in memory, keep serving, and are saved on the next
+request. A save never recreates an entry a sign-out deleted, nor overwrites a
+newer sign-in. The entry records the vendor, client and token endpoint, and
+an upstream configured for another refuses it. A failed refresh names the
+HTTP status and OAuth `error` code, never the response body, and fails
+requests for 30 seconds. Upstream errors, including 401, are returned, never
+retried.
 
-```json
-{
-  "secret_file": "/private/grok-auth.json",
-  "secret_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/key",
-  "prefix": "Bearer ",
-  "oauth": {
-    "token_url": "https://auth.x.ai/oauth2/token",
-    "client_id": "CLIENT_ID",
-    "refresh_token_field": "/https:~1~1auth.x.ai::ACCOUNT_ID/refresh_token"
-  }
-}
-```
-
-The provider keeps the access token in memory and refreshes it with the
-refresh token when it is within 30 seconds of expiry, from `expires_in` or the
-token's JWT `exp`. A JWT already in `secret_field` is used until then. The new
-access token, and a rotated refresh token, are written back to the file
-atomically. A failed refresh fails requests for 30 seconds. `scope` adds
-scopes to the refresh request; `trust_roots` replaces public WebPKI for the
-token endpoint. Upstream errors, including 401, are returned, never retried.
-Give the provider its own copy of the login file: two clients refreshing one
-rotating refresh token log each other out.
-
-- Grok `~/.grok/auth.json`: the account entry holds `key`, `refresh_token`
-  and `oidc_client_id`; `https://auth.x.ai` publishes the token endpoint above.
-- Codex `~/.codex/auth.json` (a symlink; copy the real file): `/tokens/access_token`,
-  `/tokens/refresh_token`; the client id is the access token's `client_id`
-  claim, and `https://auth.openai.com` publishes
-  `https://auth.openai.com/api/accounts/oauth/token`.
+A daemon configuration received from a remote caller may carry only literal
+`secret` values. A `secret_env`, `secret_store`, `key_file` or `oauth` source
+is accepted there only when it is identical to the credential at the same
+backend and position in the node's current configuration; the node's own
+TOML at `serve` or `gateway` start may use any source.
 
 Resolved secrets are injected only into a request that matched an operation
 naming the header, at the credential's exact origin, with the operator's

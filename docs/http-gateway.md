@@ -120,18 +120,56 @@ require_auth = true # default; false is allowed only on a loopback bind
 hellas gateway --config gateway.toml --wrap claude
 ```
 
-An upstream takes either `key_file` or the credential source fields of
-[HTTPS Fetch](../crates/providers/HTTPS.md), for example a subscription login
-refreshed with OAuth:
+An upstream's `key_file` is a private one-line file the operator wrote (or
+`credential:NAME` under systemd). The serving process re-reads it when it is
+replaced, so an atomic rename rotates the key on the next request. Rename a new
+file into place to rotate: a key rewritten in place keeps its inode, and one of
+the same length written within the same timestamp tick looks unchanged, so the
+old key is served until the file next changes. `-` reads
+the key once from standard input and `/dev/fd/N` from a passed descriptor. An
+upstream may instead use the credential source fields of
+[HTTPS Fetch](../crates/providers/HTTPS.md).
+
+### Sign in
+
+A subscription upstream uses a sign-in that Hellas keeps in its own secret
+store. Hellas never reads another tool's login file:
 
 ```toml
 [upstreams.grok]
 url = "https://api.x.ai/v1"
-secret_file = "/var/lib/hellas/grok-auth.json"
-secret_field = "/https:~1~1auth.x.ai::ACCOUNT_ID/key"
 prefix = "Bearer "
-oauth = { token_url = "https://auth.x.ai/oauth2/token", client_id = "CLIENT_ID", refresh_token_field = "/https:~1~1auth.x.ai::ACCOUNT_ID/refresh_token" }
+oauth = { login = "xai" } # or "openai"; add directory = "/var/lib/hellas/logins" when headless
 ```
+
+```sh
+hellas upstreams login --config gateway.toml grok --client-id CLIENT_ID
+hellas upstreams logout --config gateway.toml grok
+```
+
+`login` prints a URL and a code to enter in any browser, then stores the tokens
+under the upstream's name in the native secret store, or in private files under
+`directory`. Signing in again replaces them; the server refreshes them in
+place. Hellas has no OAuth client of its own: pass `--client-id` or set
+`client_id` in `oauth`. Serve one sign-in from one process; two processes
+refreshing it log each other out. Within one process, every upstream naming
+the same sign-in shares one refresh.
+
+The stored sign-in records the vendor, client and token endpoint it was made
+with. An upstream whose `oauth` names another vendor, another `client_id` or
+an issuer on another origin refuses it: run `hellas upstreams login` again.
+
+`logout` deletes the stored sign-in and revokes nothing at the vendor. A node
+already serving the upstream keeps the access token it holds until that token
+expires, at most 24 hours after it was issued (Hellas clamps the vendor's
+stated lifetime to between one minute and 24 hours), then stops: its next
+refresh fails "signed out" and never recreates the entry. A refresh that
+finds a new sign-in in place keeps that one.
+
+The configuration a remote `hellas configure` or `hellas backend add` sends
+carries key values. A node refuses one that names an environment variable,
+secret store entry, key file or sign-in it holds, unless that credential is
+exactly the one its own configuration already set at the same place.
 
 `gateway --config` requires exactly one HTTP listener (its name is arbitrary). It rejects
 paid provider terms and cannot be mixed with `--model`, `--upstream` or `--bind`.

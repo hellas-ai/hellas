@@ -18,15 +18,11 @@ async fn machine_commands_use_configured_runpod_endpoint() {
     configuration["base_url"] = json!(base);
     let template = configuration["template"].as_str().unwrap().to_owned();
     let source = root.path().join("source.json");
-    let secret = root.path().join("account.json");
+    let secret = root.path().join("account.key");
     let config = root.path().join("provider.json");
     let spec = root.path().join("machine.json");
-    hellas_private::write_atomically(&secret, ".writing", br#"{"token":"fixture-token"}"#).unwrap();
-    std::fs::write(
-        &source,
-        json!({"secret_file":secret,"secret_field":"token"}).to_string(),
-    )
-    .unwrap();
+    hellas_private::write_atomically(&secret, ".writing", b"fixture-token\n").unwrap();
+    std::fs::write(&source, json!({ "key_file": secret }).to_string()).unwrap();
     std::fs::write(&config, documented.to_string()).unwrap();
     std::fs::write(
         &spec,

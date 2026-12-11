@@ -47,8 +47,9 @@ A declaration has one shape: optional `locator`, `expect`, `bytes` and
 `policy`; unknown keys are rejected. Hub locators must name a commit,
 `hf://org/repo@COMMIT_SHA[/path]`. HTTPS and local declarations need both
 `expect` and the exact `bytes` length; without a `locator`, they name a lower
-object. HF credentials come from `HF_TOKEN` or the node user's HF token
-file and are sent only to HF HTTPS origins. Downloads stream on blocking
+object. An HF token comes only from `--hf-token-file` (a private one-line
+file, `-` or `/dev/fd/N`) and is sent only to HF HTTPS origins; `HF_TOKEN` and
+other tools' token files are never read. Downloads stream on blocking
 workers with bounded reservations and the existing read/idle timeouts.
 
 ### Job source hints

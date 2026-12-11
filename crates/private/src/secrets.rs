@@ -33,7 +33,7 @@ impl fmt::Display for SecretError {
 }
 impl std::error::Error for SecretError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Backend {
     Native,
     HeadlessFiles(PathBuf),
@@ -41,8 +41,9 @@ enum Backend {
 
 /// A service-scoped store with no discovery, fallback, or authority policy.
 /// Service and key names are 1–128 ASCII letters, digits, hyphens or underscores.
-/// An OS error never selects the explicit headless file backend.
-#[derive(Clone, Debug)]
+/// An OS error never selects the explicit headless file backend. Two stores
+/// are equal when they name the same service in the same backend.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SecretStore {
     service: String,
     backend: Backend,
