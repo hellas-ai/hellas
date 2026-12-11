@@ -777,12 +777,15 @@ impl ExchangeReader {
         self.retry_after = one("retry-after")
             .flatten()
             .and_then(|value| value.trim().parse().ok());
-        let (Some(kind), Some(encoding)) = (one("content-type"), one("content-encoding")) else {
+        let Some(kind) = one("content-type") else {
             self.malformed = true;
             return;
         };
-        let identity = encoding
-            .is_none_or(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"));
+        // A duplicated or listed encoding is not identity.
+        let identity = one("content-encoding").is_some_and(|encoding| {
+            encoding
+                .is_none_or(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"))
+        });
         if !identity {
             self.encoded = true;
             self.usage.fail(UsageFault::Encoding);
@@ -887,6 +890,29 @@ mod identity_tests {
         assert_eq!(read(&profile, 400, "identity", refusal).row, 1);
         let outcome = read(&profile, 400, "gzip", &gzip(refusal));
         assert_eq!((outcome.row, outcome.payment), (10, Payment::Zero));
+    }
+
+    /// Two `content-encoding` headers, or one listing two codings, leave the
+    /// body unread like any other non-identity encoding.
+    #[test]
+    fn an_ambiguous_encoding_leaves_a_refusal_unread() {
+        let profile = Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        };
+        let refusal = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        assert_eq!(read(&profile, 400, "identity", refusal).row, 1);
+        let json = || ("content-type".to_owned(), "application/json".to_owned());
+        let encoding = |value: &str| ("content-encoding".to_owned(), value.to_owned());
+        for headers in [
+            vec![json(), encoding("identity"), encoding("identity")],
+            vec![json(), encoding("identity, identity")],
+        ] {
+            let mut reader = ExchangeReader::new(Some(&profile));
+            reader.head(400, &headers);
+            reader.body(refusal);
+            let outcome = classify(&reader.finish(Ending::Complete));
+            assert_eq!((outcome.row, outcome.payment), (10, Payment::Zero));
+        }
     }
 }
 
