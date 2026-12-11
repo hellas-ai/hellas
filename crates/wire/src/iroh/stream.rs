@@ -23,6 +23,9 @@ use crate::status::WireCode;
 
 pub(super) const STREAM_ERROR_CODE: u32 = 1;
 
+/// Most bytes one receive takes off the stream before frames are decoded.
+const RECV_CHUNK_BYTES: usize = 8 * 1024;
+
 /// Bidi RPC stream over an iroh substream. Frames inside use a
 /// `[varint len][frame_kind][body]` framing because iroh streams
 /// are byte-oriented (not message-oriented).
@@ -431,21 +434,23 @@ impl FuturesStream for IrohRecvHalf {
                 ))));
             }
 
-            let mut tmp_box: Box<[u8; 8192]> = Box::new([0u8; 8192]);
             let read = {
                 let Some(recv) = this.recv.as_mut() else {
                     this.done = true;
                     return Poll::Ready(None);
                 };
-                let read_fut = recv.read(&mut *tmp_box);
+                // noq hands over the bytes it already holds, so a poll that
+                // finds nothing to read allocates nothing; cancel-safe, so
+                // dropping the future on Pending loses no data.
+                let read_fut = recv.read_chunk(RECV_CHUNK_BYTES);
                 tokio::pin!(read_fut);
                 match read_fut.as_mut().poll(cx) {
                     Poll::Ready(result) => result,
                     Poll::Pending => return Poll::Pending,
                 }
             };
-            let n = match read {
-                Ok(Some(n)) => n,
+            let chunk = match read {
+                Ok(Some(chunk)) => chunk,
                 Ok(None) => {
                     this.abort(WireCode::Internal, "stream ended without End frame");
                     return Poll::Ready(Some(Err(std::io::Error::new(
@@ -484,7 +489,7 @@ impl FuturesStream for IrohRecvHalf {
                     )))));
                 }
             };
-            this.read_buf.extend_from_slice(&tmp_box[..n]);
+            this.read_buf.extend_from_slice(&chunk);
             if this.frame_deadline.is_none() {
                 this.frame_deadline = Some(FrameDeadline::partial(this.partial_frame_timeout));
             }
