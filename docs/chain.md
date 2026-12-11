@@ -88,13 +88,28 @@ more streams. It is different from `Cancelled`, which a live handler sends
 after a call has reached it, and from `Unavailable`, which handlers return for
 their own state.
 
+Only the server's mux sends `Refused`, as a Reset on a stream it never
+dispatched. A handler cannot: a handler's reset or trailer that asks for
+`Refused` is sent as `Cancelled`, and a client reads a received trailer that
+says `Refused` as `Internal`. So a refusal always means the call never ran.
+
 How the light client handles a refused call:
 
-- It treats a refusal the same as a closed connection. It makes the call once
-  more on a fresh connection, which is safe because nothing ran.
-- A finalized-block read that is refused does not fail. It waits until its
-  subscription moves to another configured validator, then reads there.
-- `Cancelled` from a live handler is still returned as an error.
+- A read is retried once. The unit of retry is the whole read, which can be
+  more than one RPC. `get_latest_block` reads the tip and then the block that
+  authenticates it; a refusal of either runs both again on a fresh connection.
+  A read can only read: it is handed a read-only client, so it cannot submit.
+  A second refusal is returned as an error.
+- A submission is one RPC. A refused submission never reached the validator,
+  so it is sent once more on a fresh connection. Nothing else is repeated.
+- A subscription is open once its request is written, so its refusal arrives
+  as the stream's first item or as its end. Before any item, the light client
+  subscribes once more on a fresh connection. After an item, the error ends
+  the stream.
+- A finalized-block read that is still refused does not fail. It waits until
+  its subscription moves to another configured validator, then reads there.
+- `Cancelled` from a live handler is still returned as an error, and is not
+  retried.
 
 A peer that predates `Refused` cannot decode the code, so it drops the Reset.
 Its call then fails when the connection closes, as it would after any other

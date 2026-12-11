@@ -63,21 +63,65 @@ impl Connection {
         Ok(LightClientClientImpl::new(transport.clone()))
     }
 
-    /// Make one call on the live carrier. A carrier whose server refused the
-    /// stream is ending and nothing ran, so the call is made once more on a
-    /// fresh carrier, exactly as after a close. A second refusal is returned.
-    async fn call<T, F>(
-        &self,
-        mut call: impl FnMut(LightClientClientImpl<MuxTransport>) -> F,
-    ) -> Result<T, QueryError>
+    /// Run one read on the live carrier, and once more on a fresh carrier if
+    /// the server's mux refused a stream of it. The unit of retry is the
+    /// whole `read`, which may make several RPCs (a tip and the block that
+    /// authenticates it). It can only read, through [`ReadClient`], so
+    /// running it again is safe even if an earlier RPC of it ran. A refusal
+    /// is a Reset the server's mux sends before dispatch, never a handler's
+    /// word (hellas-wire guarantees this), so the refused RPC itself never
+    /// ran. A second refusal is returned.
+    async fn read<T, F>(&self, mut read: impl FnMut(ReadClient) -> F) -> Result<T, QueryError>
     where
         F: Future<Output = Result<T, QueryError>>,
     {
-        match call(self.client().await?).await {
-            Err(QueryError::Refused(_)) => call(self.client().await?).await,
+        match read(ReadClient(self.client().await?)).await {
+            Err(QueryError::Refused(_)) => read(ReadClient(self.client().await?)).await,
             result => result,
         }
     }
+
+    /// Submit `tx` once, and once more on a fresh carrier if the server's
+    /// mux refused the stream: a refused submission never reached the
+    /// validator. The submission is the only RPC, so nothing else repeats.
+    async fn submit(&self, tx: Transaction) -> Result<DomainSubmitTxOutcome, QueryError> {
+        match submit_over(&self.client().await?, tx.clone()).await {
+            Err(QueryError::Refused(_)) => submit_over(&self.client().await?, tx).await,
+            result => result,
+        }
+    }
+}
+
+/// A light-client client that can only read. [`Connection::read`] may run
+/// its operation twice, so the operation gets one of these rather than a
+/// full client: it cannot submit, and running it again changes nothing.
+pub(crate) struct ReadClient(LightClientClientImpl<MuxTransport>);
+
+macro_rules! reads {
+    ($($method:ident($request:ty) -> $response:ty;)*) => {
+        impl ReadClient {$(
+            pub(crate) async fn $method(
+                &self,
+                request: $request,
+            ) -> Result<$response, hellas_wire::WireStatus> {
+                self.0.$method(request).await
+            }
+        )*}
+    };
+}
+
+reads! {
+    get_object_proofs(GetObjectProofsRequest) -> GetObjectProofsResponse;
+    get_objects(GetObjectProofsRequest) -> GetObjectsResponse;
+    get_finalization(GetFinalizationRequest) -> GetFinalizationResponse;
+    get_latest_block(GetLatestBlockRequest) -> GetLatestBlockResponse;
+    get_finalized_block(GetFinalizedBlockRequest) -> GetFinalizedBlockResponse;
+    get_applied_finalized_block(GetFinalizedBlockRequest) -> GetFinalizedBlockResponse;
+    get_validators(GetValidatorsRequest) -> GetValidatorsResponse;
+    get_consensus_info(GetConsensusInfoRequest) -> GetConsensusInfoResponse;
+    get_relay_info(GetRelayInfoRequest) -> GetRelayInfoResponse;
+    subscribe_finalized(GetLatestBlockRequest) -> StreamingCall<GetFinalizedBlockResponse>;
+    subscribe_activity(SubscribeActivityRequest) -> StreamingCall<ActivityEvent>;
 }
 
 /// Wire-backed light client that connects to a remote validator or relay.
@@ -114,26 +158,71 @@ impl RemoteLightClient {
     }
 
     /// Subscribe to the consensus activity stream.
+    ///
+    /// A server-streaming call is open once its request is written, so a
+    /// refusal arrives as the stream's first item, or as its end. Before any
+    /// event, that is a refused open, and the subscription is made once more
+    /// on a fresh carrier.
     pub async fn subscribe_activity(
         &self,
         urgent_events: Vec<ActivityEventKind>,
-    ) -> Result<StreamingCall<ActivityEvent>, QueryError> {
-        let urgent_events: Vec<i32> = urgent_events.into_iter().map(|k| k as i32).collect();
-        self.call(|client| {
-            let urgent_events = urgent_events.clone();
-            async move {
-                client
-                    .subscribe_activity(SubscribeActivityRequest { urgent_events })
-                    .await
-                    .map_err(QueryError::from)
+    ) -> Result<
+        futures_util::stream::BoxStream<'static, Result<ActivityEvent, QueryError>>,
+        QueryError,
+    > {
+        use futures_util::StreamExt as _;
+        let request = SubscribeActivityRequest {
+            urgent_events: urgent_events.into_iter().map(|k| k as i32).collect(),
+        };
+        let source = self.sources.connection();
+        let subscribe = move |source: Arc<Connection>, request: SubscribeActivityRequest| async move {
+            source
+                .read(|client| {
+                    let request = request.clone();
+                    async move {
+                        client
+                            .subscribe_activity(request)
+                            .await
+                            .map_err(QueryError::from)
+                    }
+                })
+                .await
+        };
+        let mut call = Some(subscribe(source.clone(), request.clone()).await?);
+        Ok(async_stream::try_stream! {
+            let mut may_retry = true;
+            loop {
+                let refused = |status: &hellas_wire::WireStatus, may_retry: bool| {
+                    may_retry && status.code == hellas_wire::WireCode::Refused
+                };
+                let Some(current) = call.as_mut() else { break };
+                match current.next().await {
+                    Some(Ok(event)) => {
+                        may_retry = false;
+                        yield event;
+                    }
+                    Some(Err(status)) if refused(&status, may_retry) => {
+                        may_retry = false;
+                        call = Some(subscribe(source.clone(), request.clone()).await?);
+                    }
+                    Some(Err(status)) => Err(QueryError::from(status))?,
+                    None => match call.take().expect("a live call").finish() {
+                        Ok(_) => break,
+                        Err(status) if refused(&status, may_retry) => {
+                            may_retry = false;
+                            call = Some(subscribe(source.clone(), request.clone()).await?);
+                        }
+                        Err(status) => Err(QueryError::from(status))?,
+                    },
+                }
             }
-        })
-        .await
+        }
+        .boxed())
     }
 
     /// Fetch transport/version metadata from the connected validator path.
     pub async fn get_relay_info(&self) -> Result<GetRelayInfoResponse, QueryError> {
-        self.call(|client| async move {
+        self.read(|client| async move {
             client
                 .get_relay_info(GetRelayInfoRequest {})
                 .await
@@ -273,14 +362,11 @@ async fn connect_transport(addr: &str) -> Result<MuxTransport, QueryError> {
 }
 
 impl RemoteLightClient {
-    async fn call<T, F>(
-        &self,
-        call: impl FnMut(LightClientClientImpl<MuxTransport>) -> F,
-    ) -> Result<T, QueryError>
+    async fn read<T, F>(&self, read: impl FnMut(ReadClient) -> F) -> Result<T, QueryError>
     where
         F: Future<Output = Result<T, QueryError>>,
     {
-        self.sources.connection().call(call).await
+        self.sources.connection().read(read).await
     }
 
     /// Completes once the current carrier has ended.
@@ -296,7 +382,7 @@ impl LightClient for RemoteLightClient {
         &self,
         request: GetObjectProofsRequest,
     ) -> Result<GetObjectProofsResponse, QueryError> {
-        self.call(|client| {
+        self.read(|client| {
             let request = request.clone();
             async move {
                 client
@@ -346,7 +432,7 @@ impl LightClient for RemoteLightClient {
         let this = self.clone();
         async move {
             let response = this
-                .call(|client| async move {
+                .read(|client| async move {
                     client
                         .get_finalization(GetFinalizationRequest {
                             payload: payload.to_vec(),
@@ -366,18 +452,25 @@ impl LightClient for RemoteLightClient {
         let verifier = self.proof_verifier.clone();
         async move {
             let source = this.sources.connection();
-            let (client, response) = source
-                .call(|client| async move {
-                    let response = client
-                        .get_latest_block(GetLatestBlockRequest {})
-                        .await
-                        .map_err(QueryError::from)?;
-                    Ok((client, response))
+            // The tip and the block that authenticates it are one read: a
+            // refusal of either repeats both on a fresh carrier.
+            let latest = source
+                .read(|client| {
+                    let verifier = verifier.clone();
+                    async move {
+                        let response = client
+                            .get_latest_block(GetLatestBlockRequest {})
+                            .await
+                            .map_err(QueryError::from)?;
+                        let latest = response.latest.map(latest_block_from_proto).transpose()?;
+                        if let Some(snapshot) = &latest {
+                            authenticate_snapshot(&client, snapshot, &verifier).await?;
+                        }
+                        Ok(latest)
+                    }
                 })
                 .await?;
-            let latest = response.latest.map(latest_block_from_proto).transpose()?;
             if let Some(snapshot) = &latest {
-                authenticate_snapshot(&client, snapshot, &verifier).await?;
                 record_progress(
                     &mut this.sources.verified(&source)?.finalized,
                     snapshot.height,
@@ -397,7 +490,7 @@ impl LightClient for RemoteLightClient {
         async move {
             let source = this.sources.connection();
             let response = source
-                .call(|client| async move {
+                .read(|client| async move {
                     client
                         .get_finalized_block(finalized_block_query_to_proto(query))
                         .await
@@ -428,7 +521,7 @@ impl LightClient for RemoteLightClient {
         async move {
             let source = state.sources.connection();
             let response = source
-                .call(|client| async move {
+                .read(|client| async move {
                     client
                         .get_applied_finalized_block(finalized_block_query_to_proto(query))
                         .await
@@ -472,12 +565,7 @@ impl LightClient for RemoteLightClient {
             let called = Timing::start();
             // A refused submission never reached the validator, so it is
             // sent once more on a fresh carrier.
-            let outcome = this
-                .call(|client| {
-                    let tx = tx.clone();
-                    async move { submit_over(&client, tx).await }
-                })
-                .await;
+            let outcome = this.sources.connection().submit(tx).await;
             if let Some(ms) = called.ms() {
                 tracing::event!(
                     name: "rpc_ms",
@@ -496,7 +584,7 @@ impl LightClient for RemoteLightClient {
         let this = self.clone();
         async move {
             let resp = this
-                .call(|client| async move {
+                .read(|client| async move {
                     client
                         .get_validators(GetValidatorsRequest {})
                         .await
@@ -511,7 +599,7 @@ impl LightClient for RemoteLightClient {
         let this = self.clone();
         async move {
             let resp = this
-                .call(|client| async move {
+                .read(|client| async move {
                     client
                         .get_consensus_info(GetConsensusInfoRequest {})
                         .await
@@ -536,7 +624,7 @@ impl LightClient for RemoteLightClient {
 }
 
 async fn authenticate_snapshot(
-    client: &LightClientClientImpl<MuxTransport>,
+    client: &ReadClient,
     snapshot: &LatestBlock,
     verifier: &crate::proof_verify::ProofVerifier,
 ) -> Result<(), QueryError> {

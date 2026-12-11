@@ -5,14 +5,12 @@ use std::collections::BTreeSet;
 type Subscription = BoxStream<'static, Result<GetFinalizedBlockResponse, QueryError>>;
 
 async fn subscribe(source: &Connection) -> Result<Subscription, QueryError> {
-    source.call(acknowledged).await
+    source.read(acknowledged).await
 }
 
 /// A refusal arrives in place of the acknowledgement, so the call that
-/// `Connection::call` may repeat ends with it.
-async fn acknowledged(
-    client: LightClientClientImpl<MuxTransport>,
-) -> Result<Subscription, QueryError> {
+/// `Connection::read` may repeat ends with it.
+async fn acknowledged(client: ReadClient) -> Result<Subscription, QueryError> {
     let mut stream = client.subscribe_finalized(GetLatestBlockRequest {}).await?;
     match stream.next().await {
         Some(Ok(GetFinalizedBlockResponse { block: None })) => {}

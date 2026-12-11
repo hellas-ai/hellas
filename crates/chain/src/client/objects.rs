@@ -35,7 +35,7 @@ pub(super) async fn read(
     let keys = key_set(keys)?;
     let source = client.sources.connection();
     let response = source
-        .call(|client| {
+        .read(|client| {
             let request = request(&keys, owner);
             async move {
                 client
@@ -119,7 +119,7 @@ impl TrustedReader {
     ) -> Result<Option<ObjectSnapshot>, QueryError> {
         let response = self
             .connection
-            .call(|client| {
+            .read(|client| {
                 let request = request(&keys, owner);
                 async move { client.get_objects(request).await.map_err(QueryError::from) }
             })
