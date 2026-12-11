@@ -25,6 +25,12 @@ def mock(command, args):
         if os.environ.get("REJECT_CACHE") == "1":
             return 1
         assert Path(args[-1]).is_dir(), args
+        if "--to" in args:
+            store = Path(args[args.index("--to") + 1].removeprefix("local?root="))
+            output = store / "readonly-output"
+            output.mkdir()
+            (output / "file").touch()
+            output.chmod(0o555)
     elif command == "skopeo":
         assert args[:3] == ["inspect", "--raw", "--config"], args
         if args[-1].startswith("docker://"):
@@ -187,7 +193,9 @@ def test(publisher):
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
     copy = next(call for call in calls if call[:2] == ["nix", "copy"])
-    assert copy[copy.index("--to") + 1].startswith("local?root=")
+    destination = copy[copy.index("--to") + 1]
+    assert destination.startswith("local?root=")
+    assert not Path(destination.removeprefix("local?root=")).exists()
     assert ["--option", "builders", ""] == copy[copy.index("builders") - 1:copy.index("builders") + 2]
     assert any(call[:3] == ["nix", "store", "verify"] for call in calls)
     os.environ["EXACT_OUTPUT"] = str(root / "hip")

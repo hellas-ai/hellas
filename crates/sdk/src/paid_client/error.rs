@@ -42,6 +42,11 @@ pub enum PaidClientError {
     InputMismatch(&'static str),
     #[error("paid-work state is missing: {0}")]
     MissingState(&'static str),
+    /// Another handle, in this process or another, holds the journal at
+    /// `path`, so what it records cannot be read. Nothing was changed; the
+    /// same call succeeds once that holder releases the journal.
+    #[error("the journal at {path} is held by another session; retry once it ends")]
+    JournalBusy { path: PathBuf },
     #[error("initialized client channel has no matching signed setup at {path}")]
     UnmatchedChannel { path: PathBuf },
     #[error("multiple active jobs match this prepared input")]

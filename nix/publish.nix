@@ -7,6 +7,7 @@ pkgs.writeShellApplication {
   runtimeInputs = [
     pkgs.coreutils
     pkgs.curl
+    pkgs.findutils
     pkgs.gh
     pkgs.gnugrep
     pkgs.jq
@@ -73,7 +74,8 @@ pkgs.writeShellApplication {
           printf '%s revision %s (Hydra eval %s)\n' "$lane" "$candidate" "$id"
           if [ "$verify_cache" = 1 ]; then
             fresh=$(mktemp -d)
-            trap 'rm -rf "$fresh"' EXIT
+            # Store directories are read-only. Enable unlinking their contents.
+            trap 'find "$fresh" -type d -exec chmod u+w {} + && rm -rf -- "$fresh"' EXIT
             store_uri="local?root=$fresh"
             for system in "''${systems[@]}"; do
               output=$(jq -er --arg job "$system.promotionOutputs.$output_name" '

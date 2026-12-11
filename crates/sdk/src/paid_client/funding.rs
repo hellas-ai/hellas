@@ -48,7 +48,8 @@ pub async fn recover_funding_intent(
 /// Metadata-only recovery, including closed historical channels. The exact
 /// funding coin must occur in both the signed owner intent and signed offer.
 /// No quote, provider connection, signature, or transaction is created here.
-/// Call only when no session owns the channel or setup journals. This association alone
+/// Call only when no session owns the channel or setup journals: a channel
+/// journal still held is [`PaidClientError::JournalBusy`]. This association alone
 /// does not authorize release of any money; verified settlement is separate.
 pub fn recover_funding_channels(
     args: &PaidWorkOptions,
@@ -110,6 +111,9 @@ async fn recover_funding_channels_inner(
     Ok(recovered)
 }
 
+/// The settlement the setup's channel journal records, if any.
+/// [`PaidClientError::JournalBusy`] when another handle holds that journal:
+/// its live writer owns the settlement, which is unknown here.
 pub(super) async fn retained_settlement(
     root: &StoreLocation,
     state: &SetupState,
@@ -125,8 +129,11 @@ pub(super) async fn retained_settlement(
     )
     .await
     {
-        // The setup still identifies its funding. Its live channel writer owns settlement.
-        Err(WorkStoreError::Journal(JournalError::Locked { .. })) => Ok(None),
+        // Another handle holds the channel journal, so whether it records a
+        // settlement is unknown here, not "no settlement".
+        Err(WorkStoreError::Journal(JournalError::Locked { path })) => {
+            Err(PaidClientError::JournalBusy { path })
+        }
         result => Ok(result?),
     }
 }

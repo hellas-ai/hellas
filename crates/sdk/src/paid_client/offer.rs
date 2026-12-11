@@ -710,13 +710,17 @@ impl RetainedSetups {
             ) {
                 continue;
             }
-            match funding::retained_settlement(&journal_root, store.state()).await? {
-                Some(hellas_channel::model::setup::Settlement::Verified(_)) => {
+            match funding::retained_settlement(&journal_root, store.state()).await {
+                Ok(Some(hellas_channel::model::setup::Settlement::Verified(_))) => {
                     settled.push(store.state().clone());
                     continue;
                 }
-                Some(hellas_channel::model::setup::Settlement::Unverifiable) => continue,
-                None => {}
+                Ok(Some(hellas_channel::model::setup::Settlement::Unverifiable)) => continue,
+                // A held channel journal has a live writer, which owns its
+                // settlement: the setup stays retained, and the chain decides
+                // whether its channel is still open.
+                Ok(None) | Err(PaidClientError::JournalBusy { .. }) => {}
+                Err(error) => return Err(error),
             }
             let offer = offer.clone();
             retained.push(RetainedSetup { store, offer });

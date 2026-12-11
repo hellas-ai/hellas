@@ -581,6 +581,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             let setup_id = session.setup_id();
+            let channel = session.descriptor().channel().clone();
             session.shutdown().await;
             drop(session);
             // Select another authenticated chain under the same home, then
@@ -830,6 +831,54 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             assert_eq!(receipt.funding_value, CLIENT_FUNDING);
             assert_eq!(receipt.client_returned, CLIENT_FUNDING);
             assert_eq!(receipt.provider_payout, 0);
+            // A channel journal another handle holds is never read as "not
+            // settled". Recovery, which no session may overlap, names it. A
+            // session open treats its setup as live, as its writer owns the
+            // settlement: the chain shows the channel gone, so nothing is
+            // reopened, and the funding is not retired behind the writer.
+            let mut held = hellas_channel::work_store::ChannelStore::recover(
+                &case.options.journal_root(),
+                channel.clone(),
+                hellas_kernel::Side::A,
+                case.options.content.clone(),
+                &hellas_kernel::Secp256k1Verifier::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let busy = |error: &hellas_sdk::paid_client::PaidClientError| {
+                matches!(
+                    error,
+                    hellas_sdk::paid_client::PaidClientError::JournalBusy { path }
+                        if *path == journal
+                )
+            };
+            let recovered =
+                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner).await;
+            assert!(
+                matches!(&recovered, Err(error) if busy(error)),
+                "{recovered:?}"
+            );
+            let reopen = PaidWorkSession::open(
+                case.options.clone(),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionOpenMode::Retained,
+                SessionFundingOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    reopen,
+                    Err(hellas_sdk::paid_client::PaidClientError::NoRetainedChannel)
+                ),
+                "{:?}",
+                reopen.err()
+            );
+            assert!(archived.exists(), "a live writer's funding stays reserved");
+            held.close().await.unwrap();
+            drop(held);
             case.relays
                 .source
                 .unavailable

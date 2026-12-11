@@ -1022,6 +1022,43 @@ async fn accept_get(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream
     socket
 }
 
+/// An upstream that takes the request and never answers fails at the head
+/// limit, not the exchange's total deadline, and as unreachable: it produced
+/// nothing, so the outcome table pays zero. The clock is paused once the
+/// upstream holds the request, so only `advance` and an idle runtime move it.
+#[tokio::test]
+async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let (received, request_read) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let _silent = accept_get(&listener).await;
+        received.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let call = tokio::spawn(async move { provider.run(prepared(&request)).await.map(|_| ()) });
+    request_read.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(HEAD).await;
+    // With nothing else to run, a paused runtime jumps to its next timer:
+    // this second, if the call is still waiting at the head limit.
+    let error = tokio::select! {
+        biased;
+        result = call => result.unwrap().unwrap_err(),
+        () = context().sleep(Duration::from_secs(1)) => {
+            panic!("the call outlived the head limit")
+        }
+    };
+    assert_eq!(
+        error.kind(),
+        hellas_executor::FetchProviderErrorKind::Unavailable
+    );
+    assert_eq!(
+        error.to_string(),
+        "fetch provider failed: HTTPS response head timed out"
+    );
+    upstream.abort();
+}
+
 #[tokio::test]
 async fn plaintext_fin_completes_a_close_delimited_body_and_reset_cuts_it() {
     use hellas_fetch::http::HttpBodyEnd;
