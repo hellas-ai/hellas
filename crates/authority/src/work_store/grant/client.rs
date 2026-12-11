@@ -81,6 +81,11 @@ enum Change {
         signed: SignedResult,
     },
     Clock,
+    /// The provider's authenticated stale-nonce refusal named this
+    /// high-water mark; proposals resume above it.
+    NonceAdvanced {
+        high_water: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -235,6 +240,22 @@ impl GrantClientStore {
             .proposal_nonce_high_water(())
             .checked_add(1)
             .ok_or_else(|| GrantError::StateCapacity.into())
+    }
+    /// Durably move the proposal nonce up to a provider's high-water mark,
+    /// read from its authenticated stale-nonce refusal, so the next proposal
+    /// is `high_water + 1`. The nonces skipped were never this journal's
+    /// jobs. Refused while a proposal is unanswered, below the current mark,
+    /// and at a mark that leaves no next nonce.
+    pub async fn advance_nonce(
+        &mut self,
+        high_water: u64,
+        now: UnixMillis,
+    ) -> Result<(), NodeStoreError> {
+        if high_water == self.book().proposal_nonce_high_water(()) {
+            return Ok(());
+        }
+        self.commit(now, Change::NonceAdvanced { high_water }, false)
+            .await
     }
     /// Validates the current private Offer and the exact input before the
     /// signature becomes durable. Retrying uses `resume`, never this method.
@@ -606,6 +627,22 @@ impl GrantReplayer {
                 }
             }
             Change::Clock => Applied::Changed,
+            Change::NonceAdvanced { high_water } => {
+                if state.book.pending_proposal().is_some() {
+                    return Err(hellas_channel::work_store::ChannelStateError::Conflict {
+                        what: "unanswered proposal",
+                    }
+                    .into());
+                }
+                if *high_water <= state.book.proposal_nonce_high_water(()) {
+                    return Err(NodeStoreError::Malformed);
+                }
+                if high_water.checked_add(1).is_none() {
+                    return Err(GrantError::StateCapacity.into());
+                }
+                state.book.proposal_nonces.insert((), *high_water);
+                Applied::Changed
+            }
         };
         let pending = state.book.pending_proposal();
         state.book.jobs.retain(|id, j| {
@@ -875,6 +912,78 @@ mod tests {
             }
         }
         assert!(full > 0, "never reached MAX_JOBS");
+    }
+
+    /// A provider's high-water mark is journaled: it survives replay and a
+    /// checkpoint, never moves backwards, never leaves no next nonce, and
+    /// never replaces an unanswered proposal.
+    #[tokio::test]
+    async fn an_advanced_nonce_is_durable_and_only_moves_forward() {
+        let directory = tempfile::tempdir().unwrap();
+        let (provider, _) = setup(&directory.path().join("provider")).await;
+        let (template, _, _) = proposal(&provider, 1);
+        let channel = GrantChannelState {
+            id: template.channel_id,
+            grant: template.grant_id,
+            generation: 0,
+            client: channel_client(principal(1).0),
+        };
+        let location = StoreLocation::for_test(&directory.path().join("client"));
+        let mut store = open(&location, &channel, 1_000).await;
+        assert_eq!(store.next_nonce().unwrap(), 1);
+        store.advance_nonce(7, UnixMillis(1_000)).await.unwrap();
+        assert_eq!(store.next_nonce().unwrap(), 8);
+        // Nonces 1..=7 were never this journal's jobs.
+        assert_eq!(store.book().jobs().len(), 0);
+        for rotate in [false, true] {
+            if rotate {
+                store.rotate().await.unwrap();
+            }
+            store.close().await;
+            drop(store);
+            store = open(&location, &channel, 1_000).await;
+            assert_eq!(store.next_nonce().unwrap(), 8, "rotated: {rotate}");
+        }
+        // Repeating the mark changes nothing; a lower one is refused.
+        store.advance_nonce(7, UnixMillis(1_000)).await.unwrap();
+        assert!(matches!(
+            store.advance_nonce(3, UnixMillis(1_000)).await,
+            Err(NodeStoreError::Malformed)
+        ));
+        assert!(matches!(
+            store.advance_nonce(u64::MAX, UnixMillis(1_000)).await,
+            Err(NodeStoreError::Grant(GrantError::StateCapacity))
+        ));
+        assert_eq!(store.next_nonce().unwrap(), 8);
+
+        let mut a = template;
+        a.proposal_nonce = 8;
+        a.acceptance_deadline_ms = UnixMillis(2_000);
+        a.terminal_deadline_ms = UnixMillis(3_000);
+        a.delivery_deadline_ms = UnixMillis(4_000);
+        let signature = principal(1)
+            .1
+            .sign_digest(grant_work_id(network(), &a))
+            .unwrap();
+        store
+            .commit(
+                UnixMillis(1_000),
+                Change::Proposed {
+                    selection: None,
+                    authorization: a,
+                    signature,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.advance_nonce(9, UnixMillis(1_000)).await,
+            Err(NodeStoreError::Channel(
+                hellas_channel::work_store::ChannelStateError::Conflict { .. }
+            ))
+        ));
+        assert_eq!(store.book().proposal_nonce_high_water(()), 8);
     }
 
     /// A buyer's grant channel written by the previous release names the

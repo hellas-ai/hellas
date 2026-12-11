@@ -286,6 +286,9 @@ message GrantRefusal {
   GrantTerminalMetadata terminal = 3;
   // The budget limit that did not fit, for BUDGET and CONCURRENCY.
   GrantLimit limit = 4;
+  // The highest proposal nonce the provider has taken on this channel.
+  // Nonzero only for STALE_NONCE, where it is at least the refused nonce.
+  uint64 proposal_nonce_high_water = 5;
 }
 message GrantLimit {
   GrantMeter meter = 1;
@@ -354,6 +357,9 @@ enum GrantRefusalCode {
   GRANT_REFUSAL_CODE_RELEASED = 24;
   GRANT_REFUSAL_CODE_INDETERMINATE = 25;
   GRANT_REFUSAL_CODE_STORAGE_UNAVAILABLE = 26;
+  // The proposal nonce is not above the channel's high-water mark, which
+  // the refusal carries. Permanent for this nonce.
+  GRANT_REFUSAL_CODE_STALE_NONCE = 27;
 }
 
 // Why a proposal was not accepted. Closed, and each value says what the

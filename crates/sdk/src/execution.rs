@@ -168,6 +168,25 @@ impl GrantAttempt {
         self.record.work = Some(*work.as_bytes());
         self.persist()
     }
+    /// Bind the one resend of a proposal the provider refused as stale.
+    pub(crate) fn rebind_proposal(
+        &mut self,
+        refused: Digest,
+        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+        work: Digest,
+    ) -> Result<()> {
+        if self.record.work != Some(*refused.as_bytes())
+            || !self.record.rejected
+            || self.record.channel != Some(authorization.channel_id)
+            || self.record.resource != authorization.resource_id
+        {
+            return Err(ExecutionError::Identity);
+        }
+        self.record.authorization = Some(authorization.encode());
+        self.record.work = Some(*work.as_bytes());
+        self.record.rejected = false;
+        self.persist()
+    }
     pub(crate) fn mark_rejected(&mut self, work: Digest) -> Result<()> {
         if self.record.work != Some(*work.as_bytes()) {
             return Err(ExecutionError::Identity);

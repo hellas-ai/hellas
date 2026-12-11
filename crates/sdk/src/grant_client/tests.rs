@@ -14,6 +14,21 @@ use {
     hellas_channel::test_support::assert_err, hellas_channel::test_support::network,
 };
 mod connections;
+mod stale_nonce;
+
+/// What a test answers in the provider's place, given the proposal.
+pub(crate) type AcceptHook = Arc<
+    dyn Fn(
+            GrantJobAuthorizationV1,
+        ) -> futures::future::BoxFuture<'static, Option<AcceptWorkResponse>>
+        + Send
+        + Sync,
+>;
+tokio::task_local! {
+    /// Sees each proposal before it reaches the provider; a response it
+    /// returns stands in for the provider's.
+    pub(crate) static ACCEPT_HOOK: AcceptHook;
+}
 
 pub use hellas_channel::test_support::principal;
 pub fn provider_enrollment(seed: u8) -> ProviderEnrollmentBundle {
@@ -506,6 +521,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
                 provider_signature: signature.bytes().to_vec(),
             })),
             limit: None,
+            proposal_nonce_high_water: 0,
         }),
     };
     assert!(matches!(

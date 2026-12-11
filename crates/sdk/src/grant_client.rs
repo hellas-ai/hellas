@@ -104,11 +104,16 @@ pub enum GrantClientError {
     AdmissionExpired,
     #[error("grant refused: {}", match limit {
         Some(limit) => format!("this request does not fit the limit of {limit}"),
+        None if *code == GrantRefusalCode::StaleNonce => {
+            format!("StaleNonce (provider high-water {proposal_nonce_high_water})")
+        }
         None => format!("{code:?} (current revision {current_revision})"),
     })]
     Refused {
         code: GrantRefusalCode,
         current_revision: u64,
+        /// The provider's proposal nonce high-water mark, for `StaleNonce`.
+        proposal_nonce_high_water: u64,
         /// Provider-authenticated status, without a verifiable output transcript.
         terminal: Option<Box<GrantTerminalMetadata>>,
         /// The budget limit that did not fit.
@@ -116,6 +121,13 @@ pub enum GrantClientError {
     },
     #[error("an earlier acceptance is unresolved; recover it before proposing more work")]
     RecoveryRequired,
+    /// The proposal resent above the provider's high-water mark was stale
+    /// too: another client is proposing on this channel.
+    #[error(
+        "proposal nonce {} was refused as stale after one resync: the provider's high-water mark moved from {first} to {second}",
+        first.saturating_add(1)
+    )]
+    StaleNonce { first: u64, second: u64 },
     #[error("the acceptance deadline has not passed; lost request bodies cannot be retried yet")]
     RecoveryTooEarly,
 }
@@ -147,6 +159,10 @@ pub enum GrantProtocolError {
     RefusalDetails,
     #[error("unspecified grant refusal")]
     UnspecifiedRefusal,
+    #[error("stale-nonce refusal without a high-water mark at or above the refused nonce")]
+    StaleNonce,
+    #[error("stale-nonce refusal leaves no next proposal nonce")]
+    NonceHeadroom,
     #[error("terminal metadata outside delivery")]
     UnexpectedTerminalMetadata,
     #[error("incoherent grant terminal metadata")]
@@ -566,6 +582,13 @@ impl Link {
         input: Option<(&PreparedUpload, &(LocalStore, Scope))>,
         signer: &ProducerSigningKey,
     ) -> Result<AcceptWorkResponse> {
+        #[cfg(test)]
+        if let Ok(hook) = tests::ACCEPT_HOOK.try_with(Clone::clone)
+            && let Some(response) =
+                hook(GrantJobAuthorizationV1::decode(&request.authorization)?).await
+        {
+            return Ok(response);
+        }
         if let Some((input, content)) = input {
             let (exporter, transport) = match self {
                 Self::Remote(transport, _) => (
@@ -1297,7 +1320,7 @@ impl GrantSession {
             return Err(GrantClientError::AdmissionExpired);
         }
         let finish_by = local + Duration::from_millis(span) + self.options.control_timeout;
-        let a = GrantJobAuthorizationV1 {
+        let mut a = GrantJobAuthorizationV1 {
             channel_id: channel,
             generation: self.store.channel().generation,
             grant_id: self.target.grant,
@@ -1325,15 +1348,101 @@ impl GrantSession {
                 terminal.checked_add(300_000).ok_or(GrantError::Malformed)?,
             ),
         };
-        let id = grant_work_id(self.target.network, &a);
+        let sent = self
+            .send_proposal(
+                &a,
+                (input, &prepared, content, hints),
+                &link,
+                now,
+                proposed,
+                tracker.as_deref_mut(),
+                None,
+            )
+            .await;
+        // A lost home restarts its nonces below the provider's mark. Its
+        // authenticated refusal names the mark; resend once above it.
+        let sent = match sent {
+            Err(GrantClientError::Refused {
+                code: GrantRefusalCode::StaleNonce,
+                proposal_nonce_high_water: first,
+                ..
+            }) => {
+                let refused = grant_work_id(self.target.network, &a);
+                if first < a.proposal_nonce {
+                    return Err(GrantProtocolError::StaleNonce.into());
+                }
+                if first.checked_add(1).is_none() {
+                    return Err(GrantProtocolError::NonceHeadroom.into());
+                }
+                self.store.advance_nonce(first, self.now()).await?;
+                a.proposal_nonce = self.store.next_nonce()?;
+                match self
+                    .send_proposal(
+                        &a,
+                        (input, &prepared, content, hints),
+                        &link,
+                        self.now(),
+                        proposed,
+                        tracker,
+                        Some(refused),
+                    )
+                    .await
+                {
+                    Err(GrantClientError::Refused {
+                        code: GrantRefusalCode::StaleNonce,
+                        proposal_nonce_high_water: second,
+                        ..
+                    }) => Err(GrantClientError::StaleNonce { first, second }),
+                    sent => sent,
+                }
+            }
+            sent => sent,
+        };
+        // Only this first admission can authorize a replacement. Recovery
+        // may concern accepted work whose ACK was lost; delivery certainly does.
+        let id = match sent {
+            Err(GrantClientError::Refused {
+                code: GrantRefusalCode::Expired,
+                ..
+            }) if self.store.book().pending_proposal().is_none() => {
+                return Err(GrantClientError::AdmissionExpired);
+            }
+            sent => sent?,
+        };
+        Ok((policy, id, link, finish_by))
+    }
+    /// Durably sign one proposal, send it with its input and apply the
+    /// answer. `replaces` names the stale-nonce refusal it resends.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one proposal of an admission that owns its link and tracker"
+    )]
+    async fn send_proposal(
+        &mut self,
+        a: &GrantJobAuthorizationV1,
+        (input, prepared, content, hints): (
+            &PreparedInvocation,
+            &PreparedUpload,
+            &(LocalStore, Scope),
+            &hellas_store::content::SourceHints,
+        ),
+        link: &Link,
+        now: UnixMillis,
+        proposed: Option<&std::sync::atomic::AtomicBool>,
+        mut tracker: Option<&mut crate::execution::GrantAttempt>,
+        replaces: Option<Digest>,
+    ) -> Result<Digest> {
+        let id = grant_work_id(self.target.network, a);
         if let Some(tracker) = tracker.as_deref_mut() {
-            tracker
-                .bind_proposal(&a, id)
-                .map_err(|error| GrantClientError::Attempt(error.to_string()))?;
+            match replaces {
+                None => tracker.bind_proposal(a, id),
+                Some(refused) => tracker.rebind_proposal(refused, a, id),
+            }
+            .map_err(|error| GrantClientError::Attempt(error.to_string()))?;
         }
         let signature = self
             .store
-            .propose(&self.offer, a, input, &self.options.signer, now, proposed)
+            .propose(&self.offer, *a, input, &self.options.signer, now, proposed)
             .await?;
         self.pending_body.insert(
             id,
@@ -1343,9 +1452,8 @@ impl GrantSession {
                 hints: hints.clone(),
             },
         );
-
         let request = AcceptWorkRequest {
-            route: Some(WorkRoute::grant(channel.0)),
+            route: Some(WorkRoute::grant(a.channel_id.0)),
             authorization: a.encode(),
             client_signature: signature.bytes().to_vec(),
             prepared_input: encode_reference(prepared.reference),
@@ -1356,30 +1464,11 @@ impl GrantSession {
             &self.options.context,
             "Work/AcceptWork proposal",
             self.options.context.current() + self.options.control_timeout,
-            link.accept(
-                request,
-                id,
-                Some((&prepared, content)),
-                &self.options.signer,
-            ),
+            link.accept(request, id, Some((prepared, content)), &self.options.signer),
         )
         .await??;
-        if let Err(error) = self.apply_acceptance(id, response, false, tracker).await {
-            // Only this first admission can authorize a replacement. Recovery
-            // may concern accepted work whose ACK was lost; delivery certainly does.
-            if matches!(
-                error,
-                GrantClientError::Refused {
-                    code: GrantRefusalCode::Expired,
-                    ..
-                }
-            ) && self.store.book().pending_proposal().is_none()
-            {
-                return Err(GrantClientError::AdmissionExpired);
-            }
-            return Err(error);
-        }
-        Ok((policy, id, link, finish_by))
+        self.apply_acceptance(id, response, false, tracker).await?;
+        Ok(id)
     }
     pub async fn shutdown(&mut self) -> Result<()> {
         let drained = if let SessionTransport::Local { service, .. } = &self.transport {
@@ -1584,6 +1673,12 @@ fn refusal_error(
     if code == GrantRefusalCode::Unspecified {
         return Err(GrantProtocolError::UnspecifiedRefusal.into());
     }
+    let stale = code == GrantRefusalCode::StaleNonce;
+    if stale != (detail.proposal_nonce_high_water != 0)
+        || (stale && refusal.code != WorkRefusalCode::Invalid as i32)
+    {
+        return Err(GrantProtocolError::StaleNonce.into());
+    }
     if let Some(terminal) = &detail.terminal {
         let (target, channel, id) =
             delivery.ok_or(GrantProtocolError::UnexpectedTerminalMetadata)?;
@@ -1630,6 +1725,7 @@ fn refusal_error(
     Ok(GrantClientError::Refused {
         code,
         current_revision: detail.current_revision,
+        proposal_nonce_high_water: detail.proposal_nonce_high_water,
         terminal: detail.terminal.clone(),
         limit: detail
             .limit

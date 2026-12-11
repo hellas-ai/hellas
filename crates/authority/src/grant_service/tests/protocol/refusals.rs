@@ -18,6 +18,7 @@ enum Case {
     TlsRoots,
     Headers,
     Paused,
+    StaleNonce,
 }
 struct RefusalWorld {
     world: TestService,
@@ -49,6 +50,13 @@ impl Case {
             )
             .build()
             .await;
+        if self == Self::StaleNonce {
+            // A previous home of this client took nonce 2.
+            let taken = node.proposal(FRIEND, ids::ALLOWANCE, 2);
+            node.accept(FRIEND, ids::FRIEND_GRANT, &taken)
+                .await
+                .unwrap();
+        }
         let mut request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
         if self == Self::StaleRevision {
             let mut definition = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
@@ -183,6 +191,7 @@ async fn grant_refusals_preserve_the_typed_reason() {
         (Case::TlsRoots, C::Tls),
         (Case::Headers, C::Headers),
         (Case::Paused, C::Paused),
+        (Case::StaleNonce, C::StaleNonce),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let fixture = case.arrange(directory.path()).await;
@@ -199,6 +208,19 @@ async fn grant_refusals_preserve_the_typed_reason() {
                 detail.grant.as_ref().unwrap().current_revision,
                 fixture.revision.0
             );
+        }
+        let Some(accept_work_response::Outcome::Refused(ref detail)) = response.outcome else {
+            panic!("{case:?}: {response:?}")
+        };
+        // Only a stale nonce names the provider's high-water mark, and it is
+        // permanent for these bytes.
+        assert_eq!(
+            detail.grant.as_ref().unwrap().proposal_nonce_high_water,
+            if case == Case::StaleNonce { 2 } else { 0 },
+            "{case:?}"
+        );
+        if case == Case::StaleNonce {
+            assert_eq!(detail.code, WorkRefusalCode::Invalid as i32);
         }
         assert_eq!(refusal(response), expected, "{case:?}");
         assert_eq!(fixture.backend.calls.load(Ordering::SeqCst), 0, "{case:?}");

@@ -90,6 +90,15 @@ pub enum ChannelStateError {
         /// Which field disagreed.
         field: &'static str,
     },
+    /// A proposal nonce at or below the payer's high-water mark. Nonces
+    /// on a channel only move forward, so this nonce can never be accepted.
+    #[error("proposal nonce {nonce} is not above the high-water mark {high_water}")]
+    StaleNonce {
+        /// Nonce the proposal carried.
+        nonce: u64,
+        /// Highest nonce this channel has taken from the payer.
+        high_water: u64,
+    },
     /// The named job has reached its permanent terminal and cannot take
     /// this step. Other jobs on the channel have independent lifecycles.
     #[error("{step} is refused: this channel's one job is {outcome}")]

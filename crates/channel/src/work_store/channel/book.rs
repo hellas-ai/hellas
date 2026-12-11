@@ -158,10 +158,9 @@ impl<F: Funding> JobBook<F> {
         self.refuse_if_terminated(job.work_id, "proposing a job")?;
         let payer = job.authorization.payer();
         let nonce = job.authorization.proposal_nonce();
-        if nonce <= self.proposal_nonce_high_water(payer) {
-            return Err(ChannelStateError::WrongChannel {
-                field: "proposal_nonce",
-            });
+        let high_water = self.proposal_nonce_high_water(payer);
+        if nonce <= high_water {
+            return Err(ChannelStateError::StaleNonce { nonce, high_water });
         }
         if role == Role::Client {
             if self.pending_proposal.is_some() {
