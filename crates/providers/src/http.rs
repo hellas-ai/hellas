@@ -43,6 +43,11 @@ const CHUNK_BYTES: usize = 16 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the response body may go without producing a byte.
 const IDLE: Duration = Duration::from_secs(90);
+/// How long the upstream may take, from the call, to send its final response
+/// head, however many 1xx heads come first.
+const HEAD: Duration = Duration::from_secs(90);
+/// The whole exchange, head and body.
+const TOTAL: Duration = Duration::from_secs(20 * 60);
 
 /// Exact DNS names (not suffixes/wildcards). Empty allows any public host.
 /// Private addresses require an explicit operator opt-in and a nonempty host
@@ -289,12 +294,20 @@ impl HttpFetchProvider {
                 request.body().map_err(|_| fault("invalid HTTP body"))?,
             )))
             .map_err(|_| fault("invalid HTTP request"))?;
-        let deadline = self.context.current() + Duration::from_secs(20 * 60);
+        let deadline = self.context.current() + TOTAL;
         let result = tokio::select! {
             response = client.request(outbound).instrument(trace.span.clone()) => Some(response),
-            () = self.context.sleep_until(deadline) => None,
+            () = self.context.sleep(HEAD) => None,
         };
         let response = match result {
+            // No head means no output: the upstream's failure, which the
+            // outcome table's "unreachable before a head" row pays nothing for.
+            None => {
+                trace.fail("head_timeout");
+                return Err(FetchProviderError::unavailable(
+                    "HTTPS response head timed out",
+                ));
+            }
             Some(Ok(response)) => response,
             Some(Err(error))
                 if std::error::Error::source(&error)
@@ -304,7 +317,7 @@ impl HttpFetchProvider {
                 trace.fail("malformed_response");
                 return Err(fault("malformed HTTP response head"));
             }
-            _ => {
+            Some(Err(_)) => {
                 trace.fail("transport_error");
                 return Err(FetchProviderError::unavailable(
                     "HTTPS transport or certificate verification failed",
