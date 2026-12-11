@@ -74,7 +74,7 @@ postcard = { version = "1", default-features = false, features = [
     "alloc",
 ], optional = true }
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
 ], optional = true }
 serde = { workspace = true, optional = true }
@@ -82,7 +82,7 @@ sha2 = { workspace = true, optional = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
 ], optional = true }
 tokio-stream = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }

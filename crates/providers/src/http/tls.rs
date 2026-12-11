@@ -22,7 +22,7 @@ pub(crate) fn config(settings: &HttpTls) -> Result<rustls::ClientConfig, &'stati
             }
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let chain = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|_| "invalid trust anchors")?;

@@ -65,7 +65,7 @@ iroh-mdns-address-lookup = { workspace = true }
 prost = { version = "0.14" }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
 ] }
 serde = { workspace = true }
@@ -105,13 +105,13 @@ libloading = "0.9"
 rcgen = "0.14"
 reqwest = { workspace = true, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
     "tls12",
 ] }
 sqlx.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "tls12",
 ] }
 tokio-tungstenite.workspace = true

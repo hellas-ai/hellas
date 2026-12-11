@@ -122,12 +122,13 @@ pub fn local_trust(
     roots
         .add(certificate)
         .map_err(|_| invalid("invalid control certificate"))?;
-    let mut tls =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| invalid("TLS 1.3 unavailable"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| invalid("TLS 1.3 unavailable"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![HostControl::ALPN.as_bytes().to_vec()];
     Ok((
         Arc::new(tls),
@@ -153,13 +154,14 @@ pub fn server_tls(
     certificate: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
 ) -> io::Result<Arc<ServerConfig>> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| invalid("TLS 1.3 unavailable"))?
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key.into())
-            .map_err(|_| invalid("invalid control TLS identity"))?;
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| invalid("TLS 1.3 unavailable"))?
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate], key.into())
+    .map_err(|_| invalid("invalid control TLS identity"))?;
     config.alpn_protocols = vec![HostControl::ALPN.as_bytes().to_vec()];
     Ok(Arc::new(config))
 }

@@ -159,7 +159,7 @@ fn tls_configs_with_versions(
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut server = rustls::ServerConfig::builder_with_provider(crypto.clone())
         .with_protocol_versions(versions)
         .unwrap()
