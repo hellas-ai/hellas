@@ -58,7 +58,6 @@ fn route(mock: &Mock, path: &str, method: &str) -> Route {
 /// The operation a paid offer signs, with the exact queries this test sends.
 fn signed_operation() -> hellas_fetch::resource::Operation {
     let queries = [
-        format!("bytes={}", LIMIT - 1),
         format!("bytes={LIMIT}"),
         format!("bytes={}&length", LIMIT + 1),
         format!("bytes={}", LIMIT + 1),
@@ -77,14 +76,17 @@ enum ExpectedResponse {
     OversizedChunked,
 }
 
+/// End to end, a response of exactly the bound is delivered and paid for,
+/// and one byte more is cut by the caller's cap and still paid for, in both
+/// framings. The bound's arithmetic, one under, at and over in both
+/// framings, is unit tested where it is enforced: in hellas-providers
+/// (`the_signed_byte_limit_admits_its_own_size_and_cuts_one_more`).
 #[test]
 fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
-    let limit = LIMIT;
     for (size, expected) in [
-        (limit - 1, ExpectedResponse::Complete),
-        (limit, ExpectedResponse::Complete),
-        (limit + 1, ExpectedResponse::OversizedContentLength),
-        (limit + 1, ExpectedResponse::OversizedChunked),
+        (LIMIT, ExpectedResponse::Complete),
+        (LIMIT + 1, ExpectedResponse::OversizedContentLength),
+        (LIMIT + 1, ExpectedResponse::OversizedChunked),
     ] {
         // Time spent streaming an earlier body must not exhaust the next channel's admission window.
         check_paid_http_response(size, expected);
