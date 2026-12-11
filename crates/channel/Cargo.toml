@@ -25,7 +25,7 @@ futures.workspace = true
 getrandom = "0.4"
 hellas-admission.workspace = true
 hellas-auth.workspace = true
-hellas-fetch.workspace = true
+hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-kernel = { workspace = true, features = ["secp256k1", "webauthn"] }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }

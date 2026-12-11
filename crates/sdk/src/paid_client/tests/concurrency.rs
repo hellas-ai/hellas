@@ -50,7 +50,7 @@ impl WorkBackend for Controlled {
     }
 }
 
-async fn serve_channel(
+pub(super) async fn serve_channel(
     fixture: &PaidFixture,
     endpoint: &Endpoint,
     mount: crate::paid_provider::MountedWork,

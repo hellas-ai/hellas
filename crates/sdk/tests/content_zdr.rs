@@ -271,23 +271,24 @@ fn input_body(input_secret: &str) -> Vec<u8> {
     )
     .unwrap()
 }
-/// The reply as an HTTP head and base64 body chunks.
+/// The reply, a Chat completion with usage so that it pays, as an HTTP head
+/// and base64 body chunks.
 fn http_events(output: &str) -> Vec<hellas_rpc::output::OutputEvent> {
     use base64::Engine as _;
     use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+    let body = serde_json::to_vec(&serde_json::json!({
+        "choices": [{"message": {"content": output}}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+    }))
+    .unwrap();
     std::iter::once(HttpResponseEvent::Head {
         dropped_non_ascii: false,
         status: 200,
-        headers: vec![],
+        headers: vec![("content-type".into(), "application/json".into())],
     })
-    .chain(
-        output
-            .as_bytes()
-            .chunks(16 << 10)
-            .map(|chunk| HttpResponseEvent::Body {
-                base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-            }),
-    )
+    .chain(body.chunks(16 << 10).map(|chunk| HttpResponseEvent::Body {
+        base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+    }))
     .map(|event| OutputEvent::Adaptor(AdaptorEvent::Http(event)))
     .collect()
 }

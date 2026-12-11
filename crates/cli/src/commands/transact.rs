@@ -6,6 +6,7 @@ use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError}
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
 use hellas_rpc::Assurance;
+use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome};
 use hellas_sdk::BackendState;
 use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
@@ -930,12 +931,22 @@ async fn execute(
         if let Some(directory) = evidence {
             save_outputs(directory, job, completed, &provider)?;
         }
-        if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) =
-            &completed.output.outcome
+        let cut = is_cut(job, completed);
+        if let Outcome::Failed(reason) = &completed.output.outcome
+            && !cut
         {
             bail!("work {} failed: {reason:?}", completed.work_id);
         }
-        present(completed, &provider)
+        present(completed, &provider)?;
+        // The caller's cap cut a response it still pays for: the prefix is
+        // delivered above, and the exit status says it is incomplete.
+        if cut {
+            bail!(
+                "work {}: the response was cut by the response cap you signed; its delivered prefix is the output",
+                completed.work_id
+            );
+        }
+        Ok(())
     };
     let completed = executor
         .run(
@@ -1244,10 +1255,24 @@ fn is_https(job: &Job) -> bool {
     matches!(job.input(), JobInput::Fetch { .. })
 }
 
+/// A Fetch response the caller's signed cap cut off after its head.
+fn is_cut(job: &Job, completed: &Completed) -> bool {
+    is_https(job) && completed.output.outcome == Outcome::Failed(FailureReason::CallerLimit)
+}
+
 fn http_body(job: &Job, completed: &Completed) -> super::CliResult<Vec<u8>> {
     let JobInput::Fetch { request, .. } = job.input() else {
         bail!("not an HTTPS Fetch job");
     };
+    if is_cut(job, completed) {
+        let mut body = Vec::new();
+        for event in hellas_rpc::protocol::invocation::fetch::http_events(&completed.output)? {
+            if let hellas_fetch::http::HttpResponseEvent::Body { base64 } = event? {
+                body.extend(hellas_fetch::http::decode_base64(&base64)?);
+            }
+        }
+        return Ok(body);
+    }
     let request = hellas_fetch::http::HttpFetchRequest::decode(request)?;
     let output = hellas_rpc::protocol::invocation::fetch::decode_output(
         &completed.output,

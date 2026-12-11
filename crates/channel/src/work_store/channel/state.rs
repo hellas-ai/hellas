@@ -104,7 +104,7 @@ impl Channel<PaymentFunding> {
             transcript,
             usize::try_from(facts.max_spool_bytes).unwrap_or(usize::MAX),
         )?;
-        if crate::job::admitted_terminal_result(
+        if crate::job::paid_admitted_result(
             &crate::job::WorkContext::paid(&self.funding.channel, job.authorization.worker),
             job.work_id,
             &policy,

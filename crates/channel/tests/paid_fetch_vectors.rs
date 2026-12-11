@@ -875,3 +875,126 @@ fn route_policy_refusals() {
     );
     assert_eq!(shuffled, sorted);
 }
+
+/// A paid Responses operation sold by a credentialed resource.
+fn responses_policy() -> InvocationPolicy {
+    let mut operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/responses",
+        hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+            max_output_tokens: 64,
+        },
+        4096,
+    );
+    operation.replace = vec!["authorization".into()];
+    operation.max_response_bytes = 4096;
+    let mut policy = fetch_policy();
+    let Admission::Fetch { admission } = &mut policy.admissions[0] else {
+        unreachable!()
+    };
+    admission.resource = Some(Box::new(invocation_fetch::SharedResource {
+        resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"responses")),
+        terms: hellas_fetch::HttpResource {
+            origin: "https://api.openai.com".into(),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            operations: vec![operation],
+        },
+    }));
+    policy
+}
+
+/// The fixed price is paid exactly when the outcome classifier's row pays:
+/// a completed response with usage and a buyer's own 400 pay; a
+/// credential refusal, a rate limit, a server error and an exhausted
+/// account pay nothing, though each is a well-framed signed HTTP response.
+#[test]
+fn a_paid_fetch_pays_the_fixed_price_only_when_its_outcome_row_pays() {
+    use base64::Engine as _;
+    let policy = responses_policy();
+    let Admission::Fetch { admission } = &policy.admissions[0] else {
+        unreachable!()
+    };
+    let resource = admission.resource.as_ref().unwrap().resource;
+    let body = br#"{"model":"gpt-5.2","input":"paid fetch","max_output_tokens":16,"store":false}"#;
+    let request = hellas_fetch::http::HttpFetchRequest {
+        url: "https://api.openai.com/v1/responses".into(),
+        method: "POST".into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("accept-encoding".into(), "identity".into()),
+        ],
+        body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        }),
+        max_response_bytes: 4096,
+    };
+    let events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource,
+            operation: 0,
+        },
+        SERVICE,
+        METHOD,
+        &serde_json::to_vec(&request).unwrap(),
+        environment().manifest_id(),
+        Assurance::ProducerSigned,
+        &caller_key(),
+        Retention::Ephemeral,
+    )
+    .unwrap();
+    let input = prepare(&events, &policy);
+    let authorization = propose(&channel(), &policy, &input);
+    for (status, response, payable) in [
+        (
+            200,
+            r#"{"status":"completed","usage":{"input_tokens":3,"output_tokens":2}}"#,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":{"code":"invalid_value","message":"bad"}}"#,
+            true,
+        ),
+        (401, r#"{"error":{"code":"invalid_api_key"}}"#, false),
+        (429, r#"{"error":{"code":"rate_limit_exceeded"}}"#, false),
+        (500, r#"{"error":{"code":"server_error"}}"#, false),
+        (402, r#"{"error":{"message":"payment required"}}"#, false),
+        (429, r#"{"error":{"code":"insufficient_quota"}}"#, false),
+    ] {
+        let head = encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+            HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+            },
+        )))
+        .unwrap();
+        let transcript =
+            invocation_fetch::output(&[head, event_payload(response)], &terminal_payload())
+                .unwrap()
+                .sign(&input.request, &producer_key(), 4096)
+                .unwrap();
+        let result =
+            job::paid_terminal_result(&channel(), &authorization, &policy, &input, &transcript)
+                .unwrap();
+        assert_eq!(
+            result.outcome,
+            if payable {
+                WorkResultOutcome::Finished
+            } else {
+                WorkResultOutcome::Failed
+            },
+            "{status} {response}"
+        );
+        let payment = next_payment(&channel(), &authorization, &result, 0);
+        assert_eq!(
+            payment.map(|(certificate, _)| certificate.cumulative).ok(),
+            payable.then_some(fixed_price()),
+            "{status} {response}"
+        );
+    }
+}

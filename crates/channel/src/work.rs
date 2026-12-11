@@ -950,7 +950,7 @@ impl PaidEndpoint {
         // payment still require a fresh observation.
         let channel = ready.channel();
         let (policy, facts) = self.state().accepted_facts(job, &input)?;
-        let (result, _) = crate::job::admitted_terminal_result(
+        let (result, _) = crate::job::paid_admitted_result(
             &crate::job::WorkContext::paid(channel, authorization.worker),
             work_id,
             &policy,

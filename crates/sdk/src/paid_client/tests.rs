@@ -6,6 +6,7 @@ use hellas_kernel::{BlockHeight, Side};
 use hellas_private::StoreLocation;
 pub(crate) mod concurrency;
 mod offer;
+mod outcome;
 mod recovery;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_rpc::pb::execute::{OpenRequest, OpenResponse, open_response};

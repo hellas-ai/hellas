@@ -410,6 +410,7 @@ pub enum ExecutionResult {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PaidReceipt {
+    /// The job's price, or 0 when its result was retired unpaid.
     pub price: u64,
     pub channel_id: Digest,
     pub setup_id: hellas_channel::model::bundle::SetupId,
@@ -953,10 +954,13 @@ pub(crate) async fn run_paid(
     let result = within(context, deadline, session.pay(collected))
         .await?
         .map_err(committed)?;
-    if let Some(purchase) = purchase {
+    if let Some(purchase) = purchase
+        && result.payable
+    {
         purchase.paid(result.work_id).map_err(committed)?;
     }
     drop(held);
+    let finished = result.payable;
     let completed = paid_completed(result);
     if let Some(attempt) = attempt {
         attempt
@@ -964,7 +968,7 @@ pub(crate) async fn run_paid(
                 completed.work_id,
                 &completed.output,
                 completed.transcript.clone(),
-                true,
+                finished,
                 completed.paid.map(|paid| PaidDelivery {
                     channel_id: paid.channel_id,
                     setup_id: paid.setup_id.to_bytes(),
@@ -983,7 +987,7 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
         transcript: result.transcript.clone(),
         provider_key: result.provider_key,
         paid: Some(PaidReceipt {
-            price: result.job_price,
+            price: if result.payable { result.job_price } else { 0 },
             channel_id: result.channel_id,
             setup_id: result.setup_id,
             settled: None,
@@ -1176,7 +1180,6 @@ impl ExecutionAttempt {
         if receipt.format != WORK_COMPLETION_FORMAT
             || receipt.input != *self.input.as_bytes()
             || receipt.terms != self.terms
-            || (matches!(self.terms, ExecutionTerms::Paid { .. }) && !receipt.finished)
         {
             return Err(ExecutionError::Identity);
         }
@@ -1292,7 +1295,8 @@ impl ExecutionAttempt {
             work_id: Digest::from_bytes(receipt.work),
             provider_key: paid.provider_key,
             paid: Some(PaidReceipt {
-                price,
+                // An unfinished result was retired unpaid.
+                price: if receipt.finished { price } else { 0 },
                 channel_id: paid.channel_id,
                 setup_id,
                 settled: None,

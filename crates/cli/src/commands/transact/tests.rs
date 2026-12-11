@@ -469,6 +469,75 @@ fn fetch_body_and_headers_are_bounded_and_validated_before_signing() {
     );
 }
 
+/// A response the buyer's signed cap cut off is still paid for: its saved
+/// output is the delivered body prefix, not a decode error.
+#[test]
+fn a_capped_response_saves_the_body_prefix_it_paid_for() {
+    use base64::Engine as _;
+    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+    let args = fetch_args(&[]);
+    let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
+        20,
+        hellas_rpc::FetchContract::http().unwrap(),
+        "http".into(),
+        "request".into(),
+        serde_json::to_vec(&args.request().unwrap()).unwrap(),
+        Assurance::ProducerSigned,
+    )
+    .unwrap();
+    let event = |event| {
+        hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+            event,
+        )))
+        .unwrap()
+    };
+    let chunk = |bytes: &[u8]| {
+        event(HttpResponseEvent::Body {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    };
+    let head = event(HttpResponseEvent::Head {
+        dropped_non_ascii: false,
+        status: 200,
+        headers: vec![("content-type".into(), "text/plain".into())],
+    });
+    let terminal =
+        hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap();
+    let mut output = hellas_rpc::protocol::invocation::fetch::output(
+        &[head, chunk(b"first "), chunk(b"second")],
+        &terminal,
+    )
+    .unwrap();
+    output.outcome = Outcome::Failed(FailureReason::CallerLimit);
+    let completed = Completed {
+        transcript: vec![],
+        output,
+        work_id: hellas_auth::Digest::from_bytes([4; 32]),
+        provider_key: ProducerSigningKey::from_secret_bytes([8; 32])
+            .unwrap()
+            .public_key(),
+        paid: Some(hellas_sdk::execution::PaidReceipt {
+            price: 20,
+            channel_id: hellas_auth::Digest::from_bytes([3; 32]),
+            setup_id: hellas_channel::model::bundle::SetupId::from_bytes([1; 32]),
+            settled: None,
+        }),
+        live: None,
+    };
+    assert!(is_cut(&job, &completed));
+    let directory = tempfile::tempdir().unwrap();
+    save_outputs(directory.path(), &job, &completed, &provider()).unwrap();
+    assert_eq!(
+        std::fs::read(directory.path().join("output-0000")).unwrap(),
+        b"first second"
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["paid"], 20);
+}
+
 #[test]
 fn output_claims_only_provider_signature_and_job_binding() {
     let args = fetch_args(&[]);

@@ -206,14 +206,16 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     use hellas_channel::model::work::WorkResultOutcome;
                     use hellas_channel::work_store::TerminalOutcome;
 
-                    let paid = expected == ExpectedResponse::Complete;
+                    // An oversized response signs its sanitised head before
+                    // the caller's limit cuts it (outcome row 6), so every
+                    // case pays the fixed price.
                     assert_eq!(state.jobs().count() + state.terminals().count(), 1);
                     assert_eq!(
                         state
                             .terminals()
                             .filter(|job| matches!(job.outcome, TerminalOutcome::Certified { .. }))
                             .count(),
-                        usize::from(paid),
+                        1,
                     );
                     // A broken response body may leave a live reservation until
                     // the signed deadline. It cannot leave a successful result.
@@ -223,7 +225,7 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     }));
                     assert_eq!(
                         state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                        if paid { PRICE } else { 0 }
+                        PRICE
                     );
                 })
                 .await

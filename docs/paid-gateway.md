@@ -319,7 +319,13 @@ The provider reserves delivery credit before streaming signed output prefixes.
 The gateway verifies each prefix as it arrives, then authenticates and journals
 the complete result and obtains the provider's durable payment acknowledgement
 before reporting completion. One open subscription replaces repeated result
-polls. Payment is an accumulating channel certificate. An established, healthy
+polls. Payment is an accumulating channel certificate. A paid Fetch result is
+payable when its row in the outcome table (`crates/fetch/src/outcome.md`) pays
+usage or a request fee; it then pays the job's fixed price. A row that pays
+zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
+job unpaid. The caller still receives the provider-signed response. Both ends
+and journal replay derive this from the signed exchange, never from the HTTP
+status alone. An established, healthy
 channel performs no validator RPCs on its request or streaming paths. Requests
 use local credit checks, signatures and journal commits. Channels settle through
 the existing close protocol; nothing refills them automatically.
