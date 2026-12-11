@@ -74,3 +74,28 @@ cargo run -- \
   chain query --rpc "$RPC" coins-by-owner --owner "$SIDE_B_OWNER"
 ```
 
+
+## Wire protocol: closing connections
+
+Chain RPC runs over a multiplexed connection, one stream per call. Each stream
+ends with a status code: gRPC's canonical codes 0–16, plus `Refused` (17).
+
+A server that is closing a connection stops accepting calls, but the
+connection stays up until its in-flight streams finish. Any call that arrives
+in that window gets a Reset with `Refused`, like HTTP/2's `REFUSED_STREAM`.
+`Refused` means the call was never dispatched and the connection will open no
+more streams. It is different from `Cancelled`, which a live handler sends
+after a call has reached it, and from `Unavailable`, which handlers return for
+their own state.
+
+How the light client handles a refused call:
+
+- It treats a refusal the same as a closed connection. It makes the call once
+  more on a fresh connection, which is safe because nothing ran.
+- A finalized-block read that is refused does not fail. It waits until its
+  subscription moves to another configured validator, then reads there.
+- `Cancelled` from a live handler is still returned as an error.
+
+A peer that predates `Refused` cannot decode the code, so it drops the Reset.
+Its call then fails when the connection closes, as it would after any other
+close.

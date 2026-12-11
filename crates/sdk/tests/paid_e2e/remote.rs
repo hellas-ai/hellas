@@ -188,6 +188,20 @@ impl hellas_chain::LightClient for Source {
     }
 }
 
+/// Counts a connection as served until its serve ends or is cancelled.
+struct Serving(tokio::sync::watch::Sender<usize>);
+impl Serving {
+    fn enter(count: tokio::sync::watch::Sender<usize>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count)
+    }
+}
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// Source selection that gives up `budget` from now.
 pub(super) async fn connect_within(
     config: &WorkConfig,
@@ -205,6 +219,10 @@ pub(super) struct Relays {
     pub urls: Vec<String>,
     disconnect: tokio::sync::watch::Sender<u64>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    closing: hellas_chain::test_support::closing::Closing,
+    /// Connections accepted so far, and connections still being served.
+    accepted: tokio::sync::watch::Sender<usize>,
+    serving: tokio::sync::watch::Sender<usize>,
 }
 impl Relays {
     pub async fn start(devnet: &Devnet) -> Self {
@@ -231,6 +249,9 @@ impl Relays {
             observation_gate: Default::default(),
         };
         let (disconnect, _) = tokio::sync::watch::channel(0);
+        let closing = hellas_chain::test_support::closing::Closing::default();
+        let accepted = tokio::sync::watch::channel(0).0;
+        let serving = tokio::sync::watch::channel(0).0;
         let mut urls = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..6 {
@@ -243,6 +264,8 @@ impl Relays {
             );
             let source = source.clone();
             let disconnect = disconnect.clone();
+            let (closing, accepted_count, serving) =
+                (closing.clone(), accepted.clone(), serving.clone());
             let mut stop = disconnect.subscribe();
             tasks.push(tokio::spawn(async move {
                 let mut connections = tokio::task::JoinSet::new();
@@ -254,12 +277,15 @@ impl Relays {
                         accepted = listener.accept() => {
                             let (stream, _) = accepted.unwrap();
                             source.connections.fetch_add(1, Ordering::SeqCst);
+                            accepted_count.send_modify(|count| *count += 1);
                             let service = service.clone();
                             let mut disconnect = disconnect.subscribe();
+                            let (closing, serving) = (closing.clone(), serving.clone());
                             connections.spawn(async move {
                                 let serve = async {
                                     let ws = tokio_tungstenite::accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config())).await.unwrap();
-                                    let transport = hellas_wire::ws::accept_upgraded(ws, None).unwrap();
+                                    let transport = closing.wrap(hellas_wire::ws::accept_upgraded(ws, None).unwrap());
+                                    let _serving = Serving::enter(serving);
                                     let _ = hellas_chain::serve_light_client_transport(transport, service).await;
                                 };
                                 tokio::select! { () = serve => {}, _ = disconnect.changed() => {} }
@@ -275,9 +301,36 @@ impl Relays {
             urls,
             disconnect,
             tasks,
+            closing,
+            accepted,
+            serving,
         }
     }
+    /// Every connection stops accepting calls, as a relay tearing down does,
+    /// while a stream of its own keeps each carrier up until
+    /// [`Relays::release`]. Returns once no connection is still serving.
+    pub async fn stop_accepting(&self) {
+        self.closing.close();
+        let mut serving = self.serving.subscribe();
+        serving.wait_for(|count| *count == 0).await.unwrap();
+    }
+    /// Let the carriers held open by [`Relays::stop_accepting`] end.
+    pub fn release(&self) {
+        self.closing.release();
+    }
+    /// Completes once more than `count` connections have been accepted.
+    pub async fn accepted_more_than(&self, count: usize) {
+        let mut accepted = self.accepted.subscribe();
+        accepted
+            .wait_for(|accepted| *accepted > count)
+            .await
+            .unwrap();
+    }
+    pub fn accepted(&self) -> usize {
+        *self.accepted.borrow()
+    }
     pub async fn shutdown(&mut self) {
+        self.closing.release();
         self.disconnect.send_replace(u64::MAX);
         for task in self.tasks.drain(..) {
             task.await.unwrap();
@@ -455,6 +508,84 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
         ));
         assert!(client.needs_finalized_source());
         behind.shutdown().await;
+        devnet.shutdown().await;
+    });
+}
+
+/// A relay tearing a connection down stops accepting calls while the
+/// connection's last stream still holds its carrier up. A finalized read that
+/// reaches it then is refused: nothing ran, the carrier is ending, and a fresh
+/// connection to the same relay is refused too. The read must not fail. It
+/// waits for its subscription to move to another source, which happens when
+/// the refusing carrier ends, and reads there.
+///
+/// No timer decides anything here: the relay lets its carriers end only once
+/// the client has come back for a fresh connection, which it does only after
+/// the refusal.
+#[test]
+fn a_read_refused_by_a_closing_source_moves_with_its_subscription() {
+    run(|runtime| async move {
+        let root = tempfile::tempdir().unwrap();
+        let mut devnet = Devnet::start(
+            runtime,
+            DevnetConfig {
+                name: "sdk_refused_read",
+                owners: vec![],
+                full_nodes: 0,
+            },
+        )
+        .await;
+        devnet.seal().await;
+        let mut closing = Relays::start(&devnet).await;
+        let mut current = Relays::start(&devnet).await;
+        let mut config = work_config(&devnet, root.path().join("journal"));
+        config.chain = config
+            .chain
+            .with_validators(vec![closing.urls[0].clone()])
+            .unwrap();
+        let client = connect_within(&config, HANG_GUARD, 0)
+            .await
+            .unwrap()
+            .with_validators(&[closing.urls[0].clone(), current.urls[0].clone()]);
+        let reader = client.clone();
+        let mut blocks = client.finalized_blocks().await.unwrap();
+        let floor = reader.get_latest_block().await.unwrap().unwrap().height;
+        assert_eq!(
+            current.accepted(),
+            0,
+            "the client starts on the closing relay"
+        );
+
+        closing.stop_accepting().await;
+        let before = closing.accepted();
+        let read = blocks.read(|| reader.get_latest_block());
+        tokio::pin!(read);
+        let came_back = async {
+            closing.accepted_more_than(before).await;
+            closing.release();
+            std::future::pending::<()>().await
+        };
+        let resumed = tokio::select! {
+            result = &mut read => result,
+            () = came_back => unreachable!(),
+        };
+        let resumed = resumed
+            .expect("a refused read follows its subscription to another source")
+            .unwrap();
+        assert!(resumed.height >= floor);
+        assert!(
+            current.accepted() > 0,
+            "the read was answered by the other source"
+        );
+        assert!(!client.needs_finalized_source());
+        assert_eq!(
+            reader.get_latest_block().await.unwrap().unwrap().height,
+            resumed.height,
+            "later calls go to the new source"
+        );
+
+        closing.shutdown().await;
+        current.shutdown().await;
         devnet.shutdown().await;
     });
 }

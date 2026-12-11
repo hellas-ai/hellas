@@ -561,6 +561,57 @@ async fn a_call_after_the_server_closes_the_connection_succeeds_on_a_fresh_conne
     server.abort();
 }
 
+/// A server tearing a connection down refuses calls that reach it after its
+/// acceptor has ended, while a handler still holds the carrier up. The call
+/// never ran, so the client makes it once more on a fresh connection instead
+/// of failing it.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_call_refused_by_a_closing_connection_runs_on_a_fresh_one() {
+    use crate::test_support::closing::Closing;
+    use crate::{LightClient as _, client::RemoteLightClient};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (activity_tx, _activity_rx) = broadcast::channel(8);
+    let service = LightClientRpc::new(MempoolClient::default(), activity_tx, context());
+    let closing = Closing::default();
+    let (stopped, served) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn({
+        let closing = closing.clone();
+        async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config()))
+                .await
+                .unwrap();
+            let transport = hellas_wire::ws::accept_upgraded(ws, None).unwrap();
+            serve_light_client_transport(closing.wrap(transport), service.clone())
+                .await
+                .unwrap();
+            stopped.send(()).unwrap();
+            let mut connections = JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                connections.spawn(serve_connection(stream, service.clone()));
+            }
+        }
+    });
+    let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
+        .await
+        .unwrap();
+    assert_eq!(client.get_validators().await.unwrap(), ["validator-a"]);
+
+    closing.close();
+    served.await.unwrap();
+    let validators = client
+        .get_validators()
+        .await
+        .expect("a call the closing connection refused runs on a fresh one");
+    assert_eq!(validators, ["validator-a"]);
+    closing.release();
+    server.abort();
+}
+
 #[test]
 fn activity_event_contains_validator_observation_timestamp() {
     let event = activity_to_proto(

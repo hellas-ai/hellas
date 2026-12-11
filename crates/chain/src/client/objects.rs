@@ -35,11 +35,16 @@ pub(super) async fn read(
     let keys = key_set(keys)?;
     let source = client.sources.connection();
     let response = source
-        .client()
-        .await?
-        .get_object_proofs(request(&keys, owner))
-        .await
-        .map_err(QueryError::from)?;
+        .call(|client| {
+            let request = request(&keys, owner);
+            async move {
+                client
+                    .get_object_proofs(request)
+                    .await
+                    .map_err(QueryError::from)
+            }
+        })
+        .await?;
     if response.block.is_none() {
         return Ok(None);
     }
@@ -114,11 +119,11 @@ impl TrustedReader {
     ) -> Result<Option<ObjectSnapshot>, QueryError> {
         let response = self
             .connection
-            .client()
-            .await?
-            .get_objects(request(&keys, owner))
-            .await
-            .map_err(QueryError::from)?;
+            .call(|client| {
+                let request = request(&keys, owner);
+                async move { client.get_objects(request).await.map_err(QueryError::from) }
+            })
+            .await?;
         let Some(snapshot) = response.snapshot else {
             return Ok(None);
         };

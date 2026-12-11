@@ -2,4 +2,5 @@
 //! the `test-support` feature. Nothing here is reachable from a build
 //! without that feature.
 
+pub mod closing;
 pub mod devnet;
