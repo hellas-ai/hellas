@@ -6,6 +6,7 @@ use crate::dialect::Dialect;
 use crate::resource::{FeeBearingTool, Fixed, HeaderRule, HeaderValues, Operation, TemplateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// The Messages API version a generation or listing profile pins.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -159,7 +160,12 @@ impl Profile {
     }
 
     /// Checks a generation request's signed body and returns its output cap.
-    pub(crate) fn check(&self, request: &Map<String, Value>) -> Result<u64, TemplateError> {
+    /// `betas` are the features its `anthropic-beta` header names.
+    pub(crate) fn check(
+        &self,
+        request: &Map<String, Value>,
+        betas: &BTreeSet<&str>,
+    ) -> Result<u64, TemplateError> {
         let (Some(dialect), Some(max)) = (self.dialect(), self.max_output_tokens()) else {
             return Ok(0);
         };
@@ -171,7 +177,7 @@ impl Profile {
                 check_responses_tools(request)?;
             }
             Dialect::AnthropicMessages => {
-                check_messages_state(request).map_err(TemplateError::Fixed)?;
+                check_messages_state(request, betas).map_err(TemplateError::Fixed)?;
                 check_messages_tools(request)?;
             }
             Dialect::OpenaiChat => {
@@ -246,14 +252,18 @@ impl Profile {
     /// the request names none, an unstored Responses request, and usage on a
     /// streamed Chat request.
     #[cfg(feature = "compression")]
-    pub(crate) fn prepare(&self, body: &[u8]) -> Result<Vec<u8>, TemplateError> {
+    pub(crate) fn prepare(
+        &self,
+        body: &[u8],
+        betas: &BTreeSet<&str>,
+    ) -> Result<Vec<u8>, TemplateError> {
         let (Some(dialect), Some(max)) = (self.dialect(), self.max_output_tokens()) else {
             return Ok(body.to_vec());
         };
         let mut value = crate::json::unique_json(body).map_err(|_| TemplateError::Malformed)?;
         let object = value.as_object_mut().ok_or(TemplateError::Malformed)?;
         // Preserve the signed representation when preparation changes no fields.
-        if self.check(object).is_ok() {
+        if self.check(object, betas).is_ok() {
             return Ok(body.to_vec());
         }
         let field = dialect.cap_field();
@@ -404,16 +414,38 @@ const MESSAGES_FIELDS: &[&str] = &[
     "output_config",
 ];
 
-/// Refuses a Messages field outside [`MESSAGES_FIELDS`], and a content block
-/// that names a file held by the owner's workspace. Only content blocks are
-/// read, so a caller's tool schemas and tool inputs pass whatever their
-/// property names.
-fn check_messages_state(request: &Map<String, Value>) -> Result<(), Fixed> {
+/// Each beta a Messages request may name, with the top-level fields it
+/// unlocks. From `anthropic/types/beta/message_create_params.py`
+/// (`context_management`) and `anthropic/types/anthropic_beta_param.py`
+/// (`context-management-2025-06-27`).
+const BETA_FIELDS: &[(&str, &[&str])] =
+    &[("context-management-2025-06-27", &["context_management"])];
+
+/// Refuses a Messages field outside [`MESSAGES_FIELDS`] and the fields of
+/// the betas the request names, a cache lifetime other than the default, and
+/// a content block that names a file held by the owner's workspace. Only
+/// content blocks and tool definitions are read, so a caller's tool schemas
+/// and tool inputs pass whatever their property names.
+fn check_messages_state(request: &Map<String, Value>, betas: &BTreeSet<&str>) -> Result<(), Fixed> {
+    let unlocked = |key: &str| {
+        BETA_FIELDS
+            .iter()
+            .any(|(beta, fields)| betas.contains(beta) && fields.contains(&key))
+    };
     if request
         .keys()
-        .any(|key| !MESSAGES_FIELDS.contains(&key.as_str()))
+        .any(|key| !MESSAGES_FIELDS.contains(&key.as_str()) && !unlocked(key))
     {
         return Err(Fixed::Field);
+    }
+    cache_ttl(request.get("cache_control"))?;
+    for tool in request
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        cache_ttl(tool.get("cache_control"))?;
     }
     let messages = request.get("messages").and_then(Value::as_array);
     for content in messages
@@ -422,21 +454,32 @@ fn check_messages_state(request: &Map<String, Value>) -> Result<(), Fixed> {
         .filter_map(|message| message.get("content"))
         .chain(request.get("system"))
     {
-        held_in_content(content)?;
+        check_content(content)?;
     }
     Ok(())
+}
+
+/// Admits only the default 5-minute cache lifetime.
+// PR3: rate 1-hour cache writes separately, then admit "1h".
+fn cache_ttl(control: Option<&Value>) -> Result<(), Fixed> {
+    match control.and_then(|c| c.get("ttl")) {
+        None => Ok(()),
+        Some(ttl) if ttl.as_str() == Some("5m") => Ok(()),
+        Some(_) => Err(Fixed::CacheTtl),
+    }
 }
 
 /// Content is a string, one block or a list of blocks. A block nests more
 /// in its `content` (tool and server tool results, a content document) and
 /// its `source`. Any `file` source or `file_id` names a workspace file: an
 /// image or document source, a container upload or a code execution output.
-fn held_in_content(content: &Value) -> Result<(), Fixed> {
+fn check_content(content: &Value) -> Result<(), Fixed> {
     let block = match content {
-        Value::Array(blocks) => return blocks.iter().try_for_each(held_in_content),
+        Value::Array(blocks) => return blocks.iter().try_for_each(check_content),
         Value::Object(block) => block,
         _ => return Ok(()),
     };
+    cache_ttl(block.get("cache_control"))?;
     let source = block
         .get("source")
         .and_then(|s| s.get("type"))
@@ -447,7 +490,7 @@ fn held_in_content(content: &Value) -> Result<(), Fixed> {
     ["content", "source"]
         .into_iter()
         .filter_map(|key| block.get(key))
-        .try_for_each(held_in_content)
+        .try_for_each(check_content)
 }
 
 /// Tool types that are token-priced regardless of their settings. The shell
@@ -515,11 +558,26 @@ fn check_tools(tools: &[Value]) -> Result<(), TemplateError> {
     Ok(())
 }
 
-/// Admits only client tools: the caller's own (no type, or `custom`) and the
-/// versioned Anthropic-defined client tools, which run on the caller's side.
-/// Every server tool runs in the owner's account and is refused.
+/// The Anthropic-defined tools that run on the caller's side, by exact
+/// versioned type, from `anthropic/types/tool_union_param.py`. `wait_20261101`
+/// is one: "The API does not wait ... answer the `wait` call with a
+/// `tool_result` of its own" (`wait_tool_20261101_param.py`).
+/// `browser_toolset_20260801` is not documented as running on either side,
+/// so it is refused.
+const CLIENT_TOOLS: &[&str] = &[
+    "bash_20250124",
+    "text_editor_20250124",
+    "text_editor_20250429",
+    "text_editor_20250728",
+    "memory_20250818",
+    "computer_toolset_20260801",
+    "wait_20261101",
+];
+
+/// Admits only client tools: the caller's own (no type, or `custom`) and
+/// [`CLIENT_TOOLS`]. Every server tool runs in the owner's account and is
+/// refused.
 fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateError> {
-    const CLIENT: &[&str] = &["bash_", "text_editor_", "computer_", "memory_"];
     for tool in request
         .get("tools")
         .and_then(Value::as_array)
@@ -528,7 +586,7 @@ fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateErro
     {
         let fee = match tool.get("type").and_then(Value::as_str) {
             None | Some("custom") => continue,
-            Some(kind) if CLIENT.iter().any(|p| kind.starts_with(p)) => continue,
+            Some(kind) if CLIENT_TOOLS.contains(&kind) => continue,
             Some(kind) if kind.starts_with("web_search_") => FeeBearingTool::WebSearch,
             Some(kind) if kind.starts_with("code_execution_") => FeeBearingTool::CodeExecution,
             Some(kind)
@@ -596,7 +654,7 @@ mod tests {
     use serde_json::json;
 
     fn check(profile: &Profile, body: &Value) -> Result<u64, TemplateError> {
-        profile.check(body.as_object().unwrap())
+        profile.check(body.as_object().unwrap(), &BTreeSet::new())
     }
 
     #[test]

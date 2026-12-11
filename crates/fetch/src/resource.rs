@@ -222,6 +222,8 @@ pub enum Fixed {
     AccountTag,
     #[error("request sets a field its profile does not admit")]
     Field,
+    #[error("request asks for a cache lifetime other than the default 5 minutes")]
+    CacheTtl,
 }
 
 impl HttpTls {
@@ -395,7 +397,7 @@ impl HttpResource {
         if let Some(profile) = &operation.profile
             && profile.dialect().is_some()
         {
-            let body = profile.prepare(&candidate.body()?)?;
+            let body = profile.prepare(&candidate.body()?, &betas(&candidate))?;
             candidate.body_base64 = base64::engine::general_purpose::STANDARD.encode(body);
         }
         let selected = self.select(&candidate)?;
@@ -661,7 +663,7 @@ impl Operation {
         let cap = self
             .profile
             .as_ref()
-            .map_or(Ok(0), |profile| profile.check(object))?;
+            .map_or(Ok(0), |profile| profile.check(object, &betas(request)))?;
         Ok((cap, Some(model.to_owned())))
     }
 
@@ -685,6 +687,16 @@ impl Operation {
             None => Ok(false),
         }
     }
+}
+
+/// The features a request's `anthropic-beta` header names.
+fn betas(request: &HttpFetchRequest) -> BTreeSet<&str> {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "anthropic-beta")
+        .find_map(|(_, value)| beta_features(value))
+        .unwrap_or_default()
 }
 
 fn beta_features(value: &str) -> Option<BTreeSet<&str>> {
@@ -1260,8 +1272,26 @@ mod tests {
                 json!({"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}),
                 Ok(4),
             ),
-            (json!({"type":"computer_20250124","name":"computer"}), Ok(4)),
+            (
+                json!({"type":"computer_toolset_20260801","name":"computer"}),
+                Ok(4),
+            ),
             (json!({"type":"memory_20250818","name":"memory"}), Ok(4)),
+            (json!({"type":"wait_20261101","name":"wait"}), Ok(4)),
+            // Exact names: a beta version, an unknown version of a client
+            // tool, and a tool the schema does not place on the caller's side.
+            (
+                json!({"type":"computer_20250124","name":"computer"}),
+                fee(FeeBearingTool::Unrecognised),
+            ),
+            (
+                json!({"type":"bash_20991231","name":"bash"}),
+                fee(FeeBearingTool::Unrecognised),
+            ),
+            (
+                json!({"type":"browser_toolset_20260801","name":"browser"}),
+                fee(FeeBearingTool::Unrecognised),
+            ),
             (
                 json!({"type":"web_fetch_20250910","name":"web_fetch"}),
                 fee(FeeBearingTool::ServerTool),
@@ -1480,6 +1510,114 @@ mod tests {
             ("mcp_servers", json!([])),
         ] {
             assert_eq!(select(key, value.clone()), field, "{key} {value}");
+        }
+    }
+
+    /// A beta's fields are admitted only on a request whose `anthropic-beta`
+    /// header, which the operation must allow, names that beta. Claude Code's
+    /// captured request sets `context_management`.
+    #[test]
+    fn messages_admit_beta_fields_only_with_their_allowed_beta() {
+        const CLAUDE_CODE: &str =
+            include_str!("../../adaptors/tests/fixtures/agents/claude-code-messages.json");
+        const BETAS: &str =
+            "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27";
+        let operation = |betas: Option<&str>| {
+            let mut messages = Operation::profiled(
+                "/v1/messages",
+                Profile::AnthropicMessagesV1 {
+                    max_output_tokens: 128_000,
+                },
+                64 * 1024,
+            );
+            messages.replace = vec!["x-api-key".into()];
+            if let Some(betas) = betas {
+                messages.headers.push(HeaderRule {
+                    name: "anthropic-beta".into(),
+                    required: false,
+                    values: HeaderValues::OneOf(vec![betas.into()]),
+                });
+            }
+            resource(vec![messages])
+        };
+        let select = |terms: &HttpResource, beta: Option<&str>| {
+            let mut headers = vec![
+                json(),
+                ("accept-encoding", "identity"),
+                ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+            ];
+            headers.extend(beta.map(|beta| ("anthropic-beta", beta)));
+            terms
+                .select(&request("/v1/messages", &headers, CLAUDE_CODE))
+                .map(|s| s.output_cap)
+        };
+        let claude_code = operation(Some(BETAS));
+        assert!(claude_code.validate().is_ok());
+        assert_eq!(select(&claude_code, Some(BETAS)), Ok(128_000));
+        let field = Err(TemplateError::Fixed(Fixed::Field));
+        assert_eq!(select(&claude_code, None), field);
+        let plain = operation(None);
+        assert_eq!(select(&plain, None), field);
+        assert_eq!(select(&plain, Some(BETAS)), Err(TemplateError::Headers));
+        let other = operation(Some("claude-code-20250219"));
+        assert_eq!(select(&other, Some("claude-code-20250219")), field);
+    }
+
+    /// Only the default 5-minute cache lifetime is admitted, wherever a
+    /// `cache_control` sits: top level, a tool, a system or message block.
+    #[test]
+    fn messages_refuse_a_cache_lifetime_other_than_five_minutes() {
+        use serde_json::{Value, json};
+        let mut messages = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        messages.replace = vec!["x-api-key".into()];
+        let terms = resource(vec![messages]);
+        let select = |control: Value| {
+            let block = json!({"type":"text","text":"hi","cache_control":control});
+            [
+                json!({"cache_control":control}),
+                json!({"tools":[{"name":"t","input_schema":{},"cache_control":control}]}),
+                json!({"system":[block]}),
+                json!({"messages":[{"role":"user","content":[block]}]}),
+                json!({"messages":[{"role":"user","content":[{"type":"tool_result",
+                    "tool_use_id":"toolu_1","content":[block]}]}]}),
+            ]
+            .map(|extra| {
+                let mut body = json!({"model":"m","max_tokens":4,"messages":[]});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                terms
+                    .select(&request(
+                        "/v1/messages",
+                        &[
+                            json(),
+                            ("accept-encoding", "identity"),
+                            ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+                        ],
+                        &body.to_string(),
+                    ))
+                    .map(|s| s.output_cap)
+            })
+        };
+        for control in [
+            json!({"type":"ephemeral"}),
+            json!({"type":"ephemeral","ttl":"5m"}),
+        ] {
+            assert_eq!(select(control.clone()), [Ok(4); 5], "{control}");
+        }
+        let ttl = Err(TemplateError::Fixed(Fixed::CacheTtl));
+        for control in [
+            json!({"type":"ephemeral","ttl":"1h"}),
+            json!({"type":"ephemeral","ttl":null}),
+            json!({"type":"ephemeral","ttl":300}),
+        ] {
+            assert_eq!(select(control.clone()), [ttl; 5], "{control}");
         }
     }
 

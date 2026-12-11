@@ -275,14 +275,19 @@ and unrecognized tool types, including inside a `namespace` or an
 An `anthropic-messages-v1` request sets only `model`, `messages`,
 `max_tokens`, `system`, `stop_sequences`, `stream`, `temperature`, `top_p`,
 `top_k`, `tools`, `tool_choice`, `metadata`, `thinking`, `cache_control` and
-`output_config`. Any other field is refused, including `container`,
-`diagnostics`, `speed`, `inference_geo`, `service_tier`, `user_profile_id`,
-`workspace_id` and beta fields. A content block with a `file` source or a
-`file_id` names a file in the owner's workspace and is refused. Only client
-tools are admitted: the caller's own and Anthropic's `bash`, `text_editor`,
-`computer` and `memory` tools. Server tools such as web search, web fetch and
-code execution run in the owner's account and are refused, as are
-unrecognized tool types. A caller's tool schemas and inputs and inline
+`output_config`. A beta field is admitted only on a request whose
+`anthropic-beta` header, which the operation must allow, names its beta:
+`context_management` with `context-management-2025-06-27`. Any other field is
+refused, including `container`, `diagnostics`, `speed`, `inference_geo`,
+`service_tier`, `user_profile_id`, `workspace_id` and other beta fields. A
+`cache_control` anywhere in the request may only use the default 5-minute
+lifetime. A content block with a `file` source or a `file_id` names a file in
+the owner's workspace and is refused. Only client tools are admitted, by exact
+type: the caller's own and Anthropic's `bash_20250124`, `text_editor_20250124`,
+`text_editor_20250429`, `text_editor_20250728`, `memory_20250818`,
+`computer_toolset_20260801` and `wait_20261101`. Server tools such as web
+search, web fetch and code execution run in the owner's account and are
+refused, as are other tool types, including other versions. A caller's tool schemas and inputs and inline
 documents and images are not checked for these names.
 
 Every profiled operation requests `accept-encoding: identity`. The outcome
@@ -683,10 +688,8 @@ the rest of its `input_tokens` as input tokens; a missing cached count, or one l
 than the input, charges all input as uncached. An `anthropic-messages` resource reads
 `message_start` and the final `message_delta` of a stream and charges
 `cache_read_input_tokens` as cached input tokens, `cache_creation_input_tokens` as
-cache write tokens and `input_tokens` as input tokens. Its server tools that bill
-more than tokens (web search, code execution) and tool types it does not know are
-refused; tools without a type, `custom` tools and the versioned client tools
-(`bash_*`, `text_editor_*`, `computer_*`, `memory_*`) and `web_fetch_*` are admitted. The request that crosses the limit is served and
+cache write tokens and `input_tokens` as input tokens. Its tools are checked as
+described under profiles: only client tools are admitted. The request that crosses the limit is served and
 charged; requests already in flight when it does are charged too, so a budget can be
 exceeded by at most the input of the requests in flight at that moment (bounded by the
 allowance's concurrency). Exceeding the one-token reservation never quarantines the
