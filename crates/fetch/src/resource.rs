@@ -181,6 +181,8 @@ pub enum FeeBearingTool {
     WebSearch,
     HostedShell,
     CodeExecution,
+    /// A vendor tool that runs in the owner's account, such as web fetch.
+    ServerTool,
     Unrecognised,
 }
 impl std::fmt::Display for FeeBearingTool {
@@ -192,6 +194,7 @@ impl std::fmt::Display for FeeBearingTool {
             Self::WebSearch => "the web search tool",
             Self::HostedShell => "the shell tool without an explicit local environment",
             Self::CodeExecution => "the code execution tool",
+            Self::ServerTool => "a server tool that runs in the owner's vendor account",
             Self::Unrecognised => "an unrecognised built-in tool",
         })
     }
@@ -217,6 +220,8 @@ pub enum Fixed {
     ServiceTier,
     #[error("request tags the owner's vendor account with metadata, a user or a safety identifier")]
     AccountTag,
+    #[error("request sets a field its profile does not admit")]
+    Field,
 }
 
 impl HttpTls {
@@ -1228,8 +1233,9 @@ mod tests {
         }
     }
 
-    /// A metered Messages operation refuses server tools that bill the owner
-    /// more than tokens, and tool types it does not know.
+    /// A metered Messages operation admits only client tools. It refuses
+    /// every server tool, which runs in the owner's account, and tool types
+    /// it does not know.
     #[test]
     fn messages_refuse_fee_bearing_server_tools() {
         use serde_json::json;
@@ -1251,8 +1257,18 @@ mod tests {
             ),
             (json!({"type":"bash_20250124","name":"bash"}), Ok(4)),
             (
-                json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+                json!({"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}),
                 Ok(4),
+            ),
+            (json!({"type":"computer_20250124","name":"computer"}), Ok(4)),
+            (json!({"type":"memory_20250818","name":"memory"}), Ok(4)),
+            (
+                json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+                fee(FeeBearingTool::ServerTool),
+            ),
+            (
+                json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search"}),
+                fee(FeeBearingTool::ServerTool),
             ),
             (
                 json!({"type":"web_search_20250305","name":"web_search"}),
@@ -1362,14 +1378,14 @@ mod tests {
                 ]}]}),
                 held,
             ),
-            (json!({"container":"container_011"}), held),
+            // A `file_id` or a `file` source at any block type.
             (
-                json!({"container":{"skills":[{"type":"custom","skill_id":"skill_011","version":"latest"}]}}),
+                user(json!([{"type":"text","text":"x","file_id":"file_011"}])),
                 held,
             ),
             (
-                json!({"diagnostics":{"previous_message_id":"msg_011"}}),
-                Err(TemplateError::Fixed(Fixed::StoredState)),
+                user(json!([{"type":"search_result","source":file,"title":"t","content":[]}])),
+                held,
             ),
             // Inline documents and images, and the caller's own schema and
             // tool input, name nothing the workspace holds.
@@ -1393,13 +1409,77 @@ mod tests {
                         {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"attach",
                             "input":{"file_id":"file_011","container":"c"}}]},
                         {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}
-                    ],
-                    "diagnostics":{"previous_message_id":null}
+                    ]
                 }),
                 Ok(4),
             ),
         ] {
             assert_eq!(select(extra.clone()), expected, "{extra}");
+        }
+    }
+
+    /// A Messages request sets only fields priced in tokens that name
+    /// nothing the owner's workspace holds.
+    #[test]
+    fn messages_admit_only_listed_fields() {
+        use serde_json::{Value, json};
+        let mut messages = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        messages.replace = vec!["x-api-key".into()];
+        let terms = resource(vec![messages]);
+        let select = |key: &str, value: Value| {
+            let mut body = json!({"model":"m","max_tokens":4,"messages":[]});
+            body.as_object_mut().unwrap().insert(key.into(), value);
+            terms
+                .select(&request(
+                    "/v1/messages",
+                    &[
+                        json(),
+                        ("accept-encoding", "identity"),
+                        ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+                    ],
+                    &body.to_string(),
+                ))
+                .map(|s| s.output_cap)
+        };
+        for (key, value) in [
+            ("system", json!("be brief")),
+            ("stop_sequences", json!(["END"])),
+            ("stream", json!(true)),
+            ("temperature", json!(0.5)),
+            ("top_p", json!(0.9)),
+            ("top_k", json!(5)),
+            ("tools", json!([])),
+            ("tool_choice", json!({"type":"auto"})),
+            ("metadata", json!({"user_id":"session"})),
+            ("thinking", json!({"type":"adaptive"})),
+            ("cache_control", json!({"type":"ephemeral"})),
+            ("output_config", json!({"effort":"low"})),
+        ] {
+            assert_eq!(select(key, value), Ok(4), "{key}");
+        }
+        let field = Err(TemplateError::Fixed(Fixed::Field));
+        for (key, value) in [
+            ("container", json!("container_011")),
+            (
+                "container",
+                json!({"skills":[{"type":"custom","skill_id":"skill_011","version":"latest"}]}),
+            ),
+            ("diagnostics", json!({"previous_message_id":"msg_011"})),
+            ("diagnostics", json!({"previous_message_id":null})),
+            ("speed", json!("fast")),
+            ("inference_geo", json!("us")),
+            ("service_tier", json!("auto")),
+            ("user_profile_id", json!("uprof_011")),
+            ("workspace_id", json!("wrkspc_011")),
+            ("mcp_servers", json!([])),
+        ] {
+            assert_eq!(select(key, value.clone()), field, "{key} {value}");
         }
     }
 

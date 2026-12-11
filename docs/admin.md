@@ -272,13 +272,18 @@ interpreter, file search, a `shell` tool without `"environment":{"type":"local"}
 and unrecognized tool types, including inside a `namespace` or an
 `additional_tools` input item.
 
-An `anthropic-messages-v1` request is refused if it names an object held by the
-owner's workspace: a `file` image or document source, a `container_upload`
-block or code execution output file in any content block, a `container` to
-reuse (by id or with skills), or `diagnostics.previous_message_id`. Server tools
-that bill more than tokens (web search, code execution) and unrecognized tool
-types are refused. A caller's tool schemas and inputs and inline documents and
-images are not checked for these names.
+An `anthropic-messages-v1` request sets only `model`, `messages`,
+`max_tokens`, `system`, `stop_sequences`, `stream`, `temperature`, `top_p`,
+`top_k`, `tools`, `tool_choice`, `metadata`, `thinking`, `cache_control` and
+`output_config`. Any other field is refused, including `container`,
+`diagnostics`, `speed`, `inference_geo`, `service_tier`, `user_profile_id`,
+`workspace_id` and beta fields. A content block with a `file` source or a
+`file_id` names a file in the owner's workspace and is refused. Only client
+tools are admitted: the caller's own and Anthropic's `bash`, `text_editor`,
+`computer` and `memory` tools. Server tools such as web search, web fetch and
+code execution run in the owner's account and are refused, as are
+unrecognized tool types. A caller's tool schemas and inputs and inline
+documents and images are not checked for these names.
 
 Every profiled operation requests `accept-encoding: identity`. The outcome
 classifier never decodes a response: a profiled response in another encoding

@@ -376,23 +376,44 @@ fn check_fixed(request: &Map<String, Value>, require_store: bool) -> Result<(), 
     Ok(())
 }
 
-/// Refuses a Messages request that names an object held by the owner's
-/// workspace under the pinned API version: a container to reuse (by id, or
-/// with its skills), a previous message to compare caching against, and,
-/// in any content block, a `file` image or document source, a
-/// `container_upload` or a code execution output file. Only content blocks
-/// are read, so a caller's tool schemas and tool inputs pass whatever their
+/// The top-level Messages fields a request may set: each is priced in tokens
+/// and names nothing the owner's workspace holds. From
+/// `anthropic/types/message_create_params.py`: `model`, `messages`,
+/// `max_tokens`, `system`, `stop_sequences`, `stream`, `tools`,
+/// `tool_choice`, `metadata` (a tag, which Claude Code sends), `thinking`,
+/// `cache_control` (cache writes are metered) and `output_config` (effort and
+/// output format). `temperature`, `top_p` and `top_k` are sampling settings
+/// the pinned version accepts. Everything else is refused, notably
+/// `container`, `diagnostics`, `inference_geo`, `service_tier`, `speed`,
+/// `user_profile_id`, `workspace_id` and beta fields such as `mcp_servers`.
+const MESSAGES_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "max_tokens",
+    "system",
+    "stop_sequences",
+    "stream",
+    "temperature",
+    "top_p",
+    "top_k",
+    "tools",
+    "tool_choice",
+    "metadata",
+    "thinking",
+    "cache_control",
+    "output_config",
+];
+
+/// Refuses a Messages field outside [`MESSAGES_FIELDS`], and a content block
+/// that names a file held by the owner's workspace. Only content blocks are
+/// read, so a caller's tool schemas and tool inputs pass whatever their
 /// property names.
 fn check_messages_state(request: &Map<String, Value>) -> Result<(), Fixed> {
-    if request.get("container").is_some_and(|v| !v.is_null()) {
-        return Err(Fixed::AccountState);
-    }
     if request
-        .get("diagnostics")
-        .and_then(|d| d.get("previous_message_id"))
-        .is_some_and(|v| !v.is_null())
+        .keys()
+        .any(|key| !MESSAGES_FIELDS.contains(&key.as_str()))
     {
-        return Err(Fixed::StoredState);
+        return Err(Fixed::Field);
     }
     let messages = request.get("messages").and_then(Value::as_array);
     for content in messages
@@ -408,24 +429,19 @@ fn check_messages_state(request: &Map<String, Value>) -> Result<(), Fixed> {
 
 /// Content is a string, one block or a list of blocks. A block nests more
 /// in its `content` (tool and server tool results, a content document) and
-/// its `source`.
+/// its `source`. Any `file` source or `file_id` names a workspace file: an
+/// image or document source, a container upload or a code execution output.
 fn held_in_content(content: &Value) -> Result<(), Fixed> {
     let block = match content {
         Value::Array(blocks) => return blocks.iter().try_for_each(held_in_content),
         Value::Object(block) => block,
         _ => return Ok(()),
     };
-    let kind = block.get("type").and_then(Value::as_str);
     let source = block
         .get("source")
         .and_then(|s| s.get("type"))
         .and_then(Value::as_str);
-    if matches!(kind, Some("image" | "document")) && source == Some("file")
-        || matches!(
-            kind,
-            Some("container_upload" | "code_execution_output" | "bash_code_execution_output")
-        )
-    {
+    if source == Some("file") || block.contains_key("file_id") {
         return Err(Fixed::AccountState);
     }
     ["content", "source"]
@@ -499,18 +515,11 @@ fn check_tools(tools: &[Value]) -> Result<(), TemplateError> {
     Ok(())
 }
 
-/// Refuses a Messages server tool that bills the owner more than tokens, and
-/// any tool type not known to be token-priced. Tools without a type are the
-/// caller's own; the versioned Anthropic-defined client tools run on the
-/// caller's side.
+/// Admits only client tools: the caller's own (no type, or `custom`) and the
+/// versioned Anthropic-defined client tools, which run on the caller's side.
+/// Every server tool runs in the owner's account and is refused.
 fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateError> {
-    const TOKEN_PRICED: &[&str] = &[
-        "bash_",
-        "text_editor_",
-        "computer_",
-        "memory_",
-        "web_fetch_",
-    ];
+    const CLIENT: &[&str] = &["bash_", "text_editor_", "computer_", "memory_"];
     for tool in request
         .get("tools")
         .and_then(Value::as_array)
@@ -519,9 +528,14 @@ fn check_messages_tools(request: &Map<String, Value>) -> Result<(), TemplateErro
     {
         let fee = match tool.get("type").and_then(Value::as_str) {
             None | Some("custom") => continue,
-            Some(kind) if TOKEN_PRICED.iter().any(|p| kind.starts_with(p)) => continue,
+            Some(kind) if CLIENT.iter().any(|p| kind.starts_with(p)) => continue,
             Some(kind) if kind.starts_with("web_search_") => FeeBearingTool::WebSearch,
             Some(kind) if kind.starts_with("code_execution_") => FeeBearingTool::CodeExecution,
+            Some(kind)
+                if kind.starts_with("web_fetch_") || kind.starts_with("tool_search_tool_") =>
+            {
+                FeeBearingTool::ServerTool
+            }
             Some(_) => FeeBearingTool::Unrecognised,
         };
         return Err(TemplateError::FeeBearingTool(fee));
