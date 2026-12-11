@@ -10,6 +10,8 @@ use tower::ServiceExt;
 
 /// A seller that answers every request with one vendor response.
 struct Vendor {
+    status: u16,
+    content_type: &'static str,
     reply: String,
     requests: Mutex<Vec<HttpFetchRequest>>,
 }
@@ -36,8 +38,8 @@ impl crate::WorkExecutionBackend for Vendor {
         let events = vec![
             http(HttpResponseEvent::Head {
                 dropped_non_ascii: true,
-                status: 200,
-                headers: vec![("content-type".into(), "text/event-stream".into())],
+                status: self.status,
+                headers: vec![("content-type".into(), self.content_type.into())],
             }),
             http(HttpResponseEvent::Body {
                 base64: base64::engine::general_purpose::STANDARD.encode(&self.reply),
@@ -123,14 +125,26 @@ async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
 
 /// A seller whose operations accept each of `sellers`' formats in turn.
 async fn formats(sellers: Vec<Seller>, reply: String) -> (axum::Router, Arc<Vendor>) {
-    formats_with(sellers, reply, |_| {}).await
+    formats_with(sellers, reply, |_, _| {}).await
 }
+/// `configure` gets each format's index and route.
 async fn formats_with(
     sellers: Vec<Seller>,
     reply: String,
-    configure: impl Fn(&mut HttpRoute),
+    configure: impl Fn(usize, &mut HttpRoute),
+) -> (axum::Router, Arc<Vendor>) {
+    answered(sellers, 200, "text/event-stream", reply, configure).await
+}
+async fn answered(
+    sellers: Vec<Seller>,
+    status: u16,
+    content_type: &'static str,
+    reply: String,
+    configure: impl Fn(usize, &mut HttpRoute),
 ) -> (axum::Router, Arc<Vendor>) {
     let vendor = Arc::new(Vendor {
+        status,
+        content_type,
         reply,
         requests: Mutex::default(),
     });
@@ -141,9 +155,9 @@ async fn formats_with(
 async fn serve(
     backend: Arc<dyn crate::WorkExecutionBackend>,
     sellers: Vec<Seller>,
-    configure: impl Fn(&mut HttpRoute),
+    configure: impl Fn(usize, &mut HttpRoute),
 ) -> axum::Router {
-    let route = |dialect| {
+    let route = |index, dialect| {
         let upstream = path(dialect);
         let mut route = HttpRoute {
             path: upstream.into(),
@@ -155,7 +169,7 @@ async fn serve(
             models: Some(vec!["m".into()]),
             operation: None,
         };
-        configure(&mut route);
+        configure(index, &mut route);
         route
     };
     let route = crate::test_support::route(Presentation::Http {
@@ -164,11 +178,12 @@ async fn serve(
             HttpTarget {
                 service: "http".into(),
                 method: "request".into(),
-                route: route(sellers[0].dialect),
+                route: route(0, sellers[0].dialect),
                 formats: sellers
                     .into_iter()
-                    .map(|seller| crate::Format {
-                        route: route(seller.dialect),
+                    .enumerate()
+                    .map(|(index, seller)| crate::Format {
+                        route: route(index, seller.dialect),
                         seller,
                     })
                     .collect(),
@@ -561,7 +576,7 @@ async fn same_protocol_preserves_raw_bytes_and_checks_beta_before_dispatch() {
         resource::{HeaderRule, HeaderValues, Operation},
     };
     let dialect = Dialect::AnthropicMessages;
-    let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+    let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |_, route| {
         let mut op = Operation::profiled(
             "/v1/messages",
             Profile::AnthropicMessagesV1 {
@@ -572,7 +587,7 @@ async fn same_protocol_preserves_raw_bytes_and_checks_beta_before_dispatch() {
         op.headers.push(HeaderRule {
             name: "anthropic-beta".into(),
             required: false,
-            values: HeaderValues::OneOf(vec!["allowed".into()]),
+            values: HeaderValues::ListOf(vec!["allowed".into()]),
         });
         route.operation = Some(op);
         route.tls = Some(hellas_fetch::HttpTls {
@@ -634,7 +649,7 @@ async fn failed_translation_tries_the_next_signed_format_before_proposing() {
 async fn messages_clients_reach_openai_operations_with_their_version_header() {
     use hellas_fetch::{profile::Profile, resource::Operation};
     for dialect in [Dialect::OpenaiChat, Dialect::OpenaiResponses] {
-        let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+        let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |_, route| {
             let profile = match dialect {
                 Dialect::OpenaiChat => Profile::OpenaiChatV1 {
                     max_output_tokens: 16,
@@ -763,7 +778,7 @@ async fn a_paid_response_cut_by_the_callers_cap_is_a_client_error() {
                     prefix: prefix.into(),
                 }),
                 vec![seller(dialect)],
-                |_| {},
+                |_, _| {},
             )
         };
 
@@ -814,4 +829,228 @@ async fn a_paid_response_cut_by_the_callers_cap_is_a_client_error() {
             }
         }
     }
+}
+
+/// Codex's second turn echoes its reasoning item with `"content": null`. An
+/// explicit null means the field is absent, so the seller sends the item
+/// without the key, and a typed optional field set to null is left out too.
+#[tokio::test]
+async fn codex_turn_two_sends_its_reasoning_without_null_fields() {
+    let seller = Seller {
+        dialect: Dialect::OpenaiResponses,
+        quirks: [Quirk::NoNamespaces].into(),
+    };
+    let (app, vendor) = app(seller, hello(Dialect::OpenaiResponses)).await;
+    let (status, body) = post(
+        app,
+        "/v1/responses",
+        json!({"model": "m", "include": ["reasoning.encrypted_content"],
+        "tool_choice": null,
+        "tools": [{"type": "namespace", "name": "multi_agent_v1", "description": "agents",
+            "tools": [{"type": "function", "name": "spawn", "parameters": {"type": "object"}}]}],
+        "input": [
+            {"type": "message", "role": "user", "content": "read SPEC.md"},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "content": null,
+                "encrypted_content": "SEALED-1"},
+            {"type": "function_call", "call_id": "call_1", "name": "exec_command",
+                "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "spec"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sent = sent(&vendor, Dialect::OpenaiResponses);
+    assert_eq!(
+        sent["input"][1],
+        json!({"type": "reasoning", "id": "rs_1", "summary": [],
+            "encrypted_content": "SEALED-1"})
+    );
+    assert!(sent.get("tool_choice").is_none(), "{sent}");
+}
+
+/// A vendor's refusal reaches the client in the vendor's words, read from
+/// the same error evidence the outcome classifier reads, whatever its shape.
+#[tokio::test]
+async fn a_vendor_refusal_is_quoted_from_the_classifiers_evidence() {
+    let failed = json!({"type": "response.failed", "response": {"status": "failed",
+        "error": {"code": "server_error", "message": "failed upstream"}}});
+    for (dialect, status, content_type, reply, words) in [
+        (
+            Dialect::OpenaiResponses,
+            400,
+            "application/json",
+            json!({"code": "Client specified an invalid argument",
+                "error": "Could not decode the compaction blob."})
+            .to_string(),
+            "Could not decode the compaction blob.",
+        ),
+        (
+            Dialect::OpenaiChat,
+            400,
+            "application/json",
+            json!({"error": {"message": "bad tool", "type": "invalid_request_error",
+                "code": null}})
+            .to_string(),
+            "bad tool",
+        ),
+        (
+            Dialect::AnthropicMessages,
+            400,
+            "application/json",
+            json!({"type": "error", "error": {"type": "invalid_request_error",
+                "message": "Invalid message role."}})
+            .to_string(),
+            "Invalid message role.",
+        ),
+        (
+            Dialect::AnthropicMessages,
+            529,
+            "text/event-stream",
+            sse(&[
+                json!({"type": "error", "error": {"type": "overloaded_error",
+                "message": "Overloaded"}}),
+            ]),
+            "Overloaded",
+        ),
+        (
+            Dialect::OpenaiResponses,
+            500,
+            "text/event-stream",
+            sse(&[failed]),
+            "failed upstream",
+        ),
+    ] {
+        let (app, _) = answered(
+            vec![seller(dialect)],
+            status,
+            content_type,
+            reply,
+            |_, _| {},
+        )
+        .await;
+        // A client in another protocol: the gateway reads the refusal itself.
+        let client = match dialect {
+            Dialect::OpenaiChat => "/v1/responses",
+            _ => "/v1/chat/completions",
+        };
+        let request = match client {
+            "/v1/responses" => json!({"model": "m", "input": "hi"}),
+            _ => json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+        };
+        let (got, body) = post(app, client, request).await;
+        assert!((400..600).contains(&got), "{dialect:?}: {got} {body}");
+        assert!(
+            body.contains(&format!("seller refused: {words}")),
+            "{dialect:?}: {body}"
+        );
+    }
+}
+
+/// Claude Code puts a `system` entry inside `messages[]`. A vendor whose
+/// Messages operation declares `hoist-system` gets it, in order, at the end
+/// of the top-level `system` blocks; any other keeps it in its place.
+#[tokio::test]
+async fn hoist_system_moves_inner_system_entries_where_the_vendor_declares_it() {
+    let request = json!({"model": "m", "max_tokens": 16,
+    "system": [{"type": "text", "text": "be brief"}],
+    "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "# Environment"},
+        {"role": "user", "content": "again"},
+    ]});
+    let hoisting = Seller {
+        dialect: Dialect::AnthropicMessages,
+        quirks: [Quirk::HoistSystem].into(),
+    };
+    let (hoisted, vendor) = app(hoisting, hello(Dialect::AnthropicMessages)).await;
+    let (status, body) = post(hoisted, "/v1/messages", request.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let upstream = sent(&vendor, Dialect::AnthropicMessages);
+    assert_eq!(
+        upstream["system"],
+        json!([{"type": "text", "text": "be brief"}, {"type": "text", "text": "# Environment"}])
+    );
+    assert_eq!(
+        upstream["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "text", "text": "hi"}, {"type": "text", "text": "again"},
+        ]}])
+    );
+    // Without the quirk, the client's request goes as it came.
+    let (app, vendor) = app(
+        seller(Dialect::AnthropicMessages),
+        hello(Dialect::AnthropicMessages),
+    )
+    .await;
+    assert_eq!(post(app, "/v1/messages", request).await.0, 200);
+    assert_eq!(
+        sent(&vendor, Dialect::AnthropicMessages)["messages"][1]["role"],
+        "system"
+    );
+}
+
+/// When every operation refuses a request, the refusal lists their reasons,
+/// the closest first: the operation at the request's own path that got
+/// furthest, not the last one tried.
+#[tokio::test]
+async fn a_refusal_names_the_closest_operations_reason_first() {
+    use hellas_fetch::{
+        profile::Profile,
+        resource::{HeaderRule, HeaderValues, Operation},
+    };
+    let dialect = Dialect::AnthropicMessages;
+    let (app, vendor) = formats_with(
+        vec![seller(dialect), seller(dialect)],
+        hello(dialect),
+        |index, route| {
+            let mut op = Operation::profiled(
+                "/v1/messages",
+                Profile::AnthropicMessagesV1 {
+                    max_output_tokens: 16,
+                },
+                4096,
+            );
+            if index == 0 {
+                op.queries = vec!["beta=true".into()];
+                op.headers.push(HeaderRule {
+                    name: "anthropic-beta".into(),
+                    required: false,
+                    values: HeaderValues::ListOf(vec!["claude-code-20250219".into()]),
+                });
+            }
+            route.operation = Some(op);
+            route.tls = Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            });
+        },
+    )
+    .await;
+    let request = Request::post("/v1/messages?beta=true")
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "claude-code-20250219,files-api-2025-04-14",
+        )
+        .body(Body::from(
+            json!({"model": "m", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}]})
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    let headers = message
+        .find("/v1/messages?beta=true: ")
+        .unwrap_or_else(|| panic!("{message}"));
+    let query = message
+        .find("/v1/messages: query outside the offered operation")
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(headers < query, "{message}");
+    assert!(vendor.requests.lock().unwrap().is_empty());
 }

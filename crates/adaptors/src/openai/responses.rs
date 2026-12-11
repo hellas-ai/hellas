@@ -13,7 +13,7 @@ use crate::{
     TextChannel, ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor,
     WireResponse, WireStreamEvent,
     json::{
-        optional_array, optional_bool, optional_f32, optional_string, optional_u32,
+        optional_array, optional_bool, optional_f32, optional_string, optional_u32, present,
         provenance_json, required_array, required_string,
     },
 };
@@ -348,9 +348,9 @@ impl ParsedResponseRequest {
             parallel_tool_calls: optional_bool(object, "parallel_tool_calls")?,
             truncation: optional_string(object, "truncation")?,
         };
-        let tool_choice = object.get("tool_choice").cloned();
+        let tool_choice = present(object, "tool_choice").cloned();
         let response_format = response_format_value(object);
-        let reasoning = object.get("reasoning").cloned();
+        let reasoning = present(object, "reasoning").cloned();
         let include = optional_array(object, "include")?.unwrap_or_default();
         let previous_response_id = optional_string(object, "previous_response_id")?;
 
@@ -409,7 +409,7 @@ impl ParsedResponseRequest {
         if let Some(response_format) = &self.response_format {
             canonical.response_format = Some(project_response_format(response_format));
         }
-        if let Some(reasoning) = self.reasoning.as_ref().filter(|r| !r.is_null()) {
+        if let Some(reasoning) = &self.reasoning {
             canonical.reasoning = Some(project_reasoning(reasoning)?);
         }
         let included = |name: &str| self.include.iter().any(|value| value == name);
@@ -446,10 +446,11 @@ fn project_reasoning(value: &JsonValue) -> AdaptorResult<ReasoningOptions> {
 }
 
 fn response_format_value(object: &JsonMap<String, JsonValue>) -> Option<JsonValue> {
-    object
-        .get("text")
-        .and_then(|text| text.get("format").cloned())
-        .or_else(|| object.get("response_format").cloned())
+    present(object, "text")
+        .and_then(JsonValue::as_object)
+        .and_then(|text| present(text, "format"))
+        .or_else(|| present(object, "response_format"))
+        .cloned()
 }
 
 fn project_input(value: &JsonValue) -> AdaptorResult<Input> {
@@ -2458,5 +2459,50 @@ mod tests {
         assert_eq!(output.len(), 2);
         assert_eq!(output[0]["content"][0]["logprobs"], expected_logprobs);
         assert_eq!(output[1], reasoning);
+    }
+
+    /// An explicit null is an absent field: the seller leaves it out of every
+    /// item it forwards untyped, and a typed optional field set to null is
+    /// as if unset.
+    #[test]
+    fn null_fields_are_absent_when_the_seller_encodes() {
+        use crate::seller::{Dialect, Seller};
+        let parsed = adaptor()
+            .parse(raw(
+                json!({"model": "m", "tool_choice": null, "reasoning": null,
+                "text": {"format": null},
+                "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_audio", "input_audio": {"data": "x"}, "detail": null},
+                    ]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "content": null,
+                        "encrypted_content": "SEALED"},
+                    {"type": "item_reference", "id": "it_1", "status": null},
+                ]}),
+            ))
+            .unwrap();
+        let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+        assert_eq!(canonical.tool_choice, ToolChoice::Auto);
+        assert!(canonical.response_format.is_none());
+        let body = Seller {
+            dialect: Dialect::OpenaiResponses,
+            quirks: Default::default(),
+        }
+        .encode(&canonical, Some(Dialect::OpenaiResponses))
+        .unwrap()
+        .body;
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "x"}},
+                ]},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "SEALED"},
+                {"type": "item_reference", "id": "it_1"},
+            ])
+        );
+        for key in ["tool_choice", "reasoning", "text"] {
+            assert!(body.get(key).is_none(), "{key}: {body:?}");
+        }
     }
 }

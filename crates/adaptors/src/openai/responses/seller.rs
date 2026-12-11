@@ -1,6 +1,6 @@
 //! OpenAI Responses as a seller's protocol. Its stream decoder is
 //! [`super::decoder::ResponsesDecoder`].
-use crate::seller::{arguments_text, image_url, insert_some, plain_text, refused};
+use crate::seller::{arguments_text, forwarded, image_url, insert_some, plain_text, refused};
 use crate::{
     AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message, ReasoningItem,
     ToolChoice, ToolKind, ToolSpec,
@@ -44,11 +44,11 @@ pub(crate) fn encode(
                 "type": "function_call_output", "call_id": call_id,
                 "output": plain_text(output, "tool result")?,
             })),
-            InputItem::Reasoning(ReasoningItem::Responses(item)) => input.push(item.clone()),
+            InputItem::Reasoning(ReasoningItem::Responses(item)) => input.push(forwarded(item)),
             InputItem::Reasoning(ReasoningItem::Messages(_)) => {
                 return Err(refused("a Messages thinking block"));
             }
-            InputItem::Raw(item) if own => input.push(item.clone()),
+            InputItem::Raw(item) if own => input.push(forwarded(item)),
             InputItem::Raw(_) => return Err(refused("another protocol's input item")),
         }
     }
@@ -143,7 +143,7 @@ fn tools(tools: &[ToolSpec], own: bool) -> AdaptorResult<JsonValue> {
         let value = match &tool.kind {
             ToolKind::Function => {
                 let mut value = if own && tool.namespace.is_none() {
-                    tool.raw.clone()
+                    forwarded(&tool.raw)
                 } else {
                     json!({"type": "function"})
                 };
@@ -154,7 +154,7 @@ fn tools(tools: &[ToolSpec], own: bool) -> AdaptorResult<JsonValue> {
                 }
                 value
             }
-            ToolKind::BuiltIn(_) if own => tool.raw.clone(),
+            ToolKind::BuiltIn(_) if own => forwarded(&tool.raw),
             ToolKind::BuiltIn(kind) => return Err(refused(&format!("the built-in tool `{kind}`"))),
         };
         let Some(namespace) = &tool.namespace else {
@@ -216,7 +216,7 @@ fn message_items(message: &Message, own: bool, items: &mut Vec<JsonValue>) -> Ad
                     }
                     Ok(file)
                 }
-                ContentPart::Json(part) if own => Ok(part.clone()),
+                ContentPart::Json(part) if own => Ok(forwarded(part)),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
             .collect::<AdaptorResult<Vec<_>>>()?;

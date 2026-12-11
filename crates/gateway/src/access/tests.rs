@@ -415,3 +415,78 @@ async fn open_listeners_admit_only_loopback_requests_without_a_bearer() {
         StatusCode::UNAUTHORIZED
     );
 }
+/// A Messages client sends its key as `x-api-key`. The gateway takes its
+/// bearer there on Messages routes only, with the same check, and never
+/// passes it on; elsewhere only `Authorization: Bearer` authenticates.
+#[tokio::test]
+async fn x_api_key_carries_the_bearer_on_messages_routes_only() {
+    let fixture = Fixture::new().await;
+    let reached = |headers: HeaderMap| async move {
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert!(!headers.contains_key("x-api-key"));
+        "reached"
+    };
+    let app = Router::new()
+        .route("/v1/messages", axum::routing::post(reached))
+        .route("/v1/responses", axum::routing::post(reached))
+        .route("/v1/chat/completions", axum::routing::post(reached))
+        .layer(BearerLayer::new(fixture.access.node(), true));
+    let key = fixture.access.bearer();
+    let bearer = format!("Bearer {key}");
+    let send = |path: &'static str, headers: Vec<(&'static str, String)>| {
+        let mut request = Request::post(path);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    for (path, headers, expected) in [
+        (
+            "/v1/messages",
+            vec![("x-api-key", key.clone())],
+            StatusCode::OK,
+        ),
+        (
+            "/v1/messages",
+            vec![("authorization", bearer.clone())],
+            StatusCode::OK,
+        ),
+        (
+            "/v1/responses",
+            vec![("x-api-key", key.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/v1/chat/completions",
+            vec![("x-api-key", key.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/v1/messages",
+            vec![("x-api-key", "ff".repeat(48))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/v1/messages",
+            vec![("x-api-key", bearer.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/v1/messages",
+            vec![("x-api-key", key.clone()), ("x-api-key", key.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/v1/messages",
+            vec![
+                ("x-api-key", key.clone()),
+                ("authorization", bearer.clone()),
+            ],
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let names: Vec<_> = headers.iter().map(|(name, _)| *name).collect();
+        let status = send(path, headers).await.unwrap().status();
+        assert_eq!(status, expected, "{path} {names:?}");
+    }
+}

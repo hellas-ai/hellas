@@ -114,9 +114,15 @@ pub struct HeaderRule {
 pub enum HeaderValues {
     Any,
     OneOf(Vec<String>),
-    /// A comma-separated list, each item one of these and named once.
+    /// A token set: a comma-separated list, each item one of these and named
+    /// once, in any order. The signed request carries the set normalised.
     ListOf(Vec<String>),
 }
+
+/// Headers whose value is always a token set ([`HeaderValues::ListOf`]):
+/// `anthropic-beta` names beta features, each a token the profile can read
+/// (its fields are in the profile's beta table).
+pub const TOKEN_SET_HEADERS: &[&str] = &["anthropic-beta"];
 
 /// The operation a request matched and the output tokens it may generate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +382,15 @@ impl HttpResource {
             {
                 candidate.headers.push((rule.name.clone(), value.clone()));
             }
+            if let HeaderValues::ListOf(_) = rule.values {
+                for (_, value) in candidate
+                    .headers
+                    .iter_mut()
+                    .filter(|(name, _)| *name == rule.name)
+                {
+                    *value = normalised_set(value);
+                }
+            }
         }
         use base64::Engine as _;
         // An operation that does not sign a request encoding signs the
@@ -513,9 +528,9 @@ impl Operation {
             return Err(TemplateError::Headers);
         }
         for rule in &self.headers {
-            if rule.name == "anthropic-beta"
-                && !matches!(&rule.values, HeaderValues::OneOf(combinations)
-                if combinations.iter().all(|value| beta_features(value).is_some()))
+            if TOKEN_SET_HEADERS.contains(&rule.name.as_str())
+                && !matches!(&rule.values, HeaderValues::ListOf(tokens)
+                if tokens.iter().all(|token| beta_features(token).is_some_and(|set| set.len() == 1)))
             {
                 return Err(TemplateError::Headers);
             }
@@ -714,19 +729,19 @@ fn beta_features(value: &str) -> Option<BTreeSet<&str>> {
     Some(features)
 }
 
+/// A token set's value as it is signed: its tokens sorted, comma-separated.
+#[cfg(feature = "compression")]
+fn normalised_set(value: &str) -> String {
+    let mut tokens: Vec<&str> = value.split(',').map(str::trim).collect();
+    tokens.sort_unstable();
+    tokens.join(",")
+}
+
 impl HeaderRule {
     fn admits(&self, value: &str) -> bool {
-        if self.name == "anthropic-beta" {
-            let HeaderValues::OneOf(combinations) = &self.values else {
-                return false;
-            };
-            return beta_features(value).is_some_and(|requested| {
-                combinations
-                    .iter()
-                    .any(|v| beta_features(v).as_ref() == Some(&requested))
-            });
-        }
-        self.values.admits(value)
+        (!TOKEN_SET_HEADERS.contains(&self.name.as_str())
+            || matches!(self.values, HeaderValues::ListOf(_)))
+            && self.values.admits(value)
     }
 }
 
@@ -1128,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_pins_version_and_accepts_only_signed_beta_combinations() {
+    fn messages_pins_version_and_accepts_any_subset_of_the_signed_betas() {
         let mut op = Operation::profiled(
             "/messages",
             Profile::AnthropicMessagesV1 {
@@ -1136,17 +1151,59 @@ mod tests {
             },
             4096,
         );
-        op.headers.push(HeaderRule {
+        let beta = |values| HeaderRule {
             name: "anthropic-beta".into(),
             required: false,
-            values: HeaderValues::OneOf(vec!["a,b".into(), "c".into()]),
-        });
+            values,
+        };
+        // A list of exact combinations, or an item that is not one token,
+        // is the wrong shape.
+        for wrong in [
+            HeaderValues::OneOf(vec!["a,b".into(), "c".into()]),
+            HeaderValues::ListOf(vec!["a,b".into()]),
+            HeaderValues::ListOf(vec!["a b".into()]),
+            HeaderValues::Any,
+        ] {
+            let mut op = op.clone();
+            op.headers.push(beta(wrong));
+            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+        }
+        op.headers.push(beta(HeaderValues::ListOf(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+        ])));
         assert!(resource(vec![op.clone()]).validate().is_ok());
-        assert_eq!(op.forward("anthropic-beta", "b, a"), Ok(true));
-        for forbidden in ["a,c", "a", "a,b,b"] {
+        for allowed in ["b, a", "a", "c,a", "c,b,a"] {
+            assert_eq!(op.forward("anthropic-beta", allowed), Ok(true), "{allowed}");
+        }
+        for forbidden in ["a,d", "d", "a,b,b", "", "a,,b"] {
             assert_eq!(
                 op.forward("anthropic-beta", forbidden),
-                Err(TemplateError::Headers)
+                Err(TemplateError::Headers),
+                "{forbidden}"
+            );
+        }
+        // The signed request carries the normalised set.
+        #[cfg(feature = "compression")]
+        {
+            let terms = resource(vec![op.clone()]);
+            let mut signed = request(
+                "/messages",
+                &[
+                    json(),
+                    ("anthropic-beta", "c, a"),
+                    ("anthropic-version", crate::profile::ANTHROPIC_VERSION),
+                ],
+                r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            );
+            terms.prepare(&mut signed).unwrap();
+            assert!(
+                signed
+                    .headers
+                    .contains(&("anthropic-beta".into(), "a,c".into())),
+                "{:?}",
+                signed.headers
             );
         }
         let version = op
@@ -1535,7 +1592,7 @@ mod tests {
                 messages.headers.push(HeaderRule {
                     name: "anthropic-beta".into(),
                     required: false,
-                    values: HeaderValues::OneOf(vec![betas.into()]),
+                    values: HeaderValues::ListOf(betas.split(',').map(Into::into).collect()),
                 });
             }
             resource(vec![messages])

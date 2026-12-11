@@ -289,10 +289,10 @@ impl ParsedAnthropicMessageRequest {
             object,
             &["top_k", "output_format", "container", "mcp_servers"],
         )?;
-        if let Some(config) = object.get("output_config").filter(|v| !v.is_null()) {
+        if let Some(config) = crate::json::present(object, "output_config") {
             validate_output_config(config)?;
         }
-        if let Some(edits) = object.get("context_management").filter(|v| !v.is_null()) {
+        if let Some(edits) = crate::json::present(object, "context_management") {
             validate_context_management(edits)?;
         }
         let model = required_string(object, "model")?;
@@ -304,7 +304,7 @@ impl ParsedAnthropicMessageRequest {
             .map(project_tool)
             .collect::<AdaptorResult<Vec<_>>>()?;
         let mut items = Vec::new();
-        let system = text_content(object.get("system"))?;
+        let system = text_content(crate::json::present(object, "system"))?;
         if !system.is_empty() {
             items.push(InputItem::Message(Message {
                 role: "system".into(),
@@ -334,12 +334,15 @@ impl ParsedAnthropicMessageRequest {
             .into_iter()
             .filter_map(|(tool, loaded)| loaded.then_some(tool))
             .collect();
-        if let Some(value) = object.get("tool_choice") {
+        if let Some(value) = crate::json::present(object, "tool_choice") {
             let projected = project_tool_choice(value)?;
             canonical.tool_choice = projected.choice;
             canonical.sampling.parallel_tool_calls = projected.parallel_tool_calls;
         }
-        if let Some(budget_tokens) = object.get("thinking").map(thinking_budget).transpose()? {
+        if let Some(budget_tokens) = crate::json::present(object, "thinking")
+            .map(thinking_budget)
+            .transpose()?
+        {
             canonical.reasoning = budget_tokens.map(|budget_tokens| ReasoningOptions {
                 budget_tokens: Some(budget_tokens),
                 ..ReasoningOptions::default()

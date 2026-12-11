@@ -1,7 +1,7 @@
 //! Chat Completions as a seller's protocol.
 use crate::seller::{
-    StreamDecoder, ToolCalls, arguments_text, image_url, insert_some, plain_text, refused,
-    sse_json, stop_reason,
+    StreamDecoder, ToolCalls, arguments_text, forwarded, image_url, insert_some, plain_text,
+    refused, sse_json, stop_reason,
 };
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message,
@@ -54,7 +54,7 @@ pub(crate) fn encode(
                 "content": plain_text(output, "tool result")?,
             })),
             InputItem::Reasoning(_) => return Err(refused("a reasoning item")),
-            InputItem::Raw(message) if own => messages.push(message.clone()),
+            InputItem::Raw(message) if own => messages.push(forwarded(message)),
             InputItem::Raw(_) => return Err(refused("another protocol's input item")),
         }
     }
@@ -64,7 +64,7 @@ pub(crate) fn encode(
         .map(|tool| match &tool.kind {
             ToolKind::Function => {
                 let mut value = if own {
-                    tool.raw.clone()
+                    forwarded(&tool.raw)
                 } else {
                     json!({"type": "function", "function": {}})
                 };
@@ -76,7 +76,7 @@ pub(crate) fn encode(
                 }
                 Ok(value)
             }
-            ToolKind::BuiltIn(_) if own => Ok(tool.raw.clone()),
+            ToolKind::BuiltIn(_) if own => Ok(forwarded(&tool.raw)),
             ToolKind::BuiltIn(kind) => Err(refused(&format!("the built-in tool `{kind}`"))),
         })
         .collect::<AdaptorResult<Vec<_>>>()?;
@@ -146,7 +146,7 @@ fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {
                     "url": image_url(uri, media_type, data)?,
                 }})),
                 ContentPart::File { .. } => Err(refused("a file")),
-                ContentPart::Json(part) if own => Ok(part.clone()),
+                ContentPart::Json(part) if own => Ok(forwarded(part)),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
             .collect::<AdaptorResult<_>>()?,

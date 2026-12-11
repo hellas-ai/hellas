@@ -42,6 +42,15 @@ pub(crate) fn structured_delta_string(delta: crate::StructuredDelta) -> String {
     }
 }
 
+/// A field's value, or `None` when it is absent or an explicit `null`: the
+/// canonical model treats the two alike.
+pub(crate) fn present<'a>(
+    object: &'a JsonMap<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    object.get(key).filter(|value| !value.is_null())
+}
+
 pub(crate) fn required_string(
     object: &JsonMap<String, JsonValue>,
     key: &str,

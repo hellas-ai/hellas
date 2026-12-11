@@ -188,7 +188,7 @@ intentionally have different trust boundaries:
 | Application | Root and trusted computation | Outside that guarantee |
 | --- | --- | --- |
 | `hellas/catena-dfad87438018-<runtime>-<arch>` (the id a GPU runtime registers for the device it opened, such as `-hip-gfx1151` or `-cuda-sm_120`), `compute-0.0.1` | The GPU runtime and device architecture the program is compiled for, exact Catena Hex sources, named content-addressed assets, inputs, the call plan (calls, optional step loop and stop rule) and declared outputs | Where sources and weights come from, tokenizer, chat template, text decoding, and API presentation |
-| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.2`) | HTTP request and response validation under the signed URL and TLS terms, and, under a shared resource, the one operation the signed request matches. The adaptor version also covers the outcome table, the vendor profiles' error codes and the wire rules, so a change to any of them ships under a new version. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
+| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.3`) | HTTP request and response validation under the signed URL and TLS terms, and, under a shared resource, the one operation the signed request matches. The adaptor version also covers the outcome table, the header value rules, the vendor profiles' error codes and the wire rules, so a change to any of them ships under a new version. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
 
 Fetch's purpose is to attest the exact transformation around a
 remote request, so structuring and destructuring are inside that application's
@@ -429,7 +429,7 @@ format = "hellas.job.v1"
 
 [application]
 evaluator = "hellas/fetch-0.0.2"
-adaptor = "http-0.0.2"
+adaptor = "http-0.0.3"
 
 [payment]
 price = 20

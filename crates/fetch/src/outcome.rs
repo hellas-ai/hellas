@@ -285,7 +285,8 @@ mod tests {
     }
 
     /// What [`crate::HTTP_ADAPTOR`] covers: each row's input and outcome,
-    /// the documented table, the profiles' error codes and the wire sets.
+    /// the documented table and header value rules, the profiles' error
+    /// codes, the token-set headers and the wire sets.
     fn adaptor_semantics() -> String {
         use crate::http::wire;
         use crate::profile::{ANTHROPIC_CREDIT_REFUSAL, ANTHROPIC_ERRORS, OPENAI_ERRORS};
@@ -295,6 +296,7 @@ mod tests {
         }
         text += include_str!("outcome.md");
         text += &format!("{ANTHROPIC_ERRORS:?}\n{ANTHROPIC_CREDIT_REFUSAL}\n{OPENAI_ERRORS:?}\n");
+        text += &format!("{:?}\n", crate::resource::TOKEN_SET_HEADERS);
         text += &format!(
             "{:?}\n{:?}\n{:?}\n{:?}\n",
             wire::FORBIDDEN_REQUEST.0,
@@ -317,7 +319,7 @@ mod tests {
         assert_eq!(
             digest,
             crate::HTTP_ADAPTOR_DIGEST,
-            "the outcome table, profile error codes or wire rules changed under {}: \
+            "the outcome table, header value rules, profile error codes or wire rules changed under {}: \
              bump the adaptor version (HTTP_ADAPTOR in crates/fetch/src/lib.rs), then pin \
              HTTP_ADAPTOR_DIGEST = {digest:#018x}. Covered:\n{text}",
             crate::HTTP_ADAPTOR,

@@ -29,4 +29,8 @@ pub enum Quirk {
     /// each call of one is sent under the flat name `namespace__name`.
     /// Stream: a call under a flat name comes back under its namespace.
     NoNamespaces,
+    /// The vendor refuses the `system` role inside Messages `messages[]`.
+    /// Request: each such entry moves, in order, to the end of the top-level
+    /// `system` blocks.
+    HoistSystem,
 }

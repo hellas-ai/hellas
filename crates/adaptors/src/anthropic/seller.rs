@@ -8,9 +8,37 @@ use crate::{
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::collections::BTreeMap;
 
+/// The canonical input as items.
+fn items(canonical: &CanonicalExecution) -> Vec<InputItem> {
+    match &canonical.input {
+        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
+        Input::Messages(messages) => messages.iter().cloned().map(InputItem::Message).collect(),
+        Input::Items(items) => items.clone(),
+    }
+}
+
+fn is_system(item: &InputItem) -> bool {
+    matches!(item, InputItem::Message(message) if matches!(message.role.as_str(), "system" | "developer"))
+}
+
+/// Whether a system entry follows the conversation's first turn, where only
+/// `messages[]` can hold it in place.
+pub(crate) fn inner_system(canonical: &CanonicalExecution) -> bool {
+    items(canonical)
+        .iter()
+        .skip_while(|item| is_system(item))
+        .any(is_system)
+}
+
 /// Messages carries no vendor JSON of its own in the canonical form, so a
-/// request in any protocol is encoded alike.
-pub(crate) fn encode(canonical: &CanonicalExecution) -> AdaptorResult<JsonMap<String, JsonValue>> {
+/// request in any protocol is encoded alike. System entries before the first
+/// turn are the top-level `system` blocks; a later one keeps its place in
+/// `messages[]`, unless `hoist` (the vendor's [`crate::seller::Quirk::HoistSystem`])
+/// moves it, in order, to the end of the `system` blocks.
+pub(crate) fn encode(
+    canonical: &CanonicalExecution,
+    hoist: bool,
+) -> AdaptorResult<JsonMap<String, JsonValue>> {
     let sampling = &canonical.sampling;
     if sampling.logprobs || sampling.top_logprobs.is_some() {
         return Err(refused("log probabilities"));
@@ -31,21 +59,22 @@ pub(crate) fn encode(canonical: &CanonicalExecution) -> AdaptorResult<JsonMap<St
         .iter()
         .map(|text| json!({"type": "text", "text": text}))
         .collect();
-    let items = match &canonical.input {
-        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
-        Input::Messages(messages) => messages.iter().cloned().map(InputItem::Message).collect(),
-        Input::Items(items) => items.clone(),
-    };
-    for item in &items {
+    let mut leading = true;
+    for item in &items(canonical) {
+        leading &= is_system(item);
         match item {
-            InputItem::Message(message)
-                if matches!(message.role.as_str(), "system" | "developer") =>
-            {
+            InputItem::Message(message) if is_system(item) => {
+                let mut blocks = Vec::new();
                 for part in &message.content {
                     match part {
-                        ContentPart::Text { .. } => system.push(content_block(part)?),
+                        ContentPart::Text { .. } => blocks.push(content_block(part)?),
                         _ => return Err(refused("a non-text system prompt")),
                     }
+                }
+                if leading || hoist {
+                    system.extend(blocks);
+                } else {
+                    turns.push("system", blocks)?;
                 }
             }
             InputItem::Message(message) => {
@@ -76,7 +105,7 @@ pub(crate) fn encode(canonical: &CanonicalExecution) -> AdaptorResult<JsonMap<St
                 turns.push("user", vec![result])?
             }
             InputItem::Reasoning(ReasoningItem::Messages(block)) => {
-                turns.thinking.push(block.clone())
+                turns.thinking.push(crate::seller::forwarded(block))
             }
             InputItem::Reasoning(ReasoningItem::Responses(_)) => {
                 return Err(refused("a Responses reasoning item"));
@@ -156,7 +185,8 @@ fn cached(block: &mut JsonValue, cache: &Option<CacheBreakpoint>) {
     }
 }
 
-/// Alternating turns, consecutive blocks of one role merged into one turn.
+/// Alternating turns, consecutive blocks of one role merged into one turn. A
+/// `system` turn holds a system entry in its place in the conversation.
 #[derive(Default)]
 struct Turns {
     messages: Vec<JsonValue>,
@@ -166,7 +196,7 @@ struct Turns {
 
 impl Turns {
     fn push(&mut self, role: &str, mut blocks: Vec<JsonValue>) -> AdaptorResult<()> {
-        if !matches!(role, "user" | "assistant") {
+        if !matches!(role, "user" | "assistant" | "system") {
             return Err(refused(&format!("the `{role}` role")));
         }
         if role == "assistant" && !self.thinking.is_empty() {

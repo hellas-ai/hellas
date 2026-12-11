@@ -308,17 +308,15 @@ impl ParsedChatCompletionRequest {
         }
 
         let tools = optional_array(object, "tools")?.unwrap_or_default();
-        let tool_choice = object.get("tool_choice").cloned();
+        let tool_choice = crate::json::present(object, "tool_choice").cloned();
         let max_tokens = max_tokens(object)?;
         let stream = optional_bool(object, "stream")?;
         let include_usage = stream_include_usage(object)?;
-        let reasoning_effort = object
-            .get("reasoning_effort")
-            .filter(|effort| !effort.is_null())
+        let reasoning_effort = crate::json::present(object, "reasoning_effort")
             .map(crate::ReasoningEffort::deserialize)
             .transpose()
             .map_err(|err| AdaptorError::invalid_request(format!("`reasoning_effort`: {err}")))?;
-        let response_format = object.get("response_format").cloned();
+        let response_format = crate::json::present(object, "response_format").cloned();
         let sampling = ChatSampling {
             temperature: optional_f32(object, "temperature")?,
             top_p: optional_f32(object, "top_p")?,

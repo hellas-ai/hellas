@@ -97,7 +97,7 @@ fn policy_is_bounded_canonical_and_has_no_compile_budget() {
     let bytes = p.canonical_bytes().unwrap();
     assert_eq!(
         p.content_id().unwrap().to_string(),
-        "0c0feeafd212d7e83363596596dd66789a04e1035ff93115cd484c02597ecdea"
+        "c29ad124d76ae55990c3e17a7a7fbdff97a057d2eb427c064ba2a034342f71dc"
     );
     assert_eq!(InvocationPolicy::from_canonical_bytes(&bytes).unwrap(), p);
     let mut trailing = bytes.clone();

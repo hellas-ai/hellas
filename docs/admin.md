@@ -208,7 +208,7 @@ schema and commits the adapter, driver and egress terms. The only schema is
 `http_v2`; unsupported schemas deny. Its contract is:
 
 ```json
-{"adaptor":"http-0.0.2","schema":"http_v2","driver":"https-request-roots-and-spki-no-redirect-0.0.2","egress":"request_url"}
+{"adaptor":"http-0.0.3","schema":"http_v2","driver":"https-request-roots-and-spki-no-redirect-0.0.2","egress":"request_url"}
 ```
 
 `"egress":"request_url"` takes the URL and, for HTTPS, the TLS terms from the
@@ -226,10 +226,10 @@ ordered list of at most 32. Each operation binds:
 | `method`, `path` | The method and an exact path; one `{segment}` may stand for one path segment. |
 | `queries` | Exact serialized queries; without any, a request has no query. |
 | `max_request_body_bytes`, `max_response_bytes` | Body and response caps. A request may ask for less response; a metered one must ask for exactly the cap, so it cannot cut usage off. |
-| `headers` | The only headers a request may carry, each at most once: `name`, `values` (`"any"`, `{"one_of":[…]}` or `{"list_of":[…]}`, a comma-separated list of allowed items each named once) and `required`. |
+| `headers` | The only headers a request may carry, each at most once: `name`, `values` (`"any"`, `{"one_of":[…]}` or `{"list_of":[…]}`, a token set: any subset of the allowed items, comma-separated, in any order, each named once, signed sorted) and `required`. |
 | `response_headers` | Public response field names this operation can attest. |
 | `replace` | Headers the seller sets from its own credentials (at most eight). A request may not carry them. |
-| `formats`, `quirks` | The wire formats a buyer may encode the body in (`openai-chat`, `openai-responses`, `anthropic-messages`) and where the vendor departs from them (`no-namespaces`). They tell a buyer how to prepare a request; they do not change the bill. |
+| `formats`, `quirks` | The wire formats a buyer may encode the body in (`openai-chat`, `openai-responses`, `anthropic-messages`) and where the vendor departs from them (`no-namespaces`, `hoist-system`). They tell a buyer how to prepare a request; they do not change the bill. |
 | `models` | `"any"` accepts a model name from an open catalogue. A list admits only its named models. |
 | `profile` | The seller's only vendor-aware reader of the exchange (below). Without one the operation is priced per request. |
 
@@ -249,7 +249,9 @@ A generation profile's operation starts from one JSON `content-type`, an optiona
 JSON or SSE `accept`, a required identity `accept-encoding` (also on a listing
 operation) and, for Anthropic, the pinned
 `anthropic-version: 2023-06-01`; `anthropic-beta` stays absent unless the
-operation lists each approved combination in `one_of`. For example, `["a,b","c"]` permits `b,a` and `c`.
+operation lists its approved beta tokens as a token set in `list_of`. For
+example, `["a","b","c"]` permits `b,a`, `c` and `a, b, c`, and the request is
+signed with `a,b`, `c` and `a,b,c`. A `one_of` list of combinations is refused.
 A gateway translating a Messages client to another protocol accepts only the
 pinned `anthropic-version` from the client and sends the destination
 operation's own headers; it refuses any beta header it would have to translate. Every request must state its output cap (`max_output_tokens`
