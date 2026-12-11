@@ -466,3 +466,8 @@ The driver submits Contested once the evidence period matures and every turn
 has resolved or defaulted. An Agreed settlement can close earlier when both
 sides consent to the current contest facts. After finalized inclusion, inspect
 the ordered side payouts and any nonzero penalty remainders.
+
+Paid channel journals written by an earlier release are refused by format, not
+migrated. Settle or close each channel with that release before upgrading, then
+remove the `channels` store the error names (see "Node home format" in
+`docs/nix.md`).

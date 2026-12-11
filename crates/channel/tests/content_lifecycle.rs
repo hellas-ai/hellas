@@ -1328,7 +1328,7 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
         let mut checkpoint = store.state().checkpoint();
         drop(store);
         if wrong_side {
-            checkpoint[33] = hellas_kernel::Side::A.index() as u8;
+            checkpoint[32] = hellas_kernel::Side::A.index() as u8;
         } else {
             checkpoint[0] ^= 1;
         }
@@ -1364,6 +1364,76 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
         assert!(node.collect(&Scope::Owner).await.is_err());
         node.close().await;
     }
+}
+
+/// A paid channel journal written by the previous release names the store to
+/// remove instead of failing to decode its checkpoint.
+#[tokio::test]
+async fn a_previous_format_paid_channel_names_the_store_to_reset() {
+    use hellas_channel::work_store::{
+        WorkStoreError,
+        journal::{Journal, JournalError, JournalKind},
+    };
+    use sqlx::Connection as _;
+    let root = tempfile::tempdir().unwrap();
+    let location = hellas_private::StoreLocation::for_test(root.path());
+    let ready = fixture::ready();
+    let node = fixture::content_store(root.path()).await;
+    let store = ChannelStore::open(
+        &location,
+        ready.channel().clone(),
+        hellas_kernel::Side::B,
+        fixture::origin(),
+        node.clone(),
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap();
+    drop(store);
+    let stem = format!(
+        "channel-{}",
+        hex::encode(ChannelStore::journal_key(ready.channel()))
+    );
+    let path = Journal::path(&location, &stem);
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("UPDATE journal SET kind = 6")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    let error = ChannelStore::recover(
+        &location,
+        ready.channel().clone(),
+        hellas_kernel::Side::B,
+        node.clone(),
+        &Secp256k1Verifier::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    let WorkStoreError::Journal(
+        error @ JournalError::Retired {
+            kind: JournalKind::Channel,
+            found: 6,
+            expected: 7,
+            ..
+        },
+    ) = error
+    else {
+        panic!("a previous-format channel was not refused by format: {error:?}");
+    };
+    let message = error.to_string();
+    assert!(message.contains(&path.display().to_string()), "{message}");
+    let remove = format!("remove the store directory {}", root.path().display());
+    assert!(message.contains(&remove), "{message}");
+    assert!(matches!(
+        Journal::inspect(&location, &stem).await,
+        Err(JournalError::Retired { found: 6, .. })
+    ));
+    node.close().await;
 }
 
 #[tokio::test]

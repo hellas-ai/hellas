@@ -476,9 +476,6 @@ pub(super) fn decode_kernel<D: Decode>(bytes: &[u8]) -> Result<D, ChannelStateEr
     D::decode_exact(bytes).map_err(|_| ChannelStateError::Malformed)
 }
 
-// Earlier checkpoints began with the channel ID and a side byte (0 or 1).
-const CHECKPOINT_VERSION: u8 = 2;
-
 impl Channel<PaymentFunding> {
     /// Canonical replay state, bound to the channel ID and local side.
     #[must_use]
@@ -525,7 +522,6 @@ impl Channel<PaymentFunding> {
 
         let mut out = Vec::new();
         out.extend_from_slice(channel.id().as_bytes());
-        out.push(CHECKPOINT_VERSION);
         out.push(side.index() as u8);
         for lane in ledger {
             put_u64(&mut out, lane.credited_cumulative());
@@ -649,9 +645,6 @@ impl Channel<PaymentFunding> {
             return Err(ChannelStateError::WrongChannel {
                 field: "checkpoint channel_id",
             });
-        }
-        if cursor.byte() != Some(CHECKPOINT_VERSION) {
-            return Err(ChannelStateError::Malformed);
         }
         if cursor.field::<Side>().ok_or(ChannelStateError::Malformed)? != side {
             return Err(ChannelStateError::WrongChannel {

@@ -876,4 +876,64 @@ mod tests {
         }
         assert!(full > 0, "never reached MAX_JOBS");
     }
+
+    /// A buyer's grant channel written by the previous release names the
+    /// store to remove instead of failing to decode its checkpoint.
+    #[tokio::test]
+    async fn a_previous_format_grant_channel_names_the_store_to_reset() {
+        use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
+        use sqlx::Connection as _;
+        let directory = tempfile::tempdir().unwrap();
+        let (provider, _) = setup(&directory.path().join("provider")).await;
+        let (template, _, _) = proposal(&provider, 1);
+        let channel = GrantChannelState {
+            id: template.channel_id,
+            grant: template.grant_id,
+            generation: 0,
+            client: channel_client(principal(1).0),
+        };
+        let client = directory.path().join("client");
+        let location = StoreLocation::for_test(&client);
+        let mut store = open(&location, &channel, 1_000).await;
+        store.rotate().await.unwrap();
+        drop(store);
+        let [stem] = &Journal::stems(&location).unwrap()[..] else {
+            panic!("one grant channel journal");
+        };
+        let path = Journal::path(&location, stem);
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::raw_sql("UPDATE journal SET kind = 4")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let error = GrantClientStore::open(
+            &location,
+            network(),
+            software_enrollment(2, [2; 32]),
+            channel,
+            UnixMillis(1_000),
+        )
+        .await
+        .err()
+        .unwrap();
+        let NodeStoreError::Journal(
+            error @ JournalError::Retired {
+                kind: JournalKind::Grant,
+                found: 4,
+                expected: 8,
+                ..
+            },
+        ) = error
+        else {
+            panic!("a previous-format grant channel was not refused by format: {error:?}");
+        };
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let remove = format!("remove the store directory {}", client.display());
+        assert!(message.contains(&remove), "{message}");
+    }
 }

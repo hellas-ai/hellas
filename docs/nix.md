@@ -256,12 +256,19 @@ its tests and fails at the end, so one build reports every failure.
 
 ## Node home format
 
-This cutover uses `hellas.node.identity.v2`, journal v8 and checkpoint v9.
-Earlier home formats are rejected at the identity marker before journal replay,
-regardless of checkpoint rotation. There is no automatic migration or reset.
-Use a new, separately provisioned home for this greenfield format; retain older
-homes with their matching binary for any outstanding obligations. Do not delete
-journals or change markers to bypass rejection.
+This release reads grant journals in format 8 and paid channel journals in
+format 7, under `hellas.node.identity.v2`. It does not migrate earlier stores.
+A node that finds one refuses to start and names the store directory, the
+format it found and the format it reads. To upgrade:
+
+1. With the earlier release, settle or close every paid channel and let
+   outstanding grant work finish.
+2. Stop the node and remove each store the error names:
+   `<home>/provider/authority`, `<home>/chains/<digest>/provider/channels`,
+   `<home>/chains/<digest>/client/channels/<provider>` and
+   `<home>/grants/p256-<key>/channels/<channel>`.
+3. Start the new release, bootstrap the authority again and reissue policies
+   and grants.
 
 ## Docker
 

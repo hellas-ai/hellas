@@ -304,7 +304,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-The HTTP wire rules use the `http_v2` schema and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. Finish outstanding work before upgrading. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
+The HTTP wire rules use the `http_v2` schema and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection. Earlier journals are not migrated: settle or close paid channels and grants with the earlier release, remove the stores, then reissue policies (see "Node home format" in `docs/nix.md`).
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
