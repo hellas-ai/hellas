@@ -10,7 +10,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
     let run = async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

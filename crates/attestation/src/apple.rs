@@ -13,7 +13,7 @@ use rustls_pki_types::{CertificateDer, UnixTime};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use sha2::{Digest as _, Sha256};
-use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert, ring};
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert, aws_lc_rs};
 use x509_cert::Certificate;
 
 use x509_cert::der::Decode;
@@ -408,9 +408,9 @@ fn verify_chain(
     let intermediates = [intermediate];
     #[allow(deprecated)]
     let algorithms = [
-        ring::ECDSA_P256_SHA256,
-        ring::ECDSA_P384_SHA256,
-        ring::ECDSA_P384_SHA384,
+        aws_lc_rs::ECDSA_P256_SHA256,
+        aws_lc_rs::ECDSA_P384_SHA256,
+        aws_lc_rs::ECDSA_P384_SHA384,
     ];
     end.verify_for_usage(
         &algorithms,

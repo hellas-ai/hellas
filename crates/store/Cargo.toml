@@ -58,6 +58,6 @@ url = "2"
 hellas-private = { workspace = true, features = ["test-support"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
 ] }
