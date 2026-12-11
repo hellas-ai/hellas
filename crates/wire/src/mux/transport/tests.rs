@@ -112,7 +112,7 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     let first = inbound_rx
         .try_recv()
         .expect("first inbound stream")
-        .accept();
+        .accept(&cmd_tx);
     let (_send, recv) = crate::transport::Stream::split(first.stream);
     driver.handle_inbound(body_frame(0, 1, b"one")).await;
     driver.handle_inbound(end_frame(0, 1)).await;
@@ -141,7 +141,7 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     let second = inbound_rx
         .try_recv()
         .expect("second inbound stream")
-        .accept();
+        .accept(&cmd_tx);
     let (_send, recv) = crate::transport::Stream::split(second.stream);
 
     let stale = driver
@@ -299,11 +299,11 @@ async fn recycled_peer_slots_cannot_overflow_the_inbound_queue() {
         "every overflowing Open gets a resource-exhausted reset"
     );
     for _ in 0..4 {
-        drop(inbound_rx.try_recv().unwrap().accept());
+        drop(inbound_rx.try_recv().unwrap().accept(&cmd_tx));
     }
     driver.handle_inbound(open_frame(0, 13, 99)).await;
     assert_eq!(
-        inbound_rx.try_recv().unwrap().accept().method_id,
+        inbound_rx.try_recv().unwrap().accept(&cmd_tx).method_id,
         99,
         "draining restores admission"
     );
@@ -436,5 +436,40 @@ async fn a_command_stranded_by_the_exiting_driver_fails_instead_of_waiting() {
         futures::poll!(&mut body),
         Poll::Ready(Err(crate::mux::MuxStreamError::Closed))
     ));
+    drop(stranded);
+}
+
+/// A queued stream can outlive its queue: tokio closes and drains a dropped
+/// receiver, and a send that took its permit before the close can push after
+/// the drain. Such a stream must not keep the carrier up, or the carrier
+/// never ends and its caller waits for ever. Taking the stream out of the
+/// queue before the transport drops stands in for that race.
+#[tokio::test]
+async fn a_stream_stranded_in_the_queue_does_not_keep_its_carrier_up() {
+    use crate::transport::{SendHalf as _, Stream as _};
+    use futures::StreamExt as _;
+    let (client, server) = connected_pair();
+    let (_held_send, mut held_recv) = server.open(1, Metadata::new()).await.unwrap().split();
+    let (mut probe, _probe_recv) = client.accept().await.unwrap().unwrap().stream.split();
+    let stranded_call = client.open(2, Metadata::new()).await.unwrap();
+    // The server reads this body only after the Open sent before it.
+    probe
+        .send_body(Bytes::from_static(b"after the open"))
+        .await
+        .unwrap();
+    held_recv.next().await.unwrap().unwrap();
+    let stranded = server.inbound_rx.lock().await.try_recv().unwrap();
+
+    let owners = server.cmd_tx.downgrade();
+    drop(server);
+    drop((_held_send, held_recv));
+    assert!(
+        owners.upgrade().is_none(),
+        "a stream nobody accepted owns no part of the carrier"
+    );
+    // The driver ends, so the client learns the carrier is gone.
+    client.closed().await;
+    let (_send, mut recv) = stranded_call.split();
+    while recv.next().await.is_some() {}
     drop(stranded);
 }
